@@ -1,0 +1,517 @@
+// Recette du véritable client web. Le proxy et les données de l'essai restent
+// sur la boucle locale. Aucun navigateur, jeton ou profil personnel n'est utilisé.
+import { measures,journey,importedJourney } from './journey.mjs'
+import { evidence } from './evidence.mjs'
+import { createServer } from 'node:https'
+import { request } from 'node:http'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, readFileSync } from 'node:fs'
+import { isolated } from './daemon.mjs'
+import { join,resolve } from 'node:path'
+import { stations } from './stations.mjs'
+import { attachSample,visibleHistory,visibleUpdate,visibleSearch } from './archive-sample.mjs'
+import { strict as assert } from 'node:assert'
+import { chromium } from 'playwright-core'
+import { listen } from '../main/server.mjs'
+import { sendLocal } from '../main/connection.mjs'
+import { Store } from '../main/store.mjs'
+import { fixtures, populate } from './fixtures.mjs'
+
+const cleanup=[]
+const isolatedHome=realpathSync(mkdtempSync('/tmp/desktop-'))
+const daemon=isolated(isolatedHome)
+const [owner,relay]=await stations({after:fn=>cleanup.push(fn)},undefined,{atelier:isolatedHome})
+const {dir}=owner
+const output=process.env.DESKTOP_EVIDENCE
+if(output)mkdirSync(output,{recursive:true})
+// Les connecteurs ne doivent jamais interroger le compte ou les dossiers réels.
+process.env.HOME=dir
+const {root,compare}=fixtures(dir)
+const seed=new Store(join(dir,'desktop.db'))
+const p=seed.project(root)
+seed.editProject(p.id,{settings:{bridget:true,kairn:true,iris:true}})
+owner.cli=join(dir,'.local','bin','bridget')
+owner.env=daemon.env
+owner.binary=resolve(process.argv[2]||'../../target/debug/bridget-desktop-link')
+seed.group(p.id,{name:'Direction 3D'})
+seed.agent(p.id,{name:'Carnet local',kind:'local'})
+seed.close()
+const ids=populate(dir)
+const key=join(dir,'key'),cert=join(dir,'cert')
+execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=localhost'],{stdio:'ignore'})
+let station,browser,page
+const failures=[]
+const lockedMac={machine_id:'atelier',is_local:false,reachable:true,ssh_configured:true,os:'Darwin',arch:'arm64',hostname:'atelier',
+  bridget_version:'1.0',worker_state:'running',macos_keychain_state:'locked',clients:[],suggested_repairs:[
+    {action:'macos_keychain_unlock_guide',label:'Déverrouiller le trousseau macOS',detail:''},
+    {action:'macos_keychain_forget',label:'Oublier le mot de passe du trousseau',detail:'Supprime le mot de passe conservé sur ce Mac. Bridget le redemandera à la prochaine connexion.'}]}
+const keychainCalls=[]
+const gateway=createServer({key:readFileSync(key),cert:readFileSync(cert)},(req,res)=>{
+  if(req.url.startsWith('/api/')){
+    const u=new URL(req.url,'https://example.test')
+    if(u.pathname==='/api/machines/keychain'){
+      assert.equal(req.method,'POST')
+      let raw=''
+      req.on('data',part=>{raw+=part}).on('end',()=>{
+        const body=JSON.parse(raw)
+        keychainCalls.push(body)
+        res.writeHead(200,{'Content-Type':'application/json'})
+        res.end(JSON.stringify({status:!('password' in body)?'forgotten':body.password==='erreur'?'refused':'saved'}))
+      })
+      return
+    }
+    assert.equal(req.method,u.pathname==='/api/usage/refresh'?'POST':'GET')
+    if(u.pathname!=='/api/session')assert.equal(req.headers['x-bridget-token'],'session-test')
+    const data={
+      '/api/session':{client_token:'session-test'},'/api/activity':{items:[]},
+      '/api/activity/detail':{kind:'task',task:{task_id:u.searchParams.get('id'),title:'Mission du journal',state:'completed'}},
+      '/api/machines':{machines:[lockedMac]},'/api/usage':{subscriptions:[],trajectories:[],headroom:{batch_allowed:false}},
+      '/api/incidents':{tickets:[]},'/api/status':{connections:[]},'/api/settings/instance':{settings:{}}
+    }
+    res.writeHead(200,{'Content-Type':'application/json'})
+    return res.end(JSON.stringify(data[u.pathname==='/api/usage/refresh'?'/api/usage':u.pathname]||{}))
+  }
+  const up=request({hostname:'127.0.0.1',port:station.portal.address().port,path:req.url,method:req.method,
+    headers:{...req.headers,'x-authenticated-sub':'test'}},response=>{
+    res.writeHead(response.statusCode,response.headers)
+    response.pipe(res)
+  })
+  up.on('error',()=>res.end())
+  req.pipe(up)
+})
+const call=(name,params={})=>sendLocal(dir,{name,params})
+async function capture(name){
+  if(output)await evidence(page,output,name)
+  const size=await page.evaluate(()=>{
+    const r=document.querySelector('#appShell')?.getBoundingClientRect()
+    const field=document.querySelector('#msg')?.getBoundingClientRect()
+    return {width:innerWidth,height:innerHeight,bottom:r?.bottom,right:r?.right,input:field?.bottom,overflow:document.documentElement.scrollWidth-innerWidth}
+  })
+  console.log(name,size)
+  assert.equal(size.bottom,size.height)
+  assert.equal(size.right,size.width)
+  assert.equal(size.overflow,0)
+  assert.ok(size.input&&size.input<=size.height)
+}
+try{
+  await daemon.ready()
+  await listen(gateway,0,'127.0.0.1')
+  const origin='https://127.0.0.1:'+gateway.address().port
+  owner.config.label='Mac de l’atelier'
+  relay.config.peers[0].label=owner.config.label
+  relay.config.portal={port:0,origin,requireSSO:true}
+  relay.config.initial=owner.id
+  await owner.open()
+  await owner.call('link',{id:ids.f,item:'D3D-07',share:false})
+  const readings=await measures(owner,relay,p,ids)
+  station=(await relay.open()).station
+  browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--mute-audio']})
+  const ctx=await browser.newContext({locale:'fr-FR',ignoreHTTPSErrors:true,viewport:{width:1420,height:900}})
+  page=await ctx.newPage()
+  page.setDefaultTimeout(7500)
+  page.on('pageerror',err=>failures.push(err.message))
+  let explained=0,conflicts=0,disconnecting=false,cutting=false,interruptedReads=0
+  page.on('response',res=>{
+    if(res.status()===409&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='draft')conflicts++
+    else if(readings.mode==='offline'&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='overview')readings.refusals++
+    // Une lecture périodique peut croiser l’arrêt volontaire avant le signal hors ligne.
+    else if(cutting&&!owner.store.db.isOpen&&res.status()===400&&res.url().endsWith('/api')&&
+      res.request().postDataJSON().name==='subagents'&&res.request().postDataJSON().station===owner.id)interruptedReads++
+    else if(disconnecting&&res.status()===401&&res.url().endsWith('/api'))return
+    else if(readings.refusal&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='subscription')explained++
+    else if(res.status()>=400&&!res.url().includes('favicon')&&!(res.request().postDataJSON()?.name==='changes'&&!owner.station.service.store.db.isOpen))
+      failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name+' · poste des fils '+(owner.station.service.store.db.isOpen?'ouvert':'fermé'))
+  })
+  const fragment='#compte=studio%40example.test&moteur=codex&machine=berges&action=connecter'
+  const limits='?view=energy&tab=limits'
+  await page.goto(origin+'/bureau/'+limits+fragment)
+  await page.waitForURL(origin+'/bureau/'+limits)
+  assert.equal(await page.locator('input[name=code]').count(),1)
+  await page.goto(origin+'/bureau/?view=energy&tab=cost&window=30')
+  assert.equal(await page.locator('a[href^="/outils"]').count(),0)
+  assert.equal(await page.locator('#appShell').count(),0)
+  assert.ok((await page.locator('main').innerText()).includes('ligne '+relay.config.label))
+  await page.locator('main img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())
+  if(output)await evidence(page,output,'web-00-accueil')
+  await page.click('#manageOnly')
+  await page.locator('.serviceRoot #accountsRoot').waitFor()
+  assert.equal(await page.locator('#appShell,iframe,input[name=code]').count(),0)
+  await page.click('#pairDevice')
+  await page.fill('input[name=name]','Mobile de test')
+  await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code.match(/.{3}/g).join(' '))
+  await page.click('[type=submit]')
+  await page.waitForSelector('.ovBig')
+  assert.equal(await page.locator('[data-act=usageTab][aria-pressed=true]').getAttribute('data-id'),'cost')
+  assert.equal(await page.locator('[data-act=period][aria-pressed=true]').getAttribute('data-id'),'30')
+  await page.click('[data-act=period][data-id="7"]')
+  await page.click('[data-act=usageTab][data-id="tokens"]')
+  await page.click('[data-act=returnToWork]')
+  await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
+  await page.waitForSelector('#msg')
+  await checkReading(page)
+  await page.locator('.as-brand-logo img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())
+  if(process.platform==='darwin'){
+    await page.locator('[data-act=listen]').first().click()
+    await page.waitForSelector('.audioPlayer [data-act=play][data-state=Pause]',{timeout:35000})
+    await page.click('.audioPlayer [data-act=stop]')
+    await page.waitForSelector('.audioPlayer',{state:'detached'})
+  }
+  const before=await page.screenshot({scale:'css',animations:'disabled'})
+  await page.fill('#msg','Reprends la pente côté est. Compare le relevé avec le plan du projet.')
+  await page.waitForFunction(()=>!document.querySelector('#send').disabled)
+  const waitDraft=async text=>{
+    for(let i=0;i<60;i++){
+      const saved=await call('thread',{id:ids.f})
+      if(saved.draft.text===text)return saved
+      await page.waitForTimeout(100)
+    }
+    throw Error('Brouillon non conservé.')
+  }
+  const old=await waitDraft(await page.inputValue('#msg'))
+  await capture('web-01-bureau')
+  const panel=name=>page.locator('#links [data-id="'+name+'"]').click()
+  const draft=await page.inputValue('#msg')
+  compare(before,await page.screenshot({scale:'css',animations:'disabled'}))
+  await journey(page,owner,ids,output,readings,async button=>{
+    await button.click()
+    assert.match(await page.innerText('#modal'),/berges/)
+    assert.equal(new URL(page.url()).pathname,'/bureau/')
+    if(output)await evidence(page,output,'gestion-connexion')
+    await page.click('#modal [type=submit]')
+    const password=page.locator('#modal [name=password]')
+    await password.waitFor()
+    assert.equal(await password.getAttribute('type'),'password')
+    assert.equal(await page.locator('#modal [name=remember]').isChecked(),false)
+    await password.fill('erreur')
+    await page.check('#modal [name=remember]')
+    if(output)await evidence(page,output,'gestion-trousseau')
+    await page.click('#modal [type=submit]')
+    await page.getByText(/Mot de passe refusé par berges/).waitFor()
+    await password.fill('essai')
+    await page.check('#modal [name=remember]')
+    await page.click('#modal [type=submit]')
+    await page.getByText('TEST',{exact:true}).waitFor()
+    assert.equal(await page.locator('#modal [data-act=providerPage]').count(),1)
+    const refreshed=page.waitForResponse(res=>{
+      if(!res.url().endsWith('/api')||!res.ok())return false
+      const {name,params}=res.request().postDataJSON()
+      return name==='overview'&&params.connections&&params.refresh
+    })
+    await page.keyboard.press('Escape')
+    await refreshed
+    await page.waitForSelector('.ovAccountStations')
+    // Même saisie sans passer par une connexion, sur une machine dont le trousseau est fermé.
+    readings.typed.length=0
+    const open=page.getByRole('button',{name:'Déverrouiller ksstore'})
+    await open.click()
+    if(output)await evidence(page,output,'gestion-deverrouiller')
+    await password.fill('essai')
+    await page.click('#modal [type=submit]')
+    assert.equal(readings.typed.length,0,'Sans accord coché, rien ne part.')
+    await page.check('#modal [name=remember]')
+    await page.setViewportSize({width:390,height:844})
+    if(output)await evidence(page,output,'gestion-deverrouiller-mobile')
+    await page.setViewportSize({width:1420,height:900})
+    await page.click('#modal [type=submit]')
+    await page.waitForSelector('#modal',{state:'detached'})
+    assert.deepEqual(readings.typed,[{path:'machines/keychain',machine_id:'ksstore',password:'essai'}])
+    await page.waitForSelector('.ovAccountStations')
+    // Les trois refus autrefois confondus.
+    const {connections}=readings.status
+    const known={engine:'codex',account_email:'studio@example.test',auth_state:'authenticated'}
+    connections.push({...known,machine_id:'cartae',connection_id:'codex-cartae'},{...known,machine_id:'cartae',connection_id:'doublon'},
+      {...known,machine_id:'atelier',connection_id:'codex-atelier'},{...known,machine_id:'atelier',connection_id:'account-codex-studio-atelier',managed:true})
+    const settled=()=>page.waitForSelector('.ovConnectionsNotice',{state:'detached'})
+    await settled()
+    await page.getByRole('button',{name:'Connecter studio@example.test sur cartae'}).click()
+    await page.click('#modal [type=submit]')
+    await page.getByText('studio@example.test est déjà connecté sur cartae.').waitFor()
+    assert.equal(await page.locator('#modal').count(),0)
+    if(output)await evidence(page,output,'gestion-deja-connecte')
+    await settled()
+    const card=page.locator('.ovAccount').filter({hasText:'studio@example.test'})
+    await card.locator('.ovAccountChange summary').click()
+    await card.getByRole('button',{name:/Changer le compte/}).click()
+    await page.click('#modal [type=submit]')
+    const choice=page.locator('#modal [name=connection]')
+    await choice.waitFor()
+    assert.deepEqual(await choice.locator('option').allTextContents(),['Connexion principale','Profil studio'])
+    if(output)await evidence(page,output,'gestion-choix-connexion')
+    await page.keyboard.press('Escape')
+    connections.splice(connections.findIndex(c=>c.managed&&c.machine_id==='berges'),1)
+    readings.refusal='berges : rien n’a été inscrit. Préparation refusée sur la machine : le registre contient 506 modèles, la limite est 512 et cette connexion en ajoute 9.'
+    await page.getByRole('button',{name:'Connecter studio@example.test sur berges'}).click()
+    await page.click('#modal [type=submit]')
+    await page.locator('#modal [role=alert]').getByText(/la limite est 512/).waitFor()
+    if(output)await evidence(page,output,'gestion-refus-explique')
+    await page.keyboard.press('Escape')
+    delete readings.refusal
+    assert.equal(explained,1)
+    connections.splice(connections.findIndex(c=>c.connection_id==='codex-cartae'))
+    await page.waitForSelector('.ovAccountStations')
+  },async()=>{
+    const dialog=page.locator('#modalBackdrop')
+    const choose=async name=>{
+      await page.locator('[data-repair-m]').filter({hasText:name}).first().click()
+      await dialog.waitFor()
+    }
+    await page.locator('#accountsRoot').getByText('atelier',{exact:true}).first().click()
+    await choose('Déverrouiller le trousseau macOS')
+    const go=dialog.getByRole('button',{name:'Déverrouiller',exact:true})
+    await page.fill('#kcPassword','erreur')
+    await go.click()
+    await dialog.getByText(/Cochez la case/).waitFor()
+    await page.check('#kcConsent')
+    await go.click()
+    await dialog.getByText(/Mot de passe refusé/).waitFor()
+    if(output)await evidence(page,output,'gestion-trousseau-machine')
+    await page.fill('#kcPassword','essai')
+    await go.click()
+    await dialog.waitFor({state:'hidden'})
+    await choose('Oublier le mot de passe du trousseau')
+    if(output)await evidence(page,output,'gestion-trousseau-oubli')
+    await dialog.getByRole('button',{name:'Exécuter'}).click()
+    await dialog.waitFor({state:'hidden'})
+    assert.deepEqual(keychainCalls,[{machine_id:'atelier',password:'erreur'},{machine_id:'atelier',password:'essai'},{machine_id:'atelier'}])
+  })
+  await panel('kairn')
+  await page.getByText('Profil en travers coté',{exact:true}).first().waitFor()
+  assert.equal(await page.innerText('#right .adjustShare'),'Partage')
+  assert.equal(await page.innerText('#right [data-act=unlink]'),'Dissocier')
+  assert.equal(await page.innerText('#right [data-act=kairnMode][data-id=choose]'),'Changer de tâche')
+  assert.match(await page.innerText('#right'),/D3D-07/)
+  await capture('web-10-kairn')
+  await page.locator('.proofPair button').filter({hasText:'Après'}).first().click()
+  await page.waitForFunction(()=>document.querySelector('.proofImage img')?.naturalWidth>0)
+  await page.keyboard.press('Escape')
+  await page.click('[data-act=kairnMode][data-id=memory]')
+  await page.locator('details.record summary').first().click()
+  await page.locator('#right [data-act=source]').first().click()
+  await page.waitForSelector('#modal pre')
+  assert.match(await page.innerText('#modal pre'),/profil/)
+  await page.keyboard.press('Escape')
+  await panel('iris')
+  await page.getByText('voirie/ormes',{exact:true}).first().waitFor()
+  assert.match(await page.innerText('#right'),/Mac de l’atelier/)
+  assert.equal(await page.inputValue('#msg'),draft)
+  await capture('web-11-iris')
+  await panel('directory')
+  const contact=page.locator('.roster .hit').filter({hasText:'Alignement des façades'})
+  await contact.waitFor()
+  assert.equal(await contact.evaluate(el=>el.matches('button.connectProfile')),true)
+  assert.match(await contact.getAttribute('data-tip'),/Ajouter ce profil.*Aucun nouveau lancement/)
+  const [entry]=await call('directory',{id:p.id,all:true})
+  const linked=await call('agent',{project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,lifetime:'temporary'}})
+  const other=await call('newThread',{agent:linked.id,title:'Fil déjà rattaché'})
+  await page.locator('.person[data-act=agent][data-id="'+linked.id+'"]').first().waitFor()
+  await panel('iris')
+  await panel('directory')
+  await page.locator('.roster button.connectProfile').click()
+  await page.getByText('Fil déjà rattaché',{exact:true}).first().waitFor()
+  assert.equal((await call('thread',{id:other.id})).draft.text,'')
+  await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
+  await page.waitForFunction(t=>document.querySelector('#msg')?.value===t,draft)
+  if(await page.locator('#right').isVisible())await page.click('[data-act=togglePanel]')
+  await call('draft',{id:ids.f,version:old.version,text:'Un autre texte écrit depuis le Mac.'})
+  await page.waitForFunction(()=>document.querySelector('#msg').value.startsWith('Un autre texte'))
+  await page.fill('#msg','Un brouillon sur le téléphone.')
+  const conflict=await call('draft',{id:ids.f,version:old.version+1,text:'Message enregistré sur le Mac.'})
+  assert.equal(conflict.version,old.version+2)
+  await page.click('[data-act=resolveDraft]')
+  await page.click('#combine')
+  const next=await waitDraft('Message enregistré sur le Mac.\n\nUn brouillon sur le téléphone.')
+  assert.equal(next.version,old.version+3)
+  await page.waitForSelector('#modal',{state:'detached'})
+  await page.waitForSelector('#toast.bad',{state:'hidden'})
+  const choose=page.waitForEvent('filechooser')
+  await page.click('[data-act=attach]')
+  await (await choose).setFiles({name:'Note.txt',mimeType:'text/plain',buffer:Buffer.from('Contenu joint')})
+  await page.waitForSelector('.chip')
+  const fullChoice=await page.innerText('.route')
+  await page.setViewportSize({width:390,height:844})
+  assert.ok(await page.locator('.route').evaluate(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.left>=0&&r.right<=innerWidth}),'Le modèle reste visible sur téléphone.')
+  // Seules les deux missions encore ouvertes peuvent être arrêtées.
+  assert.equal(await page.locator('.feed [data-act=cancelWork]').count(),2)
+  assert.equal(await page.locator('.feed article[data-message] [data-act=cancelWork]').count(),0)
+  await capture('web-02-mobile')
+  await page.click('#mobileMenuBtn')
+  await page.waitForSelector('.as-sidebar.is-mobile-open')
+  assert.ok(await page.locator('.as-main-col').evaluate(el=>el.inert))
+  await capture('web-03-agents')
+  await page.click('#mobileNavBackdrop',{position:{x:358,y:260}})
+  await page.click('[data-act=findMessages]')
+  await page.waitForSelector('.historyHits .hit')
+  await page.click('.historyHits .hit')
+  await page.waitForSelector('.foundMessage')
+  await page.click('.route')
+  await page.waitForSelector('#popup')
+  await page.waitForFunction(()=>document.querySelector('.pickBody')&&document.querySelector('.modelRows'))
+  await capture('web-04-choix')
+  await page.evaluate(async()=>{
+    const {controls}=await import(new URL('composer.mjs',location.href).href)
+    const anchor=document.querySelector('.route')
+    controls()
+    if(document.querySelector('.route')!==anchor)throw Error('Le sélecteur a perdu son bouton.')
+  })
+  for(const width of [320,375,430,390]){
+    await page.setViewportSize({width,height:844})
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    const fits=await page.evaluate(()=>{
+      const body=document.querySelector('.picker .modelList'),root=document.querySelector('#popup')?.getBoundingClientRect()
+      return body&&body.scrollWidth<=body.clientWidth+1&&root?.left>=0&&root.right<=innerWidth+1
+    })
+    assert.ok(fits,'Réglages du modèle accessibles à '+width+' px')
+  }
+  await page.keyboard.press('Escape')
+  await page.click('[data-act=theme]')
+  await page.mouse.move(1,1)
+  await page.waitForFunction(()=>document.getAnimations().every(a=>a.playState!=='running'||a.effect.getTiming().iterations===Infinity))
+  await capture('web-05-sombre')
+  cutting=true
+  await owner.close()
+  await page.waitForSelector('.offlineStatus')
+  cutting=false
+  assert.ok(interruptedReads<=1)
+  assert.equal(await page.locator('#send').isDisabled(),true)
+  assert.ok(await page.locator('#msg').evaluate(el=>el.readOnly))
+  await capture('web-07-coupure')
+  await page.click('#mobileMenuBtn')
+  await page.click('#links [data-id=usage]')
+  await page.waitForSelector('.ovAccount:has-text("Studio")')
+  assert.match(await page.innerText('#overview'),/hors ligne/)
+  assert.equal(await page.locator('#overview [data-act=fixDraft]').count(),0)
+  await page.click('[data-act=usageTab][data-id=tokens]')
+  await page.click('[data-act=refreshOverview]')
+  await page.waitForFunction(()=>document.querySelector('#overview').textContent.includes('poste des conversations ne répond pas'))
+  assert.equal(await page.locator('#overview [data-act=reachMission]').count(),0)
+  assert.ok(await page.locator('.ovBig').isVisible())
+  if(output)await evidence(page,output,'unifie-16-coupure')
+  await page.click('#tools [data-act=returnToWork]')
+  await owner.open()
+  await page.waitForSelector('.offlineStatus',{state:'detached'})
+  const recovered=await page.evaluate(async body=>{
+    const response=await fetch('./api',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body)})
+    return response.ok&&Array.isArray((await response.json()).value)
+  },{name:'subagents',station:owner.id,params:{id:p.id}})
+  assert.equal(recovered,true,'Les sous-agents sont à nouveau accessibles depuis le navigateur associé.')
+  console.log('Lectures des sous-agents interrompues pendant la coupure volontaire',interruptedReads)
+  assert.equal(await page.inputValue('#msg'),next.draft.text)
+  await page.click('#mobileMenuBtn')
+  await page.click('#btnSettings')
+  await page.waitForSelector('.sk-overlay')
+  await capture('web-06-preferences')
+  assert.ok(await page.locator('.sk-body').evaluate(el=>el.clientWidth>innerWidth*.85&&el.scrollWidth===el.clientWidth))
+  assert.ok(await page.locator('.sk-head').evaluate(el=>el.scrollWidth===el.clientWidth))
+  assert.ok(await page.locator('.sk-nav-list').evaluate(el=>el.scrollWidth===el.clientWidth))
+  const source=attachSample(owner,readings.tracked.created*1000-62000)
+  cleanup.push(()=>source.db.close())
+  // Les lectures du répertoire et des missions utilisent le dossier importé.
+  for(const [id,name] of [['one','atelier'],['two','plans']]){
+    const folder=join(dir,'source-fictive',name)
+    mkdirSync(folder)
+    source.db.prepare('UPDATE projection_projects SET workspace_root=? WHERE project_id=?').run(folder,id)
+  }
+  try{
+    await page.locator('.sk-nav').getByText('Synchronisation',{exact:true}).click()
+    await page.getByText('Synchronisation désactivée',{exact:true}).waitFor()
+    await owner.call('syncControl',{action:'start'})
+    await page.getByText('2 fils dans 2 projets',{exact:true}).waitFor()
+    assert.equal(await page.innerText('[data-sync=pause]'),'Mettre en pause')
+    assert.equal(await page.innerText('[data-sync=refresh]'),'Actualiser')
+    assert.ok(await page.locator('.sk-body').evaluate(el=>el.scrollWidth===el.clientWidth))
+    await capture('web-12-suivi')
+  }finally{await owner.call('syncControl',{action:'pause'})}
+  await page.locator('.sk-nav').getByText('Appareils',{exact:true}).click()
+  await page.waitForSelector('form[action="./logout"]')
+  await capture('web-09-deconnexion')
+  await page.setViewportSize({width:1420,height:900})
+  assert.equal(await page.innerText('.route'),fullChoice)
+  await page.locator('.sk-nav').getByText('Appareils',{exact:true}).click()
+  disconnecting=true
+  await page.getByText('Déconnecter ce navigateur',{exact:true}).click()
+  await page.waitForSelector('[name=code]')
+  assert.equal((await call('devices')).devices.length,0)
+  assert.ok(await page.locator('form[action="./pair"]').evaluate(form=>{
+    const r=form.getBoundingClientRect()
+    return r.left>=0&&r.right<=innerWidth&&r.top>0&&r.bottom<=innerHeight&&document.documentElement.scrollWidth===innerWidth
+  }))
+  if(output)await evidence(page,output,'web-08-associer')
+  disconnecting=false
+  await page.fill('input[name=name]','Autre mobile de test')
+  await page.fill('input[name=code]',(await call('deviceCode',{station:relay.id})).code)
+  await page.click('[type=submit]')
+  await page.waitForSelector('.person')
+  await owner.call('syncControl',{action:'start'})
+  await visibleUpdate(page,owner,source)
+  await importedJourney(page,source,readings,output)
+  await visibleHistory(page,owner,source,()=>capture('web-13-historique'))
+  await visibleSearch(page,owner,result=>capture(result?'web-15-resultat':'web-14-recherche'))
+  await owner.call('syncControl',{action:'pause'})
+  const {devices}=await call('devices')
+  disconnecting=true
+  await call('deviceRevoke',{id:devices[0].id,station:devices[0].station})
+  await page.waitForSelector('.lockedScreen')
+  assert.equal(await page.locator('#msg').count(),0)
+  await page.locator('.lockedScreen a').click()
+  await page.waitForSelector('[name=code]')
+  assert.deepEqual(failures,[])
+  assert.equal(conflicts,1)
+  console.log('Accès privé, deux saisies, résolution, pièce, téléphone et révocation vérifiés.')
+}catch(error){
+  if(page){
+    console.error(failures,await page.locator('#toast,.lockedScreen,.problem').allTextContents())
+    if(output)await page.screenshot({path:join(output,'web-erreur.png')}).catch(()=>{})
+  }
+  throw error
+}finally{
+  await browser?.close()
+  gateway.close()
+  await owner.close()
+  await daemon.closeChildren()
+  for(const end of cleanup)await end()
+}
+
+// Simuler des arrivées dans la vue, sans écrire dans l'historique du poste.
+async function checkReading(page){
+  const checks=await page.evaluate(async()=>{
+    const {state}=await import('./ui.mjs')
+    const {renderConversation}=await import('./conversation.mjs')
+    const feed=document.querySelector('.feed'),original=state.f
+    const messages=[]
+    const append=()=>messages.push({id:90000+messages.length,role:'assistant',
+      body:'Vérification du dossier '+messages.length,time:Date.now(),meta:{partial:true},files:[]})
+    try{
+      state.f={...original,messages}
+      for(let i=0;i<30;i++)append()
+      renderConversation({end:true})
+      const positions=[0,1,8,380,0].map(up=>{
+        feed.scrollTop=feed.scrollHeight-feed.clientHeight-up
+        const y=feed.scrollTop
+        const passage=feed.querySelector('article .responseText')
+        const selection=getSelection()
+        selection.selectAllChildren(passage)
+        append()
+        renderConversation()
+        const gap=feed.scrollHeight-feed.clientHeight-feed.scrollTop
+        return passage.isConnected&&selection.toString().includes('Vérification')&&
+          (up?feed.scrollTop===y:gap<1)
+      })
+      const block={type:'work',id:1,from:1,to:2,counts:{image:1},images:[{id:'essai',name:'Aperçu'}]}
+      messages.at(-1).meta={partial:true,status:'running',turn:'essai',story:[block],started:Date.now()}
+      renderConversation({end:true})
+      const thumb=feed.querySelector('.storyThumbs .msgThumb')
+      const img=document.createElement('img')
+      thumb.replaceChildren(img)
+      thumb.dataset.loaded='1'
+      const height=feed.scrollHeight
+      block.counts.read=1
+      renderConversation()
+      return [...positions,img.isConnected&&feed.scrollHeight===height]
+    }finally{
+      getSelection().removeAllRanges()
+      state.f=original
+      renderConversation({end:true})
+    }
+  })
+  assert.deepEqual(checks,[true,true,true,true,true,true])
+}

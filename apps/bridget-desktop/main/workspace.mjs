@@ -1,0 +1,316 @@
+import { constants } from 'node:fs'
+import { realpath, readdir, stat, lstat, open, mkdir, writeFile, rm } from 'node:fs/promises'
+import { basename, dirname, join, relative, resolve, sep, isAbsolute, extname } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { spawn } from 'node:child_process'
+import { homedir, tmpdir } from 'node:os'
+import { requireThat, uuid } from './store.mjs'
+import { run, environment, program } from './system.mjs'
+
+const pty=()=>createRequire(import.meta.url)('node-pty')
+const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif'}
+const outside=path=>path==='..'||path.startsWith('..'+sep)||isAbsolute(path)
+const fileLimit=12*1024*1024
+// Le stockage d'un original et l'envoi à un moteur ont des limites distinctes.
+// Une pièce de 32 Mio tient dans une ligne de transfert de 48 Mio après encodage.
+export const storedLimit=32*1024*1024
+const decoder=new TextDecoder('utf-8',{fatal:true})
+function asText(data){
+  if(data.includes(0))return null
+  try{return decoder.decode(data)}catch{return null}
+}
+export async function bounded(path,limit=fileLimit) {
+  const fd=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
+  try {
+    const info=await fd.stat()
+    requireThat(info.isFile()&&info.size<=limit,'Cette pièce doit être un fichier ordinaire de moins de '+Math.ceil(limit/1024/1024)+' Mio.')
+    const data=Buffer.alloc(info.size)
+    let pos=0
+    while(pos<data.length){
+      const {bytesRead}=await fd.read(data,pos,data.length-pos,pos)
+      if(!bytesRead)break
+      pos+=bytesRead
+    }
+    requireThat(pos===data.length,'Fichier modifié pendant la lecture.')
+    return data
+  }finally{await fd.close()}
+}
+function describe(name,data){
+  const image=imageTypes[extname(name).toLowerCase()]
+  if(image)return {name,mime:image,src:'data:'+image+';base64,'+data.toString('base64')}
+  const text=asText(data)
+  if(text!==null)return {name,mime:'text/plain',text}
+  return {name,mime:'application/octet-stream',size:data.length}
+}
+export async function exportPiece(dir,id,size,destination){
+  requireThat(uuid(id),'Pièce non reconnue.')
+  const data=await bounded(join(dir,id),storedLimit)
+  requireThat(data.length===size,'Cette pièce est incomplète.')
+  try{
+    await writeFile(destination,data,{flag:'wx',mode:0o600,flush:true})
+  }catch(error){
+    if(error.code==='EEXIST')throw Error('Ce fichier existe déjà. Choisissez un autre nom pour la copie.')
+    throw Error('Copie impossible. Vérifiez le dossier de destination et l’espace disponible.')
+  }
+}
+function git(cwd,args) {
+  return run('/usr/bin/git',['--no-pager','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','color.ui=false',
+    '-c','core.quotePath=false',...args],{cwd,env:{...environment(),GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'}})
+}
+export class Workspace {
+  constructor(store,dir){this.store=store;this.dir=dir;this.terminals=new Map()}
+  async project(folder,{importName}={}){
+    let root,present=true
+    try{
+      root=await realpath(folder)
+      requireThat((await stat(root)).isDirectory(),'Choisissez un dossier.')
+    }catch(error){
+      if(!importName||!['ENOENT','EACCES','EPERM'].includes(error.code))throw error
+      root=folder
+      present=false
+    }
+    if(importName){
+      const installed=this.store.one('SELECT * FROM projects WHERE root=?',root)
+      if(installed)return installed
+    }
+    let common=root
+    if(present)try {
+      const path=(await git(root,['rev-parse','--path-format=absolute','--git-common-dir'])).trim()
+      common=await realpath(path)
+    }catch{ /* Un projet local peut ne pas être un dépôt. */ }
+    if(!importName)return this.store.project(root,common)
+    return this.store.transaction(()=>{
+      const previous=this.store.one('SELECT * FROM projects WHERE root=?',root)
+      if(previous)return previous
+      const p=this.store.project(root,common,importName)
+      // Un dossier découvert reçoit les droits donnés à ce poste. Sans cet accord, il reste en lecture seule.
+      const settings={bridget:true,kairn:false,iris:false}
+      return this.store.editProject(p.id,{collapsed:true,settings:this.store.pref('launch',null)?settings:{...settings,readOnly:true}})
+    })
+  }
+  async head(p){
+    try{
+      const head=(await git(p.root,['rev-parse','--verify','HEAD'])).trim()
+      requireThat(/^[a-f0-9]{40}$/.test(head),'Le commit de départ n’est pas reconnu.')
+      return head
+    }catch(error) {
+      if(p.common===p.root||/revision|revisio|valide|needed|introuvable|unique|HEAD/i.test(error.message))return null
+      throw error
+    }
+  }
+  async diff(p){
+    const status=await git(p.root,['status','--short','--branch','--untracked-files=normal'])
+    const opts=['diff','--no-ext-diff','--no-textconv','--no-color']
+    const working=await git(p.root,opts)
+    const staged=await git(p.root,[...opts,'--cached'])
+    return {status,text:[staged&&'Index\n'+staged,working&&'Dossier de travail\n'+working].filter(Boolean).join('\n\n')}
+  }
+  async inside(p,path=''){
+    requireThat(typeof path==='string'&&!isAbsolute(path)&&!path.split(sep).includes('.git'),'Chemin non autorisé.')
+    const full=resolve(p.root,path)
+    requireThat(!outside(relative(p.root,full))&&await realpath(full)===full,'Ce chemin sort du projet ou traverse un lien.')
+    return full
+  }
+  async list(p,sub=''){
+    const dir=await this.inside(p,sub)
+    const rows=await readdir(dir,{withFileTypes:true})
+    return rows.filter(x=>!x.name.startsWith('.')&&(x.isDirectory()||x.isFile()))
+      .map(x=>({path:join(sub,x.name),name:x.name,directory:x.isDirectory()}))
+      .sort((a,b)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name,'fr',{numeric:true}))
+  }
+  async preview(p,path){
+    const full=await this.inside(p,path)
+    const name=basename(full)
+    return {path,...describe(name,await bounded(full,4*1024*1024))}
+  }
+  async attach(p,path,fromProject=false){
+    const file=fromProject?await this.inside(p,path):path
+    requireThat((await lstat(file)).isFile(),'Choisissez un fichier ordinaire.')
+    const bytes=await bounded(file)
+    return this.saveBytes(p,basename(file),bytes)
+  }
+  async saveBytes(p,name,bytes,source){
+    requireThat(typeof name==='string'&&name.length>0&&name.length<=512&&basename(name)===name&&!/[\p{Cc}\\]/u.test(name),'Nom de pièce invalide.')
+    requireThat(Buffer.isBuffer(bytes)&&bytes.length<=(source?storedLimit:fileLimit),
+      source?'L’original dépasse 32 Mio.':'Cette pièce dépasse 12 Mio.')
+    const id=randomUUID(),size=bytes.length
+    const mime=imageTypes[extname(name).toLowerCase()]||(asText(bytes)===null?'application/octet-stream':'text/plain')
+    await mkdir(this.dir,{recursive:true,mode:0o700})
+    await writeFile(join(this.dir,id),bytes,{flag:'wx',mode:0o600})
+    try{
+      this.store.transaction(()=>{
+        this.store.run('INSERT INTO files(id,project,name,mime,size) VALUES(?,?,?,?,?)',id,p.id,name,mime,size)
+        if(source)this.store.run('INSERT INTO file_sources(project,source,file) VALUES(?,?,?)',p.id,source,id)
+      })
+      return {id,name,mime,size}
+    }catch(error){
+      await rm(join(this.dir,id),{force:true})
+      throw error
+    }
+  }
+  file(p,id){
+    requireThat(uuid(id),'Pièce non reconnue.')
+    const f=this.store.must('files',id)
+    requireThat(f.project===p.id,'Cette pièce appartient à un autre projet.')
+    return f
+  }
+  async piece(p,id,infoOnly=false) {
+    const file=this.file(p,id)
+    if(infoOnly)return {name:file.name,size:file.size,mime:file.mime}
+    if(file.size>fileLimit){
+      const bytes=await bounded(join(this.dir,id),storedLimit)
+      requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
+      const text=file.mime==='text/plain'?asText(bytes)?.slice(0,128*1024):undefined
+      return {name:file.name,size:file.size,mime:file.mime,text,large:true}
+    }
+    return describe(file.name,await bounded(join(this.dir,id)))
+  }
+  // Contenu d'origine, pour l'enregistrer depuis un navigateur.
+  async pieceData(p,id){
+    const file=this.file(p,id)
+    const bytes=await bounded(join(this.dir,id),storedLimit)
+    requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
+    return {name:file.name,mime:file.mime,data:bytes.toString('base64')}
+  }
+  // Un navigateur ne peut pas ouvrir la fenêtre de choix du système : lui
+  // présenter les dossiers du poste, sans en lire le contenu.
+  async folders(path=''){
+    const roots=[homedir(),...(process.platform==='darwin'?['/Volumes']:[])]
+    const here=path?await this.browse(path):homedir()
+    const rows=await readdir(here,{withFileTypes:true}).catch(()=>{throw Error('Ce dossier ne peut pas être lu sur ce poste.')})
+    const entries=rows.filter(x=>x.isDirectory()&&!x.name.startsWith('.')).map(x=>({name:x.name,path:join(here,x.name)}))
+      .sort((a,b)=>a.name.localeCompare(b.name,'fr',{numeric:true})).slice(0,1000)
+    const parent=dirname(here)
+    return {path:here,parent:roots.some(r=>parent===r||!outside(relative(r,parent)))?parent:null,roots,entries}
+  }
+  async browse(path){
+    requireThat(typeof path==='string'&&isAbsolute(path),'Choisissez un dossier de ce poste.')
+    const full=await realpath(path).catch(()=>{throw Error('Ce dossier n’existe plus sur ce poste.')})
+    requireThat((await lstat(full)).isDirectory()&&[homedir(),'/Volumes'].some(r=>full===r||!outside(relative(r,full))),'Ce dossier n’est pas accessible depuis Bridget Desktop.')
+    return full
+  }
+  async content(p,files,local) {
+    requireThat(Array.isArray(files)&&files.length<=12,'Joignez au plus douze pièces.')
+    const out=[]
+    let size=0
+    for(const entry of files) {
+      const f=this.file(p,entry.id)
+      size+=f.size
+      requireThat(size<=(local?fileLimit:64000),local?'Les pièces dépassent 12 Mio.':'Bridget reçoit du texte dans la limite de 64 Ko. Réduisez les pièces.')
+      requireThat(f.mime==='text/plain'||(local&&f.mime.startsWith('image/')),
+        local?'Le modèle local reçoit du texte ou des images.':'Le canal de message Bridget reçoit du texte. La pièce reste sur le poste du fil.')
+      if(f.mime==='text/plain')out.push({name:f.name,text:asText(await bounded(join(this.dir,f.id)))})
+    }
+    return out
+  }
+  async imageData(files) {
+    return Promise.all(files.filter(f=>f.mime.startsWith('image/')).map(async f=>{
+      requireThat(uuid(f.id),'Pièce invalide.')
+      return (await bounded(join(this.dir,f.id))).toString('base64')
+    }))
+  }
+  terminal(p,cols,rows,emit) {
+    const previous=this.terminals.get(p.id)
+    if(previous)return previous.id
+    const id=randomUUID()
+    const shell=pty().spawn('/bin/zsh',['-il'],{cwd:p.root,cols,rows,name:'xterm-256color',
+      env:{...environment(),TERM:'xterm-256color',COLORTERM:'truecolor',SHELL:'/bin/zsh'}})
+    const end=Promise.withResolvers()
+    this.terminals.set(p.id,{id,shell,exited:end.promise})
+    shell.onData(data=>emit({type:'terminal',project:p.id,id,data}))
+    shell.onExit(({exitCode})=>{
+      if(this.terminals.get(p.id)?.id===id)this.terminals.delete(p.id)
+      end.resolve()
+      emit({type:'terminal-exit',id,project:p.id,exitCode})
+    })
+    return id
+  }
+  input(p,id,{data,cols,rows,close}){
+    const current=this.terminals.get(p.id)
+    requireThat(current&&current.id===id,'Ce terminal est fermé.')
+    if(close)this.finish(current)
+    else if(typeof data==='string' && data.length<=64000)current.shell.write(data)
+    else if(Number.isInteger(cols)&&Number.isInteger(rows)&&cols>=2&&cols<=800&&rows>=1&&rows<=500)current.shell.resize(cols,rows)
+  }
+  finish(terminal){
+    if(!terminal.closing){
+      terminal.shell.kill('SIGHUP')
+      terminal.closing=true
+    }
+    return terminal.exited
+  }
+  async close(){
+    // Le signal envoyé au shell précède la notification native de sortie.
+    // Ne jamais retirer l'environnement d'exécution entre les deux.
+    await Promise.all(Array.from(this.terminals.values(),term=>this.finish(term)))
+  }
+}
+
+// Un refus de Bridget dit pourquoi et quoi faire : le rendre tel quel.
+export function refusalText(output){
+  const start=output.indexOf('{'),end=output.lastIndexOf('}')
+  try{
+    const result=JSON.parse(output.slice(start,end+1).replace(/\r?\n/g,''))
+    return result.status==='refused'&&typeof result.message==='string'?result.message.slice(0,1000):''
+  }catch{
+    // Certaines commandes répondent par une phrase. Garder la dernière, hors invite.
+    const lines=output.split(/\r?\n/).map(l=>l.replace(/\p{Cc}/gu,'').trim()).filter(Boolean)
+    const last=lines.at(-1)||''
+    return /^\p{Lu}.*\.$/u.test(last)&&!last.startsWith('Entrée pour confirmer')?last.slice(0,1000):''
+  }
+}
+// Sur un serveur Linux, « script » fournit le pseudo-terminal sans module compilé.
+function confirmationShell(args,options){
+  let native
+  try{native=pty()}catch(error){if(process.platform!=='linux')throw error}
+  if(native)return native.spawn('/bin/zsh',args,options)
+  const line=['/bin/zsh',...args].map(a=>"'"+String(a).replaceAll("'","'\\''")+"'").join(' ')
+  const child=spawn('/usr/bin/script',['-qfec',line,'/dev/null'],{cwd:options.cwd,env:options.env,stdio:['pipe','pipe','pipe']})
+  child.stdin.on('error',()=>{})
+  return {write:data=>child.stdin.write(data),onData:fn=>{child.stdout.on('data',d=>fn(String(d)));child.stderr.on('data',d=>fn(String(d)))},
+    onExit:fn=>{let over=false;const end=(exitCode,signal)=>{if(!over){over=true;fn({exitCode:exitCode??1,signal})}};child.on('close',end);child.on('error',()=>end(127,null))}}
+}
+// Un terminal séparé affiche la commande proposée. L'utilisateur la valide lui-même.
+// Les paramètres ne sont jamais interpolés dans la ligne de commande du shell.
+export async function humanTerminal(p,decision,emit) {
+  const id=randomUUID()
+  const file=join(tmpdir(),'bridget-decision-'+id+'.json')
+  let args
+  if(decision.kind==='access'){
+    requireThat(['full','off'].includes(decision.choice),'Accès inconnu.')
+    args=['desktop-access',decision.choice]
+  }else if(decision.kind==='rights'){
+    requireThat(uuid(decision.address)&&decision.root===p.root,'Identité ou dossier du bureau inconnu.')
+    requireThat(['read','edit','revoke'].includes(decision.choice)&&!(decision.choice==='edit'&&p.settings.readOnly),'Ce niveau de délégation est interdit dans ce projet.')
+    args=['delegate-grant',decision.address,'--cwd',p.root,'--posture',decision.choice==='edit'?'development':'discovery']
+    args.push(decision.choice==='revoke'?'--revoke':'--operator')
+  }else if(decision.kind==='advisor'){
+    requireThat(uuid(decision.address)&&['project','all','revoke'].includes(decision.choice),'Agent ou portée du rôle inconnu.')
+    args=decision.choice==='revoke'?['advisor','revoke',decision.address]:['advisor','grant',decision.address,'--scope',decision.choice]
+  }else if(decision.kind==='permission'){
+    requireThat(decision.options.includes(decision.choice)&&['accept','decline'].includes(decision.choice),'Choix non proposé.')
+    args=['inbox','resolve',decision.id,decision.choice]
+  }else{
+    requireThat(uuid(decision.id)&&/^[a-f0-9]{64}$/i.test(decision.revision),'Révision de la question indisponible.')
+    const data=JSON.stringify(decision.answers)
+    requireThat(Buffer.byteLength(data)<=32768,'Réponse trop longue.')
+    await writeFile(file,data,{mode:0o600,flag:'wx'})
+    args=['questions','answer',decision.id,'--revision',decision.revision,'--command-id',decision.command,'--answers-file',file]
+  }
+  const prompt='printf "%s\\n" "Entrée pour confirmer, Échap pour annuler."\nread -rsk1 touche\n[[ "$touche" == $\'\\n\' || "$touche" == $\'\\r\' ]] || exit 125\nexec "$@"'
+  try {
+    const shell=confirmationShell(['-f','-c',prompt,'bridget-decision',program('bridget'),...args],
+      {cwd:p?.root||homedir(),cols:100,rows:18,env:environment()})
+    let output=''
+    shell.onData(data=>{output=(output+data).slice(-16000);emit({type:'confirmation',id,data})})
+    const end=Promise.withResolvers()
+    shell.onExit(async({exitCode,signal})=>{
+      try{
+        await rm(file,{force:true}).catch(()=>emit({type:'issue',message:'Le fichier temporaire de réponse est encore présent.'}))
+        emit({type:'confirmed',id,exitCode:signal?null:exitCode,...(exitCode?{message:refusalText(output)}:{})})
+      }finally{end.resolve()}
+    })
+    return {id,exited:end.promise,answer:key=>shell.write(key==='Enter'?'\r':'\x1b')}
+  }catch(error){await rm(file,{force:true});throw error}
+}

@@ -1,0 +1,682 @@
+import { spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { hostname } from 'node:os'
+import { environment, program, readService, run } from './system.mjs'
+import { requireThat, uuid } from './store.mjs'
+
+const sourceLabels={agents:'le répertoire',advisor:'les conseillers',delegate:'les modèles',usage:'les quotas',task:'les missions',
+  questions:'les questions',journal:'le journal de l’agent'}
+const seconds=()=>Math.floor(Date.now()/1000)
+const list=v=>Array.isArray(v)?v:[]
+const cut=(v,n=6000)=>typeof v==='string'?v.slice(0,n):''
+// Les diagnostics techniques restent consultables dans les références du reçu.
+// Le message affiché ne doit contenir ni trame brute ni identifiant de session.
+const busyStation='Ce poste n’a pas répondu à temps à Bridget. Il est sans doute très chargé, ou Bridget y redémarre. Votre texte est conservé : réessayez dans un instant.'
+const passing=new Set(['daemon_unreachable','daemon_protocol','permission_attestation_unavailable','origin_worker_unavailable','origin_proof_unavailable','catalogue_changed'])
+export function bridgeProblem(message,code='') {
+  const text=cut(message,2100).trim()
+  const status=text.split(/[ :{]/,1)[0]
+  const known={
+    task_unavailable:'Bridget ne retrouve pas cette mission pour ce bureau. Vérifiez le projet et la mission dans le journal avant toute intervention.',
+    quota_exhausted:'Le quota est épuisé. Vérifiez les abonnements disponibles avant de poursuivre.',
+    provider_quota_exhausted:'Quota épuisé. Consultez les comptes disponibles dans le sélecteur. Aucun autre compte n’a été demandé par le bureau.',
+    delegation_grant_required:'Autorisation de déléguer absente. Ouvrez Répertoire Bridget puis Autorisations du bureau pour vérifier le dossier.',
+    development_grant_required:'Autorisation de modifier absente. Choisissez Lecture ou ouvrez Répertoire Bridget puis Autorisations du bureau.',
+    permission_not_inherited:'Cette mission dépasse les droits transmis. Vérifiez le dossier et les autorisations du bureau dans Répertoire Bridget.',
+    permission_attestation_unavailable:'La vérification des droits a été interrompue. Vérifiez le reçu sans renvoyer la demande.',
+    cwd_outside_parent_grant:'Ce dossier est hors du périmètre autorisé. Vérifiez la racine dans Répertoire Bridget puis Autorisations du bureau.',
+    cwd_outside_parent_project:'Le dossier ne correspond pas au projet reconnu par Bridget. Vérifiez le projet avant tout envoi.',
+    routing_candidate_unavailable:'Aucune combinaison compatible dans le catalogue. Actualisez le sélecteur avant de choisir une autre exécution.',
+    project_preparation_git_remote_missing:'Ce projet utilise Git sans adresse distante (origin). Bridget en a besoin pour reconnaître le projet. Aucun agent n’a démarré.',
+    child_requests_reviewer_unsupported:'Bridget a refusé cette demande. Aucun agent n’a démarré.',
+    stale_request:'La demande a changé. Actualisez le reçu avant de décider.',
+    binding_transport_unavailable:'La liaison avec Bridget est interrompue. Vérifiez le reçu sans renvoyer le message.'
+  }
+  for(const key of [status,code])if(Object.hasOwn(known,key))return known[key]
+  if(!text||/[{[]["{[]|\b[a-z]+_[a-z_]+\b|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/i.test(text))
+    return 'Bridget n’a pas confirmé cette opération. Consultez le reçu et le journal avant de poursuivre.'
+  return text
+}
+const localHost=hostname().split('.')[0]
+const axes={engine:'engine',machine:'machine_id',account:'connection_id',model:'model',effort:'effort',service:'service_tier'}
+
+// Le relevé inclut des sous-plafonds indépendants. N'afficher pour un modèle
+// que les fenêtres qui le concernent. La décision de placement reste au daemon.
+function relevantWindow(engine,model,window){
+  const key=String(window.window||'').toLowerCase()
+  const pool=String(window.pool||'').toLowerCase()
+  if(engine==='antigravity'){
+    if(key.startsWith('gemini')||pool.includes('gemini'))return /gemini/i.test(model)
+    if(key.startsWith('3p')||/claude|gpt|3p/.test(pool))return !/gemini/i.test(model)
+  }
+  if(engine==='claude'){
+    if(key.includes('fable')||key==='seven_day_overage_included'||pool==='fable')return /fable/i.test(model)
+    if(key==='seven_day_opus'||pool==='opus')return /opus/i.test(model)
+    if(key==='seven_day_sonnet'||pool==='sonnet')return /sonnet/i.test(model)
+  }
+  return true
+}
+
+const quotaTime=value=>Number.isSafeInteger(value)&&value>0&&value<=253402300799?value:null
+
+// Les deux vues lisent le même relevé. Seuls les faits numériques du quota
+// et la date renseignée du forfait doivent sortir de la lecture privée.
+export function quotaRenewal(data,sub){
+  if(!sub)return null
+  const key=sub.account_email||sub.account_id||sub.id
+  if(!key)return null
+  const matches=list(data?.arbitrage).filter(pool=>pool.engine===sub.engine)
+    .flatMap(pool=>list(pool.ranking)).filter(r=>r.account_key===key)
+  const first=matches[0]
+  const at=quotaTime(first?.renewal_at)
+  if(!at||!matches.every(row=>row.renewal_at===at&&row.subscription_cancelled===first.subscription_cancelled))return null
+  return {at,cancelled:first.subscription_cancelled===true}
+}
+
+function quotaDuration(window){
+  const key=String(window||'').toLowerCase()
+  if(/^(gemini|3p)-5h$|^five_hour$|^(primary|secondary)\/300m$/.test(key))return 18000
+  if(/^(gemini|3p)-weekly$|^seven_day(?:_\w+)?$|^(primary|secondary)\/10080m$/.test(key))return 604800
+  return 0
+}
+
+export function quotaWindows(sub,engine,model,usage){
+  const windows=list(sub?.windows).flatMap((w,i)=>{
+    const blocked=['rejected','rate_limit_reached'].includes(w.status)
+    const percent=Number.isFinite(w.remaining_percent)&&w.remaining_percent>=0&&w.remaining_percent<=100?w.remaining_percent:null
+    // Même cas de relevé invalide que dans usage_quotas::is_corrupted_unknown_allowed.
+    const passed=w.status==='reset_elapsed'
+    if(!blocked&&!passed&&(percent===null||w.window==='unknown'&&percent<=0))return []
+    const name=cut(w.label,60).trim()
+    const label=!name||/^unknown$/i.test(name)?'Période non précisée':name
+    const resets=quotaTime(w.resets_at)
+    const matches=sub.id&&w.window?list(usage?.trajectories).filter(t=>t.engine===engine&&
+      t.subscription_id===sub.id&&t.window===w.window&&quotaTime(t.resets_at)===resets&&t.remaining_percent===percent):[]
+    const track=matches.length===1?matches[0]:null
+    const rate=track?.rate_recent_pct_per_h
+    return [{i,label,percent:passed?null:percent,resets,blocked:blocked&&!passed,
+      passed,observed:quotaTime(w.observed_at??sub.observed_at),duration:quotaDuration(w.window),
+      recentRate:Number.isFinite(rate)&&rate>=0&&rate<=400?rate:null,
+      projectionAt:track?quotaTime(usage.generated_at):null}]
+  })
+  // Une fenêtre principale et une secondaire peuvent toutes deux durer sept jours.
+  for(const win of windows){
+    const peers=windows.filter(v=>v.label===win.label)
+    if(peers.length<2)continue
+    for(const [index,v] of peers.entries()){
+      const type=String(sub.windows[v.i].window||'').split('/')[0]
+      const name=type==='primary'?'principale':type==='secondary'?'secondaire':'n° '+(index+1)
+      v.label+=' · '+name
+    }
+  }
+  return model?windows.filter(w=>relevantWindow(engine,model,sub.windows[w.i])):windows
+}
+// Le classement vient du service. Le bureau n'en reproduit pas le calcul.
+// Les clés d'arbitrage peuvent être des courriels et restent ici.
+function recommended(usage,engine,model,machine,account){
+  const pool=engine==='antigravity'?(/claude|sonnet|opus|haiku|gpt|o3|o4/i.test(model)?'3p':'gemini'):
+    engine==='claude'&&/fable/i.test(model)?'fable':'default'
+  const matches=list(usage?.arbitrage).filter(r=>r.engine===engine&&r.pool===pool)
+  const d=matches[0]
+  if(matches.length!==1||d.mode!=='auto'||!d.recommended_account_key)return false
+  const winner=list(d.ranking).filter(r=>r.is_recommended)
+  const r=winner[0]
+  return winner.length===1&&r.account_key===d.recommended_account_key&&r.eligible===true&&r.enabled===true&&r.logged_in===true&&
+    list(r.connection_ids).includes(account)&&list(r.machines).includes(machine)
+}
+export function catalogue(raw,usage={}) {
+  const subscriptions=list(usage?.subscriptions)
+  const entries=list(raw.connection_catalogues)
+  const rows=list(raw.options).map(option=>{
+    const {machine_id:machine,connection_id:account,engine,model}=option
+    if(!machine||!account||!model||!engine)return null
+    const source=entries.find(x=>x.engine===engine && x.machine_id===machine && x.connection_id===account)
+    const cap=list(source?.models).find(x=>x.model===model)
+    const matching=subscriptions.filter(s=>s.engine===engine && list(s.connection_ids).includes(account) &&
+      (s.machine_id===machine || list(s.machines).includes(machine)))
+    const sub=matching.length===1?matching[0]:null
+    const observed=sub?.observed_at
+    const at=seconds()
+    const expires=observed?observed+(usage.cache_ttl_secs||300):0
+    const old=!observed||at>=expires||sub?.source_state!=='live_probe'
+    const windows=quotaWindows(sub,engine,model,usage)
+    // Valable uniquement dans cette réponse. Ne pas exposer l'identité privée
+    // ou l'adresse du titulaire pour regrouper ses connexions.
+    const quotaGroup=sub?subscriptions.indexOf(sub)+1:null
+    const activeWindows=windows.filter(w=>!w.passed)
+    const validUntil=activeWindows.reduce((expiry,w)=>w.resets?Math.min(expiry,w.resets):expiry,expires)
+    const stale=old||validUntil<=at
+    const hasCredits=!old&&engine==='codex'&&(sub?.credits_unlimited===true||
+      (Number.isFinite(Number(sub?.credits_balance))&&Number(sub.credits_balance)>0))
+    const empty=!old&&windows.some(w=>(w.blocked||w.percent===0) && (!w.resets||w.resets>at))
+    const disabled=['disabled','unavailable','sign_in_required'].includes(source?.status)||source?.auth==='reported_absent'||
+      Boolean(sub?.logged_in===false)
+    const label=cut(sub?.account_label,100)
+    return {account,model,engine,machine,here:machine===localHost,quotaGroup,usageUnavailable:usage===null,efforts:list(option.supported_efforts),defaultEffort:option.default_effort,
+      services:list(cap?.authorized_service_tiers),disabled,observed,stale,windows,
+      label:label && !label.includes('@')?label:account.replace(/^account-/,''),
+      renewal:quotaRenewal(usage,sub),observationsStale:old,ttl:usage?.cache_ttl_secs||300,
+      exhausted:empty&&!hasCredits,hasCredits,empty,
+      recommended:!!sub&&!disabled&&!stale&&recommended(usage,engine,model,machine,account),
+      fresh:source?.auth==='reported_present' && source.age_secs<=source.ttl_secs,validUntil}
+  })
+  return rows.filter(Boolean)
+}
+
+export function projectAgents(entries,roots,host,all=false) {
+  const unique=new Map()
+  for(const a of list(entries)){
+    if(!uuid(a.agent_id)||['desktop','operator'].includes(a.agent_type))continue
+    // Ne jamais choisir arbitrairement entre deux annonces contradictoires.
+    const {root,host:projectHost}=a.communication_project||{}
+    if(!root||!projectHost)continue
+    const external=!roots.includes(root)||projectHost!==host
+    unique.set(a.agent_id,unique.has(a.agent_id)?null:{
+      address:a.agent_id,name:cut(a.display_name,160)||'Agent sans nom',host:a.host,
+      type:a.agent_type,model:a.model,effort:a.effort,state:a.state,persistent:a.persistent,transport:a.transport,
+      root,projectHost,external})
+  }
+  return [...unique.values()].filter(a=>a&&(all||!a.external))
+}
+
+// Le relevé du service est global. On ne garde que les filiations prouvées
+// par une mission de ce projet ou par une adresse encore dans son répertoire.
+const dayLong=24*60*60
+export function childLinks(rows,contacts,jobs,directory) {
+  const members=new Map(directory.map(a=>[a.address,a]))
+  const known=new Set(jobs.map(j=>j.task))
+  const result=[]
+  for(const row of rows){
+    if(!uuid(row.owner)||!uuid(row.child)||!uuid(row.task_id)||row.child===row.owner)continue
+    const ended={result_available:'finished',failed:'failed',cancelled:'cancelled'}[row.state]
+    if(known.has(row.task_id)||ended&&!(row.age_secs<dayLong))continue
+    const parents=row.parent_task_id?jobs.filter(j=>j.task===row.parent_task_id&&j.child===row.owner):[]
+    const parent=parents.map(j=>j.owner)
+    const linked=members.has(row.owner)?contacts.filter(a=>a.address===row.owner).map(c=>c.id):[]
+    const candidates=[...new Set(parent.length?parent:linked)]
+    if(candidates.length!==1)continue
+    const member=members.get(row.child)
+    const phase=ended||({queued:'accepted',starting:'accepted',running:'working',working:'working',
+      waiting_for_children:'working',suspended:'paused',quota_wait:'paused'})[row.state]||'unknown'
+    result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,phase,ended:!!ended,name:member?.name||'Mission de l’agent',
+      machine:member?.host,model:member?.model,age:row.age_secs,deadline:row.deadline_in_secs})
+    known.add(row.task_id)
+  }
+  return result
+}
+
+export function missionArgs({root,text,head,key,lifetime},options,models,policy={}) {
+  const access=options.access||'read'
+  requireThat(access==='read'||(access==='edit'&&!policy.readOnly),'Ce niveau d’accès n’est pas autorisé pour le projet.')
+  const filters=Object.keys(axes).filter(k=>options[k])
+  const candidates=models.filter(m=>!m.disabled && filters.every(k=>k==='effort'?m.efforts.includes(options.effort):
+    k==='service'?m.services.includes(options.service):m[k]===options[k]))
+  requireThat(!filters.length||candidates.length,'Aucune combinaison disponible pour cette machine, ce compte et ce modèle.')
+  requireThat(!options.account||candidates.some(m=>!m.exhausted),'Quota épuisé sur le compte choisi. Laissez Bridget choisir ou attendez le renouvellement.')
+  // Comme un agent ouvert dans le projet : même dossier, donc même poste. Ailleurs,
+  // ou pour une copie demandée, le travail se fait dans un dossier Git isolé.
+  const here=access==='edit'&&!options.machine&&options.workspace!=='worktree'&&candidates.some(m=>m.machine===localHost)
+  if(here)options={...options,machine:localHost,reason:String(options.reason||'').trim().length>=12?options.reason:'Travail dans le dossier de cette conversation.'}
+  const strategy=options.workspace||(head&&access==='edit'&&!here?'worktree':'shared')
+  requireThat(['shared','worktree'].includes(strategy) && (strategy==='shared'||head),'Un dossier de travail isolé exige un dépôt Git avec un commit.')
+  const args={request_id:key,task:text,cwd:root,posture:access==='edit'?'development':'discovery',
+    workspace:{strategy},quota_fallback_authorized:false,
+    resume_on_limit:options.resume??lifetime==='persistent',reply_timeout:3600}
+  if(head)args.expected_base_commit=head
+  if(lifetime==='persistent')args.keep_alive_secs=1800
+  for(const k of Object.keys(axes).filter(k=>options[k]))args[axes[k]]=options[k]
+  if(options.machine||options.model){
+    const reason=String(options.reason||'').trim()
+    if(options.machine)requireThat(reason.length>=12,'Précisez la raison du choix de machine en au moins douze caractères.')
+    if(reason) {
+      requireThat(reason.length>=12 && reason.length<=240,'La justification doit tenir entre 12 et 240 caractères.')
+      args.pin={reason,strict:true}
+      if(options.machine)args.pin.machine_id=options.machine
+      if(options.model)args.pin.model=options.model
+    }
+  }
+  requireThat(Buffer.byteLength(text,'utf8')<=65536,'La demande dépasse 64 Kio. Retirez une pièce ou réduisez le contexte.')
+  return args
+}
+
+// L'absence de référence de message est volontairement traitée comme une absence de preuve.
+export function publicEvents(entries,ref) {
+  if(!ref)return []
+  const events=[]
+  for(const entry of list(entries)){
+    if(entry.message_id!==ref)continue
+    const p=entry.payload||{}
+    const date=typeof entry.ts==='number'?(entry.ts>1e12?entry.ts:entry.ts*1000):Date.parse(entry.ts)
+    const time=Number.isFinite(date)?date:undefined
+    const kind=entry.event==='update'?p.kind:entry.event
+    let type,text,output,input
+    const raw=value=>typeof value==='string'?value:''
+    if(['text','commentary','progress','assistant_message'].includes(kind)) {
+      type='note';text=raw(p.content??p.text)
+    }else if(['tool','tool_call','tool_result','command','command_execution'].includes(kind)){
+      type='tool';text=raw(p.text||p.title||p.command||p.name||p.tool_type||p.content||'Outil')
+      input=raw(p.input??p.command)
+      output=raw(p.output??p.result??p.output_tail??p.description)
+    }else if(['file','file_change','file_edit','artifact'].includes(kind)){
+      type='file';text=raw(p.text||p.path||p.title||p.content)
+      output=raw(p.diff??p.output)
+    }else if(kind==='refusal'&&p.text){
+      type='note';text='Action refusée · '+raw(p.text)
+    }else continue
+    if(!text)continue
+    const last=events.at(-1)
+    if(type==='note'&&kind==='text'&&last?.kind==='text'){
+      last.text+=text
+    }else events.push({type,kind,text,input,output,seq:entry.seq,time,failed:p.state==='failed'||['failed','declined'].includes(p.status),
+      partial:!!(p.output_omitted||p.details_truncated||p.output_tail&&!p.output)})
+  }
+  return events
+}
+
+export function taskProgress(v) {
+  const pending=list(v.pending_requests)
+  const state=v.status||v.work_state
+  let phase='accepted'
+  const waiting=v.work_state==='waiting_for_children'
+  const incomplete=state==='result_available'&&!v.result&&(v.summary_truncated||v.result_bytes>0&&!v.summary)
+  if(waiting||incomplete)phase='working'
+  else if(['result_available','completed','succeeded'].includes(state))phase='finished'
+  else if(['refused','rejected'].includes(state))phase='refused'
+  else if(['failed','failure','expired','error','timeout','timed_out'].includes(state))phase='failed'
+  else if(['cancelled','canceled'].includes(state))phase='cancelled'
+  else if(pending.length)phase='decision'
+  else if(v.quota_wait||v.suspended||['suspended','quota_wait','paused'].includes(state))phase='paused'
+  else if(['working','running','started','in_progress'].includes(state))phase='working'
+  else if(!v.task_id&&['outcome_unknown','in_flight'].includes(state))phase='unknown'
+  const f=v.factual_summary||{}
+  const details={pending,human:[],attentionWarning:'',recent:list(v.recent_requests).slice(0,10),round:v.round,available:v.continuable===true,engine:f.agent_type||v.agent_type,
+    model:f.model||v.model,effort:f.effort||v.effort,machine:f.machine_id||v.machine_id,
+    receipt:state,summary:cut(v.summary,1200),reason:cut(v.error?.message||v.error||v.detail?.message||v.detail||v.reason||v.message,1600),
+    quota:cut(v.quota_wait?.message||v.quota_wait?.reason,450),quotaWait:Boolean(v.quota_wait),resumesAt:Number(v.quota_wait?.resumes_at)||0,fallback:f.fallback?.used===true,
+    lines:list(f.lines).map(l=>cut(l,400)),duration:f.duration_secs}
+  if(v.error_message||details.reason)details.reason=bridgeProblem(v.error_message||details.reason,v.error?.code)
+  if(v.quota_switch_report?.kind)details.switched=v.quota_switch_report.kind
+  details.waiting=waiting
+  if(typeof v.session_resumed==='boolean')details.resumed=v.session_resumed
+  if(phase==='failed'&&/^resume_session_missing\b/.test(String(v.error?.code||v.error||'')))details.lostMemory=true
+  if(waiting)details.reason='Bridget vérifie encore les sous-agents ou le dossier de travail.'
+  if(incomplete)details.reason='Le reçu est disponible. La réponse intégrale reste à récupérer.'
+  const body=phase==='finished'?(typeof v.result==='string'?v.result:typeof v.result?.text==='string'?v.result.text:cut(v.summary,260000)):undefined
+  return {phase,task:v.task_id,remoteId:v.message_id,child:v.child_agent_id,details,body,meta:{partial:!v.result&&Boolean(v.summary_truncated)}}
+}
+
+export function respondArgs(job,id,decision,answer){
+  const request=list(job.details.pending).find(x=>x.request_id===id)
+  requireThat(request && request.verdict==='parent','Cette demande nécessite une décision humaine dans son canal d’origine.')
+  const choices=request.offered||request.decisions||request.offered_decisions
+  requireThat(choices?list(choices).includes(decision):decision==='decline','Cette décision n’est plus proposée.')
+  const args={task_id:job.task,request_id:id,decision}
+  if(decision==='accept' && answer)args.answer=answer
+  return args
+}
+
+// L’exception d’une liaison fermée peut être partagée avec d’autres appels
+// déjà écrits. Marquer une copie, uniquement avant la remise à stdin.
+const notWritten=error=>Object.assign(Error(error.message,{cause:error}),{notWritten:true})
+class Link {
+  constructor(binary,project,store,onIncoming,onDeferred,env) {
+    this.project=project
+    this.waiters=new Map()
+    this.id=0
+    this.closed=false
+    const saved=store.pref('owner:'+project.identity,null)
+    this.ready=new Promise((resolve,reject)=>{
+      const child=this.child=spawn(binary,[],{cwd:project.root,env,stdio:'pipe'})
+      const startup=setTimeout(()=>{reject(Error('Bridget ne répond pas. Vérifiez la liaison.'));this.close()},18000)
+      let diagnostic='',reported=false
+      const closed=()=>{
+        clearTimeout(startup)
+        const err=Error(diagnostic||'Liaison Bridget fermée. Vérifiez le reçu sans renvoyer la demande.')
+        this.closed=true
+        reject(err)
+        for(const caller of this.waiters.values())caller.reject(err)
+        this.waiters.clear()
+      }
+      child.stderr.setEncoding('utf8')
+      child.stderr.on('data',s=>{diagnostic=(diagnostic+s).slice(-600).trim()})
+      child.once('error',closed)
+      child.once('close',closed)
+      child.stdin.on('error',closed)
+      child.stderr.on('error',closed)
+      const frames=createInterface({input:child.stdout})
+      frames.on('error',()=>{frames.close();this.close();closed()})
+      frames.on('line',line=>{
+        try{
+          const frame=JSON.parse(line)
+          if(frame.ready) {
+            requireThat(uuid(frame.ready)&&(!saved||saved===frame.ready),'Identité inattendue. Vérifiez le profil du projet.')
+            clearTimeout(startup)
+            this.address=frame.ready
+            store.setPref('owner:'+project.identity,this.address)
+            resolve(this.address)
+          }else if(frame.incoming) {
+            const id=frame.incoming.id
+            requireThat(typeof id==='string'&&id.length>0,'Réception sans référence.')
+            try{onIncoming(project,frame.incoming)}
+            catch{
+              // Garder le retour dans la boîte native. Le reste de la page
+              // peut avancer sans jamais acquitter ce qui n’a pas été écrit.
+              this.write({id:0,action:'deferred',args:{id}})
+              if(!reported){reported=true;onDeferred()}
+              return
+            }
+            this.write({id:0,action:'consumed',args:{id}})
+          }else{
+            const cb=this.waiters.get(frame.id)
+            if(!cb)return
+            this.waiters.delete(frame.id)
+            if(frame.error){
+              const refusal=frame.code==='native_delegation_refused'?cut(frame.error,140).trim().split(/[ :{]/,1)[0]:undefined
+              cb.reject(Object.assign(Error(bridgeProblem(frame.error,frame.code)),{code:frame.code,refusal}))
+            }else cb.resolve(frame.data)
+          }
+        }catch(e){diagnostic=e.message;this.close()}
+      })
+      child.stdin.write((saved?'!':'')+project.identity+'\n')
+    })
+  }
+  write(req){
+    requireThat(!this.closed && this.child.stdin.writable,'Session Bridget interrompue.')
+    this.child.stdin.write(JSON.stringify(req)+'\n')
+  }
+  async call(action,args) {
+    try{await this.ready}catch(e){throw notWritten(e)}
+    const id=++this.id
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{
+        this.waiters.delete(id)
+        reject(Error('Délai de réponse dépassé. La demande peut avoir été admise. Vérifiez son reçu.'))
+      },65000)
+      this.waiters.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)}})
+      try{this.write({action,id,args})}catch(e){this.waiters.get(id)?.reject(notWritten(e));this.waiters.delete(id)}
+    })
+  }
+  close(){
+    if(!this.closed)this.child.stdin.end()
+    this.closed=true
+  }
+}
+
+export function enabled(store,p,kind) {
+  return (p.settings[kind]??store.pref('prefs')[kind]??false)===true
+}
+
+export class Bridge {
+  constructor({store,binary,cli,emit,env=environment()}) {
+    this.store=store;this.binary=binary;this.cli=cli;this.emit=emit;this.env=env;this.links=new Map()
+    this.activeRoots=new Map()
+    this.opening=new Map()
+    this.cache=new Map()
+  }
+  assert(p) {
+    requireThat(enabled(this.store,this.store.must('projects',p.id),'bridget'),'Activez Bridget pour ce projet dans les paramètres.')
+    requireThat(uuid(p.identity),'Identité de projet absente. Rétablissez le profil.')
+  }
+  async read(p,args,timeout=24000) {
+    this.assert(p)
+    const data=await readService('Bridget',sourceLabels[args[0]]||'les données du projet',()=>
+      run(this.cli||program('bridget'),args,{cwd:p.root,structured:true,env:this.env,timeout,maxBuffer:12*1024*1024}))
+    this.assert(p)
+    return data
+  }
+  async catalogue(p,force=false) {
+    this.assert(p)
+    const saved=this.cache.get(p.id)
+    if(!force && saved && Date.now()<saved.until)return saved.data
+    const data=Promise.all([this.read(p,['delegate','--catalogue','--observed','--json']),
+      this.read(p,['usage','--json']).catch(()=>null)]).then(([models,usage])=>{
+        this.assert(p)
+        return catalogue(models,usage)
+      })
+    const entry={data,until:Date.now()+45000}
+    this.cache.set(p.id,entry)
+    try {
+      const rows=await data
+      for(const row of rows)if(!row.stale&&row.validUntil)entry.until=Math.min(entry.until,row.validUntil*1000)
+      return rows
+    }
+    catch(e){
+      if(this.cache.get(p.id)===entry)this.cache.delete(p.id)
+      throw e
+    }
+  }
+  // maxAge évite une relecture au moment d'écrire. Le service vérifie de toute
+  // façon le destinataire à la réception du message.
+  async directory(p,all=false,maxAge=0) {
+    const saved=this.roster
+    const rows=maxAge&&saved&&Date.now()-saved.time<maxAge?saved.rows:await this.read(p,['agents','--global','--json'])
+    if(rows!==saved?.rows)this.roster={rows,time:Date.now()}
+    const roots=[p.root,p.common,p.common?.replace(/\/\.git$/,'')].filter(Boolean)
+    return projectAgents(rows,roots,localHost,all)
+  }
+  async rights(p){
+    this.assert(p)
+    let v=await this.call(p,'bridget_capabilities',{compact:false})
+    this.assert(p)
+    // L'accès complet suit l'annonce du projet d'environ une seconde. Une liaison
+    // toute neuve ne prouve donc pas encore son absence.
+    const opened=this.links.get(p.identity)?.opened
+    while(opened&&v?.operator_grant==='none'&&Date.now()-opened<(this.store.pref('launch',null)?8000:3000)){
+      await new Promise(done=>setTimeout(done,400))
+      v=await this.call(p,'bridget_capabilities',{compact:false})
+      this.assert(p)
+    }
+    const last=this.store.pref('rights:'+p.identity,null)
+    const scope=['same_project','project','root'].includes(v?.cwd_scope)?v.cwd_scope:'none'
+    const full=v?.operator_grant==='full'
+    // Une lecture incomplète ne retire pas l'accord connu.
+    if(full||v?.operator_grant==='none')this.onAccess?.(full)
+    const editors=list(v?.providers).filter(r=>r.development===true&&r.can_run!==false).map(r=>r.agent_type).filter(Boolean)
+    const mandate=({discovery:'read',development:'edit',full:'edit'})[v?.operator_grant]||null
+    const resumable=v?.features?.resume_task_id===true
+    if(this.store.pref('reprise',false)!==resumable)this.store.setPref('reprise',resumable)
+    return {full,scope,mandate,resumable,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
+      record:last?.record||null,pending:Boolean(last&&['preparing','unknown'].includes(last.stage))}
+  }
+  // Adresse Bridget d'un profil : fixe pour un contact, celle de sa dernière mission sinon.
+  addressOf(agent){
+    return agent.address||this.store.one(`SELECT j.child FROM jobs j JOIN threads t ON t.id=j.thread
+      WHERE t.agent=? AND j.kind='mission' AND j.child IS NOT NULL ORDER BY j.started DESC,j.rowid DESC LIMIT 1`,agent.id)?.child||null
+  }
+  // Rôles donnés par l'utilisateur, tous projets confondus. null : ce service ne connaît pas encore ce rôle.
+  async advisors(p){
+    let rows
+    try{rows=list((await this.read(p,['advisor','list','--json']))?.advisors)}
+    catch{return null}
+    const scopes=new Map(rows.filter(r=>uuid(r.agent_id)&&['project','all'].includes(r.scope)).map(r=>[r.agent_id,r.scope]))
+    return Object.fromEntries(this.store.all('SELECT id,address FROM agents')
+      .map(a=>[a.id,scopes.get(this.addressOf(a))]).filter(([,scope])=>scope))
+  }
+  // Lecture seule : un poste chargé répond souvent au deuxième essai.
+  async patientRights(p){
+    for(let tries=0;;tries++){
+      try{return await this.rights(p)}
+      catch(error){
+        if(!passing.has(error.refusal||error.code))throw error
+        // Rien n'est encore parti : ce conseil ne vaut pas après un envoi.
+        if(tries>=3)throw Error(busyStation,{cause:error})
+        await new Promise(done=>setTimeout(done,this.pause??1500*(tries+1)))
+      }
+    }
+  }
+  async authorize(p,options){
+    const rights=await this.patientRights(p)
+    if(rights.full)return rights
+    requireThat(!rights.pending,'Une autorisation reste à vérifier. Consultez le reçu. Le brouillon est conservé.')
+    requireThat(rights.scope!=='none','Bridget Desktop n’a pas encore le droit de lancer des agents sur ce poste. Donnez-lui l’accès complet une seule fois, dans Paramètres › Exécution. Votre texte est conservé.')
+    requireThat(rights.scope==='project'&&rights.root===p.root&&['read','edit'].includes(rights.mandate),
+      'Le bureau n’a pas de mandat pour ce dossier. Vérifiez Autorisations du bureau dans le répertoire Bridget. Le brouillon est conservé. Vous pouvez écrire aux agents rattachés.')
+    if(options.access==='edit')requireThat(rights.mandate==='edit','Ce mandat autorise la lecture seule. Choisissez Lecture ou vérifiez les autorisations du bureau.')
+    return rights
+  }
+  async subagents(p){
+    this.assert(p)
+    const contacts=this.store.all("SELECT id,address FROM agents WHERE project=? AND kind='contact'",p.id)
+    const jobs=this.store.all(`SELECT DISTINCT j.task,j.child,
+      CASE j.kind WHEN 'delegate' THEN substr(json_extract(j.payload,'$.question'),1,120) END AS 'by',
+      CASE j.kind WHEN 'mission' THEN json_extract(j.payload,'$.target') ELSE t.agent END AS owner
+      FROM jobs j JOIN threads t ON t.id=j.thread WHERE j.project=? AND j.task IS NOT NULL AND j.child IS NOT NULL
+      AND (j.phase NOT IN ('cancelled','failed','refused','finished') OR j.ended>?)`,p.id,Date.now()-dayLong*1000)
+    if(!contacts.length&&!jobs.length)return []
+    // Les travaux actifs d'abord : une rafale de missions closes ne les cache pas.
+    const [page,recent,roster]=await Promise.all([this.read(p,['task','list','--state','active','--limit','100','--json']),
+      this.read(p,['task','list','--state','all','--limit','100','--json']).catch(()=>({})),this.directory(p)])
+    this.assert(p)
+    return childLinks([...list(page.items),...list(recent.items)],contacts,jobs,roster)
+  }
+  async attention(p,task){
+    this.assert(p)
+    requireThat(uuid(task),'Référence de mission absente.')
+    const result=await readService('Bridget','les décisions',()=>
+      run(this.binary,['--attention',task],{cwd:p.root,structured:true,env:this.env}))
+    this.assert(p)
+    requireThat(Array.isArray(result?.items),'Boîte de décisions indisponible.')
+    const rows=result.items.flatMap(row=>{
+      try {
+        const c=JSON.parse(row.context)
+        return [{id:row.id,request:c.request_id,options:list(row.options),facts:c.facts,explanation:cut(c.model_text?.quoted_untrusted,1024)}]
+      }catch{return []}
+    })
+    return {rows,truncated:result.truncated===true}
+  }
+  async spawn(p,{type,persistent,name,groupId,mandate,pilot}){
+    this.assert(p)
+    const known=await this.read(p,['agents','--global','--json'])
+    requireThat(typeof type==='string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(type)
+      && known.some(a=>a.agent_type===type && ['codex_app_server','claude_stream_json','acp'].includes(a.transport) &&
+        a.host===localHost),'Choisissez un type géré observé sur ce Mac.')
+    if(groupId)requireThat(this.store.must('groups_local',groupId).project===p.id,'Groupe incorrect.')
+    const pendingKey='spawn:'+p.id+':'+name
+    const old=this.store.pref(pendingKey,null)
+    if(old) {
+      const match=known.find(a=>a.agent_id===old.address)
+      requireThat(match && [p.root,p.common].includes(match.communication_project?.root),'Lancement déjà demandé. Vérifiez le répertoire avant de poursuivre.')
+      const linked=this.store.agent(p.id,{name,groupId,mandate,pilot,kind:'contact',address:old.address,lifetime:old.lifetime})
+      this.store.setPref(pendingKey,null)
+      return linked
+    }
+    const order={id:crypto.randomUUID(),address:crypto.randomUUID(),lifetime:persistent?'persistent':'temporary'}
+    this.store.setPref(pendingKey,order)
+    await run(this.cli||program('bridget'),['spawn',type,persistent?'--persistent':'--no-persistent','--agent-id',order.address,
+      '--cwd',p.root,'--posture','discovery','--command-id',order.id],{cwd:p.root,env:this.env,timeout:85000})
+    const profile=this.store.agent(p.id,{name,groupId,mandate,pilot,kind:'contact',address:order.address,lifetime:order.lifetime})
+    this.store.setPref(pendingKey,null)
+    return profile
+  }
+  async types(p){
+    const rows=await this.read(p,['agents','--global','--json'])
+    return [...new Set(list(rows).filter(a=>a.host===localHost &&
+      ['codex_app_server','claude_stream_json','acp'].includes(a.transport)).map(a=>a.agent_type))]
+  }
+  async questions(p,agent,{unresolved=false}={}){
+    requireThat(uuid(agent),'Cible de la question inconnue.')
+    const result=await this.read(p,['questions','list',agent])
+    requireThat(Array.isArray(result?.items)&&(!result.status||result.status==='ok')&&(!unresolved||
+      (result.status==='ok'&&!result.has_more&&!result.next_cursor&&result.items.every(row=>row?.owner===agent))),
+      'Bridget n’a pas confirmé la liste des questions de cet agent. Actualisez le fil.')
+    return unresolved?result.items:result.items.filter(row=>row.owner===agent&&row.state==='pending')
+  }
+  async cursor(p,address){
+    const value=await this.read(p,['journal',address,'--tail','1'],2000)
+    const next=value.through_seq!=null?value.through_seq+1:value.next_seq
+    return value.agent===address&&Number.isSafeInteger(next)&&next>0?next:null
+  }
+  async journal(p,address,ref,from) {
+    requireThat(uuid(address)&&ref,'Agent ou reçu du journal absent.')
+    const args=from?['--from-seq',String(from)]:['--tail','200']
+    const result=await this.read(p,['journal',address,...args])
+    requireThat(result.agent===address&&Array.isArray(result.entries),'La source du journal ne correspond pas à cet agent.')
+    const next=result.next_seq??((result.through_seq??result.last_seq??0)+1)
+    requireThat(Number.isSafeInteger(next)&&next>0,'Impossible de déterminer la suite du journal.')
+    const notices=list(result.notices)
+    const limited=notices.length>0&&notices.every(n=>String(n).startsWith('excerpt_limit:'))
+    const more=limited&&result.entries.length>0&&next>(from||0)
+    const skipped=!from&&(result.first_seq||result.entries[0]?.seq)>1
+    return {events:publicEvents(result.entries,ref),next:Math.max(from||1,next),more,
+      partial:skipped||(!more&&(result.complete===false||notices.length>0))}
+  }
+  incoming(p,m) {
+    requireThat(m&&typeof m.id==='string' && typeof m.body==='string','Retour de Bridget invalide.')
+    const ref=m.in_reply_to
+    const notification=/^native-result-([0-9a-f-]{36})(?:-r(\d+))?$/i.exec(m.id)
+    const task=notification?.[1]
+    let project=p.id
+    const hits=this.store.all(`SELECT j.project,j.thread,j.key,j.task,j.child,j.phase,json_extract(j.details,'$.round') AS round FROM jobs j JOIN projects p ON j.project=p.id
+      WHERE p.identity=? AND (j.remoteId=? OR j.key=? OR (j.task=? AND
+        (json_extract(j.details,'$.round') IS NULL OR json_extract(j.details,'$.round')=?)))
+      ORDER BY j.started DESC,j.rowid DESC LIMIT 2`,
+      p.identity,ref??null,ref??null,task??null,Number(notification?.[2]||1))
+    if(hits.length && (hits.length===1||hits[0].thread===hits[1].thread))project=hits[0].project
+    const matches=hits.filter(j=>j.task===task&&j.child===m.from)
+    if(task && matches.length===1){
+      // La notification est parfois abrégée. Seule la relecture du résultat ferme une mission.
+      this.emit({type:'refresh-job',key:matches[0].key})
+      return
+    }
+    const thread=this.store.receive(project,{id:m.id,text:m.body,replyTo:ref,from:m.from,name:m.from_display_name,
+      notice:Boolean(m.thread_notice||task)})
+    const hit=hits.length===1&&hits[0].thread===thread?hits[0]:null
+    const key=hit&&hit.phase!=='finished'&&this.store.job(hit.key)?.phase==='finished'?hit.key:undefined
+    this.emit({type:'incoming',project,thread,key})
+  }
+  async session(p) {
+    this.assert(p)
+    const active=this.activeRoots.get(p.identity)
+    const pending=this.opening.get(p.identity)
+    requireThat((!active||active.root===p.root)&&(!pending||pending.root===p.root),
+      'Une opération est en cours dans un autre dossier du dépôt. Attendez son reçu.')
+    if(pending)return pending.promise
+    const promise=this.open(p)
+    this.opening.set(p.identity,{root:p.root,promise})
+    try{return await promise}finally{this.opening.delete(p.identity)}
+  }
+  async open(p) {
+    let link=this.links.get(p.identity)
+    if(link && !link.closed && link.project.root!==p.root) {
+      requireThat(!link.waiters.size,'Une opération est en cours dans un autre dossier du dépôt. Attendez son reçu.')
+      const child=link.child
+      const ended=new Promise(resolve=>child.once('close',resolve))
+      link.close()
+      await ended
+      this.assert(p)
+      link=null
+    }
+    if(!link||link.closed){
+      link=new Link(this.binary,p,this.store,(project,m)=>this.incoming(project,m),()=>{
+        this.emit({type:'issue',message:'Un retour est conservé par Bridget mais n’a pas pu être classé. Rouvrez le bureau pour le relire. Les autres réponses restent accessibles.'})
+      },this.env)
+      this.links.set(p.identity,link)
+    }
+    await link.ready
+    link.opened??=Date.now()
+    this.assert(p)
+    return link
+  }
+  async call(p,action,args={}){
+    const lease=this.activeRoots.get(p.identity)||{root:p.root,count:0}
+    if(lease.root!==p.root)throw notWritten(Error('Une opération est en cours dans un autre dossier du dépôt. Attendez son reçu.'))
+    lease.count++
+    this.activeRoots.set(p.identity,lease)
+    try{
+      let link
+      try{link=await this.session(p)}catch(e){throw notWritten(e)}
+      return await link.call(action,args)
+    }finally{
+      if(!--lease.count)this.activeRoots.delete(p.identity)
+    }
+  }
+  disconnect(p) {
+    this.cache.delete(p.id)
+    const link=this.links.get(p.identity)
+    if(link?.project.id===p.id){link.close();this.links.delete(p.identity)}
+  }
+  close(){
+    for(const link of this.links.values())link.close()
+    this.links.clear()
+  }
+}

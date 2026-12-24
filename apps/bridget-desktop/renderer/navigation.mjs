@@ -1,0 +1,1033 @@
+import { attentionJobs } from './worklist.mjs'
+import { $, all, api, state as s, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
+  popup,dismiss, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
+import { fit,saveView } from './layout.mjs'
+import { browser,stations,current as stationNow,remote } from './client.mjs'
+import { moving,canTransfer,transferText } from './transfer.mjs'
+import { mark } from './mark.mjs'
+import { repoBadge,labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
+
+const nav=()=>$('.as-nav-stack')
+// Un rafraîchissement entre l’appui et le relâchement annulerait le clic
+// en remplaçant le bouton. Conserver chaque zone tant qu’elle reste identique.
+const rendered=new WeakMap()
+function draw(host,html){
+  if(rendered.get(host)===html)return false
+  host.innerHTML=html
+  rendered.set(host,html)
+  return true
+}
+let navViewPref=null // 'labels' | 'projects' | null (auto)
+let onlyPinned=false
+let quickOpen=true
+let ungroupedOpen=null // null = auto (replié dès qu'au moins un agent est classé)
+const selectedIds=new Set()
+const selectedFrom=new Map()
+let selectionAnchor=null
+
+const hasLabels=()=>Array.isArray(s.labels)&&s.labels.length>0
+const activeNavMode=()=>navViewPref||(hasLabels()?'labels':'projects')
+const agentLabelLinks=agentId=>(s.agentLabels||[]).filter(x=>x.agent===agentId)
+const agents=p=>s.agents.filter(a=>a.project===p.id)
+const labels={local:'Modèle sur ce Mac',auto:'Exécution par Bridget',contact:'Agent du répertoire Bridget'}
+const contextButton=(type,id,name,extra='')=>button('context','ChevronDown','','Actions de '+name+'. Également par clic droit.','ctx',type+':'+id+(extra?':'+extra:''))
+const rightMenu=(type,id,extra='')=>' data-context="'+type+':'+esc(id)+(extra?':'+esc(extra):'')+'"'
+const path=g=>g?(g.parent?path(group(g.parent))+' / ':'')+g.name:''
+const groups=(p,exclude)=>[['','À la racine du projet'],...s.groups.filter(g=>g.project===p.id&&g.id!==exclude).map(g=>[g.id,path(g)])]
+const labelOptions=(exclude=null)=>{
+  const blocked=exclude?descendantsOf(s.labels,exclude):new Set()
+  return [['','À la racine'],...s.labels.filter(l=>!blocked.has(l.id))
+    .sort((a,b)=>labelPath(s.labels,a.id).localeCompare(labelPath(s.labels,b.id),'fr'))
+    .map(l=>[l.id,labelPath(s.labels,l.id)])]
+}
+function status(j){
+  return '<span class="status '+esc(j.phase)+'">'+esc(statusNames[j.phase])+'</span>'
+}
+function badgeOf(a){
+  const p=project(a.project)
+  const {badge,tone}=repoBadge(p)
+  return '<span class="repoBadge tone-'+esc(tone)+'" aria-hidden="true" data-tip="Répertoire : '+esc(p?.name||'')+'">'+esc(badge)+'</span>'
+}
+function person(a,short=false,opts={}){
+  const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false,branches=!short}=opts
+  const current=s.f?.agent===a.id
+  const isMulti=selectedIds.size>=2&&selectedIds.has(a.id)
+  const links=agentLabelLinks(a.id)
+  const lblNames=links.map(x=>labelPath(s.labels,x.label)).filter(Boolean)
+  const hint=[a.name,labels[a.kind],project(a.project)?.name,lblNames.length?lblNames.join(', '):path(group(a.groupId)),a.pilot?'Pilote du groupe':''].filter(Boolean).join(' · ')
+  const jobs=s.jobs.filter(j=>j.owner===a.id)
+  const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
+  const tasks=jobs.filter(j=>j.kind==='delegate').concat(observed.filter(r=>!r.ended),
+    (s.recent||[]).filter(j=>j.owner===a.id),observed.filter(r=>r.ended))
+  const active=jobs.find(j=>j.phase==='decision')||jobs.find(j=>j.kind!=='delegate')
+  const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':active?status(active):a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',14)+'</i>':''
+  const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
+  const role=advisorScope(a)
+  const flags=multiDot+(role?'<span class="advisor" role="img" aria-label="'+esc(advisorTips[role])+'" data-tip="'+esc(advisorTips[role])+'">'+icon('ShieldCheck',13)+'</span>':'')+(a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
+    (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
+  const dndAttrs=!s.offline&&useBadge?' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
+  const rowCls='aRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
+  let result='<div class="'+rowCls+'"'+rightMenu('agent',a.id,parentLabel||'')+dndAttrs+'>'+
+    '<button class="person" data-act="agent" data-id="'+a.id+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
+    ' data-tip="'+esc(hint)+'. Ouvrir le dernier fil pour écrire. Clic droit pour les libellés et réglages.">'+
+    (isMulti?'<span class="multiCheck" aria-hidden="true">✓</span>':'')+
+    (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':useBadge?badgeOf(a):avatar(a))+'<span class="nm">'+esc(a.name)+'</span>'+flags+badge+'</button>'+contextButton('agent',a.id,a.name,parentLabel||'')+'</div>'
+  if(!short&&tasks.length){
+    const open=!(s.view.folded||[]).includes(a.id)
+    result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
+      '" data-tip="Missions déléguées dans les conversations de cet agent. Ouvrir une ligne permet de lire son reçu et d’intervenir."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>!done(j)).length||'')+'</button></div>'+
+      (open?'<div class="branch">'+tasks.map(j=>{
+        const link=j.key?button('job','',j.question||'Mission','Voir la demande et son état dans le fil d’origine. '+j.question,'person',j.key):
+          button('subagent','',j.name,'Mission confiée par '+(j.by||a.name)+', annoncée par Bridget. Voir son état et les moyens de joindre le sous-agent.','person',j.id)
+        return '<div class="aRow'+(done(j)?' ended':'')+'">'+link.replace('</button>',status(j)+'</button>')+'</div>'
+      }).join('')+'</div>':'')+'</div>'
+  }
+  if(branches)result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
+  return result
+}
+// Une branche suit son agent d'origine. Sans lui, ou avec le seul filtre des
+// épinglés, elle reprend sa place ordinaire et ne disparaît jamais.
+const nested=a=>!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project&&!shelved(agent(a.parent))
+// Une conversation ouverte ici quitte la colonne une fois archivée. Elle reste
+// dans Conversations, avec le filtre Archives, et revient si on la rouvre.
+const shelved=a=>!!a.relation&&!a.latest
+const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b))
+const topAgents=()=>s.agents.filter(a=>!nested(a))
+function matchesPin(a){return !shelved(a)&&(!onlyPinned||a.favorite)}
+function labelBranch(lbl,depth=0){
+  const items=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},lbl.id)
+  const subIds=descendantsOf(s.labels,lbl.id)
+  const allAgents=s.agents.filter(a=>agentLabelLinks(a.id).some(x=>subIds.has(x.label))&&matchesPin(a))
+  const total=allAgents.length
+  if(onlyPinned&&!total)return ''
+  const open=remote()?(s.view.expanded?.['lbl:'+lbl.id]??!lbl.collapsed):!lbl.collapsed
+  const hasActive=allAgents.some(a=>s.jobs.some(j=>j.owner===a.id&&j.kind!=='delegate'))
+  const childrenHtml=open?items.map(entry=>{
+    if(entry.kind==='agent'){
+      if(!matchesPin(entry.item))return ''
+      return '<div class="treeNode">'+person(entry.item,false,{parentLabel:lbl.id,useBadge:true})+'</div>'
+    }
+    const sub=labelBranch(entry.item,depth+1)
+    return sub?'<div class="treeNode">'+sub+'</div>':''
+  }).join(''):''
+  const dndAttrs=!s.offline?' data-dnd-label="'+esc(lbl.id)+'" data-parent-label="'+esc(lbl.parent||'')+'" data-open="'+(open?'1':'0')+'"':''
+  const tip=(open?'Replier ':'Déplier ')+labelPath(s.labels,lbl.id)+'. Glisser-déposer pour réordonner ou imbriquer.'
+  return '<div class="folder team'+(depth===0?' rootLabel':'')+'"><div class="gRow"'+rightMenu('label',lbl.id)+dndAttrs+'>'+
+    '<button class="fold" aria-expanded="'+open+'" data-act="foldLabel" data-id="'+lbl.id+'" data-tip="'+esc(tip)+'">'+
+    '<i class="arrow"></i>'+icon(open?'FolderOpen':'Folder',14)+'<span class="nm">'+esc(lbl.name)+'</span></button>'+
+    (hasActive&&!open?'<span class="folderWork" aria-hidden="true"></span>':'')+
+    (total>0?'<span class="folderCount">'+total+'</span>':'')+
+    (!s.offline?button('newLabel','Plus','','Créer un sous-dossier dans '+lbl.name+'.','ctx plusSmall',lbl.id):'')+
+    '</div>'+
+    (open&&childrenHtml?'<div class="treeBranch'+(depth>=3?' deep':'')+'">'+childrenHtml+'</div>':'')+'</div>'
+}
+function branch(p,g=null){
+  const node=g||p
+  const type=g?'group':'project'
+  const open=remote()?(s.view.expanded?.[node.id]??!node.collapsed):!node.collapsed
+  const name=g?path(g):p.name+' · '+p.root
+  const children=s.groups.filter(v=>v.project===p.id&&v.parent===(g?.id||null))
+  const profiles=agents(p).filter(a=>!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
+  if(onlyPinned&&!profiles.length&&!children.some(v=>branch(p,v)))return ''
+  const childrenHtml=open?profiles.map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels()})+'</div>').join('')+
+    children.map(v=>{const h=branch(p,v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
+  const tip=(open?'Replier ':'Déplier ')+name+'. Clic droit pour classer les agents ou créer un sous-groupe.'
+  return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+'>'+
+    '<button class="fold" aria-expanded="'+open+'" data-act="'+(g?'foldGroup':'foldProject')+'" data-id="'+node.id+'" data-tip="'+esc(tip)+'">'+
+    '<i class="arrow"></i>'+(g?icon(open?'FolderOpen':'Folder',14):'<span class="entity-ico">'+icon('Box',17)+'</span>')+
+    '<span class="nm">'+esc(node.name)+'</span></button>'+
+    (g?contextButton(type,node.id,node.name):button('context','Plus','','Ajouter un agent ou un groupe dans '+node.name+'. Choisir une action avant toute création.','plus',type+':'+p.id))+'</div>'+
+    (open?'<div class="branch treeBranch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
+}
+function businessProjectBranch(bp){
+  const repos=s.projects.filter(p=>p.business_project===bp.id)
+  if(!repos.length)return ''
+  if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0])
+  const open=remote()?(s.view.expanded?.['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
+  const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p)+'</div>').join(''):''
+  const total=repos.reduce((n,p)=>n+agents(p).filter(matchesPin).length,0)
+  if(onlyPinned&&!total)return ''
+  return '<div class="folder project bpFolder"><div class="gRow">'+
+    '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires.">'+
+    '<i class="arrow"></i><span class="entity-ico">'+icon('Layers',16)+'</span><span class="nm">'+esc(bp.name)+'</span></button>'+
+    (total>0?'<span class="folderCount">'+total+'</span>':'')+'</div>'+
+    (open?'<div class="treeBranch">'+inner+'</div>':'')+'</div>'
+}
+function hit(f){
+  return '<button class="hit '+(s.f?.id===f.id?'on':'')+'" data-act="open" data-id="'+f.id+'"'+rightMenu('thread',f.id)+' data-tip="Ouvrir cette conversation. Clic droit pour la classer.">'+
+    icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
+    esc([f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
+}
+let searchTask,shownQuery='',shownOffset=0
+const firstHit=()=>$('.person[data-act=agent],.hit[data-act=open]',nav())
+function cancelSearch(){
+  clearTimeout(searchTask?.timer)
+  searchTask=null
+}
+function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
+  if(searchTask?.query===query&&searchTask.offset===offset)return
+  cancelSearch()
+  const field=$('#find'),panel=nav()
+  const task=searchTask={query,offset}
+  const current=()=>searchTask===task&&field.value.trim()===query
+  const changed=query!==shownQuery||offset!==shownOffset
+  // Ne laisser aucun résultat de la saisie précédente sous le pointeur.
+  if(changed){
+    shownQuery=query
+    shownOffset=offset
+    draw(panel,waiting('Recherche…'))
+    panel.scrollTop=0
+  }
+  task.run=async()=>{
+    if(task.started||!current())return
+    task.started=true
+    clearTimeout(task.timer)
+    try{
+      const q=fold(query)
+      const matches=offset?[]:s.agents.filter(a=>fold(a.name+' '+a.mandate+' '+path(group(a.groupId))+' '+
+        agentLabelLinks(a.id).map(x=>labelPath(s.labels,x.label)).join(' ')+' '+project(a.project).name).includes(q))
+      const people=matches.length?'<div class="menuTitle">Agents</div>'+matches.map(a=>person(a,true)).join(''):''
+      if(changed&&people)draw(panel,people+waiting('Recherche dans les conversations…'))
+      const page=await api.list({query,archived:null,offset})
+      if(!current())return
+      const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(hit).join(''):
+        offset?note('Les résultats ont changé. Revenez à la page précédente.'):people?'':note('Aucun agent ou message trouvé.')
+      const top=panel.scrollTop
+      draw(panel,people+content+pages('searchPage',page)+button('clear','X','Effacer','Revenir aux projets sans changer de fil.','navTool fill'))
+      panel.scrollTop=top
+      if(task.open&&document.activeElement===field)firstHit()?.click()
+    }catch(error){
+      if(current())draw(panel,errorHtml(error))
+    }finally{
+      if(searchTask===task)searchTask=null
+    }
+  }
+  if(defer)task.timer=setTimeout(task.run,180)
+  else return task.run()
+}
+function pages(action,{previous,next}){
+  if(previous===null&&next===null)return ''
+  return '<div class="bar">'+button(action,'ChevronLeft','Précédents','Revenir à la page précédente.','small',previous??0,previous===null?'disabled':'')+
+    button(action,'ChevronRight','Suivants','Afficher la page suivante.','small',next??0,next===null?'disabled':'')+'</div>'
+}
+function visibleAgentOrder(){
+  const seen=new Set(),order=[]
+  for(const row of all('.aRow[data-dnd-agent]',nav())){
+    if(row.dataset.quick==='1')continue
+    const id=row.dataset.dndAgent
+    if(!seen.has(id)){seen.add(id);order.push(id)}
+  }
+  return order
+}
+export function navigation(){
+  const q=$('#find').value.trim()
+  if(q)paintSearch(q)
+  else{
+    cancelSearch()
+    const scroll=shownQuery?0:nav().scrollTop
+    shownQuery=''
+    shownOffset=0
+    const mode=activeNavMode()
+    const showControls=hasLabels()||s.projects.length>1
+    const controlsHtml=showControls?'<div class="navControls"><div class="navSeg" role="group" aria-label="Mode d’organisation">'+
+      '<button type="button" data-act="navView" data-id="labels" aria-pressed="'+(mode==='labels')+'">Dossiers</button>'+
+      '<button type="button" data-act="navView" data-id="projects" aria-pressed="'+(mode==='projects')+'">Projets</button></div>'+
+      '<button type="button" class="navPinFilter" data-act="togglePinFilter" aria-pressed="'+onlyPinned+'" data-tip="Filtrer l’arborescence sur les agents épinglés.">'+
+      icon('Pin',12)+'<span>Épinglés</span></button></div>':''
+    const startHtml=s.projects.length&&!s.offline?'<div class="navStart">'+button('startConversation','SquarePen','Nouvelle conversation','Choisir un projet et écrire au modèle de votre choix.','fill outlined')+'</div>':''
+    const multiHtml=!s.offline&&selectedIds.size>=2?'<div class="multiBar"><div class="multiHead"><span>'+selectedIds.size+' fils sélectionnés</span>'+
+      '<button type="button" class="bt ico miniClose" data-act="clearMulti" aria-label="Effacer la sélection">'+icon('X',13)+'</button></div>'+
+      '<div class="multiActions"><button type="button" class="multiBtn" data-act="multiMove">Déplacer ▾</button>'+
+      '<button type="button" class="multiBtn" data-act="multiAddLabel">+ Libellé ▾</button>'+
+      '<button type="button" class="multiBtn" data-act="multiNewLabel">Créer un dossier</button></div></div>':''
+    const quickAgents=s.agents.filter(a=>a.quick_access&&matchesPin(a)).sort((a,b)=>(a.quick_access_order||0)-(b.quick_access_order||0))
+    const quickHtml=quickAgents.length?'<div class="quickSection"><div class="gRow quickHead"><button class="fold" aria-expanded="'+quickOpen+'" data-act="foldQuick">'+
+      '<i class="arrow"></i><span class="nm">Accès rapides</span></button><span class="folderCount">'+quickAgents.length+'</span></div>'+
+      (quickOpen?quickAgents.map(a=>person(a,true,{inQuick:true,useBadge:hasLabels()})).join(''):'')+'</div>':''
+
+    let bodyHtml=''
+    if(mode==='labels'&&hasLabels()){
+      const rootItems=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},null)
+      bodyHtml=rootItems.map(entry=>{
+        if(entry.kind==='label')return labelBranch(entry.item,0)
+        if(!matchesPin(entry.item))return ''
+        return person(entry.item,false,{parentLabel:null,useBadge:true})
+      }).join('')
+      if(!s.offline)bodyHtml+='<div class="rootTailDrop" data-root-tail="1"></div>'
+      const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
+      const unclassified=topAgents().filter(a=>!labelled.has(a.id)&&a.root_order==null&&matchesPin(a))
+      const isUngrOpen=ungroupedOpen===null?(labelled.size===0&&unclassified.length>0):ungroupedOpen
+      if(unclassified.length){
+        const byRepo=Map.groupBy(unclassified,a=>a.project)
+        const ungrBody=isUngrOpen?[...byRepo.entries()].map(([pid,rows])=>{
+          const p=project(pid)
+          return '<div class="treeNode"><div class="ungrRepo"><strong>'+esc(p?.name||'Projet')+'</strong><span class="folderCount">'+rows.length+'</span></div>'+
+            rows.map(a=>person(a,true,{useBadge:true,inUngrouped:true,branches:true})).join('')+'</div>'
+        }).join(''):''
+        bodyHtml+='<div class="ungrSection"><div class="gRow"'+(!s.offline?' data-unclassify-drop="1"':'')+'><button class="fold" aria-expanded="'+isUngrOpen+'" data-act="foldUngrouped">'+
+          '<i class="arrow"></i><span class="nm">Non classés</span></button><span class="folderCount">'+unclassified.length+'</span></div>'+
+          (isUngrOpen?'<div class="treeBranch">'+ungrBody+'</div>':'')+'</div>'
+      }
+      if(!s.offline)bodyHtml+=button('newLabel','FolderPlus','Nouveau dossier','Créer un dossier global à la racine.','fill navTool','')
+    }else{
+      const bps=s.businessProjects||[]
+      const covered=new Set()
+      bodyHtml=bps.map(bp=>{
+        for(const p of s.projects)if(p.business_project===bp.id)covered.add(p.id)
+        return businessProjectBranch(bp)
+      }).join('')+s.projects.filter(p=>!covered.has(p.id)).map(p=>branch(p)).join('')+
+        (s.projects.length>1?button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool'):'')+
+        button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur ce poste. Les documents restent à cet emplacement.','fill navTool')
+    }
+    const changed=draw(nav(),startHtml+controlsHtml+multiHtml+quickHtml+bodyHtml)
+    nav().scrollTop=scroll
+    if(changed&&!s.offline&&mode==='labels'&&hasLabels()){
+      attachSidebarDnd(nav(),{
+        state:s,selectedIds,selectedFrom,visibleOrder:visibleAgentOrder,
+        onSpringOpen:async lid=>{
+          const l=label(lid)
+          if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+lid]=true;navigation();return}
+          if(l&&l.collapsed){await api.label({data:{id:lid,collapsed:false}});await go('refresh')}
+        },
+        onUnclassify:async ids=>{
+          await api.reorderTree({unclassify:true,moving:ids.map(id=>({kind:'agent',id}))})
+          ungroupedOpen=true
+          selectedIds.clear();selectedFrom.clear()
+          await go('refresh')
+          toast(ids.length>1?ids.length+' fils déplacés dans Non classés.':'Fil déplacé dans Non classés.')
+        },
+        onReorder:async({parent,movingRefs,anchorRef,pos,removeFromLabel,copy})=>{
+          const existing=containerItems({labels:s.labels,agents:s.agents,agentLabels:s.agentLabels},parent)
+          const ordered=computeInsertList(existing,movingRefs,anchorRef,pos)
+          await api.reorderTree({parent,moving:movingRefs,order:ordered,removeFromLabel,copy})
+          if(parent){
+            if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+parent]=true}
+            else{const l=label(parent);if(l?.collapsed)await api.label({data:{id:parent,collapsed:false}})}
+          }
+          await go('refresh')
+        }
+      })
+    }
+  }
+  const unseen=s.alerts.filter(a=>!a.seen).length
+  const available=s.p!=null
+  const link=(name,symbol,label,tip,n)=>button('panel',symbol,'',label+'. '+tip,s.panel?.type===name&&!s.screen?'isOn':'',name)
+    .replace('</button>',n?'<span class="linkCount">'+n+'</span></button>':'</button>')
+  const station=$('#station')
+  if(station&&stationNow)draw(station,button('stations',s.offline?'WifiOff':'Monitor',stationNow.label+(s.offline?' · Hors ligne':''),'Poste qui conserve vos conversations. Ouvrir un autre poste sans déplacer les agents.','fill')
+    .replace('</button>','<span class="gap"></span>'+icon('ChevronsUpDown',13)+'</button>'))
+  const aux=(enabled('kairn')?link('kairn','Compass','Kairn','Voir la tâche du fil et consulter la mémoire de ce projet. Une liaison se confirme avant tout partage.'):'')+
+    (enabled('iris')?link('iris','GitPullRequest','Iris','Lire l’état du dossier et de sa livraison dans Iris. Aucune publication.'):'')+
+    (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget','Retrouver un agent du projet ou d’un autre dossier, consulter les messages à classer.'):'')+
+    (s.alerts.length?link('alerts','Bell','Notifications','Décisions, réponses et incidents enregistrés par le bureau.',unseen):'')
+  const entry=(id,symbol,name,help,n)=>button('destination',symbol,name,help,'fill destination',id,
+    id===s.screen?'aria-current="page"':'').replace('</button>',n?'<span class="needCount">'+n+'</span></button>':'</button>')
+  const known=s.pendingIssues&&Date.now()-s.pendingIssues.at<45000&&!s.offline
+  const pending=attentionJobs(s.jobs).length+(known?s.pendingIssues.count:0)
+  draw($('#links'),(aux?'<div class="supportLinks" aria-label="Outils du projet">'+aux+'</div>':'')+
+    (available||s.screen?button(s.screen?'returnToWork':'history','MessagesSquare','Conversations',
+      s.screen?'Revenir au travail et au brouillon.':'Retrouver les fils, les favoris et les archives de tous les projets.','fill destination'):'')+
+    entry('attention','Inbox','À traiter',known?'Demandes et blocages relevés sur ce poste et dans le service.':
+      'Le nombre indique les demandes du poste. Ouvrir pour vérifier aussi les brouillons et les signalements.',pending)+
+    entry('activity','Network','Activité','Retrouver une mission, ses dépendances et la machine qui travaille. Consulter les incidents.')+
+    entry('usage','ChartNoAxesCombined','Consommation','Jetons mesurés par Bridget, coût estimé et abonnements partagés. Ouvre tous les projets.'))
+}
+export function header(){
+  const themeButton=button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
+  if(s.screen){
+    draw($('#heading'),'<strong class="screenTitle">'+esc(s.screenTitle)+'</strong>')
+    draw($('#tools'),button('returnToWork','MessagesSquare',s.f?'Revenir au fil':'Revenir au bureau',
+      'Retrouver la conversation, le brouillon et les outils ouverts.','workBack')+
+      (s.screen==='tools'?'':button('refreshOverview','RefreshCw','','Actualiser les mesures sans renvoyer de message.','updateOverview'))+themeButton)
+    return
+  }
+  const f=s.f,a=agent(f?.agent)
+  const skip=(next,off)=>button(next?'forward':'previous',next?'ArrowRight':'ArrowLeft','','Revenir à la conversation '+(next?'suivante':'précédente')+'.','',null,off?'disabled':'')
+  draw($('#heading'),(s.returnScreen?button('returnScreen','ArrowLeft',s.returnScreen.title,
+    'Revenir à la vue précédente avec les filtres et la date sélectionnée.','returnScreen'):'')+(s.trail.length>1&&!s.returnScreen?'<div class="line hist">'+skip(false,s.index<1)+skip(true,s.index>=s.trail.length-1)+'</div>':'')+
+    (a?'<button class="name" data-act="profile" data-id="'+a.id+'" data-tip="Modifier le rôle, les consignes et les réglages de cet agent.">'+esc(a.name)+'</button>'+
+      (f.title===a.name?
+        button('context','ChevronDown','','Actions de cette conversation. Renommer, ajouter aux favoris ou retrouver un autre fil.','compactTopic','thread:'+f.id):
+        button('context','',f.title,'Titre et actions de cette conversation. Renommer, ajouter aux favoris, classer ou retrouver un autre fil.','topic','thread:'+f.id)
+        .replace('</button>',icon('ChevronDown',13)+'</button>')):
+      (s.p?'<button class="name" data-act="settings" data-id="project" data-tip="Paramètres du dossier '+esc(s.p.root)+'">'+esc(s.p.name)+'</button>':'')))
+  const tool=(id,i,tip)=>button('panel',i,'',tip,s.panel?.type===id?'isOn':'',id)
+  const sep='<i class="split"></i>'
+  draw($('#tools'),(f?button('agentUsage','ChartNoAxesCombined','','Consommation liée à cet agent. Seules les mesures prouvées sur ce poste sont attribuées.')+
+    button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
+    tool('diff','GitCompare','Changements Git dans le dossier du Mac. Aucun changement de branche.')+
+    (remote()?sep:tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
+    button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':'')))+
+    button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
+    themeButton)
+}
+export function homeScreen(){
+  const p=s.p
+  $('.foot').replaceChildren()
+  if(s.noTree){
+    $('.feed').innerHTML='<div class="emptyHome">'+mark+'<h1>Poste des conversations indisponible</h1>'+
+      note('Les mesures de Bridget restent accessibles. Vous pouvez aussi ouvrir un autre poste.')+
+      button('retryStation','RefreshCw','Revoir la connexion','Relire le poste des conversations. Aucun envoi.','outlined')+
+      button('stations','Monitor','Ouvrir un poste','Voir les postes associés.','outlined')+'</div>'
+    return
+  }
+  $('.feed').innerHTML='<div class="emptyHome">'+mark+'<h1>'+esc(p?p.name:'Bridget Desktop')+'</h1>'+
+    (p?'<p>'+(agents(p).length?'Choisissez un agent à gauche pour reprendre sa conversation.':'Ajoutez votre premier agent. Vous pourrez ensuite lui écrire dans ce projet.')+'</p>'+
+      '<div class="line wrap">'+button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil local, confier des missions à Bridget ou rattacher un agent.','primary',p.id)+
+      button('settings','Plug','Liaisons','Activer ou couper Bridget, Kairn ou Iris pour ce projet.','outlined','project')+'</div>':
+    '<p>Choisissez le dossier dans lequel vous voulez travailler. Vous pourrez ensuite créer un agent ou retrouver ceux du projet.</p>'+
+    button('project','FolderOpen','Ouvrir un projet','Sélectionner un dossier sur le Mac. Les liaisons se règlent ensuite pour ce projet.','primary')+
+    button('settings','Settings','Paramètres','Modèles locaux, liaisons et préférences du bureau.','textlink'))+'</div>'
+}
+
+// Rôle donné par l'utilisateur. Rien ne s'affiche si le service ne le connaît pas.
+const advisorScope=a=>s.advisors?.[a.id]||null
+const advisorTips={project:'Conseiller : peut réorienter et arrêter les agents de ce projet, en votre nom.',
+  all:'Conseiller : peut réorienter et arrêter tous les agents, en votre nom.'}
+function advisorItems(a){
+  if(!s.advisors||!enabled('bridget',project(a.project))||a.kind==='local')return ''
+  const scope=advisorScope(a)
+  return '<hr>'+(scope?item('advisorAll','ShieldCheck',scope==='all'?'Limiter le conseiller à ce projet':'Étendre le conseiller à tous les projets','Changer la portée de ce rôle après confirmation.',a.id+':'+(scope==='all'?'project':'all'))+
+      item('advisorEnd','ShieldOff','Retirer le rôle de conseiller','Cet agent ne pourra plus réorienter ni arrêter les autres.',a.id):
+    item('advisor','ShieldCheck','Promouvoir conseiller','Lui permettre de réorienter et d’arrêter les autres agents, en votre nom.',a.id))
+}
+async function loadAdvisors(){
+  if(s.offline)return
+  const roles=await api.advisors()
+  const before=JSON.stringify(s.advisors)
+  s.advisors=roles
+  if(before!==JSON.stringify(roles)&&!$('#find')?.value)navigation()
+}
+// Menu contextuel et fiche partagent les mêmes commandes.
+async function context(value,el,event){
+  const parts=value.split(':')
+  const type=parts[0],id=parts[1],ctxLabel=parts[2]||''
+  const pos=event?.type==='contextmenu'?{x:event.clientX,y:event.clientY}:null
+  const head=title=>'<span class="menuTitle">'+esc(title)+'</span>'
+  const p=project(id),a=agent(id),g=group(id),l=label(id)
+  let html
+  if(type==='agent'&&a&&!s.offline&&selectedIds.size>=2&&selectedIds.has(id)){
+    const n=selectedIds.size
+    html=head(n+' fils sélectionnés')+
+      item('openLabelsMenu','Tags','Libellés…','Ajouter ou retirer des dossiers sur ces '+n+' fils.',id+':'+ctxLabel)+
+      item('multiNewLabel','FolderPlus','Créer un dossier avec ces '+n+' fils','Créer un nouveau dossier et y classer cette sélection.',id)+
+      '<hr>'+item('batchPin','Pin','Épingler / Désépingler','Basculer l’épingle en tête de dossier pour ces '+n+' fils.',id)+
+      item('batchQuick','Zap','Accès rapides','Ajouter ou retirer ces '+n+' fils des accès rapides.',id)+
+      (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Retirer ces '+n+' fils de « '+esc(label(ctxLabel)?.name||'ce dossier')+' » sans supprimer les conversations.',id+':'+ctxLabel):'')
+    return popup(el,html,'',pos)
+  }
+  const move=a&&canTransfer()?item('transfer','ArrowRightLeft',transferText(a),'Déplacer les fils, les pièces et les brouillons. La session et le dossier restent sur leur machine.',id):''
+  if(type==='agent'&&a&&moving(a))html=head(a.name)+
+    (!moving(a)&&!s.offline?item('openLabelsMenu','Tags','Libellés…','Choisir un ou plusieurs dossiers pour cet agent (façon Gmail).',id+':'+ctxLabel):'')+
+    item('profile','Contact','Voir la fiche','Consulter le rôle et les consignes.',id)+move+
+    item('history','History','Ses conversations','Retrouver ses fils et ses archives.',id)+
+    (moving(a)?'':item('new','MessageSquarePlus','Nouveau fil','Conversation vide sans créer un autre agent.',id))+
+    (!moving(a)&&!s.offline?'<hr>'+item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
+      (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):''):'')
+  else if(type==='agent'&&a)html=head(a.name)+move+
+    item('openLabelsMenu','Tags','Libellés…','Choisir un ou plusieurs dossiers pour cet agent (façon Gmail).',id+':'+ctxLabel)+
+    item('profile','Contact','Modifier la fiche','Nom, consignes, groupe et réglages par défaut de cet agent.',id)+
+    (api.archiveList&&a.kind==='contact'?item('agentArchive','History','Retrouver son historique','Chercher l’identité exacte de ce contact dans les archives locales.',id):'')+
+    item('history','History','Ses conversations','Retrouver les autres fils de cet agent. Les archives restent consultables.',id)+
+    item('new','MessageSquarePlus','Nouveau fil','Conversation vide avec cet agent. Aucun agent supplémentaire ne sera lancé.',id)+
+    '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans son dossier','Garder cet agent en tête de son dossier.',id)+
+    item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
+    (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))+advisorItems(a)
+  if(type==='label'&&l&&!s.offline)html=head(l.name)+
+    item('newLabel','FolderPlus','Créer un sous-dossier','Ajouter un dossier fils dans '+l.name+'.',id)+
+    item('editLabel','Pencil','Renommer ou déplacer','Changer le nom ou le dossier parent.',id)+
+    '<hr>'+item('unlabel','FolderMinus','Dissoudre le dossier','Remonter les sous-dossiers au niveau supérieur sans supprimer les conversations.',id)
+  if(type==='project'&&p)html=head(p.name)+
+    item('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent du projet existant.',id)+
+    item('newGroup','FolderPlus','Créer un groupe','Ranger vos agents. Vous pourrez imbriquer les groupes.',id)+
+    (api.archiveList?item('archiveList','History','Récupérer des conversations','Choisir les échanges à importer depuis une archive locale.',id):'')+
+    (enabled('bridget',p)?item('directory','ContactRound','Répertoire Bridget','Rattacher un agent déjà connu de Bridget.',id):'')+
+    '<hr>'+item('projectSettings','Settings','Paramètres du projet','Changer les liaisons et les réglages de ce dossier.',id)
+  if(type==='group'&&g)html=head(g.name)+
+    item('newAgent','UserRoundPlus','Ajouter un agent','Ajouter un profil dans ce groupe.',g.project+':'+id)+
+    item('newGroup','FolderPlus','Créer un sous-groupe','Ajouter un groupe dans ce groupe.',g.project+':'+id)+
+    item('editGroup','Pencil','Renommer ou déplacer','Changer le nom ou le groupe parent.',id)+
+    item('ungroup','FolderMinus','Dissoudre le groupe','Conserver les agents et les sous-groupes au niveau supérieur.',id)
+  if(type==='thread'){
+    const f=id===s.f?.id?s.f:await api.thread({id})
+    if(moving(agent(f.agent)))html=head(f.title)+item('history','History','Ses conversations','Consulter les autres fils de cet agent.',f.agent)
+    else html=head(f.title)+item('rename','Pencil','Renommer','Choisir le titre. Le renommage automatique ne le remplacera plus.',id)+
+      item('pinThread','Star',f.favorite?'Retirer des favoris':'Ajouter aux favoris','Classer ce fil dans les conversations favorites.',id)+
+      item('passOn','ArrowRightLeft','Transmettre à un autre agent…','Un autre agent répondra à la suite de cette conversation.',id)+
+      item('archive',f.archived?'ArchiveRestore':'Archive',f.archived?'Rouvrir le fil':'Archiver le fil','Conserver les messages, les pièces et les reçus de cette conversation.',id)+
+      '<hr>'+item('history','History','Autres conversations','Afficher les conversations de cet agent, archives comprises.',f.agent)+
+      item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
+  }
+  if(html)popup(el,html,'',pos)
+}
+function openLabelDialog(parentId='',assignIds=[],existing=null){
+  const heading=existing?'Modifier le dossier':assignIds.length?'Créer un dossier avec '+assignIds.length+(assignIds.length>1?' fils':' fil'):parentId?'Créer un sous-dossier':'Créer un dossier'
+  formDialog(heading,
+    input('name','Nom du dossier',existing?.name||'','required maxlength="180" autocapitalize="sentences"')+
+    select('parent','Emplacement',labelOptions(existing?.id||null),existing?existing.parent||'':parentId)+
+    (assignIds.length?check('moveMode','Déplacer '+(assignIds.length>1?'ces fils':'ce fil')+' dedans (décocher pour ajouter le libellé en plus)',true):''),
+    existing?'Enregistrer':'Créer',async v=>{
+      const row=await api.label({data:{id:existing?.id,name:v.name,parent:v.parent||null}})
+      if(assignIds.length){
+        await api.setAgentLabels(v.moveMode?{agents:assignIds,replace:[row.id],manual:true}:{agents:assignIds,add:[row.id],manual:true})
+        selectedIds.clear()
+      }
+      navViewPref='labels'
+      await go('refresh')
+      toast(existing?'Dossier mis à jour.':'Dossier « '+row.name+' » créé.')
+    })
+}
+function openLabelsDialog(agentIds){
+  const list=agentIds.map(agent).filter(Boolean)
+  if(!list.length)return
+  const sorted=s.labels.slice().sort((a,b)=>labelPath(s.labels,a.id).localeCompare(labelPath(s.labels,b.id),'fr'))
+  const d=dialog(list.length>1?'Libellés · '+list.length+' fils':'Libellés · '+list[0].name,
+    '<div class="stack">'+
+    (sorted.length?note('Cochez un ou plusieurs dossiers (façon Gmail). Aucune conversation n’est supprimée.'):empty('Aucun dossier global','Créez un premier dossier pour classer vos agents librement.'))+
+    '<div class="historyHits">'+sorted.map(l=>{
+      const cnt=list.filter(a=>agentLabelLinks(a.id).some(x=>x.label===l.id)).length
+      const checked=cnt===list.length,indet=cnt>0&&cnt<list.length
+      const src=list.length===1&&cnt===1?(agentLabelLinks(list[0].id).find(x=>x.label===l.id)?.source==='t3'?'T3':'Bridget'):(indet?cnt+'/'+list.length:'')
+      return '<label class="hit archiveRow"><input type="checkbox" value="'+esc(l.id)+'" '+(checked?'checked':'')+' data-indet="'+(indet?'1':'0')+'">'+
+        '<span class="grow"><strong>'+esc(labelPath(s.labels,l.id))+'</strong></span>'+(src?'<small>'+esc(src)+'</small>':'')+'</label>'
+    }).join('')+'</div><div class="line wrap away">'+
+    '<button type="button" class="bt outlined" id="newLblFromPick">Nouveau dossier…</button>'+
+    button('dismissDialog','','Fermer','Fermer cette fenêtre.','primary')+'</div></div>')
+  for(const box of all('input[data-indet="1"]',d))box.indeterminate=true
+  for(const box of all('input[type=checkbox]',d))box.onchange=async()=>{
+    try{
+      await api.setAgentLabels(box.checked?{agents:agentIds,add:[box.value],manual:true}:{agents:agentIds,remove:[box.value],manual:true})
+      await go('refresh')
+    }catch(e){box.checked=!box.checked;fail(e)}
+  }
+  $('#newLblFromPick',d).onclick=()=>{closeDialog();openLabelDialog('',agentIds)}
+}
+function openBatchPicker(mode,el){
+  const ids=[...selectedIds]
+  if(ids.length<2)return
+  const sorted=s.labels.slice().sort((a,b)=>labelPath(s.labels,a.id).localeCompare(labelPath(s.labels,b.id),'fr'))
+  const html='<span class="menuTitle">'+(mode==='move'?'Déplacer '+ids.length+' fils vers':'Ajouter un libellé à '+ids.length+' fils')+'</span>'+
+    sorted.map(l=>item(mode==='move'?'batchApplyMove':'batchApplyAdd','Folder',labelPath(s.labels,l.id),'',l.id)).join('')+
+    (mode==='move'?'<hr>'+item('batchApplyUnclassify','FolderMinus','Déplacer dans Non classés','Retirer tous les libellés de ces '+ids.length+' fils.',''):'')
+  popup(el,html)
+}
+export function openBusinessProjectsModal(){
+  const bps=s.businessProjects||[]
+  const d=dialog('Projets métier et répertoires',
+    '<div class="stack">'+note('Chaque répertoire appartient à un seul projet métier (1 Projet → N Répertoires) pour partager le nom et la liaison Kairn. Git, le terminal et Iris restent propres à chaque répertoire.')+
+    '<h3>Projets métier</h3><div class="historyHits">'+bps.map(b=>{
+      const count=s.projects.filter(p=>p.business_project===b.id).length
+      return '<div class="hit archiveRow"><span class="grow"><strong>'+esc(b.name)+'</strong><small>'+count+(count>1?' répertoires':' répertoire')+(b.kairn_project?' · Kairn : '+esc(b.kairn_project):'')+'</small></span>'+
+        '<button type="button" class="bt outlined small" data-edit-bp="'+esc(b.id)+'">Modifier</button></div>'
+    }).join('')+'</div>'+
+    '<h3>Répertoires sur disque</h3><div class="historyHits">'+s.projects.map(p=>'<div class="hit archiveRow"><span class="grow"><strong>'+esc(p.name)+'</strong><small>'+esc(p.root)+'</small></span>'+
+      '<select class="textBox" data-assign-repo="'+esc(p.id)+'" aria-label="Projet métier de '+esc(p.name)+'">'+
+      bps.map(b=>'<option value="'+esc(b.id)+'" '+(b.id===p.business_project?'selected':'')+'>'+esc(b.name)+(b.kairn_project?' · Kairn: '+esc(b.kairn_project):'')+'</option>').join('')+
+      '</select></div>').join('')+'</div>'+
+    '<div class="line wrap away"><button type="button" class="bt outlined" id="newBpBtn">Nouveau projet métier</button>'+
+    button('dismissDialog','','Fermer','Fermer cette fenêtre.','primary')+'</div></div>','wide')
+  for(const btn of all('[data-edit-bp]',d))btn.onclick=()=>{
+    const cur=businessProject(btn.dataset.editBp)
+    if(!cur)return
+    formDialog('Modifier le projet métier',
+      input('name','Nom du projet métier',cur.name,'required maxlength="180"')+
+      input('kairnProject','Projet Kairn partagé (laisser vide pour utiliser celui de chaque répertoire)',cur.kairn_project||'','maxlength="160"'),
+      'Enregistrer',async v=>{
+        await api.businessProject({data:{id:cur.id,name:v.name,kairnProject:v.kairnProject}})
+        await go('refresh')
+        openBusinessProjectsModal()
+      })
+  }
+  for(const sel of all('[data-assign-repo]',d))sel.onchange=async()=>{
+    try{
+      await api.assignBusinessProject({project:sel.dataset.assignRepo,businessProject:sel.value})
+      await go('refresh')
+      toast('Répertoire rattaché au projet métier.')
+    }catch(e){fail(e)}
+  }
+  $('#newBpBtn',d).onclick=()=>{
+    formDialog('Nouveau projet métier',
+      input('name','Nom du projet métier','','required maxlength="180" placeholder="ex. Twinz, Outils, SNCF"')+
+      input('kairnProject','Projet Kairn partagé (facultatif)','','maxlength="160" placeholder="ex. parix"'),
+      'Créer',async v=>{
+        await api.businessProject({data:{name:v.name,kairnProject:v.kairnProject}})
+        await go('refresh')
+        openBusinessProjectsModal()
+      })
+  }
+}
+
+function groupForm(p,parent,g){
+  formDialog(g?'Modifier le groupe':parent?'Créer un sous-groupe':'Créer un groupe',
+    input('name','Nom du groupe',g?.name,'required maxlength="180" autocapitalize="sentences"')+
+    select('parent','Dans '+p.name,groups(p,g?.id),g?.parent||parent),
+    g?'Enregistrer':'Créer',async values=>{
+      const row=await api.group({project:p.id,data:{id:g?.id,...values}})
+      await reveal(p,row.parent)
+      await go('refresh')
+    })
+}
+export async function reveal(p,id,agentId=null){
+  if(remote()){
+    s.view.expanded??={}
+    s.view.expanded[p.id]=true
+    for(let g=group(id);g;g=group(g.parent))s.view.expanded[g.id]=true
+    if(agentId){
+      const links=agentLabelLinks(agentId)
+      if(links.length){
+        for(const x of links){
+          for(let l=label(x.label);l;l=label(l.parent))s.view.expanded['lbl:'+l.id]=true
+        }
+      }else if(hasLabels())ungroupedOpen=true
+    }
+    return
+  }
+  if(p.collapsed)await api.editProject({id:p.id,collapsed:false})
+  for(let parent=group(id);parent;parent=group(parent.parent)){
+    if(parent.collapsed)await api.group({project:p.id,data:{id:parent.id,collapsed:false}})
+  }
+  if(agentId&&hasLabels()){
+    const links=agentLabelLinks(agentId)
+    if(links.length){
+      for(const x of links){
+        for(let l=label(x.label);l;l=label(l.parent)){
+          if(l.collapsed)await api.label({data:{id:l.id,collapsed:false}})
+        }
+      }
+    }else if(agent(agentId)?.root_order==null)ungroupedOpen=true
+  }
+}
+function basicFields(p,a){
+  return input('name','Nom dans la colonne de gauche',a.name,'required maxlength="180"')+
+    area('mandate',a.kind==='contact'?'Consignes jointes à mes messages':'Rôle et consignes',a.mandate,'maxlength="8000" placeholder="Ce que cet agent doit faire et les limites à respecter"')+
+    select('groupId','Groupe',groups(p),a.groupId)+
+    '<div class="checkedLine">'+check('pilot','Pilote',a.pilot,'Afficher la couronne et classer cet agent en premier dans son groupe.')+
+    check('favorite','Épinglé',a.favorite,'Garder cet agent en tête de son dossier.')+'</div>'
+}
+function lifetime(a){
+  return select('lifetime','Durée de vie',[['persistent','Permanent'],['temporary','Temporaire']],a.lifetime||'persistent')+
+    note('Un agent permanent peut poursuivre une mission si Bridget confirme qu’elle est encore ouverte. Une mission temporaire s’arrête après sa réponse. Le fil reste sur le Mac.')
+}
+const fields=v=>({name:v.name,mandate:v.mandate,groupId:v.groupId||null,pilot:!!v.pilot,favorite:!!v.favorite})
+function describe(kind){
+  return ({
+    local:'Ce modèle répond sur le Mac avec Ollama. Il reçoit uniquement le contexte du fil et vos pièces, sans accès direct au dossier.',
+    auto:'Bridget choisit un compte et une machine disponibles à chaque nouvelle mission, dans les limites de vos réglages. Le premier message lance le travail.',
+    contact:'Le bureau réutilise un agent déjà présent. Son moteur, sa machine et ses droits restent ceux de sa session.',
+    spawn:'Bridget lance un agent sur ce Mac, en lecture. Une confirmation sera demandée avant le lancement.'
+  })[kind]
+}
+async function fillLocal(container,current='',onChange){
+  container.innerHTML=waiting('Recherche des modèles sur ce Mac')
+  try{
+    const models=await api.models()
+    if(!container.isConnected)return
+    if(!models.length)throw Error('Aucun modèle conversationnel installé dans Ollama.')
+    container.innerHTML=select('localModel','Modèle sur ce Mac',[['','Choisir un modèle'],...models],current,'required')
+    $('select',container).onchange=e=>onChange?.(e.target.value)
+  }catch(e){container.innerHTML=errorHtml(e)+note('Vous pouvez conserver le profil et choisir un modèle plus tard dans la saisie.')}
+}
+// Le projet courant d'abord. Le nom viendra de la première demande.
+function startMenu(el){
+  if(s.projects.length===1)return startIn(s.projects[0].id)
+  const others=s.projects.filter(p=>p.id!==s.p?.id).sort((a,b)=>a.name.localeCompare(b.name,'fr'))
+  const entry=p=>button('startIn','Folder',p.name,p.root,'fill',p.id)
+  popup(el,'<div class="menuTitle">Dans quel projet ?</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
+}
+async function startIn(id){
+  dismiss()
+  await go('save')
+  const label=s.p?.id===id?agentLabelLinks(s.f?.agent)[0]?.label:null
+  const f=await api.startConversation({project:id,label})
+  await go('refresh')
+  await go('open',{id:f.id})
+  $('#msg')?.focus()
+}
+async function addAgent(id){
+  const [projectId,g]=id.split(':')
+  const p=project(projectId||s.p?.id)
+  if(!p)return go('project')
+  const linked=enabled('bridget',p)
+  const kinds=[['local','Modèle local avec Ollama'],['auto','Missions confiées à Bridget'],['contact','Rattacher un agent Bridget'],['spawn','Lancer un agent sur ce Mac']]
+  const d=dialog('Ajouter un agent','<form class="stack">'+select('mode','Exécution',kinds,linked?'auto':'local')+
+    '<div id="agentInfo"></div><div id="agentChoice"></div><div class="stack" id="agentFields">'+basicFields(p,{groupId:g})+'</div>'+
+    '<div class="stack" id="agentLifetime"></div><div class="line end formEnd">'+button('dismissDialog','','Annuler','Fermer sans créer de profil.','outlined')+submit('Créer le profil')+'</div></form>')
+  const form=$('form',d),mode=form.elements.mode,info=$('#agentInfo',form),choice=$('#agentChoice',form),life=$('#agentLifetime',form)
+  const send=$('[type=submit]',form)
+  let entries=[],loading=0
+  async function change(){
+    const token=++loading
+    const kind=mode.value
+    const disconnected=kind!=='local'&&!linked
+    info.innerHTML=note(describe(kind))
+    life.innerHTML=['auto','spawn'].includes(kind)?lifetime({}):''
+    choice.replaceChildren()
+    choice.hidden=false
+    send.textContent=kind==='contact'?'Rattacher':kind==='spawn'?'Lancer…':'Créer le profil'
+    send.disabled=disconnected
+    if(disconnected){
+      choice.innerHTML=note('La liaison Bridget est coupée pour '+p.name+'.')+
+        button('projectSettings','Plug','Régler la liaison','Activer la liaison depuis les paramètres du projet.','outlined',p.id)
+      return
+    }
+    if(kind==='local')return fillLocal(choice,p.settings.runtime?.localModel||s.prefs.runtime?.localModel)
+    if(kind==='auto'){choice.hidden=true;return}
+    send.disabled=true
+    choice.innerHTML=waiting('Lecture du répertoire Bridget')
+    try{
+      const data=await (kind==='contact'?api.directory({id:p.id}):api.types({id:p.id}))
+      if(token!==loading||!d.isConnected)return
+      entries=data
+      if(!data.length)throw Error(kind==='contact'?'Aucun agent annoncé pour ce dossier.':'Aucun moteur géré observé sur ce Mac.')
+      if(kind==='contact'){
+        choice.innerHTML=select('address','Agent',data.map(row=>[row.address,[row.name,row.type,row.host].filter(Boolean).join(' · ')]),data[0].address,'required')
+        const fillName=()=>{form.elements.name.value=entries.find(a=>a.address===form.elements.address.value)?.name||''}
+        form.elements.address.onchange=fillName
+        fillName()
+      }else choice.innerHTML=select('type','Moteur',data,data[0],'required')
+      send.disabled=false
+    }catch(e){if(token===loading)choice.innerHTML=errorHtml(e)}
+  }
+  mode.onchange=()=>change().catch(fail)
+  actForm(form,async v=>{
+    const from=entries.find(row=>row.address===v.address)
+    const data={...fields(v),kind:v.mode,address:v.address||null,lifetime:from?(from.persistent?'persistent':'temporary'):(v.lifetime||'persistent'),
+      options:v.localModel?{localModel:v.localModel}:{}}
+    const a=await (v.mode==='spawn'?api.spawn({id:p.id,data:{...data,type:v.type,persistent:v.lifetime==='persistent'}}):
+      api.agent({project:p.id,data}))
+    if(!a)return
+    if(agent(a.id))toast('Cet agent est déjà rattaché. Ouverture de son fil.')
+    await reveal(p,a.groupId)
+    closeDialog()
+    await go('refresh')
+    await go('agent',a.id)
+  })
+  form.elements.name.focus()
+  await change()
+}
+export async function profile(host,id){
+  const a=agent(id)
+  if(!a)throw Error('Ce profil ne figure plus dans le projet.')
+  const p=project(a.project)
+  const transfer=canTransfer()?button('transfer','ArrowRightLeft',transferText(a),'Consulter la passation et les dossiers autorisés.','outlined',a.id):''
+  if(moving(a)){
+    host.innerHTML='<div class="stack profile"><h2>'+esc(a.name)+'</h2>'+note(p.name+' · '+labels[a.kind])+
+      (a.mandate?'<h3>Rôle et consignes</h3><div class="copyable">'+esc(a.mandate)+'</div>':'')+
+      (a.groupId?note(path(group(a.groupId))):'')+note('Cette copie est en lecture seule.')+transfer+'</div>'
+    return
+  }
+  let opts={...a.options}
+  host.innerHTML='<form class="stack profile"><div class="line">'+avatar(a)+'<div class="grow"><h2>'+esc(a.name)+'</h2><small>'+esc(p.name)+' · '+esc(labels[a.kind])+'</small></div></div>'+
+    basicFields(p,a)+(a.kind==='auto'?lifetime(a):note(describe(a.kind)))+
+    (a.kind==='contact'?'':'<div id="agentDefaults" class="stack"></div>')+
+    '<div class="line end formEnd">'+button('profileReset','','Annuler','Reprendre les valeurs enregistrées.','outlined',a.id)+submit('Enregistrer la fiche')+'</div></form>'+transfer
+  const form=$('form',host)
+  const area=$('#agentDefaults',form)
+  if(a.kind==='local')await fillLocal(area,opts.localModel,v=>{opts.localModel=v})
+  if(a.kind==='auto'){
+    const update=()=>go('defaultsEditor',{host:area,options:opts,project:p,base:{...s.prefs.runtime,...p.settings.runtime},onChange:v=>{opts=v;update().catch(fail)}})
+    await update()
+  }
+  actForm(form,async v=>{
+    const data={id:a.id,...fields(v),lifetime:v.lifetime||a.lifetime,options:opts}
+    await api.agent({project:p.id,data})
+    await reveal(p,data.groupId)
+    await go('refresh')
+    toast('Fiche enregistrée. Les travaux en cours gardent leurs réglages.')
+    if(s.panel?.id===a.id)await go('renderPanel')
+  })
+}
+
+function history(id){
+  const a=agent(id)
+  const d=dialog(a?'Conversations de '+a.name:'Conversations',
+    '<div class="stack"><div class="line"><input class="textBox" type="search" aria-label="Rechercher dans les conversations" placeholder="Titre, agent ou message">'+
+    '<select aria-label="Classement" class="textBox" style="width:155px">'+(a?'<option value="all">Tous les fils</option>':'')+
+    '<option value="active">En cours</option><option value="favorites">Favoris</option><option value="archives">Archives</option></select></div>'+
+    '<div class="results"></div></div>','wide')
+  const field=$('input',d),filter=$('select',d),result=$('.results',d)
+  let epoch=0
+  async function show(offset=0){
+    const token=++epoch
+    const page=await api.list({agent:a?.id,query:field.value,archived:filter.value==='all'||filter.value==='favorites'?null:filter.value==='archives',favorites:filter.value==='favorites',offset})
+    if(token!==epoch||!d.isConnected)return
+    result.innerHTML=page.rows.map(f=>'<div class="line">'+hit(f)+button('context','Ellipsis','','Actions de cette conversation.','', 'thread:'+f.id)+'</div>').join('')+
+      (page.rows.length?'':empty('Aucun fil trouvé',offset?'Revenez à la page précédente.':'Essayez un autre mot ou changez le classement.'))+
+      pages('historyPage',page)
+    for(const b of all('[data-act=historyPage]',d)){
+      b.removeAttribute('data-act')
+      b.onclick=()=>show(Number(b.dataset.id)).catch(fail)
+    }
+    $('.modalBody',d).scrollTop=0
+  }
+  field.oninput=filter.onchange=()=>show().catch(fail)
+  field.focus()
+  return show()
+}
+async function edit(id,patch){
+  await go('save')
+  closeDialog()
+  const f=await api.editThread({id,patch})
+  await go('refresh')
+  if(id===s.f?.id||f.archived===false&&'archived' in patch)await go('open',id)
+}
+// Dans un navigateur, choisir le dossier dans une liste présentée par le poste.
+function pickFolder(){
+  return new Promise(resolve=>{
+    let chosen=null
+    const d=dialog('Ouvrir un projet','<div class="stack folderPick"></div>','wide',()=>resolve(chosen))
+    const host=$('.folderPick',d)
+    const show=async path=>{
+      try{
+        const here=await api.folders({path})
+        if(!d.isConnected)return
+        host.innerHTML='<div class="copyable">'+esc(here.path)+'</div><div class="line wrap">'+
+          (here.parent?'<button type="button" class="bt small outlined" data-path="'+esc(here.parent)+'">'+icon('ArrowUp',14)+'Dossier parent</button>':'')+
+          here.roots.filter(r=>r!==here.path).map(r=>'<button type="button" class="bt small" data-path="'+esc(r)+'">'+icon('House',14)+esc(r)+'</button>').join('')+'</div>'+
+          '<div class="folderRows">'+(here.entries.map(x=>'<button type="button" class="hit" data-path="'+esc(x.path)+'">'+icon('Folder')+'<span>'+esc(x.name)+'</span></button>').join('')||note('Aucun sous-dossier.'))+'</div>'+
+          '<div class="line end formEnd"><button type="button" class="bt primary" data-choose>Ouvrir ce dossier</button></div>'
+        for(const el of all('[data-path]',host))el.onclick=()=>show(el.dataset.path)
+        $('[data-choose]',host).onclick=()=>{chosen=here.path;closeDialog()}
+      }catch(error){fail(error)}
+    }
+    show('')
+  })
+}
+async function pickProject(){
+  const path=remote()?await pickFolder():null
+  if(remote()&&!path)return
+  const p=await api.project(path?{path}:{})
+  if(!p)return
+  await go('refresh')
+  const recent=(await api.list({project:p.id})).rows[0]
+  if(recent)return go('open',recent.id)
+  return go('home',p.id)
+}
+async function editScope(id,section){
+  closeDialog()
+  if(!s.p||s.p.id!==id)await go('home',id)
+  return section==='directory'?go('panel','directory'):go('settings','project')
+}
+let creating=false
+async function openAgent(id,force){
+  if(creating)return
+  creating=true
+  try{
+    const a=agent(id||s.f?.target)
+    if(!a)return addAgent(s.p?.id||'')
+    await go('save')
+    $('#find').value=''
+    await reveal(project(a.project),a.groupId,a.id)
+    await go('refresh')
+    const previous=force?null:agent(a.id).latest
+    if(!previous&&moving(a))return history(a.id)
+    const threadId=previous||(await api.newThread({agent:a.id})).id
+    await go('open',threadId)
+  }finally{creating=false}
+}
+
+function foldHere(row){
+  s.view.expanded??={}
+  s.view.expanded[row.id]=!(s.view.expanded[row.id]??!row.collapsed)
+  navigation()
+}
+export function startNavigation(){
+  register({refreshNav:navigation})
+  register({
+    async subagent(id){
+      const record=[...s.children.values()].flat().find(r=>r.id===id)
+      const owner=agent(record?.agent)
+      if(!owner)throw Error('Cette mission n’est plus annoncée par Bridget.')
+      if(s.p?.id!==owner.project)await go('agent',owner.id)
+      await go('panel',{type:'subagent',id,label:record.name})
+    },
+    stations(){
+      if(!stations)return
+      const d=dialog('Ouvrir un poste',note('Vous consultez ses agents et reprenez le travail sur place. Aucun fil ne change de machine.')+
+        '<div class="historyHits">'+stations.stations.map(item=>button('station',item.id===stationNow.id?'Check':'Monitor',item.label,
+          'Consulter les agents et les conversations de '+item.label+'.','fill',item.id)).join('')+'</div>'+
+        (browser?'<form action="./logout" method="post"><button type="submit" class="bt outlined">Déconnecter cet appareil</button></form>':''))
+      $('[data-act="station"]',d)?.focus()
+    },
+    loadAdvisors,context,project:pickProject,newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
+    directory:id=>editScope(id,'directory'),projectSettings:id=>editScope(id,'project'),
+    async profile(id){
+      const a=agent(id||s.f?.target)
+      if(!a)return
+      if(a.project!==s.p?.id)await go('home',a.project)
+      await go('panel',{type:'profile',id:a.id,label:a.name})
+    },
+    agent:(id,el,event)=>{
+      if(!s.offline&&event&&(event.metaKey||event.ctrlKey||event.shiftKey)&&activeNavMode()==='labels'&&hasLabels()){
+        const order=visibleAgentOrder()
+        const rowParent=el?.closest?.('.aRow')?.dataset?.parentLabel||null
+        if(event.shiftKey&&selectionAnchor){
+          const next=computeRangeSelection(order,selectionAnchor,id,selectedIds,event.metaKey||event.ctrlKey)
+          selectedIds.clear()
+          for(const x of next){
+            selectedIds.add(x)
+            if(!selectedFrom.has(x)){
+              const n=nav().querySelector(`.aRow[data-dnd-agent="${CSS.escape(x)}"]:not([data-quick="1"])`)
+              selectedFrom.set(x,n?.dataset.parentLabel||null)
+            }
+          }
+          selectedFrom.set(id,rowParent)
+        }else{
+          if(selectedIds.size===0&&s.f?.agent&&s.f.agent!==id){
+            selectedIds.add(s.f.agent)
+            const curNode=nav().querySelector(`.aRow.on[data-dnd-agent="${CSS.escape(s.f.agent)}"]`)
+            selectedFrom.set(s.f.agent,curNode?.dataset.parentLabel||null)
+          }
+          if(selectedIds.has(id)){selectedIds.delete(id);selectedFrom.delete(id)}
+          else{selectedIds.add(id);selectedFrom.set(id,rowParent)}
+          selectionAnchor=id
+        }
+        navigation()
+        return
+      }
+      selectedIds.clear();selectedFrom.clear()
+      selectionAnchor=id
+      return openAgent(id,false)
+    },
+    new:id=>openAgent(id,true),
+    navView:mode=>{navViewPref=mode;selectedIds.clear();navigation()},
+    togglePinFilter:()=>{onlyPinned=!onlyPinned;navigation()},
+    foldQuick:()=>{quickOpen=!quickOpen;navigation()},
+    foldUngrouped:()=>{
+      const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
+      const cur=ungroupedOpen===null?(labelled.size===0):ungroupedOpen
+      ungroupedOpen=!cur
+      navigation()
+    },
+    clearMulti:()=>{selectedIds.clear();selectedFrom.clear();navigation()},
+    multiMove:(_id,el)=>openBatchPicker('move',el),
+    multiAddLabel:(_id,el)=>openBatchPicker('add',el),
+    multiNewLabel:()=>openLabelDialog('',[...selectedIds]),
+    async batchApplyMove(labelId){
+      await api.setAgentLabels({agents:[...selectedIds],replace:[labelId],manual:true})
+      selectedIds.clear()
+      await go('refresh')
+    },
+    async batchApplyAdd(labelId){
+      await api.setAgentLabels({agents:[...selectedIds],add:[labelId],manual:true})
+      await go('refresh')
+    },
+    async batchApplyUnclassify(){
+      await api.reorderTree({unclassify:true,moving:[...selectedIds].map(id=>({kind:'agent',id}))})
+      ungroupedOpen=true
+      selectedIds.clear();selectedFrom.clear()
+      await go('refresh')
+    },
+    async batchPin(){
+      const list=[...selectedIds].map(agent).filter(Boolean)
+      const next=!list.every(a=>a.favorite)
+      for(const a of list)await api.agent({project:a.project,data:{id:a.id,name:a.name,favorite:next}})
+      await go('refresh')
+    },
+    async batchQuick(){
+      const list=[...selectedIds].map(agent).filter(Boolean)
+      await api.setQuickAccess({agents:list.map(a=>a.id),value:!list.every(a=>a.quick_access)})
+      await go('refresh')
+    },
+    openLabelsMenu(val){
+      const [id]=val.split(':')
+      const ids=selectedIds.size>=2&&selectedIds.has(id)?[...selectedIds]:[id]
+      openLabelsDialog(ids)
+    },
+    async removeFromLabel(val){
+      const [id,lblId]=val.split(':')
+      const ids=selectedIds.size>=2&&selectedIds.has(id)?[...selectedIds]:[id]
+      await api.setAgentLabels({agents:ids,remove:[lblId],manual:true})
+      selectedIds.clear()
+      await go('refresh')
+      toast('Retiré du dossier sans supprimer la conversation.')
+    },
+    async toggleQuickAccess(id){
+      const a=agent(id)
+      await api.setQuickAccess({agents:[id],value:!a.quick_access})
+      await go('refresh')
+      toast(a.quick_access?'Retiré des accès rapides.':'Ajouté aux accès rapides.')
+    },
+    async foldLabel(id){
+      const l=label(id)
+      if(!l)return
+      if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+id]=!(s.view.expanded['lbl:'+id]??!l.collapsed);navigation();return}
+      await api.label({data:{id,collapsed:!l.collapsed}})
+      await go('refresh')
+    },
+    newLabel:parentId=>openLabelDialog(parentId||''),
+    editLabel:id=>openLabelDialog('',[],label(id)),
+    unlabel(id){
+      formDialog('Dissoudre '+label(id).name+' ?',note('Les sous-dossiers remontent au niveau supérieur. Les conversations sont conservées.'),'Dissoudre',async()=>{
+        await api.unlabel({id});await go('refresh')
+      })
+    },
+    async foldBusinessProject(id){
+      const bp=businessProject(id)
+      if(!bp)return
+      if(remote()){s.view.expanded??={};s.view.expanded['bp:'+id]=!(s.view.expanded['bp:'+id]??!bp.collapsed);navigation();return}
+      await api.businessProject({data:{id,collapsed:!bp.collapsed}})
+      await go('refresh')
+    },
+    manageBusinessProjects:()=>openBusinessProjectsModal(),
+    previous:()=>s.index>0?go('open',{id:s.trail[s.index-1],index:s.index-1}):null,
+    forward:()=>s.index<s.trail.length-1?go('open',{id:s.trail[s.index+1],index:s.index+1}):null,
+    async pinAgent(id){const a=agent(id);await api.agent({project:a.project,data:{id,name:a.name,favorite:!a.favorite}});await go('refresh')},
+    agentGroup(id){
+      const a=agent(id),p=project(a.project)
+      formDialog('Groupe de '+a.name,select('groupId','Groupe',groups(p),a.groupId),'Déplacer',async v=>{
+        await api.agent({project:p.id,data:{id,name:a.name,groupId:v.groupId||null}})
+        await reveal(p,v.groupId)
+        await go('refresh')
+      })
+    },
+    async foldGroup(id){const g=group(id);if(remote())return foldHere(g);await api.group({project:g.project,data:{id,collapsed:!g.collapsed}});await go('refresh')},
+    async foldProject(id){if(remote())return foldHere(project(id));await api.editProject({id,collapsed:!project(id).collapsed});await go('refresh')},
+    foldTasks(id){const ids=new Set(s.view.folded||[]);if(ids.has(id))ids.delete(id);else ids.add(id);s.view.folded=[...ids];navigation();return saveView()},
+    newGroup(id){const [p,g]=id.split(':');groupForm(project(p),g)},
+    editGroup(id){const g=group(id);groupForm(project(g.project),g.parent,g)},
+    ungroup(id){
+      formDialog('Dissoudre '+group(id).name+' ?',note('Les agents et les sous-groupes remontent au niveau supérieur. Les conversations sont conservées.'),'Dissoudre',async()=>{
+        await api.ungroup({id});await go('refresh')
+      })
+    },
+    async archive(id){await edit(id,{archived:!(await api.thread({id})).archived})},
+    async pinThread(id){await edit(id,{favorite:!(await api.thread({id})).favorite})},
+    async rename(id){const f=await api.thread({id});formDialog('Renommer le fil',input('title','Titre',f.title,'required maxlength="180"'),'Renommer',v=>edit(id,v))},
+    clear(){ $('#find').value='';navigation();$('#msg')?.focus() },
+    searchPage:offset=>paintSearch($('#find').value.trim(),Number(offset)),
+    search(){if(s.compact){s.rail.basculerRail(false);if(s.panel&&innerWidth<1030)doAction('closePanel');fit()}$('#find').focus();$('#find').select()}
+  })
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&selectedIds.size&&!$('#modal')&&!$('#popup')){
+      e.preventDefault()
+      selectedIds.clear()
+      navigation()
+    }
+  })
+  document.addEventListener('contextmenu',e=>{
+    const row=e.target.closest('[data-context]')
+    if(!row)return
+    e.preventDefault()
+    doAction('context',row.dataset.context,row,e)
+  })
+  $('#find').oninput=e=>{
+    const query=e.target.value.trim()
+    if(query)paintSearch(query,undefined,true)
+    else navigation()
+  }
+  $('#find').onblur=()=>{if(searchTask)searchTask.open=false}
+  $('#find').onkeydown=e=>{
+    if(e.isComposing)return
+    if(e.key==='Escape'){e.preventDefault();doAction('clear')}
+    if(e.key==='Enter'&&!e.repeat&&e.target.value.trim()){
+      e.preventDefault()
+      const hit=firstHit()
+      if(hit)hit.click()
+      else if(searchTask){
+        searchTask.open=true
+        searchTask.run()
+      }
+    }
+  }
+}

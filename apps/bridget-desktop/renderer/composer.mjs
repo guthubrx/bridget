@@ -1,0 +1,489 @@
+import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
+  area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
+import { browser,stations } from './client.mjs'
+import { fit } from './layout.mjs'
+import { displayMachine } from './subscriptions.mjs'
+import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepareQuota } from './picker.mjs'
+import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.mjs'
+import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
+import { heldList,refChips } from './branches.mjs'
+
+let editor=null
+let cachedVoices=null
+function shortVoiceName(id){
+  if(!id)return ''
+  const hit=cachedVoices?.find(v=>v.id===id)
+  if(hit?.label)return hit.label.split(' (')[0].trim()
+  const clean=String(id).replace(/^kyutai:(?:custom:)?/,'').trim()
+  return clean?clean.charAt(0).toUpperCase()+clean.slice(1):''
+}
+function voiceControlsMarkup(){
+  const owner=agent(s.f?.agent)
+  if(!owner)return ''
+  const autoOn=Boolean(owner.auto_speak)
+  const autoTip=autoOn?'Lecture automatique activée : les résumés des nouvelles réponses de cette discussion seront lus à leur arrivée. Cliquer pour désactiver.':
+    'Activer la lecture automatique des résumés des nouvelles réponses de cette discussion.'
+  const voiceId=owner.voice||''
+  const voiceShort=shortVoiceName(voiceId)
+  const globalShort=shortVoiceName(s.prefs?.voice)||'Estelle'
+  const voiceTip=voiceId?'Voix de « '+owner.name+' » : '+voiceShort+'. Cliquer pour choisir une autre voix pour cette discussion.':
+    'Voix de « '+owner.name+' » : par défaut ('+globalShort+'). Cliquer pour attribuer une voix propre à cet agent.'
+  return '<button class="bt voiceToggle'+(autoOn?' isActive':'')+'" type="button" data-act="toggleAutoSpeak" aria-pressed="'+autoOn+'" aria-label="'+esc(autoOn?'Désactiver la lecture automatique':'Activer la lecture automatique')+'" data-tip="'+esc(autoTip)+'">'+
+    icon(autoOn?'Volume2':'VolumeX',15)+'<span class="voiceLbl">Auto</span></button>'+
+    '<button class="bt voicePick'+(voiceId?' hasVoice':'')+'" type="button" aria-haspopup="true" data-act="voiceMenu" data-popup="true" aria-label="Choisir la voix pour cette discussion" data-tip="'+esc(voiceTip)+'">'+
+    icon('AudioLines',15)+'<span class="voiceName">'+esc(voiceShort||'Voix')+'</span>'+icon('ChevronDown',13)+'</button>'
+}
+export function clearEditor(){
+  editor?.rich?.destroy()
+  editor?.resize?.disconnect()
+  editor?.controller.detruire()
+  editor=null
+}
+function size(){
+  const m=$('#msg')
+  if(!m)return
+  m.style.height='0'
+  m.style.height=clamp(m.scrollHeight,54,Math.max(80,innerHeight*.3))+'px'
+}
+function label(compact=false){
+  const f=s.f,a=target(),opts=runtime()
+  if(a.kind==='local')return [a.id===f.agent?'':a.name,opts.localModel||'Choisir un modèle local'].filter(Boolean).join(' · ')
+  if(a.kind==='contact')return a.name
+  if(compact||a.id===f.agent){
+    const now=modelChoice(opts)
+    return opts.model?[modelLabel(now.name),effortName(now.effort)].filter(Boolean).join(' · '):opts.engine?engineName(opts.engine):'Choisir un modèle'
+  }
+  return [a.id===f.agent?'':a.name,opts.engine?engineName(opts.engine):'',opts.model&&modelLabel(opts.model),effortName(opts.effort),
+    opts.machine&&displayMachine(opts.machine),opts.access==='edit'?'Modification':'',!opts.engine&&!opts.model?'Automatique':''].filter(Boolean).join(' · ')
+}
+// Un agent rattaché garde le modèle de sa propre session.
+function fixedRoute(a){
+  const where=a.id===s.f.agent&&s.f.origin?'T3':'sa session'
+  return '<span class="routeFixed" data-tip="Le modèle et le compte de cet agent se changent dans '+(where==='T3'?'T3':'sa propre session')+'.">'+
+    (a.id===s.f.agent?'':esc(a.name)+' · ')+'Modèle géré par '+where+'</span>'
+}
+function route(){
+  const a=target()
+  if(a.kind==='contact')return fixedRoute(a)
+  const opts=runtime()
+  const help=a.kind==='local'?'Choisir un modèle installé sur ce poste.':
+    'Choisir le modèle, l’effort, le compte et les droits de cette conversation.'
+  const full=label(),short=label(true)
+  const name=short===full?'<span>'+esc(full)+'</span>':'<span class="routeFull">'+esc(full)+'</span><span class="routeShort">'+esc(short)+'</span>'
+  return '<button class="bt route" type="button" aria-haspopup="true" data-act="picker" data-popup="true" data-tip="'+esc(a.kind==='auto'?full+'\n'+help:help)+'" aria-label="Choisir le modèle. '+esc(full)+'">'+
+    provider(a.kind==='local'?'ollama':opts.engine,16)+name+
+    (a.kind==='auto'?'<span class="routeQuota" hidden></span>':'')+icon('ChevronDown',13)+'</button>'
+}
+function attachment(f){
+  return '<div class="line chip">'+button('attachment','File',f.name,'Voir la copie locale jointe au prochain message.','small',f.id)+button('detach','X','','Retirer '+f.name+' du brouillon. Le fichier d’origine est conservé.','small',f.id)+'</div>'
+}
+const edConflict=()=>!!editor?.conflict
+const locked=()=>!!s.offline||['retired','frozen'].includes(agent(s.f?.agent)?.custody)
+function updateButtons(){
+  if(!editor)return
+  const {f}=s
+  const disabled=locked()||s.sending||edConflict()||target()?.kind!=='local'&&!enabled('bridget')||(!$('#msg').value.trim()&&!editor.files.length)
+  $('#send').disabled=disabled
+  $('#msg').readOnly=locked()||!!s.sending||edConflict()
+  for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
+    const act=el.dataset.act
+    if(act==='toggleAutoSpeak'||act==='voiceMenu')el.disabled=!!s.offline||!!s.sending
+    else el.disabled=!!s.sending||locked()&&!['transfer','follow'].includes(act)
+  }
+  $('.composer').classList.toggle('writing',Boolean($('#msg').value||editor.files.length))
+  const a=agent(f.agent)
+  a.hasDraft=$('#msg').value.length>0||editor.files.length>0
+}
+function paintHeld(force=false){
+  const host=$('.heldHost')
+  if(!host||!force&&host.querySelector('form'))return
+  const html=heldList(s.f)
+  if(force||editor.held!==html)host.innerHTML=html
+  editor.held=html
+}
+export function controls(){
+  if(!editor||editor.id!==s.f?.id)return
+  const f=s.f
+  // Une actualisation du fil ne doit pas détacher l’ancre du sélecteur ouvert.
+  const box=$('.routebox'),markup=route()
+  if(editor.route!==markup||!box.firstElementChild){
+    box.innerHTML=markup
+    editor.route=markup
+  }
+  const vbar=$('.voiceBar'),vmark=voiceControlsMarkup()
+  if(vbar&&(editor.voiceBar!==vmark||!vbar.firstElementChild)){
+    vbar.innerHTML=vmark
+    editor.voiceBar=vmark
+  }
+  prepareQuota()
+  const delegate=$('#delegate')
+  delegate.hidden=!enabled('bridget')
+  const att=$('.attachments')
+  att.innerHTML=renderAttachmentStrip(editor.files,attachment)
+  hydrateImageThumbs(att,f.project)
+  $('.composerRefs').innerHTML=refChips(editor.refs,true)
+  paintHeld()
+  const change=f.handoff!=null||f.target!==f.agent
+  $('.handoff').innerHTML=change?'<div class="line wrap">'+button('reviewHandoff','ArrowRightLeft','La suite va à '+target().name,
+    'Revoir l’agent choisi et le texte qui lui sera transmis.','small',f.id)+
+    (f.history.length?button('backTarget','Undo2','Annuler','Revenir à l’agent de cette conversation. Rien n’est envoyé.','small'):'')+'</div>':''
+  const disconnected=target().kind!=='local'&&!enabled('bridget')
+  const unlaunched=!disconnected&&target().kind==='auto'&&!s.launch
+  const owner=agent(s.f.agent)
+  const peer=stations?.stations.find(p=>p.id===owner?.peer)
+  const moved=owner?.custody==='retired'
+  $('.connectionNote').innerHTML=s.offline?'<span class="offlineStatus" role="status">'+icon('WifiOff')+
+    'Hors ligne · Lecture seule au '+new Date(s.offline).toLocaleString('fr-FR')+'</span>':
+    locked()?'<div class="line wrap">'+icon('LockKeyhole')+'<span>Lecture seule · '+(moved?'Transfert vers ':'Préparation pour ')+esc(peer?.label||'l’autre poste')+'</span>'+
+      (!browser?button('transfer','ArrowRightLeft','Voir le transfert','Vérifier le poste responsable et reprendre la même passation.','small outlined',owner.id):
+        moved&&peer?button('follow','ArrowRight','Ouvrir','Retrouver le fil sur son nouveau poste.','small outlined',owner.id):'')+'</div>':
+    disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Projet et liaisons pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):
+    unlaunched?'<span>Bridget Desktop n’a pas encore le droit de lancer des agents.</span>'+launchNote():''
+  updateButtons()
+  fit()
+}
+function changed(){
+  const ed=editor
+  ed.count++
+  ed.controller.notifierChangement({text:$('#msg').value,files:[...ed.files],refs:[...ed.refs],count:ed.count})
+  updateButtons()
+  size()
+}
+async function save(){
+  const ed=editor
+  if(!ed||ed.saved===ed.count)return
+  // Une écriture antérieure peut être en cours. On attend aussi celle de la
+  // dernière frappe avant toute navigation, fermeture ou émission.
+  while(ed===editor&&ed.saved!==ed.count){
+    const previous=ed.saved
+    await ed.controller.forcerEnregistrement()
+    await ed.writing
+    if(ed.error)throw ed.error
+    if(previous===ed.saved&&ed.saved!==ed.count)throw Error('Le brouillon est toujours en cours d’enregistrement.')
+  }
+}
+export function mountComposer(){
+  clearEditor()
+  const f=s.f,host=$('.foot')
+  if(f.archived){
+    host.innerHTML='<div class="closed">'+icon('Archive')+'Ce fil est archivé.'+button('archive','ArchiveRestore','Rouvrir','Réactiver cet échange. Le brouillon et les pièces sont conservés.','outlined',f.id)+'</div>'
+    return
+  }
+  host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
+    '<textarea id="msg" rows="2" placeholder="Écrire un message… ($ compétence, @ fichier, coller une image)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre message reste dans le brouillon de ce fil jusqu’à l’envoi. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
+    '<div class="line footbar">'+button('attach','Paperclip','','Joindre une copie locale d’un fichier. Les messages Bridget acceptent du texte. Les images nécessitent un modèle local compatible.')+
+    button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
+    '<span class="voiceBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
+    button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
+  const field=$('#msg')
+  field.value=f.draft.text
+  const ed={id:f.id,files:f.draft.files.slice(),refs:(f.draft.refs||[]).slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
+  const lamp=window.DraftKit.creerIndicateurBrouillon(document)
+  $('#draftLamp').append(lamp.element)
+  ed.controller=window.DraftKit.creerControleurSauvegardeAuto({delaiMs:240,
+    enregistrer(v){
+      if(ed.saved>=v.count)return
+      if(s.offline)throw Error('Hors ligne. Le texte reste dans cette fenêtre.')
+      if(ed.conflict)throw Error('Choisissez le brouillon à conserver avant toute modification.')
+      ed.writing=api.draft({id:f.id,generation:ed.generation,version:ed.version,text:v.text,files:v.files,refs:v.refs}).then(({version})=>{
+        ed.version=version
+        if(s.f?.id===ed.id){s.f.version=version;s.f.draft={text:v.text,files:v.files,refs:v.refs}}
+        ed.saved=v.count
+        ed.error=null
+      }).catch(async e=>{
+        ed.error=e
+        if(ed===editor){
+          const thread=await api.thread({id:ed.id}).catch(()=>null)
+          if(ed===editor)reconcileDraft(thread)
+        }
+        throw e
+      })
+      return ed.writing
+    },
+    surEtat:(value,detail)=>{
+      lamp.definirEtat(value,detail)
+      if(ed===editor&&!ed.conflict&&(value==='erreur'||value==='conflit'))toast(detail||'Le brouillon reste dans la saisie.',true)
+    }})
+  editor=ed
+  let width
+  ed.resize=new ResizeObserver(([entry])=>{
+    if(ed===editor&&width!==entry.contentRect.width){
+      width=entry.contentRect.width
+      if(width)size()
+    }
+  })
+  ed.resize.observe(field)
+  field.oninput=changed
+  ed.rich=attachRichComposer({
+    field,
+    composerEl:$('.composer',host),
+    tokenHost:$('.composerTokens',host),
+    projectId:f.project,
+    api,
+    onFilesUploaded:files=>addFiles(files,ed),
+    onTextMutated:changed,
+    onOpenImage:(fileId,name)=>openImageLightbox(f.project,fileId,name),
+    onError:fail,
+  })
+  field.onkeydown=e=>{
+    if(ed.rich?.handleKeydown(e))return
+    if(e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&!e.altKey&&!e.ctrlKey){
+      e.preventDefault()
+      if(!e.repeat&&!$('#send').disabled)doAction('send')
+    }
+  }
+  controls()
+  size()
+}
+export function reconcileDraft(f){
+  const ed=editor
+  if(!f||!ed||ed.id!==f.id||ed.version===f.version&&ed.generation===f.generation)return
+  if(ed.saved===ed.count&&!ed.error){
+    mountComposer()
+    return
+  }
+  if(ed.saved!==ed.count&&!ed.error&&!ed.conflict){
+    ed.writing.then(()=>{if(ed===editor&&(ed.version<f.version||ed.generation!==f.generation))conflict(ed,f)}).catch(()=>{})
+    return
+  }
+  conflict(ed,f)
+}
+function conflict(ed,f){
+  ed.conflict=f
+  $('#msg').readOnly=true
+  $('.draftConflict').innerHTML=button('resolveDraft','MessageCircleQuestion','Deux brouillons à comparer',
+    'Un autre appareil a modifié ce fil. Votre texte est conservé ici. Choisissez la version à garder.','outlined')
+  updateButtons()
+}
+async function resolveDraft(){
+  const ed=editor
+  if(!ed?.conflict)return
+  const local=$('#msg').value
+  const f=await api.thread({id:ed.id})
+  if(ed!==editor)return
+  const d=dialog('Quel brouillon conserver ?',note('Un autre appareil a modifié la saisie. Aucun message ne sera envoyé.')+
+    '<div class="stack">'+area('here','Sur cet appareil',local,'readonly')+note(ed.files.map(f=>f.name).join(' · '))+
+    area('there','Enregistré sur le poste',f.draft.text,'readonly')+note(f.draft.files.map(f=>f.name).join(' · '))+
+    '<div class="line wrap end"><button class="bt outlined" id="keepTheirs">Utiliser le texte enregistré</button>'+
+    '<button class="bt outlined" id="combine">Réunir les deux</button><button class="bt primary" id="keepMine">Garder ma saisie</button></div></div>','wide')
+  async function apply(choice){
+    if(ed!==editor)return
+    if(choice!=='theirs'){
+      const both=choice==='both'
+      const text=both?[f.draft.text,local].filter(Boolean).join('\n\n'):local
+      const files=both?[...new Map([...f.draft.files,...ed.files].map(file=>[file.id,file])).values()]:ed.files
+      await api.draft({id:f.id,text,files,refs:both?[...(f.draft.refs||[]),...ed.refs].slice(0,8):ed.refs,version:f.version,generation:f.generation})
+    }
+    await go('reload',{resetDraft:true})
+    if(d.isConnected)closeDialog()
+    $('#msg')?.focus()
+  }
+  for(const [id,choice] of [['keepTheirs','theirs'],['combine','both'],['keepMine','mine']])
+    $('#'+id,d).onclick=()=>apply(choice).catch(fail)
+}
+async function addFiles(files,ed=editor){
+  if(!ed||ed!==editor||s.sending)throw Error('Ouvrez un fil actif avant de joindre les pièces.')
+  const added=files.filter(f=>!ed.files.some(old=>old.id===f.id))
+  if(added.length+ed.files.length>12)throw Error('Vous pouvez joindre au plus douze pièces.')
+  ed.files.push(...added)
+  changed()
+  controls()
+  await save()
+  $('#msg').focus()
+}
+const nearby=new Map()
+async function contactScope(a,project,fresh=false){
+  if(a.kind!=='contact')return
+  // Déjà vérifié dans ce projet : ne pas faire attendre chaque envoi.
+  if(!fresh&&Date.now()-(nearby.get(project+a.address)||0)<10*60000)return
+  const to=(await api.directory({id:project,all:true})).find(v=>v.address===a.address)
+  if(!to)throw Error('Cet agent n’est plus annoncé. Le brouillon reste ici. Vérifiez le répertoire Bridget.')
+  if(!to.external){nearby.set(project+a.address,Date.now());return}
+  return new Promise(resolve=>{
+    const d=dialog('Écrire dans un autre projet',
+      '<form class="stack"><strong>'+esc(a.name)+'</strong>'+note(to.projectHost+' · '+to.root)+
+      note('Seuls votre message, vos consignes et les pièces de la saisie seront transmis. Le motif accompagne cet envoi.')+
+      area('reason','Pourquoi cet agent doit-il intervenir ?','','required maxlength="512"')+
+      '<div class="line end formEnd">'+button('dismissDialog','','Annuler','Conserver le brouillon.','outlined')+submit('Envoyer')+'</div></form>')
+    d.addEventListener('close',()=>resolve(null),{once:true})
+    actForm($('form',d),({reason})=>{
+      if(!reason.trim())throw Error('Indiquez le motif de cet envoi.')
+      resolve({address:a.address,projectHost:to.projectHost,root:to.root,reason})
+      closeDialog()
+    })
+    $('textarea',d).focus()
+  })
+}
+async function send(){
+  if(!editor||s.sending||$('#send').disabled)return
+  const ed=editor,f=s.f
+  s.sending=true
+  updateButtons()
+  try{
+    await save()
+    if(s.f?.id!==ed.id)throw Error('La conversation a changé avant l’envoi.')
+    const key=crypto.randomUUID(),field=$('#msg'),text=field.value
+    const post=scope=>api.send({key,thread:f.id,target:f.target,generation:ed.generation,version:ed.version,text,scope})
+    // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
+    await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
+    field.value=''
+    size()
+    const giveBack=async()=>{
+      if(s.f?.id===f.id&&field.isConnected&&!field.value){field.value=text;size()}
+      await go('hideSending')
+    }
+    try{
+      const scope=await contactScope(agent(f.target),f.project)
+      if(scope===null)return giveBack()
+      if(s.f?.id!==ed.id||s.f.target!==f.target)throw Error('Le destinataire a changé. Vérifiez le brouillon.')
+      try{await post(scope)}
+      catch(error){
+        if(scope||!/autre projet/.test(error.message))throw error
+        nearby.clear()
+        const chosen=await contactScope(agent(f.target),f.project,true)
+        if(!chosen)return giveBack()
+        await post(chosen)
+      }
+    }catch(error){await giveBack();throw error}
+    if(s.f?.id===f.id){
+      await go('reload',{resetDraft:true,end:Boolean(f.hasNewer)})
+    }
+  }finally{
+    s.sending=false
+    updateButtons()
+    $('#msg')?.focus()
+  }
+}
+async function delegate(){
+  if(!s.f||s.f.archived)throw Error('Ouvrez une conversation pour déléguer.')
+  if(!enabled('bridget'))return go('settings','project')
+  const f=s.f,p=s.p
+  const link=f.kairn?.share&&enabled('kairn',p)?f.kairn:null
+  let opts={}
+  const d=dialog('Déléguer une mission','<form class="stack">'+area('task','Travail à confier au sous-agent','','required maxlength="64000" placeholder="Décrivez le résultat attendu et les vérifications à faire."')+
+    check('share','Joindre un extrait de cette conversation',false,'Prévisualiser et modifier les derniers échanges avant l’envoi. Aucune pièce du brouillon ne sera jointe.')+
+    '<div id="excerpt" hidden>'+area('context','Extrait transmis','','maxlength="10000"')+'</div>'+
+    (link?check('taskLink','Joindre la référence Kairn · '+link.title,true,
+      'Partager la référence '+link.project+' / '+link.item+' choisie dans ce fil. Décocher pour cette mission uniquement. Les pièces ne sont pas jointes.'):'')+
+    '<div class="stack" id="delegationDefaults"></div>'+
+    note('Votre brouillon et ses pièces restent ici.')+
+    '<div class="line end formEnd">'+button('dismissDialog','','Annuler','Fermer sans confier de travail.','outlined')+submit('Déléguer')+'</div></form>','wide')
+  const form=$('form',d)
+  const update=()=>go('defaultsEditor',{host:$('#delegationDefaults'),project:p,options:opts,base:defaults(null,p),
+    onChange:next=>{opts=next;update().catch(fail)}})
+  form.elements.share.onchange=async e=>{
+    $('#excerpt',form).hidden=!e.target.checked
+    if(e.target.checked&&!form.elements.context.value)form.elements.context.value=await api.context({id:f.id})
+  }
+  form.elements.task.focus()
+  await update()
+  const key=crypto.randomUUID()
+  actForm(form,async v=>{
+    await save()
+    if(f.id!==s.f?.id)throw Error('La conversation a changé.')
+    const reference=link&&v.taskLink?{project_id:link.project,item_id:link.item}:null
+    await api.send({key,thread:f.id,target:f.target,generation:editor.generation,version:editor.version,text:v.task,options:opts,delegate:true,reference,context:v.share?v.context:''})
+    closeDialog()
+    await go('reload',{end:true})
+  })
+}
+
+async function toggleAutoSpeak(){
+  const owner=agent(s.f?.agent)
+  if(!owner||s.offline)return
+  const next=!owner.auto_speak
+  const saved=await api.agentVoice({id:owner.id,autoSpeak:next})
+  owner.auto_speak=saved?.auto_speak??(next?1:0)
+  controls()
+  toast(next?'Lecture automatique des résumés activée pour cette discussion.':'Lecture automatique désactivée pour cette discussion.')
+}
+function placeAbove(menu,anchor){
+  const r=anchor.getBoundingClientRect()
+  const h=menu.offsetHeight
+  const top=r.top-h-6>=8?r.top-h-6:clamp(r.bottom+6,8,Math.max(8,innerHeight-h-8))
+  menu.style.left=clamp(r.left,8,Math.max(8,innerWidth-menu.offsetWidth-8))+'px'
+  menu.style.top=top+'px'
+}
+async function openVoiceMenu(_id,el){
+  const owner=agent(s.f?.agent)
+  if(!owner||!el)return
+  if($('#popup')?.trigger===el){dismiss();return}
+  const menu=popup(el,'<div class="voiceMenuHead">Voix de « '+esc(owner.name)+' »</div>'+waiting('Lecture des voix disponibles'),'voiceMenu')
+  menu.reposition=()=>placeAbove(menu,el)
+  placeAbove(menu,el)
+  try{
+    const raw=await api.voices()
+    if(!menu.isConnected)return
+    const list=Array.isArray(raw)?raw.map(v=>typeof v==='string'?{id:v,label:v}:v):
+      Array.isArray(raw?.voices)?raw.voices:[]
+    cachedVoices=list
+    const currentVoice=owner.voice||''
+    const globalLabel=shortVoiceName(s.prefs?.voice)||(raw?.engine==='kyutai'?'Estelle':'système')
+    const item=(id,label,selected)=>'<button type="button" class="bt fill voiceOpt'+(selected?' isSelected':'')+'" data-voice-pick="'+esc(id)+'">'+
+      '<span class="voiceCheck">'+(selected?icon('Check',14):'')+'</span><span class="voiceOptLbl">'+esc(label)+'</span></button>'
+    const rows=[item('','Par défaut ('+globalLabel+')',!currentVoice)]
+    if(currentVoice&&!list.some(v=>v.id===currentVoice))rows.push(item(currentVoice,shortVoiceName(currentVoice)+' · indisponible',true))
+    for(const v of list)rows.push(item(v.id,v.label||v.id,v.id===currentVoice))
+    menu.innerHTML='<div class="voiceMenuHead">Voix de « '+esc(owner.name)+' »</div>'+
+      '<div class="voiceMenuList">'+rows.join('')+'</div>'+
+      '<div class="voiceMenuFoot">'+button('settings','SlidersHorizontal','Réglages de lecture vocale…','Régler la jauge du résumé, le modèle et la vitesse de lecture.','fill','responses')+'</div>'
+    placeAbove(menu,el)
+    for(const btn of menu.querySelectorAll('[data-voice-pick]')){
+      btn.onclick=async()=>{
+        const chosen=btn.dataset.voicePick||''
+        dismiss()
+        try{
+          const saved=await api.agentVoice({id:owner.id,voice:chosen})
+          owner.voice=saved?.voice??chosen
+          stopVoice()
+          controls()
+          toast(chosen?'Voix de '+owner.name+' : '+(shortVoiceName(chosen)||chosen)+'.':'Voix par défaut rétablie pour '+owner.name+'.')
+        }catch(e){fail(e)}
+      }
+    }
+  }catch(error){
+    if(menu.isConnected){
+      menu.innerHTML='<div class="voiceMenuHead">Voix de « '+esc(owner.name)+' »</div>'+errorHtml(error)
+      placeAbove(menu,el)
+    }
+  }
+}
+
+export function startComposer(){
+  window.addEventListener('resize',size)
+  register({
+    save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceMenu:openVoiceMenu,
+    async attach(){
+      if(!editor)throw Error('Ouvrez une conversation pour joindre une pièce.')
+      const ed=editor,files=await api.openFiles({id:s.p.id})
+      if(files.length)await addFiles(files,ed)
+    },
+    addFiles,
+    async addRef({message,quote=''}){
+      const ed=editor,m=s.f?.messages.find(v=>v.id===message)
+      if(!ed||!m||s.sending)throw Error('Ouvrez une conversation pour répondre à un message.')
+      if(ed.refs.some(r=>r.message===message&&(r.quote||'')===quote)){$('#msg').focus();return}
+      if(ed.refs.length>=8)throw Error('Votre message contient déjà huit références.')
+      const name=m.role==='user'?'Vous':agent(m.meta?.target)?.name||agent(s.f.agent)?.name||'Agent'
+      ed.refs.push({message,quote,role:m.role,name,time:m.time,excerpt:(quote||m.body).replace(/\s+/g,' ').trim().slice(0,160)})
+      changed()
+      controls()
+      $('#msg').focus()
+      await save()
+    },
+    dropRef(index){editor.refs.splice(Number(index),1);changed();controls();$('#msg').focus();return save()},
+    refreshHeld:()=>paintHeld(true),
+    detach(id){editor.files=editor.files.filter(f=>f.id!==id);changed();controls();return save()},
+    async insert(text){
+      const f=$('#msg')
+      if(!f||s.sending)throw Error('Ouvrez une conversation pour ajouter du texte au brouillon.')
+      const content=(f.value&&!f.value.endsWith('\n')?'\n':'')+String(text)
+      if(f.value.length+content.length>f.maxLength)throw Error('Ce texte est trop long pour le brouillon.')
+      f.value+=content
+      changed()
+      f.focus()
+      await save()
+      toast('Ajouté au brouillon.')
+    }
+  })
+}

@@ -1,0 +1,96 @@
+#desktop .sk-overlay{z-index:210;background:#1015264a}
+#desktop .sk-modal{font-family:InterLocal,system-ui,sans-serif;letter-spacing:-.012em;border-radius:16px;box-shadow:0 20px 82px #0e132b42;border:var(--line)}
+#desktop .sk-nav{background:var(--rail)}
+#desktop .sk-nav-title{font-size:16px;letter-spacing:-.03em}
+#desktop .sk-head h2,#desktop .sk-head-title{font-size:19px;letter-spacing:-.03em}
+#desktop .sk-body{padding:21px 24px;overflow-x:hidden;user-select:text;scrollbar-width:thin}
+.preferences{font-size:13px;gap:17px}
+.preferences .note{color:color-mix(in srgb,var(--text) 32%,var(--muted))}
+.preferences .bt{align-self:flex-start;max-width:100%}
+.preferences .field>span,.switchRow>span,.linkSetting strong{font-weight:550}
+.preferences .prefBlock{margin-top:5px}
+.syncBox{display:grid;gap:8px;min-width:0;border:var(--line);border-radius:11px;padding:16px;background:var(--panel);overflow-wrap:anywhere}
+.syncBox>strong{font-size:14px;font-weight:600}
+.syncBox progress{accent-color:var(--accent);height:8px;width:100%}
+.syncBox [data-controls]{margin-top:5px}
+.syncBox details{color:var(--warn)}
+.syncBox details .stack{color:var(--text)}
+.prefBlock h3{margin-bottom:5px}
+.switchRow,.linkSetting{display:flex;align-items:center;justify-content:space-between;gap:25px;padding:3px 0;font-size:13px;line-height:1.55}
+.switchRow{cursor:pointer}
+.switchRow small,.linkSetting small{font-weight:430;margin-top:3px}
+.switchRow input{appearance:none;flex:none;width:33px;height:20px;position:relative;background:var(--border-strong);border-radius:10px;cursor:pointer;margin:0}
+.switchRow input:checked{background:var(--accent)}
+.switchRow input:before{content:"";position:absolute;inset:3px auto auto 3px;width:14px;height:14px;background:white;border-radius:100%;box-shadow:0 1px 3px #02021738}
+.switchRow input:checked:before{left:16px}
+.linkSetting select,.preferences select{background:var(--panel);color:var(--text);border:var(--line);border-radius:8px;font-size:12.5px;padding:7px;min-height:32px}
+.linkSetting select{flex:none}
+.linkSetting{border-bottom:var(--line);padding:11px 0}
+.linkSetting:first-child{padding-top:0}
+.preferences .formEnd{padding-top:6px}
+.preferences .speed{display:flex;align-items:center;font-size:12px;gap:18px}
+.speed input{flex:1}
+.briefField{border:0;margin:0;padding:0;display:grid;gap:8px;min-width:0}
+.briefField legend{font-weight:550;font-size:13px;padding:0}
+.briefGauge{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;padding:4px;background:var(--surface);border:var(--line);border-radius:11px}
+.briefStop{position:relative;cursor:pointer;margin:0}
+.briefStop input{position:absolute;opacity:0;inset:0;margin:0;cursor:pointer}
+.briefStop span{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:7px 6px;border-radius:8px;border:1px solid transparent;text-align:center;min-height:46px;transition:background .12s,border-color .12s}
+.briefStop strong{font-size:12.5px;font-weight:560;line-height:1.2}
+.briefStop small{font-size:11px;color:var(--muted);line-height:1.2}
+.briefStop input:checked+span{background:var(--panel);border-color:var(--accent-border,var(--accent));box-shadow:0 1px 4px #00000010}
+.briefStop input:checked+span strong{color:var(--accent)}
+.briefStop input:focus-visible+span{outline:2px solid var(--accent);outline-offset:1px}
+.briefModelWrap{display:grid;gap:6px}
+.briefModelWrap.isMuted select{opacity:.65}
+.briefPrivacy{margin:0;font-size:12px}
+@media (max-width:560px){
+  .briefGauge{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+.instructions summary{font-weight:540;cursor:pointer}
+.instructions .stack{margin-top:12px}
+#desktop .nk-stack{margin-top:18px}
+#desktop .nk-title{font-weight:575}
+#desktop .nk-item .nk-title{font-weight:485}
+.usageRows{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(255px,100%),1fr));gap:12px}
+.subscription{background:var(--panel);border:var(--line);border-radius:10px;padding:15px;display:flex;flex-direction:column;gap:11px;font-size:13px;overflow-wrap:anywhere;min-width:0}
+.subscription .meter{flex-wrap:wrap;gap:6px}
+.subscription .line{font-size:13px}
+.subscription .wrap{gap:12px}
+#desktop .sk-modal .field textarea{min-height:68px}
+@media (max-width:880px){
+  #desktop .sk-modal{grid-template-columns:204px minmax(0,1fr)}
+  #desktop .sk-body{padding:15px}
+  .linkSetting{gap:10px}
+}
+@media(max-width:720px){
+  #desktop .sk-modal{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);height:calc(100dvh - 16px)}
+  #desktop .sk-head{align-items:flex-start;padding:12px 14px;gap:8px}
+  #desktop .sk-head-desc{line-height:1.4}
+  #desktop .sk-nav{min-height:0;max-height:min(225px,34dvh)}
+  #desktop .sk-nav-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));overflow:auto;scrollbar-width:thin;padding:5px 10px 8px;min-height:44px}
+  #desktop .sk-nav-btn{padding:7px;min-height:36px}
+  #desktop .sk-nav-btn-txt{white-space:normal;overflow-wrap:anywhere;line-height:1.3;text-align:left}
+  .browser #desktop .sk-search-wrap{display:none}
+  #desktop .sk-group-lbl,#desktop .sk-nav-badge,#desktop .sk-kbd{display:none}
+  #desktop .sk-body{padding:14px}
+}
+@media(max-height:500px) and (max-width:760px){
+  #desktop .sk-nav-title,#desktop .sk-search-wrap,#desktop .sk-head-desc{display:none}
+}
+.pronunciations{border-top:var(--line);padding-top:17px;gap:14px}
+.sayForm{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:10px 12px}
+.sayActions{grid-column:1/-1;flex-wrap:wrap}
+.sayRows{display:grid}
+.sayRow{display:grid;grid-template-columns:minmax(0,1fr) 150px auto;align-items:center;gap:12px;padding:5px 0;border-top:var(--line)}
+.sayRow:first-child{border-top:0}
+.sayText{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:12px;overflow-wrap:anywhere}
+.sayText strong{font-weight:560}
+.sayRow small{color:var(--muted);font-size:11.5px;text-align:right}
+@media(max-width:620px){
+  .sayForm,.sayText{grid-template-columns:minmax(0,1fr)}
+  .sayText{gap:2px}
+  .sayRow{grid-template-columns:minmax(0,1fr) 98px auto;gap:6px}
+}
+.launchSetting .bt{flex:none}
+.launchSetting+*{margin-top:4px}

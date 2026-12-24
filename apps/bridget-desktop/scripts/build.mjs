@@ -1,0 +1,96 @@
+import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const releases = JSON.parse(readFileSync(join(root, 'modules.json'), 'utf8'))
+const sibling = resolve(root, '../../../77.modules-prives')
+const repo = resolve(process.env.BRIDGET_MODULES || (existsSync(sibling) ? sibling : join(homedir(),'Nextcloud/10.Scripts/77.modules-prives')))
+const vendor = join(root, 'renderer/vendor')
+mkdirSync(vendor, { recursive: true })
+copyFileSync(resolve(root, '../../assets/branding/bridget-logo.svg'),join(vendor,'bridget-logo.svg'))
+const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex')
+
+for (const [name, expected] of Object.entries(releases)) {
+  const pkg = join(repo, 'packages', name)
+  if (!existsSync(join(pkg, 'package.json'))) {
+    throw Error('Distribution privée absente. Définir BRIDGET_MODULES avec le chemin du dépôt modules-prives.')
+  }
+  const meta = JSON.parse(readFileSync(join(pkg,'package.json'), 'utf8'))
+  if (meta.name !== '@guthubrx/' + name || meta.version !== expected.version) {
+    throw Error(name + ' nécessite la version ' + expected.version)
+  }
+  if (expected.serveur) {
+    const src = join(pkg,'dist','serveur','securite.js')
+    if (digest(src) !== expected.serveur) throw Error('Distribution serveur modifiée, vérifier '+name)
+    const folder=join(root,'main','vendor')
+    mkdirSync(folder,{recursive:true})
+    copyFileSync(src,join(folder,name+'.cjs'))
+    continue
+  }
+  for (const suffix of ['css', 'iife.js']) {
+    const file = name + '.' + suffix
+    const src = join(pkg, 'dist', file)
+    if (digest(src) !== expected[suffix]) throw Error('Distribution modifiée, vérifier ' + file)
+    copyFileSync(src, join(vendor, file))
+  }
+}
+
+const deps = join(root, 'node_modules')
+const assets = {
+  'lucide.js': 'lucide/dist/umd/lucide.min.js',
+  'inter.woff2':'@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
+  'inter-ext.woff2':'@fontsource-variable/inter/files/inter-latin-ext-wght-normal.woff2',
+  'xterm.js':'@xterm/xterm/lib/xterm.js',
+  'fit.js':'@xterm/addon-fit/lib/addon-fit.js',
+  'xterm.css':'@xterm/xterm/css/xterm.css'
+}
+for (const [name, path] of Object.entries(assets)) copyFileSync(join(deps,path), join(vendor,name))
+for (const icon of ['openai','claude-color','gemini-color','antigravity-color','cursor','ollama','qwen-color','mistral-color']) {
+  copyFileSync(join(deps,'@lobehub/icons-static-svg/icons', icon + '.svg'), join(vendor,icon+'.svg'))
+}
+const notices = []
+for (const name of ['lucide','@fontsource-variable/inter','@lobehub/icons-static-svg','@xterm/xterm','@xterm/addon-fit','node-pty']) {
+  const pkg = join(deps, name)
+  const lic = join(pkg, 'LICENSE')
+  const meta = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
+  notices.push(name + ' ' + meta.version + ' ' + meta.license + '\n' +
+    (existsSync(lic) ? readFileSync(lic,'utf8') : '© LobeHub. https://github.com/lobehub/lobe-icons'))
+}
+writeFileSync(join(vendor,'NOTICE.txt'),notices.join('\n\n'))
+if (process.platform === 'darwin') {
+  chmodSync(join(deps, 'node-pty/prebuilds/darwin-' + process.arch, 'spawn-helper'), 0o755)
+}
+console.log('Distributions locales vérifiées et prêtes pour le bureau.')
+
+// Même graphique, mêmes interactions et mêmes calculs que dans la console.
+// Seuls la barre de navigation et le thème sont fournis par le Bureau.
+const consoleAssets=resolve(root,'../../crates/bridget-daemon/assets/console')
+const panel=readFileSync(join(consoleAssets,'views/efficiency_cockpit.js'),'utf8')
+const style=readFileSync(join(consoleAssets,'styles.css'),'utf8')
+const start=style.indexOf('.ef-controls-bar {')
+const end=style.indexOf('}',style.indexOf('.ef-sim-note {',start))
+if(start<0||end<=start||!panel.includes('from "./usage_analytics.js"')||!panel.includes('getAttribute("data-theme")'))
+  throw Error('Vérifier la compatibilité des graphiques de la console avec le Bureau.')
+writeFileSync(join(vendor,'efficiency.css'),style.slice(start,end+1))
+writeFileSync(join(vendor,'efficiency.mjs'),panel
+  .replace('from "./usage_analytics.js"','from "../efficiency-bar.mjs"')
+  .replace('getAttribute("data-theme")','getAttribute("data-mode")')
+  // Les deux séries gardent les couleurs de la légende pour chaque classe.
+  .replace('const col = cols[c.class_code] || cols.other;', 'const col = cols.S;')
+  .replace(/\$\{(r\.cls_[sabc]|s\.tasks|d\.events_count|d\.buckets_count)\}/g,(_,key)=>'${esc('+key+')}')
+  .replace('qRows.slice(0, 12).map','qRows.map'))
+
+// Les règles de préparation ciblée proviennent de la révision qualifiée du service.
+// Le dépôt privé a été créé avant cette correction du service public.
+const {execFileSync}=await import('node:child_process')
+const app=execFileSync('git',['show','5688e6171b64482a8d8b1b1994b714783a485a9a:crates/bridget-daemon/assets/console/app.js'],{cwd:root,encoding:'utf8'})
+const targets=app.slice(app.indexOf('function resolveSubscriptionMachineTargets('),app.indexOf('async function handleManageUsageAccount('))
+if(!targets.startsWith('function resolveSubscriptionMachineTargets(')||!targets.includes('function verifyPreparedConnections('))
+  throw Error('Règles de connexion ciblée introuvables.')
+writeFileSync(join(root,'main/vendor/targets.mjs'),targets+'\nexport {resolveSubscriptionMachineTargets,verifyPreparedConnections}\n')
+
+const {services}=await import('./services.mjs')
+services(vendor,file=>file==='app.js'?app:execFileSync('git',['show','5688e6171b64482a8d8b1b1994b714783a485a9a:crates/bridget-daemon/assets/console/'+file],{cwd:root,encoding:'utf8'}))

@@ -1,0 +1,354 @@
+import { createServer } from 'node:http'
+import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { lstatSync, readFileSync, rmSync, chmodSync } from 'node:fs'
+import { once } from 'node:events'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Transfer,transferCommands } from './transfer.mjs'
+import { guardCommand } from './custody.mjs'
+import { desktopService } from './service.mjs'
+import { requireThat } from './store.mjs'
+import { enabled } from './bridge.mjs'
+import { createReceiptReader } from '../renderer/checks.mjs'
+import { readRequest, checkRequest, checkAnchors, json, replyFailure, handleRemote, deviceCommands, exclusive, whileListening } from './network.mjs'
+import { Devices, createPortal } from './web.mjs'
+import { anchorScope,localReferences,verifiedLinks } from './anchors.mjs'
+import { accountManager } from './accounts.mjs'
+import { checkOverview,readIsolated,accountRequest as localAccounts } from './overview.mjs'
+import { ArchiveSync } from './sync.mjs'
+import { connectPeers, stationId } from './peers.mjs'
+import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
+
+const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','startConversation','draft','changeTarget','back',
+  'send','fork','held','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm'])
+
+// Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
+// le statut et les notifications restent disponibles, sans différer un envoi.
+const readsJournal=new Set(['tree','thread','list','findMessages','steps','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
+
+export async function listen(server,...args){
+  server.listen(...args)
+  await once(server,'listening')
+  return server
+}
+function configOf(dir){
+  const file=configuration(dir)
+  for(const path of [dir,file]){
+    const stat=lstatSync(path)
+    requireThat((path===dir?stat.isDirectory():stat.isFile())&&stat.uid===process.getuid()&&(stat.mode&0o077)===0,
+      'Le profil et sa configuration doivent rester privés.')
+  }
+  const config=JSON.parse(readFileSync(file,'utf8'))
+  return {...config,retirements:verifiedRetirements(dir,config)}
+}
+export async function startStation({dir,config=configOf(dir),binary,cli,env,network,measure,accountRequest=localAccounts}){
+  const {id,label,portal}=config
+  requireThat(stationId(id)&&typeof label==='string','Nom de poste invalide.')
+  const release=exclusive(dir)
+  const streams=new Set(),servers=[]
+  const local=new AsyncLocalStorage()
+  let service,closing=false,revision=randomUUID(),timer,mesh,sync,active=0
+  const stop=async()=>{
+    if(closing)return
+    closing=true
+    clearTimeout(timer)
+    await sync?.close()
+    for(const res of streams)res.end()
+    await Promise.all(servers.map(server=>new Promise(resolve=>{if(server.listening)server.close(resolve);else resolve()})))
+    await mesh?.close()
+    await service?.close()
+    release()
+  }
+  function changed(){
+    revision=randomUUID()
+  }
+  function emit(data){
+    if(['job','incoming','text','confirmed','issue'].includes(data.type))changed()
+    if(!streams.size)return
+    const event=JSON.stringify(data)+'\n'
+    for(const stream of streams){
+      if(stream.writableLength>4*1024*1024)stream.destroy()
+      else stream.write(event)
+    }
+  }
+  try{
+    service=desktopService({dir,binary,cli,env,emit,stationLabel:label,pick:async()=>local.getStore()?.files||(local.getStore()?.folder?[await service.browse(local.getStore().folder)]:[]),
+      confirm:async()=>local.getStore()?.confirmed===true})
+    const devices=new Devices(service.store)
+    devices.onRevoke=device=>mesh?.forget(device)
+    const list=()=>[{id,label,local:true,origin:portal?.origin},...mesh?.list()||[]]
+    const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version
+    const info=()=>({id,label,version,stations:list(),initial:config.initial,incoming:mesh?.incoming?.(),
+      measurements:!!config.measurements,tools:config.tools===true&&portal?.requireSSO===true,
+      toolsOrigin:list().find(p=>p.id===config.measurements)?.origin})
+    const rpc=async (q,remote,device)=>{
+      checkRequest(q)
+      active++
+      try{
+        const {name,params}=q
+        if(readsJournal.has(name)&&sync?.checkpoint)await sync.checkpoint
+        const result=await guardCommand(service.store,q,()=>{
+          if(remote)return local.run({confirmed:params.confirmed===true,folder:name==='project'?params.path:undefined},()=>handleRemote(service,q,device))
+          requireThat(Object.hasOwn(service.commands,name),'Action inconnue sur ce poste.')
+          return local.run(q.meta,()=>service.commands[name](params))
+        })
+        if(modifying.has(name)){
+          changed()
+          if(remote)emit({type:'remote-change',thread:params.thread||params.id})
+        }
+        if(name==='tree')return {...result,station:{id,label,version},revision}
+        if(name==='thread'&&result.origin&&result.messages.some(m=>['running','queued','pending'].includes(m.meta?.status)))sync?.follow()
+        if(name==='send'&&result?.thread)sync?.follow(45000)
+        if(name==='thread'&&sync?.opening(result))return {...result,recovering:true}
+        return result
+      }finally{active--}
+    }
+    let transfer
+    const reports=new Map()
+    const subscription=accountManager(accountRequest)
+    const resolving=new Map()
+    const journalMemo={} // Local à ce profil, jamais transmis au poste demandeur.
+    const canLink=peer=>peer?.control===true||peer?.id===config.measurements&&peer?.readLinks===true
+    function administration(from,q){
+      requireThat(q&&typeof q==='object','Opération inconnue.')
+      const sender=config.peers?.find(p=>p.id===from)
+      const control=from===id||sender?.control===true
+      if(q.action==='subscription'){
+        requireThat(control&&id===config.measurements&&config.tools===true&&portal?.requireSSO===true&&
+          (from===id||!q.device),'Gestion réservée au poste de contrôle.')
+        active++
+        return subscription(JSON.stringify([from,q.device||null]),q.params).finally(()=>{
+          active--
+          if(['save','switch','refresh','connect','replace','add','cancel','poll','keychain','removeApply'].includes(q.params?.op)){
+            for(const key of reports.keys())if(String(key).startsWith('limits'))reports.delete(key)
+          }
+        })
+      }
+      if(q.action==='measures'){
+        requireThat(control&&id===config.measurements,'Lecture réservée au poste de contrôle.')
+        checkOverview(q.params)
+        const e=q.params.efficiency
+        if(e&&q.params.simulation)return measure?measure(q.params):readIsolated('efficiency',q.params)
+        const kind=e?'efficiency':q.params.fleet?'fleet':q.params.limits?'limits':'measures'
+        const withAccountEmail=kind==='limits'&&q.withAccountEmail===true
+        requireThat(!q.params.connections||withAccountEmail,'Connexions réservées au bureau de gestion.')
+        const key=e?JSON.stringify([q.params.days,e.step,e.machine,e.provider,e.project,e.offset]):q.params.connections?'limits-connections':kind==='limits'&&withAccountEmail?'limits-management':kind==='measures'?q.params.days:kind
+        // Les filtres libres ne doivent pas accumuler indéfiniment des rapports.
+        if(e&&!reports.has(key)){
+          const keys=[...reports.keys()].filter(k=>typeof k==='string'&&k.startsWith('['))
+          if(keys.length>=12){
+            const victim=keys.find(k=>reports.get(k).done)
+            requireThat(victim,'Plusieurs lectures sont en cours. Actualisez dans un instant.')
+            reports.delete(victim)
+          }
+        }
+        const saved=reports.get(key)
+        if(saved&&(!saved.done||!q.params.refresh&&Date.now()-saved.at<45000))return saved.promise
+        const entry={at:Date.now(),done:false}
+        entry.promise=Promise.resolve().then(()=>measure?measure(q.params):
+          readIsolated(kind,q.params,undefined,undefined,withAccountEmail)).then(data=>{
+          if(kind==='limits'&&!withAccountEmail&&Array.isArray(data?.accounts)){
+            data={...data,accounts:data.accounts.map(({email:_email,placements:_placements,...account})=>account)}
+            delete data.placementsAvailable
+          }
+          entry.done=true
+          return data
+        },e=>{reports.delete(key);throw e})
+        reports.set(key,entry)
+        return entry.promise
+      }
+      if(q.action==='anchors'||q.action==='anchorScope'){
+        requireThat(from===id||canLink(sender),'Ce poste ne peut pas consulter les rattachements.')
+        if(q.action==='anchorScope'){
+          const scope=()=>anchorScope(service.store.db,q.nonce)
+          return sync?.checkpoint?sync.checkpoint.then(scope):scope()
+        }
+        checkAnchors(q.refs)
+        if(!q.refs.length)return []
+        const selection=JSON.stringify(q.refs)
+        if(resolving.has(selection))return resolving.get(selection)
+        // Les quatre périodes se partagent le lecteur. Une même consultation
+        // reste commune aux fenêtres et la suivante survit à un échec.
+        requireThat(resolving.size<4,'Plusieurs lectures sont en cours. Actualisez le relevé dans un instant.')
+        const previous=[...resolving.values()].at(-1)
+        const promise=(async()=>{
+          if(previous)await previous.catch(()=>{})
+          if(sync?.checkpoint)await sync.checkpoint
+          const links=await readIsolated('anchors',q.refs,dir,journalMemo)
+          return links.map((link,i)=>({id:q.refs[i].id,link}))
+        })().finally(()=>resolving.delete(selection))
+        resolving.set(selection,promise)
+        return promise
+      }
+      if(['issue','revoke','list','control'].includes(q.action))
+        requireThat(control,'Action réservée au poste de contrôle.')
+      // Accepter les profils de ce poste ne lui permet ni de saisir une
+      // commande au nom du propriétaire ni d'associer un nouveau navigateur.
+      else if(q.action!=='retirement'&&q.action!=='discard')
+        requireThat(control||sender?.receiveTransfers===true,'Ce poste n’est pas autorisé pour le transfert. Vérifiez le contrôle sur la machine d’arrivée.')
+      if(q.action==='control'){
+        requireThat(transferCommands.includes(q.name),'Commande inconnue.')
+        return transfer.command(q.name,q.params)
+      }
+      if(q.action==='list')return devices.list()
+      if(q.action==='revoke')return devices.revoke(q.id)
+      if(q.action==='issue'){
+        requireThat(portal,'L’accès par navigateur n’est pas configuré sur ce poste.')
+        return {...devices.issue(),url:portal.origin+'/bureau/'}
+      }
+      return transfer.receive(from,q)
+    }
+    if(network||config.peers?.length)mesh=await (network||connectPeers)({config,dir,service,receive:(q,d)=>rpc(q,true,d),
+      admin:administration,changed,emit})
+    transfer=new Transfer({service,dir,config,mesh,changed})
+    for(const name of transferCommands)service.commands[name]=params=>transfer.command(name,params)
+    function manage(station,q){
+      if(!station||station===id)return administration(id,q)
+      requireThat(mesh,'Poste non associé.')
+      return mesh.manage(station,q)
+    }
+    // Seule l'entrée utilisateur orchestre les deux consultations. Le pair
+    // sollicité ne redirige jamais l'appel vers un autre poste.
+    async function overview(station,params,device){
+      checkOverview(params)
+      requireThat(stationId(config.measurements),'Mesures indisponibles. Ce bureau ne possède pas de source de mesure.')
+      requireThat(!station||list().some(p=>p.id===station),'Poste inconnu.')
+      active++
+      try{
+        let report
+        // Le portail de gestion exige à la fois l’identité du site et un
+        // appareil associé. Un navigateur pairé en accès simple n’y accède pas.
+        requireThat(!params.efficiency||!device||config.tools===true&&portal?.requireSSO===true,
+          'Efficacité est réservée au bureau de gestion.')
+        const withAccountEmail=params.limits===true&&(!device||config.tools===true&&portal?.requireSSO===true)
+        requireThat(!params.connections||withAccountEmail,'Connexions réservées au bureau de gestion.')
+        try{report=await manage(config.measurements,{action:'measures',params,withAccountEmail})}
+        catch{throw Error('Mesures indisponibles. Vérifiez la connexion et les droits sur le poste de mesure.')}
+        const outdated='Mettez à jour le service de mesures de Bridget pour consulter cette vue.'
+        requireThat(Number.isFinite(report?.now),outdated)
+        if(params.limits&&!withAccountEmail&&Array.isArray(report.accounts)){
+          const {placementsAvailable:_available,...rest}=report
+          return {...rest,accounts:report.accounts.map(({email:_email,placements:_placements,...account})=>account)}
+        }
+        if(params.efficiency){
+          requireThat(params.simulation?Number.isFinite(report.simulation?.simulated_api_usd):
+            report.step===params.efficiency.step&&report.window_days===params.days&&Array.isArray(report.series)&&
+            Number.isSafeInteger(report.kpis?.total_tasks),outdated)
+          return report
+        }
+        if(params.fleet||params.limits)return report
+        requireThat(Array.isArray(report.missions)&&Array.isArray(report.samples)&&
+          report.missions.every(m=>typeof m?.id==='string')&&new Set(report.missions.map(m=>m.id)).size===report.missions.length,outdated)
+        let links=null
+        let refs=report.missions.map(({id,owner,child,parent,request,group})=>({id,owner,child,parent,request,group}))
+        try{
+          checkAnchors(refs)
+          if(refs.length&&station&&station!==id){
+            requireThat(canLink(config.peers?.find(p=>p.id===station)),'Ce poste ne peut pas recevoir les références.')
+            const nonce=randomUUID()
+            const names=await manage(station,{action:'anchorScope',nonce})
+            refs=localReferences(nonce,names,refs)
+          }
+          links=refs.length?verifiedLinks(refs,await manage(station||id,{action:'anchors',refs})):new Map()
+        }catch{/* Les mesures restent consultables sans le poste des échanges. */}
+        const missions=report.missions.map(({owner:_owner,child:_child,request:_request,...m})=>({...m,link:links?.get(m.id)||null}))
+        return {...report,missions,linksAvailable:links!==null}
+      }finally{active--}
+    }
+    function invoke(q,device){
+      checkRequest(q)
+      if(q.name==='stations')return info()
+      if(q.name==='subscription'){
+        requireThat(stationId(config.measurements)&&(!device||config.tools===true&&portal?.requireSSO===true&&id===config.measurements),
+          'Ouvrez le bureau de gestion avec un appareil associé.')
+        return manage(config.measurements,{action:'subscription',params:q.params,device:device||''})
+      }
+      if(q.name==='overview')return overview(q.station,q.params,device)
+      if(device&&deviceCommands.has(q.name)&&(!q.station||q.station===id))return service.commands[q.name](q.params)
+      if(q.station&&q.station!==id){
+        requireThat(mesh,'Poste inaccessible.')
+        if(!device&&transferCommands.includes(q.name))return mesh.manage(q.station,{action:'control',name:q.name,params:q.params})
+        return mesh.call(q.station,{name:q.name,params:q.params},device||'desktop')
+      }
+      return rpc({...q,station:undefined},!!device,device)
+    }
+    sync=new ArchiveSync({archive:service.archive,dir,notify:()=>emit({type:'incoming'})})
+    Object.assign(service.commands,{
+      syncStatus:()=>sync.status(),
+      syncControl:({action})=>sync.control(action),
+      changes:()=>({revision}),
+      hasTerminal:service.hasTerminal,
+      devices:async()=>{
+        const stations=list()
+        const entries=await Promise.all(stations.map(async row=>{
+          try{
+            const entries=await manage(row.id,{action:'list'})
+            return entries.map(item=>({...item,station:row.id,stationLabel:row.label}))
+          }catch{row.unavailable=true;return []}
+        }))
+        return {stations,devices:entries.flat(),incoming:mesh?.incoming?.(),unavailable:stations.filter(row=>row.unavailable).map(row=>row.label)}
+      },
+      deviceCode:({station})=>manage(station,{action:'issue'}),
+      deviceRevoke:({station,id})=>manage(station,{action:'revoke',id}),
+      health:()=>({...info(),busy:!!service.busy()||!!transfer.pending.size||active>1}),
+      windowClosed:()=>service.closeTerminals()
+    })
+    if(portal){
+      const web=createPortal({...portal,label,devices,invoke,tools:config.tools===true&&portal.requireSSO===true})
+      servers.push(web)
+      await listen(web,portal.port,'127.0.0.1')
+    }
+    const socket=socketPath(dir)
+    const stale=lstatSync(socket,{throwIfNoEntry:false})
+    if(stale){
+      requireThat(stale.isSocket()&&stale.uid===process.getuid(),'Le point de connexion local est occupé.')
+      rmSync(socket)
+    }
+    const server=createServer(whileListening((req,res)=>{
+      if(req.method==='GET'&&req.url==='/events'){
+        res.writeHead(200,{'Content-Type':'application/x-ndjson'})
+        res.write(JSON.stringify({type:'service-ready'})+'\n')
+        streams.add(res)
+        res.on('close',()=>streams.delete(res))
+        return
+      }
+      if(req.method!=='POST'||req.url!=='/call')return json(res,404,{ok:false})
+      readRequest(req,18*1024*1024).then(q=>invoke(q)).then(value=>json(res,200,{ok:true,value})).catch(e=>replyFailure(res,e))
+    }))
+    servers.push(server)
+    await listen(server,socket)
+    chmodSync(socket,0o600)
+    const readReceipts=createReceiptReader()
+    function inspect(){
+      if(closing)return
+      if(sync.checkpoint){sync.checkpoint.then(inspect);return}
+      const {store,bridge}=service
+      const projects=store.all('SELECT * FROM projects').filter(p=>enabled(store,p,'bridget'))
+      const known=new Set()
+      for(const p of projects){
+        if(!store.pref('owner:'+p.identity,null)||known.has(p.identity))continue
+        known.add(p.identity)
+        if(!bridge.links.has(p.identity)||bridge.links.get(p.identity).closed)
+          bridge.session(p).catch(()=>{})
+      }
+      const jobs=store.pendingJobs().filter(j=>j.kind!=='local'&&j.phase!=='emitted'&&projects.some(p=>p.id===j.project))
+      readReceipts(jobs,async j=>{
+        try{await service.commands.inspect({key:j.key})}
+        catch{return false}
+      }).catch(()=>{})
+      timer=setTimeout(inspect,jobs.length?5500:16000)
+    }
+    inspect()
+    return {service,sync,stop,invoke,portal:servers.length>1?servers[0]:null}
+  }catch(error){await stop();throw error}
+}
+
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+  process.umask(0o077)
+  const dir=resolve(process.argv[2])
+  const binary=join(dirnameOfServer(),'../../bridget-desktop-link')
+  const station=await startStation({dir,binary})
+  for(const signal of ['SIGTERM','SIGINT'])process.once(signal,()=>station.stop().catch(()=>{process.exitCode=1}))
+}
+function dirnameOfServer(){return fileURLToPath(new URL('.',import.meta.url))}
