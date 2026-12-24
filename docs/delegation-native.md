@@ -143,6 +143,11 @@ Legacy unproved discovery may require `bridget delegate-grant` from a human
 terminal. Attested inherited delegation does not require an additional grant.
 MCP never creates human grants, and revocation remains authoritative.
 
+Run `bridget desktop-access full` in a human terminal to give agents started from
+Bridget Desktop full access to every current and future project on that host. Agents
+cannot take this decision. `bridget desktop-access off` revokes it and stops new
+dispatches. Missions requested as read-only stay read-only.
+
 A registered operator client needs an explicit project mandate on its own host.
 Verify its identity and the canonical repository path in a human terminal.
 Run `bridget delegate-grant "$CLIENT" --cwd "$REPO" --posture discovery --operator`

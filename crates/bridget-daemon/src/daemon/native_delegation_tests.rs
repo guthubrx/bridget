@@ -31948,6 +31948,130 @@ fn mandate335_operator_requires_explicit_human_and_rechecks_project_and_revocati
     cleanup(&config);
 }
 
+#[test]
+#[cfg(not(feature = "operator-recovery"))]
+fn acces_complet_donne_par_une_personne_couvre_tous_les_projets_du_poste() {
+    use bridget_transport::protocol::{CommunicationProjectSource, PresenceMode};
+    let (shared, config, _rx, _reader, auto, _root) = routing168_fixture(1);
+    // Dossier sans Git : Bridget Desktop doit aussi pouvoir y travailler.
+    let folder = PathBuf::from(&auto.cwd).canonicalize().unwrap();
+    let cwd = folder.to_string_lossy().into_owned();
+    let host = {
+        let mut st = shared.lock().unwrap();
+        negotiate_operator_control(&mut st);
+        let host = st.host.clone();
+        let p = st.presences.get_mut("instance-1").unwrap();
+        p.host = host.clone();
+        p.transport = "operator".into();
+        p.agent_type = "operator".into();
+        p.mode = Some(PresenceMode::Cli);
+        st.conn_hosts.insert("conn-1".into(), host.clone());
+        st.native_permission_facts.clear();
+        host
+    };
+    let ask = |conn: &str, request| {
+        let DaemonToWrapper::NativeDelegationResult { result } = handle(conn, request, &shared)
+        else {
+            panic!()
+        };
+        result
+    };
+    let access = |full| NativeDelegationRequest::OperatorAccess {
+        host: host.clone(),
+        full,
+    };
+    let current = || parent_fact(&shared.lock().unwrap(), OWNER, "instance-1", None, None);
+    // Ni Bridget Desktop ni un agent ne peut s'accorder cet accès.
+    assert_ne!(ask("conn-1", access(true))["status"], "granted");
+    assert!(current().unwrap().is_none());
+    assert_eq!(ask("human", access(true))["status"], "granted");
+    // Tant que le projet n'est pas reconnu, rien n'est ouvert.
+    assert_eq!(current().unwrap_err(), "operator_project_required");
+    let announced = announce_communication_project(
+        &shared,
+        "conn-1",
+        &cwd,
+        CommunicationProjectSource::Git,
+        &host,
+        None,
+    );
+    assert!(
+        matches!(
+            announced,
+            DaemonToWrapper::ProjectContextResult {
+                project: Some(_),
+                ..
+            }
+        ),
+        "{announced:?}"
+    );
+    let fact = current().unwrap().unwrap();
+    assert_eq!(fact.cwd, cwd);
+    assert!(crate::native_permissions::unrestricted_source_scope(&fact));
+    assert_eq!(current().unwrap().unwrap(), fact, "le mandat reste stable");
+    assert_eq!(
+        ask("conn-1", NativeDelegationRequest::Catalogue)["operator_grant"],
+        "full"
+    );
+    let policy = |protocol: &str, posture| {
+        let st = shared.lock().unwrap();
+        let mut definition = st.registry.get("native-test").unwrap().clone();
+        // Un programme Claude réel n'est pas nécessaire : il n'est pas lancé.
+        let mut env = st.source_env.clone();
+        env.insert("PATH".into(), folder.as_os_str().to_owned());
+        env.insert("HOME".into(), folder.as_os_str().to_owned());
+        definition.protocol = protocol.into();
+        if protocol == "claude_stream_json" {
+            definition.command = "claude".into();
+            definition.args = vec![];
+            definition.claude_config_dir = Some(cwd.clone());
+        }
+        crate::native_permissions::child_policy(&fact, &definition, &folder, &env, Some(posture))
+            .map(|(policy, _)| policy)
+    };
+    std::fs::copy("/bin/sleep", folder.join("claude")).unwrap();
+    let edit = SpawnPosture::Development;
+    assert_eq!(
+        policy("codex_app_server", edit).unwrap()["sandbox_policy"],
+        json!({"type":"dangerFullAccess"})
+    );
+    assert_eq!(
+        policy("claude_stream_json", edit).unwrap()["permission_mode"],
+        "bypassPermissions"
+    );
+    assert_eq!(
+        policy("acp", edit).unwrap()["permission_mode"],
+        "full-access"
+    );
+    // Une mission de lecture demandée exprès reste en lecture.
+    assert_eq!(
+        policy("codex_app_server", SpawnPosture::Discovery).unwrap()["sandbox_policy"]["type"],
+        "readOnly"
+    );
+    // Un libellé complet sur une politique bornée ne donne rien de plus.
+    let mut forged = fact.clone();
+    forged.provider_policy = json!({"kind":"project","write":true,"network":false});
+    assert!(bridget_transport::protocol::validate_permissions(&forged, false).is_err());
+    // Répéter la décision ne coupe pas le travail en cours ; la retirer, si.
+    assert_eq!(ask("human", access(true))["status"], "granted");
+    assert_eq!(current().unwrap().unwrap(), fact);
+    assert_ne!(ask("conn-1", access(false))["status"], "revoked");
+    assert_eq!(ask("human", access(false))["status"], "revoked");
+    assert!(current().unwrap().is_none());
+    // Un retrait visant ce seul client l'emporte sur l'accès du poste.
+    assert_eq!(ask("human", access(true))["status"], "granted");
+    assert!(current().unwrap().is_some());
+    let revoke = NativeDelegationRequest::Grant {
+        agent_id: OWNER.into(),
+        cwd: cwd.clone(),
+        posture: SpawnPosture::Discovery,
+        revoke: true,
+    };
+    assert_eq!(ask("human", revoke)["status"], "revoked");
+    assert_eq!(current().unwrap_err(), "delegation_grant_required");
+    cleanup(&config);
+}
+
 fn install_origin_worker(
     st: &mut DaemonState,
     writer: UnixStream,

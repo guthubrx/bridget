@@ -1551,6 +1551,8 @@ impl DelegationStore {
             CREATE TABLE IF NOT EXISTS native_operator_mandates (
                 agent TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE,
                 project TEXT NOT NULL, mandate TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS native_operator_hosts (
+                host TEXT PRIMARY KEY, decision TEXT NOT NULL);
             CREATE TRIGGER IF NOT EXISTS clear_mandate_on_grant_update AFTER UPDATE ON native_delegation_grants
             BEGIN DELETE FROM native_operator_mandates WHERE instance=OLD.owner_instance; END;
             CREATE TRIGGER IF NOT EXISTS clear_mandate_on_grant_delete AFTER DELETE ON native_delegation_grants
@@ -3646,6 +3648,47 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Accès complet d'un poste. La dernière décision humaine l'emporte : les
+    /// mandats que Bridget Desktop avait reçus sur ce poste sont retirés.
+    pub(super) fn set_operator_host(&self, host: &str, full: bool) -> Result<(), String> {
+        // Répéter la même décision ne retire aucun droit aux travaux en cours.
+        if full && self.operator_host(host)? {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let run = |sql: &str, values: &[&dyn rusqlite::ToSql]| {
+            tx.execute(sql, values).map_err(|e| e.to_string())
+        };
+        run(
+            "DELETE FROM native_delegation_grants WHERE owner_instance IN (
+                 SELECT instance FROM native_operator_mandates WHERE json_extract(project,'$.host')=?1)",
+            &[&host],
+        )?;
+        if full {
+            run(
+                "INSERT INTO native_operator_hosts(host,decision) VALUES(?1,?2)
+                 ON CONFLICT(host) DO UPDATE SET decision=excluded.decision",
+                &[&host, &uuid::Uuid::new_v4().to_string()],
+            )?;
+        } else {
+            run("DELETE FROM native_operator_hosts WHERE host=?1", &[&host])?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub(super) fn operator_host(&self, host: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_operator_hosts WHERE host=?1)",
+                [host],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub(super) fn operator_mandate(

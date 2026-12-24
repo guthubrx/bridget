@@ -2569,6 +2569,7 @@ fn child_policy_reader_catalogue_scope171<'a>(
             }
             policy = json!({"kind":"codex","approval_policy":"never","approvals_reviewer":"user",
                 "sandbox_policy": if readonly {json!({"type":"readOnly","networkAccess":false})}
+                    else if bridget_transport::protocol::operator_has_full_access(parent) {json!({"type":"dangerFullAccess"})}
                     else {json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":[],
                         "excludeTmpdirEnvVar":true,"excludeSlashTmp":true})}});
             "codex_app_server"

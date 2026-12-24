@@ -597,6 +597,7 @@ fn run_with_args(args: Vec<String>) {
         "artifact" => cmd_artifact(&args[2..]),
         "spawn" => cmd_spawn(&args[2..]),
         "delegate-grant" => cmd_delegate_grant(&args[2..]),
+        "desktop-access" => cmd_desktop_access(&args[2..]),
         "auto-delegate" => cmd_auto_delegate(&args[2..]),
         "delegate" => cmd_delegate(&args[2..]),
         "task" => cmd_task(&args[2..]),
@@ -1205,6 +1206,7 @@ fn print_usage() {
            handoff <OP>           Dossier de passation : preview | send, objet JSON sur stdin (--json-stdin [--json])\n  \
            spawn <TYPE>           Lance un équipier géré (--persistent | --no-persistent) [--agent-id UUID] [--posture discovery|development]\n  \
            delegate-grant <N>     Autorise la délégation dans une racine (--cwd CHEMIN --posture discovery|development) [--revoke | --operator]\n  \
+           desktop-access <ETAT>  Accès complet des agents lancés depuis Bridget Desktop sur ce poste : full | off\n  \
            auto-delegate <OPTS>   Admission configurée native (auto-delegate --help)\n  \
            delegate <MISSION>     Choisit un profil, crée un agent et confie la mission (delegate --help)\n  \
            clients check         Vérifie les versions locales avant installation (--json)\n  \\
@@ -3141,6 +3143,42 @@ fn cmd_graphs(args: &[String]) {
         }
         Err(error) => {
             eprintln!("bridget graphs : daemon indisponible : {error}");
+            crate::cli_table::exit(1);
+        }
+    }
+}
+
+/// Accès complet pour les agents lancés depuis Bridget Desktop sur ce poste.
+/// Une seule décision humaine, valable pour tous ses projets et retirable.
+fn cmd_desktop_access(args: &[String]) {
+    use bridget_transport::protocol::NativeDelegationRequest;
+    let full = match args {
+        [value] if value == "full" => true,
+        [value] if value == "off" => false,
+        _ => exit_argument_error("desktop-access attend full ou off"),
+    };
+    if !require_interactive_terminal("desktop-access") {
+        crate::cli_table::exit(1);
+    }
+    let request = WrapperToDaemon::NativeDelegation {
+        request: NativeDelegationRequest::OperatorAccess {
+            host: crate::wrapper::host_name(),
+            full,
+        },
+    };
+    match send_control_request(request) {
+        Ok(DaemonToWrapper::NativeDelegationResult { result }) => {
+            println!("{result}");
+            if !matches!(result["status"].as_str(), Some("granted" | "revoked")) {
+                crate::cli_table::exit(1);
+            }
+        }
+        Ok(other) => {
+            eprintln!("bridget desktop-access : réponse inattendue : {other:?}");
+            crate::cli_table::exit(1);
+        }
+        Err(error) => {
+            eprintln!("bridget desktop-access : résultat non confirmé : {error}");
             crate::cli_table::exit(1);
         }
     }

@@ -12176,6 +12176,44 @@ fn announce_communication_project_inner(
     } else {
         (None, false, "project_authority_unestablished".to_owned())
     };
+    // Bridget Desktop ouvre aussi des dossiers sans Git. Leur chemin réel suffit
+    // à les reconnaître ; aucun autre client n'obtient ce repli.
+    let plain_directory = resolved.is_none()
+        && !unavailable
+        && source == CommunicationProjectSource::Git
+        && (local || foreign)
+        && {
+            let st = state.lock().recover_poison();
+            owner
+                .as_ref()
+                .and_then(|(_, instance)| st.presences.get(instance))
+                .is_some_and(|p| p.transport == "operator" && p.agent_type == "operator")
+        };
+    let (resolved, unavailable, resolution_cause) = if !plain_directory {
+        (resolved, unavailable, resolution_cause)
+    } else if local {
+        (
+            crate::communication::resolve_communication_project(
+                root,
+                host,
+                CommunicationProjectSource::T3,
+                worktree,
+            ),
+            false,
+            resolution_cause,
+        )
+    } else {
+        match origin_proof::communication_project(
+            state,
+            &proof_host,
+            root,
+            CommunicationProjectSource::T3,
+            worktree,
+        ) {
+            Ok(project) => (project, false, resolution_cause),
+            Err(code) => (None, true, code),
+        }
+    };
     let verified = resolved.is_some();
     let mut st = state.lock().recover_poison();
     let unchanged = generation == st.instance_id

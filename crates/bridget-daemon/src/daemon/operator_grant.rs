@@ -140,13 +140,83 @@ pub(super) fn grant(
     )
 }
 
+/// Une personne ouvre ou ferme l'accès complet d'un poste entier. Aucun agent
+/// ni Bridget Desktop lui-même ne peut émettre cette décision.
+pub(super) fn access(
+    state: &Arc<Mutex<DaemonState>>,
+    conn: &str,
+    host: &str,
+    full: bool,
+) -> Result<Value, String> {
+    let st = state.lock().recover_poison();
+    require_human(&st, conn)?;
+    if !bridget_core::host_is_attested(host) {
+        return Err("operator_host_required".into());
+    }
+    st.delegation_store.set_operator_host(host, full)?;
+    Ok(
+        json!({"version":1,"status":if full {"granted"} else {"revoked"},"host":host,"access":"full"}),
+    )
+}
+
+/// Mandat complet d'un projet, établi depuis la décision prise pour son poste.
+/// Il est conservé comme un mandat ordinaire : même contrôle, même retrait.
+fn from_host(
+    st: &DaemonState,
+    agent: &str,
+    instance: &str,
+) -> Result<Option<(CommunicationProject, ProviderPermissions)>, String> {
+    let Some(host) = st.presences.get(instance).map(|p| p.host.clone()) else {
+        return Ok(None);
+    };
+    if cfg!(feature = "operator-recovery")
+        || !st.delegation_store.operator_host(&host)?
+        || st.delegation_store.revoked_agent(agent)?
+        || st.delegation_store.revoked(instance)?
+    {
+        return Ok(None);
+    }
+    let binding = registered(st, agent, &host)?;
+    if binding.instance != instance {
+        return Err("operator_binding_required".into());
+    }
+    // Un dépôt est rattaché par son dossier `.git` : le projet est son parent.
+    let root = Path::new(&binding.project.root);
+    let cwd = if root.ends_with(".git") {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    let mandate = ProviderPermissions {
+        version: 1,
+        source: "operator_grant".into(),
+        run_id: Uuid::new_v4().to_string(),
+        provider_session_id: agent.into(),
+        provider_instance_id: instance.into(),
+        revision: 1,
+        driver: "operator".into(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        runtime_mode: "full-access".into(),
+        interaction_mode: "default".into(),
+        provider_policy: bridget_transport::protocol::operator_full_policy(),
+    };
+    bridget_transport::protocol::validate_permissions(&mandate, false)?;
+    st.delegation_store
+        .set_mandate(&mandate, &binding.project, SpawnPosture::Development)?;
+    Ok(Some((binding.project, mandate)))
+}
+
 pub(super) fn current(
     st: &DaemonState,
     agent: &str,
     instance: &str,
 ) -> Result<Option<ProviderPermissions>, String> {
-    let Some((project, mandate)) = st.delegation_store.operator_mandate(agent, instance)? else {
-        return Ok(None);
+    let (project, mandate) = match st.delegation_store.operator_mandate(agent, instance)? {
+        Some(known) => known,
+        None => match from_host(st, agent, instance)? {
+            Some(granted) => granted,
+            None => return Ok(None),
+        },
     };
     let b = registered(st, agent, &project.host)?;
     if b.instance != instance

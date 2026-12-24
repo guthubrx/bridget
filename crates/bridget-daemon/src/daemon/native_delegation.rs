@@ -7660,9 +7660,12 @@ fn failure(code: &str) -> Value {
             | "operator_project_required"
             | "operator_grant_changed"
             | "operator_recovery_read_only"
+            | "operator_host_required"
     ) {
         let message = if code == "operator_recovery_read_only" {
             "Demandez au responsable du service de vérifier la version active avant d’accorder ce mandat. Le coordinateur utilise la version de secours. Les droits actuels restent vérifiés et révocables. Cette demande ne les a pas modifiés."
+        } else if code == "operator_host_required" {
+            "Lancez cette commande sur le poste qui utilise Bridget Desktop. Son nom n'a pas été reconnu. Aucun droit n'a changé."
         } else if code == "operator_grant_changed" {
             "Relisez les droits du client. Une décision plus récente a remplacé cette demande pendant la vérification du dossier. Cette demande ne modifie aucun droit."
         } else if code == "operator_binding_required" {
@@ -11991,6 +11994,15 @@ fn handle_with_fact_inner(
             };
             DaemonToWrapper::NativeDelegationResult { result }
         }
+        NativeDelegationRequest::OperatorAccess { host, full } => {
+            let result = if cfg!(feature = "operator-recovery") && full {
+                failure("operator_recovery_read_only")
+            } else {
+                operator_grant::access(state, conn, &host, full)
+                    .unwrap_or_else(|code| failure(&code))
+            };
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
         NativeDelegationRequest::DelegateGraph(graph_req) => {
             let result = super::native_graphs::handle_submit(
                 conn,
@@ -15073,7 +15085,11 @@ fn catalogue_projection177(
 ) -> Value {
     let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
     if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
-        result["operator_grant"] = json!(if operator.provider_policy["write"] == true {
+        result["operator_grant"] = json!(if bridget_transport::protocol::operator_has_full_access(
+            operator
+        ) {
+            "full"
+        } else if operator.provider_policy["write"] == true {
             "development"
         } else {
             "discovery"
@@ -16875,6 +16891,7 @@ fn handle_locked_with_remote_proof(
         }
         NativeDelegationRequest::Grant { .. }
         | NativeDelegationRequest::OperatorGrant { .. }
+        | NativeDelegationRequest::OperatorAccess { .. }
         | NativeDelegationRequest::Specialists { .. }
         | NativeDelegationRequest::DelegateGraph(_)
         | NativeDelegationRequest::GraphStatus { .. }

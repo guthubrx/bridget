@@ -2061,6 +2061,13 @@ pub enum NativeDelegationRequest {
         cwd: String,
         posture: SpawnPosture,
     },
+    /// Accès complet donné une fois par une personne à tous les projets que
+    /// Bridget Desktop ouvre sur un poste, présents et à venir. Réservé au
+    /// contrôle humain ; une ancienne implémentation refuse cette trame entière.
+    OperatorAccess {
+        host: String,
+        full: bool,
+    },
     /// Réservé au contrôle humain local ; jamais exposé comme outil d'agent.
     Grant {
         agent_id: String,
