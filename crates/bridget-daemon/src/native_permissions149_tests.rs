@@ -2533,6 +2533,58 @@ fn spec262_inherited_ancestor_of_worker_private_space_is_refused_without_changin
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Signalement du 24/12/2026 : fil ouvert sur le projet entier, copie d'un seul
+/// dossier de travail. Toutes les machines refusaient une revue en lecture seule.
+#[test]
+fn readonly_parent_covering_the_copied_worktree_is_narrowed_to_it() {
+    let (root, env, mut mapping, protected) = remote162_fixture("worktree-shared");
+    mapping.source_root = PathBuf::from("/origin162/project/.worktrees/057");
+    let cwd = mapping.remote_root.clone();
+    let mut parent = claude_fact(
+        &root,
+        &mapping.remote_root,
+        &env,
+        "bypassPermissions",
+        "native_wrapper",
+        "allow",
+        false,
+    );
+    parent.cwd = "/origin162/project".into();
+    let project = |parent: &ProviderPermissions, posture| {
+        project_remote_permissions(
+            parent,
+            &claude_definition(&root, &[]),
+            &mapping,
+            &cwd,
+            &env,
+            Some(posture),
+            &protected,
+        )
+    };
+    parent.provider_policy["additional_directories"] =
+        json!(["/origin162/project", "/origin162/project/.worktrees/057"]);
+    let (policy, posture) = project(&parent, SpawnPosture::Discovery).unwrap();
+    assert_eq!(posture, SpawnPosture::Discovery);
+    let copied = fs::canonicalize(&mapping.remote_root).unwrap();
+    let dirs = policy["additional_directories"].as_array();
+    assert!(dirs.is_none_or(|dirs| dirs.iter().all(|dir| *dir == json!(copied))));
+    // L'écriture garde l'ancien refus.
+    assert!(project(&parent, SpawnPosture::Development).is_err());
+    // Un dossier voisin, sans rapport ou déguisé n'ouvre rien.
+    for outside in [
+        "/origin162/project/.worktrees/058",
+        "/origin162/project/.worktrees/05",
+        "/autre",
+        "/origin162/project/../project",
+    ] {
+        parent.provider_policy["additional_directories"] = json!([outside]);
+        assert!(
+            project(&parent, SpawnPosture::Discovery).is_err(),
+            "{outside}"
+        );
+    }
+}
+
 #[test]
 fn acp_permissions_bidirectional_translation_and_arguments_preserve_ceiling() {
     let (root, env, mapping, protected) = remote162_fixture("acp-bidirectional");

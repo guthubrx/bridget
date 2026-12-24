@@ -791,6 +791,43 @@ pub(crate) fn project_remote_permissions(
     Ok(result)
 }
 
+/// Lecture seule : un dossier du parent qui contient la source copiée (projet entier,
+/// copie d'un seul dossier de travail) se réduit à cette source. L'enfant reçoit donc
+/// toujours moins que son parent ; un dossier sans rapport reste refusé plus bas.
+fn narrow_to_copied_source(
+    parent: &ProviderPermissions,
+    source_root: &Path,
+) -> ProviderPermissions {
+    let covers = |path: &str| {
+        let path = Path::new(path);
+        path != source_root
+            && path.is_absolute()
+            && source_root.starts_with(path)
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+    };
+    let source = source_root.to_string_lossy();
+    let mut narrowed = parent.clone();
+    if covers(&narrowed.cwd) {
+        narrowed.cwd = source.to_string();
+    }
+    for pointer in ["/sandbox_policy/writableRoots", "/additional_directories"] {
+        if let Some(paths) = narrowed
+            .provider_policy
+            .pointer_mut(pointer)
+            .and_then(Value::as_array_mut)
+        {
+            for path in paths.iter_mut().filter(|p| p.as_str().is_some_and(covers)) {
+                *path = json!(source);
+            }
+            let mut seen = std::collections::HashSet::new();
+            paths.retain(|path| seen.insert(path.to_string()));
+        }
+    }
+    narrowed
+}
+
 pub(crate) fn project_remote_permissions_in_operation(
     parent: &ProviderPermissions,
     definition: &AgentDefinition,
@@ -821,6 +858,9 @@ pub(crate) fn project_remote_permissions_in_operation(
     if commit_view && posture != Some(SpawnPosture::Discovery) {
         return Err("permission_not_inherited".into());
     }
+    let narrowed = (!commit_view && posture == Some(SpawnPosture::Discovery))
+        .then(|| narrow_to_copied_source(parent, &mapping.source_root));
+    let parent = narrowed.as_ref().unwrap_or(parent);
     let working_alias = commit_view.then(|| Path::new(&parent.cwd));
     let project_path = |origin: &str| {
         mapped_existing_permission_directory171(
