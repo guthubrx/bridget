@@ -2,7 +2,7 @@
 #[path = "native_admission_guidance.rs"]
 mod admission_guidance;
 #[path = "operator_grant.rs"]
-mod operator_grant;
+pub(crate) mod operator_grant;
 #[path = "native_permission_change.rs"]
 mod permission_change;
 #[path = "native_quota_questions.rs"]
@@ -7660,15 +7660,21 @@ fn failure(code: &str) -> Value {
             | "operator_project_required"
             | "operator_grant_changed"
             | "operator_recovery_read_only"
+            | "operator_host_required"
+            | "operator_host_outdated"
     ) {
         let message = if code == "operator_recovery_read_only" {
             "Demandez au responsable du service de vérifier la version active avant d’accorder ce mandat. Le coordinateur utilise la version de secours. Les droits actuels restent vérifiés et révocables. Cette demande ne les a pas modifiés."
+        } else if code == "operator_host_outdated" {
+            "Mettez Bridget à jour sur ce poste, puis recommencez. Sa version ne sait pas encore confirmer cette demande. Aucun droit n'a changé."
+        } else if code == "operator_host_required" {
+            "Lancez cette commande sur le poste qui utilise Bridget Desktop, dans une version à jour. Bridget n'a pas pu confirmer qu'elle vient de ce poste. Aucun droit n'a changé."
         } else if code == "operator_grant_changed" {
             "Relisez les droits du client. Une décision plus récente a remplacé cette demande pendant la vérification du dossier. Cette demande ne modifie aucun droit."
         } else if code == "operator_binding_required" {
             "Vérifiez sur le poste concerné que le client de commande est connecté avec sa propre identité. Une session de modèle ne peut recevoir ce mandat. Aucun changement de droit."
         } else {
-            "Ouvrez le dépôt Git sur la machine du client et vérifiez sa liaison au projet avant de confirmer l’autorisation. Le dossier demandé n’a pas été vérifié pour ce client. Les autres projets restent inchangés."
+            "Ouvrez le dossier du projet sur la machine du client et vérifiez sa liaison avant de confirmer l’autorisation. Le dossier demandé n’a pas été vérifié pour ce client. Les autres projets restent inchangés."
         };
         return json!({"version":1,"status":"refused","code":code,"message":message,"detail":{"scope":"this_request","stage":"operator_grant"}});
     }
@@ -8592,6 +8598,7 @@ pub(super) fn may_resume(
             .quota_waits
             .last()
             .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
+        || operator_grant::still_recorded(st, task).is_err()
     {
         return Ok(false);
     }
@@ -11991,6 +11998,15 @@ fn handle_with_fact_inner(
             };
             DaemonToWrapper::NativeDelegationResult { result }
         }
+        NativeDelegationRequest::OperatorAccess { host, full, proof } => {
+            let result = if cfg!(feature = "operator-recovery") && full {
+                failure("operator_recovery_read_only")
+            } else {
+                operator_grant::access(state, conn, &host, full, proof.as_ref())
+                    .unwrap_or_else(|code| failure(&code))
+            };
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
         NativeDelegationRequest::DelegateGraph(graph_req) => {
             let result = super::native_graphs::handle_submit(
                 conn,
@@ -13657,7 +13673,12 @@ pub(super) fn recheck_remote_dispatch(
     task: &Task,
     proof: &Task,
 ) -> Result<(), String> {
-    operator_grant::recheck(st, task)?;
+    if task.state == "working" {
+        // Travail déjà remis : son client peut être fermé, seul un retrait l'arrête.
+        operator_grant::still_recorded(st, task)?;
+    } else {
+        operator_grant::recheck(st, task)?;
+    }
     let NativeDelegationRequest::Delegate { agent_type, .. } = &task.request else {
         return Err("invalid_record".into());
     };
@@ -15073,7 +15094,11 @@ fn catalogue_projection177(
 ) -> Value {
     let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
     if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
-        result["operator_grant"] = json!(if operator.provider_policy["write"] == true {
+        result["operator_grant"] = json!(if bridget_transport::protocol::operator_has_full_access(
+            operator
+        ) {
+            "full"
+        } else if operator.provider_policy["write"] == true {
             "development"
         } else {
             "discovery"
@@ -16285,6 +16310,16 @@ fn handle_locked_with_remote_proof(
     } = request
     {
         operator_grant::require_human(st, conn)?;
+        if revoke
+            && st.router.get_agent(&agent_id).is_none()
+            && bridget_core::router::validate_agent_id(&agent_id).is_ok()
+        {
+            st.operator_grants_in_progress.remove(&agent_id);
+            st.delegation_store.revoke_absent(&agent_id)?;
+            return Ok(
+                json!({"version":1,"status":"revoked","agent_id":agent_id,"cwd":cwd,"posture":posture}),
+            );
+        }
         let route = st.router.get_agent(&agent_id).ok_or("agent_unavailable")?;
         let (_, instance) =
             live_connection_identity(st, &route.connection_id).ok_or("agent_unavailable")?;
@@ -16875,6 +16910,7 @@ fn handle_locked_with_remote_proof(
         }
         NativeDelegationRequest::Grant { .. }
         | NativeDelegationRequest::OperatorGrant { .. }
+        | NativeDelegationRequest::OperatorAccess { .. }
         | NativeDelegationRequest::Specialists { .. }
         | NativeDelegationRequest::DelegateGraph(_)
         | NativeDelegationRequest::GraphStatus { .. }
@@ -16942,8 +16978,17 @@ pub(super) fn native_launch_registry(
     st: &DaemonState,
     task: &Task,
 ) -> Result<AgentRegistry, String> {
-    task.admitted_parent()?;
     operator_grant::recheck(st, task)?;
+    resumed_launch_registry(st, task)
+}
+
+/// Même relecture pour un travail déjà commencé, dont le client peut être absent.
+pub(super) fn resumed_launch_registry(
+    st: &DaemonState,
+    task: &Task,
+) -> Result<AgentRegistry, String> {
+    task.admitted_parent()?;
+    operator_grant::still_recorded(st, task)?;
     if st.delegation_store.revoked_agent(&task.owner)?
         || st
             .delegation_store
@@ -18687,6 +18732,10 @@ fn relaunch_quota_task(st: &mut DaemonState, task: &mut Task, now: i64) -> Resul
     {
         return Err("native_execution_changed".into());
     }
+    // Un retrait arrête la relance, avant comme après le retour du quota.
+    if let Err(code) = operator_grant::still_recorded(st, task) {
+        return fail_quota_task(st, task, &code, now);
+    }
     let control =
         crate::referent_control::read(st.store.connection()).map_err(|error| error.to_string())?;
     if !matches!(
@@ -19178,7 +19227,7 @@ pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, S
                 {
                     return Err("unreachable".into());
                 }
-                native_launch_registry(st, &task)?;
+                resumed_launch_registry(st, &task)?;
                 if effective_deadline(st, &task, now)?.is_some_and(|deadline| now >= deadline) {
                     return Err("mission_reply_timeout".into());
                 }
@@ -21099,7 +21148,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     .last()
                     .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
             {
+                // Un accès retiré termine la relance au lieu de la laisser attendre.
                 if task.remote_placement.is_some()
+                    && operator_grant::still_recorded(&st, &task).is_ok()
                     && task
                         .quota_waits
                         .last()

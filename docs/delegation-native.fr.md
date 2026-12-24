@@ -1230,6 +1230,17 @@ autorisation réseau supplémentaire. Les moteurs incapables de respecter les
 restrictions sont exclus. L'option ordinaire sans `--operator` ne suffit pas.
 Le catalogue indique le niveau effectif dans `operator_grant`.
 
+Pour donner l'accès complet aux agents lancés depuis Bridget Desktop, sur tous les
+projets de ce poste, présents et à venir :
+
+```sh
+bridget desktop-access full
+```
+
+Cette décision revient à une personne, dans un terminal. Un agent ne peut pas la
+prendre. `bridget desktop-access off` retire l'accès et bloque les nouvelles remises.
+Une mission demandée en lecture reste en lecture.
+
 Pour retirer le mandat, utilisez la commande de révocation habituelle.
 
 ```sh
