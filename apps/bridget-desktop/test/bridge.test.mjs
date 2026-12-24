@@ -978,15 +978,20 @@ test('un poste chargé : la vérification des droits est relue seule, puis expli
   s.editProject(p.id,{settings:{bridget:true}})
   const bridge=new Bridge({store:s,emit:()=>{}})
   bridge.pause=1
-  let calls=0,failures=2,refusal='origin_proof_unavailable'
-  bridge.call=async()=>{calls++;if(calls<=failures)throw Object.assign(Error('refus'),{refusal});return {cwd_scope:'project',cwd_root:p.root,operator_grant:'full',features:{}}}
+  let calls=0,failures=2,refusal='origin_proof_unavailable',code='native_delegation_refused'
+  bridge.call=async()=>{calls++;if(calls<=failures)throw Object.assign(Error('refus'),{refusal,code});return {cwd_scope:'project',cwd_root:p.root,operator_grant:'full',features:{}}}
   assert.equal((await bridge.authorize(p,{})).full,true)
   assert.equal(calls,3)
   calls=0;failures=99
-  await assert.rejects(bridge.authorize(p,{}))
+  await assert.rejects(bridge.authorize(p,{}),/très chargé.*texte est conservé/)
   assert.equal(calls,4,'essais bornés')
-  calls=0;refusal='delegation_grant_required'
+  calls=0;failures=1;code='daemon_unreachable';refusal=undefined
+  assert.equal((await bridge.authorize(p,{})).full,true)
+  assert.equal(calls,2,'réponse trop tardive : relue aussi')
+  calls=0;failures=99;code='native_delegation_refused';refusal='delegation_grant_required'
   await assert.rejects(bridge.authorize(p,{}))
   assert.equal(calls,1,'un vrai refus de droits n’est jamais retenté')
-  assert.match(bridgeProblem('origin_proof_unavailable: x'),/très chargé/)
+  // Après un envoi, l'issue est inconnue : ne jamais inviter à renvoyer.
+  for(const problem of [['permission_attestation_unavailable: x'],['origin_proof_unavailable: x'],['délai','daemon_unreachable']])
+    assert.doesNotMatch(bridgeProblem(...problem),/réessayez/i)
 })
