@@ -1018,7 +1018,7 @@ fn execute_tool_at(
     execute_tool_at_with_scope(identity, "test-instance", name, arguments, socket)
 }
 
-fn execute_tool_at_with_scope(
+pub(crate) fn execute_tool_at_with_scope(
     identity: &str,
     instance_id: &str,
     name: &str,

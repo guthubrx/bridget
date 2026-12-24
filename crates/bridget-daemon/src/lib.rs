@@ -23,6 +23,8 @@ pub(crate) mod daily_introspector;
 pub(crate) mod decision_service;
 mod delivery_spool;
 pub mod desired_state;
+#[cfg(feature = "desktop-link")]
+pub mod desktop_link;
 pub mod deterministic_gate;
 pub mod disk_hygiene;
 pub mod disk_maintenance;
