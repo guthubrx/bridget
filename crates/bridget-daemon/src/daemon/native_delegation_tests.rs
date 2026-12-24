@@ -16889,7 +16889,14 @@ fn neutral_context_refuses_every_option_that_would_add_context() {
 fn spec172_remote_result_reservation_negotiates_deadline_on_wire() {
     use bridget_transport::protocol::*;
     use std::os::unix::fs::PermissionsExt;
-    for bounded in [false, true] {
+    // Troisième cas : machine surchargée, signe de vie trop ancien puis revenu
+    // (24/12/2026). Quatrième : elle ne revient pas, l'échec reste borné.
+    for (bounded, late, back) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+        (true, true, false),
+    ] {
         let (mut st, config, mut task, _result) = remote162_capture_fixture();
         let root = st.fixture_root.as_ref().unwrap().0.clone();
         let registry = root.join("slot-deadline-registry.json");
@@ -16928,12 +16935,36 @@ fn spec172_remote_result_reservation_negotiates_deadline_on_wire() {
                 } else {
                     vec![]
                 },
-                last_contact: Instant::now(),
+                last_contact: Instant::now()
+                    - Duration::from_secs(if late {
+                        WORKER_STALE_SECS as u64 + 1
+                    } else {
+                        0
+                    }),
                 last_contact_at: unix_timestamp(),
                 contact: WorkerContactState::Connected,
             },
         );
         let state = Arc::new(Mutex::new(st));
+        if !back {
+            let before = Instant::now();
+            assert_eq!(
+                reserve_remote_result_slot(&state, &task.task_id).unwrap_err(),
+                "remote_result_slot:WorkerUnavailable"
+            );
+            assert!(before.elapsed() < Duration::from_secs(4));
+            drop(state);
+            cleanup(&config);
+            continue;
+        }
+        if late {
+            let refreshed = state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let mut st = refreshed.lock().unwrap();
+                st.remote_workers.get_mut("cartae").unwrap().last_contact = Instant::now();
+            });
+        }
         let responder = state.clone();
         let listener = std::thread::spawn(move || {
             let mut reader = std::io::BufReader::new(peer);
