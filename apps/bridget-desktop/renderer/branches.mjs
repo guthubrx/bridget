@@ -1,0 +1,230 @@
+// Gestes sur les messages : répondre, citer, bifurquer, lire d'ici, question
+// annexe et messages en attente. Aucun de ces gestes ne lance un travail seul.
+import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done } from './ui.mjs'
+import { prose,userProse } from './prose.mjs'
+
+const quoteLimit=4000
+let bar=null,selection=null
+
+export function refChips(refs,removable=false){
+  if(!refs?.length)return ''
+  return '<div class="refChips">'+refs.map((r,i)=>'<span class="refChip">'+
+    '<button type="button" class="refOpen" data-act="openRef" data-id="'+esc(r.message)+'" data-tip="'+esc((r.quote?'Passage cité':'Message visé')+' · '+r.name+' · '+stamp(r.time)+'. Ouvrir dans la conversation.')+'">'+
+    icon(r.quote?'Quote':'Reply',13)+'<span>'+esc(r.excerpt)+'</span></button>'+
+    (removable?'<button type="button" class="refDrop" data-act="dropRef" data-id="'+i+'" aria-label="Retirer cette référence">'+icon('X',12)+'</button>':'')+'</span>').join('')+'</div>'
+}
+export function forkMark(f){
+  const from=f.forkedFrom
+  if(!from)return ''
+  const known=agent(agent(f.agent)?.parent)
+  return '<div class="forkMark">'+icon(from.side?'MessageCircleQuestion':'GitFork',13)+'<span>'+(from.side?'Question annexe à':'Bifurqué depuis')+'</span>'+
+    (known?'<button type="button" class="textlink" data-act="openSource" data-tip="Ouvrir la réponse d’origine. Ce fil garde sa propre copie.">'+esc(from.name||from.title)+'</button>':'<span>'+esc(from.name||from.title)+'</span>')+
+    '<time>'+esc(stamp(from.time))+'</time></div>'
+}
+const finished=m=>m.role==='assistant'&&!m.meta?.partial&&!['running','queued','pending'].includes(m.meta?.status)
+export function messageGestures(m){
+  if(s.f?.archived||s.offline)return ''
+  return button('replyTo','Reply','','Répondre à ce message. L’agent saura exactement lequel vous visez.','small',m.id)+
+    (finished(m)?button('fork','GitFork','','Bifurquer d’ici. Un nouveau fil s’ouvre avec l’historique jusqu’à cette réponse.','small',m.id):'')
+}
+
+// Barre flottante : uniquement pour un passage d'une seule réponse.
+function pickSelection(){
+  const sel=getSelection()
+  if(!sel||sel.isCollapsed||!sel.rangeCount)return null
+  const range=sel.getRangeAt(0)
+  const text=sel.toString().trim()
+  const at=node=>(node.nodeType===1?node:node.parentElement)?.closest('.responseText')
+  const host=at(range.startContainer)
+  if(!text||!host||host!==at(range.endContainer))return null
+  const id=Number(host.closest('[data-message]')?.dataset.message)
+  if(!id||!host.closest('.feed'))return null
+  const before=document.createRange()
+  before.selectNodeContents(host)
+  before.setEnd(range.startContainer,range.startOffset)
+  return {id,text,prefix:before.toString().length,box:range.getBoundingClientRect()}
+}
+function hideBar(){bar?.remove();bar=null;selection=null}
+function showBar(){
+  const found=pickSelection()
+  if(!found||s.offline||s.f?.archived){hideBar();return}
+  hideBar()
+  selection=found
+  const long=found.text.length>quoteLimit
+  bar=document.createElement('div')
+  bar.className='selectionBar'
+  bar.setAttribute('role','toolbar')
+  bar.setAttribute('aria-label','Actions sur la sélection')
+  bar.innerHTML=button('citeSelection','Quote','Citer',long?'Sélection trop longue. Raccourcissez-la pour la citer.':'Ajouter ce passage à votre message.','small','',long?'disabled':'')+
+    (s.f?.forkedFrom?.side?'':button('askAside','MessageCircleQuestion','Question annexe',long?'Sélection trop longue. Raccourcissez-la.':'Poser une question à côté, sans toucher à cette conversation.','small','',long?'disabled':''))+
+    button('readFrom','Volume2','Lire d’ici','Lire cette réponse à voix haute à partir d’ici.','small')
+  $('#desktop').append(bar)
+  const b=found.box,width=bar.offsetWidth,height=bar.offsetHeight
+  const top=b.top-height-8
+  bar.style.left=Math.max(8,Math.min(innerWidth-width-8,b.left+b.width/2-width/2))+'px'
+  bar.style.top=(top<56?Math.min(innerHeight-height-8,b.bottom+8):top)+'px'
+}
+function taken(){
+  if(!selection)throw Error('Sélectionnez un passage dans une réponse.')
+  const value=selection
+  hideBar()
+  getSelection()?.removeAllRanges()
+  return value
+}
+
+const heldNote=row=>row.state==='unknown'?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note||'Remise à vérifier.')+'</small>':
+  row.note?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note)+'</small>':''
+export function heldList(f){
+  const rows=f?.waiting||[]
+  if(!rows.length)return ''
+  return '<section class="heldBox" aria-label="Messages en attente"><div class="heldHead">'+icon('Clock3',13)+'<span>En attente'+(rows.length>1?' · '+rows.length:'')+'</span>'+
+    '<small>'+(rows.some(r=>r.state==='unknown')?'À vérifier':rows[0].note?'En pause':'Lu à la prochaine pause de l’agent')+'</small></div>'+
+    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+'<p>'+esc(r.text||r.files.map(x=>x.name).join(', '))+'</p>'+heldNote(r)+'</div>'+
+      '<div class="heldActions">'+
+      (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
+        button('heldNow','CornerDownLeft','Envoyer maintenant','L’agent le lit entre deux étapes. S’il ne peut pas, le message reste en attente.','small',r.id)+
+        button('heldEdit','Pencil','','Modifier ce message avant son envoi.','small',r.id):'')+
+      button('heldRemove','X','','Retirer ce message. Son texte revient dans la saisie si elle est vide.','small',r.id)+'</div></div>').join('')+'</section>'
+}
+async function held(id,operation,more={}){
+  const result=await api.held({id,operation,generation:s.f?.generation,...more}).finally(()=>go('reload'))
+  return result
+}
+function editHeld(id){
+  const row=s.f?.waiting?.find(r=>r.id===id),host=$('[data-held="'+id+'"]')
+  if(!row||!host)return
+  host.innerHTML='<form class="heldForm"><textarea aria-label="Modifier le message en attente" maxlength="150000" rows="3">'+esc(row.text)+'</textarea><div class="line end">'+
+    '<button type="button" class="bt small" data-cancel>Annuler</button><button type="submit" class="bt small primary">Enregistrer</button></div></form>'
+  const form=$('form',host),field=$('textarea',form)
+  field.focus()
+  field.setSelectionRange(field.value.length,field.value.length)
+  const close=()=>go('refreshHeld')
+  $('[data-cancel]',form).onclick=close
+  field.onkeydown=e=>{
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close()}
+    if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();form.requestSubmit()}
+  }
+  form.onsubmit=e=>{e.preventDefault();held(id,'edit',{text:field.value}).then(close).catch(fail)}
+}
+
+// Le volet droit a sa propre conversation. Le fil principal ne reçoit rien.
+let aside=null
+const working=f=>f.jobs.findLast(j=>['local','mission'].includes(j.kind)&&!done(j))
+function asideBody(f){
+  const start=f.messages.findIndex(m=>m.id===f.forkedFrom?.last)
+  const own=f.messages.slice(start+1)
+  const active=working(f),problem=f.jobs.findLast(j=>['failed','refused','unknown'].includes(j.phase))
+  const refs=f.draft.refs||[],later=(f.waiting||[]).map(r=>'<div class="mine isWaiting"><div class="mineText">'+userProse(r.text,r.files)+'</div><small>'+esc(r.note||'En attente')+'</small></div>').join('')
+  return '<div class="asideFeed">'+(own.length?'':'<div class="asideIntro">'+(refs.some(r=>r.quote)?refChips(refs.filter(r=>r.quote)):'')+
+      note('Posez votre question. L’agent connaît la conversation et peut lire les fichiers, sans les modifier.')+'</div>')+
+    own.map(m=>m.role==='user'?'<div class="mine">'+refChips(m.meta?.refs?.filter(r=>r.quote))+'<div class="mineText">'+userProse(m.body,m.files)+'</div></div>':
+      m.role==='assistant'?'<div class="answer"><div class="responseText gk-prose" data-gk-prose="true">'+prose(m.body)+'</div></div>':'').join('')+
+    (active?'<div class="asideWork" role="status">'+(active.phase==='decision'?icon('MessageCircleQuestion',14)+'Une décision est attendue. ':'<i class="spinning">'+icon('LoaderCircle',14)+'</i>L’agent prépare sa réponse. ')+
+      (active.phase==='decision'?button('open','ArrowRight','Ouvrir','Ouvrir cette question comme une conversation.','small outlined',f.id):'')+'</div>':
+    problem&&f.jobs.at(-1)===problem?'<div class="problem" role="alert">'+icon('CircleAlert')+'<span>'+esc(problem.details.reason||'La question n’a pas abouti.')+'</span></div>':'')+later+
+    '</div>'
+}
+async function paintAside({t,host}){
+  const f=await api.thread({id:t.id})
+  aside={id:t.id,host,f}
+  host.innerHTML='<div class="asideHead">'+icon('MessageCircleQuestion',14)+'<span>À côté de « '+esc(f.forkedFrom?.name||f.title)+' »</span><span class="gap"></span>'+
+    button('open','SquareArrowOutUpRight','','Ouvrir cette question comme une conversation.','small',f.id)+'</div><div class="asideBody">'+asideBody(f)+'</div>'+
+    '<form class="asideForm composer"><textarea aria-label="Votre question" rows="2" maxlength="20000" placeholder="Votre question…"></textarea>'+
+    '<div class="line end"><button type="submit" class="bt send" aria-label="Envoyer la question">'+icon('ArrowUp')+'</button></div></form>'
+  const form=$('form',host),field=$('textarea',form)
+  field.value=f.draft.text
+  field.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();form.requestSubmit()}}
+  form.onsubmit=e=>{e.preventDefault();ask(form,field).catch(fail)}
+  field.focus()
+}
+async function ask(form,field){
+  const text=field.value.trim(),view=aside
+  if(!text||form.dataset.busy)return
+  form.dataset.busy='1'
+  field.readOnly=true
+  try{
+    const f=await api.thread({id:view.id})
+    const {version}=await api.draft({id:f.id,version:f.version,generation:f.generation,text,files:f.draft.files,refs:f.draft.refs})
+    await api.send({key:crypto.randomUUID(),thread:f.id,target:f.target,generation:f.generation,version,text})
+    field.value=''
+    await refreshAside(true)
+  }finally{delete form.dataset.busy;field.readOnly=false;field.focus()}
+}
+export async function refreshAside(end=false){
+  const view=aside
+  if(!view?.host.isConnected||s.panel?.type!=='side')return
+  const f=await api.thread({id:view.id}).catch(()=>null)
+  if(!f||aside!==view||!view.host.isConnected)return
+  const body=$('.asideBody',view.host),page=$('#page')
+  const near=page.scrollHeight-page.scrollTop-page.clientHeight<90
+  const html=asideBody(f)
+  if(view.html!==html)body.innerHTML=html
+  view.html=html
+  view.f=f
+  if(end||near)page.scrollTop=page.scrollHeight
+}
+
+async function branch(id,options={}){
+  const f=s.f
+  if(!f)return
+  await go('save')
+  return api.fork({thread:f.id,message:Number(id),generation:f.generation,...options})
+}
+export function startBranches(){
+  document.addEventListener('selectionchange',()=>{if(bar&&getSelection()?.isCollapsed)hideBar()})
+  document.addEventListener('pointerup',e=>{if(e.button!==2&&!e.target.closest?.('.selectionBar'))setTimeout(showBar,0)})
+  document.addEventListener('keyup',e=>{if(e.shiftKey&&e.key.startsWith('Arrow'))showBar()})
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&bar){e.stopImmediatePropagation();hideBar()}},true)
+  document.addEventListener('scroll',hideBar,true)
+  // Le clic droit ouvre le menu de lecture et de prononciation du même passage.
+  document.addEventListener('contextmenu',hideBar,true)
+  register({
+    replyTo:id=>go('addRef',{message:Number(id)}),
+    citeSelection(){const v=taken();return go('addRef',{message:v.id,quote:v.text})},
+    async readFrom(){const v=taken();return go('listenFrom',v)},
+    async fork(id,el){
+      if(el)el.disabled=true
+      try{
+        const next=await branch(id)
+        await go('refresh')
+        await go('open',next.id)
+      }finally{if(el?.isConnected)el.disabled=false}
+    },
+    async askAside(){
+      const v=taken()
+      const next=await branch(v.id,{side:true,quote:v.text})
+      await go('refresh')
+      await go('panel',{type:'side',id:next.id,label:v.text.replace(/\s+/g,' ').slice(0,38)})
+    },
+    openSide:id=>go('panel',{type:'side',id,label:'Question annexe'}),
+    'paint-side':paintAside,
+    async openRef(id){
+      const found=$('.feed [data-message="'+Number(id)+'"]')
+      if(!found){
+        while(!$('.feed [data-message="'+Number(id)+'"]')&&s.f?.hasOlder)await go('earlier')
+      }
+      if(!$('.feed [data-message="'+Number(id)+'"]'))return toast('Ce message ne se trouve pas dans ce fil.',true)
+      return go('showPassage',id)
+    },
+    async openSource(){
+      const from=s.f?.forkedFrom
+      if(!from)return
+      await go('open',from.thread)
+      await go('openRef',from.message)
+    },
+    async heldNow(id,el){
+      if(el)el.disabled=true
+      try{
+        const r=await held(id,'now')
+        toast(r?.later?'L’agent le lira à sa prochaine pause.':r?.sent?'Message transmis à l’agent.':'Remise à vérifier. Rien n’est renvoyé.',r?.sent===false)
+      }finally{if(el?.isConnected)el.disabled=false}
+    },
+    heldFirst:id=>held(id,'move',{before:s.f.waiting[0].id}),
+    heldEdit:editHeld,
+    async heldRemove(id){
+      const row=s.f?.waiting?.find(r=>r.id===id),field=$('#msg')
+      await held(id,'remove')
+      if(row?.text&&field&&!field.value.trim())await go('insert',row.text)
+    }
+  })
+}

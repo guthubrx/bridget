@@ -1,0 +1,64 @@
+import { $,all,api,esc,icon,errorHtml,waiting,time } from './ui.mjs'
+import { prose } from './prose.mjs'
+import { withoutRelay } from './envelope.mjs'
+
+const icons={command:'SquareTerminal',read:'Eye',edit:'FilePenLine',web:'Globe',agent:'Bot',plan:'ListTodo',compact:'FoldVertical',
+  error:'CircleAlert',question:'MessageCircleQuestion',tool:'Wrench'}
+const words={command:['commande','commandes'],read:['lecture','lectures'],edit:['fichier modifié','fichiers modifiés'],web:['recherche web','recherches web'],
+  agent:['sous-agent','sous-agents'],plan:['plan mis à jour','mises à jour du plan'],compact:['résumé de la conversation','résumés de la conversation'],
+  error:['erreur','erreurs'],question:['question','questions'],tool:['outil','outils']}
+const order=['edit','command','read','web','agent','question','plan','tool','compact','error']
+export function workTitle(counts,images=0){
+  // Une image regardée est plus parlante qu'une lecture de fichier.
+  if(images){
+    const {read=0,...rest}=counts,left=Math.max(0,read-images)
+    return [images+(images>1?' images regardées':' image regardée'),workTitle(left?{...rest,read:left}:rest)].filter(Boolean).join(' · ')
+  }
+  return order.filter(k=>counts[k]).map(k=>counts[k]+' '+words[k][counts[k]>1?1:0]).join(' · ')
+}
+const seen=new Set()
+const fresh=key=>{
+  if(seen.has(key))return ''
+  if(seen.size>4000)seen.clear()
+  seen.add(key)
+  return ' fresh'
+}
+export const imageStrip=images=>images?.length?'<div class="msgThumbs storyThumbs">'+images.map(f=>
+  '<div class="msgThumb" role="button" tabindex="0" data-img-file="'+esc(f.id)+'" data-img-name="'+esc(f.name)+
+  '" data-tip="Agrandir '+esc(f.name)+'" aria-label="Agrandir '+esc(f.name)+'"><span class="thumbFallback">'+icon('Image',18)+'</span></div>').join('')+'</div>':''
+
+// detail(block) fournit un contenu déjà reçu. Sinon il est lu à l'ouverture.
+export function storyHtml(blocks,{key,live=false,openStates,detail,fullProse=prose}){
+  const lastWork=live&&blocks.at(-1)?.type==='work'?blocks.at(-1):null
+  return '<div class="story">'+blocks.map(b=>{
+    const id=key+'-'+b.id
+    const enter=live?fresh(id):''
+    if(b.type==='say')return '<div class="storySay responseText gk-prose'+enter+'" data-gk-prose="true"'+(b.time?' data-tip="'+esc(time(b.time,true))+'"':'')+'>'+fullProse(withoutRelay(b.text))+'</div>'
+    const main=order.find(k=>b.counts[k]===Math.max(...Object.values(b.counts)))||'tool'
+    const running=b===lastWork
+    const open=openStates?.has('work-'+id)?' open':''
+    return '<div class="storyWork'+enter+(running?' isRunning':'')+'"><details class="storyOps" data-collapse="work-'+esc(id)+'"'+open+(detail?'':' data-from="'+b.from+'" data-to="'+b.to+'"')+'>'+
+      '<summary data-tip="Voir le détail des opérations. Rien ne sera relancé.">'+icon(icons[main],15)+'<span>'+esc(workTitle(b.counts,b.images?.length))+'</span>'+
+      (b.failed?'<em>'+b.failed+(b.failed>1?' échecs':' échec')+'</em>':'')+icon('ChevronRight',13)+'</summary><div class="storyDetail">'+(detail?detail(b):'')+'</div></details>'+
+      (running&&b.last?.label&&b.last.running?'<div class="storyNow"><i></i><span>'+esc(b.last.label)+'</span></div>':'')+imageStrip(b.images)+'</div>'
+  }).join('')+(live&&!(lastWork?.last?.running&&lastWork.last.label)?'<div class="storyNow isThinking"><i></i><span>Réflexion en cours</span></div>':'')+'</div>'
+}
+export async function loadStory(host,id,turn,{key,openStates,wire,before=null}){
+  if(before==null)host.innerHTML=waiting('Lecture du travail')
+  try{
+    const data=await api.story({id,turn,before})
+    if(!host.isConnected)return
+    const html=storyHtml(data.blocks,{key,openStates})
+    if(before==null)host.innerHTML=html
+    else{
+      $('[data-story-before]',host)?.remove()
+      host.insertAdjacentHTML('afterbegin',html)
+    }
+    if(data.before!=null){
+      host.insertAdjacentHTML('afterbegin','<button type="button" class="bt small outlined" data-story-before>'+icon('History',14)+'<span>Début du travail</span></button>')
+      $('[data-story-before]',host).onclick=()=>loadStory(host,id,turn,{key,openStates,wire,before:data.before})
+    }
+    wire(host)
+  }catch(error){if(host.isConnected)host.innerHTML=errorHtml(error)}
+}
+export const storyGroups=host=>all('.storyOps[data-from]',host)

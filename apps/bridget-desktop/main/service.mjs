@@ -1,0 +1,453 @@
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { join } from 'node:path'
+import { Store, line, requireThat, uuid } from './store.mjs'
+import { Bridge, enabled } from './bridge.mjs'
+import { Archive } from './archive.mjs'
+import { Workspace,humanTerminal } from './workspace.mjs'
+import { Local } from './local.mjs'
+import { normalizeBriefLevel, normalizeBriefModel } from './spoken-brief.mjs'
+import { Actions, recentContext } from './actions.mjs'
+import { Links,suggest } from './links.mjs'
+
+const withoutIdentity=({identity:_identity,...row})=>row
+function publicJob(job){
+  if(!job)return null
+  const p=job.payload
+  return {...job,details:{...job.details,human:(job.details.human||[]).map(h=>({...h,canAccept:sufficientFacts(h.facts)}))},payload:{target:p.target,name:p.name,question:p.question,options:p.options,files:p.files,
+    address:p.address,reference:p.reference,base:p.args?.expected_base_commit,workspace:p.args?.workspace?.strategy,resume:Boolean(p.args?.resume_task_id),recap:p.recap}}
+}
+function agentData(row) {
+  const clean={...row,name:line(row.name)}
+  if(row.options)clean.options=runtimeFields(row.options)
+  return clean
+}
+function runtimeFields(data={}){
+  const valid=['engine','model','machine','effort','account','service','access','workspace','localModel','reason']
+  const result={}
+  for(const name of valid)if(typeof data[name]==='string') result[name]=data[name].trim().slice(0,240)
+  if(typeof data.resume==='boolean')result.resume=data.resume
+  requireThat(!result.access||['read','edit'].includes(result.access),'Accès inconnu.')
+  return result
+}
+function safeSettings(value={}) {
+  const o={}
+  for(const k of ['bridget','kairn','iris','readOnly','autoSummary','autoTitle','brief','hints','notify','externalLinks','desktopNotifications','spokenBriefDisabled']){
+    if(typeof value[k]==='boolean')o[k]=value[k]
+  }
+  for(const k of ['writer','voice','summaryInstructions','titleInstructions','kairnProject','kairnUrl','consoleUrl']){
+    if(typeof value[k]==='string')o[k]=value[k].trim().slice(0,800)
+  }
+  if(typeof value.briefLevel==='string')o.briefLevel=normalizeBriefLevel(value.briefLevel)
+  if(typeof value.briefModel==='string')o.briefModel=normalizeBriefModel(value.briefModel)
+  if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
+  if(value.runtime)o.runtime=runtimeFields(value.runtime)
+  if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
+  if(value.savedModels)o.savedModels=value.savedModels.filter(v=>typeof v==='string').slice(0,40)
+  return o
+}
+
+// La liaison native exige une référence et une date pour chaque message.
+export const advisorMessage=(to,scope)=>({to,body:advisorNotice(scope),reply:false,id:randomUUID(),issued_at:Math.floor(Date.now()/1000)})
+const advisorNotice=scope=>'Je te nomme conseiller. '+(scope==='all'?'Tu peux agir sur tous les agents.':'Tu peux agir sur les agents de ce projet.')+
+  ' Tu peux leur écrire en plein travail (bridget_send, intent=steer), changer l’ordre de leur file et arrêter leur mission (bridget_task_cancel avec l’identifiant de l’agent). Ils verront que tu parles en mon nom. N’interviens que si c’est utile, explique toujours pourquoi, et demande-moi avant un choix qui me revient. Tu ne peux nommer personne ni élargir des droits. Aucune réponse attendue.'
+
+export function sufficientFacts(facts){
+  if(!facts||facts.duration!=='once'||facts.paths_cited_truncated||facts.paths_cited_changed)return false
+  const filled=v=>typeof v==='string'&&v.trim().length>0
+  const paths=Array.isArray(facts.paths_cited)&&facts.paths_cited.length>0&&facts.paths_cited.every(filled)
+  if(!filled(facts.command)&&!paths)return false
+  if(facts.effects?.command===true&&(!filled(facts.command)||!filled(facts.cwd)))return false
+  if(facts.effects?.file_write===true&&!paths)return false
+  return ['network','command','file_write'].every(k=>typeof facts.effects?.[k]==='boolean')
+}
+
+export function permission(job,id,choice,shown) {
+  const h=job?.details.human?.find(v=>v.id===id)
+  requireThat(uuid(id)&&job?.phase==='decision'&&h&&h.request===shown?.request&&
+    ['accept','decline'].includes(choice)&&h.options.includes(choice)&&
+    job.details.pending?.some(r=>r.request_id===h.request&&r.verdict==='human'),
+    'La décision a changé. Relisez le reçu.')
+  if(choice==='accept'){
+    requireThat(sufficientFacts(h.facts),'Commande ou effets incomplets. Ouvrez la demande dans Bridget.')
+    requireThat(isDeepStrictEqual(shown.facts,h.facts),'Les effets de la demande ont changé. Vérifiez le reçu.')
+  }
+  return {...h,kind:'permission',choice}
+}
+
+export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabel}) {
+  const s=new Store(join(dir,'desktop.db'))
+  const workspace=new Workspace(s,join(dir,'pieces'))
+  const archive=new Archive({store:s,workspace,binary})
+  const local=new Local(workspace,{cli,env,audioCacheDir:join(dir,'audio-cache')})
+  const links=new Links(s)
+  let stopping=false,prompt=null,preparing=null,draining=null
+  const safeEmit=msg=>{if(!stopping) emit(msg)}
+  const bridge=new Bridge({store:s,binary,cli,env,emit:msg=>{
+    if(msg.type==='refresh-job')actions.inspect(msg.key).catch(()=>{})
+    else if(msg.type==='incoming'&&msg.key){
+      actions.afterResult(s.job(msg.key))
+      safeEmit({...msg,type:'job',phase:'finished'})
+    }else safeEmit(msg)
+  }})
+  const actions=new Actions({store:s,bridge,workspace,local,emit:safeEmit,stationLabel})
+  setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
+  const project=id=>s.must('projects',id)
+  // Après une demi-heure sans travail, Bridget arrête le programme de l'agent.
+  // Sa conversation reste, et il la retrouve au prochain message.
+  const asleep=row=>{
+    const agent=s.one('SELECT kind,lifetime FROM agents WHERE id=?',row.target)
+    if(row.archived||agent?.kind!=='auto'||agent.lifetime!=='persistent'||!s.pref('reprise',false))return false
+    const last=s.one("SELECT phase,ended,task FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",row.id)
+    return Boolean(last?.task&&last.ended&&Date.now()-last.ended>1800000)
+  }
+  const thread=(id,before,around)=>{
+    const row=s.thread(id,before,around)
+    return {...row,jobs:row.jobs.map(publicJob),asleep:asleep(row)}
+  }
+  const disconnect=()=>{
+    for(const p of s.all('SELECT * FROM projects')){
+      links.invalidate(p)
+      if(!enabled(s,p,'bridget'))bridge.disconnect(p)
+    }
+  }
+  async function questions({key,project:projectId}){
+    if(key){
+      const job=s.job(key)
+      requireThat(job,'Reçu introuvable.')
+      return bridge.questions(project(job.project),job.child||job.payload.address)
+    }
+    const p=project(projectId)
+    const link=await bridge.session(p)
+    return bridge.questions(p,link.address)
+  }
+  function closeTerminals(){
+    if(draining)return draining
+    draining=(async()=>{
+      if(preparing)await preparing.catch(()=>{})
+      const active=prompt
+      if(active&&!active.sent){
+        active.sent=true
+        active.answer('Escape')
+      }
+      await Promise.all([workspace.close(),active?.exited])
+    })().finally(()=>{draining=null})
+    return draining
+  }
+  // Accès complet de ce poste : une seule décision, pour tous les projets.
+  function launchAccess(full){
+    if(Boolean(s.pref('launch',null))===full)return
+    s.setPref('launch',full?{time:Date.now()}:null)
+    const prefs=s.pref('prefs')||{}
+    s.setPref('prefs',{...prefs,runtime:{...prefs.runtime,access:full?'edit':'read'}})
+    safeEmit({type:'launch',full})
+  }
+  bridge.onAccess=launchAccess
+  // Un navigateur n'a pas de flux d'événements : garder l'issue pour qu'il la relise.
+  const results=new Map()
+  function settled(data){
+    if(data.type!=='confirmed')return
+    results.set(data.id,{exitCode:data.exitCode,...(data.message?{message:data.message}:{})})
+    if(results.size>40)results.delete(results.keys().next().value)
+  }
+  // Une page fermée pendant la question ne doit pas bloquer les décisions suivantes.
+  function expire(){
+    const open=prompt
+    setTimeout(()=>{if(prompt===open&&!open.sent){open.sent=true;open.answer('Escape')}},180000).unref()
+  }
+  async function accessDecision(choice){
+    requireThat(['full','off'].includes(choice),'Accès inconnu.')
+    const terminal=await humanTerminal(null,{kind:'access',choice},data=>{
+      if(data.type==='confirmed'){
+        if(data.exitCode===0&&!stopping)launchAccess(choice==='full')
+        prompt=null
+        settled(data)
+      }
+      safeEmit(data)
+    })
+    prompt={...terminal,request:{kind:'access',choice}}
+    expire()
+    return {id:prompt.id}
+  }
+  async function decision({key,kind,id,choice,shown,answers,revision,project:projectId,agent}){
+    requireThat(!prompt,'Une confirmation est déjà ouverte.')
+    if(kind==='access')return accessDecision(choice)
+    const job=key?await actions.inspect(key):null
+    const p=project(job?.project||projectId)
+    bridge.assert(p)
+    let request
+    if(kind==='rights'){
+      requireThat(!key&&!id&&['read','edit','revoke'].includes(choice),'Autorisation de délégation inconnue.')
+      requireThat(choice!=='edit'||!p.settings.readOnly,'Ce projet est limité à la lecture.')
+      await workspace.inside(p)
+      const link=await bridge.session(p)
+      bridge.assert(p)
+      request={kind,choice,address:link.address,root:p.root}
+    }else if(kind==='advisor'){
+      requireThat(!key&&!id&&['project','all','revoke'].includes(choice),'Rôle de conseiller inconnu.')
+      const profile=s.must('agents',agent)
+      requireThat(profile.project===p.id,'Cet agent appartient à un autre projet.')
+      const address=bridge.addressOf(profile)
+      requireThat(address,'Cet agent n’a pas encore travaillé avec Bridget. Écrivez-lui une première demande, puis nommez-le.')
+      request={kind,choice,agent,address}
+    }else if(kind==='permission'){
+      request=permission(job,id,choice,shown)
+    }else{
+      const items=await questions({key,project:projectId})
+      const question=items.find(r=>r.request_id===id)
+      requireThat(question?.can_respond===true && question.revision===revision && question.state==='pending','Question absente, modifiée ou déjà traitée.')
+      request={kind:'answer',id,revision,answers,command:randomUUID()}
+    }
+    const saved=kind==='rights'?'rights:'+p.identity:kind==='advisor'?'advisor:'+agent:'decision:'+id
+    const previous=s.pref(saved,null)
+    // Donner ou retirer un rôle deux fois a le même effet : rien à vérifier avant.
+    requireThat(!previous||kind==='advisor'||previous.stage==='dismissed'||(kind==='rights'&&previous.stage==='submitted'),
+      'Une décision est déjà enregistrée. Vérifiez le reçu.')
+    requireThat(!prompt,'Une confirmation est déjà ouverte.')
+    s.setPref(saved,{stage:'preparing',request,record:previous?.record})
+    try{
+      const terminal=await humanTerminal(p,request,data=>{
+        if(data.type==='confirmed'){
+          const stage=data.exitCode===125?'dismissed':data.exitCode===0?'submitted':'unknown'
+          const record=kind==='rights'&&stage==='submitted'?{root:p.root,choice,time:Date.now()}:previous?.record
+          if(!stopping)s.setPref(saved,{stage,request,record})
+          prompt=null
+          settled(data)
+          // L'agent apprend son rôle de la bouche de l'utilisateur, une seule fois.
+          if(kind==='advisor'&&stage==='submitted'&&choice!=='revoke'&&!stopping)
+            bridge.call(p,'bridget_send',advisorMessage(request.address,choice)).catch(()=>safeEmit({type:'issue',message:'Le rôle est donné. L’agent n’a pas pu en être averti : dites-le-lui dans la conversation.'}))
+        }
+        safeEmit(data)
+      })
+      prompt={...terminal,request,projectId:p.id,key}
+      expire()
+      return {id:prompt.id}
+    }catch(error){s.setPref(saved,previous);throw error}
+  }
+  const commands={
+    tree:()=>{const tree=s.tree();return {...tree,projects:tree.projects.map(withoutIdentity)}},
+    project:async()=>{
+      const files=await pick('directory')
+      if(!files?.length)return null
+      return withoutIdentity(await workspace.project(files[0]))
+    },
+    editProject:({id,name,settings,collapsed})=>{
+      const row=s.editProject(id,{name,settings:settings?safeSettings(settings):undefined,collapsed})
+      disconnect()
+      return withoutIdentity(row)
+    },
+    group:({project,data})=>s.group(project,data),
+    ungroup:({id})=>s.ungroup(id),
+    label:({data})=>s.label(data),
+    unlabel:({id})=>s.unlabel(id),
+    setAgentLabels:q=>s.setAgentLabels(q),
+    reorderTree:q=>s.reorderTree(q),
+    setQuickAccess:q=>s.setQuickAccess(q),
+    businessProject:({data})=>{const bp=s.businessProject(data);disconnect();return bp},
+    assignBusinessProject:({project:projectId,businessProject})=>{const row=s.assignBusinessProject(projectId,businessProject);disconnect();return withoutIdentity(row)},
+    agent:async({project:projectId,data})=>{
+      const cleaned=agentData(data)
+      if(!data.id&&data.kind==='contact'){
+        const rows=await bridge.directory(project(projectId),data.external===true)
+        requireThat(rows.some(a=>a.address===data.address),'Cet agent n’est plus annoncé dans le projet. Actualisez le répertoire.')
+      }
+      return s.agent(projectId,cleaned)
+    },
+    newThread:({agent,title})=>s.newThread(agent,title),
+    startConversation:({project:id,label})=>s.startConversation({project:project(id).id,label}),
+    fork:({thread:id,message,side,quote})=>s.fork({thread:id,message,side:side===true,quote}),
+    held:q=>actions.held(q),
+    list:query=>s.list(query),
+    thread:({id,before,around})=>thread(id,before,around),
+    findMessages:q=>s.history.find(q),
+    steps:q=>s.history.steps(q),
+    story:({id,turn,before})=>s.history.story({id,turn,before}),
+    shownImages:({id,file})=>s.history.shown({id,file}),
+    stepDetail:q=>s.history.detail(q),
+    archiveList:q=>archive.list(q),
+    archiveImport:async q=>{
+      const result=await archive.import(q,progress=>safeEmit({type:'migration',progress}))
+      safeEmit({type:'incoming'})
+      return result
+    },
+    editThread:({id,patch})=>{
+      const {title,archived,favorite}=patch
+      const saved=s.editThread(id,{title,archived,favorite})
+      if(archived===false)actions.release(id)
+      return saved
+    },
+    draft:({id,version,text,files=[],refs=[]})=>{
+      const p=project(s.getThread(id).project)
+      const trusted=files.map(f=>workspace.file(p,f.id))
+      const chosen=s.references(id,refs)
+      return s.draft(id,version,{text,files:trusted,...(chosen.length?{refs:chosen}:{})})
+    },
+    changeTarget:({id,target,options,context})=>s.changeTarget(id,target,runtimeFields(options),context),
+    back:({id})=>s.goBack(id),
+    context:({id})=>recentContext(s,id),
+    send:q=>actions.send({...q,options:runtimeFields(q.options)},false),
+    receipt:({key})=>publicJob(s.job(key)),
+    inspect:async({key})=>publicJob(await actions.inspect(key)),
+    intervene:async({key,operation,args})=>{
+      if(operation==='cancel'&&!await confirm('Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt'))return null
+      if(operation==='respond'&&args?.decision==='accept'&&!await confirm('Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser'))return null
+      return publicJob(await actions.intervene(key,operation,args))
+    },
+    upload:({id,name,data})=>{
+      requireThat(typeof data==='string'&&data.length<=16*1024*1024&&/^[A-Za-z0-9+/]*={0,2}$/.test(data),'Contenu de la pièce invalide.')
+      const bytes=Buffer.from(data,'base64')
+      requireThat(bytes.toString('base64')===data,'Pièce incomplète.')
+      return workspace.saveBytes(project(id),name,bytes)
+    },
+    openFiles:async({id})=>{
+      const p=project(id),chosen=await pick('files')
+      requireThat(chosen.length<=12,'Choisissez jusqu’à douze fichiers.')
+      return Promise.all(chosen.map(path=>workspace.attach(p,path)))
+    },
+    attach:({id,path})=>workspace.attach(project(id),path,true),
+    preview:({id,path})=>workspace.preview(project(id),path),
+    pieceData:({id,file})=>workspace.pieceData(project(id),file),
+    folders:({path}={})=>workspace.folders(path),
+    decisionResult:({id})=>results.get(id)||null,
+    piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),
+    folder:({id,path})=>workspace.list(project(id),path),
+    diff:({id})=>workspace.diff(project(id)),
+    terminal:({id,cols,rows})=>{
+      requireThat(!draining&&!stopping,'Fermeture des terminaux en cours.')
+      return workspace.terminal(project(id),Math.max(10,Math.min(500,cols|0)),Math.max(3,Math.min(200,rows|0)),safeEmit)
+    },
+    input:({id,terminal,...data})=>workspace.input(project(id),terminal,data),
+    settings:async({prefs})=>{
+      const prevVoice=String((s.pref('prefs')||{}).voice||'').trim()
+      const saved=s.setPref('prefs',safeSettings(prefs))
+      disconnect()
+      if(String(saved.voice||'').trim()!==prevVoice){
+        const inherited=s.all("SELECT id FROM agents WHERE COALESCE(voice,'')=''").map(r=>r.id)
+        await local.clearAudioCacheForAgents([...inherited,'_default'])
+      }
+      return saved
+    },
+    view:values=>s.setPref('view',values),
+    inbox:({id})=>s.inbox(id),
+    attachIncoming:({id,message,thread})=>s.attachIncoming(id,message,thread),
+    seen:({id})=>s.markSeen(id),
+    alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
+    catalogue:({id,force})=>bridge.catalogue(project(id),force),
+    directory:({id,all})=>bridge.directory(project(id),all===true),
+    subagents:({id})=>bridge.subagents(project(id)),
+    rights:({id})=>bridge.rights(project(id)),
+    advisors:async()=>{
+      const p=s.tree().projects.find(row=>enabled(s,row,'bridget')&&uuid(row.identity))
+      return p?bridge.advisors(p):null
+    },
+    types:({id})=>bridge.types(project(id)),
+    spawn:async({id,data})=>{
+      const p=project(id)
+      const profile=agentData(data)
+      const accepted=await confirm('Lancer cet agent dans Bridget ?',profile.name+' travaillera en lecture dans '+p.root+'.','Lancer')
+      if(accepted)return bridge.spawn(p,profile)
+      return null
+    },
+    connect:async({id})=>{
+      const p=project(id)
+      const session=await bridge.session(p)
+      return {connected:!session.closed}
+    },
+    questions,
+    async decision(data){
+      requireThat(!preparing&&!draining&&!stopping,'Une confirmation est en cours de préparation ou de fermeture.')
+      preparing=decision(data)
+      try{return await preparing}finally{preparing=null}
+    },
+    confirm:async({id,key})=>{
+      const active=prompt
+      if(!active||active.id!==id||active.sent)return
+      active.sent=true
+      if(key!=='Enter')return active.answer('Escape')
+      if(active.request.kind==='access')return active.answer('Enter')
+      try{
+        const p=project(active.projectId)
+        bridge.assert(p)
+        if(active.request.kind==='permission'){
+          const live=await actions.inspect(active.key)
+          bridge.assert(p)
+          permission(live,active.request.id,active.request.choice,active.request)
+        }
+        if(active.request.kind==='rights'){
+          await workspace.inside(p)
+          const link=await bridge.session(p)
+          requireThat(!link.closed&&link.address===active.request.address&&active.request.root===p.root,
+            'La liaison a changé. Vérifiez le projet avant d’autoriser.')
+          const latest=project(active.projectId)
+          bridge.assert(latest)
+          requireThat(active.request.choice!=='edit'||!latest.settings.readOnly,'Le projet est désormais limité à la lecture.')
+        }
+        if(active.request.kind==='advisor')requireThat(bridge.addressOf(s.must('agents',active.request.agent))===active.request.address,
+          'Cet agent vient de changer de session. Recommencez.')
+        active.answer('Enter')
+      }catch(error){active.answer('Escape');throw error}
+    },
+    models:()=>local.models(),
+    voices:()=>local.voices(),
+    briefModels:({all}={})=>local.briefModels({all:all===true}),
+    prepareBrief:({id})=>local.prepareBrief(s,id),
+    agentVoice:async({id,voice,autoSpeak}={})=>{
+      const prev=s.must('agents',id)
+      const globalVoice=String((s.pref('prefs')||{}).voice||'').trim()
+      const prevEffective=String(prev.voice||'').trim()||globalVoice
+      const saved=s.agentVoice(id,{voice,autoSpeak})
+      const nextEffective=String(saved.voice||'').trim()||globalVoice
+      if(prevEffective!==nextEffective)await local.clearAudioCache(id)
+      return saved
+    },
+    voicePrefs:async({voice,speed,briefLevel,briefModel,project:projectId,projectBriefDisabled}={})=>{
+      const current=s.pref('prefs')||{}
+      const prevVoice=String(current.voice||'').trim()
+      const patch={}
+      if(typeof voice==='string')patch.voice=voice.trim().slice(0,120)
+      if(speed!=null)patch.speed=Math.min(260,Math.max(125,Number(speed)||175))
+      if(typeof briefLevel==='string')patch.briefLevel=normalizeBriefLevel(briefLevel)
+      if(typeof briefModel==='string')patch.briefModel=normalizeBriefModel(briefModel)
+      if(projectId&&typeof projectBriefDisabled==='boolean'){
+        const p=project(projectId)
+        s.editProject(p.id,{settings:{...p.settings,spokenBriefDisabled:projectBriefDisabled}})
+      }
+      const saved=s.setPref('prefs',{...current,...patch})
+      if(String(saved.voice||'').trim()!==prevVoice){
+        const inherited=s.all("SELECT id FROM agents WHERE COALESCE(voice,'')=''").map(r=>r.id)
+        await local.clearAudioCacheForAgents([...inherited,'_default'])
+      }
+      return saved
+    },
+    pronunciations:()=>local.pronunciations.list(s),
+    pronounce:({word,spoken}={})=>local.pronunciations.save(s,{word,spoken}),
+    unpronounce:({word}={})=>local.pronunciations.remove(s,{word}),
+    sayWord:({spoken,voice}={})=>local.sayWord({spoken,voice},s.pref('prefs')||{}),
+    transform:({id,kind})=>local.transform(s,id,kind),
+    speak:({id,segment,source,voice,text,from})=>local.speak(s,id,{segment,source,voice,text,from}),
+    items:({id,offset})=>links.items(id,offset),
+    link:({id,item,share})=>links.link(id,item,share),
+    knowledge:({id})=>links.context(id),
+    searchKnowledge:({id,query,offset})=>links.search(id,query,offset),
+    source:({id,project,media})=>links.source(id,project,media),
+    suggest:async({id})=>{
+      const f=s.getThread(id)
+      const {rows}=await links.items(f.project)
+      return suggest(f.title,rows)
+    },
+    iris:({id})=>links.iris(id),
+  }
+  return {
+    commands,store:s,bridge,workspace,actions,archive,
+    closeTerminals,browse:path=>workspace.browse(path),
+    async close(){
+      await closeTerminals()
+      stopping=true
+      bridge.close();local.close()
+      s.close()
+    },
+    importing:()=>archive.busy,
+    busy:()=>!!prompt||!!preparing||!!draining||actions.running.size>0||archive.busy||workspace.terminals.size>0,
+    hasTerminal:()=>workspace.terminals.size>0
+  }
+}

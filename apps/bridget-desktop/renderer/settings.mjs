@@ -1,0 +1,546 @@
+import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
+  input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique } from './ui.mjs'
+import { reserveInfo } from './limits.mjs'
+import { allowance,connections,engineName,launchNote,provider } from './picker.mjs'
+import { accountName,displayMachine,subscriptionSummary } from './subscriptions.mjs'
+import { stopVoice } from './conversation.mjs'
+import { browser,current,stations } from './client.mjs'
+import { fit } from './layout.mjs'
+import { pronunciationList } from './pronunciation.mjs'
+
+const names={bridget:'Bridget',kairn:'Kairn',iris:'Iris'}
+const captions={bridget:'Agents, messages, abonnements et missions. La connexion présente le bureau sous sa propre identité.',
+  kairn:'Tâches, décisions, connaissances et livrables. Chaque partage de référence se règle dans le fil.',
+  iris:'État du dossier de travail et de sa livraison. La consultation ne publie rien.'}
+const categories=[{cle:'permission',libelle:'Décisions',description:'Un agent a besoin de votre accord.'},
+  {cle:'incident',libelle:'Incidents',description:'Une opération a échoué ou s’est interrompue.'},
+  {cle:'resultat',libelle:'Réponses',description:'Un résultat est disponible dans une conversation.'}]
+const footer=label=>'<div class="line end formEnd">'+submit(label)+'</div>'
+const head=(name,body)=>'<div class="prefBlock"><h3>'+esc(name)+'</h3>'+note(body)+'</div>'
+const section=(id,titre,groupe,icone,ordre,motsCles,render,visible)=>({id,titre,groupe,icone,ordre,motsCles,visible,
+  monter(host,ctx){
+    const stack=document.createElement('div')
+    stack.className='preferences stack'
+    host.append(stack)
+    Promise.resolve().then(()=>render(stack,ctx)).catch(e=>{if(stack.isConnected)stack.innerHTML=errorHtml(e)})
+  }})
+let pending=Promise.resolve()
+function write(patch){
+  const next=pending.then(async()=>{
+    s.prefs=await api.settings({prefs:{...s.prefs,...patch}})
+    await go('refresh')
+  })
+  pending=next.catch(()=>{})
+  return next
+}
+function switcher(host,label,help,checked,onChange){
+  const block=document.createElement('label')
+  block.className='switchRow'
+  block.innerHTML='<span>'+esc(label)+'<small>'+esc(help)+'</small></span><input type="checkbox" role="switch" aria-label="'+esc(label)+'" '+(checked?'checked':'')+'>'
+  const field=$('input',block)
+  field.onchange=async()=>{
+    field.disabled=true
+    try{await onChange(field.checked)}catch(e){field.checked=!field.checked;fail(e)}
+    finally{field.disabled=false}
+  }
+  host.append(block)
+}
+function clearOffline(){
+  s.online.clear()
+  const linked={directory:'bridget',subagent:'bridget',kairn:'kairn',iris:'iris'}
+  s.tabs=s.tabs.filter(t=>!linked[t.type]||enabled(linked[t.type]))
+  if(s.panel&&!s.tabs.includes(s.panel))go('closePanel').catch(fail)
+  if(enabled('bridget'))api.connect({id:s.p.id}).then(r=>s.online.set(s.p?.id,r.connected)).catch(e=>toast(e.message,true))
+}
+function general(host){
+  switcher(host,'Aide au survol','Afficher la source et l’effet des commandes lorsque la souris s’arrête dessus.',s.prefs.hints!==false,v=>write({hints:v}))
+  switcher(host,'Ouvrir les liens dans le navigateur habituel','Sinon les liens web s’ouvrent dans le volet droit isolé.',!!s.prefs.externalLinks,v=>write({externalLinks:v}))
+  host.insertAdjacentHTML('beforeend',head('Liaisons par défaut','Les projets qui ont leur propre réglage le conservent. Le modèle local reste disponible indépendamment des liaisons.'))
+  for(const [key,name] of Object.entries(names))switcher(host,name,captions[key],!!s.prefs[key],async v=>{
+    await write({[key]:v})
+    clearOffline()
+  })
+  host.append(window.GrammaireKit.creerBoutonAction(document,{libelle:'Rétablir les dimensions des volets',famille:'modifier',portee:'page',onAction:()=>go('resetLayout').then(()=>toast('Dimensions initiales rétablies.')).catch(fail)}))
+}
+async function project(host,ctx){
+  const p=s.p
+  if(!p)return
+  const forms=Object.entries(names).map(([key,label])=>'<div class="linkSetting"><div><strong>'+esc(label)+'</strong><small>'+esc(captions[key])+'</small></div>'+
+    '<select aria-label="'+esc(label)+' pour ce projet" name="'+key+'">'+options([
+      ['','Par défaut · '+(s.prefs[key]?'actif':'inactif')],['on','Activer'],['off','Désactiver']],p.settings[key]==null?'':p.settings[key]?'on':'off')+'</select></div>').join('')
+  const bps=s.businessProjects||[]
+  const bpSelect=bps.length?select('businessProject','Projet métier (regroupement de répertoires)',
+    bps.map(b=>[b.id,b.name+(b.kairn_project?' · Kairn: '+b.kairn_project:'')]),p.business_project||''):''
+  host.innerHTML='<form class="stack">'+input('name','Nom du répertoire',p.name,'required maxlength="180"')+note(p.root)+bpSelect+
+    '<div class="linkRows">'+forms+'</div><div class="stack" id="kairnPrefs">'+
+    input('kairnProject','Projet Kairn',p.settings.kairnProject,'placeholder="Détecté dans le dossier ou hérité du projet métier" maxlength="160"')+
+    input('kairnUrl','Adresse web de Kairn',p.settings.kairnUrl,'type="url" placeholder="Facultatif, sans identifiant ni mot de passe"')+
+    '</div>'+select('readOnly','Droits des agents',[['','Comme les réglages généraux'],['on','Lecture seule']],p.settings.readOnly?'on':'','data-tip="Pour les agents lancés depuis Bridget Desktop. Les agents de T3 gardent leurs propres droits."')+
+    check('spokenBriefDisabled','Désactiver le résumé vocal pour ce projet',Boolean(p.settings.spokenBriefDisabled),'Les réponses de ce projet seront toujours lues en texte complet, sans envoi au fournisseur du modèle de résumé.')+
+    footer('Enregistrer le projet')+'</form>'+
+    button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier et partager Kairn.','outlined')+
+    (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')
+  const form=$('form',host)
+  const more=()=>{$('#kairnPrefs',host).hidden=!(form.elements.kairn.value==='on'||!form.elements.kairn.value&&s.prefs.kairn)}
+  form.elements.kairn.onchange=more
+  more()
+  actForm(form,async v=>{
+    const settings={...s.p.settings,kairnProject:v.kairnProject,kairnUrl:v.kairnUrl,readOnly:!!v.readOnly,spokenBriefDisabled:!!v.spokenBriefDisabled}
+    for(const k of Object.keys(names)){
+      if(v[k])settings[k]=v[k]==='on'
+      else delete settings[k]
+    }
+    await api.editProject({id:p.id,name:v.name,settings})
+    if(v.businessProject&&v.businessProject!==p.business_project){
+      await api.assignBusinessProject({project:p.id,businessProject:v.businessProject})
+    }
+    await go('refresh')
+    ctx.rafraichirNavigation()
+    clearOffline()
+    toast('Projet enregistré. Les conversations sont conservées sur le Mac.')
+  })
+}
+
+function choiceField(name,label,automatic,current,loading){
+  const preserved=current?[[current,current]]:[]
+  return select(name,label,[['',automatic],...preserved],current)+'<div class="sources" aria-live="polite" aria-busy="true">'+waiting(loading)+'</div>'
+}
+
+async function refreshChoices(control,read,empty){
+  const info=$('.sources',control.closest('label').parentElement)
+  try{
+    const rows=await read()
+    if(!control.isConnected)return
+    const value=control.value
+    const choices=unique([value,...rows]).map(m=>[m,m+(rows.includes(m)?'':' · indisponible')])
+    control.innerHTML=options([['',control.options[0].text],...choices],value)
+    info.innerHTML=rows.length?'':note(empty)
+  }catch(error){
+    if(control.isConnected)info.innerHTML=errorHtml(error)
+  }finally{info.setAttribute('aria-busy','false')}
+}
+
+const voiceLabelCache=new Map()
+const briefModelLabelCache=new Map()
+
+function humanVoiceFallback(id){
+  if(!id)return 'Par défaut'
+  if(voiceLabelCache.has(id))return voiceLabelCache.get(id)
+  const clean=String(id).replace(/^kyutai:(?:custom:)?/,'').trim()
+  return clean?clean.charAt(0).toUpperCase()+clean.slice(1):'Voix enregistrée'
+}
+
+function humanBriefModelFallback(id){
+  if(!id||id==='auto')return 'Automatique'
+  if(briefModelLabelCache.has(id))return briefModelLabelCache.get(id)
+  if(id.startsWith('ollama:'))return id.slice('ollama:'.length)+' · Ollama local'
+  return 'Modèle sélectionné…'
+}
+
+async function refreshVoices(control){
+  const info=$('.sources',control.closest('label').parentElement)
+  try{
+    const raw=await api.voices()
+    if(!control.isConnected)return
+    const list=Array.isArray(raw)?raw.map(v=>typeof v==='string'?{id:v,label:v}:v):
+      Array.isArray(raw?.voices)?raw.voices:[]
+    const value=control.value
+    const defaultLabel=raw?.engine==='kyutai'?'Par défaut · Estelle (Kyutai, FR)':'Par défaut'
+    const map=new Map(list.map(v=>[v.id,v.label||v.id]))
+    for(const [k,v] of map)voiceLabelCache.set(k,v)
+    const rows=[['',defaultLabel]]
+    if(value&&!map.has(value))rows.push([value,humanVoiceFallback(value)+' · indisponible'])
+    for(const v of list)rows.push([v.id,v.label||v.id])
+    control.innerHTML=options(rows,value)
+    if(!list.length){
+      info.innerHTML=note('Aucune voix locale disponible sur ce poste.')
+    }else if(raw?.pendingCustomVoices?.length){
+      info.innerHTML=note('Voix personnelles prêtes ('+raw.pendingCustomVoices.join(', ')+') : acceptez les conditions sur huggingface.co/kyutai/pocket-tts puis rouvrez cet écran pour les activer.')
+    }else if(raw?.engine==='kyutai'){
+      info.innerHTML=note('Moteur actif : Kyutai Pocket TTS.')
+    }else{
+      info.innerHTML=note('Moteur actif : voix système macOS.')
+    }
+  }catch(error){
+    if(control.isConnected)info.innerHTML=errorHtml(error)
+  }finally{info.setAttribute('aria-busy','false')}
+}
+
+const BRIEF_STOPS=[
+  {id:'essentiel',label:'Essentiel',detail:'≤ 30 mots'},
+  {id:'court',label:'Court',detail:'~80 mots'},
+  {id:'detaille',label:'Détaillé',detail:'~180 mots'},
+  {id:'complet',label:'Texte complet',detail:'Intégral'}
+]
+
+async function refreshBriefModels(control,{all:showAll=false,allToggle=null,onReady}={}){
+  const info=$('.sources',control.closest('.briefModelWrap'))
+  info.setAttribute('aria-busy','true')
+  try{
+    const data=await api.briefModels({all:showAll})
+    if(!control.isConnected)return
+    const list=Array.isArray(data?.options)?data.options:[]
+    const value=control.value||'auto'
+    if(!showAll&&value&&value!=='auto'&&!value.startsWith('ollama:')&&data?.engineReady&&!list.some(i=>i?.id===value)){
+      if(allToggle)allToggle.checked=true
+      return refreshBriefModels(control,{all:true,allToggle,onReady})
+    }
+    const rows=[]
+    const seen=new Set()
+    for(const item of list){
+      if(!item?.id||seen.has(item.id))continue
+      seen.add(item.id)
+      const label=item.displayLabel||item.label||item.id
+      briefModelLabelCache.set(item.id,label)
+      rows.push([item.id,label,item.available===false&&item.id!==value])
+    }
+    if(!seen.has('auto'))rows.unshift(['auto','Automatique',false])
+    if(value&&!seen.has(value))rows.push([value,humanBriefModelFallback(value)+' · indisponible',false])
+    control.innerHTML=options(rows,value)
+    info.innerHTML=data?.reason?note(data.reason):''
+    onReady?.()
+  }catch(error){
+    if(control.isConnected)info.innerHTML=errorHtml(error)
+  }finally{info.setAttribute('aria-busy','false')}
+}
+
+function generation(host){
+  const prefs=s.prefs
+  const activeProject=s.p
+  const currentLevel=['essentiel','court','detaille','complet'].includes(prefs.briefLevel)?prefs.briefLevel:'court'
+  const currentModel=prefs.briefModel||'auto'
+  const gauge='<fieldset class="briefField"><legend>Niveau du résumé lu</legend><div class="briefGauge" role="radiogroup" aria-label="Niveau du résumé lu">'+
+    BRIEF_STOPS.map(stop=>'<label class="briefStop"><input type="radio" name="briefLevel" value="'+stop.id+'" '+(currentLevel===stop.id?'checked':'')+'><span><strong>'+stop.label+'</strong><small>'+stop.detail+'</small></span></label>').join('')+
+    '</div></fieldset>'
+  const modelField='<div class="briefModelWrap">'+select('briefModel','Modèle du résumé',[['auto','Automatique'],...(currentModel&&currentModel!=='auto'?[[currentModel,humanBriefModelFallback(currentModel)]]:[])],currentModel)+
+    check('showAllBriefModels','Afficher tous les modèles (choix avancé)',false,'Par défaut, seuls les cinq modèles rapides sont proposés.')+
+    '<div class="sources" aria-live="polite" aria-busy="true">'+waiting('Lecture des modèles de résumé')+'</div>'+
+    '<p class="note briefPrivacy"></p></div>'
+  const projectToggle=activeProject?check('projectBriefDisabled','Désactiver le résumé vocal pour le projet « '+activeProject.name+' »',
+    Boolean(activeProject.settings?.spokenBriefDisabled),'Les réponses du projet « '+activeProject.name+' » seront toujours lues en texte complet.'):''
+  const ollamaBlock=
+    head('Rédaction locale facultative (Ollama)','Pour le bouton Résumer et les titres automatiques sur ce Mac.')+
+    '<div class="models">'+choiceField('writer','Modèle de rédaction','Utiliser celui du fil local',prefs.writer,'Lecture des modèles locaux')+'</div>'+
+    check('autoTitle','Proposer automatiquement un titre au premier résultat',prefs.autoTitle,'Un titre saisi à la main ne sera pas remplacé.')+
+    check('autoSummary','Préparer une réponse courte à chaque résultat',prefs.autoSummary,'La génération utilise le Mac. Aucun son n’est joué automatiquement.')+
+    check('brief','Afficher la version courte en premier',prefs.brief,'La réponse complète reste dépliable dans le fil.')+
+    '<details class="instructions"><summary>Consignes de rédaction</summary><div class="stack">'+
+      area('summaryInstructions','Pour la réponse orale',prefs.summaryInstructions,'maxlength="800" placeholder="Phrases courtes, tutoiement, préserver les réserves…"')+
+      area('titleInstructions','Pour les titres',prefs.titleInstructions,'maxlength="800" placeholder="Six mots au maximum…"')+'</div></details>'
+  const voiceInitial=prefs.voice?[[prefs.voice,humanVoiceFallback(prefs.voice)]]:[]
+  const voiceField=select('voice','Voix',[['','Par défaut'],...voiceInitial],prefs.voice)+
+    '<div class="sources" aria-live="polite" aria-busy="true">'+waiting('Lecture des voix disponibles')+'</div>'
+  host.innerHTML='<form class="stack">'+
+    '<div class="bar"><h3>Lecture vocale</h3>'+icon('Volume2')+'</div>'+
+    gauge+
+    modelField+
+    projectToggle+
+    '<div class="voices">'+voiceField+'</div>'+
+    '<label class="speed">Vitesse de lecture <input type="range" min="125" max="260" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
+    ollamaBlock+
+    footer('Appliquer au bureau')+'</form><section class="stack pronunciations"></section>'
+  pronunciationList($('.pronunciations',host),()=>form.elements.voice.value)
+  const form=$('form',host)
+  const updateBriefState=()=>{
+    const level=form.elements.briefLevel.value||'court'
+    const disabled=Boolean(form.elements.projectBriefDisabled?.checked)
+    const model=form.elements.briefModel.value||'auto'
+    const privacy=$('.briefPrivacy',form)
+    const modelWrap=$('.briefModelWrap',form)
+    const active=level!=='complet'&&!disabled
+    modelWrap.classList.toggle('isMuted',!active)
+    if(!active){
+      privacy.textContent=disabled?'Le résumé vocal est désactivé pour ce projet : lecture en texte complet, aucun envoi à un modèle.':
+        'Lecture en texte complet : aucun envoi de texte à un modèle de résumé.'
+    }else if(model.startsWith('ollama:')){
+      privacy.textContent='Le résumé vocal est préparé en local sur ce poste avec Ollama.'
+    }else{
+      privacy.textContent='Pour préparer le résumé vocal, le texte de la réponse est envoyé au fournisseur du modèle choisi.'
+    }
+  }
+  for(const r of all('input[name=briefLevel]',form))r.onchange=updateBriefState
+  form.elements.briefModel.onchange=updateBriefState
+  if(form.elements.projectBriefDisabled)form.elements.projectBriefDisabled.onchange=updateBriefState
+  updateBriefState()
+  const speed=()=>{
+    const rate=Math.round((Number(form.elements.speed.value)||175)/175*100)/100
+    $('output',form).textContent=rate.toFixed(2).replace('.',',')+'×'+(Math.abs(rate-1)<0.02?' · normal':'')
+  }
+  form.elements.speed.oninput=speed
+  speed()
+  refreshVoices(form.elements.voice)
+  const allToggle=form.elements.showAllBriefModels
+  allToggle.onchange=()=>refreshBriefModels(form.elements.briefModel,{all:allToggle.checked,allToggle,onReady:updateBriefState})
+  refreshBriefModels(form.elements.briefModel,{all:false,allToggle,onReady:updateBriefState})
+  refreshChoices(form.elements.writer,()=>api.models(),'Aucun modèle conversationnel dans Ollama.')
+  actForm(form,async v=>{
+    const briefLevel=v.briefLevel||'court'
+    const briefModel=v.briefModel||'auto'
+    const proj=s.p
+    const projectBriefDisabled=proj?Boolean(v.projectBriefDisabled):undefined
+    if(proj&&Boolean(proj.settings?.spokenBriefDisabled)!==Boolean(projectBriefDisabled)){
+      await api.editProject({id:proj.id,name:proj.name,settings:{...proj.settings,spokenBriefDisabled:Boolean(projectBriefDisabled)}})
+    }
+    await write({...v,briefLevel,briefModel,autoTitle:!!v.autoTitle,autoSummary:!!v.autoSummary,brief:!!v.brief,speed:Number(v.speed)})
+    toast('Réglages de rédaction et de lecture enregistrés.')
+  })
+}
+
+function notices(){
+  const source=window.NotificationsKit.creerSectionNotifications({
+    categories:()=>categories,
+    lirePreferences:()=>({relaisEmailGlobalActif:false,parCategorie:s.prefs.channels||{}}),
+    enregistrerPreferences:v=>write({channels:v.parCategorie}),
+    listerRecentes:()=>s.alerts.slice(0,12).map(a=>({titre:a.body,message:stamp(a.time),creeLe:new Date(a.time).toISOString(),nonLue:!a.seen})),
+    marquerToutesLues:async()=>{await api.alertsRead();await go('refresh')}
+  },{estAdmin:false,groupe:'Bureau',ordre:4,surNotification:toast})
+  return {...source,description:'Les décisions restent visibles dans les fils, y compris si leur notification est coupée.',
+    monter(host,ctx){
+      const switches=document.createElement('div'),target=document.createElement('div')
+      host.append(switches,target)
+      switcher(switches,'Bannières macOS','Quand le bureau est en arrière-plan, afficher une alerte sans le contenu du message.',s.prefs.desktopNotifications,v=>write({desktopNotifications:v}))
+      const mounted=source.monter(target,ctx)
+      const supported=()=>all('option[value=email_immediat], option[value=resume_quotidien]',target).forEach(n=>n.remove())
+      const observer=new MutationObserver(supported)
+      observer.observe(target,{subtree:true,childList:true})
+      supported()
+      return {detruire(){observer.disconnect();mounted.detruire()}}
+    }}
+}
+
+async function execution(host){
+  const p=s.p
+  host.innerHTML='<div class="linkSetting launchSetting"><div><strong>Lancer des agents depuis Bridget Desktop</strong><small>'+
+    (s.launch?'Accès complet autorisé sur ce poste, pour tous les projets. Les agents travaillent sans demander d’autorisation.':
+      'Aucun agent ne peut démarrer tant que l’accès complet n’est pas autorisé. Un seul accord vaut pour tous les projets de ce poste.')+'</small></div>'+
+    (!s.launch?launchNote():button('launchAccess','ShieldOff','Retirer l’accès','Bridget Desktop ne pourra plus lancer d’agent sur ce poste.','outlined small','off'))+'</div>'+
+    select('scope','Appliquer aux nouvelles missions',[['all','Tous les projets'],...(p?[['project',p.name]]:[])],p?'project':'all')+
+    note('Un agent peut avoir ses propres valeurs dans sa fiche. Le choix au-dessus de la saisie ne s’applique qu’au prochain envoi.')+
+    '<div class="stack defaults"></div>'
+  async function draw(){
+    const scope=$('select',host).value
+    const global=scope==='all'
+    await go('defaultsEditor',{host:$('.defaults',host),options:(global?s.prefs.runtime:s.p?.settings.runtime)||{},
+      base:global?{}:s.prefs.runtime||{},project:p?{...s.p,settings:global?{bridget:enabled('bridget')}:s.p.settings}:null,
+      onChange:async runtime=>{
+        if(global)await write({runtime})
+        else{
+          await api.editProject({id:p.id,settings:{...s.p.settings,runtime}})
+          await go('refresh')
+        }
+        await draw()
+        toast('Choix par défaut enregistré.')
+      }})
+  }
+  $('select',host).onchange=()=>draw().catch(fail)
+  await draw()
+}
+async function accountView(host,machines=false,force=false){
+  const destination=button('settingsOverview',machines?'Server':'Gauge',machines?'Voir le parc':'Gérer les abonnements',
+    machines?'État des machines, incidents et activité.':'Voir les réserves du parc et les profils concernés dans Consommation.','outlined small',machines?'machines':'accounts')
+  if(!enabled('bridget')){
+    host.innerHTML=(stations?.measurements?destination:'')+note('Les choix du projet dépendent de sa liaison avec Bridget.')+
+      (s.p?button('settings','Plug','Liaisons du projet','Voir les liaisons et leur portée.','outlined','project'):'')
+    return
+  }
+  host.innerHTML='<div class="ovFlex">'+destination+(machines&&(stations?.tools||stations?.toolsOrigin)?button('serviceView','SlidersHorizontal','Gérer les machines','Parc et diagnostics.','outlined','fleet'):'')+
+    '<button type="button" class="bt small refresh">'+icon('RefreshCw',15)+'Actualiser</button></div>'+
+    note(machines?'Machines et moteurs signalés à Bridget. La disponibilité est revérifiée au lancement.':
+      'Part restante par abonnement. Les relevés anciens sont indiqués. Avec le choix automatique, Bridget sélectionne le compte à l’admission de la mission.')+
+    '<div class="usageRows">'+waiting('Lecture des données de Bridget')+'</div>'
+  const list=$('.usageRows',host)
+  $('.refresh',host).onclick=()=>accountView(host,machines,true).catch(fail)
+  try{
+    const rows=await api.catalogue({id:s.p.id,force})
+    const accounts=subscriptionSummary(rows)
+    const groups=unique(rows.map(a=>a.machine)).sort()
+    if(!accounts.length){list.innerHTML=note('Aucun compte annoncé. Vérifiez les connexions dans Consommation, onglet Limites.');return}
+    if(machines)list.innerHTML=groups.map(m=>{
+      const services=unique(rows.filter(r=>r.machine===m&&!r.disabled).map(r=>r.engine))
+      return '<div class="subscription"><h3 class="line">'+icon(m==='monordinateur'?'Laptop':'Server')+esc(m)+'</h3>'+
+        (services.length?'<div class="line wrap">'+services.map(id=>'<span class="line">'+provider(id)+esc(engineName(id))+'</span>').join('')+'</div>':note('Aucune connexion disponible.'))+'</div>'
+    }).join('')
+    else list.innerHTML=accounts.map(r=>'<div class="subscription"><div class="line">'+provider(r.engine)+
+      '<strong>'+esc(engineName(r.engine))+'</strong><span class="gap"></span>'+(r.connections.length===1?'<small>'+esc(displayMachine(r.machine))+'</small>':'')+'</div>'+
+      '<span>'+esc(accountName(r))+'</span>'+connections(r)+(reserveInfo(r)?note(reserveInfo(r)+'.'):'')+
+      allowance(r)+'</div>').join('')
+  }catch(e){list.innerHTML=errorHtml(e)}
+}
+async function devices(host){
+  const data=await api.devices()
+  const portals=data.stations.filter(row=>row.origin)
+  host.innerHTML=head('Associer un navigateur','Repérez le nom indiqué dans le navigateur. Cliquez sur « Afficher un code » sur la même ligne. Le code est valable cinq minutes, une seule fois.')+
+    (data.incoming===false?note('Votre poste reste accessible ici. Les autres postes pourront le joindre dès que la connexion privée sera disponible.'):'')+
+    portals.map((r,i)=>'<div class="device block"><div class="line wrap"><strong>'+esc(r.label)+'</strong><span class="gap"></span>'+
+      '<button class="bt outlined" data-code="'+i+'">Afficher un code</button></div><p class="copyable">'+esc(r.origin)+'/bureau/</p><div class="pairCode" role="status"></div></div>').join('')+
+    '<div class="stack"><h3>Appareils associés</h3>'+(data.devices.length?data.devices.map((r,i)=>
+      '<div class="line wrap device"><span class="grow"><b>'+esc(r.name)+'</b><small>'+esc(r.stationLabel||current.label)+' · '+esc(stamp(r.last))+'</small></span>'+
+      '<button class="bt danger" data-revoke="'+i+'">Retirer</button></div>').join(''):note('Aucun navigateur associé.'))+'</div>'+
+    (data.unavailable?.length?note('Appareils non vérifiés sur '+data.unavailable.join(', ')+'.'):'')+
+    (browser?'<div class="stack"><h3>Ce navigateur</h3>'+note('Il ouvre votre bureau par '+window.location.host+'. Après déconnexion, il faudra un nouveau code. Vos fils et les brouillons enregistrés restent sur leurs postes.')+
+      '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form></div>':'')
+  for(const el of host.querySelectorAll('[data-code]'))el.onclick=async()=>{
+    el.disabled=true
+    const box=$('.pairCode',el.closest('.device'))
+    try{
+      const data=await api.deviceCode({station:portals[Number(el.dataset.code)].id})
+      box.innerHTML='<strong class="copyable">'+esc(data.code.match(/.{3}/g).join(' '))+'</strong>'+note('Expire à '+new Date(data.expires).toLocaleTimeString('fr-FR'))
+      setTimeout(()=>{if(box.dataset.expires===String(data.expires))box.replaceChildren()},Math.max(1,data.expires-Date.now()))
+      box.dataset.expires=String(data.expires)
+    }catch(error){box.innerHTML=errorHtml(error)}finally{el.disabled=false}
+  }
+  for(const el of host.querySelectorAll('[data-revoke]'))el.onclick=async()=>{
+    el.disabled=true
+    const row=data.devices[Number(el.dataset.revoke)]
+    try{await api.deviceRevoke({id:row.id,station:row.station});await devices(host)}
+    catch(error){fail(error);el.disabled=false}
+  }
+}
+function synchronization(host){
+  const place=current?.label||'ce poste'
+  const control=true
+  const amount=(n,unit)=>n.toLocaleString('fr-FR')+' '+unit+(n>1?'s':'')
+  const when=ts=>{
+    const date=new Date(ts)
+    const day=date.toDateString()===new Date().toDateString()?'':'le '+date.toLocaleDateString('fr-FR')+' '
+    return day+'à '+date.toLocaleTimeString('fr-FR')
+  }
+  host.innerHTML=head('De T3 vers Bridget','Bridget suit les fils principaux non archivés de tous les projets du poste « '+place+' ». Les nouveaux fils sont inclus. Les sous-agents sont exclus.')+
+    '<div class="syncBox"><strong role="status"></strong><progress aria-label="Fils vérifiés" hidden></progress>'+
+    '<p class="note" data-count></p><p class="note" data-checked></p><div data-error hidden></div>'+
+    '<details class="instructions" hidden><summary></summary><div class="stack"></div></details>'+
+    '<div class="line wrap" data-controls></div></div>'+
+    head('Ce qui est copié','Vos messages envoyés, les réponses, les étapes visibles et les pièces disponibles. Les brouillons restent dans leur application. Bridget ne renvoie rien vers T3.')+
+    note('La copie continue même fenêtre fermée, tant que le poste reste allumé. Si vous suspendez la copie ou archivez un fil dans T3, son historique reste dans Bridget.')
+  const title=$('[role=status]',host),count=$('[data-count]',host),checked=$('[data-checked]',host)
+  const error=$('[data-error]',host),bar=$('progress',host),details=$('details',host),controls=$('[data-controls]',host)
+  let timer,epoch=0,mode,issues
+  function show(data){
+    const {total,available,copied,projects,running}=data
+    const active=data.mode==='on'
+    title.textContent=data.mode==='paused'?'En pause':!active?'Synchronisation désactivée':data.error?'Lecture interrompue':
+      !data.checked?'Recherche des conversations…':running&&available<total?'Copie des échanges récents…':
+      running&&total-copied>1?'Mise à jour des historiques…':data.issues.length?'Synchronisation à vérifier':'Synchronisation active'
+    count.hidden=!data.checked
+    if(data.checked)count.textContent=!total?'Aucun fil principal à suivre sur ce poste.':
+      (available<total?available+' sur '+amount(total,'fil')+' disponibles':amount(total,'fil')+' dans '+amount(projects,'projet'))+
+      (copied<total?' · '+copied+' sur '+total+' vérifiés':'')
+    bar.hidden=!running||!total||total-copied<=1
+    bar.max=total||1
+    bar.value=copied
+    checked.hidden=!data.checked
+    if(data.checked)checked.textContent='Dernière vérification '+when(data.checked)
+    error.hidden=!data.error
+    error.innerHTML=data.error?errorHtml(data.error):''
+    const signature=JSON.stringify(data.issues)
+    if(issues!==signature){
+      issues=signature
+      details.hidden=!data.issues.length
+      $('summary',details).textContent=amount(data.issues.length,'fil')+' à vérifier'
+      $('.stack',details).innerHTML=data.issues.map(i=>'<div><strong>'+esc(i.title)+'</strong>'+note(i.reason)+'</div>').join('')
+    }
+    const key=data.mode+'/'+data.present
+    if(mode===key)return
+    mode=key
+    if(!active&&!data.present){
+      controls.innerHTML=note('Aucun historique T3 accessible sur ce poste. Choisissez le poste où vous utilisez T3.')
+      return
+    }
+    if(!control){
+      controls.innerHTML=note('Pour modifier le suivi, ouvrez Paramètres puis Synchronisation dans l’application du poste « '+place+' ».')
+      return
+    }
+    const btn=(action,text,style)=>'<button type="button" class="bt '+style+'" data-sync="'+action+'">'+text+'</button>'
+    controls.innerHTML=active?btn('refresh','Actualiser','outlined')+btn('pause','Mettre en pause','outlined'):
+      btn('start',data.mode==='paused'?'Reprendre':'Activer la synchronisation','primary')
+    for(const b of all('[data-sync]',controls))b.onclick=()=>load(b.dataset.sync)
+  }
+  async function load(action){
+    clearTimeout(timer)
+    if(!host.isConnected||!s.settingsOpen)return
+    const key=++epoch
+    if(action)for(const b of all('button',controls))b.disabled=true
+    try{
+      const data=await (action?api.syncControl({action}):api.syncStatus())
+      if(key===epoch&&host.isConnected)show(data)
+    }catch(e){
+      if(key===epoch){
+        title.textContent='État indisponible'
+        error.hidden=false
+        error.innerHTML=errorHtml(e)
+      }
+    }finally{
+      if(key===epoch&&host.isConnected&&s.settingsOpen){
+        for(const b of all('button',controls))b.disabled=false
+        timer=setTimeout(()=>load(),2000)
+      }
+    }
+  }
+  return load()
+}
+function settings(id=''){
+  if(s.settingsOpen)return s.settings.selectionner(id||'general')
+  dismiss()
+  hideHint()
+  stopVoice()
+  const focus=document.activeElement
+  const p=()=>!!s.p
+  const appearance=window.ThemeKit.creerSectionApparence(theme,{groupe:'Bureau',ordre:2,description:'Choisir les thèmes clair et sombre et la présentation des icônes.'})
+  let sections=[
+    section('general','Général','Bureau','gear',1,['liens','dossiers','ouverture','survol','liaisons'],general),appearance,
+    ...(stations?[section('devices','Appareils','Bureau','key',5,
+      ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],devices),
+      section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
+    section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
+    notices(),
+    section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
+    section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser'],execution),
+    section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
+    section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
+    ...(stations?.tools||stations?.toolsOrigin?[section('service','Gestion du service','Bridget','sliders',22,
+      ['répartition','maintenance','autorisations','incidents','modèles','Kairn'],host=>{
+        host.innerHTML='<h3>Gestion du service</h3>'+note('Ces réglages concernent tout le parc.')+
+          '<div class="ovFlex">'+button('settingsOverview','SlidersHorizontal','Réglages du service','Modèles, quotas, maintenance et liaisons.','outlined','settings')+
+          button('settingsOverview','ListChecks','Vérifications','Incidents et actions à effectuer.','outlined','actions')+
+          button('settingsOverview','MessagesSquare','Mes demandes au support','Consulter les réponses ou signaler un problème.','outlined','incidents')+'</div>'
+      })]:[]),
+    section('about','À propos','Bridget','info',30,['version','données','stockage'],async host=>{
+      host.innerHTML='<h3>Bridget Desktop '+esc(await api.version())+'</h3>'+
+        note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')
+    })
+  ]
+  s.settings?.detruire()
+  s.settings=window.SettingsKit.creerModaleParametres({
+    hote:$('#desktop'),titre:'Paramètres',sections,sectionInitiale:'general',raccourciClavier:false,afficherRecherche:true,
+    surOuverture(){
+      s.settingsOpen=true
+      $('#app').inert=true
+      webVisibility()
+    },
+    surFermeture(){
+      s.settingsOpen=false
+      $('#app').inert=false
+      hideHint()
+      dismiss()
+      if(!s.noTree)go('reload').catch(fail)
+      if(focus?.isConnected)focus.focus({preventScroll:true})
+      fit()
+    }
+  })
+  s.settings.ouvrir(id||'general')
+}
+export function startSettings(){
+  register({settings,
+    settingsOverview(tab){
+      s.settings?.fermer()
+      if(tab==='machines'){s.activity.tab='machines';return go('destination','activity')}
+      if(['settings','incidents','actions'].includes(tab))return go('manage',tab)
+      return go('poolLimits')
+    },
+    serviceView:tab=>{
+      s.settings?.fermer()
+      if(tab==='activity'&&!stations?.tools&&!stations?.toolsOrigin)return go('destination','activity')
+      return go('manage',tab)
+    }
+  })
+}

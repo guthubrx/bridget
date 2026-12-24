@@ -1,0 +1,36 @@
+{
+  "http-guard-kit": {
+    "version": "1.0.1",
+    "serveur": "187ebe718577e744dd8824ab7d5aaf01339630a8e280e4994c1dfb839c5653bf"
+  },
+  "app-shell-kit": {
+    "version": "0.2.1",
+    "css": "34cf89532617130b67d0577a6345dc6e8291f1d29c18645c58a57d3b0647ae3e",
+    "iife.js": "6b0b1623eb1d76df0c79690626d7e38b9f57d231f8f6953df1569cdbd000b0c6"
+  },
+  "theme-kit": {
+    "version": "1.4.0",
+    "css": "c54ad9cd37c886a5f23f00e816f08539107af5661ce3bb96e039b876cf4a6a3d",
+    "iife.js": "41bb73266d93875659fcc690e903dfa63760dd6dce3cb1b4190cc8a89dd54be2"
+  },
+  "settings-kit": {
+    "version": "1.4.0",
+    "css": "146ba155b4d1e4104a2bdb0d03aa21a2a4f61bce762d2a36a9e494c25b1c9da8",
+    "iife.js": "9275eb1c429878c36c4f71a40ce3e95f8e0b506a2f0eed2831e59bf7e4375a98"
+  },
+  "grammaire-kit": {
+    "version": "0.3.0",
+    "css": "a2ebd2ea6c981a0a5cc96222e131af9ee442082e0cefd99177672385c2106ea5",
+    "iife.js": "1cb220c085f1978d4a86a9dcb600369938628d2a01bcd0822d75dd70c0ae32bf"
+  },
+  "draft-kit": {
+    "version": "1.0.1",
+    "css": "55d9a50166ec0725781957bb1631963cdb2e15ae1efb9edac2e81dc3f6221958",
+    "iife.js": "8bbb08d3d3176f88bddcd4366700b951ea7ec8033ae3b38781426429d407f685"
+  },
+  "notifications-kit": {
+    "version": "1.0.0",
+    "css": "f5f5694e1c34653c4524f40195d6df0b74fd227027312436d200dc9e9b1cec76",
+    "iife.js": "a16a649a96298442f7330704a1d093e46707419246cb0deac9f65e6113a779d9"
+  }
+}

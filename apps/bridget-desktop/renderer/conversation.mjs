@@ -1,0 +1,866 @@
+import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
+  done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
+import { otherMessage,priorActivity,sourceNotice,wiredSteps,ensureVisibleInFeed } from './history.mjs'
+import { engineName } from './picker.mjs'
+import { markWork } from './mission.mjs'
+import { prose,userProse } from './prose.mjs'
+import { mountMinimap } from './minimap.mjs'
+import { storyHtml } from './story.mjs'
+import { openLightbox } from './lightbox.mjs'
+import { readEnvelope,relayTarget,withoutRelay } from './envelope.mjs'
+import { echoes } from './echoes.mjs'
+import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
+import { startSelection } from './selection.mjs'
+
+export { prose }
+
+const versions=new Map()
+const imageCache=new Map()
+const streamTimers=new Map()
+const audioNotices=new Map()
+const preparedBriefs=new Set()
+const seenLastAssistant=new Map()
+const autoSpokenIds=new Set()
+const BRIEF_LABELS={essentiel:'Essentiel',court:'Court',detaille:'Détaillé',complet:'Texte complet'}
+let player=null,preparing=null
+const openStates=new Set()
+const message=id=>s.f?.messages.find(m=>m.id===Number(id))
+const job=id=>s.f?.jobs.find(j=>j.key===id)
+function activeBriefLevel(){
+  if(s.p?.settings?.spokenBriefDisabled)return 'complet'
+  const level=s.prefs?.briefLevel
+  return ['essentiel','court','detaille','complet'].includes(level)?level:'court'
+}
+function maybePrepareBrief(){
+  const f=s.f
+  if(!f||s.offline||f.hasNewer||!api.prepareBrief)return
+  let last=null
+  for(let i=f.messages.length-1;i>=0;i--){
+    const m=f.messages[i]
+    if(m.role==='assistant'&&!m.meta?.partial){last=m;break}
+  }
+  const prev=seenLastAssistant.get(f.id)
+  if(!last){
+    if(prev==null)seenLastAssistant.set(f.id,0)
+    return
+  }
+  const arrived=prev!=null&&last.id>prev
+  seenLastAssistant.set(f.id,Math.max(prev||0,last.id))
+  const owner=agent(f.agent)
+  const shouldAutoSpeak=arrived&&Boolean(owner?.auto_speak)&&!s.settingsOpen&&!autoSpokenIds.has(last.id)
+  if(shouldAutoSpeak){
+    autoSpokenIds.add(last.id)
+    if(autoSpokenIds.size>200)autoSpokenIds.clear()
+    speakMessage(last.id,{auto:true}).catch(error=>{
+      const msg=String(error?.message||'')
+      if(/autoris|autoplay|notallowed/i.test(msg))toast('Cliquez dans la page pour autoriser la lecture automatique.')
+    })
+    return
+  }
+  const level=activeBriefLevel()
+  if(level==='complet')return
+  const recent=Date.now()-Number(last.time||0)<5*60*1000
+  if(!arrived&&!recent)return
+  const key=[last.id,level,s.prefs?.briefModel||'auto',last.body?.length||0].join('|')
+  if(preparedBriefs.has(key))return
+  if(preparedBriefs.size>200)preparedBriefs.clear()
+  preparedBriefs.add(key)
+  api.prepareBrief({id:last.id}).catch(()=>{})
+}
+const pendingText={
+  prepared:'Enregistré sur le poste du fil, en attente d’envoi.',emitted:'Envoi en cours. Aucun reçu pour l’instant.',
+  unknown:'Issue inconnue. Vérifiez le reçu sans renvoyer la demande.',delivered:'Message remis. La réponse n’est pas encore arrivée.',
+  accepted:'Demande admise. Le travail n’est pas encore terminé.',working:'Travail en cours',decision:'Une décision est attendue.',
+  paused:'Travail suspendu. Vérifiez le compte ou la machine dans le reçu.',failed:'Travail interrompu.',refused:'La demande a été refusée.',
+  cancelled:'Travail annulé.',finished:'Fin confirmée sans texte de réponse.'
+}
+const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload.name||''
+
+export async function loadImageSrc(projectId,fileId){
+  const key=projectId+':'+fileId
+  if(imageCache.has(key))return imageCache.get(key)
+  const pending=api.piece({id:projectId,file:fileId}).then(res=>{
+    const src=res?.src||null
+    if(imageCache.size>=60)imageCache.delete(imageCache.keys().next().value)
+    imageCache.set(key,src)
+    return src
+  }).catch(()=>{imageCache.delete(key);return null})
+  imageCache.set(key,pending)
+  return pending
+}
+
+export const openImageLightbox=(projectId,file,name='Image')=>
+  openLightbox({file,name,load:id=>loadImageSrc(projectId,id)})
+
+export function hydrateImageThumbs(root,projectId=s.f?.project){
+  if(!root||!projectId)return
+  for(const el of all('[data-img-file]',root)){
+    const fileId=el.dataset.imgFile
+    if(!fileId||el.dataset.loaded)continue
+    el.dataset.loaded='1'
+    loadImageSrc(projectId,fileId).then(src=>{
+      if(!src||!el.isConnected)return
+      const img=document.createElement('img')
+      img.src=src
+      img.alt=el.dataset.imgName||'Image'
+      img.loading='lazy'
+      el.querySelector('.thumbFallback')?.remove()
+      el.prepend(img)
+    })
+  }
+}
+
+function disclosure(key,summary,body,cls='',tip=''){
+  return '<details class="'+cls+'" data-collapse="'+esc(key)+'" '+(openStates.has(key)?'open':'')+'><summary data-tip="'+esc(tip)+'">'+
+    icon('ChevronRight',14)+summary+'</summary>'+body+'</details>'
+}
+function eventFamily(e){
+  if(e.type==='file')return 'edit'
+  if(/command/.test(e.kind||''))return 'command'
+  const name=String(e.text||'')
+  return /^(?:read|grep|glob|ls|view)\b/i.test(name)?'read':/^(?:edit|write)\b/i.test(name)?'edit':/^web/i.test(name)?'web':'tool'
+}
+function publicActivity(j){
+  if(!j)return ''
+  const events=j.events||[]
+  const reportedDuration=j.ended&&Number.isFinite(j.details.duration)&&j.details.duration>=0
+  const dt=duration(reportedDuration?j.details.duration*1000:(j.ended||Date.now())-j.started)
+  const times='<time>'+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
+  const publicLines=(j.details.lines||[]).map(line=>'<p>'+esc(line)+'</p>').join('')
+  const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
+  if(!events.length&&!reported&&!publicLines&&!j.ended)return ''
+  // Même récit que les fils synchronisés : phrases, puis groupes d'opérations.
+  const blocks=[]
+  events.forEach((e,i)=>{
+    if(e.type==='note'){blocks.push({type:'say',id:i,time:e.time,text:e.text});return}
+    let g=blocks.at(-1)
+    if(g?.type!=='work')blocks.push(g={type:'work',id:i,time:e.time,n:0,counts:{},failed:0,events:[]})
+    const kind=eventFamily(e)
+    g.n++;g.counts[kind]=(g.counts[kind]||0)+1
+    if(e.failed)g.failed++
+    g.last={kind,label:String(e.text||'').replace(/\s+/g,' ').slice(0,140),running:!j.ended}
+    g.events.push([e,i])
+  })
+  const entries=b=>b.events.map(([ev,i])=>{
+    const title=icon(ev.type==='file'?'FileCode2':'SquareTerminal',14)+'<span>'+(ev.failed?'Échec · ':'')+esc(ev.text)+'</span>'+(ev.time?'<time>'+time(ev.time,true)+'</time>':'')
+    return ev.output?disclosure(j.key+'-step-'+i,title,'<pre>'+esc(ev.output)+'</pre>','publicStep','Afficher la sortie publiée par cet outil. Le bureau ne relance pas la commande.'):
+      '<div class="publicStep line">'+title+'</div>'
+  }).join('')
+  const segments=blocks.length||!j.ended?storyHtml(blocks,{key:j.key,live:!j.ended&&j.phase==='working',openStates,detail:entries}):''
+  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Travail en cours · '+dt
+  const full=j.details.steps&&(j.details.more||j.details.steps>events.length)
+  const details=full?'<details class="ops" data-record="'+esc(j.key)+'"><summary data-tip="Ouvrir les opérations conservées par Bridget, par pages de cinquante.">'+
+    icon('ChevronRight',14)+'Détail des opérations · '+j.details.steps+'</summary><div class="activityBody"></div></details>':''
+  const body=(reported?note(reported):'')+publicLines+segments+details+
+    (j.details.journalPartial?note('Bridget a signalé un extrait incomplet. Seules les opérations reçues figurent ici.'):'')+
+    (j.details.journalUnavailable?note('Le journal de cet agent n’est pas accessible. Les éléments déjà reçus sont conservés.'):'')
+  const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur le poste du fil.':'Durée entre l’envoi et le dernier état observé sur le poste du fil.')+
+    ' Déplier pour lire les messages d’avancement et les outils publiés pour cette demande.'
+  const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="Travail en cours · "':''
+  const summary='<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
+  if(!j.ended){
+    const extra=(reported?note(reported):'')+publicLines+details
+    return '<div class="liveActivity">'+segments+'<div class="liveHead">'+summary+'</div>'+
+      (extra?disclosure(j.key,'<span>Agent et machine</span>','<div class="activityBody">'+extra+'</div>','activity liveAll',help):'')+'</div>'
+  }
+  return body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>'
+}
+function files(list=[]){
+  if(!list.length)return ''
+  const images=list.filter(f=>!f.missing&&String(f.mime||'').startsWith('image/'))
+  const others=list.filter(f=>f.missing||!String(f.mime||'').startsWith('image/'))
+  const thumbs=images.length?'<div class="msgThumbs">'+images.map(f=>
+    '<div class="msgThumb" role="button" tabindex="0" data-img-file="'+esc(f.id)+'" data-img-name="'+esc(f.name)+
+    '" data-tip="Agrandir '+esc(f.name)+'" aria-label="Agrandir '+esc(f.name)+'"><span class="thumbFallback">'+icon('Image',18)+'</span></div>'
+  ).join('')+'</div>':''
+  const rest=others.length?'<div class="line wrap filesInMessage">'+others.map(file=>file.missing?'<small class="sourceStatus">'+esc(file.name)+' · pièce indisponible</small>':button('attachment','FileText',file.name,'Copie conservée avec ce message. Consulter dans le volet droit.','small outlined',file.id)).join('')+'</div>':''
+  return thumbs+rest
+}
+const activeVersion=m=>m.summary&&(versions.get(m.id)??s.prefs.brief)
+function audioModeLabel(current,briefActive){
+  if(current.mode==='brief')return 'Résumé · '+(BRIEF_LABELS[current.briefLevel]||'Court')
+  if(current.mode==='short')return 'Texte court'
+  if(current.mode==='selection')return 'Sélection'
+  if(current.mode==='fallback'||current.mode==='full'&&briefActive)return 'Texte complet'
+  return ''
+}
+function playerControls(m){
+  if(m.meta.partial)return ''
+  const level=activeBriefLevel()
+  const briefActive=level!=='complet'&&!activeVersion(m)
+  if(preparing?.id===m.id){
+    const label=preparing.mode==='brief'?'Résumé vocal…':'Préparation…'
+    return button('stop','X',label,'Annuler la lecture avant le début du son.','audioBtn small',m.id)
+  }
+  if(player?.id===m.id){
+    const part=player.total>1?'<span class="audioPart">'+(player.segment+1)+'/'+player.total+'</span>':''
+    const modeLabel=audioModeLabel(player,briefActive)
+    const modeTag=modeLabel?'<span class="audioMode">'+esc(modeLabel)+'</span>':''
+    const next=player.total>1&&player.segment+1<player.total?button('nextSegment','SkipForward','','Passer au passage suivant.','small',m.id):''
+    const fullBtn=briefActive&&player.mode==='brief'?button('listenFull','BookOpen','Tout lire','Lire la réponse complète à voix haute, sans résumé.','small',m.id):''
+    return '<div class="audioPlayer">'+button('play',isPlayerPaused(player)?'Play':'Pause','','Lire ou suspendre la lecture vocale.','small',m.id)+
+      '<input type="range" min="0" max="1000" value="0" aria-label="Position de lecture" data-tip="Se déplacer dans le passage en cours.">'+
+      modeTag+part+'<time></time>'+next+button('stop','X','','Arrêter la lecture et libérer le son temporaire.','small')+'</div>'+fullBtn
+  }
+  const tip=briefActive?'Lire le résumé vocal ('+BRIEF_LABELS[level]+') à voix haute.':
+    activeVersion(m)?'Lire la version courte à voix haute.':'Lire cette réponse à voix haute (lecture progressive).'
+  const fullBtn=briefActive?button('listenFull','BookOpen','Tout lire','Lire toute la réponse à voix haute, sans résumé.','small',m.id):''
+  return button('listen','Play','Écouter',tip,'audioBtn small',m.id)+fullBtn
+}
+function assistant(m,j,receipt=j){
+  const a=agent(m.meta.target)||{name:s.agents.find(a=>a.address===m.meta.sender)?.name||'Correspondant Bridget'}
+  const name=botName(j)||a.name
+  const otherSpeaker=j?.kind==='delegate'||Boolean(m.meta.target&&s.f?.agent&&m.meta.target!==s.f.agent)
+  const header=otherSpeaker?'<div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b></div>':''
+  const brief=activeVersion(m)
+  const canWrite=!!(s.prefs.writer||j?.kind==='local')
+  const text=brief?m.summary:m.body
+  const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
+  const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
+  return '<article data-message="'+m.id+'">'+header+
+    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
+    '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
+    (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
+      !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
+    (receipt?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
+    '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
+    messageGestures(m)+
+    '<time class="msgTime" data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time>'+
+    '</div>'+(fallbackNotice?'<div class="audioFallback" role="status">'+icon('Info',14)+'<span>'+esc(fallbackNotice)+'</span></div>':'')+
+    '</div></article>'
+}
+function active(j){
+  const quota=j.phase==='paused'&&j.details.quotaWait
+  const reason=quota?'Il garde son travail et sa mémoire.'+(j.details.resumesAt?' Reprise automatique vers '+hour(j.details.resumesAt*1000)+'.':' Il reprendra dès la recharge.'):
+    j.details.reason||j.details.error||j.details.quota||''
+  const intervention=j.phase==='decision'
+  const canInspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
+  const canCancel=!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending
+  const show=j.kind==='delegate'?'Sous-agent · ':''
+  const problem=['failed','refused','unknown','paused','decision'].includes(j.phase)
+  return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+
+    icon(problem?'CircleAlert':done(j)?'CircleCheck':'Clock3',15)+'<strong>'+esc(show+(j.details.notWritten?'Message non transmis.':quota?(j.details.replaced?'Changement de compte en cours…':'Quota épuisé, l’agent attend la recharge.'):pendingText[j.phase]))+'</strong></div>'+
+    (reason?'<p class="reason">'+esc(reason)+'</p>':'')+
+    publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||'')+'</div>'+
+    (j.details.pending||[]).map(p=>'<div class="need">'+icon('MessageCircleQuestion',15)+esc(p.summary||'Autorisation demandée')+'</div>').join('')+
+    '<div class="line wrap jobActions">'+button('receipt',intervention?'MessageCircleQuestion':'ListChecks',intervention?'Examiner la demande':'Reçu',
+      'Ouvrir les éléments vérifiés et les décisions disponibles pour ce travail.','small '+(intervention?'ask':'outlined'),j.key)+
+    (canInspect?button('inspect','RefreshCw','Vérifier','Relire le reçu sans renvoyer de message.','small',j.key):'')+
+    (j.child&&!done(j)?button('guide','MessageSquareText','Intervenir','Adresser une précision à ce sous-agent uniquement.','small',j.key):'')+
+    (quota&&canCancel&&!j.details.replaced&&j.kind==='mission'?button('switchAccount','Shuffle','Changer de compte','Refaire cette demande tout de suite sur un autre compte. Le nouvel agent reçoit un résumé de la conversation. Le travail déjà écrit reste dans son dossier.','small outlined',j.key):'')+
+    (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
+    (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+'</div></article>'
+}
+const hour=ts=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
+let echo=echoes({messages:[],jobs:[]})
+function sentState(j){
+  const text={emitted:'Envoi…',prepared:'Envoi…',accepted:'Envoyé',delivered:'Remis à l’agent'}[j.phase]
+  if(!text)return active(j)
+  if(!echo.byKey.has(j.key)&&String(j.details.mode||'').startsWith('queued')&&text!=='Envoi…')return '<div class="sentState" data-tip="L’agent termine son travail en cours, puis lira ce message.">'+icon('Clock3',13)+'<span>En attente de la fin du travail</span></div>'
+  return echo.byKey.has(j.key)?'':'<div class="sentState" data-tip="La réponse s’affichera ici.">'+icon(j.phase==='delivered'?'CheckCheck':'Check',13)+'<span>'+text+'</span></div>'
+}
+// Dire en clair à qui s'adresse une réponse, avec le nom connu dans ce fil.
+function readerName(id){
+  if(!id)return 'un autre agent'
+  for(const m of s.f.messages)if(m.role!=='assistant'&&m.body.slice(0,600).toLowerCase().includes('('+id+')')){
+    const name=readEnvelope(m.body)?.title
+    if(name&&name!=='Bridget')return name
+  }
+  return s.agents.find(a=>a.address?.toLowerCase()===id)?.name||'un autre agent'
+}
+// Dire ce que l'agent a gardé en mémoire, seulement quand c'est établi.
+function wakeNote(j){
+  const note=j?.payload?.resume&&j.details.resumed===true?['Sunrise','Réveillé, avec toute sa mémoire']:
+    j?.payload?.recap==='memory'?['BookOpenText','Conversation perdue par le moteur : il repart d’un résumé']:
+    j?.payload?.recap==='account'?['Shuffle','Repris sur un autre compte, avec un résumé']:null
+  return note?'<div class="sentState">'+icon(note[0],13)+'<span>'+note[1]+'</span></div>':''
+}
+function display(m){
+  const j=job(m.job)
+  // La même demande est repartie : une seule bulle, celle qui a abouti.
+  if(m.role==='user'&&j?.details?.replaced&&done(j)&&echo.order.some(o=>o.role==='user'&&o.id>m.id&&job(o.job)?.payload?.recap))return ''
+  if(echo.silent.has(m.id))return priorActivity(m,openStates)
+  // La réponse synchronisée porte aussi le récit. Le reçu et l'ancre du double
+  // masqué restent joignables depuis elle.
+  if(echo.hidden.has(m.id))return ''
+  const reader=m.role==='assistant'?relayTarget(m.body):null
+  if(reader!=null){
+    const own=echo.answers.get(m.id),mine=echo.byTurn.has(m.meta?.turn)||j?.kind==='message'
+    return (own?'<span data-message="'+own.result+'"></span>':'')+assistant({...m,body:withoutRelay(m.body),...(mine?{}:{reader:readerName(reader)})},j,own)
+  }
+  if(m.role==='assistant')return assistant(m,j)
+  if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
+  return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
+    (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
+    refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
+    '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Transmis pendant le travail':'Sera lu à la prochaine pause')+'</small>':'')+
+    button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
+    (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
+wakeNote(j)+priorActivity(m,openStates)+
+    (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')
+}
+// Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
+let sending=null
+function outgoing(f){
+  if(sending?.thread!==f.id)return ''
+  const {key,text,refs}=sending
+  if(f.messages.some(m=>m.job===key)||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
+  return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'</div>'
+}
+const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
+export function renderConversation({end=false,earlier=false}={}){
+  const host=$('.feed'),f=s.f
+  if(!f)return
+  const near=follow(host),previous=host.scrollTop,old=host.scrollHeight
+  const a=target()
+  echo=echoes(f)
+  const leaving=outgoing(f)
+  host.innerHTML=f.messages.length||leaving?'<div class="transcript">'+
+    (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')+
+    echo.order.map(m=>display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')).join('')+
+    leaving+(f.asleep&&!leaving&&!f.hasNewer?'<p class="asleep" role="status">'+icon('Moon',14)+'<span>En sommeil. Écrivez-lui pour le réveiller, il se souvient de cette conversation.</span></p>':'')+
+    (f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')+'</div>':
+    f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
+    '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
+      button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
+  markWork()
+  wiredSteps(host,f,{openStates,afterStory:part=>{hydrateImageThumbs(part,f.project);keepOpen(part)}})
+  hydrateImageThumbs(host,f.project)
+  wireInteractiveProse(host,f.project)
+  mountMinimap($('.chat'),host)
+  keepOpen(host)
+  if(player)wirePlayer()
+  host.scrollTop=earlier?host.scrollHeight-old+previous:end||near?host.scrollHeight:previous
+  maybePrepareBrief()
+  refreshAside().catch(()=>{})
+}
+function keepOpen(host){
+  for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
+    if(!d.isConnected)return
+    if(d.open){
+      openStates.add(d.dataset.collapse)
+      ensureVisibleInFeed(d)
+    }else openStates.delete(d.dataset.collapse)
+  })
+}
+function wireInteractiveProse(host,projectId){
+  if(host._proseWired)return
+  host._proseWired=true
+  host.addEventListener('click',e=>{
+    const wrapBtn=e.target.closest('[data-code-wrap]')
+    if(wrapBtn){
+      const box=wrapBtn.closest('.gk-codeblock')
+      if(box){
+        const next=box.dataset.wrap!=='true'
+        box.dataset.wrap=String(next)
+        wrapBtn.textContent=next?'Ligne unique':'Retour ligne'
+      }
+      return
+    }
+    const copyBtn=e.target.closest('[data-code-copy]')
+    if(copyBtn){
+      const text=copyBtn.closest('.gk-codeblock')?.querySelector('pre')?.textContent||''
+      api.copy({text}).then(()=>{
+        copyBtn.textContent='Copié'
+        setTimeout(()=>{if(copyBtn.isConnected)copyBtn.textContent='Copier'},1200)
+      }).catch(()=>{})
+      return
+    }
+    const thumb=e.target.closest('.msgThumb[data-img-file]')
+    if(thumb){
+      openImageLightbox(s.f?.project||projectId,thumb.dataset.imgFile,thumb.dataset.imgName||'Image')
+    }
+  })
+  host.addEventListener('keydown',e=>{
+    if(e.key!=='Enter'&&e.key!==' ')return
+    const thumb=e.target.closest('.msgThumb[data-img-file]')
+    if(!thumb)return
+    e.preventDefault()
+    openImageLightbox(s.f?.project||projectId,thumb.dataset.imgFile,thumb.dataset.imgName||'Image')
+  })
+}
+export function chunk(e){
+  s.streams.set(e.key,e.text)
+  if(streamTimers.has(e.key))return
+  streamTimers.set(e.key,setTimeout(()=>{
+    streamTimers.delete(e.key)
+    const host=$('.feed')
+    if(!host)return
+    const near=follow(host)
+    const node=all('[data-job]',host).find(el=>el.dataset.job===e.key)
+    const targetNode=node&&$('.partial',node)
+    if(targetNode){
+      targetNode.classList.add('gk-prose')
+      targetNode.innerHTML=prose(s.streams.get(e.key)||'')
+    }
+    if(near)host.scrollTop=host.scrollHeight
+  },60))
+}
+
+function speedRate(){
+  return clamp((Number(s.prefs.speed)||175)/175,0.7,1.5)
+}
+function isPlayerPaused(p){
+  if(!p)return true
+  if(p.kind==='webaudio')return p.ended||p.paused||p.ctx.state!=='running'
+  return p.audio.paused
+}
+function decodeVoiceBytes(voice){
+  // Une autre machine peut encore transmettre l'ancien Buffer sérialisé.
+  return typeof voice.audio==='string'?Uint8Array.from(atob(voice.audio),c=>c.charCodeAt(0)):
+    new Uint8Array(voice.audio?.data??voice.audio)
+}
+function buildHtmlAudio(voice){
+  const bytes=decodeVoiceBytes(voice)
+  const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))
+  const audio=new Audio(url)
+  audio.preload='auto'
+  audio.playbackRate=voice.speedApplied===true?1:speedRate()
+  audio.preservesPitch=true
+  audio.load()
+  return {audio,url}
+}
+function updatePlayerChrome(current){
+  const rail=$('.audioPlayer')
+  if(!rail||player!==current)return
+  const part=$('.audioPart',rail)
+  if(part)part.textContent=(current.segment+1)+'/'+current.total
+  const nextBtn=$('[data-act="nextSegment"]',rail)
+  if(nextBtn)nextBtn.hidden=current.segment+1>=current.total
+}
+function prefetchAhead(current,fromIndex){
+  if(!current||player!==current)return
+  for(let i=fromIndex;i<Math.min(current.total,fromIndex+2);i++){
+    if(current.kind==='webaudio')prefetchGapless(current,i)
+    else prefetchHtmlSegment(current,i)
+  }
+}
+function prefetchHtmlSegment(current,index){
+  if(!current||player!==current||index>=current.total||current.cache.has(index))return
+  const promise=api.speak({id:current.id,segment:index,source:current.source,...(current.from?{from:current.from}:{}),...(current.selection?{text:current.selection}:{})}).then(voice=>{
+    if(player!==current)return null
+    return buildHtmlAudio(voice)
+  })
+  promise.catch(()=>{})
+  current.cache.set(index,promise)
+}
+async function advanceHtmlSegment(current){
+  if(!current||player!==current||current.advancing||current.segment+1>=current.total)return
+  current.advancing=true
+  const nextIndex=current.segment+1
+  if(!current.cache.has(nextIndex))prefetchHtmlSegment(current,nextIndex)
+  const pending=current.cache.get(nextIndex)
+  current.cache.delete(nextIndex)
+  try{
+    const next=await pending
+    if(!next||player!==current){
+      if(next)URL.revokeObjectURL(next.url)
+      return
+    }
+    const oldAudio=current.audio,oldUrl=current.url
+    oldAudio.onended=oldAudio.ontimeupdate=oldAudio.onloadedmetadata=oldAudio.onpause=oldAudio.onplay=null
+    oldAudio.pause()
+    oldAudio.removeAttribute('src')
+    URL.revokeObjectURL(oldUrl)
+    current.audio=next.audio
+    current.url=next.url
+    current.segment=nextIndex
+    current.advancing=false
+    if(s.f?.id!==current.thread){stopVoice();return}
+    updatePlayerChrome(current)
+    wirePlayer()
+    prefetchAhead(current,nextIndex+1)
+    await playVoice(current)
+  }catch(error){
+    if(player===current){
+      stopVoice()
+      renderConversation()
+      toast(error?.message||'La suite de la lecture audio a été interrompue.',true)
+    }
+  }
+}
+function prefetchGapless(current,index){
+  if(!current||player!==current||index>=current.total||current.buffers.has(index)||current.loading.has(index))return
+  const promise=api.speak({id:current.id,segment:index,source:current.source,...(current.from?{from:current.from}:{}),...(current.selection?{text:current.selection}:{})}).then(async voice=>{
+    if(player!==current)return null
+    const bytes=decodeVoiceBytes(voice)
+    const buf=await current.ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
+    if(player!==current)return null
+    current.buffers.set(index,buf)
+    return buf
+  }).finally(()=>{
+    current.loading.delete(index)
+  })
+  current.loading.set(index,promise)
+  promise.then(()=>{
+    if(player===current&&!current.ended)scheduleGapless(current)
+  }).catch(error=>{
+    if(player===current&&index===current.nextToSchedule){
+      stopVoice()
+      renderConversation()
+      toast(error?.message||'La suite de la lecture audio a été interrompue.',true)
+    }
+  })
+}
+function stopGaplessSources(current){
+  for(const item of current.scheduled.values()){
+    try{item.source.onended=null;item.source.stop();item.source.disconnect()}catch{ /* Déjà arrêté. */ }
+  }
+  current.scheduled.clear()
+}
+function scheduleGapless(current){
+  if(!current||player!==current||current.kind!=='webaudio'||current.ended)return
+  while(current.nextToSchedule<current.total){
+    const idx=current.nextToSchedule
+    const buf=current.buffers.get(idx)
+    if(!buf){
+      prefetchAhead(current,idx)
+      return
+    }
+    const startAt=Math.max(current.ctx.currentTime+0.004,current.cursorTime)
+    const src=current.ctx.createBufferSource()
+    src.buffer=buf
+    src.connect(current.ctx.destination)
+    const offset=idx===current.seekSegment?clamp(current.seekOffset,0,Math.max(0,buf.duration-0.01)):0
+    if(idx===current.seekSegment){current.seekSegment=-1;current.seekOffset=0}
+    const playDuration=Math.max(0,buf.duration-offset)
+    src.start(startAt,offset)
+    current.scheduled.set(idx,{source:src,startAt,offset,duration:buf.duration,endAt:startAt+playDuration})
+    current.cursorTime=startAt+playDuration
+    current.nextToSchedule++
+    src.onended=()=>{
+      if(player!==current||current.scheduled.get(idx)?.source!==src)return
+      if(idx===current.total-1){
+        current.ended=true
+        current.paused=true
+        updateGaplessRail(current)
+      }else{
+        prefetchAhead(current,idx+1)
+        scheduleGapless(current)
+      }
+    }
+    prefetchAhead(current,current.nextToSchedule)
+  }
+}
+function restartGaplessFrom(current,index,offsetSec=0){
+  if(!current||player!==current||current.kind!=='webaudio')return
+  stopGaplessSources(current)
+  current.ended=false
+  current.paused=false
+  current.segment=clamp(index,0,current.total-1)
+  current.nextToSchedule=current.segment
+  current.seekSegment=current.segment
+  current.seekOffset=Math.max(0,offsetSec)
+  current.cursorTime=current.ctx.currentTime+0.008
+  updatePlayerChrome(current)
+  if(current.ctx.state==='suspended')current.ctx.resume().catch(()=>{})
+  prefetchAhead(current,current.segment)
+  scheduleGapless(current)
+  updateGaplessRail(current)
+}
+function updateGaplessRail(current){
+  const rail=$('.audioPlayer')
+  if(!rail||player!==current||current.kind!=='webaudio')return
+  const now=current.ctx.currentTime
+  let activeIdx=current.segment
+  let activeItem=current.scheduled.get(activeIdx)
+  for(const [idx,item] of current.scheduled.entries()){
+    if(now>=item.startAt-0.01&&now<=item.endAt+0.05){activeIdx=idx;activeItem=item;break}
+    if(now>item.endAt&&idx>=activeIdx){activeIdx=idx;activeItem=item}
+  }
+  if(activeIdx!==current.segment){
+    current.segment=activeIdx
+    updatePlayerChrome(current)
+  }
+  const dur=activeItem?.duration||current.buffers.get(activeIdx)?.duration||0
+  const elapsed=current.ended?dur:activeItem?clamp(activeItem.offset+Math.max(0,now-activeItem.startAt),0,dur):0
+  const remaining=Math.max(0,Math.round(dur-elapsed))
+  $('time',rail).textContent=Math.floor(remaining/60)+':'+String(remaining%60).padStart(2,'0')
+  const slider=$('input',rail)
+  if(document.activeElement!==slider)slider.value=dur?clamp(elapsed/dur*1000,0,1000):0
+  const b=$('button',rail)
+  const paused=isPlayerPaused(current)
+  const sym=paused?'Play':'Pause'
+  if(b.dataset.state!==sym){
+    b.dataset.state=sym
+    b.innerHTML=icon(sym,14)
+    b.setAttribute('aria-label',paused?'Reprendre la lecture':'Mettre en pause')
+  }
+}
+function wirePlayer(){
+  const rail=$('.audioPlayer')
+  if(!rail||!player)return
+  const current=player
+  const slider=$('input',rail)
+  if(current.kind==='webaudio'){
+    slider.oninput=()=>{
+      const buf=current.buffers.get(current.segment)
+      if(buf?.duration)restartGaplessFrom(current,current.segment,buf.duration*Number(slider.value)/1000)
+    }
+    if(!current.timer)current.timer=setInterval(()=>{if(player===current)updateGaplessRail(current)},120)
+    updateGaplessRail(current)
+    return
+  }
+  const {audio}=current
+  slider.oninput=()=>{if(audio.duration)audio.currentTime=audio.duration*Number(slider.value)/1000}
+  const tick=()=>{
+    if(!rail.isConnected||player!==current||current.audio!==audio)return
+    const elapsed=audio.currentTime||0
+    const n=Math.max(0,Math.round((audio.duration||0)-elapsed))
+    $('time',rail).textContent=Math.floor(n/60)+':'+String(n%60).padStart(2,'0')
+    slider.value=audio.duration?clamp(elapsed/audio.duration*1000,0,1000):0
+    const b=$('button',rail)
+    const sym=audio.paused?'Play':'Pause'
+    if(b.dataset.state!==sym){
+      b.dataset.state=sym
+      b.innerHTML=icon(sym,14)
+      b.setAttribute('aria-label',audio.paused?'Reprendre la lecture':'Mettre en pause')
+    }
+  }
+  audio.ontimeupdate=audio.onloadedmetadata=audio.onpause=audio.onplay=tick
+  audio.onended=()=>{
+    tick()
+    if(player===current&&current.segment+1<current.total)advanceHtmlSegment(current)
+  }
+  tick()
+}
+// play() peut rester en attente pendant que la personne suspend déjà le son.
+// Seul le démarrage encore demandé peut annoncer un échec au fil.
+async function playVoice(current,{auto=false}={}){
+  if(current.kind==='webaudio'){
+    const attempt=Symbol()
+    current.attempt=attempt
+    try{
+      if(current.ctx.state==='suspended')await current.ctx.resume()
+      if(player!==current||current.attempt!==attempt)return
+      current.paused=false
+      if(current.ended){
+        restartGaplessFrom(current,0,0)
+      }else{
+        scheduleGapless(current)
+        updateGaplessRail(current)
+      }
+    }catch(cause){
+      if(player!==current||current.attempt!==attempt)return
+      stopVoice()
+      renderConversation()
+      if(auto&&cause?.name==='NotAllowedError')throw Error('Lecture automatique bloquée sans autorisation du navigateur.',{cause})
+      throw Error('Le Mac ne peut pas lire ce son. Vérifiez la sortie audio ou choisissez une autre voix. Le texte reste disponible.',{cause})
+    }
+    return
+  }
+  const attempt=Symbol()
+  current.attempt=attempt
+  try{await current.audio.play()}
+  catch(cause){
+    if(player!==current||current.attempt!==attempt)return
+    stopVoice()
+    renderConversation()
+    if(auto&&cause?.name==='NotAllowedError')throw Error('Lecture automatique bloquée sans autorisation du navigateur.',{cause})
+    throw Error('Le Mac ne peut pas lire ce son. Vérifiez la sortie audio ou choisissez une autre voix. Le texte reste disponible.',{cause})
+  }
+}
+function toggleVoice(){
+  if(!player)return
+  if(player.kind==='webaudio'){
+    if(player.ended){restartGaplessFrom(player,0,0);return}
+    if(player.paused||player.ctx.state!=='running')return playVoice(player)
+    player.attempt=null
+    player.paused=true
+    player.ctx.suspend().then(()=>updateGaplessRail(player)).catch(()=>{})
+    updateGaplessRail(player)
+    return
+  }
+  if(player.audio.paused)return playVoice(player)
+  player.attempt=null
+  player.audio.pause()
+}
+export function stopVoice(){
+  preparing=null
+  if(!player)return
+  const current=player
+  player=null
+  current.attempt=null
+  if(current.kind==='webaudio'){
+    if(current.timer)clearInterval(current.timer)
+    stopGaplessSources(current)
+    current.buffers.clear()
+    current.loading.clear()
+    current.ctx.close().catch(()=>{})
+    return
+  }
+  current.audio.onended=current.audio.ontimeupdate=current.audio.onloadedmetadata=current.audio.onpause=current.audio.onplay=null
+  current.audio.pause()
+  current.audio.removeAttribute('src')
+  URL.revokeObjectURL(current.url)
+  for(const promise of current.cache.values()){
+    promise.then(item=>{if(item?.url)URL.revokeObjectURL(item.url)}).catch(()=>{})
+  }
+  current.cache.clear()
+}
+// Un message reçu ou le vôtre n'a pas de barre d'actions : elle n'y apparaît que
+// pendant la lecture d'un passage surligné.
+function selectionControls(m){
+  return preparing?.id===m.id||player?.id===m.id?'<div class="line wrap answerActions">'+playerControls(m)+'</div>':''
+}
+function textOf(id){
+  const m=message(id)
+  if(!m)throw Error('Message absent de la page actuelle.')
+  return activeVersion(m)?m.summary:withoutRelay(m.body)
+}
+export async function speakMessage(id,{full=false,auto=false,from=null,selection=''}={}){
+  const m=message(id)
+  if(!m)return
+  stopVoice()
+  audioNotices.delete(m.id)
+  const level=activeBriefLevel()
+  const requestedSource=selection?'selection':full?'body':activeVersion(m)?'summary':undefined
+  const request={id:m.id,mode:!selection&&!full&&level!=='complet'&&!activeVersion(m)?'brief':'full'}
+  preparing=request
+  renderConversation()
+  let voice
+  try{
+    voice=await api.speak({id:m.id,segment:0,...(requestedSource?{source:requestedSource}:{}),...(from?{from}:{}),...(selection?{text:selection}:{})})
+  }catch(error){
+    if(preparing!==request)return
+    preparing=null
+    renderConversation()
+    throw error
+  }
+  if(preparing!==request||s.f?.id!==m.thread)return
+  preparing=null
+  const actualSource=voice.actualSource||requestedSource||'body'
+  const mode=voice.mode||(actualSource==='brief'?'brief':actualSource==='summary'?'summary':'full')
+  if(voice.fallbackReason){
+    const cleanReason=String(voice.fallbackReason).replace(/\.+$/,'')
+    const notice='Résumé indisponible ('+cleanReason+') : lecture du texte complet.'
+    if(audioNotices.size>30)audioNotices.clear()
+    audioNotices.set(m.id,notice)
+    toast(notice)
+  }
+  const total=Math.max(1,Number(voice.total)||1)
+  const segment=Math.max(0,Number(voice.segment)||0)
+  const AudioCtx=window.AudioContext||window.webkitAudioContext
+  const wantGapless=total>1&&Boolean(AudioCtx)&&(voice.speedApplied===true||Math.abs(speedRate()-1)<0.02)
+  if(wantGapless){
+    let ctx=null
+    try{
+      ctx=new AudioCtx()
+      const bytes=decodeVoiceBytes(voice)
+      const firstBuf=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
+      if(s.f?.id!==m.thread){ctx.close().catch(()=>{});return}
+      const current={
+        kind:'webaudio',id:m.id,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',
+        segment,total,ctx,buffers:new Map([[segment,firstBuf]]),loading:new Map(),scheduled:new Map(),
+        nextToSchedule:segment,cursorTime:ctx.currentTime+0.01,seekSegment:-1,seekOffset:0,
+        paused:false,ended:false,timer:null,attempt:null
+      }
+      player=current
+      renderConversation()
+      prefetchAhead(current,segment+1)
+      if(player===current)await playVoice(current,{auto})
+      return
+    }catch{
+      ctx?.close().catch(()=>{})
+    }
+  }
+  const {audio,url}=buildHtmlAudio(voice)
+  player={kind:'html',id:m.id,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
+  renderConversation()
+  if(segment+1<total)prefetchAhead(player,segment+1)
+  if(player?.audio===audio)await playVoice(player,{auto})
+}
+async function withWriter(id,b,listen,{full=false}={}){
+  const m=message(id)
+  const owner=job(m.job)
+  if(!listen&&!m.summary&&!s.prefs.writer&&owner?.kind!=='local')return go('settings','responses')
+  const before=b.innerHTML
+  b.disabled=true
+  b.innerHTML='<i class="spinning">'+icon('LoaderCircle',14)+'</i>'+(listen?'Préparation':'Résumé en cours')
+  try{
+    if(!listen){
+      await api.transform({id:m.id,kind:'summary'})
+      versions.set(m.id,true)
+      if(s.f?.id===m.thread)await go('reload')
+    }else{
+      await speakMessage(m.id,{full})
+    }
+  }finally{if(b.isConnected){b.innerHTML=before;b.disabled=false}}
+}
+async function intervene(key,operation,args){
+  const j=await api.intervene({key,operation,args})
+  if(j?.details.actionReceipt?.text)toast(j.details.actionReceipt.text)
+  await go('reload')
+}
+export function startConversation(){
+  startSelection(speakMessage)
+  // Ne pas reconstruire le fil ni replier un outil pour actualiser la durée.
+  setInterval(()=>{
+    if(!document.hidden)for(const el of all('.feed [data-since]')){
+      const prefix=el.dataset.sincePrefix||'Depuis '
+      el.textContent=prefix+duration(Math.max(0,Date.now()-Number(el.dataset.since)))
+    }
+  },1000)
+  register({
+    showSending(message){
+      sending=message
+      renderConversation({end:true})
+    },
+    hideSending(){sending=null;renderConversation()},
+    showPassage(id,focus){
+      renderConversation()
+      const m=$('[data-message="'+id+'"]')
+      if(!m)return
+      const collapsed=$('.autoMessage[data-message="'+id+'"]>details')
+      const journal=focus==='work'&&$('[data-journal="'+id+'"]')
+      if(journal)journal.open=true
+      else if(collapsed)collapsed.open=true
+      const passage=journal||m
+      passage.classList.add('foundMessage')
+      passage.scrollIntoView({block:'center'})
+    },
+    async earlier(){
+      const f=s.f
+      const page=await api.thread({id:f.id,before:f.messages[0].id})
+      if(f.id!==s.f?.id)return
+      s.f.messages=[...page.messages,...s.f.messages]
+      s.f.jobs=[...s.f.jobs,...page.jobs.filter(j=>!s.f.jobs.some(v=>v.key===j.key))]
+      s.f.hasOlder=page.hasOlder
+      renderConversation({earlier:true})
+    },
+    version(id){const m=message(id);versions.set(m.id,!activeVersion(m));renderConversation()},
+    async copy(id){await api.copy({text:textOf(id)});toast('Texte copié.')},
+    listenFrom:({id,text,prefix})=>speakMessage(id,{full:true,from:{text,prefix}}),
+    recover:key=>go('insert',job(key).payload.question),
+    shorten:(id,b)=>withWriter(id,b,false),
+    listen:(id,b)=>withWriter(id,b,true),
+    listenFull:(id,b)=>withWriter(id,b,true,{full:true}),
+    play:toggleVoice,
+    nextSegment(){
+      if(!player||player.segment+1>=player.total)return
+      if(player.kind==='webaudio')restartGaplessFrom(player,player.segment+1,0)
+      else advanceHtmlSegment(player)
+    },
+    stop(){stopVoice();renderConversation()},
+    receipt:key=>go('panel',{type:'receipts',id:key,label:'Reçu'}),
+    async job(key){
+      const j=s.jobs.find(j=>j.key===key)||job(key)
+      if(!j)return
+      if(j.thread!==s.f?.id)await go('open',j.thread)
+      await go('receipt',key)
+    },
+    async inspect(key,b){
+      if(b)b.disabled=true
+      try{
+        const j=await api.inspect({key})
+        if(j.phase==='unknown')toast('Aucune preuve de fin. Aucun renvoi effectué.')
+        await go('reload')
+      }finally{if(b)b.disabled=false}
+    },
+    cancelWork:key=>intervene(key,'cancel'),switchAccount:key=>intervene(key,'switch'),
+    guide:key=>formDialog('Intervenir auprès du sous-agent',area('text','Précision à transmettre','','required maxlength="8000"')+
+      note('Seul le sous-agent de cette mission recevra le message. Votre brouillon principal reste indépendant.'),
+      'Transmettre',v=>intervene(key,'guide',{text:v.text})),
+    intervene:({key,operation,args})=>intervene(key,operation,args)
+  })
+}

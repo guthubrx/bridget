@@ -1,0 +1,942 @@
+import { DatabaseSync } from 'node:sqlite'
+import { chmodSync, lstatSync, mkdirSync, existsSync } from 'node:fs'
+import { basename, dirname } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { custody,installCustody,writable } from './custody.mjs'
+import { History,passageReader } from './history.mjs'
+import { fork,startConversation,nameBranch,references } from './branches.mjs'
+import { Waiting } from './waiting.mjs'
+
+export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
+export function requireThat(condition,message) {
+  if (!condition) throw Error(message)
+}
+export function line(value, max=180) {
+  requireThat(typeof value==='string' && value.trim() && !/\p{Cc}/u.test(value) && value.length<=max,'Nom manquant, trop long ou invalide.')
+  return value.trim()
+}
+const bit = value => value ? 1:0
+const json = JSON.stringify
+const empty = () => ({text:'',files:[]})
+const decode = row => {
+  if (!row) return row
+  const result={...row}
+  for(const key of ['pilot','favorite','archived','collapsed','manual','seen','manual_label_override','manual_name_override','quick_access']) if (key in result) result[key]=Boolean(row[key])
+  for(const key of ['options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn','forkedFrom']) {
+    if(typeof row[key]==='string') result[key]=JSON.parse(row[key])
+  }
+  return result
+}
+const terminal = new Set(['finished','cancelled','refused','failed'])
+const inFlight = ['prepared','emitted','accepted','working','decision','delivered','unknown','paused']
+
+export class Store {
+  constructor(file) {
+    if (file!==':memory:') {
+      mkdirSync(dirname(file),{recursive:true,mode:0o700})
+      if(existsSync(file)) requireThat(lstatSync(file).isFile(),'Base locale invalide.')
+    }
+    this.db=new DatabaseSync(file)
+    this.statements=new Map()
+    this.db.function('fold',{deterministic:true},s=>s.toLowerCase().normalize('NFC'))
+    if (file!==':memory:') chmodSync(file,0o600)
+    this.db.exec(`
+      PRAGMA foreign_keys=ON;
+      PRAGMA journal_mode=WAL;
+      PRAGMA busy_timeout=3000;
+      PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY, settings TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, root TEXT NOT NULL UNIQUE,
+        common TEXT NOT NULL, identity TEXT NOT NULL, settings TEXT NOT NULL DEFAULT '{}', collapsed INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS groups_local(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects,
+        name TEXT NOT NULL, parent TEXT REFERENCES groups_local, collapsed INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, groupId TEXT REFERENCES groups_local,
+        name TEXT NOT NULL, kind TEXT NOT NULL, address TEXT, pilot INTEGER DEFAULT 0, favorite INTEGER DEFAULT 0,
+        mandate TEXT DEFAULT '', options TEXT DEFAULT '{}', lifetime TEXT NOT NULL, UNIQUE(project,address));
+      CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, agent TEXT NOT NULL REFERENCES agents,
+        target TEXT NOT NULL REFERENCES agents, title TEXT NOT NULL, manual INTEGER DEFAULT 0, favorite INTEGER DEFAULT 0,
+        archived INTEGER DEFAULT 0, updated INTEGER NOT NULL, draft TEXT NOT NULL, version INTEGER DEFAULT 0, options TEXT DEFAULT '{}',
+        handoff TEXT DEFAULT 'null', history TEXT DEFAULT '[]', kairn TEXT DEFAULT 'null');
+      CREATE INDEX IF NOT EXISTS by_agent ON threads(agent,archived,updated DESC);
+      CREATE INDEX IF NOT EXISTS by_recent ON threads(archived,favorite DESC,updated DESC);
+      CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads, role TEXT NOT NULL,
+        body TEXT NOT NULL, time INTEGER NOT NULL, job TEXT, files TEXT DEFAULT '[]', summary TEXT, meta TEXT DEFAULT '{}');
+      CREATE INDEX IF NOT EXISTS by_thread ON messages(thread,id DESC);
+      CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(thread UNINDEXED,body,tokenize='trigram');
+      DROP TRIGGER IF EXISTS message_search;
+      CREATE TRIGGER message_search AFTER INSERT ON messages WHEN json_extract(new.meta,'$.copied') IS NULL BEGIN
+        INSERT INTO search(rowid,thread,body) VALUES(new.id,new.thread,new.body);
+      END;
+      CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads, project TEXT NOT NULL REFERENCES projects,
+        kind TEXT NOT NULL, phase TEXT NOT NULL, payload TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, task TEXT, remoteId TEXT,
+        child TEXT, result INTEGER REFERENCES messages, details TEXT DEFAULT '{}', events TEXT DEFAULT '[]');
+      CREATE INDEX IF NOT EXISTS by_request ON jobs(project,remoteId);
+      CREATE INDEX IF NOT EXISTS by_task ON jobs(project,task);
+      CREATE INDEX IF NOT EXISTS by_job_thread ON jobs(thread,started DESC);
+      CREATE TABLE IF NOT EXISTS incoming(project TEXT NOT NULL REFERENCES projects, id TEXT NOT NULL, payload TEXT NOT NULL,
+        thread TEXT REFERENCES threads, time INTEGER NOT NULL, PRIMARY KEY(project,id));
+      CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, name TEXT NOT NULL,
+        mime TEXT NOT NULL, size INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, thread TEXT REFERENCES threads, body TEXT NOT NULL, time INTEGER NOT NULL, seen INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS spoken_briefs(
+        message INTEGER NOT NULL REFERENCES messages ON DELETE CASCADE,
+        level TEXT NOT NULL,
+        model_pref TEXT NOT NULL,
+        body_hash TEXT NOT NULL,
+        text TEXT NOT NULL,
+        engine TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL,
+        PRIMARY KEY(message, level, model_pref, body_hash)
+      );
+      CREATE TABLE IF NOT EXISTS pronunciations(key TEXT PRIMARY KEY, word TEXT NOT NULL, spoken TEXT NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('manual','auto')), updated INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS waiting(id TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads, target TEXT NOT NULL REFERENCES agents,
+        text TEXT NOT NULL, files TEXT NOT NULL DEFAULT '[]', refs TEXT NOT NULL DEFAULT '[]', position INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'held' CHECK(state IN ('held','sending','unknown')), note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS by_waiting ON waiting(thread,position);
+      UPDATE waiting SET state='unknown',note='Le bureau s’est arrêté pendant l’envoi. Vérifiez la conversation avant de renvoyer.' WHERE state='sending';
+      UPDATE jobs SET phase='failed',ended=unixepoch()*1000,details='{"error":"Réponse interrompue sur ce poste. Votre question reste dans le fil."}' WHERE kind='local' AND phase IN ('working','emitted');
+      UPDATE jobs SET phase='unknown' WHERE phase='emitted';
+      UPDATE jobs SET phase='refused', details='{"error":"Fermeture avant transmission. Le texte est récupérable."}' WHERE phase='prepared';
+    `)
+    this.history=new History(this)
+    this.waiting=new Waiting(this)
+    installCustody(this)
+    this.migrateV3()
+    this.db.exec('PRAGMA user_version=3')
+  }
+  migrateV3(){
+    const version=this.one('PRAGMA user_version')?.user_version||0
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS business_projects(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, kairn_project TEXT NOT NULL DEFAULT '',
+        settings TEXT NOT NULL DEFAULT '{}', collapsed INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS labels(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT REFERENCES labels,
+        sort_order INTEGER NOT NULL DEFAULT 0, collapsed INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS by_label_parent ON labels(parent,sort_order);
+      CREATE TABLE IF NOT EXISTS agent_labels(
+        agent TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+        label TEXT NOT NULL REFERENCES labels ON DELETE CASCADE,
+        source TEXT NOT NULL CHECK(source IN ('t3','manual')),
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(agent,label));
+      CREATE INDEX IF NOT EXISTS by_agent_label_order ON agent_labels(label,sort_order);
+    `)
+    const hasCol=(table,col)=>this.all('PRAGMA table_info('+table+')').some(c=>c.name===col)
+    if(!hasCol('projects','business_project'))
+      this.db.exec('ALTER TABLE projects ADD COLUMN business_project TEXT REFERENCES business_projects')
+    if(!hasCol('agents','manual_label_override'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN manual_label_override INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','quick_access'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN quick_access INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','quick_access_order'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN quick_access_order INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','root_order'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN root_order INTEGER DEFAULT NULL')
+    if(!hasCol('agents','t3_pin'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN t3_pin INTEGER DEFAULT NULL')
+    if(!hasCol('agents','manual_name_override'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN manual_name_override INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','voice'))
+      this.db.exec("ALTER TABLE agents ADD COLUMN voice TEXT NOT NULL DEFAULT ''")
+    if(!hasCol('agents','auto_speak'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN auto_speak INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','parent'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN parent TEXT DEFAULT NULL')
+    if(!hasCol('agents','relation'))
+      this.db.exec("ALTER TABLE agents ADD COLUMN relation TEXT NOT NULL DEFAULT ''")
+    if(!hasCol('threads','forkedFrom'))
+      this.db.exec("ALTER TABLE threads ADD COLUMN forkedFrom TEXT NOT NULL DEFAULT 'null'")
+
+    // Rattachement 1:1 par défaut pour tout répertoire sans projet métier
+    const orphanProjects=this.all('SELECT * FROM projects WHERE business_project IS NULL ORDER BY rowid')
+    if(orphanProjects.length){
+      this.transaction(()=>{
+        for(const p of orphanProjects){
+          const bpId=randomUUID()
+          // Ne pas recopier p.settings.kairnProject dans business_projects (M9):
+          // p.settings.kairnProject reste la source de vérité tant que l'utilisateur ne fixe pas de Kairn partagé sur le projet métier.
+          this.run('INSERT INTO business_projects(id,name,kairn_project,collapsed) VALUES(?,?,?,?)',
+            bpId,p.name,'',bit(p.collapsed))
+          this.run('UPDATE projects SET business_project=? WHERE id=?',bpId,p.id)
+        }
+      })
+    }
+
+    // Migration idempotente groups_local -> labels globaux (exécutée une seule fois au passage < v3)
+    // B1 : migrer les classements v2 existants en source='manual' (sans poser manual_label_override)
+    // pour qu'aucun classement ou épingle posé dans Bridget v2 ne soit jamais effacé à la première synchro.
+    if(version<3){
+      const oldGroups=this.all('SELECT * FROM groups_local ORDER BY rowid')
+      if(oldGroups.length){
+        const byId=new Map(oldGroups.map(g=>[g.id,g]))
+        const chainOf=g=>{
+          const chain=[],seen=new Set()
+          for(let cur=g;cur&&!seen.has(cur.id);cur=cur.parent?byId.get(cur.parent):null){
+            seen.add(cur.id)
+            chain.unshift(cur.name)
+          }
+          return chain
+        }
+        this.transaction(()=>{
+          const mapped=new Map()
+          for(const g of oldGroups){
+            const lbl=this.ensureLabelPath(chainOf(g),{collapsed:g.collapsed})
+            mapped.set(g.id,lbl.id)
+          }
+          const agents=this.all('SELECT id,groupId,pilot,favorite FROM agents WHERE groupId IS NOT NULL ORDER BY pilot DESC,favorite DESC,rowid')
+          const seq=new Map()
+          for(const a of agents){
+            const lid=mapped.get(a.groupId)
+            if(!lid)continue
+            const n=(seq.get(lid)||0)+1
+            seq.set(lid,n)
+            const ord=(a.pilot||a.favorite)?n*10:500+n*10
+            this.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',
+              a.id,lid,'manual',ord)
+          }
+        })
+      }
+    }
+  }
+  close(){if(this.db.isOpen) this.db.close()}
+  transaction(fn) {
+    if(this.db.isTransaction) return fn()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {const value=fn();this.db.exec('COMMIT');return value}
+    catch(e){this.db.exec('ROLLBACK');throw e}
+  }
+  // Les mêmes écritures d'une conversation réutilisent leurs requêtes.
+  statement(sql){
+    if(!this.statements.has(sql)){
+      if(this.statements.size>=128)this.statements.delete(this.statements.keys().next().value)
+      this.statements.set(sql,this.db.prepare(sql))
+    }
+    return this.statements.get(sql)
+  }
+  all(sql,...args){return this.statement(sql).all(...args).map(decode)}
+  one(sql,...args){return decode(this.statement(sql).get(...args))}
+  run(sql,...args){return this.statement(sql).run(...args)}
+  must(table,id) {
+    const row=this.one('SELECT * FROM '+table+' WHERE id=?',id)
+    requireThat(row, 'Élément introuvable dans ce projet.')
+    return row
+  }
+  pref(key,fallback={}) {return this.one('SELECT settings FROM prefs WHERE key=?',key)?.settings ?? fallback}
+  setPref(key,settings) {
+    this.run('INSERT OR REPLACE INTO prefs(key,settings) VALUES (?,?)',key,json(settings))
+    return settings
+  }
+  getSpokenBrief(message,level,modelPref,bodyHash){
+    return this.one('SELECT text,engine,model,duration_ms,created FROM spoken_briefs WHERE message=? AND level=? AND model_pref=? AND body_hash=?',
+      message,level,modelPref,bodyHash)||null
+  }
+  saveSpokenBrief({message,level,modelPref,bodyHash,text,engine='',model='',durationMs=0}){
+    this.run(`INSERT OR REPLACE INTO spoken_briefs(message,level,model_pref,body_hash,text,engine,model,duration_ms,created)
+      VALUES(?,?,?,?,?,?,?,?,?)`,message,level,modelPref,bodyHash,text,engine,model,durationMs,Date.now())
+  }
+  // Une proposition vide signifie « bien lu tel quel » : le mot n'est plus redemandé.
+  pronunciations(){return this.all('SELECT * FROM pronunciations ORDER BY word COLLATE NOCASE')}
+  savePronunciation(key,{word,spoken,source}){
+    this.run('INSERT OR REPLACE INTO pronunciations(key,word,spoken,source,updated) VALUES(?,?,?,?,?)',key,word,spoken,source,Date.now())
+    return this.one('SELECT word,spoken,source,updated FROM pronunciations WHERE key=?',key)
+  }
+  proposePronunciation(key,{word,spoken}){
+    return this.run("INSERT OR IGNORE INTO pronunciations(key,word,spoken,source,updated) VALUES(?,?,?,'auto',?)",key,word,spoken,Date.now()).changes>0
+  }
+  removePronunciation(key){return this.run('DELETE FROM pronunciations WHERE key=?',key).changes>0}
+  project(root,common=root,name=basename(root)||root){
+    const previous=this.one('SELECT * FROM projects WHERE root=?',root)
+    if(previous) {
+      requireThat(previous.common===common && uuid(previous.identity),'Le dossier ou son identité a changé. Vérifiez le projet.')
+      return previous
+    }
+    const sibling=this.one('SELECT identity FROM projects WHERE common=?',common)
+    const id=randomUUID(),identity=sibling?sibling.identity:randomUUID()
+    requireThat(uuid(identity),'Identité de projet manquante. Connexion suspendue.')
+    const bpId=randomUUID(),cleanName=line(name)
+    this.transaction(()=>{
+      this.run('INSERT INTO business_projects(id,name) VALUES(?,?)',bpId,cleanName)
+      this.run('INSERT INTO projects(id,name,root,common,identity,business_project) VALUES(?,?,?,?,?,?)',id,cleanName,root,common,identity,bpId)
+    })
+    return this.must('projects',id)
+  }
+  effectiveKairnProject(project){
+    if(project?.settings?.kairnProject)return project.settings.kairnProject
+    if(project?.business_project){
+      const bp=this.one('SELECT kairn_project FROM business_projects WHERE id=?',project.business_project)
+      if(bp?.kairn_project)return bp.kairn_project
+    }
+    return ''
+  }
+  businessProject(data={}){
+    const prev=data.id?this.must('business_projects',data.id):{id:randomUUID(),kairn_project:'',settings:{},collapsed:false}
+    const row={...prev,...data}
+    const kairn=typeof row.kairnProject==='string'?row.kairnProject.trim().slice(0,240):
+      typeof row.kairn_project==='string'?row.kairn_project.trim().slice(0,240):prev.kairn_project
+    this.run(`INSERT INTO business_projects(id,name,kairn_project,settings,collapsed) VALUES(?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,kairn_project=excluded.kairn_project,
+      settings=excluded.settings,collapsed=excluded.collapsed`,
+      prev.id,line(row.name),kairn,json(row.settings??prev.settings??{}),bit(row.collapsed))
+    return this.must('business_projects',prev.id)
+  }
+  assignBusinessProject(projectId,businessProjectId){
+    this.must('projects',projectId)
+    this.must('business_projects',businessProjectId)
+    this.run('UPDATE projects SET business_project=? WHERE id=?',businessProjectId,projectId)
+    return this.must('projects',projectId)
+  }
+  ensureLabelPath(parts,{collapsed=false}={}){
+    // Nettoie les noms venus de T3 (caractères de contrôle / > 180 car.) sans bloquer la synchro (Mineur 4).
+    const clean=parts.map(x=>String(x||'').replace(/\p{Cc}/gu,' ').trim().slice(0,180)).filter(Boolean).slice(0,12)
+    requireThat(clean.length>0,'Nom de libellé manquant.')
+    let parentId=null,current=null
+    for(let i=0;i<clean.length;i++){
+      const labelName=line(clean[i])
+      const existing=this.one('SELECT * FROM labels WHERE parent IS ? AND fold(name)=fold(?)',parentId,labelName)
+      if(existing){
+        current=existing
+      }else{
+        const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM labels WHERE parent IS ?',parentId).m
+        const id=randomUUID()
+        const base=parentId&&maxOrd<1000?1000:maxOrd
+        this.run('INSERT INTO labels(id,name,parent,sort_order,collapsed) VALUES(?,?,?,?,?)',
+          id,labelName,parentId,base+10,bit(i===clean.length-1?collapsed:false))
+        current=this.must('labels',id)
+      }
+      parentId=current.id
+    }
+    return current
+  }
+  label(data={}){
+    const prev=data.id?this.must('labels',data.id):null
+    const id=prev?prev.id:randomUUID()
+    const parent='parent' in data?(data.parent||null):(prev?.parent??null)
+    const name=line(data.name??prev?.name)
+    const collapsed='collapsed' in data?bit(data.collapsed):bit(prev?.collapsed??false)
+    const visited=new Set([id])
+    let depth=0
+    for(let cur=parent;cur;){
+      requireThat(!visited.has(cur),'Ce classement créerait une boucle.')
+      requireThat(++depth<=24,'Hiérarchie de dossiers trop profonde.')
+      visited.add(cur)
+      cur=this.must('labels',cur).parent
+    }
+    // Borner sort_order pour empêcher tout dépassement d'entier SQLite (M8).
+    const validOrd=Number.isSafeInteger(data.sort_order)&&Math.abs(data.sort_order)<=1000000000
+    let sortOrder=validOrd?data.sort_order:prev?.sort_order
+    if(sortOrder===undefined||prev&&parent!==prev.parent&&!validOrd){
+      const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM labels WHERE parent IS ?',parent).m
+      sortOrder=(parent&&maxOrd<1000?1000:maxOrd)+10
+    }
+    const renamedOrMoved=Boolean(prev&&(prev.name!==name||(prev.parent||null)!==parent))
+    this.transaction(()=>{
+      this.run(`INSERT INTO labels(id,name,parent,sort_order,collapsed) VALUES(?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name,parent=excluded.parent,
+        sort_order=excluded.sort_order,collapsed=excluded.collapsed`,
+        id,name,parent,sortOrder,collapsed)
+      // M2 : renommer ou déplacer un dossier issu de T3 protège ses agents contre la recréation par la synchro.
+      if(renamedOrMoved){
+        const linked=this.all("SELECT agent FROM agent_labels WHERE label=? AND source='t3'",id)
+        for(const row of linked){
+          if(custody(this,row.agent).state!=='active')continue
+          this.run("UPDATE agent_labels SET source='manual' WHERE agent=? AND label=?",row.agent,id)
+          this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',row.agent)
+        }
+      }
+    })
+    return this.must('labels',id)
+  }
+  unlabel(id){
+    const row=this.must('labels',id)
+    this.transaction(()=>{
+      // M2 & Mineur 5 : poser manual_label_override sur les agents actifs qui avaient ce libellé T3.
+      const linked=this.all("SELECT agent FROM agent_labels WHERE label=? AND source='t3'",id)
+      for(const item of linked){
+        if(custody(this,item.agent).state==='active')
+          this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',item.agent)
+      }
+      this.run('UPDATE labels SET parent=? WHERE parent=?',row.parent,id)
+      this.run('DELETE FROM agent_labels WHERE label=?',id)
+      this.run('DELETE FROM labels WHERE id=?',id)
+    })
+  }
+  setAgentLabels({agents:agentIds,add=[],remove=[],replace=null,manual=true}){
+    requireThat(Array.isArray(agentIds)&&agentIds.length>=1&&agentIds.length<=200,'Choisissez entre un et deux cents agents.')
+    const uniqueAgents=[...new Set(agentIds)]
+    const addIds=Array.isArray(add)?[...new Set(add)]:[]
+    const removeIds=Array.isArray(remove)?[...new Set(remove)]:[]
+    const replaceIds=Array.isArray(replace)?[...new Set(replace)]:null
+    for(const lid of [...addIds,...removeIds,...(replaceIds||[])])this.must('labels',lid)
+    return this.transaction(()=>{
+      for(const aid of uniqueAgents){
+        this.must('agents',aid)
+        writable(this,aid)
+        let touchedT3=false
+        if(replaceIds!==null){
+          if(this.one("SELECT 1 FROM agent_labels WHERE agent=? AND source='t3' LIMIT 1",aid))touchedT3=true
+          this.run('DELETE FROM agent_labels WHERE agent=?',aid)
+          this.run('UPDATE agents SET root_order=NULL WHERE id=?',aid)
+          for(const lid of replaceIds){
+            const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM agent_labels WHERE label=?',lid).m
+            this.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',
+              aid,lid,manual?'manual':'t3',maxOrd+10)
+          }
+        }else{
+          for(const lid of removeIds){
+            const prev=this.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',aid,lid)
+            if(prev?.source==='t3')touchedT3=true
+            this.run('DELETE FROM agent_labels WHERE agent=? AND label=?',aid,lid)
+          }
+          for(const lid of addIds){
+            const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM agent_labels WHERE label=?',lid).m
+            this.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',
+              aid,lid,manual?'manual':'t3',maxOrd+10)
+            this.run('UPDATE agents SET root_order=NULL WHERE id=?',aid)
+          }
+        }
+        if(manual&&(touchedT3||replaceIds!==null)){
+          this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',aid)
+        }
+      }
+      return {updated:uniqueAgents.length}
+    })
+  }
+  syncAgentLabelFromT3(agentId,groupName,pinned,{threadId=null,title=null}={}){
+    if(custody(this,agentId).state!=='active')return false
+    const a=this.must('agents',agentId)
+    const parts=String(groupName||'').split('/').map(x=>x.replace(/\p{Cc}/gu,' ').trim().slice(0,180)).filter(Boolean).slice(0,12)
+    const cleanTitle=typeof title==='string'?title.replace(/\p{Cc}/gu,' ').trim().slice(0,175):''
+    return this.transaction(()=>{
+      let changed=false
+      if(cleanTitle){
+        const f=threadId?this.one('SELECT id,title,manual FROM threads WHERE id=?',threadId):null
+        const threadWasManual=Boolean(f?.manual)
+        if(f&&!threadWasManual&&f.title!==cleanTitle){
+          this.run('UPDATE threads SET title=? WHERE id=?',cleanTitle,f.id)
+          changed=true
+        }
+        if(!a.manual_name_override&&!threadWasManual&&a.name!==cleanTitle){
+          const otherActive=threadId?this.one('SELECT 1 FROM threads WHERE agent=? AND id!=? AND archived=0 LIMIT 1',agentId,threadId):null
+          if(!otherActive||(f&&a.name===f.title)){
+            const pilot=cleanTitle.startsWith('★')?1:(a.name.startsWith('★')?0:bit(a.pilot))
+            this.run('UPDATE agents SET name=?, pilot=? WHERE id=?',cleanTitle,pilot,agentId)
+            changed=true
+          }
+        }
+      }
+      const pinBit=bit(pinned)
+      if(!a.manual_label_override){
+        // B1 : au premier passage (t3_pin IS NULL), ne jamais effacer une épingle déjà posée dans Bridget v2.
+        // Ensuite, répliquer tout changement réel d'épingle T3 sur l'agent et ses fils T3 (Mineur 7).
+        if(a.t3_pin===null||a.t3_pin===undefined){
+          this.run('UPDATE agents SET t3_pin=? WHERE id=?',pinBit,agentId)
+          if(pinned&&!a.favorite){
+            this.run('UPDATE agents SET favorite=1 WHERE id=?',agentId)
+            this.run("UPDATE threads SET favorite=1 WHERE agent=? AND id IN (SELECT thread FROM origins WHERE source='t3')",agentId)
+            changed=true
+          }
+        }else if(Number(a.t3_pin)!==pinBit){
+          this.run('UPDATE agents SET t3_pin=?, favorite=? WHERE id=?',pinBit,pinBit,agentId)
+          this.run("UPDATE threads SET favorite=? WHERE agent=? AND id IN (SELECT thread FROM origins WHERE source='t3')",pinBit,agentId)
+          changed=true
+        }
+      }
+      if(a.manual_label_override)return changed
+      const targetId=parts.length?this.ensureLabelPath(parts).id:null
+      const currentT3=this.all("SELECT label FROM agent_labels WHERE agent=? AND source='t3'",agentId).map(r=>r.label)
+      const existingManual=targetId?this.one("SELECT 1 FROM agent_labels WHERE agent=? AND label=? AND source='manual'",agentId,targetId):null
+      // Mineur 1 : si le libellé manuel identique est déjà présent et aucun autre lien t3 ne traîne, rien ne change.
+      if(existingManual&&currentT3.length===0)return changed
+      const same=targetId?(currentT3.length===1&&currentT3[0]===targetId):currentT3.length===0
+      if(same)return changed
+      this.run("DELETE FROM agent_labels WHERE agent=? AND source='t3'",agentId)
+      if(targetId&&!existingManual){
+        const maxOrd=this.one('SELECT COALESCE(MAX(sort_order),0) AS m FROM agent_labels WHERE label=?',targetId).m
+        const base=pinned||a.pilot?0:Math.max(500,maxOrd)
+        this.run('INSERT OR IGNORE INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',
+          agentId,targetId,'t3',(pinned||a.pilot?maxOrd:base)+10)
+      }
+      return true
+    })
+  }
+  reorderTree({parent=null,moving=null,order=null,items=[],removeFromLabel=null,unclassify=false,copy=false}){
+    // B2 & M3 : séparer strictement les éléments déplacés (`moving`) des voisins simplement réordonnés (`order`).
+    const list=Array.isArray(order)&&order.length?order:(Array.isArray(items)&&items.length?items:(Array.isArray(moving)?moving:[]))
+    requireThat(Array.isArray(list)&&list.length>=1&&list.length<=500,'Ordre d’arborescence invalide.')
+    if(parent!==null)this.must('labels',parent)
+    if(removeFromLabel!==null)this.must('labels',removeFromLabel)
+    const movingList=Array.isArray(moving)?moving:list
+    const movingByKey=new Map(movingList.map(r=>[r.kind+':'+r.id,r]))
+    return this.transaction(()=>{
+      if(unclassify){
+        for(const ref of movingList){
+          requireThat(ref?.kind==='agent'&&typeof ref.id==='string','Élément à déclasser invalide.')
+          this.must('agents',ref.id)
+          writable(this,ref.id)
+          this.run('DELETE FROM agent_labels WHERE agent=?',ref.id)
+          this.run('UPDATE agents SET root_order=NULL, manual_label_override=1 WHERE id=?',ref.id)
+        }
+        return {updated:movingList.length}
+      }
+      // 1. Appliquer le déplacement/changement de conteneur UNIQUEMENT aux éléments dans `moving`.
+      for(const ref of movingList){
+        requireThat(ref&&(ref.kind==='label'||ref.kind==='agent')&&typeof ref.id==='string','Élément d’arborescence inconnu.')
+        if(ref.kind==='label'){
+          const prev=this.must('labels',ref.id)
+          const visited=new Set([ref.id])
+          let depth=0
+          for(let cur=parent;cur;){
+            requireThat(!visited.has(cur),'Ce classement créerait une boucle.')
+            requireThat(++depth<=24,'Hiérarchie de dossiers trop profonde.')
+            visited.add(cur)
+            cur=this.must('labels',cur).parent
+          }
+          this.run('UPDATE labels SET parent=? WHERE id=?',parent,ref.id)
+          if((prev.parent||null)!==parent){
+            for(const item of this.all("SELECT agent FROM agent_labels WHERE label=? AND source='t3'",ref.id)){
+              if(custody(this,item.agent).state!=='active')continue
+              this.run("UPDATE agent_labels SET source='manual' WHERE agent=? AND label=?",item.agent,ref.id)
+              this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',item.agent)
+            }
+          }
+        }else{
+          this.must('agents',ref.id)
+          writable(this,ref.id)
+          const srcLabel=ref.fromLabel!==undefined?ref.fromLabel:removeFromLabel
+          const leavingFolder=!copy&&srcLabel&&srcLabel!==parent
+          if(leavingFolder){
+            const prev=this.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',ref.id,srcLabel)
+            this.run('DELETE FROM agent_labels WHERE agent=? AND label=?',ref.id,srcLabel)
+            if(prev?.source==='t3')this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',ref.id)
+          }
+          if(parent===null){
+            this.run('UPDATE agents SET root_order=COALESCE(root_order,0), manual_label_override=CASE WHEN ? THEN 1 ELSE manual_label_override END WHERE id=?',
+              bit(Boolean(leavingFolder)),ref.id)
+          }else{
+            const existing=this.one('SELECT source FROM agent_labels WHERE agent=? AND label=?',ref.id,parent)
+            if(!existing){
+              this.run('INSERT INTO agent_labels(agent,label,source,sort_order) VALUES(?,?,?,?)',ref.id,parent,'manual',0)
+            }
+            this.run('UPDATE agents SET root_order=NULL WHERE id=?',ref.id)
+          }
+        }
+      }
+      // 2. Mettre à jour l'ordre dans `parent` sans jamais insérer, déplacer ou retirer un voisin absent/gelé.
+      for(let i=0;i<list.length;i++){
+        const ref=list[i]
+        const ord=(i+1)*10
+        requireThat(ref&&(ref.kind==='label'||ref.kind==='agent')&&typeof ref.id==='string','Élément d’arborescence inconnu.')
+        const isMoving=movingByKey.has(ref.kind+':'+ref.id)
+        if(ref.kind==='label'){
+          this.run('UPDATE labels SET sort_order=? WHERE id=? AND parent IS ?',ord,ref.id,parent)
+        }else{
+          if(!isMoving&&custody(this,ref.id).state!=='active')continue
+          if(parent===null){
+            this.run('UPDATE agents SET root_order=? WHERE id=? AND root_order IS NOT NULL',ord,ref.id)
+          }else{
+            this.run('UPDATE agent_labels SET sort_order=? WHERE agent=? AND label=?',ord,ref.id,parent)
+          }
+        }
+      }
+      return {updated:movingList.length}
+    })
+  }
+  setQuickAccess({agents:agentIds,value}){
+    requireThat(Array.isArray(agentIds)&&agentIds.length>=1&&agentIds.length<=100,'Choisissez entre un et cent agents.')
+    const enable=Boolean(value)
+    return this.transaction(()=>{
+      let maxOrd=this.one('SELECT COALESCE(MAX(quick_access_order),0) AS m FROM agents WHERE quick_access=1').m
+      for(const aid of new Set(agentIds)){
+        this.must('agents',aid)
+        writable(this,aid)
+        if(enable){
+          maxOrd+=10
+          this.run('UPDATE agents SET quick_access=1, quick_access_order=? WHERE id=?',maxOrd,aid)
+        }else{
+          this.run('UPDATE agents SET quick_access=0, quick_access_order=0 WHERE id=?',aid)
+        }
+      }
+      return {updated:agentIds.length}
+    })
+  }
+  editProject(id,patch){
+    const prev=this.must('projects',id)
+    this.run('UPDATE projects SET name=?,settings=?,collapsed=? WHERE id=?',line(patch.name??prev.name),json(patch.settings??prev.settings),bit(patch.collapsed??prev.collapsed),id)
+    return this.must('projects',id)
+  }
+  group(project,data){
+    const prev=data.id?this.must('groups_local',data.id):{id:randomUUID(),project}
+    const row={...prev,...data}
+    requireThat(prev.project===project,'Groupe d’un autre projet.')
+    const visited=new Set([row.id])
+    for(let id=row.parent;id;) {
+      requireThat(!visited.has(id),'Ce classement créerait une boucle.')
+      visited.add(id)
+      const parent=this.must('groups_local',id)
+      requireThat(parent.project===project,'Groupe d’un autre projet.')
+      id=parent.parent
+    }
+    this.run(`INSERT INTO groups_local(id,project,name,parent,collapsed) VALUES(?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,parent=excluded.parent,collapsed=excluded.collapsed`,
+      prev.id,project,line(row.name),row.parent||null,bit(row.collapsed))
+    return this.must('groups_local',prev.id)
+  }
+  ungroup(id){
+    const g=this.must('groups_local',id)
+    this.transaction(()=>{
+      this.run('UPDATE agents SET groupId=? WHERE groupId=?',g.parent,id)
+      this.run('UPDATE groups_local SET parent=? WHERE parent=?',g.parent,id)
+      this.run('DELETE FROM groups_local WHERE id=?',id)
+    })
+  }
+  agent(project,data){
+    const old=data.id?this.must('agents',data.id):{project,id:randomUUID(),kind:'auto',lifetime:'persistent'}
+    const row={...old,...data}
+    requireThat(old.project===project,'Agent d’un autre projet.')
+    const address=row.address||null
+    requireThat(['auto','local','contact'].includes(row.kind),'Type de profil inconnu.')
+    requireThat(row.kind==='contact'?uuid(address):!address,'Identifiant complet de l’agent nécessaire.')
+    if (data.id) requireThat(row.kind===old.kind && address===old.address,'L’identité est fixe. Choisissez un autre agent dans la saisie.')
+    if (row.groupId) requireThat(this.must('groups_local',row.groupId).project===project,'Groupe d’un autre projet.')
+    if (address && !data.id) {
+      const match=this.one('SELECT * FROM agents WHERE project=? AND address=?',project,address)
+      if(match) return match
+    }
+    requireThat(typeof (row.mandate??'')==='string' && (row.mandate??'').length<=8000,'Consignes trop longues.')
+    requireThat(['persistent','temporary'].includes(row.lifetime),'Durée de vie invalide.')
+    this.run(`INSERT INTO agents(id,project,name,kind,address,groupId,pilot,favorite,mandate,options,lifetime) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,groupId=excluded.groupId,pilot=excluded.pilot,
+      favorite=excluded.favorite,mandate=excluded.mandate,options=excluded.options,lifetime=excluded.lifetime`,
+      old.id,project,line(row.name),row.kind,address,row.groupId||null,bit(row.pilot),bit(row.favorite),row.mandate??'',json(row.options??{}),row.lifetime)
+    // M1 : un changement manuel d'épingle protège contre l'écrasement par T3 et remonte l'agent en tête de ses dossiers.
+    if(data.id&&'name' in data&&line(row.name)!==old.name){
+      this.run('UPDATE agents SET manual_name_override=1 WHERE id=?',old.id)
+    }
+    if(data.id&&'favorite' in data&&Boolean(old.favorite)!==Boolean(row.favorite)){
+      this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',old.id)
+      if(row.favorite){
+        for(const lnk of this.all('SELECT label FROM agent_labels WHERE agent=?',old.id)){
+          const minOrd=this.one('SELECT COALESCE(MIN(sort_order),10) AS m FROM agent_labels WHERE label=?',lnk.label).m
+          this.run('UPDATE agent_labels SET sort_order=? WHERE agent=? AND label=?',Math.max(-1000000,minOrd-10),old.id,lnk.label)
+        }
+      }
+    }
+    return this.must('agents',old.id)
+  }
+  agentVoice(id,patch={}){
+    const prev=this.must('agents',id)
+    const nextVoice=typeof patch.voice==='string'?patch.voice.trim().slice(0,120):(prev.voice||'')
+    const nextAuto=typeof patch.autoSpeak==='boolean'?bit(patch.autoSpeak):bit(prev.auto_speak)
+    this.run('UPDATE agents SET voice=?,auto_speak=? WHERE id=?',nextVoice,nextAuto,id)
+    return this.must('agents',id)
+  }
+  tree() {
+    return {
+      projects:this.all('SELECT * FROM projects ORDER BY rowid'),
+      businessProjects:this.all('SELECT * FROM business_projects ORDER BY rowid'),
+      groups:this.all('SELECT * FROM groups_local ORDER BY rowid'),
+      labels:this.all('SELECT * FROM labels ORDER BY sort_order, rowid'),
+      agentLabels:this.all('SELECT * FROM agent_labels ORDER BY sort_order, rowid'),
+      agents:this.all(`SELECT a.*,COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1) AS latest,
+        EXISTS(SELECT 1 FROM threads d WHERE d.agent=a.id AND archived=0 AND
+          (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a LEFT JOIN custody c ON c.agent=a.id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`),
+      alerts:this.all('SELECT * FROM alerts ORDER BY time DESC LIMIT 80'),
+      jobs:this.pendingJobs(),recent:this.recentDelegations(),
+      prefs:this.pref('prefs'),view:this.pref('view'),launch:Boolean(this.pref('launch',null))
+    }
+  }
+  // Un sous-agent terminé reste lisible une journée sous son agent.
+  recentDelegations(){
+    return this.all(`SELECT key,thread,project,kind,phase,child,task,started,ended,
+       (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,substr(json_extract(payload,'$.question'),1,160) AS question
+       FROM jobs WHERE kind='delegate' AND phase IN ('finished','cancelled','failed','refused') AND ended>?
+       ORDER BY ended DESC LIMIT 60`,Date.now()-24*60*60*1000)
+  }
+  pendingJobs(){
+    return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
+       (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,
+       substr(json_extract(payload,'$.question'),1,160) AS question,
+       CASE WHEN phase='decision' THEN substr(json_extract(details,'$.pending[0].summary'),1,240) END AS summary FROM jobs
+       WHERE phase NOT IN ('finished','cancelled','failed','refused')
+       ORDER BY phase IN ('decision','paused','unknown') DESC,started DESC LIMIT 200`)
+  }
+  newThread(agent,title='Nouvel échange') {
+    const id=randomUUID(),a=this.must('agents',agent)
+    writable(this,agent)
+    this.run('INSERT INTO threads(id,project,agent,target,title,updated,draft) VALUES(?,?,?,?,?,?,?)',id,a.project,agent,agent,line(title),Date.now(),json(empty()))
+    return this.getThread(id)
+  }
+  getThread(id){return this.must('threads',id)}
+  fork(q){return fork(this,q)}
+  startConversation(q){return startConversation(this,q)}
+  references(thread,refs){return references(this,thread,refs)}
+  editThread(id,patch){
+    const row=this.getThread(id)
+    this.run('UPDATE threads SET title=?,manual=?,archived=?,favorite=?,kairn=? WHERE id=?',
+      line(patch.title??row.title),bit(patch.manual??(patch.title!==undefined||row.manual)),bit(patch.archived??row.archived),
+      bit(patch.favorite??row.favorite),json('kairn' in patch?patch.kairn:row.kairn),id)
+    return this.getThread(id)
+  }
+  changeTarget(id,target,options={},context=''){
+    const f=this.getThread(id),a=this.must('agents',target)
+    writable(this,target)
+    requireThat(a.project===f.project,'Choisissez un agent du même projet.')
+    // Sans extrait choisi, l'agent poursuit la conversation telle quelle.
+    requireThat(context===null&&target===f.target||typeof context==='string' && context.length<=12000,'Contexte trop long.')
+    // Changer de modèle garde l'agent : seul un changement d'agent peut être annulé.
+    const same=target===f.target
+    const history=same?f.history:f.history.concat({target:f.target,options:f.options,handoff:f.handoff}).slice(-10)
+    if(same&&options.model)this.setPref('lastChoice',{engine:options.engine,model:options.model,effort:options.effort||''})
+    this.run('UPDATE threads SET target=?,options=?,handoff=?,history=? WHERE id=?',target,json(options),json(context),json(history),id)
+    return this.getThread(id)
+  }
+  contextHistory(thread,target,limit){
+    // null = poursuivre. Même vide, un extrait choisi ouvre un nouveau contexte.
+    // La demande d'origine décide de l'ordre. Une réponse arrivée en retard ne
+    // franchit donc pas la limite posée lors de la passation.
+    if(thread.handoff!=null)return []
+    return this.all(`SELECT m.role,m.body FROM messages m JOIN jobs j ON m.job=j.key
+      WHERE m.thread=?1 AND j.thread=?1 AND j.kind IN ('local','mission')
+        AND json_extract(j.payload,'$.target')=?2
+        AND j.rowid>=COALESCE((SELECT rowid FROM jobs
+          WHERE thread=?1 AND kind IN ('local','mission')
+            AND json_extract(payload,'$.target')=?2 AND json_type(payload,'$.handoff')='text'
+          ORDER BY rowid DESC LIMIT 1),0)
+      ORDER BY m.id DESC LIMIT ?3`,{1:thread.id,2:target,3:limit}).reverse()
+  }
+  goBack(id){
+    const f=this.getThread(id),prev=f.history.pop()
+    requireThat(prev,'Aucune exécution précédente.')
+    this.run('UPDATE threads SET target=?,options=?,handoff=?,history=? WHERE id=?',prev.target,json(prev.options),json(prev.handoff),json(f.history),id)
+    return this.getThread(id)
+  }
+  draft(id,version,draft){
+    draft={files:[],...draft}
+    requireThat(typeof draft.text==='string' && draft.text.length<=150000 && Array.isArray(draft.files) && draft.files.length<=12,'Brouillon trop volumineux.')
+    const change=this.run('UPDATE threads SET draft=?, version=version+1 WHERE id=? AND version=?',json(draft),id,version)
+    if(change.changes!==1)throw Object.assign(Error('Brouillon modifié ailleurs. Choisissez la version à conserver.'),{status:409})
+    return {version:version+1}
+  }
+  list({project,agent,archived=false,query='',offset=0,favorites=false,drafts=false}={}) {
+    let sql=`SELECT t.id,t.agent,t.project,t.target,t.title,t.updated,t.favorite,t.archived,a.name FROM threads t JOIN agents a ON t.agent=a.id WHERE 1=1`
+    const args=[]
+    if(drafts===true){
+      sql=`SELECT t.id,t.agent,t.project,t.target,t.title,t.version,json_remove(t.options,'$.reason') AS options
+        FROM threads t JOIN agents a ON t.target=a.id
+        WHERE t.archived=0 AND a.kind='auto' AND a.project=t.project
+          AND (length(trim(json_extract(t.draft,'$.text')))>0 OR json_array_length(t.draft,'$.files')>0)`
+    }
+    if(archived!==null){sql+=' AND t.archived=?';args.push(bit(archived))}
+    if(favorites) sql+=' AND t.favorite=1'
+    if(project){sql+=' AND t.project=?';args.push(project)}
+    if(agent){sql+=' AND t.agent=?';args.push(agent)}
+    const q=query.trim().slice(0,140)
+    if(q){
+      sql+=' AND (instr(fold(t.title),fold(?)) OR t.agent IN (SELECT id FROM agents WHERE instr(fold(name),fold(?)))'
+      args.push(q,q)
+      if(q.length>=3){
+        // La colonne thread du moteur de recherche n’est pas indexée. Demander
+        // uniquement les identifiants, puis s’arrêter à la première occurrence
+        // dans chaque fil. Le + unaire évite que SQLite essaie chaque paire
+        // (fil, résultat) au lieu de parcourir les seuls index des messages.
+        sql+=' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread=t.id AND +m.id IN (SELECT rowid FROM search WHERE search MATCH ?))'
+        args.push('"'+q.replaceAll('"','""')+'"')
+      }
+      sql+=')'
+    }
+    // Une ligne témoin suffit. Un total exact relirait tous les résultats à chaque frappe.
+    const size=40
+    const start=Number.isSafeInteger(offset)&&offset>0?offset:0
+    sql+=' ORDER BY t.favorite DESC,t.updated DESC,t.rowid DESC LIMIT ? OFFSET ?'
+    const rows=this.all(sql,...args,size+1,start)
+    const next=rows.length>size?start+size:null
+    if(next!==null)rows.pop()
+    return {rows,previous:start?Math.max(0,start-size):null,next}
+  }
+  message(thread,role,body,{time=Date.now(),job=null,files=[],meta={}}={}) {
+    const r=this.run('INSERT INTO messages(thread,role,body,time,job,files,meta) VALUES(?,?,?,?,?,?,?)',thread,role,body,time,job,json(files),json(meta))
+    this.run('UPDATE threads SET updated=? WHERE id=?',Date.now(),thread)
+    return r.lastInsertRowid
+  }
+  thread(id,before,around) {
+    const f=this.getThread(id)
+    const anchor=(before||around)?this.one('SELECT id,time FROM messages WHERE thread=? AND id=?',id,before||around):null
+    if(before||around)requireThat(anchor,'Le point de lecture n’appartient pas à ce fil.')
+    const messages=anchor?this.all('SELECT * FROM messages WHERE thread=? AND (time,id)<(?,?) ORDER BY time DESC,id DESC LIMIT ?',
+      id,anchor.time,anchor.id,around?20:60).reverse():
+      this.all('SELECT * FROM messages WHERE thread=? ORDER BY time DESC,id DESC LIMIT 60',id).reverse()
+    if(around)messages.push(...this.all('SELECT * FROM messages WHERE thread=? AND (time,id)>=(?,?) ORDER BY time,id LIMIT 40',id,anchor.time,anchor.id))
+    for(const m of messages){
+      if(m.meta?.steps>0&&m.meta?.turn&&['running','queued','pending'].includes(m.meta.status)){
+        m.meta={...m.meta,story:this.history.story({id,turn:m.meta.turn}).blocks}
+      }
+    }
+    const keys=[...new Set(messages.map(m=>m.job).filter(Boolean))]
+    const jobs=keys.length?this.all('SELECT * FROM jobs WHERE thread=? AND key IN ('+keys.map(()=>'?').join(',')+') ORDER BY started',id,...keys):[]
+    const first=messages[0],last=messages.at(-1)
+    const lease=custody(this,f.agent)
+    const turn=around&&messages.find(m=>m.id===around)?.meta?.turn
+    const point=turn&&passageReader(this.db)(id,turn)
+    return {...f,messages,jobs,waiting:this.waiting.list(id),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+      hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
+      hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
+  }
+  job(key){return this.one('SELECT * FROM jobs WHERE key=?',key)}
+  begin({key,thread,kind,payload,text,version,consume=true,files=[],refs=[],held=null}){
+    return this.transaction(()=>{
+      requireThat(uuid(key) && !this.job(key),'Cette demande est déjà enregistrée.')
+      const f=this.getThread(thread)
+      writable(this,f.agent)
+      writable(this,f.target)
+      requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
+      requireThat(!consume || (version===f.version && f.target===payload.target),'La saisie ou le destinataire a changé. Vérifiez le message.')
+      requireThat(!(consume||held) || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
+      if(kind!=='delegate')nameBranch(this,thread,text)
+      // Deux fenêtres peuvent écrire au même instant. Sans changement explicite
+      // de contexte, un seul travail à la fois pour le même agent.
+      if((consume&&f.handoff==null||held)&&['local','mission'].includes(kind))requireThat(!this.one(`SELECT 1 FROM jobs WHERE thread=? AND kind IN ('local','mission')
+        AND phase IN ('prepared','emitted','accepted','working','decision','paused') LIMIT 1`,thread),'Un autre envoi vient de commencer dans cette conversation. Votre texte est conservé.')
+      const t=Date.now()
+      this.run('INSERT INTO jobs(key,thread,project,kind,phase,payload,started) VALUES(?,?,?,?,?,?,?)',key,thread,f.project,kind,'prepared',json(payload),t)
+      this.message(thread,'user',text,{job:key,files,time:t,meta:{target:payload.target,...(refs.length?{refs}:{})}})
+      if(held)requireThat(this.run("DELETE FROM waiting WHERE id=? AND state='sending'",held).changes===1,'Ce message n’est plus en attente.')
+      if(consume) {
+        this.draft(thread,version,empty())
+        // Le modèle, l'effort et le compte choisis valent pour toute la conversation.
+        this.run("UPDATE threads SET handoff='null' WHERE id=?",thread)
+      }
+      if(!f.manual && f.title==='Nouvel échange') {
+        const title=text.replace(/\p{Cc}+/gu,' ').trim().slice(0,86) || files[0]?.name
+        if(title) this.editThread(thread,{title,manual:false})
+      }
+      return this.job(key)
+    })
+  }
+  claim(key){
+    return this.run("UPDATE jobs SET phase='emitted' WHERE key=? AND phase='prepared'",key).changes===1
+  }
+  progress(key,phase,{task,remoteId,child,events,details={},body,meta}={}){
+    return this.transaction(()=>{
+      const old=this.job(key)
+      requireThat(old && (terminal.has(phase)||inFlight.includes(phase)) && phase!=='prepared' && phase!=='emitted','Transition de demande invalide.')
+      if(terminal.has(old.phase)) return old
+      requireThat(!old.task || !task || old.task===task,'La référence de mission a changé.')
+      let result=old.result
+      if(body && phase==='finished' && !result) {
+        result=this.message(old.thread,'assistant',body,{job:key,meta:{target:old.payload.target,...meta}})
+      }
+      this.run(`UPDATE jobs SET phase=?,task=?,remoteId=?,child=?,events=?,details=?,ended=?,result=? WHERE key=?`,
+        phase,task??old.task,remoteId??old.remoteId,child??old.child,json(events??old.events),json({...old.details,...details}),
+        terminal.has(phase)?Date.now():null,result,key)
+      if((phase==='decision' || terminal.has(phase)) && old.phase!==phase){
+        this.notify(key+':'+phase,old.thread,phase==='decision'?'Décision attendue':phase==='finished'?'Réponse disponible':phase==='cancelled'?'Mission annulée':'Envoi à vérifier')
+      }
+      this.resolveWaiting(old.project)
+      return this.job(key)
+    })
+  }
+  recordIntervention(key,note){
+    const current=this.job(key)
+    const events=[...current.events,{type:'note',time:Date.now(),text:note.text}].slice(-120)
+    this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json({...current.details,actionReceipt:note}),key)
+    return this.job(key)
+  }
+  // Un journal complète la réponse, sans toucher à son reçu, à son état ni à sa date.
+  recordJournal(source,page){
+    if(!this.db.isOpen)return false
+    return this.transaction(()=>this.writeJournal(source,page))
+  }
+  writeJournal(source,page){
+    const j=this.job(source.key)
+    if(!j||j.child!==source.child||j.remoteId!==source.remoteId||j.task!==source.task)return false
+    const details={...j.details,journalUnavailable:!page}
+    let events=j.events
+    if(page){
+      details.next=Math.max(details.next||0,page.next)
+      details.journalPartial=Boolean(details.journalPartial||page.partial||page.events.some(e=>e.partial))
+      const body=j.result?this.must('messages',j.result).body.trim():null
+      const seen=new Set(events.map(e=>e.seq))
+      const additions=[]
+      for(const e of page.events){
+        if(!Number.isSafeInteger(e.seq)||e.type==='note'&&e.text.trim()===body)continue
+        this.history.saveStep(j.thread,j.key,{ref:String(e.seq),position:e.seq,time:e.time||j.started,kind:e.type,
+          status:e.failed?'failed':'completed',label:e.text,detail:{text:e.text,input:e.input,output:e.output}})
+        if(seen.has(e.seq))continue
+        seen.add(e.seq)
+        const text=e.text.slice(0,e.type==='note'?6000:800),output=e.output?.slice(0,2500)
+        if(text!==e.text||output!==e.output||e.input)details.more=true
+        additions.push({type:e.type,kind:e.kind,text,output,seq:e.seq,time:e.time,failed:e.failed})
+      }
+      events=events.concat(additions).filter(e=>e.type!=='note'||e.text.trim()!==body).sort((a,b)=>a.seq-b.seq).slice(-120)
+      details.steps=this.one('SELECT count(*) AS n FROM steps WHERE thread=? AND turn=?',j.thread,j.key).n
+    }
+    const changed=json(events)!==json(j.events)
+    if(!changed&&json(details)===json(j.details))return false
+    this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json(details),j.key)
+    return changed||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
+  }
+  notify(id,thread,body){
+    const category=id.endsWith(':decision')?'permission':id.endsWith(':finished')?'resultat':'incident'
+    if(this.pref('prefs').channels?.[category]!=='coupe')
+      this.run('INSERT OR IGNORE INTO alerts(id,thread,body,time) VALUES(?,?,?,?)',id,thread,body,Date.now())
+  }
+  markSeen(thread){this.run('UPDATE alerts SET seen=1 WHERE thread=?',thread)}
+  inbox(project){
+    return this.all('SELECT id,payload,time FROM incoming WHERE project=? AND thread IS NULL ORDER BY time DESC LIMIT 100',project)
+  }
+  resolveWaiting(project,after){
+    if(after===undefined){
+      for(const entry of this.inbox(project))this.route(project,entry.payload)
+      return
+    }
+    // À l’annulation, traiter toute la période gelée, sans relire la boîte historique.
+    let cursor=after
+    for(;;){
+      const rows=this.all('SELECT rowid,payload FROM incoming WHERE project=? AND thread IS NULL AND rowid>? ORDER BY rowid LIMIT 100',
+        project,cursor)
+      for(const entry of rows)this.route(project,entry.payload)
+      if(rows.length<100)return
+      cursor=rows.at(-1).rowid
+    }
+  }
+  route(project,m){
+    const ref=m.replyTo||null
+    if(!ref && !m.task) return null
+    const matches=this.all(`SELECT key,thread,phase,kind,payload,task,child FROM jobs WHERE project=? AND
+      ((? IS NOT NULL AND (remoteId=? OR key=?)) OR (? IS NOT NULL AND task=?)) ORDER BY started DESC LIMIT 2`,
+      project,ref,ref,ref,m.task||null,m.task||null)
+    if(matches.length!==1) return null
+    const job=matches[0]
+    if(job.payload.transferred||custody(this,this.getThread(job.thread).agent).state!=='active')return null
+    if(m.task && job.task && job.task!==m.task) return null
+    if(m.from && (job.payload.address||job.child) && m.from!==(job.payload.address||job.child)) return null
+    if(!this.run('UPDATE incoming SET thread=? WHERE project=? AND id=? AND thread IS NULL',job.thread,project,m.id).changes)return null
+    if(!terminal.has(job.phase) && !m.notice && (job.kind==='message'||(m.task&&m.task===job.task))){
+      this.progress(job.key,'finished',{body:m.text,meta:{sender:m.from,receipt:m.id}})
+    }else if(!m.task || m.notice){
+      this.message(job.thread,'assistant',m.text,{meta:{sender:m.from,receipt:m.id}})
+    }
+    return job.thread
+  }
+  receive(project,m){
+    return this.transaction(()=>{
+      requireThat(m.id && typeof m.text==='string','Retour sans référence.')
+      const result=this.run('INSERT OR IGNORE INTO incoming(project,id,payload,time) VALUES(?,?,?,?)',project,m.id,json(m),Date.now())
+      if(!result.changes) return this.one('SELECT thread FROM incoming WHERE project=? AND id=?',project,m.id).thread
+      return this.route(project,m)
+    })
+  }
+  attachIncoming(project,id,thread){
+    this.transaction(()=>{
+      requireThat(this.getThread(thread).project===project,'Cet échange appartient à un autre projet.')
+      const m=this.one('SELECT * FROM incoming WHERE id=? AND project=? AND thread IS NULL',id,project)
+      requireThat(m,'Réception déjà rattachée ou absente.')
+      this.run('UPDATE incoming SET thread=? WHERE id=? AND project=?',thread,id,project)
+      this.message(thread,'assistant',m.payload.text,{meta:{sender:m.payload.from,receipt:id}})
+    })
+  }
+}

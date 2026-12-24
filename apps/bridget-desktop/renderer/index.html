@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src blob:; worker-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+  <title>Bridget Desktop</title>
+  <link rel="icon" type="image/svg+xml" href="vendor/bridget-logo.svg">
+  <link rel="stylesheet" href="vendor/theme-kit.css">
+  <link rel="stylesheet" href="vendor/grammaire-kit.css">
+  <link rel="stylesheet" href="vendor/app-shell-kit.css">
+  <link rel="stylesheet" href="vendor/settings-kit.css">
+  <link rel="stylesheet" href="vendor/notifications-kit.css">
+  <link rel="stylesheet" href="vendor/draft-kit.css">
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="shell.css">
+  <link rel="stylesheet" href="desktop.css">
+  <link rel="stylesheet" href="conversation.css">
+  <link rel="stylesheet" href="picker.css">
+  <link rel="stylesheet" href="panels.css">
+  <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="vendor/efficiency.css">
+  <link rel="stylesheet" href="overview.css">
+</head>
+<body>
+  <div id="desktop">
+    <div id="app"></div>
+    <div id="toast" role="status" hidden></div>
+    <div id="hint" role="tooltip" hidden></div>
+  </div>
+  <script src="vendor/theme-kit.iife.js"></script>
+  <script src="vendor/grammaire-kit.iife.js"></script>
+  <script src="vendor/app-shell-kit.iife.js"></script>
+  <script src="vendor/settings-kit.iife.js"></script>
+  <script src="vendor/notifications-kit.iife.js"></script>
+  <script src="vendor/draft-kit.iife.js"></script>
+  <script src="vendor/lucide.js"></script>
+  <script src="vendor/xterm.js"></script>
+  <script src="vendor/fit.js"></script>
+  <script type="module" src="app.mjs"></script>
+</body>
+</html>
