@@ -160,3 +160,39 @@ fn la_liste_commence_par_automatique() {
     assert_eq!(list(&[])["options"][0]["available"], false);
     assert!(execute(&["--level".into(), "long".into()]).is_err());
 }
+
+#[test]
+fn une_prononciation_ne_contient_que_ce_que_la_voix_sait_lire() {
+    let words = requested_words("FFmpeg\n\n worktree \nFFmpeg\ncommit\nnginx\nKubernetes").unwrap();
+    assert_eq!(
+        words,
+        ["FFmpeg", "worktree", "commit", "nginx", "Kubernetes"]
+    );
+    let answer = "Voici :\n```json\n{\"FFmpeg\":\" èf èf èm pègue \",\"worktree\":\"ouorque tri\",\"commit\":\"Commit\",\"nginx\":\"ɛndʒɪn 3\",\"intrus\":\"non\"}\n```";
+    let view = accepted_pronunciations(&words, answer).unwrap();
+    // Alphabet phonétique et chiffre refusés, mot inconnu ignoré, mot oublié absent.
+    assert_eq!(
+        view["words"],
+        json!({"FFmpeg": "èf èf èm pègue", "worktree": "ouorque tri", "commit": ""})
+    );
+    let long = format!("{{\"commit\":\"{}\"}}", "a".repeat(121));
+    for refused in ["aucune idée", "{}", "}{", "{\"commit\":3}", &long] {
+        assert!(
+            accepted_pronunciations(&words, refused).is_none(),
+            "{refused}"
+        );
+    }
+    assert!(pronunciation_prompt(&words).contains("<mots>\nFFmpeg\nworktree\n"));
+}
+
+#[test]
+fn la_liste_de_mots_est_bornee() {
+    assert!(requested_words(" \n\n").is_err());
+    assert!(requested_words(&"a".repeat(81)).is_err());
+    assert!(requested_words("un\u{7}mot").is_err());
+    let many = |count: usize| (0..count).map(|i| format!("mot{i}\n")).collect::<String>();
+    assert_eq!(requested_words(&many(40)).unwrap().len(), 40);
+    assert!(requested_words(&many(41)).is_err());
+    let both = ["--pronounce", "--level", "court"].map(String::from);
+    assert!(execute(&both).is_err());
+}
