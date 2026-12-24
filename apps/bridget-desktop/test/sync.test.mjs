@@ -62,6 +62,8 @@ test('désactivé par défaut, lecture à distance, mise en route et reprise sur
   assert.equal(result.copied,2)
   assert.equal(result.issues.length,0)
   assert.equal(s.tree().projects.length,2)
+  const importedProject=s.tree().projects.find(p=>p.id!==old.id)
+  assert.deepEqual(importedProject.settings,{bridget:true,kairn:false,iris:false,readOnly:true})
   assert.equal(threadOf('a').project,old.id)
   assert.equal(threadOf('b').messages.length,4)
   assert.equal(s.tree().agents.length,2)

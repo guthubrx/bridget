@@ -83,8 +83,8 @@ export class Workspace {
       const previous=this.store.one('SELECT * FROM projects WHERE root=?',root)
       if(previous)return previous
       const p=this.store.project(root,common,importName)
-      // Aucun accès à un service externe ne découle de la lecture de l'historique.
-      return this.store.editProject(p.id,{collapsed:true,settings:{bridget:false,kairn:false,iris:false,readOnly:true}})
+      // La messagerie Bridget est active par défaut sur un dossier synchronisé (en lecture seule, Kairn et Iris coupés).
+      return this.store.editProject(p.id,{collapsed:true,settings:{bridget:true,kairn:false,iris:false,readOnly:true}})
     })
   }
   async head(p){

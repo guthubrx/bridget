@@ -82,7 +82,7 @@ export async function visibleHistory(ui,post,sample,capture){
     await capture()
     assert.match(await state.innerText(),/Récupération des messages/)
     assert.doesNotMatch(await state.innerText(),/premier message/)
-    assert.match(await ui.locator('.connectionNote').innerText(),/Envoi à cet agent désactivé/)
+    assert.doesNotMatch(await ui.locator('.connectionNote').innerText(),/Envoi à cet agent désactivé/)
     assert.equal(await ui.locator('#send').isDisabled(),true)
   }finally{
     clearTimeout(timeout)
