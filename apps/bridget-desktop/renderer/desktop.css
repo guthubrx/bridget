@@ -186,23 +186,10 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
  .browser #desktop .footbar .bt.ico,.browser #desktop #delegate{width:36px;height:36px}
  .browser .desktopModal .modalBody{padding-inline:15px}
  .browser .desktopModal>header{padding:14px}
- .browser .menu.picker{overflow:auto;overscroll-behavior:contain}
- .browser .picker .pickTop,.browser .picker .pickEnd{flex-wrap:wrap;position:sticky;z-index:2;background:var(--panel)}
- .browser .picker .pickTop{top:0}
- .browser .picker .pickEnd{bottom:0}
- .browser .picker .pickBody{display:grid;grid-template-columns:46px minmax(0,1fr);grid-template-rows:minmax(130px,24dvh) auto;overflow:visible;min-height:auto;flex:none;height:auto}
- .browser .picker .pickOptions{grid-column:1/-1;border-left:0;border-top:var(--line);overflow:visible}
- .browser .picker .localList{grid-template-columns:minmax(0,1fr)}
- .browser .picker .fixedTarget{padding:12px}
- .browser .picker .inlineSelect,.browser .picker .pickEnd .bt{max-width:100%}
- .browser .picker .pickTop .modelSearch{min-width:0;flex:0 0 100%;order:1;border-top:var(--line);padding-top:6px}
- .browser .picker .pickTop .inlineSelect{margin-right:auto;max-width:calc(100% - 92px)}
- .browser .picker .pickTop .inlineSelect select,.browser .picker .pickTop .modelSearch input{min-width:0}
+ .browser .menu.picker .modelList{max-height:38dvh}
  .browser #appShell #mainSearch kbd,.browser #appShell .bt kbd{display:none}
 }
 @media(max-width:374px){
- .browser .picker .pairFields{grid-template-columns:minmax(0,1fr)}
- .browser .picker .pairFields>.field:nth-child(3){grid-column:auto}
 }
 #desktop .tk-swatch-btn{width:36px;height:36px}
 @media(max-width:480px){

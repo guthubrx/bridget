@@ -1,7 +1,7 @@
 import { $,state as s,api,esc,icon,agent,enabled,defaults,button,note,select,waiting,empty,errorHtml,go,register,stamp } from './ui.mjs'
 import { stations,remote,current,browser } from './client.mjs'
 import { provider,connections,rememberQuota } from './picker.mjs'
-import { accountName,subscriptionSummary,suggestion,activeRows } from './subscriptions.mjs'
+import { accountName,subscriptionSummary,suggestion } from './subscriptions.mjs'
 import { accountActions,startAccounts } from './account-admin.mjs'
 import { actionable as blocked } from './worklist.mjs'
 import { blockedRow,draftChecks } from './activity.mjs'
@@ -161,7 +161,7 @@ function showPlacements(r){
       replace.map(m=>accountButton(r,m,'changer')).join('')+'</div></details>':'')
 }
 
-function balance(r,project,entries,preview,now,preferred=[],placement=null){
+function balance(r,project,entries,now,preferred=[],placement=null){
   const machines=r.machines||[...new Set(r.connections.map(c=>c.machine))]
   const live=r.windows.some(w=>{
     const {past,stale}=quotaPace(w,r,now)
@@ -170,9 +170,6 @@ function balance(r,project,entries,preview,now,preferred=[],placement=null){
   const reserve=placement!==null&&r.disabled?'':reserveInfo(r.exhausted&&!live?{...r,exhausted:false,stale:true}:r)
   const linked=entries.filter(e=>e.options.account&&r.connections?.some(c=>c.account===e.options.account&&
     (!e.options.machine||c.machine===e.options.machine)&&(!e.options.engine||e.options.engine===c.engine)))
-  const proposed=preview?.row?.quotaGroup&&preview.row.quotaGroup===r.quotaGroup&&preview.row.engine===r.engine
-  const summary=proposed?'<span class="status" data-tip="Cette recommandation concerne la sélection en cours, avant admission.">'+
-    (preview.type==='manual'?'Choisi':'Recommandé')+'</span>':''
   const preference=preferred.length?'<div class="ovQuotaPriority"><span class="status" data-tip="Premier compte du classement du parc pour cette famille. Bridget vérifie les comptes compatibles à chaque envoi.">En tête · '+
     esc(preferred.join(' et '))+'</span></div>':''
   const detail=project&&r.connections?.length>1?connections(r):machines.length?'<div class="ovQuiet ovAccountReportedMachines">Connexions sur '+esc(machines.map(labelOfMachine).join(' · '))+'</div>':''
@@ -182,7 +179,7 @@ function balance(r,project,entries,preview,now,preferred=[],placement=null){
   const next=linked.length?'<details class="ovImpacted"><summary>'+plural(linked.length,'profil avec ce compte','profils avec ce compte')+
     '</summary>'+linked.map(impacted).join('')+'</details>':''
   return '<div class="ovAccount"><div class="ovIdentity"><div class="grow"><div class="ovFlex"><strong class="ovQuotaName">'+
-    esc(quotaIdentity(r))+'</strong>'+summary+'</div>'+preference+detail+(billing?'<div class="ovQuiet">'+esc(billing)+'</div>':'')+
+    esc(quotaIdentity(r))+'</strong></div>'+preference+detail+(billing?'<div class="ovQuiet">'+esc(billing)+'</div>':'')+
     (reserve?'<div class="ovQuiet '+(r.disabled||r.exhausted?'quotaAlert':'')+'">'+esc(reserve)+'</div>':'')+(placement!==null?accountActions(r):'')+bank(r,now)+'</div></div>'+
     quotaDetails(r,now)+(placement===null?'':'<div class="ovAccountConnection" data-placement="'+placement+'"></div>')+next+'</div>'
 }
@@ -225,20 +222,16 @@ async function drawLimits({put,area,active,refresh,tabs}){
       (!remote()&&s.p?button('settings','Plug','Liaisons du projet','Voir les intégrations actives.','outlined','project'):'')
     return
   }
-  let accounts,entries=[],preview,subtitle,projectRows,routing=[]
+  let accounts,entries=[],subtitle,projectRows,routing=[]
   try{
     if(p){
-      const selection=s.limitSelection&&p.id===s.p?.id?s.limitSelection.options:null
       const rows=await api.catalogue({id:p.id,force:refresh})
       if(!active()||!enabled('bridget',s.projects.find(x=>x.id===p.id)))return
       projectRows=rows
       rememberQuota(p,rows)
-      const compatible=selection?activeRows(rows,selection,['account']):rows
-      accounts=subscriptionSummary(compatible)
-      preview=selection?suggestion(rows,selection):null
+      accounts=subscriptionSummary(rows)
       entries=affected(p,rows)
-      subtitle=selection?'Connexions compatibles avec le moteur, le modèle et la machine en cours de sélection.':
-        'Connexions annoncées pour ce projet. Une réserve partagée compte une seule fois.'
+      subtitle='Connexions annoncées pour ce projet. Une réserve partagée compte une seule fois.'
     }else{
       const data=await go('readReport',{limits:true,refresh})
       if(!active())return
@@ -263,7 +256,7 @@ async function drawLimits({put,area,active,refresh,tabs}){
     const distinct=[...new Set(modes.map(route=>route.mode))]
     const mode=distinct.length===1?routingMode[distinct[0]]:
       modes.map(route=>route.family+' · '+routingMode[route.mode]).join(' / ')
-    const display=({r,index})=>balance(r,p,entries,preview,now,
+    const display=({r,index})=>balance(r,p,entries,now,
       modes.filter(route=>route.account===index).map(route=>route.family),manageAccounts?index:null)
     const missing=modes.filter(route=>!rows.some(({index})=>route.account===index))
     return '<section class="ovPool"><div class="ovTop"><h3>'+provider(id,22)+esc(labelOfEngine(id))+'<span class="ovCount">'+plural(rows.length,'compte')+'</span></h3>'+
@@ -276,7 +269,6 @@ async function drawLimits({put,area,active,refresh,tabs}){
   host.innerHTML=(accounts.length?
     (p?'<div class="ovIntro"><h2>Quota restant</h2>'+note(subtitle)+'</div>':''):
     empty('Aucune connexion pour cette sélection','Vérifiez les réglages du projet, le modèle et la machine.'))+
-    (preview&&blocked(preview)?note(titleFor[preview.type]+'. Revenez au choix pour retirer une contrainte ou sélectionner un autre compte.'):'')+
     (accounts.length&&!shown.length?empty('Aucun quota communiqué','Actualisez les relevés ou vérifiez les connexions par machine.'):'')+
     (manageAccounts&&shown.length?'<div class="ovConnectionsNotice ovQuiet" role="status">Vérification des connexions par machine…</div>':'')+
     blocks.join('')+(withoutReading?'<div class="ovQuiet">'+esc(plural(withoutReading,'entrée sans relevé','entrées sans relevé'))+'</div>':'')+

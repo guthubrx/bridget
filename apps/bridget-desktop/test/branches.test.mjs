@@ -257,16 +257,60 @@ test('une remise incertaine en milieu de file retient toute la suite',async t=>{
   await assert.rejects(e.actions.held({id:a,operation:'now'}),/à vérifier/)
 })
 
-test('un message en attente laisse intacts les réglages préparés pour le suivant',async t=>{
+test('un message en attente laisse intact l’extrait préparé pour le suivant',async t=>{
   const {s,a,f}=setup(t),e=engine(s)
   const first=await e.send(f,'Travail')
   await e.send(f,'Suite')
-  s.changeTarget(f.id,a.id,{effort:'low'},'Contexte du prochain')
+  s.changeTarget(f.id,a.id,{},'Contexte du prochain')
   e.state.status='result_available'
   await e.actions.inspect(first.key)
   await until(()=>s.waiting.list(f.id).length===0)
   assert.equal(s.getThread(f.id).handoff,'Contexte du prochain')
   assert.doesNotMatch(e.calls.at(-1)[1].task,/Contexte du prochain/)
+})
+
+test('le modèle et les droits choisis valent pour toute la conversation et pour ses branches',async t=>{
+  const {s,p,a,f,say}=setup(t),e=engine(s)
+  const choice={engine:'claude',model:'claude-opus-5-6',effort:'high',access:'edit'}
+  const seen=(await import('../main/bridge.mjs')).catalogue({options:['compte','autre'].map(connection_id=>({engine:'claude',model:choice.model,machine_id:'serveur',connection_id,supported_efforts:['high','max']}))},{})
+  e.actions.bridge.catalogue=async()=>seen
+  s.changeTarget(f.id,a.id,choice,null)
+  assert.equal(s.getThread(f.id).handoff,null,'la conversation se poursuit')
+  assert.deepEqual(s.getThread(f.id).history,[],'un choix de modèle ne s’annule pas comme un relais')
+  assert.throws(()=>s.changeTarget(f.id,s.agent(p.id,{name:'Autre'}).id,{},null),/Contexte/)
+  const first=await e.send(f,'Premier')
+  assert.deepEqual(s.getThread(f.id).options,choice)
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  await e.send(f,'Second')
+  assert.equal(e.calls.at(-1)[0],'bridget_task_continue','même modèle, même travail')
+  const [,start]=e.calls.find(c=>c[0]==='bridget_auto_delegate')
+  assert.equal(start.model,choice.model)
+  assert.equal(start.posture,'development')
+  const cut=say('assistant','Réponse',Date.now())
+  assert.deepEqual(s.must('agents',s.fork({thread:f.id,message:cut}).agent).options,choice)
+  assert.equal(s.must('agents',s.fork({thread:f.id,message:cut,side:true}).agent).options.access,'read')
+  // Un autre modèle reçoit les échanges sans aucune case à cocher.
+  const job=s.all("SELECT key FROM jobs WHERE phase<>'finished'")
+  for(const {key} of job)s.progress(key,'finished',{})
+  s.changeTarget(f.id,a.id,{...choice,effort:'max'},null)
+  await e.send(f,'Troisième')
+  assert.equal(e.calls.at(-1)[0],'bridget_auto_delegate')
+  assert.match(e.calls.at(-1)[1].task,/Premier[\s\S]*Troisième/)
+})
+
+test('une conversation neuve reprend le dernier modèle, reste visible et prend le nom de sa demande',async t=>{
+  const {s,p,a,f}=setup(t),e=engine(s)
+  assert.deepEqual(s.startConversation({project:p.id}).options,{})
+  s.changeTarget(f.id,a.id,{engine:'codex',model:'gpt-6.3-astra',effort:'high',access:'read',account:'c1'},null)
+  const label=s.label({name:'Atelier'})
+  const next=s.startConversation({project:p.id,label:label.id})
+  assert.deepEqual(next.options,{engine:'codex',model:'gpt-6.3-astra',effort:'high'},'ni le compte ni les droits ne sont repris')
+  assert.ok(s.tree().agentLabels.some(l=>l.agent===next.agent&&l.label===label.id))
+  assert.notEqual(s.must('agents',s.startConversation({project:p.id}).agent).root_order,null)
+  s.run("UPDATE threads SET options='{}' WHERE id=?",next.id)
+  await e.send(next,'Vérifie le raccord du quai nord')
+  assert.equal(s.must('agents',next.agent).name,'Vérifie le raccord du quai nord')
 })
 
 test('un fil archivé garde sa file et la reprend à la réouverture',async t=>{

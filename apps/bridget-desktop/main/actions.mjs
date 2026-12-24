@@ -53,7 +53,7 @@ export function recentContext(store,id) {
 }
 
 function nextTask(store,thread,agent,options,reference) {
-  if(agent.lifetime!=='persistent' || thread.handoff!=null || Object.keys(thread.options).length)return null
+  if(agent.lifetime!=='persistent' || thread.handoff!=null)return null
   const last=store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",thread.id)
   if(!last||last.payload.transferred||last.phase!=='finished'||!last.task||!last.details.available||last.payload.target!==agent.id)return null
   if(JSON.stringify(options)!==JSON.stringify(last.payload.options)||agent.mandate!==last.payload.mandate)return null
@@ -85,10 +85,10 @@ export class Actions {
   }
   async send(q,wait=true){
     const {store}=this
-    // Un message mis en attente garde les réglages de l'agent. Les choix en
-    // préparation dans la saisie restent réservés au message suivant.
+    // Un message mis en attente suit les réglages de la conversation. Un extrait
+    // en préparation dans la saisie reste réservé au message suivant.
     const held=q.held||null
-    const read=()=>{const row=store.getThread(q.thread);return held?{...row,options:{},handoff:null}:row}
+    const read=()=>{const row=store.getThread(q.thread);return held?{...row,handoff:null}:row}
     const f=read()
     const {agent,project,options,prefs}=runtime(store,f)
     const delegating=q.delegate===true
@@ -305,7 +305,7 @@ export class Actions {
   }
   sameAgentContext(f,room=60000) {
     if(f.forkedFrom)return branchContext(this.store,f.id,Math.max(0,Math.min(40000,room-200)))
-    return this.store.contextHistory(f,f.target,8).map(m=>(m.role==='user'?'Demande':'Réponse')+'\n'+m.body).join('\n\n').slice(-10000)
+    return this.store.contextHistory(f,f.target,60).map(m=>(m.role==='user'?'Demande':'Réponse')+'\n'+m.body).join('\n\n').slice(-Math.max(0,Math.min(40000,room-200)))
   }
   async dispatch(p,job){
     const {key,payload,kind}=job

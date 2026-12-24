@@ -10,32 +10,6 @@ export function accountName(row){
   return label.replace(/^account-/,'').replaceAll('-',' ')
 }
 
-// La commande accepte un identifiant de connexion. L'abonnement, lui, peut
-// desservir plusieurs connexions. Ne jamais les rapprocher d'après leur nom.
-export function connectionOptions(rows,selected=''){
-  const byId=Map.groupBy(rows,r=>r.account)
-  const choices=[]
-  for(const [id,entries] of byId){
-    const usable=entries.filter(r=>!r.disabled)
-    const r=usable.find(v=>!v.exhausted)||usable[0]||entries[0]
-    const name=accountName(r)
-    const suffix=r.disabled?' · indisponible':r.exhausted?' · quota épuisé':''
-    choices.push({id,name,suffix,disabled:r.disabled||r.exhausted,machine:displayMachine(r.machine),engine:r.engine})
-  }
-  for(const key of ['machine','engine','id']){
-    for(const list of Map.groupBy(choices,c=>c.name).values()){
-      if(list.length===1)continue
-      for(const entry of list){
-        const part=key==='id'?accountName({label:entry.id}):entry[key]
-        entry.name=part+' · '+entry.name
-      }
-    }
-  }
-  const opts=choices.map(c=>[c.id,c.name+c.suffix,c.disabled])
-  if(selected&&!byId.has(selected))opts.push([selected,'Connexion indisponible',true])
-  return opts
-}
-
 export function subscriptionSummary(rows){
   const groups=new Map()
   for(const r of rows){

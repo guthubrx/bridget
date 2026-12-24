@@ -121,8 +121,30 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     })().finally(()=>{draining=null})
     return draining
   }
+  // Accès complet de ce poste : une seule décision, pour tous les projets.
+  function launchAccess(full){
+    if(Boolean(s.pref('launch',null))===full)return
+    s.setPref('launch',full?{time:Date.now()}:null)
+    const prefs=s.pref('prefs')||{}
+    s.setPref('prefs',{...prefs,runtime:{...prefs.runtime,access:full?'edit':'read'}})
+    safeEmit({type:'launch',full})
+  }
+  bridge.onAccess=launchAccess
+  async function accessDecision(choice){
+    requireThat(['full','off'].includes(choice),'Accès inconnu.')
+    const terminal=await humanTerminal(null,{kind:'access',choice},data=>{
+      if(data.type==='confirmed'){
+        if(data.exitCode===0&&!stopping)launchAccess(choice==='full')
+        prompt=null
+      }
+      safeEmit(data)
+    })
+    prompt={...terminal,request:{kind:'access',choice}}
+    return {id:prompt.id}
+  }
   async function decision({key,kind,id,choice,shown,answers,revision,project:projectId}){
     requireThat(!prompt,'Une confirmation est déjà ouverte.')
+    if(kind==='access')return accessDecision(choice)
     const job=key?await actions.inspect(key):null
     const p=project(job?.project||projectId)
     bridge.assert(p)
@@ -192,6 +214,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       return s.agent(projectId,cleaned)
     },
     newThread:({agent,title})=>s.newThread(agent,title),
+    startConversation:({project:id,label})=>s.startConversation({project:project(id).id,label}),
     fork:({thread:id,message,side,quote})=>s.fork({thread:id,message,side:side===true,quote}),
     held:q=>actions.held(q),
     list:query=>s.list(query),
@@ -294,6 +317,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       if(!active||active.id!==id||active.sent)return
       active.sent=true
       if(key!=='Enter')return active.answer('Escape')
+      if(active.request.kind==='access')return active.answer('Enter')
       try{
         const p=project(active.projectId)
         bridge.assert(p)

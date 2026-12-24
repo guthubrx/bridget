@@ -327,7 +327,7 @@ try{
   await page.waitForSelector('.chip')
   const fullChoice=await page.innerText('.route')
   await page.setViewportSize({width:390,height:844})
-  assert.notEqual(await page.innerText('.route'),fullChoice)
+  assert.ok(await page.locator('.route').evaluate(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.left>=0&&r.right<=innerWidth}),'Le modèle reste visible sur téléphone.')
   assert.equal(await page.locator('[data-act=cancelWork]').count(),0)
   await capture('web-02-mobile')
   await page.click('#mobileMenuBtn')
@@ -341,7 +341,7 @@ try{
   await page.waitForSelector('.foundMessage')
   await page.click('.route')
   await page.waitForSelector('#popup')
-  await page.waitForFunction(()=>document.querySelector('.pickBody')&&!document.querySelector('.pickTop .loading'))
+  await page.waitForFunction(()=>document.querySelector('.pickBody')&&document.querySelector('.modelRows'))
   await capture('web-04-choix')
   await page.evaluate(async()=>{
     const {controls}=await import(new URL('composer.mjs',location.href).href)
@@ -353,7 +353,7 @@ try{
     await page.setViewportSize({width,height:844})
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
     const fits=await page.evaluate(()=>{
-      const body=document.querySelector('.pickOptions'),root=document.querySelector('#popup')?.getBoundingClientRect()
+      const body=document.querySelector('.picker .modelList'),root=document.querySelector('#popup')?.getBoundingClientRect()
       return body&&body.scrollWidth<=body.clientWidth+1&&root?.left>=0&&root.right<=innerWidth+1
     })
     assert.ok(fits,'Réglages du modèle accessibles à '+width+' px')

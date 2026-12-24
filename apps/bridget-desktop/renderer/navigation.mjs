@@ -1,6 +1,6 @@
 import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
-  popup, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
+  popup,dismiss, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote } from './client.mjs'
 import { moving,canTransfer,transferText } from './transfer.mjs'
@@ -230,6 +230,7 @@ export function navigation(){
       '<button type="button" data-act="navView" data-id="projects" aria-pressed="'+(mode==='projects')+'">Projets</button></div>'+
       '<button type="button" class="navPinFilter" data-act="togglePinFilter" aria-pressed="'+onlyPinned+'" data-tip="Filtrer l’arborescence sur les agents épinglés.">'+
       icon('Pin',12)+'<span>Épinglés</span></button></div>':''
+    const startHtml=s.projects.length&&!s.offline?'<div class="navStart">'+button('startConversation','SquarePen','Nouvelle conversation','Choisir un projet et écrire au modèle de votre choix.','fill outlined')+'</div>':''
     const multiHtml=!s.offline&&selectedIds.size>=2?'<div class="multiBar"><div class="multiHead"><span>'+selectedIds.size+' fils sélectionnés</span>'+
       '<button type="button" class="bt ico miniClose" data-act="clearMulti" aria-label="Effacer la sélection">'+icon('X',13)+'</button></div>'+
       '<div class="multiActions"><button type="button" class="multiBtn" data-act="multiMove">Déplacer ▾</button>'+
@@ -274,7 +275,7 @@ export function navigation(){
         (!remote()&&s.projects.length>1?button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool'):'')+
         button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur le Mac. Les documents restent à cet emplacement.','fill navTool')
     }
-    const changed=draw(nav(),controlsHtml+multiHtml+quickHtml+bodyHtml)
+    const changed=draw(nav(),startHtml+controlsHtml+multiHtml+quickHtml+bodyHtml)
     nav().scrollTop=scroll
     if(changed&&!s.offline&&mode==='labels'&&hasLabels()){
       attachSidebarDnd(nav(),{
@@ -331,7 +332,7 @@ export function header(){
   const themeButton=button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
   if(s.screen){
     draw($('#heading'),'<strong class="screenTitle">'+esc(s.screenTitle)+'</strong>')
-    draw($('#tools'),button('returnToWork','MessagesSquare',s.pickerReturn?'Revenir au choix':s.f?'Revenir au fil':'Revenir au bureau',
+    draw($('#tools'),button('returnToWork','MessagesSquare',s.f?'Revenir au fil':'Revenir au bureau',
       'Retrouver la conversation, le brouillon et les outils ouverts.','workBack')+
       (s.screen==='tools'?'':button('refreshOverview','RefreshCw','','Actualiser les mesures sans renvoyer de message.','updateOverview'))+themeButton)
     return
@@ -439,6 +440,7 @@ async function context(value,el,event){
     if(moving(agent(f.agent)))html=head(f.title)+item('history','History','Ses conversations','Consulter les autres fils de cet agent.',f.agent)
     else html=head(f.title)+item('rename','Pencil','Renommer','Choisir le titre. Le renommage automatique ne le remplacera plus.',id)+
       item('pinThread','Star',f.favorite?'Retirer des favoris':'Ajouter aux favoris','Classer ce fil dans les conversations favorites.',id)+
+      item('passOn','ArrowRightLeft','Transmettre à un autre agent…','Un autre agent répondra à la suite de cette conversation.',id)+
       item('archive',f.archived?'ArchiveRestore':'Archive',f.archived?'Rouvrir le fil':'Archiver le fil','Conserver les messages, les pièces et les reçus de cette conversation.',id)+
       '<hr>'+item('history','History','Autres conversations','Afficher les conversations de cet agent, archives comprises.',f.agent)+
       item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
@@ -612,9 +614,24 @@ async function fillLocal(container,current='',onChange){
     $('select',container).onchange=e=>onChange?.(e.target.value)
   }catch(e){container.innerHTML=errorHtml(e)+note('Vous pouvez conserver le profil et choisir un modèle plus tard dans la saisie.')}
 }
-async function addAgent(id,forThread=false){
+// Le projet courant d'abord. Le nom viendra de la première demande.
+function startMenu(el){
+  if(s.projects.length===1)return startIn(s.projects[0].id)
+  const others=s.projects.filter(p=>p.id!==s.p?.id).sort((a,b)=>a.name.localeCompare(b.name,'fr'))
+  const entry=p=>button('startIn','Folder',p.name,p.root,'fill',p.id)
+  popup(el,'<div class="menuTitle">Dans quel projet ?</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
+}
+async function startIn(id){
+  dismiss()
+  await go('save')
+  const label=s.p?.id===id?agentLabelLinks(s.f?.agent)[0]?.label:null
+  const f=await api.startConversation({project:id,label})
+  await go('refresh')
+  await go('open',{id:f.id})
+  $('#msg')?.focus()
+}
+async function addAgent(id){
   const [projectId,g]=id.split(':')
-  const source=forThread?s.f?.id:null
   const p=project(projectId||s.p?.id)
   if(!p)return go('project')
   const linked=enabled('bridget',p)
@@ -623,7 +640,6 @@ async function addAgent(id,forThread=false){
     '<div id="agentInfo"></div><div id="agentChoice"></div><div class="stack" id="agentFields">'+basicFields(p,{groupId:g})+'</div>'+
     '<div class="stack" id="agentLifetime"></div><div class="line end formEnd">'+button('dismissDialog','','Annuler','Fermer sans créer de profil.','outlined')+submit('Créer le profil')+'</div></form>')
   const form=$('form',d),mode=form.elements.mode,info=$('#agentInfo',form),choice=$('#agentChoice',form),life=$('#agentLifetime',form)
-  if(forThread){mode.value='auto';mode.disabled=true}
   const send=$('[type=submit]',form)
   let entries=[],loading=0
   async function change(){
@@ -661,7 +677,6 @@ async function addAgent(id,forThread=false){
   }
   mode.onchange=()=>change().catch(fail)
   actForm(form,async v=>{
-    if(forThread)v.mode='auto'
     const from=entries.find(row=>row.address===v.address)
     const data={...fields(v),kind:v.mode,address:v.address||null,lifetime:from?(from.persistent?'persistent':'temporary'):(v.lifetime||'persistent'),
       options:v.localModel?{localModel:v.localModel}:{}}
@@ -672,7 +687,6 @@ async function addAgent(id,forThread=false){
     await reveal(p,a.groupId)
     closeDialog()
     await go('refresh')
-    if(forThread&&source&&source===s.f?.id)return go('managedTarget',a.id)
     await go('agent',a.id)
   })
   form.elements.name.focus()
@@ -798,7 +812,7 @@ export function startNavigation(){
         (browser?'<form action="./logout" method="post"><button type="submit" class="bt outlined">Déconnecter cet appareil</button></form>':''))
       $('[data-act="station"]',d)?.focus()
     },
-    context,project:pickProject,newAgent:id=>addAgent(id),managedNew:id=>addAgent(id+':'+(agent(s.f?.agent)?.groupId||''),true),history,profileReset:()=>go('renderPanel'),
+    context,project:pickProject,newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
     directory:id=>editScope(id,'directory'),projectSettings:id=>editScope(id,'project'),
     async profile(id){
       const a=agent(id||s.f?.target)

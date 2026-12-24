@@ -20,7 +20,7 @@ import { ArchiveSync } from './sync.mjs'
 import { connectPeers, stationId } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 
-const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','draft','changeTarget','back',
+const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','startConversation','draft','changeTarget','back',
   'send','fork','held','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm'])
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,

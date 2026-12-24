@@ -1,7 +1,7 @@
 import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
   input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique } from './ui.mjs'
 import { reserveInfo } from './limits.mjs'
-import { allowance,connections,engineName,provider } from './picker.mjs'
+import { allowance,connections,engineName,launchNote,provider } from './picker.mjs'
 import { accountName,displayMachine,subscriptionSummary } from './subscriptions.mjs'
 import { stopVoice } from './conversation.mjs'
 import { browser,current,stations,remote } from './client.mjs'
@@ -75,13 +75,12 @@ async function project(host,ctx){
     '<div class="linkRows">'+forms+'</div><div class="stack" id="kairnPrefs">'+
     input('kairnProject','Projet Kairn',p.settings.kairnProject,'placeholder="Détecté dans le dossier ou hérité du projet métier" maxlength="160"')+
     input('kairnUrl','Adresse web de Kairn',p.settings.kairnUrl,'type="url" placeholder="Facultatif, sans identifiant ni mot de passe"')+
-    '</div>'+check('readOnly','Limiter les nouvelles missions à la lecture',p.settings.readOnly,'Cette restriction s’applique aux missions demandées depuis ce bureau. Elle ne modifie pas le terminal ni les sessions existantes.')+
+    '</div>'+select('readOnly','Droits des agents',[['','Comme les réglages généraux'],['on','Lecture seule']],p.settings.readOnly?'on':'','data-tip="Pour les agents lancés depuis Bridget Desktop. Les agents de T3 gardent leurs propres droits."')+
     check('spokenBriefDisabled','Désactiver le résumé vocal pour ce projet',Boolean(p.settings.spokenBriefDisabled),'Les réponses de ce projet seront toujours lues en texte complet, sans envoi au fournisseur du modèle de résumé.')+
     footer('Enregistrer le projet')+'</form>'+
     button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier et partager Kairn.','outlined')+
     (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')+
-    (enabled('bridget',p)?button('rights','ShieldCheck','Autorisations du bureau',
-      'Vérifier auprès de Bridget le droit de déléguer dans le dossier enregistré. Une modification nécessite une confirmation séparée.','outlined',p.id):'')
+    (s.launch?button('launchAccess','ShieldOff','Retirer l’accès complet de ce poste','Bridget Desktop ne pourra plus lancer d’agent sur ce poste.','outlined','off'):launchNote())
   const form=$('form',host)
   const more=()=>{$('#kairnPrefs',host).hidden=!(form.elements.kairn.value==='on'||!form.elements.kairn.value&&s.prefs.kairn)}
   form.elements.kairn.onchange=more

@@ -86,3 +86,5 @@ Le Bureau transmet la saisie au service sans la conserver ni la journaliser. Le 
 Reprendre l’explication rendue par le service pour un refus. Une panne garde un résultat incertain.
 
 L’état d’une machine vient de la vérification des connexions. L’indicateur des quotas sert seulement quand cette vérification ne la connaît pas.
+
+Le choix du modèle vaut pour toute la conversation et ses branches. Le sélecteur montre le modèle le plus récent de chaque famille. Avec l’accès complet, l’agent travaille dans le dossier du projet, sur le poste de la conversation. Voir la décision 285.

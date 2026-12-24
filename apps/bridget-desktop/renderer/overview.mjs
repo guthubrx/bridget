@@ -1,6 +1,6 @@
 // Une seule fenêtre. L'espace de travail reste monté, y compris le terminal,
 // la position du fil et la sélection du texte. Seule la destination est remplacée.
-import { $,state as s,theme,api,register,go,doAction,button,waiting,empty,errorHtml,dismiss,closeDialog } from './ui.mjs'
+import { $,state as s,target,theme,api,register,go,doAction,button,waiting,empty,errorHtml,dismiss,closeDialog } from './ui.mjs'
 import { stations,browser } from './client.mjs'
 import { machineNames } from './subscriptions.mjs'
 import { markWork } from './mission.mjs'
@@ -35,8 +35,6 @@ export function leaveOverview(){
   area.hidden=true
   area.replaceChildren()
   s.screen=null
-  s.pickerReturn=null
-  s.limitSelection=null
   $('.as-workspace-split').hidden=false
   $('#appShell').classList.remove('inOverview')
   fit()
@@ -46,7 +44,6 @@ export function leaveOverview(){
 }
 async function returnToWork(){
   if(!s.screen)return
-  const picker=s.pickerReturn
   leaveOverview()
   navigation()
   header()
@@ -54,7 +51,6 @@ async function returnToWork(){
   if(msg&&work?.start!=null)msg.setSelectionRange(work.start,work.stop)
   const focus=work?.focus?.isConnected&&!work.focus.closest('[hidden],#appSidebar')?work.focus:msg||$('#find')
   focus?.focus({preventScroll:true})
-  if(picker)await picker()
 }
 function indexReport(report){
   const byId=new Map(),byThread=new Map(),byGroup=new Map()
@@ -160,7 +156,7 @@ async function paint({refresh=false,top=0,focus}={}){
   area.scrollTop=top
   if(focus)$(focus,area)?.focus({preventScroll:true})
 }
-async function destination(id,{top=0,picker=null}={}){
+async function destination(id,{top=0}={}){
   if(!Object.hasOwn(titles,id))return
   if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
   await go('save')
@@ -171,7 +167,6 @@ async function destination(id,{top=0,picker=null}={}){
   s.returnScreen=null
   s.screen=id
   s.screenTitle=id==='tools'?s.toolTitle||titles.tools:titles[id]
-  if(picker)s.pickerReturn=picker
   s.draftWarnings=null
   if(id!=='activity')s.activity.visible=null
   $('#appShell').classList.add('inOverview')
@@ -193,7 +188,7 @@ async function visit({link,id,receipt,choose=false}){
     await go('open',{id:link?.thread||id,link,keepReturn:true,receipt})
   }catch(e){s.returnScreen=previous;throw e}
   if(s.screen||s.f?.id!==(link?.thread||id))return
-  if(!receipt&&choose)await go('picker')
+  if(!receipt&&choose&&target()?.kind!=='contact')await go('picker')
 }
 const toolLabels={fleet:'Gestion des machines',settings:'Réglages du service',activity:'Détail des missions',
   actions:'Vérifications du service',incidents:'Suivi des incidents',energy:'Prévisions et marges'}

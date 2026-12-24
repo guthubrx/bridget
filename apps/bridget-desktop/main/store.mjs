@@ -4,7 +4,7 @@ import { basename, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { custody,installCustody,writable } from './custody.mjs'
 import { History,passageReader } from './history.mjs'
-import { fork,nameBranch,references } from './branches.mjs'
+import { fork,startConversation,nameBranch,references } from './branches.mjs'
 import { Waiting } from './waiting.mjs'
 
 export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
@@ -646,7 +646,7 @@ export class Store {
           (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a LEFT JOIN custody c ON c.agent=a.id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`),
       alerts:this.all('SELECT * FROM alerts ORDER BY time DESC LIMIT 80'),
       jobs:this.pendingJobs(),recent:this.recentDelegations(),
-      prefs:this.pref('prefs'),view:this.pref('view')
+      prefs:this.pref('prefs'),view:this.pref('view'),launch:Boolean(this.pref('launch',null))
     }
   }
   // Un sous-agent terminé reste lisible une journée sous son agent.
@@ -672,6 +672,7 @@ export class Store {
   }
   getThread(id){return this.must('threads',id)}
   fork(q){return fork(this,q)}
+  startConversation(q){return startConversation(this,q)}
   references(thread,refs){return references(this,thread,refs)}
   editThread(id,patch){
     const row=this.getThread(id)
@@ -684,8 +685,12 @@ export class Store {
     const f=this.getThread(id),a=this.must('agents',target)
     writable(this,target)
     requireThat(a.project===f.project,'Choisissez un agent du même projet.')
-    requireThat(typeof context==='string' && context.length<=12000,'Contexte trop long.')
-    const history=f.history.concat({target:f.target,options:f.options,handoff:f.handoff}).slice(-10)
+    // Sans extrait choisi, l'agent poursuit la conversation telle quelle.
+    requireThat(context===null&&target===f.target||typeof context==='string' && context.length<=12000,'Contexte trop long.')
+    // Changer de modèle garde l'agent : seul un changement d'agent peut être annulé.
+    const same=target===f.target
+    const history=same?f.history:f.history.concat({target:f.target,options:f.options,handoff:f.handoff}).slice(-10)
+    if(same&&options.model)this.setPref('lastChoice',{engine:options.engine,model:options.model,effort:options.effort||''})
     this.run('UPDATE threads SET target=?,options=?,handoff=?,history=? WHERE id=?',target,json(options),json(context),json(history),id)
     return this.getThread(id)
   }
@@ -790,7 +795,7 @@ export class Store {
       requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
       requireThat(!consume || (version===f.version && f.target===payload.target),'La saisie ou le destinataire a changé. Vérifiez le message.')
       requireThat(!(consume||held) || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
-      if(f.forkedFrom&&kind!=='delegate')nameBranch(this,thread,text)
+      if(kind!=='delegate')nameBranch(this,thread,text)
       // Deux fenêtres peuvent écrire au même instant. Sans changement explicite
       // de contexte, un seul travail à la fois pour le même agent.
       if((consume&&f.handoff==null||held)&&['local','mission'].includes(kind))requireThat(!this.one(`SELECT 1 FROM jobs WHERE thread=? AND kind IN ('local','mission')
@@ -801,7 +806,8 @@ export class Store {
       if(held)requireThat(this.run("DELETE FROM waiting WHERE id=? AND state='sending'",held).changes===1,'Ce message n’est plus en attente.')
       if(consume) {
         this.draft(thread,version,empty())
-        this.run("UPDATE threads SET handoff='null',options='{}' WHERE id=?",thread)
+        // Le modèle, l'effort et le compte choisis valent pour toute la conversation.
+        this.run("UPDATE threads SET handoff='null' WHERE id=?",thread)
       }
       if(!f.manual && f.title==='Nouvel échange') {
         const title=text.replace(/\p{Cc}+/gu,' ').trim().slice(0,86) || files[0]?.name

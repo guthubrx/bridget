@@ -3,7 +3,7 @@ import { realpath, readdir, stat, lstat, open, mkdir, writeFile, rm } from 'node
 import { basename, join, relative, resolve, sep, isAbsolute, extname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
 
@@ -83,8 +83,9 @@ export class Workspace {
       const previous=this.store.one('SELECT * FROM projects WHERE root=?',root)
       if(previous)return previous
       const p=this.store.project(root,common,importName)
-      // La messagerie Bridget est active par défaut sur un dossier synchronisé (en lecture seule, Kairn et Iris coupés).
-      return this.store.editProject(p.id,{collapsed:true,settings:{bridget:true,kairn:false,iris:false,readOnly:true}})
+      // Un dossier découvert reçoit les droits donnés à ce poste. Sans cet accord, il reste en lecture seule.
+      const settings={bridget:true,kairn:false,iris:false}
+      return this.store.editProject(p.id,{collapsed:true,settings:this.store.pref('launch',null)?settings:{...settings,readOnly:true}})
     })
   }
   async head(p){
@@ -227,7 +228,10 @@ export async function humanTerminal(p,decision,emit) {
   const id=randomUUID()
   const file=join(tmpdir(),'bridget-decision-'+id+'.json')
   let args
-  if(decision.kind==='rights'){
+  if(decision.kind==='access'){
+    requireThat(['full','off'].includes(decision.choice),'Accès inconnu.')
+    args=['desktop-access',decision.choice]
+  }else if(decision.kind==='rights'){
     requireThat(uuid(decision.address)&&decision.root===p.root,'Identité ou dossier du bureau inconnu.')
     requireThat(['read','edit','revoke'].includes(decision.choice)&&!(decision.choice==='edit'&&p.settings.readOnly),'Ce niveau de délégation est interdit dans ce projet.')
     args=['delegate-grant',decision.address,'--cwd',p.root,'--posture',decision.choice==='edit'?'development':'discovery']
@@ -245,7 +249,7 @@ export async function humanTerminal(p,decision,emit) {
   const prompt='printf "%s\\n" "Entrée pour confirmer, Échap pour annuler."\nread -rsk1 touche\n[[ "$touche" == $\'\\n\' || "$touche" == $\'\\r\' ]] || exit 125\nexec "$@"'
   try {
     const shell=pty().spawn('/bin/zsh',['-f','-c',prompt,'bridget-decision',program('bridget'),...args],
-      {cwd:p.root,cols:100,rows:18,env:environment()})
+      {cwd:p?.root||homedir(),cols:100,rows:18,env:environment()})
     shell.onData(data=>emit({type:'confirmation',id,data}))
     const end=Promise.withResolvers()
     shell.onExit(async({exitCode,signal})=>{

@@ -70,3 +70,5 @@ Réutiliser les mesures (318), les missions et les graphes (319), la répartitio
 - FR20. Nommer la cause de chaque refus de connexion, annoncer un compte déjà connecté et permettre de choisir la connexion à remplacer quand une adresse en a plusieurs sur une machine.
 
 - FR21. Déclarer une machine hors ligne seulement si elle ne répond pas à la vérification des connexions. Un relevé de quota manqué ne suffit pas. Distinguer un programme absent et retirer les durées que Codex ne publie plus.
+
+- FR22. Démarrer une conversation depuis l’application ou la page web, choisir le modèle, l’effort, le compte et les droits, puis lancer un agent avec l’accès complet après une seule confirmation humaine par poste.

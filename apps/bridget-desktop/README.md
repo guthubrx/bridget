@@ -14,7 +14,7 @@ Chaque agent a un poste qui conserve ses conversations et reçoit les modificati
 - **À traiter** regroupe les questions, les autorisations, les interventions signalées par le service et les brouillons pour lesquels un blocage de compte a été constaté. Vérifier le projet et la mission sur le reçu avant de décider. Les décisions réservées au propriétaire restent disponibles sur son Mac.
 - **Activité** regroupe une mission et ses étapes, y compris les tentatives précédentes connues. Ouvrir un reçu pour distinguer l'admission du résultat. Le journal complet reste accessible dans les outils du service. Depuis une machine, on peut retrouver ses missions ou sa consommation.
 - **Consommation** ouvre les jetons, le coût estimé et les limites. Choisir la période, filtrer puis sélectionner un point de la courbe au clavier ou à la souris. Ouvrir le travail qui l'explique. Le bouton de retour au-dessus de la conversation retrouve la sélection sans envoyer le brouillon. Une mesure sans lien reste dans le total. Selon les preuves du poste, on peut revenir au message, à la demande ou au fil. Un fil absent ou retiré ne donne aucun raccourci.
-- **Limites** montre les réserves du parc ou celles du projet connecté. En partant du sélecteur au bas de la conversation, le retour conserve les choix non appliqués. La prévision vaut pour le prochain envoi. Seul le reçu confirme les choix effectifs. Un changement de compte ne répète aucune demande.
+- **Limites** montre les réserves du parc ou celles du projet connecté. La prévision vaut pour le prochain envoi. Seul le reçu confirme les choix effectifs. Un changement de compte ne répète aucune demande.
 - **Paramètres** conserve les préférences du bureau. Les réglages du service, les outils de comparaison du routage et les demandes au support s'ouvrent à partir des vues concernées, dans la limite des droits de connexion.
 
 Les périodes de 24 heures, 7, 30 ou 90 jours sont glissantes. La courbe découpe les jours en UTC. Les jetons lus en cache, inscrits en cache, fournis hors cache et produits sont déjà inclus dans le total. Les prix proviennent du barème disponible au moment de la lecture. Une ligne sans prix reste visible et ne contribue pas au montant estimé. La facture de l'abonnement peut différer.
@@ -25,7 +25,7 @@ Dans **Consommation > Limites > Tout le parc**, chaque abonnement indique ses co
 
 ## Choisir une exécution
 
-Le bouton en bas à droite de la saisie ou ⌘⇧M ouvre le sélecteur. Laisser l’abonnement automatique pour que Bridget choisisse à l’admission. Le bureau affiche les fenêtres de quota connues et la date du relevé. Un quota inclus à zéro peut coexister avec des crédits. Le bureau n’accorde aucune dépense supplémentaire.
+Le bouton en bas à droite de la saisie ou ⌘⇧M ouvre le choix du modèle. Il montre le modèle le plus récent de chaque famille. **Afficher plus** montre les autres. Le curseur règle l’effort, selon les niveaux publiés pour ce modèle. Le compte reste automatique par défaut. Un choix s’applique aussitôt et vaut pour toute la conversation et ses branches. Un nouveau modèle reçoit les derniers échanges. Pour un agent de T3, le modèle se change dans T3.
 
 Si seuls les quotas sont indisponibles, les modèles restent consultables. Un quota absent ne vaut jamais zéro. La flèche d’actualisation du sélecteur relit les modèles et les abonnements sans envoyer le message ni modifier le brouillon. Une ancienne lecture en échec ne peut pas retirer le nouveau relevé. En cas de changement, le reçu distingue le choix demandé, les changements signalés et les informations que Bridget a effectivement confirmées.
 
@@ -33,16 +33,16 @@ Le bureau compte chaque abonnement une fois, même si plusieurs machines utilise
 
 Le tableau des comptes indique ce qui reste dans chaque période connue. Survoler un pourcentage pour retrouver la date du relevé et le renouvellement annoncé. Un compte épuisé ne se sélectionne pas manuellement. Sans contrainte stricte, Bridget peut rechercher un autre compte compatible. Imposer une machine ou cocher **Imposer ce modèle** demande une justification et empêche cette bascule. **Attendre le renouvellement du quota** demande une reprise à la recharge si le service la permet. Le bureau ne relance jamais une seconde mission pour contourner un quota.
 
-Les valeurs générales d’**Exécution** s’appliquent aux projets qui en héritent. Les réglages du projet puis de la fiche ont priorité. Un choix au-dessus de la saisie s’applique au prochain envoi. Un changement de destinataire persiste dans le fil jusqu’au retour ou au prochain changement. Les restrictions du projet restent applicables.
+Les valeurs générales d’**Exécution** s’appliquent aux projets qui en héritent. Les réglages du projet puis de la fiche ont priorité. Une conversation neuve reprend le dernier modèle choisi et les droits de son projet.
 
 - **Profil géré par Bridget**. Le mandat accompagne la demande. Un profil permanent permet de continuer une mission encore disponible. La conservation du profil dans le bureau n’assure pas une session distante permanente.
-- **Agent rattaché**. Le message rejoint une présence du répertoire. Pour changer de machine ou de moteur, préparer la suite avec un profil géré. Les travaux déjà lancés restent auprès de leur propriétaire.
+- **Agent rattaché**. Le message rejoint une présence du répertoire. Son modèle et ses droits restent ceux de sa session.
 - **Profil local**. Le modèle sélectionné reçoit les messages de ce profil et les pièces explicitement jointes. Aucun outil du Mac n’est donné au modèle.
-- **Lecture** demande un examen. **Modification** demande un travail de développement dans le périmètre autorisé. Un dossier Git isolé peut être choisi. Les droits du service et les confirmations restent applicables. Le sélecteur ne propose pas de niveau d’accès qu’il ne pourrait pas appliquer.
+- **Lecture seule** lit et répond. **Accès complet** modifie et lance des commandes. Les règles du projet et du service restent applicables.
 
-Les droits de déléguer se consultent dans **Répertoire Bridget** ou **Paramètres > Projet et liaisons > Autorisations du bureau**. Vérifier le dossier et la portée. Pour demander un changement ou un retrait, lire la confirmation séparée de Bridget. Entrée confirme et Échap annule. Le dernier accord enregistré sur ce Mac et les capacités que le service annonce actuellement sont présentés séparément. La restriction de lecture du projet reste prioritaire.
+**Accès complet**. Avant de lancer un premier agent, confirmer une fois au clavier l’accès complet de ce poste. L’accord vaut pour tous ses projets, présents et à venir. Les agents modifient alors les fichiers, lancent des commandes et utilisent le réseau sans demander. Ils travaillent dans le dossier du projet. L’accord se donne et se retire dans l’application, ou avec `bridget desktop-access full` et `bridget desktop-access off`. La page web peut ensuite lancer des agents, mais pas donner cet accord. La restriction de lecture d’un projet reste prioritaire.
 
-La passation présente l’extrait modifiable et les pièces prévues. Si l’extrait est décoché, le bureau ne transmet pas les anciens messages, même quand seul le moteur change. Un agent rattaché peut déjà avoir son propre historique. Confirmer la passation n’envoie rien. Le prochain envoi reste à votre initiative. Les fichiers non joints et le terminal restent sur leur poste. Le retour ne relance aucun ancien message. Le canal de message distant reçoit du texte. Les images nécessitent un modèle local acceptant les images.
+**Transmettre à un autre agent** se trouve dans le menu du titre de la conversation. L’agent choisi reçoit les derniers échanges, que vous pouvez relire et modifier. Rien ne part avant votre prochain message. **Annuler** revient à l’agent de départ. Les fichiers non joints et le terminal restent sur leur poste. Les images nécessitent un modèle local acceptant les images.
 
 ## Suivi et reprise
 
@@ -86,7 +86,7 @@ Les messages récupérés restent consultables après déconnexion de la source.
 
 ## Utiliser plusieurs postes
 
-Le sélecteur au-dessus des agents ouvre le bureau d’un autre poste. Le poste indiqué reçoit les modifications. Le choix **Machine** près de la saisie concerne uniquement la prochaine mission. Il ne déplace aucun historique. Le terminal, les droits et le choix de nouveaux dossiers sont réservés au poste local. En déplacement, il reste possible d’écrire, de joindre un fichier, d’ouvrir les résultats et de donner une consigne dans les limites du poste propriétaire.
+Le sélecteur au-dessus des agents ouvre le bureau d’un autre poste. Le poste indiqué reçoit les modifications. Le terminal, les droits et le choix de nouveaux dossiers sont réservés au poste local. En déplacement, il reste possible d’écrire, de joindre un fichier, d’ouvrir les résultats et de donner une consigne dans les limites du poste propriétaire.
 
 Dans **Paramètres > Appareils**, choisir l’adresse privée à utiliser et demander **Afficher un code**. Ouvrir cette adresse dans le navigateur, s’identifier si demandé, saisir le nom de l’appareil et le code à neuf chiffres. Un code fonctionne une seule fois pendant cinq minutes. Un nouveau code remplace le précédent pour cette adresse. Le navigateur est associé au plus trente jours. On peut le révoquer dans cette liste ou se déconnecter dans **Cet appareil**. Garder les codes pour soi.
 

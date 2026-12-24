@@ -3,7 +3,7 @@ import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,
 import { browser,remote,stations } from './client.mjs'
 import { fit } from './layout.mjs'
 import { displayMachine } from './subscriptions.mjs'
-import { engineName,effortName,provider,modelLabel,prepareQuota } from './picker.mjs'
+import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepareQuota } from './picker.mjs'
 import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.mjs'
 import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 import { heldList,refChips } from './branches.mjs'
@@ -48,22 +48,30 @@ function size(){
 function label(compact=false){
   const f=s.f,a=target(),opts=runtime()
   if(a.kind==='local')return [a.id===f.agent?'':a.name,opts.localModel||'Choisir un modèle local'].filter(Boolean).join(' · ')
-  if(a.kind==='contact')return a.id===f.agent?'Changer d’agent':a.name
-  if(compact&&opts.model)
-    return [modelLabel(opts.model),effortName(opts.effort)].filter(Boolean).join(' · ')
+  if(a.kind==='contact')return a.name
+  if(compact||a.id===f.agent){
+    const now=modelChoice(opts)
+    return opts.model?[modelLabel(now.name),effortName(now.effort)].filter(Boolean).join(' · '):opts.engine?engineName(opts.engine):'Choisir un modèle'
+  }
   return [a.id===f.agent?'':a.name,opts.engine?engineName(opts.engine):'',opts.model&&modelLabel(opts.model),effortName(opts.effort),
     opts.machine&&displayMachine(opts.machine),opts.access==='edit'?'Modification':'',!opts.engine&&!opts.model?'Automatique':''].filter(Boolean).join(' · ')
 }
+// Un agent rattaché garde le modèle de sa propre session.
+function fixedRoute(a){
+  const where=a.id===s.f.agent&&s.f.origin?'T3':'sa session'
+  return '<span class="routeFixed" data-tip="Le modèle et le compte de cet agent se changent dans '+(where==='T3'?'T3':'sa propre session')+'.">'+
+    (a.id===s.f.agent?'':esc(a.name)+' · ')+'Modèle géré par '+where+'</span>'
+}
 function route(){
   const a=target()
+  if(a.kind==='contact')return fixedRoute(a)
   const opts=runtime()
-  const help=a.kind==='local'?'Choisir le modèle installé ou passer la suite à un autre agent.':
-    a.kind==='contact'?'Cet agent utilise sa session. Choisir un autre destinataire ou transmettre le contexte à un profil géré par Bridget.':
-    'Choisir le moteur, le modèle, l’effort, la machine, l’abonnement et les autorisations du prochain envoi. Un choix automatique revient à Bridget.'
+  const help=a.kind==='local'?'Choisir un modèle installé sur ce poste.':
+    'Choisir le modèle, l’effort, le compte et les droits de cette conversation.'
   const full=label(),short=label(true)
   const name=short===full?'<span>'+esc(full)+'</span>':'<span class="routeFull">'+esc(full)+'</span><span class="routeShort">'+esc(short)+'</span>'
-  return '<button class="bt route" type="button" aria-haspopup="true" data-act="picker" data-popup="true" data-tip="'+esc(a.kind==='auto'?full+'\n'+help:help)+'" aria-label="Choisir le destinataire et le modèle">'+
-    provider(a.kind==='local'?'ollama':a.kind==='contact'?'contact':opts.engine,16)+name+
+  return '<button class="bt route" type="button" aria-haspopup="true" data-act="picker" data-popup="true" data-tip="'+esc(a.kind==='auto'?full+'\n'+help:help)+'" aria-label="Choisir le modèle. '+esc(full)+'">'+
+    provider(a.kind==='local'?'ollama':opts.engine,16)+name+
     (a.kind==='auto'?'<span class="routeQuota" hidden></span>':'')+icon('ChevronDown',13)+'</button>'
 }
 function attachment(f){
@@ -115,11 +123,12 @@ export function controls(){
   hydrateImageThumbs(att,f.project)
   $('.composerRefs').innerHTML=refChips(editor.refs,true)
   paintHeld()
-  const change=f.handoff!=null||f.target!==f.agent||Object.keys(f.options).length>0
-  $('.handoff').innerHTML=change?'<div class="line wrap">'+button('reviewHandoff','ArrowRightLeft',f.handoff?'Contexte à transmettre':'Prochain envoi',
-    'Revoir le destinataire, les réglages et le texte partagé avant de transmettre.','small',f.id)+
-    (f.history.length?button('backTarget','Undo2','Revenir','Rétablir les choix précédents sans envoyer ni annuler un travail.','small'):'')+'</div>':''
+  const change=f.handoff!=null||f.target!==f.agent
+  $('.handoff').innerHTML=change?'<div class="line wrap">'+button('reviewHandoff','ArrowRightLeft','La suite va à '+target().name,
+    'Revoir l’agent choisi et le texte qui lui sera transmis.','small',f.id)+
+    (f.history.length?button('backTarget','Undo2','Annuler','Revenir à l’agent de cette conversation. Rien n’est envoyé.','small'):'')+'</div>':''
   const disconnected=target().kind!=='local'&&!enabled('bridget')
+  const unlaunched=!disconnected&&target().kind==='auto'&&!s.launch
   const owner=agent(s.f.agent)
   const peer=stations?.stations.find(p=>p.id===owner?.peer)
   const moved=owner?.custody==='retired'
@@ -129,7 +138,8 @@ export function controls(){
       (!browser?button('transfer','ArrowRightLeft','Voir le transfert','Vérifier le poste responsable et reprendre la même passation.','small outlined',owner.id):
         moved&&peer?button('follow','ArrowRight','Ouvrir','Retrouver le fil sur son nouveau poste.','small outlined',owner.id):'')+'</div>':
     disconnected&&remote()?'<span>Envoi à cet agent désactivé dans les réglages du projet.</span>':
-    disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Projet et liaisons pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):''
+    disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Projet et liaisons pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):
+    unlaunched?'<span>Bridget Desktop n’a pas encore le droit de lancer des agents.</span>'+launchNote():''
   updateButtons()
   fit()
 }
@@ -443,7 +453,7 @@ async function openVoiceMenu(_id,el){
 export function startComposer(){
   window.addEventListener('resize',size)
   register({
-    save,send,delegate,resolveDraft,toggleAutoSpeak,voiceMenu:openVoiceMenu,
+    save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceMenu:openVoiceMenu,
     async attach(){
       if(!editor)throw Error('Ouvrez une conversation pour joindre une pièce.')
       const ed=editor,files=await api.openFiles({id:s.p.id})

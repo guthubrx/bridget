@@ -58,7 +58,9 @@ export function fork(store,{thread,message,side=false,quote}) {
   writable(store,owner.id)
   return store.transaction(()=>{
     const contact=owner.kind==='contact'
-    const options=contact?{}:{...owner.options}
+    // La branche garde le modèle et les droits de sa conversation d'origine.
+    // Un fil de T3 n'en a pas ici : elle reprend alors ceux du projet.
+    const options=contact?{}:{...owner.options,...from.options}
     if(side)options.access='read'
     const agent=store.agent(owner.project,{name:freeName(store,owner.project,owner.name.slice(0,150)+(side?' · question annexe':' · bifurcation')),
       kind:contact?'auto':owner.kind,groupId:owner.groupId,mandate:owner.mandate,options,lifetime:'persistent'})
@@ -86,7 +88,24 @@ export function fork(store,{thread,message,side=false,quote}) {
   })
 }
 
-// Une branche prend le nom de sa première demande, sauf si elle a été renommée.
+// Une conversation neuve démarre avec le dernier modèle choisi et les droits du projet.
+export function startConversation(store,{project,label}) {
+  const p=store.must('projects',project)
+  return store.transaction(()=>{
+    const a=store.agent(p.id,{name:freeName(store,p.id,'Nouvelle conversation'),kind:'auto',lifetime:'persistent',options:{}})
+    store.run("UPDATE agents SET relation='new' WHERE id=?",a.id)
+    // Rester visible : dans le dossier courant, sinon en tête de la colonne.
+    if(label&&store.one('SELECT 1 FROM labels WHERE id=?',label))store.setAgentLabels({agents:[a.id],add:[label],manual:true})
+    else store.run('UPDATE agents SET root_order=(SELECT COALESCE(MIN(root_order),10)-10 FROM agents) WHERE id=?',a.id)
+    const f=store.newThread(a.id)
+    const last=store.pref('lastChoice',null)
+    if(last?.model)store.run('UPDATE threads SET options=? WHERE id=?',json(last),f.id)
+    return store.getThread(f.id)
+  })
+}
+
+// Une branche ou une conversation neuve prend le nom de sa première demande,
+// sauf si elle a été renommée.
 export function nameBranch(store,thread,text) {
   const f=store.getThread(thread),a=store.must('agents',f.agent)
   const title=oneLine(text).replace(/\p{Cc}/gu,'')

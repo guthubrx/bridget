@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { hostname } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { Bridge, bridgeProblem, childLinks, catalogue, projectAgents, publicEvents, missionArgs, taskProgress, respondArgs } from '../main/bridge.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
-import { subscriptionSummary,connectionOptions,suggestion } from '../renderer/subscriptions.mjs'
+import { subscriptionSummary,suggestion } from '../renderer/subscriptions.mjs'
 
 const now=Math.floor(Date.now()/1000)
 const row={machine_id:'serveur',engine:'codex',connection_id:'compte',model:'m',supported_efforts:['medium','high']}
@@ -36,11 +37,7 @@ test('un abonnement partagé reste une réserve, avec une connexion choisissable
   assert.equal(accounts[0].windows.length,1)
   assert.deepEqual(accounts[0].windows.map(w=>w.percent),[64])
   assert.equal(subscriptionSummary(all.filter(r=>r.machine==='bureau'))[0].connections.length,1)
-  const choices=connectionOptions(all)
-  assert.equal(new Set(choices.map(c=>c[1])).size,4)
-  assert.ok(choices.some(([id,name])=>id===ids[2]&&name.includes('Ce Mac')))
-  for(const [id,,unavailable] of choices){
-    assert.equal(unavailable,false)
+  for(const id of ids){
     const args=missionArgs(base,{account:id},all)
     assert.equal(args.connection_id,id)
     assert.equal(args.machine_id,undefined)
@@ -54,7 +51,6 @@ test('ni un même nom ni une attribution ambiguë ne prouvent un abonnement comm
   const subscriptions=options.map(o=>({...usage.subscriptions[0],machines:[o.machine_id],connection_ids:[o.connection_id],account_label:'Équipe'}))
   const a=catalogue({options},{subscriptions})
   assert.equal(subscriptionSummary(a).length,2)
-  assert.equal(new Set(connectionOptions(a).map(c=>c[1])).size,2)
   const b=catalogue({options},{subscriptions:[...subscriptions,subscriptions[0]]})
   assert.equal(subscriptionSummary(b).length,2)
   assert.ok(!b[0].quotaGroup)
@@ -834,7 +830,7 @@ test('un dossier accordé seul ne vaut pas autorisation du moteur et le brouillo
   }
   const act=new Actions({store:s,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
   const ask=()=>act.send({text:'Conserver',thread:f.id,version:1,target:f.target,key:randomUUID()})
-  await assert.rejects(ask(),/autorisation/i)
+  await assert.rejects(ask(),/accès complet une seule fois/i)
   scope='root'
   await assert.rejects(ask(),/dossier/i)
   assert.equal(s.getThread(f.id).draft.text,'Conserver')
@@ -846,6 +842,37 @@ test('un dossier accordé seul ne vaut pas autorisation du moteur et le brouillo
   await assert.rejects(b.authorize(p,{access:'edit'}),/lecture seule/)
   await ask()
   assert.deepEqual(receipts,['bridget_auto_delegate'])
+})
+
+test('avec l’accès complet, l’agent travaille dans le dossier du projet, sur ce poste',async t=>{
+  const here=hostname().split('.')[0]
+  const rows=[here,'serveur'].map(machine_id=>({...row,machine_id,connection_id:'compte-'+machine_id}))
+  const all=catalogue({options:rows},{})
+  assert.deepEqual(all.map(r=>r.here),[true,false])
+  const args=missionArgs(base,{access:'edit',model:'m',effort:'high'},all)
+  assert.equal(args.posture,'development')
+  assert.deepEqual(args.workspace,{strategy:'shared'})
+  assert.equal(args.machine_id,here)
+  assert.deepEqual([args.pin.machine_id,args.pin.model,args.pin.strict],[here,'m',true])
+  assert.ok(args.pin.reason.length>=12)
+  // Lecture seule : Bridget garde le choix du poste.
+  assert.equal(missionArgs(base,{model:'m'},all).machine_id,undefined)
+  // Modèle absent d'ici : un dossier isolé sur un autre poste.
+  const away=missionArgs(base,{access:'edit',model:'m'},all.slice(1))
+  assert.deepEqual([away.machine_id,away.workspace.strategy],[undefined,'worktree'])
+  assert.equal(missionArgs(base,{access:'edit',model:'m',workspace:'worktree'},all).workspace.strategy,'worktree')
+  const s=new Store(':memory:'),p=s.project('/projet'),b=new Bridge({store:s,emit:()=>{}}),seen=[]
+  t.after(()=>s.close())
+  s.editProject(p.id,{settings:{bridget:true}})
+  b.onAccess=v=>seen.push(v)
+  let answer={cwd_scope:'project',cwd_root:'/ailleurs',operator_grant:'full',providers:[]}
+  b.call=async()=>answer
+  await b.authorize(p,{access:'edit'})
+  answer={...answer,operator_grant:'none'}
+  await assert.rejects(b.authorize(p,{access:'edit'}))
+  answer={cwd_scope:'same_project',providers:[]}
+  await assert.rejects(b.authorize(p,{access:'edit'}))
+  assert.deepEqual(seen,[true,false],'une lecture incomplète ne retire pas l’accord connu')
 })
 
 test('un compte pressenti requiert la recommandation du bon groupe avec connexion, machine et relevé valides',()=>{

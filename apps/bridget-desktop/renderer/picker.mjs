@@ -1,13 +1,11 @@
-import { $,all,state as s,api,esc,icon,button,defaults,enabled,runtime,agent,target,go,register,toast,clamp,fold,unique,
-  waiting,popup,dismiss,stamp,options,select,input,check,area,note,errorHtml,formDialog,fail,hideHint,webVisibility } from './ui.mjs'
-import { remote,stations,current as station } from './client.mjs'
-import { accountName,connectionOptions,displayMachine,subscriptionSummary,activeRows,suggestion } from './subscriptions.mjs'
+import { $,all,state as s,api,esc,icon,button,defaults,enabled,runtime,target,go,register,toast,clamp,fold,unique,
+  waiting,popup,dismiss,stamp,options,check,area,note,errorHtml,formDialog,fail,hideHint,webVisibility } from './ui.mjs'
+import { remote,current as station } from './client.mjs'
+import { accountName,displayMachine,subscriptionSummary,suggestion } from './subscriptions.mjs'
 
 const engines={codex:'Codex',claude:'Claude',cursor:'Cursor',antigravity:'Antigravity',ollama:'Ollama',glm:'GLM',gemini:'Gemini'}
 const efforts={low:'Faible',medium:'Moyen',high:'Élevé',xhigh:'Très élevé',max:'Maximal',ultra:'Ultra',persistent:'Persistant'}
-const services={standard:'Standard',priority:'Prioritaire',fast:'Rapide',flex:'Flexible'}
 const marks={codex:'openai',claude:'claude-color',cursor:'cursor',antigravity:'antigravity-color',ollama:'ollama',gemini:'gemini-color'}
-const access=[['read','Lecture'],['edit','Modification']]
 const axes=['engine','model','effort','machine','account','service']
 const keys=[...axes,'access','workspace','resume','reason','localModel']
 const choice=(set,id)=>Object.hasOwn(set,id)?set[id]:id
@@ -21,9 +19,6 @@ function deltas(o,base){
     if((o[key]??'')!==(base[key]??''))out[key]=o[key]??(key==='resume'?false:'')
   }
   return out
-}
-function automatic(o){
-  return {...o,engine:'',model:'',account:'',machine:'',effort:'',service:'',reason:''}
 }
 export function allowance(row,allWindows=true){
   if(!row)return ''
@@ -41,21 +36,6 @@ export function allowance(row,allWindows=true){
   }).join('')+'<small>'+esc([row.stale?'Ancien relevé':'Restant',stampText].filter(Boolean).join(' · '))+'</small>'+
       (row.empty&&row.hasCredits?note('Quota inclus épuisé. Des crédits sont signalés. Leur utilisation dépend des règles de Bridget.'):'')+'</div>'
 }
-function machineSelect(rows,o){
-  const candidates=activeRows(rows,o,['machine','account'])
-  const machines=unique([...candidates.map(r=>r.machine),o.machine])
-  return select('machine','Machine',[['','Automatique'],...machines.map(m=>{
-    const any=candidates.some(r=>r.machine===m&&!r.disabled)
-    return [m,displayMachine(m)+(any?'':' · indisponible'),!any]
-  })],o.machine,'data-tip="Choisir la machine de la prochaine mission. Vos fichiers et le terminal restent sur le poste du fil."')
-}
-function accountSelect(rows,o){
-  const candidates=activeRows(rows,o,['account'])
-  const choices=connectionOptions(candidates,o.account)
-  return select('account','Abonnement',[['','Automatique'],...choices],o.account,
-    'data-tip="En automatique, Bridget choisit une connexion disponible. Un choix dans la liste demande cette connexion. Les connexions du même abonnement partagent le quota indiqué."')
-}
-
 export function connections(r){
   if(r.connections.length<2)return ''
   const machines=unique(r.connections.map(c=>c.machine))
@@ -66,59 +46,9 @@ export function connections(r){
       (c.disabled?' · indisponible':c.fresh?'':' · à vérifier')+'</div>').join('')+'</details>'
 }
 
-function limits(rows,o){
-  const readable=subscriptionSummary(activeRows(rows,o).filter(r=>!r.disabled))
-  if(!readable.length)return ''
-  const showEngine=unique(readable.map(r=>r.engine)).length>1
-  const who=r=>(showEngine?engineName(r.engine)+' · ':'')+accountName(r)+(r.connections.length>1?'':' · '+displayMachine(r.machine))
-  if(readable.length===1){
-    const r=readable[0]
-    return '<div class="quotaRow">'+(o.account?'':'<b>'+esc(accountName(r))+'</b>')+connections(r)+allowance(r)+'</div>'
-  }
-  const known=readable.filter(r=>r.quotaGroup).length
-  const missing=readable.length-known
-  const empty=readable.filter(r=>r.exhausted).length
-  const label=[known?known+' abonnement'+(known>1?'s':''):'',
-    missing?missing+' connexion'+(missing>1?'s':'')+(readable.some(r=>r.usageUnavailable)?' · quotas indisponibles':' sans relevé'):'',
-    empty?empty+(empty===1?' quota épuisé':' quotas épuisés'):''].filter(Boolean).join(' · ')
-  const headers=unique(readable.flatMap(r=>r.windows.map(w=>w.label)))
-  const comparable=headers.length>0&&headers.length<=2&&readable.every(r=>r.connections.length===1&&!r.hasCredits&&!r.stale&&r.windows.length===headers.length&&
-    r.windows.every(w=>!w.blocked&&Number.isFinite(w.percent)))
-  const table=comparable?'<table class="balances"><thead><tr><th>Restant</th>'+headers.map(t=>
-    '<th>'+esc(t.replace(/(\d)([hj])\b/g,'$1 $2'))+'</th>').join('')+'</tr></thead><tbody>'+readable.map(r=>{
-      const name=who(r)
-      return '<tr><th scope="row" data-tip="'+esc(name)+'">'+esc(name)+'</th>'+headers.map(t=>{
-        const w=r.windows.find(w=>w.label===t)
-        if(!w)return '<td>Inconnu</td>'
-        const info='Relevé de Bridget du '+stamp(r.observed*1000)+(w.resets?'. Renouvellement prévu le '+stamp(w.resets*1000):'')+'.'
-        return '<td data-tip="'+esc(info)+'" class="'+(w.percent<=10?'warnValue':'')+'">'+
-          esc(clamp(w.percent,0,100).toLocaleString('fr-FR',{maximumFractionDigits:1}))+' %</td>'
-      }).join('')+'</tr>'
-    }).join('')+'</tbody></table>':readable.map(r=>
-      '<div class="quotaRow"><b>'+esc(who(r))+'</b>'+connections(r)+allowance(r)+'</div>').join('')
-  return '<details class="quotaMore"><summary data-tip="Comparer les relevés des abonnements compatibles. Le reçu indiquera les changements signalés par Bridget.">'+label+'</summary>'+table+'</details>'
-}
-function permitted(p,opts){
-  const restricted=p?.settings.readOnly
-  const guarded=restricted?access.slice(0,1):access
-  return select('access','Autorisation',guarded,restricted?'read':opts.access||'read','data-tip="Lecture pour examiner. Modification pour demander un travail qui écrit. Les règles de la machine et de Bridget continuent de s’appliquer."')+
-    select('workspace','Dossier',[['','Automatique'],['shared','Dossier du projet'],['worktree','Isolé avec Git']],opts.workspace,
-      'data-tip="En automatique, une mission de modification dans un dépôt Git utilise un dossier de travail isolé. Le terminal de ce bureau reste dans le dossier du projet."')
-}
-function extra(rows,o,p,strict){
-  const serviceValues=unique(activeRows(rows,o,['service']).flatMap(r=>r.services))
-  const service=serviceValues.length?select('service','Service',[['','Automatique'],...serviceValues.map(t=>[t,choice(services,t)])],o.service):''
-  return '<div class="pairFields">'+machineSelect(rows,o)+accountSelect(rows,o)+'</div>'+limits(rows,o)+
-    '<div class="pairFields">'+permitted(p,o)+service+'</div>'+
-    (o.model&&!o.machine?check('strict','Imposer ce modèle',strict,'Sans cette contrainte, Bridget peut chercher un autre compte compatible si le quota est épuisé.'):'')+
-    (o.machine||strict?input('reason',o.machine?'Pourquoi cette machine ?':'Pourquoi ce modèle ?',o.reason,
-      'maxlength="240" minlength="12" placeholder="12 caractères minimum" required')+
-      note('Ce choix strict empêche la bascule automatique en cas de quota épuisé.'):'')+
-    check('resume','Attendre le renouvellement du quota',o.resume,'Si la réserve est épuisée, demander à Bridget de reprendre à la recharge quand c’est possible. Sans cette option, Bridget applique la règle du projet.')
-}
 function anchorPicker(root,trigger,central){
   const r=trigger.getBoundingClientRect()
-  const w=Math.min(central?760:790,innerWidth-24)
+  const w=Math.min(430,innerWidth-24)
   root.style.width=w+'px'
   root.style.left=clamp(central?(innerWidth-w)/2:r.right-w,12,innerWidth-w-12)+'px'
   const top=central?innerHeight-30:r.top-10
@@ -132,386 +62,267 @@ function anchorPicker(root,trigger,central){
 }
 function selectButton(action,value,body,on,tip,disabled=false,cls=''){
   return '<button type="button" class="pickRow '+cls+(on?' selected':'')+'" data-pick="'+action+'" data-value="'+esc(value)+'" aria-pressed="'+on+
-    '" aria-label="'+esc(tip.split('.')[0])+'" data-tip="'+esc(tip)+'" '+(disabled?'disabled':'')+'>'+body+(on&&action!=='engine'?icon('Check',15):'')+'</button>'
+    '" aria-label="'+esc(tip.split('.')[0])+'"'+(['model','more','localModel'].includes(action)?'':' data-tip="'+esc(tip)+'"')+' '+(disabled?'disabled':'')+'>'+body+(on&&action!=='engine'?icon('Check',15):'')+'</button>'
 }
 export function modelLabel(name){
-  return String(name).replace(/^(gpt|glm)-/i,m=>m.toUpperCase()).replace(/(^|-)([a-z])/g,m=>m.toUpperCase())
+  const words=String(name).replace(/-(\d+)-(\d+)(?=-|$)/,'-$1.$2').split('-')
+  const label=words.map(w=>/^(gpt|glm)$/i.test(w)?w.toUpperCase():w.replace(/^[a-z]/,c=>c.toUpperCase())).join(' ')
+  return label.replace(/^(GPT|GLM) (?=\d)/,'$1-')
 }
-function modelList(rows,o,query,pinned){
-  const seen=new Set()
-  const entries=[]
-  const usable=activeRows(rows,{...o,engine:''},['model','effort','service','machine','account'])
-  const keysInUse=new Set(usable.filter(r=>!r.disabled).map(r=>r.engine+'/'+r.model))
+// Antigravity publie un modèle par niveau d'effort. Les réunir sous un seul nom.
+const graded=/-(low|medium|high|xhigh|max)$/
+export function modelChoice(o){
+  const level=!o.effort&&String(o.model||'').match(graded)?.[1]
+  return level?{name:o.model.replace(graded,''),effort:level}:{name:o.model||'',effort:o.effort||''}
+}
+const foreign={antigravity:/^(claude|gpt)/,claude:/^glm/}
+// Un modèle est récent quand sa famille n'a pas de version plus récente.
+export function modelFamilies(rows,engine){
+  const found=new Map()
   for(const r of rows){
-    const key=r.engine+'/'+r.model
-    if(seen.has(key)||(o.engine&&r.engine!==o.engine)||(pinned&&!(s.prefs.savedModels||[]).includes(key))||
-       !fold(r.model+' '+r.engine).includes(fold(query)))continue
-    seen.add(key)
-    const model=modelLabel(r.model)
-    const favorite=(s.prefs.savedModels||[]).includes(key)
-    const unavailable=!keysInUse.has(key)
-    entries.push('<div class="modelOption">'+
-      selectButton('model',JSON.stringify([r.engine,r.model]),provider(r.engine)+'<span>'+esc(model)+'</span>',o.model===r.model&&o.engine===r.engine,
-        model+'. '+engineName(r.engine)+(unavailable?' indisponible.':' · Choisir ce modèle.'),unavailable)+
-      selectButton('favorite',key,icon('Star',14),favorite,(favorite?'Retirer des favoris':'Ajouter aux favoris')+'. '+model,false,'star')+'</div>')
+    if(r.engine!==engine)continue
+    const level=!r.efforts.length&&r.model.match(graded)?.[1]
+    const name=level?r.model.replace(graded,''):r.model
+    if(!found.has(name))found.set(name,{engine,name,levels:new Map(),rows:[]})
+    const m=found.get(name)
+    m.rows.push(r)
+    for(const k of level?[level]:r.efforts)m.levels.set(k,level?r.model:name)
   }
-  return (!pinned&&!query?selectButton('auto','',icon('Shuffle')+'<span>Modèle automatique</span>',!o.model,'Laisser Bridget choisir le modèle compatible avec vos réglages.'):'')+
-    entries.join('')+(!entries.length&&(pinned||query)?note('Aucun modèle correspondant.'):'')
+  const list=[...found.values()].map(m=>{
+    const version=m.name.match(/\d+(?:[.-]\d+)*/)?.[0]
+    return {...m,label:modelLabel(m.name),family:m.name.replace(/-?\d+(?:[.-]\d+)*/,''),
+      version:version?version.split(/[.-]/).map(Number):null,
+      state:m.rows.every(r=>r.disabled)?'Indisponible':m.rows.every(r=>r.disabled||r.exhausted)?'Quota épuisé':''}
+  })
+  const newer=(a,b)=>{for(let i=0;i<Math.max(a.length,b.length);i++){const d=(a[i]||0)-(b[i]||0);if(d)return d>0}return false}
+  const versioned=list.some(m=>m.version)
+  for(const m of list)m.recent=!foreign[engine]?.test(m.name)&&(m.version?!list.some(n=>n.version&&n.family===m.family&&newer(n.version,m.version)):!versioned)
+  return list.sort((a,b)=>b.recent-a.recent||(a.version&&b.version&&newer(a.version,b.version)?-1:a.version&&b.version&&newer(b.version,a.version)?1:0)||a.label.localeCompare(b.label,'fr'))
 }
-function agentLine(chosen){
-  const items=s.agents.filter(a=>a.project===s.p.id&&(!a.custody||a.custody==='active'))
-  return items.length>1?'<label class="inlineSelect">'+icon('UserRound',15)+'<select name="target" aria-label="Destinataire" data-tip="Changer de destinataire dans ce fil. Vous pourrez choisir le contexte avant le prochain envoi.">'+
-    options(items.map(a=>[a.id,a.id===chosen.id&&a.id===s.f.target?'Changer d’agent':a.name]),chosen.id)+'</select></label>':
-    button('newAgent','UserRoundPlus','Ajouter un agent','Créer ou rattacher un autre agent pour ce projet.','small',s.p.id)
+function choose(m,effort,o){
+  const levels=[...m.levels.keys()]
+  const wanted=levels.includes(effort)?effort:levels.includes('high')?'high':levels.at(-1)||''
+  const model=m.levels.get(wanted)||m.name
+  return {...o,engine:m.engine,model,effort:model===m.name?wanted:'',service:'',machine:'',reason:''}
 }
-
-function localOptions(models,o){
-  return '<div class="localList">'+(models.length?models.map(name=>selectButton('localModel',name,provider('ollama')+'<span>'+esc(name)+'</span>',
-    o.localModel===name,name+'. Utiliser ce modèle installé sur le poste du fil.')).join(''):note('Aucun modèle conversationnel installé dans Ollama.'))+'</div>'
+const rights={read:['Lecture seule','Eye','Lit les fichiers et répond. Ne modifie rien.'],
+  edit:['Accès complet','ShieldOff','Modifie les fichiers, lance les commandes et utilise le réseau sans demander.']}
+export const accessName=id=>rights[id==='edit'?'edit':'read'][0]
+function slider(levels,effort){
+  if(!levels.length)return ''
+  const at=Math.max(0,levels.indexOf(effort)),last=levels.length-1
+  return '<div class="effortSlide"><div class="line"><span>Effort</span><b>'+esc(effortName(levels[at]))+'</b></div><div class="track"><i class="fill"></i>'+
+    levels.map((k,n)=>'<i class="tick'+(n<=at?' on':'')+'"></i>').join('')+
+    '<input type="range" name="effort" min="0" max="'+last+'" step="1" value="'+at+'" '+(last?'':'disabled ')+'aria-label="Effort" aria-valuetext="'+esc(effortName(levels[at]))+'"></div>'+
+    '<div class="line ends"><small>Plus rapide</small><small>Réfléchit plus</small></div></div>'
 }
-
-async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=false,saved}){
+function place(root){
+  const range=$('[name=effort]',root)
+  if(!range)return
+  const last=Number(range.max)||1,at=Number(range.value)
+  $('.track .fill',root).style.width=at/last*100+'%'
+  all('.track .tick',root).forEach((el,n)=>{el.style.left=n/last*100+'%';el.classList.toggle('on',n<=at)})
+}
+function accounts(rows,selected){
+  // Les connexions du même abonnement partagent un seul quota.
+  const list=subscriptionSummary(rows.filter(r=>!r.disabled)).map(r=>{
+    const left=r.windows.filter(w=>Number.isFinite(w.percent)&&!w.blocked).map(w=>w.percent)
+    return [r.account,accountName(r)+(r.exhausted?' · quota épuisé':r.stale||!left.length?'':' · '+Math.round(Math.min(...left))+' % restants'),r.exhausted]
+  })
+  if(selected&&!list.some(([id])=>id===selected))list.push([selected,accountName({label:selected})])
+  return list
+}
+async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=false}){
   if(!trigger||direct&&(!s.f||s.f.archived))return
   if($('#popup.picker')){dismiss();return}
   const thread=direct?s.f:null
-  let chosen=direct?agent(saved?.chosen)||target():{kind:'auto'}
-  let o=saved?{...saved.options}:{...base,...initial}
-  if(p?.settings.readOnly)o.access='read'
-  let rows=[],models=[],failed='',loading=false,round=0,query=saved?.query||'',pinned=saved?.pinned||false
-  let expiryTimer,until
-  let strict=saved?.strict??Boolean(o.model&&o.reason&&!o.machine)
+  const local=direct&&target()?.kind==='local'
+  let o={...base,...initial}
+  let rows=[],models=[],failed='',loading=true,query='',tab='',more=false,panel=false,saving=Promise.resolve(),pause
   const root=popup(trigger,'','picker')
   if(direct)trigger.setAttribute('aria-expanded','true')
   root.setAttribute('role','dialog')
-  root.setAttribute('aria-label',direct?'Choisir le destinataire et le modèle':'Réglages d’exécution')
+  root.setAttribute('aria-label','Choisir le modèle')
   const parent=trigger.closest('dialog')
   if(parent&&!parent.contains(root))parent.append(root)
-  root.reposition=()=>anchorPicker(root,trigger,!direct)
+  root.reposition=()=>anchorPicker(root,direct?$('.route')||trigger:trigger,!direct)
   root.reposition()
   const isLive=()=>root.isConnected&&(!direct||s.f?.id===thread.id)
-  const currentBase=()=>direct?defaults(chosen,p):base
-  function report(message){
-    $('.pickError',root).innerHTML=errorHtml(message)
-    $('.pickError',root).scrollIntoView({block:'nearest'})
-  }
+  const families=()=>modelFamilies(rows,tab)
+  const current=()=>o.model?modelFamilies(rows,o.engine).find(m=>m.name===modelChoice(o).name):null
+  const level=()=>p?.settings.readOnly?'read':o.access==='edit'?'edit':'read'
   async function load(force=false){
-    const token=++round
-    rows=[]
-    models=[]
-    failed=''
-    loading=false
-    if(chosen.kind==='contact'){draw();return}
-    if(chosen.kind==='auto'&&!enabled('bridget',p)){
-      failed='Bridget est désactivé pour ce projet. Choisissez un agent local ou activez Bridget sur le poste du projet.'
-      draw()
-      return
-    }
-    loading=true
-    draw()
     try{
-      const data=await (chosen.kind==='local'?api.models():api.catalogue({id:p.id,force}))
-      if(token!==round||!isLive())return
-      if(chosen.kind==='local')models=data
+      if(local)models=await api.models()
       else{
-        rows=data
-        until=quotaExpiry(rows)
-        if(direct)rememberQuota(p,rows)
+        if(!enabled('bridget',p))throw Error('Bridget est désactivé pour ce projet. Activez-le dans les paramètres du projet.')
+        const found=await api.catalogue({id:p.id,force})
+        const near=found.filter(r=>r.here)
+        rows=near.length?near:found
+        if(direct)rememberQuota(p,found)
       }
-    }catch(e){if(token===round){failed=e.message;if(direct&&isLive())rememberQuota(p,[])}}
-    if(token===round){loading=false;draw()}
+      failed=''
+    }catch(e){failed=e.message}
+    loading=false
+    const names=unique(rows.map(r=>r.engine))
+    tab=names.includes(o.engine)?o.engine:names[0]||''
+    draw()
+  }
+  // Un choix s'applique aussitôt, pour toute la conversation.
+  function keep(){
+    if(!direct)return
+    clearTimeout(pause)
+    pause=setTimeout(()=>{
+      const next=deltas(o,defaults(target(),p))
+      saving=saving.then(async()=>{
+        const f=await api.changeTarget({id:thread.id,target:thread.target,options:next,context:s.f?.handoff??null})
+        if(s.f?.id!==thread.id)return
+        s.f.options=f.options
+        await go('composerControls')
+        const route=$('.route')
+        if(route&&root.isConnected){route.setAttribute('aria-expanded','true');root.trigger=route}
+      }).catch(e=>{if(root.isConnected)report(e.message);else fail(e)})
+    },120)
+  }
+  function report(message){$('.pickError',root).innerHTML=errorHtml(message)}
+  const row=m=>selectButton('model',JSON.stringify([m.engine,m.name]),provider(m.engine)+'<span>'+esc(m.label)+'</span>'+(m.state?'<small>'+m.state+'</small>':''),
+    o.engine===m.engine&&modelChoice(o).name===m.name,m.label+'. '+(m.state||engineName(m.engine))+'.',!!m.state)
+  function listing(){
+    if(local)return models.length?models.map(name=>selectButton('localModel',name,provider('ollama')+'<span>'+esc(name)+'</span>',o.localModel===name,name+'. Modèle installé sur ce poste.')).join(''):note('Aucun modèle conversationnel installé dans Ollama.')
+    if(query)return unique(rows.map(r=>r.engine)).flatMap(e=>modelFamilies(rows,e)).filter(m=>fold(m.label+' '+engineName(m.engine)).includes(fold(query))).map(row).join('')||note('Aucun modèle correspondant.')
+    const found=families(),older=found.filter(m=>!m.recent)
+    // Un ancien modèle déjà choisi reste visible.
+    const open=more||older.some(m=>o.engine===m.engine&&modelChoice(o).name===m.name)
+    return found.filter(m=>m.recent||open).map(row).join('')+
+      (older.length?selectButton('more','','<span>'+(open?'Afficher moins':'Afficher plus')+'</span>',false,(open?'Garder seulement':'Voir aussi')+(open?' les modèles récents.':' les modèles plus anciens.'),open&&!more,'moreModels'):'')
   }
   function draw(){
     if(!isLive())return
-    const auto=chosen.kind==='auto'
-    const contact=chosen.kind==='contact'
-    const local=chosen.kind==='local'
-    const oldList=$('.modelList',root)?.scrollTop||0
-    const oldOpts=$('.pickOptions',root)?.scrollTop||0
-    const current=document.activeElement?.name
-    const origin=direct?agentLine(chosen):''
-    let html='<div class="pickTop">'+origin+
-      (auto?'<label class="modelSearch">'+icon('Search')+'<input autocomplete="off" type="search" value="'+esc(query)+'" name="query" aria-label="Rechercher un modèle" placeholder="Rechercher un modèle"></label>':'<div class="gap"></div>')+
-      (!contact?button('refreshCatalog','RefreshCw','','Relire les modèles et les quotas de la source.','small'):'')+
-      button('dismiss','X','','Fermer le sélecteur sans modifier le prochain envoi.','small')+'</div>'
-    if(loading)html+=waiting(local?'Lecture des modèles installés':'Lecture du catalogue et des abonnements')
-    else if(contact)html+=contactOptions(p)
-    else{
-      if(failed)html+=errorHtml(failed)
-      if(local)html+=localOptions(models,o)
-      if(auto){
-        const names=unique(rows.map(r=>r.engine))
-        const choices=activeRows(rows,o,['effort','service','account','machine'])
-        const available=unique(choices.flatMap(r=>r.efforts))
-        const levels=available.length?'<div class="effortGroup"><span>Effort</span><div class="effortList">'+[['','Auto'],...available.map(k=>[k,effortName(k)])].map(([value,label])=>
-          selectButton('effort',value,esc(label),(!value&&!o.effort)||value===o.effort,'Effort '+label+'. Les niveaux proviennent du catalogue pour ce modèle.')).join('')+'</div></div>':''
-        html+='<div class="pickBody"><div class="providers">'+
-          selectButton('pinned','',icon('Star',19),pinned,'Modèles favoris. Afficher uniquement les favoris enregistrés sur le poste du fil.')+
-          selectButton('engine','',icon('Layers',19),!o.engine&&!pinned,'Tous les moteurs. Laisser Bridget choisir le moteur.')+
-          names.map(id=>selectButton('engine',id,provider(id,21),o.engine===id&&!pinned,engineName(id)+'. Filtrer les modèles de ce moteur.')).join('')+
-          '</div><div class="modelList">'+modelList(rows,o,query,pinned)+'</div><div class="pickOptions">'+levels+
-          extra(rows,o,p,strict)+'</div></div>'
-      }
+    if(loading||failed&&!rows.length&&!models.length){
+      root.innerHTML=loading?waiting('Lecture des modèles'):errorHtml(failed)+'<div class="pickEnd">'+button('refreshCatalog','RefreshCw','Réessayer','Relire les modèles disponibles.','small')+'</div>'
+      root.reposition()
+      return
     }
-    const changing=direct&&chosen.id!==thread.target
-    const confirmable=contact?changing:local?!!o.localModel&&!failed:true
-    html+='<div class="pickError" role="alert"></div><div class="pickEnd">'+
-      (auto?selectButton('reset','',icon('RotateCcw',14)+'Choix automatique',false,'Retirer les contraintes de moteur, machine, modèle et compte. Garder les autorisations.'):'')+
-      (direct&&(auto||contact&&stations?.measurements)?'<button type="button" class="bt small pickLimits" data-pick="limits" data-tip="Comparer les réserves et les agents concernés. Revenir ici sans appliquer les choix.">'+icon('Gauge',15)+'<span>Limites</span></button>':'')+
-      '<span class="gap"></span>'+(direct&&auto&&!loading&&rows.length?forecast(rows,o,chosen,p):'')+
-      (contact&&!changing?'':'<button type="button" class="bt primary" data-pick="apply" '+(loading||!confirmable?'disabled':'')+'>'+
-      (changing?'Préparer la passation':direct&&thread.messages.length?'Vérifier le changement':'Appliquer')+'</button>')+'</div>'
-    root.innerHTML=html
-    if($('.modelList',root))$('.modelList',root).scrollTop=oldList
-    if($('.pickOptions',root))$('.pickOptions',root).scrollTop=oldOpts
-    if(current==='query')$('[name=query]',root)?.focus()
-    clearTimeout(expiryTimer)
-    const indicator=$('.pickForecast',root)
-    if(indicator&&until){
-      const expire=()=>{
-        if(!indicator.isConnected)return
-        indicator.textContent='Relevé à actualiser'
-        indicator.dataset.tip='Le dernier relevé a expiré. Actualisez les quotas avant de choisir. Vos réglages restent inchangés.'
-        indicator.classList.remove('ovIssue')
-      }
-      if(until<=Date.now())expire()
-      else expiryTimer=setTimeout(expire,until-Date.now())
-    }
+    const m=local?null:current(),now=modelChoice(o),levels=m?Object.keys(efforts).filter(k=>m.levels.has(k)):[]
+    const held=!s.launch&&level()==='edit'
+    root.innerHTML='<div class="pickBody'+(local?' localBody':'')+'">'+(local?'':'<div class="providers">'+unique(rows.map(r=>r.engine)).map(id=>
+        selectButton('engine',id,provider(id,21),tab===id,engineName(id)+'. Voir ses modèles.')).join('')+'</div>')+
+      '<div class="modelList">'+(local?'':'<label class="modelSearch">'+icon('Search')+'<input type="search" name="query" autocomplete="off" value="'+esc(query)+'" aria-label="Rechercher un modèle" placeholder="Rechercher un modèle"></label>')+
+      '<div class="modelRows">'+listing()+'</div></div></div>'+slider(levels,now.effort)+'<div class="pickError" role="alert"></div>'+
+      (local?'':'<div class="pickEnd"><label class="footChoice">Compte <select name="account" aria-label="Compte">'+options([['','Automatique'],...accounts(m?m.rows:rows.filter(r=>r.engine===tab),o.account)],o.account)+'</select></label><span class="gap"></span>'+
+      '<button type="button" class="pickRow rightsBtn" data-pick="rights" aria-expanded="'+panel+'" data-tip="Ce que l’agent peut faire dans cette conversation.">'+icon(rights[level()][1],15)+accessName(level())+icon('ChevronUp',13)+'</button>'+
+      (direct?'':'<button type="button" class="bt primary" data-pick="apply">Appliquer</button>')+'</div>')+
+      (panel?'<div class="rightsPop"><b>Droits de l’agent</b><div class="rightsBar">'+Object.entries(rights).map(([k,v])=>
+        '<button type="button" class="pickRow" data-pick="access" data-value="'+k+'" aria-pressed="'+(k===level())+'" aria-label="'+v[0]+'" '+(p?.settings.readOnly&&k==='edit'?'disabled':'')+'>'+icon(v[1],17)+'</button>').join('')+'</div>'+
+        '<strong>'+accessName(level())+'</strong><p>'+rights[level()][2]+'</p>'+
+        (p?.settings.readOnly?note('Ce projet est limité à la lecture dans ses paramètres.'):held?launchNote():'')+'</div>':'')
+    place(root)
     root.reposition()
     webVisibility()
   }
-  function ensureCompatible(){
-    const candidates=activeRows(rows,o)
-    const anyAxis=axes.some(k=>o[k])
-    if((o.machine||strict)&&(o.reason||'').trim().length<12)throw Error('Expliquez ce choix en douze caractères ou plus.')
-    if(anyAxis&&!candidates.some(r=>!r.disabled))throw Error('Combinaison indisponible. Retirez une contrainte ou revenez au choix automatique.')
-    if(o.account&&!candidates.some(r=>!r.disabled&&!r.exhausted))throw Error('Cet abonnement est épuisé. Choisissez un autre compte ou laissez Bridget décider.')
-  }
-  async function apply(){
-    if(chosen.kind==='auto')ensureCompatible()
-    if(chosen.kind==='local'&&!models.includes(o.localModel))throw Error('Choisissez un modèle installé.')
-    const next=chosen.kind==='contact'?{}:deltas(o,currentBase())
-    if(!direct){
-      await onChange(next)
-      dismiss()
-      return
-    }
-    if(!isLive())return dismiss()
-    const changed=thread.target!==chosen.id||keys.some(k=>(thread.options[k]??null)!==(next[k]??null))
-    if(!changed){dismiss();return}
-    dismiss()
-    if(thread.messages.length||thread.target!==chosen.id)return handoff(thread,chosen,next)
-    return change(thread,chosen,next,'')
-  }
   root.addEventListener('input',e=>{
-    if(e.target.name==='query'){
-      query=e.target.value
-      const list=$('.modelList',root)
-      if(list)list.innerHTML=modelList(rows,o,query,pinned)
+    if(e.target.name==='query'){query=e.target.value;$('.modelRows',root).innerHTML=listing()}
+    if(e.target.name==='effort'){
+      const m=current(),levels=Object.keys(efforts).filter(k=>m.levels.has(k)),picked=levels[e.target.value]
+      o=choose(m,picked,o)
+      $('.effortSlide b',root).textContent=effortName(picked)
+      e.target.setAttribute('aria-valuetext',effortName(picked))
+      place(root)
+      keep()
     }
-    if(e.target.name==='reason')o.reason=e.target.value
   })
   root.addEventListener('change',e=>{
-    const el=e.target
-    if(el.name==='target'){
-      chosen=agent(el.value)
-      o=chosen.id===thread.target?runtime():defaults(chosen,p)
-      if(p?.settings.readOnly)o.access='read'
-      strict=Boolean(o.model&&o.reason&&!o.machine)
-      load().catch(fail)
-    }else if(el.name==='strict'){
-      strict=el.checked
-      o.reason=''
-      draw()
-      if(strict)$('[name=reason]',root)?.focus()
-    }else if(['machine','account','service','access','workspace','resume'].includes(el.name)){
-      o[el.name]=el.type==='checkbox'?el.checked:el.value
-      if(el.name==='machine'){o.reason='';strict=false}
-      draw()
-      if(o.account&&!activeRows(rows,o).some(r=>!r.disabled&&!r.exhausted))report('Ce compte reste imposé. Choisissez une combinaison compatible ou remettez l’abonnement en automatique.')
-    }
+    if(e.target.name==='account'){o={...o,account:e.target.value};keep()}
   })
   root.addEventListener('click',async e=>{
-    if(e.target.closest('[data-act=refreshCatalog]')){
-      e.stopPropagation()
-      await load(true)
-      return
-    }
+    if(e.target.closest('[data-act=refreshCatalog]')){e.stopPropagation();loading=true;draw();return load(true)}
     const b=e.target.closest('[data-pick]')
-    if(!b||b.disabled)return
+    if(!b){if(panel&&!e.target.closest('.rightsPop')){panel=false;draw()}return}
+    if(b.disabled)return
     hideHint()
     const {pick,value}=b.dataset
-    try{
-      if(pick==='limits'&&direct){
-        const selection={chosen:chosen.id,options:{...o},strict,pinned,query,expanded:$('.quotaMore',root)?.open,
-          scroll:$('.pickOptions',root)?.scrollTop,models:$('.modelList',root)?.scrollTop}
-        s.limitSelection=chosen.kind==='auto'?selection:null
-        s.usage.tab='limits'
-        s.usage.scope=chosen.kind==='auto'&&enabled('bridget',p)?'project':'all'
-        await go('destination','usage',{picker:()=>{
-          if(s.f?.id!==thread.id||s.f?.target!==thread.target||s.f?.generation!==thread.generation||
-            JSON.stringify(s.f?.options)!==JSON.stringify(thread.options))throw Error('Le destinataire ou les choix du fil ont changé. Vérifiez le prochain envoi.')
-          return openPicker({trigger:$('.route'),base:defaults(),options:s.f.options,direct:true,saved:selection})
-        }})
-        return
-      }
-      if(pick==='apply'){
-        b.disabled=true
-        try{await apply()}finally{b.disabled=false}
-        return
-      }
-      if(pick==='reset'){strict=false;o=automatic(o)}
-      if(pick==='engine'){
-        if(o.account&&value&&!rows.some(r=>r.engine===value&&r.account===o.account)){
-          report('Ce moteur n’utilise pas le compte imposé. Repassez d’abord l’abonnement en automatique.')
-          return
-        }
-        strict=false
-        o={...o,engine:value,model:'',effort:'',service:'',reason:o.machine?o.reason:''}
-        query=''
-        pinned=false
-      }
-      if(pick==='pinned'){pinned=!pinned;query=''}
-      if(pick==='auto'){strict=false;o={...o,model:'',effort:'',service:'',reason:o.machine?o.reason:''}}
-      if(pick==='model'){
-        const [engine,model]=JSON.parse(value)
-        const next={...o,engine,model,effort:'',service:''}
-        if(!activeRows(rows,next).some(r=>!r.disabled)){
-          report('Ce modèle est incompatible avec la machine ou le compte choisi. Remettez le champ concerné en automatique.')
-          return
-        }
-        if(!o.machine&&(o.engine!==engine||o.model!==model)){strict=false;next.reason=''}
-        o=next
-      }
-      if(pick==='effort')o.effort=value
-      if(pick==='localModel')o.localModel=value
-      if(pick==='favorite'){
-        const entries=new Set(s.prefs.savedModels||[])
-        if(entries.has(value))entries.delete(value)
-        else entries.add(value)
-        s.prefs=await api.settings({prefs:{...s.prefs,savedModels:[...entries]}})
-      }
-      draw()
-    }catch(e){if(root.isConnected)report(e);else fail(e)}
+    if(pick==='apply'){
+      b.disabled=true
+      try{await onChange(deltas(o,base));dismiss()}catch(e){b.disabled=false;report(e.message)}
+      return
+    }
+    if(pick==='engine'){tab=value;query='';more=false}
+    if(pick==='more')more=!more
+    if(pick==='rights')panel=!panel
+    if(pick==='access'){o={...o,access:value};keep()}
+    if(pick==='localModel'){o={...o,localModel:value};keep()}
+    if(pick==='model'){
+      const [engine,name]=JSON.parse(value),m=modelFamilies(rows,engine).find(m=>m.name===name)
+      const same=m.rows.some(r=>r.account===o.account)
+      o={...choose(m,modelChoice(o).effort,o),account:same?o.account:''}
+      tab=engine
+      query=''
+      keep()
+    }
+    draw()
   })
+  draw()
   await load()
-  if(isLive()&&saved){
-    if(saved.expanded&&$('.quotaMore',root))$('.quotaMore',root).open=true
-    if($('.pickOptions',root))$('.pickOptions',root).scrollTop=saved.scroll||0
-    if($('.modelList',root))$('.modelList',root).scrollTop=saved.models||0
-  }
   if(isLive())$('[name=query]',root)?.focus({preventScroll:true})
 }
-
-function description(a,o){
-  return a.kind==='local'?o.localModel||'Modèle à choisir sur le poste du fil':a.kind==='contact'?'Session existante sur Bridget':
-    [engineName(o.engine),o.model,effortName(o.effort),o.machine&&displayMachine(o.machine),o.account?'Compte demandé':'Abonnement automatique',o.access==='edit'?'Modification':'Lecture'].filter(Boolean).join(' · ')
+// L'accès complet se donne une fois par poste, dans l'application de ce poste.
+export function launchNote(){
+  return '<div class="launchNote">'+(remote()?note('À autoriser une fois dans l’application Bridget Desktop sur '+(station?.label||'le poste du projet')+'.'):
+    button('launchAccess','ShieldOff','Autoriser l’accès complet','Donner une fois ce droit à Bridget Desktop, pour tous les projets de ce poste.','outlined small'))+'</div>'
 }
-async function change(f,a,opts,context){
-  if(f.id!==s.f?.id||f.target!==s.f.target||s.sending)throw Error('La conversation a changé. Vérifiez le destinataire.')
-  await go('save')
-  await api.changeTarget({id:f.id,target:a.id,options:opts,context})
-  await go('reload')
-  toast('Choix enregistré. Aucun message envoyé.')
-  $('#msg')?.focus()
-}
-async function handoff(f,a,opts){
-  const updating=a.id===f.target
-  const unfinished=s.jobs.filter(j=>j.thread===f.id)
-  const excerpt=f.handoff||await api.context({id:f.id})
-  if(f.id!==s.f?.id)return
-  const confirm=formDialog(updating?'Vérifier le prochain envoi':'Passer la suite à '+a.name,
-    '<div class="handoffRoute">'+provider(a.kind==='local'?'ollama':a.kind==='contact'?'contact':({...defaults(a),...opts}).engine,22)+
-    '<div><b>'+esc(a.name)+'</b><small>'+esc(description(a,{...defaults(a),...opts}))+'</small></div></div>'+
-    (unfinished.length?'<div class="problem">'+icon('Clock3')+'Les demandes en attente restent auprès de leurs destinataires. Leurs réponses reviendront ici.</div>':'')+
-    (a.mandate?'<details><summary>Consignes du profil jointes au message</summary><p class="copyable">'+esc(a.mandate)+'</p></details>':'')+
-    (excerpt?check('include','Transmettre cet extrait au prochain envoi',!!f.handoff,'Seul le texte coché et relu sera joint comme contexte au prochain message.')+
-    '<div class="excerpt" '+(f.handoff?'':'hidden')+'>'+area('context','Extrait modifiable',excerpt,'maxlength="12000"')+'</div>':'')+
-    (f.draft.files.length?note('Pièces prévues pour le prochain envoi · '+f.draft.files.map(x=>x.name).join(', ')):'')+
-    note('Le titre, le groupe, les messages et le brouillon restent ici. Les fichiers non joints et le terminal restent sur le poste du fil. La prochaine demande ne partira qu’avec le bouton d’envoi.')+
-    (updating&&a.kind!=='contact'?note('Sans extrait, ce profil peut retrouver ses propres échanges récents. Les choix ponctuels expirent après le prochain envoi.'):
-      note('Seul le destinataire de la suite change. Il peut déjà connaître ses propres échanges.')),
-    'Appliquer sans envoyer',v=>change(f,a,opts,v.include?v.context.trim():''),'wide')
-  if(confirm.elements.include)confirm.elements.include.onchange=e=>{$('.excerpt',confirm).hidden=!e.target.checked}
+async function passOn(id){
+  if(s.f?.id!==id)await go('thread',id)
+  const f=s.f
+  const list=s.agents.filter(a=>a.project===f.project&&a.id!==f.agent&&(!a.custody||a.custody==='active'))
+  if(!list.length)return toast('Ce projet n’a pas d’autre agent.')
+  const excerpt=f.handoff||await api.context({id})
+  if(s.f?.id!==id)return
+  const chosen=f.target!==f.agent?f.target:list[0].id
+  const rowsOf=q=>list.filter(a=>fold(a.name).includes(fold(q))).map(a=>'<label class="passRow"><input type="radio" name="to" value="'+a.id+'"'+(a.id===chosen?' checked':'')+' required><span><b>'+esc(a.name)+'</b>'+
+    (a.mandate?'<small>'+esc(a.mandate.slice(0,120))+'</small>':'')+'</span></label>').join('')||note('Aucun agent correspondant.')
+  const form=formDialog('Transmettre à un autre agent',
+    '<h3 class="passTitle">Qui répond à la suite ?</h3>'+(list.length>7?'<input type="search" class="textBox passFind" aria-label="Rechercher un agent" placeholder="Rechercher un agent">':'')+
+    '<div class="passList">'+rowsOf('')+'</div>'+check('include','Lui transmettre les derniers échanges',f.handoff!=='')+
+    '<details><summary>Relire ce qui sera transmis</summary>'+area('context','Texte transmis',excerpt,'maxlength="12000"')+'</details>'+
+    note('Rien ne part maintenant. Cet agent recevra votre prochain message.'),'Choisir cet agent',async v=>{
+      await go('save')
+      await api.changeTarget({id,target:v.to,options:{},context:v.include?v.context.trim():''})
+      await go('reload')
+      $('#msg')?.focus()
+    })
+  const find=$('.passFind',form)
+  if(find)find.oninput=()=>{$('.passList',form).innerHTML=rowsOf(find.value)}
 }
 async function defaultsEditor({host,options:initial,project:p,base,onChange}){
-  const opts={...base,...initial}
-  if(p?.settings.readOnly)opts.access='read'
-  const data=[
-    ['Moteur',engineName(opts.engine)],['Modèle',opts.model||'Automatique'],['Effort',effortName(opts.effort)||'Automatique'],
-    ['Machine',displayMachine(opts.machine)||'Automatique'],['Abonnement',opts.account?accountName({label:opts.account}):'Automatique'],
-    ['Autorisation',opts.access==='edit'?'Modification':'Lecture'],['Dossier',({shared:'Partagé',worktree:'Isolé'})[opts.workspace]||'Automatique']
-  ]
-  if(opts.service)data.push(['Service',choice(services,opts.service)])
-  host.innerHTML='<div class="bar"><h3>Exécution par défaut</h3>'+(Object.keys(initial).length?'<button type="button" class="bt small textlink resetDefaults">Hériter</button>':'')+'</div>'+
-    '<div class="defaultRows">'+data.map(([label,value])=>'<button type="button" data-popup="true" class="defaultRow" data-tip="Régler '+esc(label.toLowerCase())+' et les choix compatibles pour les prochaines missions."><span>'+
+  const opts={...base,...initial},now=modelChoice(opts)
+  const data=[['Modèle',opts.model?modelLabel(now.name):'Automatique'],['Effort',effortName(now.effort)||'Automatique'],
+    ['Compte',opts.account?accountName({label:opts.account}):'Automatique'],['Droits',accessName(p?.settings.readOnly?'read':opts.access)]]
+  host.innerHTML='<div class="bar"><h3>Réglages de départ</h3>'+(Object.keys(initial).length?'<button type="button" class="bt small textlink resetDefaults">Hériter</button>':'')+'</div>'+
+    '<div class="defaultRows">'+data.map(([label,value])=>'<button type="button" data-popup="true" class="defaultRow" data-tip="Choisir le modèle, l’effort, le compte et les droits de départ."><span>'+
       esc(label)+'</span><b>'+esc(value)+'</b>'+icon('ChevronRight',14)+'</button>').join('')+'</div>'
-  for(const el of all('.defaultRow',host))el.onclick=()=>openPicker({trigger:el,p,base,options:initial,onChange}).catch(fail)
+  for(const el of all('.defaultRow',host))el.onclick=()=>openPicker({trigger:el,p:p||s.p,base,options:initial,onChange}).catch(fail)
   const reset=$('.resetDefaults',host)
   if(reset)reset.onclick=()=>Promise.resolve(onChange({})).catch(fail)
 }
 export function startPicker(){
   register({
-    picker:()=>s.f?openPicker({trigger:$('.route'),base:defaults(),options:s.f.options,direct:true}):null,
-    managedTarget(id){
-      const a=agent(id)
-      if(!s.f||!a||a.project!==s.f.project||a.kind!=='auto')throw Error('Profil indisponible pour ce projet.')
-      dismiss()
-      return openPicker({trigger:$('.route'),base:defaults(),options:s.f.options,direct:true,
-        saved:{chosen:a.id,options:defaults(a,s.p)}})
-    },
-    defaultsEditor,
-    reviewHandoff:()=>handoff(s.f,target(),s.f.options),
+    picker:()=>s.f&&target()?.kind!=='contact'?openPicker({trigger:$('.route'),base:defaults(),options:s.f.options,direct:true}):null,
+    defaultsEditor,passOn,
+    reviewHandoff:()=>passOn(s.f.id),
     async backTarget(){
       if(!s.f||s.sending)return
       await go('save')
       await api.back({id:s.f.id})
       await go('reload')
       $('#msg')?.focus()
-      toast('Choix précédent rétabli. Aucun message relancé.')
     }
   })
 }
-
-function contactOptions(p){
-  const managed=s.agents.filter(a=>a.project===p?.id&&a.kind==='auto'&&(!a.custody||a.custody==='active'))
-  const enabledHere=enabled('bridget',p)
-  const next=managed.length===1?button('managedTarget','Shuffle','Passer la suite à '+managed[0].name,
-    'Examiner les réglages de cet agent, puis choisir le contexte. Rien ne sera envoyé.','outlined small',managed[0].id):
-    managed.length?note('Dans la liste en haut, choisissez un profil géré par Bridget pour lui passer la suite.'):
-    remote()?note('Pour passer la suite à un profil géré par Bridget, créez ce profil sur '+(station?.label||'le poste du projet')+'.'):
-    button('managedNew','UserRoundPlus','Créer un profil pour la suite',
-      'Choisir le nom et les consignes. Vous pourrez ensuite décider de l’extrait à transmettre, sans quitter cet échange.','outlined small',p.id)
-  return '<div class="fixedTarget stack">'+note('Cette conversation rejoint un agent déjà ouvert. Sa session fixe le moteur, le compte et la machine.')+
-    (enabledHere?next+'<div>'+button('delegate','Workflow','Confier une mission distincte',
-      'Choisir le moteur et l’abonnement d’un sous-agent. Votre brouillon reste ici.','small')+'</div>':
-    remote()?note('La liaison avec Bridget est désactivée pour ce projet. Elle se règle sur '+(station?.label||'le poste du projet')+'.'):
-    button('settings','Plug','Liaisons du projet','Voir les conditions d’utilisation de Bridget dans ce dossier.','outlined small','project'))+'</div>'
-}
-function scopeOf(key,o,chosen,p){
-  const pending=chosen.id===s.f?.target?s.f.options:{}
-  const layers=[['Prochain envoi',pending],['Agent',chosen.options],['Projet',p.settings.runtime],['Préférences générales',s.prefs.runtime]]
-  const own=layers.find(([,value])=>value&&Object.hasOwn(value,key))
-  return own&&(own[1][key]||'')===(o[key]||'')?own[0]:o[key]||own?'Prochain envoi':'Automatique'
-}
-function prediction(rows,o){
-  const {type,row}=suggestion(rows,o)
-  if(type==='blocked')return {title:'Compte indisponible',warning:true,help:'Le compte imposé ne convient plus. Modifiez le choix ou revenez en automatique.'}
-  if(type==='incompatible')return {title:'Choix indisponible',warning:true,help:'Aucune connexion compatible. Retirez une contrainte ou actualisez les comptes.'}
-  if(type==='exhausted')return {title:'Quotas épuisés',warning:true,help:'Les limites signalées concernent cette sélection. Voyez les renouvellements dans Limites.'}
-  if(!row)return {title:type==='manual'?'Compte imposé':'Compte auto',help:type==='manual'?'Le compte est imposé.':'Bridget choisira parmi les connexions compatibles à l’admission. Aucun choix unique ne peut être confirmé maintenant.'}
-  const name=accountName(row)
-  const win=!row.stale&&row.windows.find(w=>Number.isFinite(w.percent)&&!w.blocked)
-  const left=win?' · '+clamp(win.percent,0,100).toLocaleString('fr-FR',{maximumFractionDigits:1})+' % sur '+win.label.replace(/(\d)([hj])\b/g,'$1 $2'):''
-  const help=(type==='recommended'?'Bridget recommande cet abonnement pour le moteur et les choix indiqués. La disponibilité sera revérifiée à l’admission.':
-    'Vous avez imposé ce compte. Bridget ne peut pas lui en substituer un autre.')+
-    (row.stale?' Relevé ancien.':row.observed?' Part restante relevée le '+stamp(row.observed*1000)+'.':'')
-  return {title:(type==='recommended'?'Auto · ':'')+name+left,quota:left.slice(3),help}
-}
-function forecast(rows,o,chosen,p){
-  const r=prediction(rows,o)
-  const tip=r.help+'\nAbonnement · '+scopeOf('account',o,chosen,p)+'\nModèle · '+scopeOf('model',o,chosen,p)+
-    '\nMachine · '+scopeOf('machine',o,chosen,p)+'\nAutorisation · '+(p.settings.readOnly?'Lecture imposée par le projet':scopeOf('access',o,chosen,p))
-  return '<span class="pickForecast '+(r.warning?'ovIssue':'')+'" tabindex="0" data-tip="'+esc(tip)+'">'+esc(r.title)+'</span>'
+function warning(rows,o){
+  const {type}=suggestion(rows,o)
+  return ({blocked:['Compte indisponible','Le compte choisi ne convient plus. Choisissez-en un autre ou revenez en automatique.'],
+    incompatible:['Modèle indisponible','Aucun compte ne propose ce modèle pour le moment. Choisissez-en un autre.'],
+    exhausted:['Quotas épuisés','Les comptes de ce modèle ont atteint leur limite. Voyez les renouvellements dans Consommation.']})[type]
 }
 function quotaExpiry(rows){
   return rows.reduce((time,r)=>!r.stale&&r.validUntil?Math.min(time,r.validUntil*1000):time,Date.now()+45000)
@@ -523,16 +334,11 @@ export function rememberQuota(p,rows){
   if(s.quota?.rows!==rows||s.quota?.project!==p.id)s.quota={project:p.id,rows,until:quotaExpiry(rows)}
   const spot=$('.routeQuota')
   if(!spot)return
-  const r=rows.length&&target()?.kind==='auto'&&enabled('bridget',p)?prediction(rows,runtime()):null
-  spot.textContent=r?.title||''
-  if(r?.quota){
-    const who=document.createElement('span')
-    who.textContent=r.title.slice(0,-r.quota.length)
-    spot.replaceChildren(who,r.quota)
-  }
-  spot.classList.toggle('ovIssue',!!r?.warning)
+  const r=rows.length&&target()?.kind==='auto'?warning(rows,runtime()):null
+  spot.textContent=r?.[0]||''
+  spot.classList.toggle('ovIssue',!!r)
   spot.hidden=!r
-  spot.dataset.tip=r?r.title+'\n'+r.help:''
+  spot.dataset.tip=r?r.join('\n'):''
   if(r)badgeTimer=setTimeout(()=>{spot.hidden=true;spot.textContent=''},s.quota.until-Date.now())
 }
 let quotaTimer

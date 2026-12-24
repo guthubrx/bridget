@@ -33,6 +33,7 @@ export function bridgeProblem(message,code='') {
     return 'Bridget n’a pas confirmé cette opération. Consultez le reçu et le journal avant de poursuivre.'
   return text
 }
+const localHost=hostname().split('.')[0]
 const axes={engine:'engine',machine:'machine_id',account:'connection_id',model:'model',effort:'effort',service:'service_tier'}
 
 // Le relevé inclut des sous-plafonds indépendants. N'afficher pour un modèle
@@ -147,7 +148,7 @@ export function catalogue(raw,usage={}) {
     const disabled=['disabled','unavailable','sign_in_required'].includes(source?.status)||source?.auth==='reported_absent'||
       Boolean(sub?.logged_in===false)
     const label=cut(sub?.account_label,100)
-    return {account,model,engine,machine,quotaGroup,usageUnavailable:usage===null,efforts:list(option.supported_efforts),defaultEffort:option.default_effort,
+    return {account,model,engine,machine,here:machine===localHost,quotaGroup,usageUnavailable:usage===null,efforts:list(option.supported_efforts),defaultEffort:option.default_effort,
       services:list(cap?.authorized_service_tiers),disabled,observed,stale,windows,
       label:label && !label.includes('@')?label:account.replace(/^account-/,''),
       renewal:quotaRenewal(usage,sub),observationsStale:old,ttl:usage?.cache_ttl_secs||300,
@@ -208,14 +209,18 @@ export function missionArgs({root,text,head,key,lifetime},options,models,policy=
     k==='service'?m.services.includes(options.service):m[k]===options[k]))
   requireThat(!filters.length||candidates.length,'Aucune combinaison disponible pour cette machine, ce compte et ce modèle.')
   requireThat(!options.account||candidates.some(m=>!m.exhausted),'Quota épuisé sur le compte choisi. Laissez Bridget choisir ou attendez le renouvellement.')
-  const strategy=options.workspace||(head&&access==='edit'?'worktree':'shared')
+  // Comme un agent ouvert dans le projet : même dossier, donc même poste. Ailleurs,
+  // ou pour une copie demandée, le travail se fait dans un dossier Git isolé.
+  const here=access==='edit'&&!options.machine&&options.workspace!=='worktree'&&candidates.some(m=>m.machine===localHost)
+  if(here)options={...options,machine:localHost,reason:String(options.reason||'').trim().length>=12?options.reason:'Travail dans le dossier de cette conversation.'}
+  const strategy=options.workspace||(head&&access==='edit'&&!here?'worktree':'shared')
   requireThat(['shared','worktree'].includes(strategy) && (strategy==='shared'||head),'Un dossier de travail isolé exige un dépôt Git avec un commit.')
   const args={request_id:key,task:text,cwd:root,posture:access==='edit'?'development':'discovery',
     workspace:{strategy},child_requests:'forward',quota_fallback_authorized:false,
     resume_on_limit:options.resume===true,reply_timeout:3600}
   if(head)args.expected_base_commit=head
   if(lifetime==='persistent')args.keep_alive_secs=1800
-  for(const k of filters)args[axes[k]]=options[k]
+  for(const k of Object.keys(axes).filter(k=>options[k]))args[axes[k]]=options[k]
   if(options.machine||options.model){
     const reason=String(options.reason||'').trim()
     if(options.machine)requireThat(reason.length>=12,'Précisez la raison du choix de machine en au moins douze caractères.')
@@ -441,7 +446,7 @@ export class Bridge {
     const rows=maxAge&&saved&&Date.now()-saved.time<maxAge?saved.rows:await this.read(p,['agents','--global','--json'])
     if(rows!==saved?.rows)this.roster={rows,time:Date.now()}
     const roots=[p.root,p.common,p.common?.replace(/\/\.git$/,'')].filter(Boolean)
-    return projectAgents(rows,roots,hostname().split('.')[0],all)
+    return projectAgents(rows,roots,localHost,all)
   }
   async rights(p){
     this.assert(p)
@@ -449,15 +454,19 @@ export class Bridge {
     this.assert(p)
     const last=this.store.pref('rights:'+p.identity,null)
     const scope=['same_project','project','root'].includes(v?.cwd_scope)?v.cwd_scope:'none'
+    const full=v?.operator_grant==='full'
+    // Une lecture incomplète ne retire pas l'accord connu.
+    if(full||v?.operator_grant==='none')this.onAccess?.(full)
     const editors=list(v?.providers).filter(r=>r.development===true&&r.can_run!==false).map(r=>r.agent_type).filter(Boolean)
-    const mandate=({discovery:'read',development:'edit'})[v?.operator_grant]||null
-    return {scope,mandate,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
+    const mandate=({discovery:'read',development:'edit',full:'edit'})[v?.operator_grant]||null
+    return {full,scope,mandate,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
       record:last?.record||null,pending:Boolean(last&&['preparing','unknown'].includes(last.stage))}
   }
   async authorize(p,options){
     const rights=await this.rights(p)
+    if(rights.full)return
     requireThat(!rights.pending,'Une autorisation reste à vérifier. Consultez le reçu. Le brouillon est conservé.')
-    requireThat(rights.scope!=='none','Bridget ne confirme aucune autorisation de déléguer sur ce poste. Ouvrez Répertoire Bridget puis Autorisations du bureau. Votre texte est conservé.')
+    requireThat(rights.scope!=='none','Bridget Desktop n’a pas encore le droit de lancer des agents sur ce poste. Donnez-lui l’accès complet une seule fois, dans l’application de ce poste. Votre texte est conservé.')
     requireThat(rights.scope==='project'&&rights.root===p.root&&['read','edit'].includes(rights.mandate),
       'Le bureau n’a pas de mandat pour ce dossier. Vérifiez Autorisations du bureau dans le répertoire Bridget. Le brouillon est conservé. Vous pouvez écrire aux agents rattachés.')
     if(options.access==='edit')requireThat(rights.mandate==='edit','Ce mandat autorise la lecture seule. Choisissez Lecture ou vérifiez les autorisations du bureau.')
@@ -497,7 +506,7 @@ export class Bridge {
     const known=await this.read(p,['agents','--global','--json'])
     requireThat(typeof type==='string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(type)
       && known.some(a=>a.agent_type===type && ['codex_app_server','claude_stream_json','acp'].includes(a.transport) &&
-        a.host===hostname().split('.')[0]),'Choisissez un type géré observé sur ce Mac.')
+        a.host===localHost),'Choisissez un type géré observé sur ce Mac.')
     if(groupId)requireThat(this.store.must('groups_local',groupId).project===p.id,'Groupe incorrect.')
     const pendingKey='spawn:'+p.id+':'+name
     const old=this.store.pref(pendingKey,null)
@@ -518,7 +527,7 @@ export class Bridge {
   }
   async types(p){
     const rows=await this.read(p,['agents','--global','--json'])
-    return [...new Set(list(rows).filter(a=>a.host===hostname().split('.')[0] &&
+    return [...new Set(list(rows).filter(a=>a.host===localHost &&
       ['codex_app_server','claude_stream_json','acp'].includes(a.transport)).map(a=>a.agent_type))]
   }
   async questions(p,agent,{unresolved=false}={}){

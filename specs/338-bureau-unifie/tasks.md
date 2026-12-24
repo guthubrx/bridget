@@ -75,3 +75,5 @@ L'intégration, les installations et leurs preuves de fonctionnement suivent les
 - [x] T033 (FR20) Vérifier dans le navigateur un compte déjà connecté, deux connexions pour une adresse et un refus expliqué par le service.
 
 - [x] T034 (FR21) Vérifier une machine joignable sans relevé, une machine injoignable, un programme absent et une durée retirée par Codex.
+
+- [x] T035 (FR22) Vérifier le refus sans accord, les trois fournisseurs, le curseur, la transmission, une conversation neuve et la conservation du modèle.

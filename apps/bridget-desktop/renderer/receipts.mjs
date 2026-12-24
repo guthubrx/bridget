@@ -22,7 +22,7 @@ const list=v=>Array.isArray(v)?v:[]
 let confirming=null
 async function nativeConfirmation(request,description){
   if(confirming)throw Error('Une confirmation est déjà ouverte.')
-  const d=dialog(request.kind==='rights'?'Confirmer les droits du bureau':'Confirmer la réponse','<div class="stack"><div class="copyable verbatim">'+esc(description)+'</div><div class="prompt">'+
+  const d=dialog(request.kind==='access'?(request.choice==='off'?'Retirer l’accès':'Autoriser l’accès complet'):'Confirmer la réponse','<div class="stack"><div class="copyable verbatim">'+esc(description)+'</div><div class="prompt">'+
     waiting('Vérification de la demande')+'</div></div>','wide',()=>{
       if(confirming?.id&&!confirming.sent)api.confirm({id:confirming.id,key:'Escape'}).catch(fail)
       confirming=null
@@ -55,7 +55,7 @@ function confirmed(e){
     closeDialog()
     return toast('Décision annulée avant envoi.')
   }
-  const message=prompt.request.kind==='rights'?'Changement confirmé par Bridget. Aucune mission lancée.':'Réponse transmise. La fin du travail sera confirmée séparément.'
+  const message=prompt.request.kind==='access'?(prompt.request.choice==='off'?'Accès retiré.':'Accès donné. Vous pouvez lancer vos agents.'):'Réponse transmise. La fin du travail sera confirmée séparément.'
   prompt.info.innerHTML=e.exitCode===0?note(message)+
     button('finishConfirmation','Check','Fermer','Relire le reçu sans demander de nouvelle action.','primary'):
     errorHtml('Remise non confirmée. Ouvrez le reçu dans Bridget avant toute autre action.')
@@ -188,37 +188,13 @@ function messageRow(entry,p,f){
     '<p class="verbatim">'+esc(entry.payload.text)+'</p>'+
     (f?button('attachIncoming','Link','Classer dans ce fil','Associer le message à la conversation ouverte. Ce classement ne confirme pas la fin d’une mission.','small outlined',entry.id):note('Ouvrez une conversation de ce projet pour y rattacher le message.'))+'</details>'
 }
-const grantLabels={read:'Lecture',edit:'Lecture et modification',revoke:'Droit de déléguer retiré'}
-async function showRights(id){
-  const p=s.p
-  if(p?.id!==id||!enabled('bridget',p))throw Error('Activez Bridget et vérifiez le projet.')
-  const d=dialog('Autorisations du bureau','<div class="stack scopeBody">'+waiting('Consultation des droits auprès de Bridget')+'</div>','wide')
-  const host=$('.scopeBody',d)
-  try{
-    const rights=await api.rights({id})
-    if(!d.isConnected||s.p?.id!==id)return
-    const scope=rights.root&&rights.root!==p.root?'Autre dossier':grantLabels[rights.mandate]||'Aucune délégation confirmée'
-    const latest=rights.record
-    host.innerHTML='<h3>'+esc(p.name)+'</h3>'+note(p.root)+
-      '<div>'+row('Périmètre actuel',scope)+(rights.root?row('Racine',rights.root):'')+
-      (rights.editors.length?row('Modification prise en charge',rights.editors.map(engineName).join(', ')):'')+
-      (latest?row('Dernier accord du bureau',grantLabels[latest.choice]+' · '+stamp(latest.time)):'')+'</div>'+
-      note(rights.mandate?'Le mandat concerne les missions confiées par ce bureau. Les agents du répertoire conservent leurs propres droits.':
-        'Pour confier de nouvelles missions à Bridget, choisissez les droits sur ce dépôt Git puis confirmez au clavier. Vous pouvez déjà écrire aux agents rattachés.')+
-      (rights.pending?errorHtml('Le dernier changement reste à vérifier. Consultez le reçu avant toute autre action.'):
-        '<div class="line wrap">'+button('setRights','BookOpen','Limiter à la lecture','Préparer un accord de lecture pour ce dossier.','outlined','read')+
-        (p.settings.readOnly?note('Le projet impose la lecture.'):button('setRights','FilePenLine','Autoriser les modifications','Préparer l’accord nécessaire pour déléguer une modification dans ce dossier. Une confirmation au clavier sera demandée.','outlined','edit'))+
-        button('setRights','ShieldOff','Retirer la délégation','Préparer le retrait du droit de déléguer de cette identité.','danger small','revoke')+'</div>')
-    for(const el of all('[data-act=setRights]',host))el.onclick=event=>{
-      event.stopPropagation()
-      const choice=el.dataset.id
-      const title=choice==='revoke'?'Retirer la délégation de cette identité':grantLabels[choice]
-      const warning=choice==='revoke'?'Le bureau ne pourra plus lancer de mission avec cette identité. Ce geste ne demande pas l’arrêt des travaux en cours.':
-        'Ce droit s’applique à ce dossier et à ses sous-dossiers. Il remplace l’accord précédent du bureau pour ce dépôt.'
-      if(p.id!==s.p?.id)return closeDialog()
-      nativeConfirmation({kind:'rights',project:p.id,choice},[title,p.root,warning,'Aucune mission ne sera envoyée.'].join('\n\n')).catch(fail)
-    }
-  }catch(error){if(d.isConnected)host.innerHTML=errorHtml(error)}
+// Une seule décision par poste, confirmée au clavier dans l'application de ce poste.
+function launchAccess(choice='full'){
+  if(remote())throw Error('Donnez cet accord dans l’application Bridget Desktop sur '+current.label+'.')
+  const full=choice!=='off'
+  return nativeConfirmation({kind:'access',choice:full?'full':'off'},full?
+    'Les agents lancés depuis Bridget Desktop pourront modifier les fichiers, lancer des commandes et utiliser le réseau sans demander.\n\nCet accord vaut pour tous vos projets sur ce poste. Vous pourrez le retirer dans Paramètres.':
+    'Bridget Desktop ne pourra plus lancer d’agent sur ce poste. Les travaux déjà commencés ne sont pas arrêtés.')
 }
 function contact(p,address){
   return address&&s.agents.find(a=>a.project===p.id&&a.address===address)
@@ -240,9 +216,8 @@ async function directory({host,p,f}){
     (remote()?note('Les agents déjà rattachés s’ouvrent ici. Pour en ajouter, utilisez l’application sur '+current.label+'.'):
     '<div class="line wrap">'+button('serviceView','List','Journal complet','Ouvrir les missions et les graphes dans le Bureau.','small outlined','activity')+
       (api.archiveList?button('archiveList','History','Récupérer des conversations','Choisir des agents et leurs échanges dans les archives du poste.','small outlined',p.id):'')+
-      button('newAgent','UserRoundPlus','Ajouter','Rattacher un agent ou préparer un nouveau profil dans ce projet.','small outlined',p.id)+'</div>'+
-    button('rights','ShieldCheck','Autorisations du bureau','Consulter le droit de déléguer pour ce dossier, le changer ou le retirer après confirmation.','small',p.id))+
-    '<div class="questionList"></div>'+
+      button('newAgent','UserRoundPlus','Ajouter','Rattacher un agent ou préparer un nouveau profil dans ce projet.','small outlined',p.id)+'</div>')+
+   '<div class="questionList"></div>'+
     (inbox.value?.length?'<h3>Messages à classer</h3>'+note('Aucun fil d’origine n’a pu être confirmé.')+
       inbox.value.map(m=>messageRow(m,p,f)).join(''):inbox.reason?errorHtml(inbox.reason):'')+
     (roster.reason?errorHtml(roster.reason):!roster.value.length?empty('Aucun agent annoncé pour ce dossier'):
@@ -295,7 +270,7 @@ async function subagent({host,p,t}){
 export function startReceipts(){
   document.addEventListener('native',event=>confirmed(event.detail))
   register({
-    rights:showRights,
+    launchAccess,
     readProjectQuestions:({container,project})=>questions(container,{project}),
     'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
     async openChild(id){
