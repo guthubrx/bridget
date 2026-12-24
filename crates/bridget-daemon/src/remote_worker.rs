@@ -702,11 +702,23 @@ fn fenced_prepare_canon(request: &WorkerPrepare) -> WorkerPrepare {
     canon
 }
 
-fn fenced_prepare_digest(
+// Après Release, le worker relit la seule préparation durable.
+// La reprise est liée au jeton en mémoire jusqu’au Start.
+fn workspace_digest(
     command: &WorkerCommandIdentity,
     request: &WorkerPrepare,
+    fenced: bool,
 ) -> Result<String, WorkerStoreError> {
-    json_digest(&(command, fenced_prepare_canon(request)))
+    if !fenced && request.resume.is_none() {
+        return json_digest(&(command, request));
+    }
+    let mut durable = if fenced {
+        fenced_prepare_canon(request)
+    } else {
+        request.clone()
+    };
+    durable.resume = None;
+    json_digest(&(command, durable))
 }
 
 fn restore_resume_workspace(
@@ -847,11 +859,7 @@ fn view_anchor_receipt_at(
         return Err(WorkerStoreError::Conflict);
     }
     if let Some(request) = request {
-        let expected = if current.fenced_previous.is_some() {
-            fenced_prepare_digest(command, request)?
-        } else {
-            json_digest(&(command, request))?
-        };
+        let expected = workspace_digest(command, request, current.fenced_previous.is_some())?;
         if current.prepare_digest != expected {
             return Err(WorkerStoreError::Conflict);
         }
@@ -1264,7 +1272,18 @@ impl WorkerStore {
         let mut receipt = self
             .read_command(identity)?
             .ok_or(WorkerStoreError::Unknown)?;
-        let canon = (prepared.request.clone(), prepared.prepared.clone());
+        let mut canon = (prepared.request.clone(), prepared.prepared.clone());
+        // La reprise n'autorise qu'un Start sur le jeton en mémoire.
+        // Le reçu conserve exactement le schéma historique.
+        if canon.0.resume.take().is_some()
+            && let Some(view) = canon
+                .1
+                .workspace
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            view.remove("salvage");
+        }
         if receipt.phase != WorkerCommandPhase::Reserved
             || receipt.placement != prepared.prepared.placement
             || prepared.command.command_id != identity.command_id
@@ -2091,23 +2110,28 @@ impl WorkerStore {
         let mut active_command_ids: HashSet<String> = protected_command_ids.clone();
         let mut active_task_ids: HashSet<String> = protected_task_ids.clone();
         let mut command_updated_at: BTreeMap<String, i64> = BTreeMap::new();
+        // Plusieurs commandes successives peuvent désigner le même chemin.
+        // Lire toute l'activité avant de borner le nombre de retraits.
+        let mut activity = BTreeMap::<PathBuf, i64>::new();
         for cmd in &commands {
             let last_ts = cmd.deadline_at.min(now).max(cmd.updated_at);
             command_updated_at.insert(cmd.identity.command_id.clone(), last_ts);
+            let checkout = cmd
+                .preparation
+                .as_ref()
+                .and_then(|(_, p)| p.workspace.as_ref())
+                .and_then(|ws| ws["path"].as_str());
+            if let Some(path) = checkout {
+                let latest = activity.entry(PathBuf::from(path)).or_default();
+                *latest = (*latest).max(last_ts);
+            }
             if !matches!(
                 cmd.phase,
                 WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
             ) {
                 active_command_ids.insert(cmd.identity.command_id.clone());
                 active_task_ids.insert(cmd.identity.task_id.clone());
-                // La mission en cours peut réutiliser le dossier que le reçu
-                // d'une ancienne commande terminale rendrait éligible.
-                if let Some((_, prepared)) = &cmd.preparation
-                    && let Some(path) = prepared
-                        .workspace
-                        .as_ref()
-                        .and_then(|workspace| workspace["path"].as_str())
-                {
+                if let Some(path) = checkout {
                     protected_paths.insert(PathBuf::from(path));
                 }
             }
@@ -2142,11 +2166,8 @@ impl WorkerStore {
         let mut known_repo_toplevels: BTreeSet<PathBuf> = BTreeSet::new();
         let mut receipt_worktree_paths: HashSet<PathBuf> = HashSet::new();
         let mut hit_limit = false;
+        let mut worktrees = BTreeMap::<PathBuf, (PathBuf, bool)>::new();
         for entry in entries.flatten() {
-            if candidates.len() >= max_purges {
-                hit_limit = true;
-                break;
-            }
             let path = entry.path();
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
@@ -2168,27 +2189,47 @@ impl WorkerStore {
             else {
                 continue;
             };
-            if let Some(rec) = receipt.record.as_ref()
-                && matches!(rec.strategy, crate::delegation::WorkspaceStrategy::Worktree)
-            {
-                let tl = PathBuf::from(&rec.toplevel);
-                if !tl.as_os_str().is_empty() {
-                    known_repo_toplevels.insert(tl);
-                }
-                receipt_worktree_paths.insert(PathBuf::from(&rec.path));
-            }
-            if active_command_ids.contains(&receipt.command.command_id)
-                || active_task_ids.contains(&receipt.command.task_id)
-            {
-                continue;
-            }
+            let active = active_command_ids.contains(&receipt.command.command_id)
+                || active_task_ids.contains(&receipt.command.task_id);
             let last_activity = command_updated_at
                 .get(&receipt.command.command_id)
                 .copied()
                 .unwrap_or(0)
                 .max(receipt_mtime);
+            if let Some(rec) = receipt.record.as_ref()
+                && matches!(rec.strategy, crate::delegation::WorkspaceStrategy::Worktree)
+            {
+                let tl = PathBuf::from(&rec.toplevel);
+                let wt = PathBuf::from(&rec.path);
+                receipt_worktree_paths.insert(wt.clone());
+                if receipt.commit_view.is_some()
+                    || tl.as_os_str().is_empty()
+                    || wt.parent() != Some(tl.join(".worktrees").as_path())
+                {
+                    protected_paths.insert(wt);
+                    continue;
+                }
+                // Même actif, ce reçu atteste le dépôt pour le balayage
+                // des autres chemins orphelins. Seul son checkout est protégé.
+                known_repo_toplevels.insert(tl.clone());
+                if active {
+                    protected_paths.insert(wt);
+                    continue;
+                }
+                let latest = activity.entry(wt.clone()).or_default();
+                *latest = (*latest).max(last_activity);
+                let (_, dirty) = worktrees.entry(wt).or_insert((tl, false));
+                *dirty |= rec.dirty == Some(true);
+                continue;
+            }
+            if active {
+                continue;
+            }
+            if candidates.len() >= max_purges {
+                hit_limit = true;
+                continue;
+            }
             let age_secs = now.saturating_sub(last_activity);
-
             if let Some(view) = receipt.commit_view.as_ref() {
                 if !view.closed || !valid_digest(&view.key) {
                     continue;
@@ -2237,46 +2278,39 @@ impl WorkerStore {
                     key: view.key.clone(),
                     view_path,
                 });
-            } else if let Some(record) = receipt.record.as_ref()
-                && matches!(
-                    record.strategy,
-                    crate::delegation::WorkspaceStrategy::Worktree
-                )
-            {
-                let min_age = if record.dirty == Some(true) {
-                    dirty_salvage_retention_secs
-                } else {
-                    clean_worktree_retention_secs
-                };
-                if age_secs < min_age {
-                    continue;
-                }
-                let toplevel = PathBuf::from(&record.toplevel);
-                let wt_path = PathBuf::from(&record.path);
-                if wt_path.parent() != Some(toplevel.join(".worktrees").as_path()) {
-                    continue;
-                }
-                if protected_paths.contains(&wt_path) {
-                    continue;
-                }
-                if age_secs < dirty_salvage_retention_secs && skipped_dirty.contains_key(&wt_path) {
-                    continue;
-                }
-                if !fs::symlink_metadata(&wt_path).is_ok_and(|m| m.is_dir()) {
-                    continue;
-                }
-                let short_id = wt_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&receipt.command.task_id)
-                    .to_owned();
-                candidates.push(Candidate::Worktree {
-                    toplevel,
-                    worktree_path: wt_path,
-                    short_id,
-                    age_secs,
-                });
             }
+        }
+        for (wt_path, (toplevel, dirty)) in worktrees {
+            if candidates.len() >= max_purges {
+                hit_limit = true;
+                break;
+            }
+            let age_secs = now.saturating_sub(activity[&wt_path]);
+            let min_age = if dirty {
+                dirty_salvage_retention_secs
+            } else {
+                clean_worktree_retention_secs
+            };
+            if age_secs < min_age
+                || protected_paths.contains(&wt_path)
+                || (age_secs < dirty_salvage_retention_secs && skipped_dirty.contains_key(&wt_path))
+                || !fs::symlink_metadata(&wt_path).is_ok_and(|m| m.is_dir())
+            {
+                continue;
+            }
+            let Some(short_id) = wt_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            candidates.push(Candidate::Worktree {
+                toplevel,
+                worktree_path: wt_path,
+                short_id,
+                age_secs,
+            });
         }
 
         // Balayage complémentaire des worktrees orphelins (dont le reçu > 7 j a
@@ -2328,7 +2362,8 @@ impl WorkerStore {
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
-                    let age_secs = now.saturating_sub(wt_mtime);
+                    let last_activity = activity.get(&wt_path).copied().unwrap_or_default();
+                    let age_secs = now.saturating_sub(wt_mtime.max(last_activity));
                     if age_secs < clean_worktree_retention_secs {
                         continue;
                     }
@@ -2467,7 +2502,7 @@ impl WorkerStore {
             report.salvage_refs_expired += crate::disk_maintenance::prune_expired_salvage_refs(
                 &repo,
                 now,
-                cfg.salvage_ref_retention_days,
+                cfg.salvage_ref_retention_days.max(cfg.db_retention_days),
             );
         }
         let _ = crate::disk_maintenance::trim_federation_logs_default();
@@ -4672,7 +4707,7 @@ impl WorkerStore {
             return Err(WorkerStoreError::Conflict);
         }
         self.fenced_workspace_locked(previous, placement, workspace)?;
-        let digest = fenced_prepare_digest(command, request)?;
+        let digest = workspace_digest(command, request, true)?;
         let path = self.workspace_path(command);
         let proof = proof::BindProof {
             version: STORE_VERSION,
@@ -4727,7 +4762,7 @@ impl WorkerStore {
         retained: Option<crate::delegation::WorkspaceRecord>,
     ) -> Result<crate::delegation::WorkspaceRecord, WorkerStoreError> {
         self.health()?;
-        let digest = json_digest(&(command, request))?;
+        let digest = workspace_digest(command, request, false)?;
         let path = self.workspace_path(command);
         if let Some(receipt) = proof::read_workspace_receipt(&self.root, &self.worker, command)? {
             if receipt.worker != self.worker
@@ -4737,7 +4772,7 @@ impl WorkerStore {
             {
                 return Err(WorkerStoreError::Conflict);
             }
-            let record = receipt.record.ok_or(WorkerStoreError::Workspace(
+            let mut record = receipt.record.ok_or(WorkerStoreError::Workspace(
                 WorkerRefusal::WorkspacePrepareIncomplete,
             ))?;
             crate::workspace_failure::stage(
@@ -4745,6 +4780,9 @@ impl WorkerStore {
                 crate::workspace_git::report(&record),
             )
             .map_err(workspace_failure)?;
+            if let Some(retained) = retained {
+                record.salvage = retained.salvage;
+            }
             return Ok(record);
         }
         let Some(bridget_transport::protocol::WorkspaceRequest::Worktree { base_ref, branch }) =
@@ -4771,7 +4809,11 @@ impl WorkerStore {
             }
             self.admit(MAX_METADATA_BYTES as u64, 1)?;
             private_dir(&self.root.join("workspaces"))?;
-            receipt.record = Some(record.clone());
+            // Le reçu privé d'espace de travail reste lisible par l'ancien
+            // worker. La preuve Git permet de retrouver la référence.
+            let mut strict = record.clone();
+            strict.salvage = None;
+            receipt.record = Some(strict);
             self.persist(&path, &receipt)?;
             return Ok(record);
         }
@@ -8831,32 +8873,21 @@ impl WorkerRuntime {
     /// préparations en attente de Start, y compris sans reçu de commande.
     fn collect_native_sessions(&self, now: i64) -> Result<(), WorkerRefusal> {
         let commands = self.store.commands().map_err(refuse)?;
-        let mut live = HashSet::new();
-        for command in &commands {
-            if matches!(
-                command.phase,
-                WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
-            ) {
-                continue;
-            }
-            if let Some(child) = &command.child_id {
-                live.insert(child.as_str());
-            }
-            if let Some((request, _)) = &command.preparation
-                && let Some(source) = &request.resume
-            {
-                live.insert(source.child_id.as_str());
-            }
-        }
-        for prepared in self
+        let running = commands
+            .iter()
+            .filter(|cmd| {
+                !matches!(
+                    cmd.phase,
+                    WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
+                )
+            })
+            .filter_map(|cmd| cmd.child_id.as_deref());
+        let sources = self
             .prepared
             .values()
             .chain(self.held.values().map(|h| &h.prepared))
-        {
-            if let Some(source) = &prepared.request.resume {
-                live.insert(source.child_id.as_str());
-            }
-        }
+            .filter_map(|p| p.request.resume.as_ref().map(|s| s.child_id.as_str()));
+        let live = running.chain(sources).collect();
         crate::native_session::collect(&self.config.state_root.join("sessions"), now, &live);
         Ok(())
     }
@@ -9602,12 +9633,8 @@ impl WorkerRuntime {
             || prepared.prepared.definition != start.definition
             || prepared.prepared.child_policy != start.child_policy
             || prepared.prepared.effective_posture != start.effective_posture
-            || prepared
-                .request
-                .resume
-                .as_ref()
-                .is_some_and(|r| r.fallback_allowed)
-                != start.resume_fallback_context.is_some()
+            || prepared.request.resume.as_ref().map(|r| &r.child_id)
+                != start.resume_child_id.as_ref()
             || (prepared.request.resume.is_some() && start.neutral_context)
             || !safe_component(&start.child_id)
             || !safe_component(&command.instance_id)
@@ -9708,21 +9735,12 @@ impl WorkerRuntime {
                 crate::wrapper::NATIVE_MISSION_BOOTSTRAP_ENV.into(),
                 OsString::from(
                     serde_json::to_string(&crate::wrapper::NativeMissionBootstrap {
-                        resume: prepared
-                            .request
-                            .resume
-                            .as_ref()
-                            .map(|source| {
-                                crate::native_session::stage(
-                                    &self.config.state_root.join("sessions"),
-                                    &start.child_id,
-                                    &source.child_id,
-                                    start.deadline_at,
-                                    start.resume_fallback_context.as_ref(),
-                                )
-                            })
-                            .transpose()
-                            .map_err(|_| WorkerRefusal::ResumeSessionMissing)?,
+                        resume: start.resume_child_id.clone().map(|source_child| {
+                            crate::native_session::Launch {
+                                source_child,
+                                deadline_at: start.deadline_at,
+                            }
+                        }),
                         instance_id: command.instance_id.clone(),
                         mission_id: start.mission_id.clone(),
                     })
@@ -10149,7 +10167,6 @@ impl WorkerRuntime {
                     Some(match kind.as_str() {
                         "command_missing" => Failure::CommandMissing,
                         "model_not_accepted" => Failure::ModelNotAccepted,
-                        "resume_session_missing" => Failure::ResumeSessionMissing,
                         _ => Failure::NegotiationFailed,
                     })
                 }
@@ -12633,6 +12650,7 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
             prepare_digest: digest_bytes(cmd_id.as_bytes()),
             fenced_previous: None,
             record: Some(crate::delegation::WorkspaceRecord {
+                salvage: None,
                 strategy: crate::delegation::WorkspaceStrategy::Worktree,
                 state: crate::delegation::WorkspaceState::Kept,
                 toplevel: repo.to_string_lossy().into_owned(),
@@ -12712,9 +12730,43 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
         "la branche et le commit doivent rester intacts dans .git"
     );
 
+    // La reprise terminée il y a une heure protège le chemin, même si
+    // le premier reçu est échu et si le lot est limité à une suppression.
+    write_ws(
+        "cmd-suite",
+        "task-suite",
+        "bridget/dirty456",
+        &wt_dirty,
+        &base_sha,
+    );
+    let suite = WorkerCommandIdentity {
+        command_id: "cmd-suite".into(),
+        task_id: "task-suite".into(),
+        instance_id: "inst-1".into(),
+        generation: 1,
+    };
+    let last = std::time::UNIX_EPOCH + Duration::from_secs(now as u64 + 48 * 3600);
+    File::open(store.workspace_path(&suite))
+        .unwrap()
+        .set_modified(last)
+        .unwrap();
+    skipped_dirty.clear();
+    let recent = store.prune_stale_workspace_checkouts_with_config(
+        now + 49 * 3600,
+        &cfg,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut skipped_dirty,
+        1,
+    );
+    assert_eq!(recent.worktrees_removed, 0);
+    assert!(wt_dirty.join("uncommitted.txt").is_file());
+    skipped_dirty.clear();
+
     // Apres 49 h : wt_dirty est sauve sans perte dans refs/bridget-salvage/dirty456 puis retire du disque.
     let salvaged = store.prune_stale_workspace_checkouts_with_config(
-        now + 49 * 3600,
+        now + 97 * 3600,
         &cfg,
         &HashSet::new(),
         &HashSet::new(),
@@ -12787,6 +12839,7 @@ fn spec409_prune_stale_commit_view_removes_readonly_tree_and_keeps_open_view() {
             prepare_digest: digest_bytes(cmd_id.as_bytes()),
             fenced_previous: None,
             record: Some(crate::delegation::WorkspaceRecord {
+                salvage: None,
                 strategy: crate::delegation::WorkspaceStrategy::CommitView,
                 state: if closed {
                     crate::delegation::WorkspaceState::Kept
@@ -12965,6 +13018,7 @@ fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
         prepare_digest: digest_bytes(b"cmd-active"),
         fenced_previous: None,
         record: Some(crate::delegation::WorkspaceRecord {
+            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             state: crate::delegation::WorkspaceState::Active,
             toplevel: repo.to_string_lossy().into_owned(),

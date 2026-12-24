@@ -40,7 +40,7 @@ class PostDeliveryTests(unittest.TestCase):
             _git(repo, "branch", branch)
             marker = repo / ".git" / "bridget-resume" / hashlib.sha256(branch.encode()).hexdigest()
             marker.parent.mkdir()
-            marker.write_bytes(b"1")
+            marker.write_text(str(30 * 86400), encoding="ascii")
             report = post_delivery.check_and_clean_local_git(repo, prune_remotes=False)
             self.assertEqual(report["removed_branches"], [])
             self.assertEqual(report["preserved_branches"][0]["reason"], "reprise_conversation")

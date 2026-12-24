@@ -362,10 +362,7 @@ impl WorkerReadView<'_> {
                 return Err(WorkerRefusal::PlacementMismatch);
             }
         };
-        if !origin.success()
-            || origin.truncated
-            || origin.stdout.trim_end_matches(['\r', '\n']) != mapping.expected_git_identity
-        {
+        if !crate::workspace_git::identity_matches(&origin, &root, &mapping.expected_git_identity) {
             let code = if !origin.success() {
                 "git_origin_unreadable"
             } else if origin.truncated {
@@ -466,7 +463,6 @@ impl WorkerReadView<'_> {
         protocol: &str,
     ) -> Result<(), WorkerRefusal> {
         if let Some(resume) = &request.resume
-            && !resume.fallback_allowed
             && crate::native_session::load(
                 &self.config.state_root.join("sessions"),
                 &resume.child_id,
@@ -596,11 +592,11 @@ impl WorkerReadView<'_> {
             )
             .map_err(refuse)?
             .ok_or(WorkerRefusal::UnknownExecution)?;
-            let expected_digest = if receipt.fenced_previous.is_some() {
-                fenced_prepare_digest(&prepared.command, &prepared.request)
-            } else {
-                json_digest(&(&prepared.command, &prepared.request))
-            }
+            let expected_digest = workspace_digest(
+                &prepared.command,
+                &prepared.request,
+                receipt.fenced_previous.is_some(),
+            )
             .map_err(refuse)?;
             if receipt.worker != *self.identity
                 || receipt.command != prepared.command

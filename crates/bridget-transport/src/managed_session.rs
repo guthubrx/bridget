@@ -12,24 +12,27 @@ use crate::protocol::{
 use crate::transport::{Transport, TransportError};
 use bridget_core::BridgetMessage;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::AtomicBool,
+    mpsc::{Receiver, RecvTimeoutError},
+};
+use std::time::{Duration, Instant};
 
 /// Échéance monotone de la négociation synchrone sur le fil de lancement.
 /// Les lecteurs et le traitement des tours ne l'héritent pas.
 #[derive(Clone)]
 pub struct StartupBudget {
-    deadline: std::time::Instant,
-    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Instant,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 thread_local! {
     static STARTUP: std::cell::RefCell<Option<StartupBudget>> = const { std::cell::RefCell::new(None) };
 }
 impl StartupBudget {
-    pub fn new(
-        remaining: std::time::Duration,
-        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Self {
+    pub fn new(remaining: Duration, cancelled: Option<Arc<AtomicBool>>) -> Self {
         Self {
-            deadline: std::time::Instant::now() + remaining.min(std::time::Duration::from_secs(20)),
+            deadline: Instant::now() + remaining.min(Duration::from_secs(20)),
             cancelled,
         }
     }
@@ -43,59 +46,37 @@ impl StartupBudget {
         let _guard = Reset(STARTUP.replace(Some(self.clone())));
         start()
     }
-    pub fn remaining(&self) -> std::time::Duration {
+    pub fn remaining(&self) -> Duration {
         if self
             .cancelled
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
         {
-            return std::time::Duration::ZERO;
+            return Duration::ZERO;
         }
-        self.deadline
-            .saturating_duration_since(std::time::Instant::now())
+        self.deadline.saturating_duration_since(Instant::now())
     }
     pub(crate) fn active() -> bool {
         STARTUP.with_borrow(Option::is_some)
     }
     pub(crate) fn check() -> Result<(), TransportError> {
-        if STARTUP.with_borrow(|scope| {
-            scope
-                .as_ref()
-                .is_some_and(|budget| budget.remaining().is_zero())
-        }) {
+        let expired = |b: &Self| b.remaining().is_zero();
+        if STARTUP.with_borrow(|scope| scope.as_ref().is_some_and(expired)) {
             return Err(TransportError::DeliveryFailed(
                 "resume_session_missing".into(),
             ));
         }
         Ok(())
     }
-    pub(crate) fn cleanup() -> std::time::Duration {
-        use std::time::Duration;
-        STARTUP.with_borrow(|scope| {
-            scope.as_ref().map_or(Duration::from_secs(4), |budget| {
-                budget
-                    .deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .clamp(Duration::from_millis(500), Duration::from_secs(2))
-            })
-        })
-    }
-    pub(crate) fn recv<T>(
-        rx: &std::sync::mpsc::Receiver<T>,
-        timeout: std::time::Duration,
-    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
-        use std::{
-            sync::mpsc::RecvTimeoutError,
-            time::{Duration, Instant},
-        };
+    pub(crate) fn recv<T>(rx: &Receiver<T>, timeout: Duration) -> Result<T, RecvTimeoutError> {
         let Some(budget) = STARTUP.with_borrow(Clone::clone) else {
             return rx.recv_timeout(timeout);
         };
-        let start = Instant::now();
+        let until = Instant::now() + timeout;
         loop {
             let remaining = budget
                 .remaining()
-                .min(timeout.saturating_sub(start.elapsed()));
+                .min(until.saturating_duration_since(Instant::now()));
             if remaining.is_zero() {
                 return Err(RecvTimeoutError::Timeout);
             }
@@ -129,10 +110,14 @@ pub fn stop_owned_child(
             return Ok(());
         }
         // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
-        if unsafe { libc::kill(target, signal) } < 0
-            && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        {
-            return Err(std::io::Error::last_os_error());
+        if unsafe { libc::kill(target, signal) } < 0 {
+            let error = std::io::Error::last_os_error();
+            // macOS répond EPERM pour un groupe dont le chef vient de finir sans être
+            // encore récolté. Rien n'est conclu ici : la boucle constate la disparition,
+            // sinon le signal suivant part et l'échec final reste annoncé.
+            if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+                return Err(error);
+            }
         }
         let deadline = started + budget.mul_f64((index + 1) as f64 / 2.0);
         while std::time::Instant::now() < deadline {
@@ -373,42 +358,6 @@ fn continuation_fallback(
     }
 }
 
-/// Le demandeur peut lui-même être un agent géré. Masquer ses arguments
-/// privés avant de tronquer un détail d'outil, y compris si un adaptateur
-/// encapsule les paramètres dans une chaîne ou un objet intermédiaire.
-pub(crate) fn journal_tool_input(input: &serde_json::Value) -> String {
-    let serialized = input.to_string();
-    if serialized.contains("resume_fallback_context") {
-        return "[arguments privés]".into();
-    }
-    serialized
-}
-
-/// Contexte privé, appliqué après journalisation. Seule la consigne de la
-/// mission désignée consomme le repli, même si une autre livraison la précède.
-#[derive(Default)]
-pub(crate) struct PrivateInstructions {
-    pub profile: Option<String>,
-    pub fallback: Option<(String, String)>,
-}
-
-impl PrivateInstructions {
-    pub fn for_message(&mut self, id: &str) -> Option<String> {
-        if self
-            .fallback
-            .as_ref()
-            .is_some_and(|(mission, _)| mission == id)
-        {
-            let (_, context) = self.fallback.take()?;
-            return Some(match &self.profile {
-                Some(profile) => format!("{profile}\n\n{context}"),
-                None => context,
-            });
-        }
-        self.profile.clone()
-    }
-}
-
 /// Certains moteurs n'identifient la session chargée qu'au premier tour.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ResumeConfirmation {
@@ -476,16 +425,6 @@ pub trait ManagedSession: Transport {
     ) -> Result<(), TransportError> {
         Err(TransportError::DeliveryFailed(
             "contexte privé de profil non pris en charge".to_string(),
-        ))
-    }
-
-    fn set_resume_fallback(
-        &mut self,
-        _mission: &str,
-        _context: String,
-    ) -> Result<(), TransportError> {
-        Err(TransportError::DeliveryFailed(
-            "resume_session_missing".into(),
         ))
     }
 
@@ -660,6 +599,23 @@ mod tests {
         assert!(unsafe { libc::kill(-(child.id() as i32), 0) } < 0);
     }
 
+    /// Un enfant qui finit pendant l'arrêt est un arrêt réussi. Sur macOS, l'instant
+    /// entre sa fin et sa récolte répond EPERM : répéter pour passer par cette fenêtre.
+    #[test]
+    fn enfant_qui_finit_pendant_l_arret_est_confirme() {
+        use std::os::unix::process::CommandExt;
+        for attempt in 0..150u64 {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", ":"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(attempt * 40));
+            stop_owned_child(&mut child, true, std::time::Duration::from_secs(2))
+                .unwrap_or_else(|error| panic!("essai {attempt} : {error}"));
+        }
+    }
+
     #[test]
     fn contexte_fournisseur_et_attente_restent_deux_faits_distincts() {
         let identity = ManagedProviderIdentity {
@@ -705,19 +661,5 @@ mod tests {
             continuation_fallback(Some(observed), ProviderOperation::Resume),
             ManagedContinuation::Refused { reason } if reason == "continuation_not_implemented"
         ));
-    }
-
-    #[test]
-    fn resume339_repli_lie_uniquement_a_la_premiere_consigne() {
-        let mut private = PrivateInstructions {
-            profile: Some("profil".into()),
-            fallback: Some(("mission".into(), "repli".into())),
-        };
-        assert_eq!(private.for_message("message").as_deref(), Some("profil"));
-        assert_eq!(
-            private.for_message("mission").as_deref(),
-            Some("profil\n\nrepli")
-        );
-        assert_eq!(private.for_message("mission").as_deref(), Some("profil"));
     }
 }

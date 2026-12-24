@@ -1799,39 +1799,10 @@ pub(super) fn on_attach_rejected(
     None
 }
 
-/// Un contrôle accepté avant le premier tour ne garantit pas la session.
-/// Seule la connexion principale de l'enfant de cette tâche peut la refuser.
-pub(super) fn on_session_resume_rejected(
-    conn_id: &str,
-    state: &Arc<Mutex<DaemonState>>,
-) -> Option<DaemonToWrapper> {
-    let st = state.lock().recover_poison();
-    let instance = st.conn_instances.get(conn_id)?;
-    let presence = st.presences.get(instance)?;
-    if !st.auxiliary_connections.contains(conn_id)
-        && let Ok(Some(mut task)) = st.delegation_store.for_child(&presence.name)
-        && task.child_instance.as_ref() == Some(instance)
-        && task.session_resume.is_some()
-        && task.definition.protocol == "claude_stream_json"
-        && task.session_resumed != Some(true)
-        && !task.terminal()
-    {
-        task.session_resumed = Some(false);
-        task.state = "failed".into();
-        task.error = Some("resume_session_missing".into());
-        if let Err(error) = st.delegation_store.save(&task) {
-            warn!(
-                "Échec d'enregistrement du refus de reprise pour {} : {error}",
-                task.task_id
-            );
-        }
-    }
-    None
-}
-
 pub(super) fn on_journal_ready(
     receipt_probe: bool,
     session_resumed: Option<bool>,
+    session_saved: bool,
     conn_id: &str,
     state: &Arc<Mutex<DaemonState>>,
 ) -> Option<DaemonToWrapper> {
@@ -1849,15 +1820,24 @@ pub(super) fn on_journal_ready(
         });
     };
     presence.journal_available = true;
-    let child = session_resumed.map(|outcome| (presence.name.clone(), outcome));
-    if let Some((child, outcome)) = child
+    let child = presence.name.clone();
+    if (session_saved || session_resumed.is_some())
         && !st.auxiliary_connections.contains(conn_id)
         && let Ok(Some(mut task)) = st.delegation_store.for_child(&child)
         && task.child_instance.as_deref() == Some(&instance_id)
-        && task.session_resume.is_some()
-        && task.session_resumed.is_none()
+        && ((session_saved && task.remote_placement.is_some() && !task.remote_session_saved)
+            || (session_resumed.is_some()
+                && task.session_resume.is_some()
+                && task.session_resumed.is_none()))
     {
-        task.session_resumed = Some(outcome);
+        if task.session_resume.is_some() && task.session_resumed.is_none() {
+            task.session_resumed = session_resumed;
+            if session_resumed == Some(false) && !task.terminal() {
+                task.state = "failed".into();
+                task.error = Some("resume_session_missing".into());
+            }
+        }
+        task.remote_session_saved |= session_saved && task.remote_placement.is_some();
         if let Err(error) = st.delegation_store.save(&task) {
             warn!("reprise non enregistrée pour {} : {error}", task.task_id);
         }
@@ -4114,7 +4094,6 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::Register { .. }
                 | WrapperToDaemon::DiskSpace { .. }
                 | WrapperToDaemon::JournalReady { .. }
-                | WrapperToDaemon::SessionResumeRejected
                 | WrapperToDaemon::TerminalSessionReady
                 | WrapperToDaemon::Unregister
                 | WrapperToDaemon::Send { .. }
@@ -4428,7 +4407,6 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::Register { .. }
                 | WrapperToDaemon::DiskSpace { .. }
                 | WrapperToDaemon::JournalReady { .. }
-                | WrapperToDaemon::SessionResumeRejected
                 | WrapperToDaemon::TerminalSessionReady
                 | WrapperToDaemon::Unregister
                 | WrapperToDaemon::Send { .. }

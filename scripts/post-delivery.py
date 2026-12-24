@@ -280,10 +280,11 @@ def retained_branch(common: Path, branch: str) -> bool:
     try:
         if directory.is_symlink() or marker.is_symlink():
             return True
-        return time.time() - marker.stat().st_mtime <= 90 * 86400
+        duration = int(marker.read_text(encoding="ascii"))
+        return duration < 86400 or time.time() - marker.stat().st_mtime <= duration
     except FileNotFoundError:
         return False
-    except OSError:
+    except (OSError, ValueError):
         return True
 
 

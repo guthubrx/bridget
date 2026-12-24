@@ -181,6 +181,44 @@ class PremiereVue(unittest.TestCase):
             self.assertEqual(res["mapping"]["remote_root"], str(repo))
             self.assertEqual(res["mapping"]["expected_git_identity"], "https://github.com/guthubrx/75.roadmap.git")
 
+            # Sans adresse distante, le dépôt est reconnu par son chemin, puis
+            # retrouvé tel quel même si une adresse est ajoutée plus tard.
+            local = root / "local"
+            subprocess.run(["git", "clone", "-q", str(repo), str(local)], check=True)
+            subprocess.run(["git", "remote", "remove", "origin"], cwd=local, check=True)
+            request = {
+                "registry": str(reg_path), "machine_id": "monordinateur", "origin_host": "monordinateur",
+                "source_root": str(local), "cwd": str(local), "commit": head, "project_id": None,
+                "origin_worker_registry": True, "objects_only": True,
+            }
+            first = prep.prepare(dict(request))
+            self.assertEqual(first["mapping"]["expected_git_identity"], str(local))
+            subprocess.run(["git", "remote", "add", "origin", "https://example.invalid/local.git"], cwd=local, check=True)
+            self.assertEqual(prep.prepare(dict(request))["mapping"], first["mapping"])
+
+            # Un premier lancement depuis un dossier de travail secondaire
+            # rattache le dépôt principal, pas ce dossier.
+            main = root / "principal"
+            linked = main / ".worktrees" / "essai"
+            subprocess.run(["git", "clone", "-q", str(repo), str(main)], check=True)
+            subprocess.run(["git", "remote", "remove", "origin"], cwd=main, check=True)
+            subprocess.run(["git", "worktree", "add", "-q", "-b", "essai", str(linked)], cwd=main, check=True)
+            second = prep.prepare(dict(request, source_root=str(main), cwd=str(linked)))
+            self.assertEqual(second["mapping"]["remote_root"], str(main))
+            self.assertEqual(second["mapping"]["expected_git_identity"], str(main))
+
+            # Le chemin seul ne suffit pas : le dépôt doit encore être lisible.
+            (local / ".git").rename(local / "ancien-git")
+            authority = {"worker_id": "worker-mac", "provisioning_revision": 1, "credential_fingerprint": "a" * 64}
+            with self.assertRaisesRegex(prep.Refused, "project_preparation_destination_occupied"):
+                prep.remote_inspect(dict(request, project_id=first["project_id"], authority=authority), reg_path)
+
+            long = root / ("a" * 130) / ("b" * 130)
+            subprocess.run(["git", "clone", "-q", str(repo), str(long)], check=True)
+            subprocess.run(["git", "remote", "remove", "origin"], cwd=long, check=True)
+            with self.assertRaisesRegex(prep.Refused, "project_preparation_git_remote_missing"):
+                prep.prepare(dict(request, source_root=str(long), cwd=str(long)))
+
 
 if __name__ == "__main__":
     unittest.main()

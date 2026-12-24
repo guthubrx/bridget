@@ -135,8 +135,8 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             Some("expected_base_commit"),
         ),
         "project_preparation_git_remote_missing" => (
-            "Configurer une adresse remote.origin.url sur ce dépôt Git local ou déclarer sa correspondance avant de relancer.",
-            "La préparation automatique sur la machine source requiert une identité Git locale explicite (git config --local --get remote.origin.url) pour attester le dépôt auprès du worker. Ajoutez une origine Git (par exemple git remote add origin ...) ou demandez au responsable Bridget une correspondance explicite. Conserver la clé et lire detail.admission avant toute reprise.",
+            "Corriger l’adresse remote.origin.url de ce dépôt Git local ou déclarer sa correspondance avant de relancer.",
+            "L’adresse remote.origin.url de ce dépôt est vide, trop longue ou contient des caractères interdits, ou le dépôt n’en a pas et son chemin dépasse 256 octets. Corrigez l’adresse avec git remote set-url origin, ou ajoutez-en une avec git remote add origin. Conserver la clé et lire detail.admission avant toute reprise.",
             Some("cwd"),
         ),
         "project_preparation_mapping_changed" => (
@@ -306,7 +306,7 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
         ),
         "resume_session_missing" => (
             "Vérifiez la disponibilité de la session sur la machine de la tâche close.",
-            "La session du moteur est absente ou sa reprise ne peut être confirmée. Après vérification du reçu et de l'arrêt, demandez à l'utilisateur le contexte à fournir dans resume_fallback_context pour une nouvelle demande avec repli.",
+            "La session du moteur est absente ou sa reprise ne peut être confirmée. Après vérification du reçu et de l'arrêt, créez une mission ordinaire en joignant le résumé dont vous disposez à sa consigne.",
             Some("resume_task_id"),
         ),
         "resume_workspace_missing" => (
@@ -829,7 +829,7 @@ pub(super) fn worker_action(reason: bridget_transport::protocol::WorkerRefusal) 
     use bridget_transport::protocol::WorkerRefusal::*;
     match reason {
         ResumeSessionMissing => {
-            "Vérifiez la session du moteur sur cet hôte. Si elle est perdue, demandez à l'utilisateur le contexte à transmettre pour un repli explicite."
+            "Vérifiez la session du moteur sur cet hôte. Si elle est perdue, après confirmation de l'arrêt, créez une mission ordinaire avec un résumé dans la consigne."
         }
         ResumeWorkspaceMissing => {
             "Vérifiez que le dossier de la tâche close existe toujours sur cet hôte et que le worktree est resté sur sa branche."

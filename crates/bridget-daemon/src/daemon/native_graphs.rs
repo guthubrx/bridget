@@ -13471,7 +13471,6 @@ mod tests {
             reply_timeout: None,
             workspace: None,
             resume_task_id: None,
-            resume_fallback_context: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,
@@ -13692,6 +13691,7 @@ mod tests {
                 1,
             );
             task.workspace = Some(crate::delegation::WorkspaceRecord {
+                salvage: None,
                 strategy: crate::delegation::WorkspaceStrategy::Worktree,
                 commit_view: None,
                 state: crate::delegation::WorkspaceState::Kept,
@@ -16520,6 +16520,7 @@ mod tests {
             permission_digest: "perm".into(),
         });
         producer.workspace = Some(crate::delegation::WorkspaceRecord {
+            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             commit_view: None,
             state: crate::delegation::WorkspaceState::Kept,
@@ -18997,7 +18998,6 @@ mod tests {
                     workspace: None,
                     child_requests: None,
                     resume_task_id: None,
-                    resume_fallback_context: None,
                     keep_alive_secs: None,
                     resume_on_limit: Some(false),
                     brief: None,
@@ -21121,6 +21121,7 @@ mod tests {
         prod.workspace_report_mission = None;
         prod.error = Some("livraison échouée: timeout ACP pour session/prompt".into());
         prod.workspace = Some(crate::delegation::WorkspaceRecord {
+            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             state: crate::delegation::WorkspaceState::Active,
             toplevel: "/Users/moi/Nextcloud/10.Scripts/73.parix".into(),
@@ -21846,6 +21847,7 @@ mod tests {
                 permission_digest: "perm".into(),
             });
             t.workspace = Some(crate::delegation::WorkspaceRecord {
+                salvage: None,
                 strategy: crate::delegation::WorkspaceStrategy::Worktree,
                 commit_view: None,
                 state: crate::delegation::WorkspaceState::Kept,
@@ -22328,6 +22330,7 @@ mod tests {
             permission_digest: "perm".into(),
         });
         parent_task.workspace = Some(crate::delegation::WorkspaceRecord {
+            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             commit_view: None,
             state: crate::delegation::WorkspaceState::Kept,

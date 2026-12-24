@@ -76,7 +76,6 @@ pub enum ClaudeIsolatedDecisionError {
 /// Contexte de validation `--resume` déplacée hors du chemin spawn (reader).
 struct ResumeBootstrap {
     attempted_id: String,
-    alive: Arc<AtomicBool>,
     command: String,
     args: Vec<String>,
     environment: Vec<(String, String)>,
@@ -263,20 +262,6 @@ struct StrictResume {
     expected: String,
     ready: Option<mpsc::Sender<()>>,
     state: Arc<Mutex<ResumeConfirmation>>,
-    initialize_sent: Arc<AtomicBool>,
-}
-
-impl StrictResume {
-    fn allow_prompt(&mut self) {
-        if let Some(tx) = self.ready.take() {
-            let _ = tx.send(());
-        }
-    }
-
-    fn reject(&mut self) {
-        *self.state.lock().recover_poison() = ResumeConfirmation::Rejected;
-        self.ready.take();
-    }
 }
 
 pub struct ClaudeStreamJsonTransport {
@@ -287,7 +272,7 @@ pub struct ClaudeStreamJsonTransport {
     alive: Arc<AtomicBool>,
     shutdown_started: AtomicBool,
     busy: Arc<AtomicBool>,
-    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
+    private_profile_instructions: Arc<Mutex<Option<String>>>,
     neutral: Option<NeutralReader>,
     /// Expéditeur de la mission neutre, connu à sa première consigne.
     neutral_owner: Option<String>,
@@ -338,28 +323,12 @@ impl ClaudeStreamJsonTransport {
         inherit_stderr: bool,
         session_id: &str,
     ) -> Result<Self, TransportError> {
-        Self::spawn_resuming_with_budget(
-            options,
-            environment,
-            inherit_stderr,
-            session_id,
-            RESUME_HANDSHAKE,
-        )
-    }
-
-    pub fn spawn_resuming_with_budget(
-        options: ClaudeStreamJsonOptions,
-        environment: &[(String, String)],
-        inherit_stderr: bool,
-        session_id: &str,
-        remaining: Duration,
-    ) -> Result<Self, TransportError> {
         Self::spawn_with_environment_and_policy(
             options,
             environment,
             inherit_stderr,
             BackgroundWaitPolicy::default(),
-            Some((session_id, remaining.min(RESUME_HANDSHAKE))),
+            Some(session_id),
         )
     }
 
@@ -376,7 +345,7 @@ impl ClaudeStreamJsonTransport {
         environment: &[(String, String)],
         inherit_stderr: bool,
         background_policy: BackgroundWaitPolicy,
-        strict_resume: Option<(&str, Duration)>,
+        strict_resume: Option<&str>,
     ) -> Result<Self, TransportError> {
         if options.queue_capacity == 0 {
             return Err(TransportError::DeliveryFailed(
@@ -390,21 +359,26 @@ impl ClaudeStreamJsonTransport {
             _ => None,
         };
         let started = Instant::now();
-        let budget = strict_resume.map_or(Duration::ZERO, |(_, budget)| budget);
-        let strict_resume = strict_resume.map(|(id, _)| id);
-        let resume_confirmation =
-            strict_resume.map(|_| Arc::new(Mutex::new(ResumeConfirmation::Pending)));
-        let initialize_sent = Arc::new(AtomicBool::new(false));
         let mut confirmation = None;
+        let mut resume_confirmation = None;
+        let mut reader_resume = None;
         let attempted_resume = if let Some(id) = strict_resume {
-            if budget.is_zero() || id.is_empty() || options.neutral.is_some() {
+            if id.is_empty() || options.neutral.is_some() {
                 return Err(TransportError::DeliveryFailed(
                     "resume_session_missing".into(),
                 ));
             }
             strip_resume_arg(&mut options.args);
             crate::claude_provider_session::inject_resume_arg(&mut options.args, id);
-            confirmation = Some(mpsc::channel());
+            let (tx, rx) = mpsc::channel();
+            let state = Arc::new(Mutex::new(ResumeConfirmation::Pending));
+            reader_resume = Some(StrictResume {
+                expected: id.into(),
+                ready: Some(tx),
+                state: state.clone(),
+            });
+            resume_confirmation = Some(state);
+            confirmation = Some(rx);
             None
         } else {
             prepare_launch_args(&mut options.args, session_store.as_ref())
@@ -430,7 +404,7 @@ impl ClaudeStreamJsonTransport {
         ));
         let alive = Arc::new(AtomicBool::new(true));
         let busy = Arc::new(AtomicBool::new(false));
-        let private_instructions = Arc::new(Mutex::new(Default::default()));
+        let private_profile_instructions = Arc::new(Mutex::new(None));
         let events = Arc::new(Mutex::new(VecDeque::new()));
         let journal = Arc::new(Mutex::new(None));
         let session_store_handle = Arc::new(Mutex::new(session_store));
@@ -438,7 +412,6 @@ impl ClaudeStreamJsonTransport {
         let pinned_model = pinned_model_from_args(&options.args);
         let resume_bootstrap = attempted_resume.map(|attempted_id| ResumeBootstrap {
             attempted_id,
-            alive: Arc::clone(&alive),
             command: options.command.clone(),
             args: options.args.clone(),
             environment: environment.to_vec(),
@@ -459,16 +432,7 @@ impl ClaudeStreamJsonTransport {
             provider_kind.clone(),
             pinned_model,
             resume_bootstrap,
-            confirmation
-                .as_ref()
-                .zip(strict_resume)
-                .zip(resume_confirmation.as_ref())
-                .map(|(((tx, _), id), state)| StrictResume {
-                    expected: id.to_owned(),
-                    ready: Some(tx.clone()),
-                    state: state.clone(),
-                    initialize_sent: initialize_sent.clone(),
-                }),
+            reader_resume,
             writer.clone(),
             permission_observation.clone(),
             options.args.clone(),
@@ -482,7 +446,7 @@ impl ClaudeStreamJsonTransport {
             journal.clone(),
             alive.clone(),
             busy.clone(),
-            private_instructions.clone(),
+            private_profile_instructions.clone(),
             options.neutral.is_some(),
             Duration::from_secs(options.notify_timeout_secs),
             background_policy,
@@ -512,7 +476,7 @@ impl ClaudeStreamJsonTransport {
             alive,
             shutdown_started: AtomicBool::new(false),
             busy,
-            private_instructions,
+            private_profile_instructions,
             neutral_owner: None,
             neutral: options.neutral.clone(),
             queue,
@@ -527,52 +491,18 @@ impl ClaudeStreamJsonTransport {
             reader_handle: Mutex::new(Some(reader_handle)),
             worker_handle: Mutex::new(Some(worker_handle)),
         };
-        if let Some((tx, rx)) = confirmation {
-            drop(tx);
-            // Déclencher l'initialisation si le moteur attend une requête.
+        if let Some(rx) = confirmation {
             // Le canal de contrôle ne contient aucune consigne.
-            let proof = match crate::managed_session::StartupBudget::recv(
-                &rx,
-                Duration::from_millis(250)
-                    .min(budget)
-                    .saturating_sub(started.elapsed()),
-            ) {
-                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < budget => {
-                    initialize_sent.store(true, Ordering::Release);
-                    if write_control(&transport.writer, "bridget-resume", "initialize").is_err() {
-                        Err(mpsc::RecvTimeoutError::Disconnected)
-                    } else {
-                        crate::managed_session::StartupBudget::recv(
-                            &rx,
-                            budget.saturating_sub(started.elapsed()),
-                        )
-                    }
-                }
-                other => other,
-            };
-            if proof.is_err()
-                || started.elapsed() >= budget
+            if write_control(&transport.writer, "bridget-resume", "initialize").is_err()
+                || crate::managed_session::StartupBudget::recv(
+                    &rx,
+                    RESUME_HANDSHAKE.saturating_sub(started.elapsed()),
+                )
+                .is_err()
                 || !transport.is_alive()
                 || transport.resume_confirmation() == Some(ResumeConfirmation::Rejected)
             {
-                transport.shutdown_started.store(true, Ordering::SeqCst);
-                transport.alive.store(false, Ordering::SeqCst);
-                transport.queue.0.lock().recover_poison().closed = true;
-                transport.queue.1.notify_all();
-                transport.writer.lock().recover_poison().take();
-                let mut owner = crate::transport::RetainedStart::shared(
-                    transport.child.clone(),
-                    transport.reader_handle.lock().recover_poison().take(),
-                );
-                if owner
-                    .stop(crate::managed_session::StartupBudget::cleanup())
-                    .is_err()
-                {
-                    return Err(TransportError::StartUnconfirmed {
-                        reason: "resume_session_missing".into(),
-                        owner: Box::new(owner),
-                    });
-                }
+                transport.shutdown();
                 return Err(TransportError::DeliveryFailed(
                     "resume_session_missing".into(),
                 ));
@@ -829,17 +759,7 @@ impl ManagedSession for ClaudeStreamJsonTransport {
         &mut self,
         instructions: &str,
     ) -> Result<(), TransportError> {
-        self.private_instructions.lock().recover_poison().profile = Some(instructions.to_string());
-        Ok(())
-    }
-
-    fn set_resume_fallback(
-        &mut self,
-        mission: &str,
-        context: String,
-    ) -> Result<(), TransportError> {
-        self.private_instructions.lock().recover_poison().fallback =
-            Some((mission.into(), context));
+        *self.private_profile_instructions.lock().recover_poison() = Some(instructions.to_string());
         Ok(())
     }
 
@@ -1409,42 +1329,38 @@ fn relaunch_after_resume_failure(
     events: &Arc<Mutex<VecDeque<ManagedEvent>>>,
     session_store: &SessionStoreHandle,
     notice: String,
-) -> Option<(ChildStdout, Vec<String>)> {
-    // shutdown ferme le même écrivain avant d'arrêter le groupe. Garder
-    // les deux verrous jusqu'à la publication d'un éventuel remplaçant.
-    let mut writer = bootstrap.writer.lock().recover_poison();
-    let mut child = bootstrap.child.lock().recover_poison();
-    if writer.is_none() || !bootstrap.alive.load(Ordering::SeqCst) {
-        return None;
-    }
-    writer.take();
-    if crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(2)).is_err() {
-        push_internal(
-            events,
-            ManagedEventKind::Error {
-                detail: "Arrêt du groupe Claude non confirmé, repli suspendu".into(),
-            },
-        );
-        return None;
-    }
-    if !bootstrap.alive.load(Ordering::SeqCst) {
-        return None;
-    }
+) -> (ChildStdout, Vec<String>) {
     if let Some(store) = session_store.lock().recover_poison().as_ref() {
         let _ = store.clear();
     }
     push_internal(events, ManagedEventKind::Error { detail: notice });
+    {
+        let mut child = bootstrap.child.lock().recover_poison();
+        terminate_group(&mut child);
+    }
     strip_resume_arg(&mut bootstrap.args);
-    let spawned = spawn_claude_command(
+    let Ok(Some(spawned)) = spawn_claude_command(
         &bootstrap.command,
         &bootstrap.args,
         &bootstrap.environment,
         bootstrap.inherit_stderr,
-    )
-    .ok()??;
-    *writer = Some(spawned.stdin);
-    *child = spawned.child;
-    Some((spawned.stdout, Vec::new()))
+    ) else {
+        let fallback = Command::new("/bin/true")
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()
+            .and_then(|mut child| child.stdout.take());
+        return (fallback.expect("repli Claude indisponible"), Vec::new());
+    };
+    {
+        let mut writer = bootstrap.writer.lock().recover_poison();
+        *writer = Some(spawned.stdin);
+    }
+    {
+        let mut child = bootstrap.child.lock().recover_poison();
+        *child = spawned.child;
+    }
+    (spawned.stdout, Vec::new())
 }
 
 /// Lit la première trame `--resume` dans le reader (hors chemin spawn). En
@@ -1454,7 +1370,7 @@ fn bootstrap_resume_in_reader(
     bootstrap: ResumeBootstrap,
     events: &Arc<Mutex<VecDeque<ManagedEvent>>>,
     session_store: &SessionStoreHandle,
-) -> Option<(ChildStdout, Vec<String>)> {
+) -> (ChildStdout, Vec<String>) {
     let mut reader = BufReader::new(stdout);
     let read = crate::bounded_lines::read_bounded_line(
         &mut reader,
@@ -1487,7 +1403,7 @@ fn bootstrap_resume_in_reader(
                     let _ = store.store(&session_id);
                 }
             }
-            Some((reader.into_inner(), vec![trimmed]))
+            (reader.into_inner(), vec![trimmed])
         }
         Err(error) => relaunch_after_resume_failure(
             bootstrap,
@@ -1539,7 +1455,7 @@ fn spawn_worker(
     journal: Journal,
     alive: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
-    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
+    private_profile_instructions: Arc<Mutex<Option<String>>>,
     neutral: bool,
     notify_timeout: Duration,
     background_policy: BackgroundWaitPolicy,
@@ -1605,10 +1521,7 @@ fn spawn_worker(
                     "body": message.body,
                 }),
             );
-            let instructions = private_instructions
-                .lock()
-                .recover_poison()
-                .for_message(&message.id);
+            let instructions = private_profile_instructions.lock().recover_poison().clone();
             let terminal = match write_input(&writer, &message, instructions.as_deref(), neutral) {
                 Ok(()) => {
                     push_internal(
@@ -2268,17 +2181,15 @@ fn spawn_reader(
     neutral: bool,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let source = if let Some(bootstrap) = resume_bootstrap {
+        let (stdout, prefetch) = if let Some(bootstrap) = resume_bootstrap {
             bootstrap_resume_in_reader(stdout, bootstrap, &events, &session_store)
         } else {
-            Some((stdout, prefetch))
+            (stdout, prefetch)
         };
-        let lines = source.into_iter().flat_map(|(stdout, prefetch)| {
-            prefetch
-                .into_iter()
-                .map(Ok)
-                .chain(crate::bounded_lines::BoundedLines::new(stdout))
-        });
+        let lines = prefetch
+            .into_iter()
+            .map(Ok)
+            .chain(crate::bounded_lines::BoundedLines::new(stdout));
         let mut provider_session = None;
         let mut pending_writes = std::collections::HashMap::new();
         let observation_cwd = std::env::current_dir().ok();
@@ -2328,33 +2239,32 @@ fn spawn_reader(
             // 2.1.358. Seul system/init permet de publier le fil et son statut.
             if let Some(pending) = confirmation.as_mut() {
                 let control = value["type"] == "control_response"
-                    && value["response"]["request_id"] == "bridget-resume"
-                    && pending.initialize_sent.load(Ordering::Acquire);
+                    && value["response"]["request_id"] == "bridget-resume";
                 let init = value["type"] == "system" && value["subtype"] == "init";
-                if init {
-                    if session_id_from_system_init(&value).as_deref() != Some(&pending.expected)
-                        || session_store
-                            .lock()
-                            .recover_poison()
-                            .as_ref()
-                            .is_some_and(|store| store.store(&pending.expected).is_err())
+                if init
+                    && session_id_from_system_init(&value).as_deref() == Some(&pending.expected)
+                    && session_store
+                        .lock()
+                        .recover_poison()
+                        .as_ref()
+                        .is_none_or(|s| s.store(&pending.expected).is_ok())
+                {
+                    *pending.state.lock().recover_poison() = ResumeConfirmation::Confirmed;
+                } else if !(control && value["response"]["subtype"] == "success") {
+                    if init
+                        || control
+                        || matches!(value["type"].as_str(), Some("result" | "assistant"))
                     {
-                        closing = "resume_session_missing";
                         writer.lock().recover_poison().take();
-                        pending.reject();
                         break;
                     }
-                    *pending.state.lock().recover_poison() = ResumeConfirmation::Confirmed;
-                    pending.allow_prompt();
+                    continue;
+                }
+                if let Some(tx) = pending.ready.take() {
+                    let _ = tx.send(());
+                }
+                if init {
                     confirmation = None;
-                } else if control && value["response"]["subtype"] == "success" {
-                    pending.allow_prompt();
-                } else if control || matches!(value["type"].as_str(), Some("result" | "assistant"))
-                {
-                    closing = "resume_session_missing";
-                    writer.lock().recover_poison().take();
-                    pending.reject();
-                    break;
                 }
             }
             let first_frame_message = {
@@ -2947,9 +2857,9 @@ fn spawn_reader(
             };
             push_source(&events, raw, managed_event);
         }
-        if let Some(mut pending) = confirmation {
+        if let Some(pending) = confirmation {
             closing = "resume_session_missing";
-            pending.reject();
+            *pending.state.lock().recover_poison() = ResumeConfirmation::Rejected;
         }
         alive.store(false, Ordering::SeqCst);
         let mut state = queue.0.lock().recover_poison();
@@ -3204,7 +3114,7 @@ fn record_tool_uses_from_assistant(
 fn compact_tool_input(input: &Value) -> String {
     let raw = match input {
         Value::Null => String::new(),
-        other => crate::managed_session::journal_tool_input(other),
+        other => other.to_string(),
     };
     if raw.chars().count() <= TOOL_INPUT_DETAIL_MAX {
         return raw;

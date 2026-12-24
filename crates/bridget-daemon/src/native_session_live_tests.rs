@@ -153,11 +153,11 @@ fn resume339_moteur_reel() {
                         }
                     }),
                 };
-                Box::new(if id.is_some() {
-                    CodexAppServerTransport::spawn_repair_with_environment(opts, &[], false)?
-                } else {
-                    CodexAppServerTransport::spawn_with_environment(opts, &[], false)?
-                })
+                Box::new(CodexAppServerTransport::spawn_with_environment(
+                    opts,
+                    &[],
+                    false,
+                )?)
             }
             _ => {
                 let cursor = engine == "cursor";

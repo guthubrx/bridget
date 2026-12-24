@@ -279,7 +279,7 @@ struct TurnWorker {
     poll_interval: Duration,
     child: Arc<Mutex<Child>>,
     journal: Journal,
-    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
+    private_profile_instructions: Arc<Mutex<Option<String>>>,
     clock: Clock,
     test_observer: Option<mpsc::Sender<AcpEvent>>,
 }
@@ -300,7 +300,7 @@ pub struct AcpTransport {
     reader_handle: Mutex<Option<thread::JoinHandle<()>>>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     journal: Journal,
-    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
+    private_profile_instructions: Arc<Mutex<Option<String>>>,
     clock: Clock,
     context_published: AtomicBool,
 }
@@ -446,9 +446,7 @@ impl AcpTransport {
         } else {
             Stdio::null()
         };
-        use std::os::unix::process::CommandExt;
         let mut child = Command::new(&options.command)
-            .process_group(0)
             .args(&options.args)
             .envs(context.environment.iter().cloned())
             .stdin(Stdio::piped())
@@ -488,7 +486,9 @@ impl AcpTransport {
             Condvar::new(),
         ));
         let active_session = Arc::new(Mutex::new(None));
+        let child = Arc::new(Mutex::new(child));
         let reader_handle = spawn_reader(
+            context.session_config.resume_session_id.is_some(),
             stdout,
             writer.clone(),
             waiters.clone(),
@@ -558,28 +558,20 @@ impl AcpTransport {
                 .map_err(classify_session_open_error)?;
             // La réponse de load peut être vide. Toute identité retournée
             // doit correspondre à la requête acquittée.
-            let session_id = if let Some(id) = requested {
-                if !session.is_object()
-                    || session
-                        .get("sessionId")
-                        .is_some_and(|actual| actual.as_str() != Some(id))
-                {
+            let session_id = match (requested, session.get("sessionId")) {
+                (Some(id), None) if session.is_object() => id.to_owned(),
+                (Some(id), Some(actual)) if actual.as_str() == Some(id) => id.to_owned(),
+                (Some(_), _) => {
                     return Err(TransportError::DeliveryFailed(
                         "resume_session_missing".into(),
                     ));
                 }
-                id.to_owned()
-            } else {
-                session
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.trim().is_empty())
-                    .ok_or_else(|| {
-                        TransportError::DeliveryFailed(
-                            "session/new ne retourne pas sessionId".into(),
-                        )
-                    })?
-                    .to_owned()
+                (None, Some(Value::String(id))) => id.clone(),
+                _ => {
+                    return Err(TransportError::DeliveryFailed(
+                        "session/new ne retourne pas sessionId".into(),
+                    ));
+                }
             };
             if let Some(requested_mode) = context.session_config.session_mode.as_deref() {
                 let available_modes: Vec<&str> = session
@@ -684,27 +676,19 @@ impl AcpTransport {
         let (session_id, load_session) = match setup {
             Ok(session_id) => session_id,
             Err(error) => {
-                if let Ok(mut writer) = writer.try_lock() {
-                    writer.take();
-                }
-                let mut owner = crate::transport::RetainedStart::new(child, reader_handle);
-                if owner
-                    .stop(crate::managed_session::StartupBudget::cleanup())
-                    .is_err()
-                {
-                    return Err(TransportError::StartUnconfirmed {
-                        reason: error.to_string(),
-                        owner: Box::new(owner),
-                    });
-                }
+                writer.lock().recover_poison().take();
+                let mut child = child.lock().recover_poison();
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(child);
+                let _ = reader_handle.join();
                 return Err(error);
             }
         };
-        let child = Arc::new(Mutex::new(child));
         *active_session.lock().recover_poison() = Some(session_id.clone());
 
         let state = Arc::new(Mutex::new(TurnState::Idle));
-        let private_instructions = Arc::new(Mutex::new(Default::default()));
+        let private_profile_instructions = Arc::new(Mutex::new(None));
         let worker_handle = spawn_worker(TurnWorker {
             queue: queue.clone(),
             writer: writer.clone(),
@@ -724,7 +708,7 @@ impl AcpTransport {
             poll_interval,
             child: child.clone(),
             journal: journal.clone(),
-            private_instructions: private_instructions.clone(),
+            private_profile_instructions: private_profile_instructions.clone(),
             clock: clock.clone(),
             test_observer,
         });
@@ -744,7 +728,7 @@ impl AcpTransport {
             reader_handle: Mutex::new(Some(reader_handle)),
             worker_handle: Mutex::new(Some(worker_handle)),
             journal,
-            private_instructions,
+            private_profile_instructions,
             clock,
             context_published: AtomicBool::new(false),
         })
@@ -842,7 +826,8 @@ impl AcpTransport {
         );
         self.writer.lock().recover_poison().take();
         let mut child = self.child.lock().recover_poison();
-        let _ = crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(2));
+        let _ = child.kill();
+        let _ = child.wait();
         drop(child);
         if let Some(handle) = self.reader_handle.lock().recover_poison().take() {
             let _ = handle.join();
@@ -936,17 +921,7 @@ impl ManagedSession for AcpTransport {
         &mut self,
         instructions: &str,
     ) -> Result<(), TransportError> {
-        self.private_instructions.lock().recover_poison().profile = Some(instructions.to_string());
-        Ok(())
-    }
-
-    fn set_resume_fallback(
-        &mut self,
-        mission: &str,
-        context: String,
-    ) -> Result<(), TransportError> {
-        self.private_instructions.lock().recover_poison().fallback =
-            Some((mission.into(), context));
+        *self.private_profile_instructions.lock().recover_poison() = Some(instructions.to_string());
         Ok(())
     }
 
@@ -1238,10 +1213,10 @@ fn spawn_worker(worker: TurnWorker) -> thread::JoinHandle<()> {
             worker.response.lock().recover_poison().clear();
             worker.denied_permissions.lock().recover_poison().clear();
             let instructions = worker
-                .private_instructions
+                .private_profile_instructions
                 .lock()
                 .recover_poison()
-                .for_message(&message.id);
+                .clone();
             let result = prompt_request(PromptRequestArgs {
 writer: &worker.writer,
 waiters: &worker.waiters,
@@ -1633,6 +1608,7 @@ fn record_denied_permission(denied: &Arc<Mutex<Vec<String>>>, payload: &Value) {
 #[allow(clippy::too_many_arguments)]
 // 15 paramètres : regroupement différé (programme 260, lot 9).
 fn spawn_reader(
+    loading: bool,
     stdout: ChildStdout,
     writer: Writer,
     waiters: Waiters,
@@ -1710,7 +1686,7 @@ fn spawn_reader(
                     let session_id = active_session.lock().recover_poison().clone();
                     // session/load rejoue l'historique avant sa réponse. Ces
                     // fragments ne sont ni un nouveau tour ni une réponse.
-                    if session_id.is_none() {
+                    if loading && session_id.is_none() {
                         continue;
                     }
                     if let (Some(observer), Some(text)) =
@@ -1935,19 +1911,14 @@ fn spawn_reader(
                 }
             }
         }
-        let unexpected_eof = alive.swap(false, Ordering::SeqCst);
+        alive.store(false, Ordering::SeqCst);
         let (queue_state, wakeup) = &*queue;
         let mut queue_state = queue_state.lock().recover_poison();
         queue_state.closed = true;
-        queue_state.provider_eof = unexpected_eof;
+        queue_state.provider_eof = true;
         drain_queue(&mut queue_state, &events, "EOF ACP");
         wakeup.notify_all();
         fail_waiters(&waiters, "EOF ACP");
-        // Après un arrêt demandé, le worker porte déjà le motif terminal
-        // du tour. La fermeture du groupe ne constitue pas un second échec.
-        if !unexpected_eof {
-            return;
-        }
         let message_id = queue_state
             .active
             .as_ref()
@@ -2196,7 +2167,8 @@ fn force_stop_transport(
     drop(queue_state);
     writer.lock().recover_poison().take();
     let mut child = child.lock().recover_poison();
-    let _ = crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(2));
+    let _ = child.kill();
+    let _ = child.wait();
     fail_waiters(waiters, reason);
     completions.lock().recover_poison().clear();
 }
@@ -2218,24 +2190,9 @@ fn classify_session_open_error(error: TransportError) -> TransportError {
 fn startup_pipe(writer: &Writer, nonblocking: bool) -> Result<(), TransportError> {
     use std::os::fd::AsRawFd;
     let writer = writer.lock().recover_poison();
-    let fd = writer
-        .as_ref()
-        .ok_or(TransportError::AgentDead)?
-        .as_raw_fd();
-    // SAFETY: descripteur conservé sous verrou, arguments entiers.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    let updated = if nonblocking {
-        flags | libc::O_NONBLOCK
-    } else {
-        flags & !libc::O_NONBLOCK
-    };
-    // SAFETY: même descripteur, aucun pointeur.
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, updated) } < 0 {
-        return Err(TransportError::Io(
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    Ok(())
+    let pipe = writer.as_ref().ok_or(TransportError::AgentDead)?;
+    crate::posix::set_nonblocking(pipe.as_raw_fd(), nonblocking)
+        .map_err(|error| TransportError::Io(error.to_string()))
 }
 
 fn request(
@@ -2400,7 +2357,7 @@ fn compact_acp_raw_input(input: &Value) -> String {
     let raw = match input {
         Value::Null => return String::new(),
         Value::Object(map) if map.is_empty() => return String::new(),
-        other => crate::managed_session::journal_tool_input(other),
+        other => other.to_string(),
     };
     if raw.chars().count() <= ACP_TOOL_INPUT_DETAIL_MAX {
         return raw;

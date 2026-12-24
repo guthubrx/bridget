@@ -1669,10 +1669,7 @@ impl ViewPlan {
             ],
             READ_TIMEOUT,
         )?;
-        if !origin.success()
-            || origin.truncated
-            || origin.stdout.trim_end_matches(['\r', '\n']) != self.git_identity
-        {
+        if !crate::workspace_git::identity_matches(&origin, &self.source_root, &self.git_identity) {
             return Err(refusal("source_identity_changed"));
         }
         self.live()
@@ -2501,6 +2498,7 @@ impl ViewProofs {
             return Err(refusal("git_stop_unconfirmed"));
         }
         Ok(WorkspaceRecord {
+            salvage: None,
             strategy: WorkspaceStrategy::CommitView,
             state,
             toplevel: intent.source.to_string_lossy().into(),

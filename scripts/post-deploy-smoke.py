@@ -281,30 +281,27 @@ def check_same_host_git_prepare(prepare_script: Path) -> dict[str, Any]:
 
             repo_no_origin = root / "repo-no-origin"
             head_no = make_repo(repo_no_origin, None)
-            refused_code = None
-            try:
-                prep.prepare(
-                    {
-                        "registry": str(reg_path),
-                        "machine_id": "smoke-host",
-                        "origin_host": "smoke-host",
-                        "source_root": str(repo_no_origin),
-                        "cwd": str(repo_no_origin),
-                        "commit": head_no,
-                        "project_id": None,
-                        "origin_worker_registry": True,
-                        "objects_only": True,
-                    }
-                )
-            except prep.Refused as exc:
-                refused_code = str(exc)
-
-            case_refused = refused_code == "project_preparation_git_remote_missing"
+            res_no = prep.prepare(
+                {
+                    "registry": str(reg_path),
+                    "machine_id": "smoke-host",
+                    "origin_host": "smoke-host",
+                    "source_root": str(repo_no_origin),
+                    "cwd": str(repo_no_origin),
+                    "commit": head_no,
+                    "project_id": None,
+                    "origin_worker_registry": True,
+                    "objects_only": True,
+                }
+            )
+            case_local = not res_no.get("needs_bundle") and res_no.get("mapping", {}).get(
+                "expected_git_identity"
+            ) == str(repo_no_origin)
             return {
                 "name": "same_host_git_prepare",
-                "ok": bool(case_ok and case_refused),
+                "ok": bool(case_ok and case_local),
                 "with_origin_ok": bool(case_ok),
-                "without_origin_refusal": refused_code,
+                "without_origin_ok": bool(case_local),
             }
     except Exception as exc:
         return {"name": "same_host_git_prepare", "ok": False, "error": str(exc)}

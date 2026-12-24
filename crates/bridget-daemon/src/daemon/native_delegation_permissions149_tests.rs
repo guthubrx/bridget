@@ -230,7 +230,6 @@ pub(super) fn delegate_request(
         posture,
         reply_timeout: None,
         resume_task_id: None,
-        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
         child_requests: None,
@@ -599,7 +598,7 @@ fn native155_denyenv_absent_et_heritage_forward_retire() {
             crate::wrapper::NATIVE_CHILD_REQUESTS_ENV.into(),
             "forward".into(),
         );
-        native_child_env(&st, &task, &mut prepared).unwrap();
+        native_child_env(&task, &mut prepared).unwrap();
         assert!(
             !prepared
                 .env
@@ -1153,6 +1152,7 @@ fn tache_enregistree(
         error: None,
         result_sent: false,
         session_resume: None,
+        remote_session_saved: false,
         session_resumed: None,
         cleanup_done: false,
         failure_sent: false,
@@ -6404,7 +6404,7 @@ fn resume339_session(st: &DaemonState, task: &Task) {
 }
 
 #[test]
-fn resume339_refus_avant_creation_et_repli_prive() {
+fn resume339_refus_avant_creation_et_rejeu() {
     let (mut st, config, rx, _reader) = fixture_with_reader("resume339");
     let mut source = resume339_source(&mut st);
     let request = resume339_request(&source, "suite339");
@@ -6437,18 +6437,8 @@ fn resume339_refus_avant_creation_et_repli_prive() {
         changed[field] = value;
         refuse(&mut st, serde_json::from_value(changed).unwrap(), code);
     }
-    let mut request = request;
-    if let NativeDelegationRequest::Delegate {
-        resume_fallback_context,
-        ..
-    } = &mut request
-    {
-        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-            "secret-339".into(),
-        ));
-    }
+    resume339_session(&st, &source);
     let receipt = handle_locked("conn-1", request.clone(), &mut st).unwrap();
-    assert!(!receipt.to_string().contains("secret-339"));
     assert!(receipt["session_resumed"].is_null());
     let id = receipt["task_id"].as_str().unwrap();
     assert_ne!(id, source.task_id);
@@ -6470,7 +6460,7 @@ fn resume339_refus_avant_creation_et_repli_prive() {
     let ManagedSupervisorCommand::Start { prepared, .. } = rx.try_recv().unwrap() else {
         panic!("lancement attendu")
     };
-    assert!(!format!("{:?}", prepared.env).contains("secret-339"));
+    assert_eq!(prepared.lease.name, task.child);
     let _ = fs::remove_file(config.db_path);
 }
 
@@ -6558,7 +6548,7 @@ fn resume339_concurrence_et_verrou_sur_toute_la_conversation() {
         st.conn_instances
             .insert("child339".into(), "instance339".into());
     }
-    super::super::wrapper_dispatch::on_journal_ready(false, Some(false), "conn-1", &state);
+    super::super::wrapper_dispatch::on_journal_ready(false, Some(false), false, "conn-1", &state);
     assert_eq!(
         state
             .lock()
@@ -6571,7 +6561,13 @@ fn resume339_concurrence_et_verrou_sur_toute_la_conversation() {
         None
     );
     for value in [true, false] {
-        super::super::wrapper_dispatch::on_journal_ready(false, Some(value), "child339", &state);
+        super::super::wrapper_dispatch::on_journal_ready(
+            false,
+            Some(value),
+            false,
+            "child339",
+            &state,
+        );
     }
     let mut st = state.lock().unwrap();
     st.presences.remove("instance339");
@@ -6647,63 +6643,14 @@ fn resume339_source_referencable_plusieurs_semaines_apres_nettoyage() {
     resume339_session(&st, &source);
     let now = unix_timestamp();
     let day = 86400;
-    assert_eq!(purge_retained(&st, now + 30 * day, None, usize::MAX), 0);
+    assert_eq!(purge_retained(&st, now + 29 * day, None, usize::MAX), 0);
     let request = resume339_request(&source, "reprise-tardive339");
     assert!(
         session_resume::check(&st, &source.owner, &source.owner_instance, &request)
             .unwrap()
             .is_some()
     );
-    assert_eq!(purge_retained(&st, now + 91 * day, None, usize::MAX), 1);
-    let _ = fs::remove_file(config.db_path);
-}
-
-#[test]
-fn revision339_advisor_suit_le_repli_sans_vol_par_son_ancetre() {
-    use crate::advisors::{Role, role_of, set};
-    let (mut st, config, _rx, _reader) = fixture_with_reader("adv339");
-    let mut source = resume339_source(&mut st);
-    resume339_close(&mut st, &mut source);
-    resume339_session(&st, &source);
-    set(st.store.connection(), &source.child, Some(&Role::All), 1).unwrap();
-    let mut next = resume339_request(&source, "repli339");
-    if let NativeDelegationRequest::Delegate {
-        resume_fallback_context,
-        ..
-    } = &mut next
-    {
-        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-            "résumé".into(),
-        ));
-    }
-    let receipt = handle_locked("conn-1", next, &mut st).unwrap();
-    let mut second = st
-        .delegation_store
-        .get(receipt["task_id"].as_str().unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        role_of(st.store.connection(), &second.child).unwrap(),
-        Some(Role::All)
-    );
-    assert!(second.resume_fallback().is_some());
-    second.mission_issued_at = Some(unix_timestamp());
-    assert!(second.resume_fallback().is_none());
-    second.session_resumed = Some(false);
-    resume339_close(&mut st, &mut second);
-    let other = handle_locked("conn-1", resume339_request(&source, "ancetre339"), &mut st).unwrap();
-    assert_eq!(
-        role_of(
-            st.store.connection(),
-            other["child_agent_id"].as_str().unwrap()
-        )
-        .unwrap(),
-        None
-    );
-    assert_eq!(
-        role_of(st.store.connection(), &second.child).unwrap(),
-        Some(Role::All)
-    );
+    assert_eq!(purge_retained(&st, now + 31 * day, None, usize::MAX), 1);
     let _ = fs::remove_file(config.db_path);
 }
 
@@ -6723,7 +6670,7 @@ fn revision339_confirmation_apres_resultat_identite_stricte() {
     st.presences.insert(instance.clone(), presence);
     st.conn_instances.insert("child339".into(), instance);
     let state = Arc::new(Mutex::new(st));
-    super::super::wrapper_dispatch::on_journal_ready(false, Some(true), "child339", &state);
+    super::super::wrapper_dispatch::on_journal_ready(false, Some(true), false, "child339", &state);
     let task = state
         .lock()
         .unwrap()
@@ -6734,4 +6681,148 @@ fn revision339_confirmation_apres_resultat_identite_stricte() {
     assert_eq!(task.session_resumed, Some(true));
     assert_eq!(task.state, "result_available");
     let _ = fs::remove_file(config.db_path);
+}
+
+#[test]
+fn revision4_admission_ordinaire_4000() {
+    let (mut st, config, _rx, _reader) = fixture_with_reader("bench");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3999)
+         INSERT INTO native_delegations(task_id,owner_instance,request_id,canonical,payload)
+         SELECT 'task-'||i,owner_instance,'old-'||i,canonical,
+                json_set(payload,'$.task_id','task-'||i,'$.child','child-'||i,
+                         '$.mission','mission-'||i,'$.request.request_id','old-'||i)
+         FROM native_delegations,n WHERE task_id=?1",
+        [&source.task_id],
+    )
+    .unwrap();
+    let mut samples = Vec::new();
+    for i in 0..21 {
+        assert_eq!(
+            st.delegation_store
+                .admission_counts(&source.owner_instance)
+                .unwrap()
+                .2,
+            4000
+        );
+        let request = delegate_request(
+            "native-test",
+            &format!("admission-{i}"),
+            &source.cwd,
+            Some(SpawnPosture::Development),
+        );
+        let before = std::time::Instant::now();
+        let reply = handle_locked("conn-1", request, &mut st).unwrap();
+        samples.push(before.elapsed().as_micros());
+        conn.execute(
+            "DELETE FROM native_delegations WHERE task_id=?1",
+            [reply["task_id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+    samples.sort_unstable();
+    eprintln!(
+        "4000 tâches, 21 admissions ordinaires, médiane {} µs, min {}, max {}",
+        samples[10], samples[0], samples[20]
+    );
+}
+
+#[test]
+fn revision4_conseiller_et_mission_annules_ensemble() {
+    use crate::advisors::{Role, role_of, set};
+    let (mut st, _config, _rx, _reader) = fixture_with_reader("conseiller4");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    resume339_session(&st, &source);
+    let conn = st.store.connection();
+    set(conn, &source.child, Some(&Role::All), 1).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refus BEFORE INSERT ON advisors BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+    )
+    .unwrap();
+    let result = handle_locked("conn-1", resume339_request(&source, "conseiller4"), &mut st);
+    assert!(result.is_err());
+    assert_eq!(st.delegation_store.tasks().unwrap().len(), 1);
+    assert_eq!(
+        role_of(st.store.connection(), &source.child).unwrap(),
+        Some(Role::All)
+    );
+}
+
+#[test]
+fn revision4_retention_sessions_bornee() {
+    let (mut st, _config, _rx, _reader) = fixture_with_reader("retention4");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    source.delivery_acked = true;
+    st.delegation_store.save(&source).unwrap();
+    resume339_session(&st, &source);
+    for i in 1..=512 {
+        let mut task = source.clone();
+        task.task_id = Uuid::new_v4().to_string();
+        task.child = Uuid::new_v4().to_string();
+        task.mission = Uuid::new_v4().to_string();
+        task.completed_at = Some(unix_timestamp() + i);
+        resume339_session(&st, &task);
+        st.delegation_store
+            .insert(&task, &format!("retention-{i}"), b"{}")
+            .unwrap();
+    }
+    assert_eq!(
+        purge_retained(&st, unix_timestamp() + 8 * 86400, None, 128),
+        1
+    );
+    assert!(st.delegation_store.get(&source.task_id).unwrap().is_none());
+    assert_eq!(st.delegation_store.tasks().unwrap().len(), 512);
+}
+
+#[test]
+fn revision4_retention_distante_exige_la_preuve_du_bon_enfant() {
+    for saved in [false, true] {
+        let (mut st, _config, _rx, _reader) = fixture_with_reader("proof4");
+        let mut source = resume339_source(&mut st);
+        source.remote_placement = Some(
+            serde_json::from_value(json!({
+                "machine_id":"cartae","worker_id":"worker","provisioning_revision":1,
+                "project_id":"project","mapping_revision":1,"origin_host":"fixture",
+                "origin_cwd":source.cwd,"source_root_identity":"git:project",
+                "relative_cwd":".","execution_cwd":source.cwd,"base_commit":null,
+                "definition_digest":"a".repeat(64),"permission_digest":"b".repeat(64)
+            }))
+            .unwrap(),
+        );
+        source.delivery_acked = true;
+        resume339_close(&mut st, &mut source);
+        let instance = source.child_instance.clone().unwrap();
+        let mut child = st.presences.get(&source.owner_instance).unwrap().clone();
+        child.name = source.child.clone();
+        st.presences.insert(instance.clone(), child);
+        st.conn_instances
+            .insert("remote-proof".into(), instance.clone());
+        let state = Arc::new(Mutex::new(st));
+        super::super::wrapper_dispatch::on_journal_ready(
+            false,
+            None,
+            true,
+            if saved { "remote-proof" } else { "conn-1" },
+            &state,
+        );
+        let mut st = state.lock().unwrap();
+        st.presences.remove(&instance);
+        assert_eq!(
+            st.delegation_store
+                .get(&source.task_id)
+                .unwrap()
+                .unwrap()
+                .remote_session_saved,
+            saved
+        );
+        assert_eq!(
+            purge_retained(&st, unix_timestamp() + 8 * 86400, None, 128),
+            usize::from(!saved)
+        );
+    }
 }

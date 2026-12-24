@@ -2988,16 +2988,15 @@ while IFS= read -r line; do echo "$line" >> "$4"; done
             assert!(result.is_err());
             assert_eq!(store.load(), None);
         }
-        assert!(!root.join("turns").exists());
+        // Une demande d'initialisation peut partir avant la réponse ; aucune consigne.
+        let sent = fs::read_to_string(root.join("turns")).unwrap_or_default();
+        assert!(
+            sent.lines()
+                .all(|line| line.contains("\"control_request\"") && line.contains("initialize")),
+            "{sent}"
+        );
     }
     fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn resume339_arguments_prives_non_journalises_par_le_parent() {
-    let input =
-        serde_json::json!({"arguments":{"resume_fallback_context":"secret339","task":"travail"}});
-    assert!(!compact_tool_input(&input).contains("secret339"));
 }
 
 #[test]
@@ -3058,13 +3057,8 @@ for line in sys.stdin: pass
         } else {
             Duration::from_secs(60)
         };
-        let launch = ClaudeStreamJsonTransport::spawn_resuming_with_budget(
-            opts,
-            &[],
-            false,
-            "ancien",
-            remaining,
-        );
+        let launch = crate::managed_session::StartupBudget::new(remaining, None)
+            .run(|| ClaudeStreamJsonTransport::spawn_resuming(opts, &[], false, "ancien"));
         let store = ProviderSessionStore::new(&root, case);
         assert!(store.load().is_none());
         if matches!(
@@ -3116,49 +3110,4 @@ for line in sys.stdin: pass
         transport.stop();
     }
     fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn revision339_arret_avant_init_ne_relance_pas_claude_et_conserve_le_fil() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = std::env::temp_dir().join(format!("claude-stop-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&root).unwrap();
-    let fake = root.join("claude");
-    fs::write(
-        &fake,
-        r#"#!/bin/sh
-echo "start" >> "$0.trace"
-if [ "$1" = "--resume" ]; then
-    read input
-fi
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    let store = crate::claude_provider_session::ProviderSessionStore::new(&root, "agent");
-    store.store("fil-conserve").unwrap();
-    let transport = ClaudeStreamJsonTransport::spawn(ClaudeStreamJsonOptions {
-        neutral: None,
-        command: fake.to_string_lossy().into_owned(),
-        args: Vec::new(),
-        provider_kind: "claude".into(),
-        queue_capacity: 2,
-        notify_timeout_secs: 2,
-        provider_observation: None,
-        session_store_root: Some(root.clone()),
-        agent_name: Some("agent".into()),
-    })
-    .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let trace = root.join("claude.trace");
-    while !trace.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    transport.stop();
-    let starts = fs::read_to_string(trace).unwrap();
-    let session = store.load();
-    fs::remove_dir_all(root).unwrap();
-    assert_eq!(starts.lines().count(), 1);
-    assert_eq!(session.as_deref(), Some("fil-conserve"));
 }

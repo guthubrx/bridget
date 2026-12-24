@@ -246,6 +246,30 @@ class IncidentRegistryTests(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_followed_disk_tier_stays_silent_a_week_across_builds_but_higher_tier_wakes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            con = reg.connect_db(Path(tmp) / "incidents.db")
+            try:
+                now = 1_797_979_700
+
+                def report(signature: str, build: str, at: int) -> dict:
+                    return reg.report_incident(
+                        con, signature=signature, build_id=build, title="Pression", summary="86 %",
+                        severity="blocking", reporter="incident-sentinel", now=at,
+                    )
+
+                for signature in ("disk:/:85", "refusal:autre"):
+                    first = report(signature, "build-1", now)["incident"]["incident_id"]
+                    reg.claim_incident(con, first, owner_agent="mainteneur-bridget", now=now)
+                day = 24 * 3600
+                self.assertFalse(report("disk:/:85", "build-2", now + 2 * day)["should_wake"])
+                self.assertTrue(report("disk:/:90", "build-2", now + 2 * day)["should_wake"])
+                # Les autres incidents gardent la règle du bail de deux heures.
+                self.assertTrue(report("refusal:autre", "build-2", now + 2 * day)["should_wake"])
+                self.assertTrue(report("disk:/:85", "build-3", now + 8 * day)["should_wake"])
+            finally:
+                con.close()
+
     def test_resolved_disk_tier_suppresses_false_regression_within_24h_but_wakes_on_higher_tier(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "incidents.db"

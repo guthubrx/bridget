@@ -3983,6 +3983,10 @@ fn revision339_rejet_sur_socket_rompue_reemis_avant_sortie() {
     BufReader::new(b).read_line(&mut line).unwrap();
     assert!(matches!(
         serde_json::from_str::<WrapperToDaemon>(&line).unwrap(),
-        WrapperToDaemon::SessionResumeRejected
+        WrapperToDaemon::JournalReady {
+            receipt_probe: false,
+            session_saved: false,
+            session_resumed: Some(false)
+        }
     ));
 }

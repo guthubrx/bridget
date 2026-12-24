@@ -1001,9 +1001,26 @@ pub(crate) struct CommitViewRecord {
     pub intent_digest: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceSalvage {
+    pub reference: String,
+}
+
+impl WorkspaceSalvage {
+    pub fn message(&self) -> String {
+        format!(
+            "Travail non commité conservé dans {}. Comparez avec git diff HEAD {} avant de modifier ce dossier.",
+            self.reference, self.reference
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salvage: Option<WorkspaceSalvage>,
     pub strategy: WorkspaceStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_view: Option<CommitViewRecord>,
@@ -1163,6 +1180,8 @@ pub(crate) struct Task {
     pub session_resume: Option<SessionResume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_resumed: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_session_saved: bool,
     pub task_id: String,
     #[serde(default)]
     pub root_owner_agent_id: String,
@@ -1308,21 +1327,6 @@ pub(crate) fn format_pre_timeout_warning(task_id: &str, remaining_secs: i64) -> 
 }
 
 impl Task {
-    pub(crate) fn resume_fallback(
-        &self,
-    ) -> Option<&bridget_transport::protocol::ResumeFallbackContext> {
-        if self.round_no() != 1 || self.mission_issued_at.is_some() {
-            return None;
-        }
-        match &self.request {
-            NativeDelegationRequest::Delegate {
-                resume_fallback_context,
-                ..
-            } => resume_fallback_context.as_ref(),
-            _ => None,
-        }
-    }
-
     pub(crate) fn admitted_parent(
         &self,
     ) -> Result<Option<&bridget_transport::protocol::ProviderPermissions>, String> {
@@ -1716,6 +1720,7 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             )?;
         }
         crate::convergence_metrics::ensure_schema(&tx)?;
+        crate::advisors::ensure_schema(&tx)?;
         // Note facultative du parent sur une mission rendue ; la dernière note gagne.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS mission_quality_notes(

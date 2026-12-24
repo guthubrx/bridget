@@ -512,7 +512,6 @@ fn delegate(root: &Path, key: &str, task: &str) -> NativeDelegationRequest {
         child_requests: None,
         workspace: None,
         resume_task_id: None,
-        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
     }
@@ -2650,16 +2649,8 @@ fn resume339_e2e_claude_nouvel_enfant_meme_conversation() {
         .join("claude_provider_session");
     let session = fs::read_to_string(&saved).unwrap();
     let mut req = delegate(&f.root, "suite339", "RONDE_153_2");
-    if let NativeDelegationRequest::Delegate {
-        resume_task_id,
-        resume_fallback_context,
-        ..
-    } = &mut req
-    {
+    if let NativeDelegationRequest::Delegate { resume_task_id, .. } = &mut req {
         *resume_task_id = Some(id.into());
-        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-            "SECRET-339".into(),
-        ));
     }
     let next = f.request(&mut parent, req);
     let new_id = next["task_id"].as_str().unwrap_or_else(|| panic!("{next}"));
@@ -2683,7 +2674,6 @@ fn resume339_e2e_claude_nouvel_enfant_meme_conversation() {
             .windows(2)
             .any(|p| p[0] == "--resume" && p[1] == session.trim())
     );
-    assert!(!format!("{events:?}").contains("SECRET-339"));
     let ready = events
         .iter()
         .position(|e| e["event"] == "resume_ready")
@@ -2695,20 +2685,11 @@ fn resume339_e2e_claude_nouvel_enfant_meme_conversation() {
         .unwrap();
     assert!(ready < prompt && prompt < init);
     wait_closed339(&f, new_id);
-    // Le premier tour a déjà été envoyé. Même avec un repli explicite,
-    // une identité contradictoire ne doit lancer ni repli ni second tour.
+    // Une identité contradictoire après la consigne interdit tout nouveau tour.
     fs::write(f.root.join("wrong-resume339"), "1").unwrap();
     let mut invalid = delegate(&f.root, "wrong339", "RONDE_153_3");
-    if let NativeDelegationRequest::Delegate {
-        resume_task_id,
-        resume_fallback_context,
-        ..
-    } = &mut invalid
-    {
+    if let NativeDelegationRequest::Delegate { resume_task_id, .. } = &mut invalid {
         *resume_task_id = Some(new_id.into());
-        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-            "SECRET-339".into(),
-        ));
     }
     let receipt = f.request(&mut parent, invalid);
     assert!(receipt["session_resumed"].is_null());
@@ -2720,7 +2701,6 @@ fn resume339_e2e_claude_nouvel_enfant_meme_conversation() {
     let events = f.evidence();
     assert_eq!(events.iter().filter(|e| e["event"] == "started").count(), 3);
     assert_eq!(events.iter().filter(|e| e["event"] == "prompt").count(), 3);
-    assert!(!format!("{events:?}").contains("SECRET-339"));
 }
 
 #[test]
@@ -2733,8 +2713,7 @@ for line in sys.stdin:
  q=json.loads(line)
  if "id" not in q: continue
  m=q["method"];tid="fil-339";r={}
- fallback=os.path.exists(os.path.join(root,"refus"))
- assert not any("SECRET"+"339" in item for item in sys.argv+list(os.environ.values()))
+ refuse=os.path.exists(os.path.join(root,"refus"))
  with open(os.path.join(root,"evidence.jsonl"),"a") as log:
   log.write(json.dumps(dict(event=m))+"\n")
  if m=="initialize": r=dict(userAgent="fixture",codexHome=os.environ["HOME"],platformFamily="unix",platformOs="linux")
@@ -2742,15 +2721,11 @@ for line in sys.stdin:
  if m in ("thread/resume","thread/start"):
   if m=="thread/resume":
    assert q["params"]["threadId"]==tid
-   if fallback: tid="autre-fil"
-  elif fallback: tid="fil-neuf"
+   assert q["params"]["excludeTurns"] is True
+   if refuse: tid="autre-fil"
   r=dict(thread=dict(id=tid),model="gpt-5.6-terra",reasoningEffort="high",approvalPolicy="on-request",approvalsReviewer="user",sandboxPolicy=dict(type="dangerFullAccess"))
  if m=="turn/start":
-  assert q["params"]["threadId"]==("fil-neuf" if fallback else tid)
-  prompt=json.dumps(q["params"]["input"])
-  assert ("SECRET"+"339" in prompt)==fallback
-  if fallback: assert prompt.index("SECRET"+"339")<prompt.index("Mission339")
-  tid=q["params"]["threadId"]
+  assert q["params"]["threadId"]==tid and not refuse
   emit(id=q["id"],result=dict(turn=dict(id="turn339")))
   emit(method="item/agentMessage/delta",params=dict(threadId=tid,turnId="turn339",itemId="answer",delta="ok339"))
   emit(method="turn/completed",params=dict(threadId=tid,turn=dict(id="turn339",status="completed",items=[])))
@@ -2759,7 +2734,7 @@ for line in sys.stdin:
     let mut f = Fixture::new_with_observation(15, false, Some(script), false, true);
     let (mut parent, _) = codex_parent155(&mut f, "reprise339", json!({"type":"dangerFullAccess"}));
     let mut source = None;
-    for key in ["initial339", "suite339", "refus339", "repli339"] {
+    for key in ["initial339", "suite339", "refus339"] {
         if key == "refus339" {
             fs::write(f.root.join("refus"), "1").unwrap();
         }
@@ -2769,7 +2744,6 @@ for line in sys.stdin:
             model,
             posture,
             resume_task_id,
-            resume_fallback_context,
             ..
         } = &mut req
         {
@@ -2777,11 +2751,6 @@ for line in sys.stdin:
             *model = "gpt-5.6-terra".into();
             *posture = Some(SpawnPosture::Development);
             *resume_task_id = source.clone();
-            if key == "repli339" {
-                *resume_fallback_context = Some(
-                    bridget_transport::protocol::ResumeFallbackContext("SECRET339".into()),
-                );
-            }
         }
         let receipt = f.request(&mut parent, req);
         let id = receipt["task_id"]
@@ -2804,33 +2773,15 @@ for line in sys.stdin:
         if key != "refus339" {
             source = Some(id.to_owned());
         }
-        if key == "repli339" {
-            let dir = f
-                .root
-                .join("state/sessions")
-                .join(status["child_agent_id"].as_str().unwrap());
-            assert_eq!(
-                fs::read_to_string(dir.join("codex_provider_thread")).unwrap(),
-                "fil-neuf"
-            );
-            for file in fs::read_dir(dir).unwrap().flatten() {
-                if file.path().is_file() {
-                    assert!(
-                        !String::from_utf8_lossy(&fs::read(file.path()).unwrap())
-                            .contains("SECRET339")
-                    );
-                }
-            }
-        }
     }
     let calls = f.evidence();
     let count = |method: &str| calls.iter().filter(|e| e["event"] == method).count();
-    assert_eq!(count("thread/start"), 2);
-    assert_eq!(count("thread/resume"), 3);
-    assert_eq!(count("turn/start"), 3);
+    assert_eq!(count("thread/start"), 1);
+    assert_eq!(count("thread/resume"), 2);
+    assert_eq!(count("turn/start"), 2);
 }
 
-fn revision339_redemarrage(point: &str, fallback: bool) {
+fn revision339_redemarrage(point: &str) {
     let mut f = Fixture::new_with_provider(15, true, None, false);
     let mut parent = support::register_agent_as(&support::socket(&f.root), PARENT, INSTANCE);
     f.human_grant();
@@ -2841,31 +2792,11 @@ fn revision339_redemarrage(point: &str, fallback: bool) {
     let id = first["task_id"].as_str().unwrap();
     f.status_until(&mut parent, id, "result_available");
     wait_closed339(&f, id);
-    if fallback {
-        let child = first["child_agent_id"].as_str().unwrap();
-        fs::remove_file(
-            f.root
-                .join("state/sessions")
-                .join(child)
-                .join("claude_provider_session"),
-        )
-        .unwrap();
-    }
     let pause = f.root.join("pause339");
     support::private_write(&pause, point).unwrap();
     let mut follow = delegate(&f.root, "reprise-redemarrage339", "RONDE_153_2");
-    if let NativeDelegationRequest::Delegate {
-        resume_task_id,
-        resume_fallback_context,
-        ..
-    } = &mut follow
-    {
+    if let NativeDelegationRequest::Delegate { resume_task_id, .. } = &mut follow {
         *resume_task_id = Some(id.into());
-        if fallback {
-            *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-                "REPLI-UNIQUE-339".into(),
-            ));
-        }
     }
     let receipt = f.request(&mut parent, follow);
     let next = receipt["task_id"].as_str().unwrap();
@@ -2904,7 +2835,7 @@ fn revision339_redemarrage(point: &str, fallback: bool) {
     fs::remove_file(pause).unwrap();
     let mut parent = support::register_agent_as(&support::socket(&f.root), PARENT, INSTANCE);
     let status = f.status_until(&mut parent, next, "result_available");
-    assert_eq!(status["session_resumed"], !fallback, "{status}");
+    assert_eq!(status["session_resumed"], true, "{status}");
     assert_eq!(status["message_id"], receipt["message_id"]);
     assert_eq!(status["result"], "fixture-153-result-2");
     wait_closed339(&f, next);
@@ -2913,26 +2844,16 @@ fn revision339_redemarrage(point: &str, fallback: bool) {
     let last = evidence.iter().rfind(|e| e["event"] == "started").unwrap();
     assert_eq!(last["instance_id"], after["child_instance"]);
     assert_eq!(after["restart_resumes"], 1);
-    assert_eq!(
-        evidence
-            .iter()
-            .filter(|e| e["event"] == "prompt"
-                && e["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("REPLI-UNIQUE-339")))
-            .count(),
-        usize::from(fallback)
-    );
 }
 #[test]
 fn revision339_redemarrage_lancement() {
-    revision339_redemarrage("starting", false)
+    revision339_redemarrage("starting")
 }
 #[test]
 fn revision339_redemarrage_avant_init() {
-    revision339_redemarrage("before-init", false)
+    revision339_redemarrage("before-init")
 }
 #[test]
-fn revision339_redemarrage_travail_repli() {
-    revision339_redemarrage("working", true)
+fn revision339_redemarrage_travail() {
+    revision339_redemarrage("working")
 }

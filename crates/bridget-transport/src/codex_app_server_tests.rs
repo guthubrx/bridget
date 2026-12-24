@@ -5091,7 +5091,7 @@ fn reprise_et_bifurcation_codex_emettent_la_requete_attestee_ou_refusent() {
     assert!(validate_endpoint_bootstrap(&interactive, true).is_ok());
     assert!(validate_endpoint_bootstrap(&interactive, false).is_err());
     assert_eq!(
-        thread_bootstrap_request(&resume, cwd, Some("explicite")).1,
+        thread_bootstrap_request(&resume, cwd, Some("explicite"), true).1,
         json!({"threadId": "thread-parent", "model": "explicite", "excludeTurns": true})
     );
     let fork = CodexThreadBootstrap::Fork {
@@ -5100,14 +5100,11 @@ fn reprise_et_bifurcation_codex_emettent_la_requete_attestee_ou_refusent() {
     assert!(validate_thread_bootstrap(&Some(compatible.clone()), &resume).is_ok());
     assert!(validate_thread_bootstrap(&Some(compatible.clone()), &fork).is_ok());
     assert_eq!(
-        thread_bootstrap_request(&resume, cwd, None),
-        (
-            "thread/resume",
-            json!({ "threadId": "thread-parent", "excludeTurns":true })
-        )
+        thread_bootstrap_request(&resume, cwd, None, false),
+        ("thread/resume", json!({ "threadId": "thread-parent" }))
     );
     assert_eq!(
-        thread_bootstrap_request(&fork, cwd, None),
+        thread_bootstrap_request(&fork, cwd, None, false),
         ("thread/fork", json!({ "threadId": "thread-parent" }))
     );
     assert!(matches!(
@@ -6190,13 +6187,17 @@ for line in sys.stdin:
 
 #[test]
 fn revision339_reprise_geree_exclut_historique_volumineux() {
-    let (_, params) = thread_bootstrap_request(
-        &CodexThreadBootstrap::Resume {
-            thread_id: "fil".into(),
-        },
-        Path::new("/tmp"),
-        None,
-    );
+    let budget = crate::managed_session::StartupBudget::new(Duration::from_secs(2), None);
+    let (_, params) = budget.run(|| {
+        thread_bootstrap_request(
+            &CodexThreadBootstrap::Resume {
+                thread_id: "fil".into(),
+            },
+            Path::new("/tmp"),
+            None,
+            false,
+        )
+    });
     assert_eq!(params["excludeTurns"], true);
 }
 
