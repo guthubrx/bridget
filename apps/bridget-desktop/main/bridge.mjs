@@ -219,7 +219,7 @@ export function missionArgs({root,text,head,key,lifetime},options,models,policy=
   requireThat(['shared','worktree'].includes(strategy) && (strategy==='shared'||head),'Un dossier de travail isolé exige un dépôt Git avec un commit.')
   const args={request_id:key,task:text,cwd:root,posture:access==='edit'?'development':'discovery',
     workspace:{strategy},quota_fallback_authorized:false,
-    resume_on_limit:options.resume===true,reply_timeout:3600}
+    resume_on_limit:options.resume??lifetime==='persistent',reply_timeout:3600}
   if(head)args.expected_base_commit=head
   if(lifetime==='persistent')args.keep_alive_secs=1800
   for(const k of Object.keys(axes).filter(k=>options[k]))args[axes[k]]=options[k]
@@ -290,11 +290,12 @@ export function taskProgress(v) {
   const details={pending,human:[],attentionWarning:'',recent:list(v.recent_requests).slice(0,10),round:v.round,available:v.continuable===true,engine:f.agent_type||v.agent_type,
     model:f.model||v.model,effort:f.effort||v.effort,machine:f.machine_id||v.machine_id,
     receipt:state,summary:cut(v.summary,1200),reason:cut(v.error?.message||v.error||v.detail?.message||v.detail||v.reason||v.message,1600),
-    quota:cut(v.quota_wait?.message||v.quota_wait?.reason,450),fallback:f.fallback?.used===true,
+    quota:cut(v.quota_wait?.message||v.quota_wait?.reason,450),quotaWait:Boolean(v.quota_wait),resumesAt:Number(v.quota_wait?.resumes_at)||0,fallback:f.fallback?.used===true,
     lines:list(f.lines).map(l=>cut(l,400)),duration:f.duration_secs}
   if(v.error_message||details.reason)details.reason=bridgeProblem(v.error_message||details.reason,v.error?.code)
   if(v.quota_switch_report?.kind)details.switched=v.quota_switch_report.kind
   details.waiting=waiting
+  if(typeof v.session_resumed==='boolean')details.resumed=v.session_resumed
   if(waiting)details.reason='Bridget vérifie encore les sous-agents ou le dossier de travail.'
   if(incomplete)details.reason='Le reçu est disponible. La réponse intégrale reste à récupérer.'
   const body=phase==='finished'?(typeof v.result==='string'?v.result:typeof v.result?.text==='string'?v.result.text:cut(v.summary,260000)):undefined
@@ -469,7 +470,9 @@ export class Bridge {
     if(full||v?.operator_grant==='none')this.onAccess?.(full)
     const editors=list(v?.providers).filter(r=>r.development===true&&r.can_run!==false).map(r=>r.agent_type).filter(Boolean)
     const mandate=({discovery:'read',development:'edit',full:'edit'})[v?.operator_grant]||null
-    return {full,scope,mandate,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
+    const resumable=v?.features?.resume_task_id===true
+    if(this.store.pref('reprise',false)!==resumable)this.store.setPref('reprise',resumable)
+    return {full,scope,mandate,resumable,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
       record:last?.record||null,pending:Boolean(last&&['preparing','unknown'].includes(last.stage))}
   }
   // Adresse Bridget d'un profil : fixe pour un contact, celle de sa dernière mission sinon.
@@ -488,12 +491,13 @@ export class Bridge {
   }
   async authorize(p,options){
     const rights=await this.rights(p)
-    if(rights.full)return
+    if(rights.full)return rights
     requireThat(!rights.pending,'Une autorisation reste à vérifier. Consultez le reçu. Le brouillon est conservé.')
     requireThat(rights.scope!=='none','Bridget Desktop n’a pas encore le droit de lancer des agents sur ce poste. Donnez-lui l’accès complet une seule fois, dans l’application de ce poste. Votre texte est conservé.')
     requireThat(rights.scope==='project'&&rights.root===p.root&&['read','edit'].includes(rights.mandate),
       'Le bureau n’a pas de mandat pour ce dossier. Vérifiez Autorisations du bureau dans le répertoire Bridget. Le brouillon est conservé. Vous pouvez écrire aux agents rattachés.')
     if(options.access==='edit')requireThat(rights.mandate==='edit','Ce mandat autorise la lecture seule. Choisissez Lecture ou vérifiez les autorisations du bureau.')
+    return rights
   }
   async subagents(p){
     this.assert(p)

@@ -15,7 +15,7 @@ function publicJob(job){
   if(!job)return null
   const p=job.payload
   return {...job,details:{...job.details,human:(job.details.human||[]).map(h=>({...h,canAccept:sufficientFacts(h.facts)}))},payload:{target:p.target,name:p.name,question:p.question,options:p.options,files:p.files,
-    address:p.address,reference:p.reference,base:p.args?.expected_base_commit,workspace:p.args?.workspace?.strategy}}
+    address:p.address,reference:p.reference,base:p.args?.expected_base_commit,workspace:p.args?.workspace?.strategy,resume:Boolean(p.args?.resume_task_id)}}
 }
 function agentData(row) {
   const clean={...row,name:line(row.name)}
@@ -91,9 +91,17 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   const actions=new Actions({store:s,bridge,workspace,local,emit:safeEmit,stationLabel})
   setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
   const project=id=>s.must('projects',id)
+  // Après une demi-heure sans travail, Bridget arrête le programme de l'agent.
+  // Sa conversation reste, et il la retrouve au prochain message.
+  const asleep=row=>{
+    const agent=s.one('SELECT kind,lifetime FROM agents WHERE id=?',row.target)
+    if(row.archived||agent?.kind!=='auto'||agent.lifetime!=='persistent'||!s.pref('reprise',false))return false
+    const last=s.one("SELECT phase,ended,task FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",row.id)
+    return Boolean(last?.task&&last.ended&&Date.now()-last.ended>1800000)
+  }
   const thread=(id,before,around)=>{
     const row=s.thread(id,before,around)
-    return {...row,jobs:row.jobs.map(publicJob)}
+    return {...row,jobs:row.jobs.map(publicJob),asleep:asleep(row)}
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){

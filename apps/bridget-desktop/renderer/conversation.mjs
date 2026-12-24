@@ -231,14 +231,16 @@ function assistant(m,j,receipt=j){
     '</div></article>'
 }
 function active(j){
-  const reason=j.details.reason||j.details.error||j.details.quota||''
+  const quota=j.phase==='paused'&&j.details.quotaWait
+  const reason=quota?'Il garde son travail et sa mémoire.'+(j.details.resumesAt?' Reprise automatique vers '+hour(j.details.resumesAt*1000)+'.':' Il reprendra dès la recharge.'):
+    j.details.reason||j.details.error||j.details.quota||''
   const intervention=j.phase==='decision'
   const canInspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
   const canCancel=!remote()&&!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending
   const show=j.kind==='delegate'?'Sous-agent · ':''
   const problem=['failed','refused','unknown','paused','decision'].includes(j.phase)
   return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+
-    icon(problem?'CircleAlert':done(j)?'CircleCheck':'Clock3',15)+'<strong>'+esc(show+(j.details.notWritten?'Message non transmis.':pendingText[j.phase]))+'</strong></div>'+
+    icon(problem?'CircleAlert':done(j)?'CircleCheck':'Clock3',15)+'<strong>'+esc(show+(j.details.notWritten?'Message non transmis.':quota?(j.details.switching?'Changement de compte en cours…':'Quota épuisé, l’agent attend la recharge.'):pendingText[j.phase]))+'</strong></div>'+
     (reason?'<p class="reason">'+esc(reason)+'</p>':'')+
     publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||'')+'</div>'+
     (j.details.pending||[]).map(p=>'<div class="need">'+icon('MessageCircleQuestion',15)+esc(p.summary||'Autorisation demandée')+'</div>').join('')+
@@ -246,6 +248,7 @@ function active(j){
       'Ouvrir les éléments vérifiés et les décisions disponibles pour ce travail.','small '+(intervention?'ask':'outlined'),j.key)+
     (canInspect?button('inspect','RefreshCw','Vérifier','Relire le reçu sans renvoyer de message.','small',j.key):'')+
     (j.child&&!done(j)?button('guide','MessageSquareText','Intervenir','Adresser une précision à ce sous-agent uniquement.','small',j.key):'')+
+    (quota&&canCancel&&!j.details.switching&&j.kind==='mission'?button('switchAccount','Shuffle','Changer de compte','Refaire cette demande tout de suite sur un autre compte. Le nouvel agent reçoit un résumé de la conversation. Le travail déjà écrit reste dans son dossier.','small outlined',j.key):'')+
     (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
     (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+'</div></article>'
 }
@@ -284,7 +287,8 @@ function display(m){
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
     '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Transmis pendant le travail':'Sera lu à la prochaine pause')+'</small>':'')+
     button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
-    (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+priorActivity(m,openStates)+
+    (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
+    (j?.payload?.resume&&typeof j.details.resumed==='boolean'?'<div class="sentState">'+icon(j.details.resumed?'Sunrise':'BookOpenText',13)+'<span>'+(j.details.resumed?'Réveillé, avec toute sa mémoire':'Réveillé avec un résumé de la conversation')+'</span></div>':'')+priorActivity(m,openStates)+
     (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
@@ -306,7 +310,7 @@ export function renderConversation({end=false,earlier=false}={}){
   host.innerHTML=f.messages.length||leaving?'<div class="transcript">'+
     (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')+
     echo.order.map(m=>display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')).join('')+
-    leaving+
+    leaving+(f.asleep&&!leaving&&!f.hasNewer?'<p class="asleep" role="status">'+icon('Moon',14)+'<span>En sommeil. Écrivez-lui pour le réveiller, il se souvient de cette conversation.</span></p>':'')+
     (f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')+'</div>':
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
@@ -845,7 +849,7 @@ export function startConversation(){
         await go('reload')
       }finally{if(b)b.disabled=false}
     },
-    cancelWork:key=>intervene(key,'cancel'),
+    cancelWork:key=>intervene(key,'cancel'),switchAccount:key=>intervene(key,'switch'),
     guide:key=>formDialog('Intervenir auprès du sous-agent',area('text','Précision à transmettre','','required maxlength="8000"')+
       note('Seul le sous-agent de cette mission recevra le message. Votre brouillon principal reste indépendant.'),
       'Transmettre',v=>intervene(key,'guide',{text:v.text})),
