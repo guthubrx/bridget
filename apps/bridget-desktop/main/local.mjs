@@ -5,6 +5,7 @@ import { run } from './system.mjs'
 import { requireThat } from './store.mjs'
 import { spokenFrench } from './spoken-french.mjs'
 import { SpokenBriefService } from './spoken-brief.mjs'
+import { AudioCache } from './audio-cache.mjs'
 
 const api='http://127.0.0.1:11434/api/'
 const ttsApi=()=>process.env.BRIDGET_TTS_URL||'http://127.0.0.1:9472'
@@ -149,14 +150,17 @@ async function request(path,body,signal){
 }
 
 export class Local {
-  constructor(workspace,{cli,env,briefRunner}={}){
+  constructor(workspace,{cli,env,briefRunner,audioCacheDir,audioCacheMaxBytes}={}){
     this.workspace=workspace
     this.active=new Map()
     this.voiceLangs=new Map()
     this.brief=new SpokenBriefService({local:this,cli,env,runner:briefRunner})
+    this.audioCache=audioCacheDir?new AudioCache(audioCacheDir,{maxBytes:audioCacheMaxBytes}):null
   }
   briefModels(opts){return this.brief.listOptions(opts)}
   prepareBrief(store,id){return this.brief.prepare(store,id)}
+  clearAudioCache(agentId){return this.audioCache?this.audioCache.clearAgent(agentId):Promise.resolve()}
+  clearAudioCacheForAgents(agentIds){return this.audioCache?this.audioCache.clearAgents(agentIds):Promise.resolve()}
   async models(){
     const reply=await request('tags',null,AbortSignal.timeout(6000))
     const {models}=await reply.json()
@@ -337,9 +341,11 @@ export class Local {
       fallbackReason=resolved.fallbackReason||''
     }
     let agentVoice=''
+    let ownerId='_default'
     if(m.thread&&typeof store.getThread==='function'&&typeof store.must==='function'){
       try{
         const thread=store.getThread(m.thread)
+        if(thread?.agent)ownerId=thread.agent
         const owner=thread?.agent?store.must('agents',thread.agent):null
         if(typeof owner?.voice==='string')agentVoice=owner.voice.trim()
       }catch{ /* Mock minimal sans table threads/agents. */ }
@@ -353,6 +359,9 @@ export class Local {
     requireThat(Number.isInteger(index)&&index>=0&&index<segments.length,'Passage audio introuvable.')
     const chunk=segments[index]
     const wantKyutai=!requested||requested.startsWith('kyutai:')
+    const expectedEngine=wantKyutai?'kyutai':'macos'
+    const expectedVoice=wantKyutai?(requested||'kyutai:estelle'):requested
+    const speedKey=expectedEngine==='macos'?(Number(prefs.speed)||175):0
     const meta={
       text:m.body,
       segment:index,
@@ -364,16 +373,32 @@ export class Local {
       fallbackReason,
       actualSource:mode==='brief'?'brief':mode==='summary'?'summary':'body'
     }
+    const expectedKey=this.audioCache?AudioCache.key({
+      msg:m.id,voice:expectedVoice,engine:expectedEngine,speed:speedKey,seg:index,total:segments.length,text:chunk
+    }):null
+    if(this.audioCache&&expectedKey){
+      const cachedAudio=await this.audioCache.read(ownerId,expectedKey)
+      if(cachedAudio){
+        return {audio:cachedAudio,voice:expectedVoice,engine:expectedEngine,durationMs:0,audioCached:true,...meta}
+      }
+    }
     if(wantKyutai){
       try{
         const out=await this.speakWithKyutai(chunk,requested||'kyutai:estelle')
-        return {...out,...meta}
+        if(this.audioCache&&expectedKey)await this.audioCache.write(ownerId,expectedKey,out.audio)
+        return {...out,audioCached:false,...meta}
       }catch(error){
         if(error?.fatal)throw error
         if(process.platform!=='darwin')throw Error('Le service vocal Kyutai ne répond pas sur ce poste. Le texte reste disponible.',{cause:error})
       }
     }
     const out=await this.speakWithMac(chunk,wantKyutai?'':requested,prefs.speed)
-    return {...out,...meta}
+    if(this.audioCache){
+      const macKey=AudioCache.key({
+        msg:m.id,voice:out.voice,engine:'macos',speed:Number(prefs.speed)||175,seg:index,total:segments.length,text:chunk
+      })
+      await this.audioCache.write(ownerId,macKey,out.audio)
+    }
+    return {...out,audioCached:false,...meta}
   }
 }

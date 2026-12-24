@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync, existsSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -9,6 +9,8 @@ import { once } from 'node:events'
 import { Store } from '../main/store.mjs'
 import { Local } from '../main/local.mjs'
 import { SpokenBriefService, spokenWordCount } from '../main/spoken-brief.mjs'
+import { AudioCache } from '../main/audio-cache.mjs'
+import { desktopService } from '../main/service.mjs'
 import { allowedRemote } from '../main/network.mjs'
 
 function makeLongText(wordCount){
@@ -386,6 +388,85 @@ test('voix dédiée et lecture automatique par agent (Mac et Web)',async t=>{
   assert.equal(ttsCalls.at(-1).voice,'kyutai:custom:yves')
   await local.speak(store,m3,{segment:0})
   assert.equal(ttsCalls.at(-1).voice,'kyutai:estelle')
+})
+
+test('cache audio : réécoute sans résumé ni synthèse, effacé sans régénération au changement de voix',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-audio-cache-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const logFile=join(dir,'calls.jsonl')
+  const modeFile=join(dir,'mode.txt')
+  const bin=createFakeBriefBin(dir,logFile,modeFile)
+  const ttsCalls=await startFakeTts(t)
+
+  const svc=desktopService({dir,binary:'/bin/true',emit:()=>{},pick:async()=>[],confirm:async()=>false,cli:bin})
+  t.after(()=>svc.close())
+  const s=svc.store
+  const p=s.project('/tmp/projet-cache-audio')
+  const a1=s.agent(p.id,{name:'Agent 1',kind:'local'})
+  const a2=s.agent(p.id,{name:'Agent 2',kind:'local'})
+  const aDefault=s.agent(p.id,{name:'Agent Défaut',kind:'local'})
+  await svc.commands.voicePrefs({voice:'kyutai:custom:sophie',briefLevel:'court',briefModel:'auto'})
+  await svc.commands.agentVoice({id:a1.id,voice:'kyutai:custom:sophie'})
+  await svc.commands.agentVoice({id:a2.id,voice:'kyutai:custom:yves'})
+
+  const f1=s.newThread(a1.id),m1=addAssistantMessage(s,f1,a1,makeLongText(130))
+  const f2=s.newThread(a2.id),m2=addAssistantMessage(s,f2,a2,makeLongText(130))
+  const fDef=s.newThread(aDefault.id),mDef=addAssistantMessage(s,fDef,aDefault,makeLongText(130))
+
+  // 1. Première lecture : 1 appel bridget brief + 1 appel Kyutai, fichier écrit dans audio-cache/<agentId>.
+  const first=await svc.commands.speak({id:m1,segment:0})
+  assert.equal(first.mode,'brief')
+  assert.equal(first.audioCached,false)
+  assert.equal(ttsCalls.length,1)
+  const briefCount1=readFileSync(logFile,'utf8').trim().split('\n').filter(Boolean).length
+  assert.equal(briefCount1,1)
+  const dir1=join(dir,'audio-cache',a1.id)
+  assert.ok(existsSync(dir1)&&readdirSync(dir1).some(f=>f.endsWith('.wav')))
+
+  // 2. Réécoute du même message : 0 appel bridget brief, 0 appel Kyutai !
+  const replay=await svc.commands.speak({id:m1,segment:0})
+  assert.equal(replay.audioCached,true)
+  assert.equal(replay.audio,first.audio)
+  assert.equal(ttsCalls.length,1)
+  assert.equal(readFileSync(logFile,'utf8').trim().split('\n').filter(Boolean).length,1)
+
+  // Mettre aussi en cache Agent 2 (Yves) et Agent Défaut (hérite de Sophie).
+  await svc.commands.speak({id:m2,segment:0})
+  await svc.commands.speak({id:mDef,segment:0})
+  assert.equal(ttsCalls.length,3)
+  const dir2=join(dir,'audio-cache',a2.id)
+  const dirDef=join(dir,'audio-cache',aDefault.id)
+  assert.ok(existsSync(dir2)&&existsSync(dirDef))
+
+  // 3. Activer auto_speak sans changer la voix ne vide PAS le cache audio.
+  await svc.commands.agentVoice({id:a1.id,autoSpeak:true})
+  assert.ok(existsSync(dir1))
+
+  // 4. Changer la voix de Agent 1 (Sophie -> Yves) efface uniquement son cache, sans rien régénérer.
+  const ttsBeforeChange=ttsCalls.length
+  const briefBeforeChange=readFileSync(logFile,'utf8').trim().split('\n').filter(Boolean).length
+  await svc.commands.agentVoice({id:a1.id,voice:'kyutai:custom:yves'})
+  assert.equal(existsSync(dir1),false,'Le cache audio de la conversation doit être effacé')
+  assert.equal(existsSync(dir2),true,'Le cache des autres agents reste intact')
+  assert.equal(existsSync(dirDef),true)
+  assert.equal(ttsCalls.length,ttsBeforeChange,'Aucune régénération audio ne doit avoir lieu')
+  assert.equal(readFileSync(logFile,'utf8').trim().split('\n').filter(Boolean).length,briefBeforeChange,'Aucune régénération de résumé')
+
+  // 5. Changer la voix globale efface seulement les agents héritant de la voix par défaut, pas Agent 2 (voix dédiée).
+  await svc.commands.voicePrefs({voice:'kyutai:estelle'})
+  assert.equal(existsSync(dirDef),false,'L’agent héritant de la voix globale doit voir son cache effacé')
+  assert.equal(existsSync(dir2),true,'L’agent avec voix dédiée garde son cache')
+  assert.equal(ttsCalls.length,ttsBeforeChange)
+
+  // 6. Contrôle LRU de plafond de taille disque.
+  const tiny=new AudioCache(join(dir,'lru'),{maxBytes:200})
+  const wav=Buffer.concat([Buffer.from('RIFF'),Buffer.alloc(4),Buffer.from('WAVEfmt '),Buffer.alloc(100)]).toString('base64')
+  await tiny.write('a','k1',wav)
+  await tiny.write('a','k2',wav)
+  await tiny.write('a','k3',wav)
+  await tiny.prune()
+  const remaining=readdirSync(join(dir,'lru','a')).filter(f=>f.endsWith('.wav'))
+  assert.ok(remaining.length<3,'Le ménage LRU doit ramener sous le plafond')
 })
 
 test('commandes distantes autorisées pour Web sans exposer settings',()=>{

@@ -74,7 +74,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   const s=new Store(join(dir,'desktop.db'))
   const workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,binary})
-  const local=new Local(workspace,{cli,env})
+  const local=new Local(workspace,{cli,env,audioCacheDir:join(dir,'audio-cache')})
   const links=new Links(s)
   let stopping=false,prompt=null,preparing=null,draining=null
   const safeEmit=msg=>{if(!stopping) emit(msg)}
@@ -243,7 +243,16 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       return workspace.terminal(project(id),Math.max(10,Math.min(500,cols|0)),Math.max(3,Math.min(200,rows|0)),safeEmit)
     },
     input:({id,terminal,...data})=>workspace.input(project(id),terminal,data),
-    settings:({prefs})=>{const saved=s.setPref('prefs',safeSettings(prefs));disconnect();return saved},
+    settings:async({prefs})=>{
+      const prevVoice=String((s.pref('prefs')||{}).voice||'').trim()
+      const saved=s.setPref('prefs',safeSettings(prefs))
+      disconnect()
+      if(String(saved.voice||'').trim()!==prevVoice){
+        const inherited=s.all("SELECT id FROM agents WHERE COALESCE(voice,'')=''").map(r=>r.id)
+        await local.clearAudioCacheForAgents([...inherited,'_default'])
+      }
+      return saved
+    },
     view:values=>s.setPref('view',values),
     inbox:({id})=>s.inbox(id),
     attachIncoming:({id,message,thread})=>s.attachIncoming(id,message,thread),
@@ -301,9 +310,18 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     voices:()=>local.voices(),
     briefModels:({all}={})=>local.briefModels({all:all===true}),
     prepareBrief:({id})=>local.prepareBrief(s,id),
-    agentVoice:({id,voice,autoSpeak}={})=>s.agentVoice(id,{voice,autoSpeak}),
-    voicePrefs:({voice,speed,briefLevel,briefModel,project:projectId,projectBriefDisabled}={})=>{
+    agentVoice:async({id,voice,autoSpeak}={})=>{
+      const prev=s.must('agents',id)
+      const globalVoice=String((s.pref('prefs')||{}).voice||'').trim()
+      const prevEffective=String(prev.voice||'').trim()||globalVoice
+      const saved=s.agentVoice(id,{voice,autoSpeak})
+      const nextEffective=String(saved.voice||'').trim()||globalVoice
+      if(prevEffective!==nextEffective)await local.clearAudioCache(id)
+      return saved
+    },
+    voicePrefs:async({voice,speed,briefLevel,briefModel,project:projectId,projectBriefDisabled}={})=>{
       const current=s.pref('prefs')||{}
+      const prevVoice=String(current.voice||'').trim()
       const patch={}
       if(typeof voice==='string')patch.voice=voice.trim().slice(0,120)
       if(speed!=null)patch.speed=Math.min(260,Math.max(125,Number(speed)||175))
@@ -313,7 +331,12 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
         const p=project(projectId)
         s.editProject(p.id,{settings:{...p.settings,spokenBriefDisabled:projectBriefDisabled}})
       }
-      return s.setPref('prefs',{...current,...patch})
+      const saved=s.setPref('prefs',{...current,...patch})
+      if(String(saved.voice||'').trim()!==prevVoice){
+        const inherited=s.all("SELECT id FROM agents WHERE COALESCE(voice,'')=''").map(r=>r.id)
+        await local.clearAudioCacheForAgents([...inherited,'_default'])
+      }
+      return saved
     },
     transform:({id,kind})=>local.transform(s,id,kind),
     speak:({id,segment,source,voice})=>local.speak(s,id,{segment,source,voice}),
