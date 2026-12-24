@@ -343,7 +343,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     unpronounce:({word}={})=>local.pronunciations.remove(s,{word}),
     sayWord:({spoken,voice}={})=>local.sayWord({spoken,voice},s.pref('prefs')||{}),
     transform:({id,kind})=>local.transform(s,id,kind),
-    speak:({id,segment,source,voice})=>local.speak(s,id,{segment,source,voice}),
+    speak:({id,segment,source,voice,text})=>local.speak(s,id,{segment,source,voice,text}),
     items:({id,offset})=>links.items(id,offset),
     link:({id,item,share})=>links.link(id,item,share),
     knowledge:({id})=>links.context(id),

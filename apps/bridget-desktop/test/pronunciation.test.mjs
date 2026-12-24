@@ -114,3 +114,21 @@ test('un Bridget plus ancien donne une phrase lisible, pas son mode d’emploi',
 test('le dictionnaire est accessible depuis le Web',()=>{
   for(const name of ['pronunciations','pronounce','unpronounce','sayWord'])assert.equal(allowedRemote(name,{}),true)
 })
+
+test('un passage surligné est lu tel quel, sans résumé, même dans un message reçu',async()=>{
+  const {store,id}=conversation('Une longue réponse. '.repeat(60))
+  const said=[]
+  const local=new Local(null,{cli:'/faux',briefRunner:async(_bin,args)=>{assert.ok(args.includes('--pronounce'),'aucun résumé');return {data:{status:'ok',words:{}}}}})
+  local.speakWithKyutai=async text=>{said.push(text);return {audio:'',voice:'kyutai:estelle',engine:'kyutai',speedApplied:true}}
+  const thread=store.must('messages',id).thread
+  const mine=Number(store.run("INSERT INTO messages(thread,role,body,time) VALUES(?,'user','Bonjour',?)",thread,Date.now()).lastInsertRowid)
+  for(const target of [id,mine]){
+    const voice=await local.speak(store,target,{source:'selection',text:' Le **FFmpeg** du Mac ',segment:0})
+    assert.deepEqual([voice.mode,voice.actualSource,voice.total],['selection','selection',1])
+    assert.equal(said.at(-1),'Le èf-èf-ème-pègue du Mac.')
+  }
+  await assert.rejects(local.speak(store,id,{source:'selection',text:'  '}),/Surlignez/)
+  await assert.rejects(local.speak(store,id,{source:'selection',text:'a'.repeat(20001)}),/trop long/)
+  await assert.rejects(local.speak(store,mine,{segment:0}),/Sélectionnez une réponse/)
+  store.close()
+})

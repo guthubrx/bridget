@@ -15,6 +15,7 @@ const ENGLISH_VOICES=new Set(['kyutai:alba','kyutai:george','kyutai:jane','kyuta
 const MAX_TEXT=1000000
 const MAX_SEGMENTS=120
 const LEARN_WAIT_MS=1500
+const MAX_SELECTION=20000
 const instruction={
   title:'Nomme cet échange en français en six mots au maximum. Donne un titre précis sans guillemets ni ponctuation finale.',
   summary:'Formule la réponse orale en français comme si tu parlais directement à la personne que tu tutoies. Deux phrases, trente mots au maximum. Donne uniquement la conclusion et ce que tu attends de la personne. Conserve les mesures décisives en chiffres, les négations et les réserves. Si une personne doit donner son accord, formule clairement la demande à la première personne, par exemple « J’ai besoin de ton accord pour continuer. » N’utilise ni impératif ni abréviation. Oublie les détails secondaires et les titres. Ne confirme jamais une action qui attend un accord.'
@@ -357,7 +358,10 @@ export class Local {
   }
   async speak(store,id,opts={}){
     const m=store.must('messages',id)
-    requireThat(m.role==='assistant','Sélectionnez une réponse.')
+    const selection=opts.source==='selection'?String(opts.text||'').trim():''
+    requireThat(selection||opts.source!=='selection','Surlignez le texte à lire.')
+    requireThat(selection.length<=MAX_SELECTION,'Le passage surligné est trop long. Choisissez une partie plus courte.')
+    requireThat(selection||m.role==='assistant','Sélectionnez une réponse.')
     const prefs=store.pref('prefs')||{}
     let spokenSource=m.body
     let mode='full'
@@ -365,7 +369,10 @@ export class Local {
     let briefEngine=''
     let briefModel=''
     let fallbackReason=''
-    if(opts.source==='summary'&&m.summary){
+    if(selection){
+      spokenSource=selection
+      mode='selection'
+    }else if(opts.source==='summary'&&m.summary){
       spokenSource=m.summary
       mode='summary'
     }else if(opts.source==='body'){
@@ -419,7 +426,7 @@ export class Local {
       briefEngine,
       briefModel,
       fallbackReason,
-      actualSource:mode==='brief'?'brief':mode==='summary'?'summary':'body'
+      actualSource:mode==='brief'?'brief':mode==='summary'?'summary':mode==='selection'?'selection':'body'
     }
     const expectedKey=this.audioCache?AudioCache.key({
       msg:m.id,voice:expectedVoice,engine:expectedEngine,speed:speedKey,seg:index,total:segments.length,text:chunk

@@ -6,6 +6,7 @@ import { markWork } from './mission.mjs'
 import { remote } from './client.mjs'
 import { prose,userProse } from './prose.mjs'
 import { mountMinimap } from './minimap.mjs'
+import { startSelection } from './selection.mjs'
 
 export { prose }
 
@@ -179,6 +180,7 @@ const activeVersion=m=>m.summary&&(versions.get(m.id)??s.prefs.brief)
 function audioModeLabel(current,briefActive){
   if(current.mode==='brief')return 'Résumé · '+(BRIEF_LABELS[current.briefLevel]||'Court')
   if(current.mode==='short')return 'Texte court'
+  if(current.mode==='selection')return 'Sélection'
   if(current.mode==='fallback'||current.mode==='full'&&briefActive)return 'Texte complet'
   return ''
 }
@@ -249,10 +251,10 @@ function active(j){
 function display(m){
   const j=job(m.job)
   if(m.role==='assistant')return assistant(m,j)
-  if(m.role!=='user')return otherMessage(m,files(m.files),openStates)
+  if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
   return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
-    (userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+'</div>'+priorActivity(m,openStates)+
+    (userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+'</div>'+priorActivity(m,openStates)+
     (j&&!j.result?active(j):'')
 }
 const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
@@ -378,7 +380,7 @@ function prefetchAhead(current,fromIndex){
 }
 function prefetchHtmlSegment(current,index){
   if(!current||player!==current||index>=current.total||current.cache.has(index))return
-  const promise=api.speak({id:current.id,segment:index,source:current.source}).then(voice=>{
+  const promise=api.speak({id:current.id,segment:index,source:current.source,...(current.selection?{text:current.selection}:{})}).then(voice=>{
     if(player!==current)return null
     return buildHtmlAudio(voice)
   })
@@ -422,7 +424,7 @@ async function advanceHtmlSegment(current){
 }
 function prefetchGapless(current,index){
   if(!current||player!==current||index>=current.total||current.buffers.has(index)||current.loading.has(index))return
-  const promise=api.speak({id:current.id,segment:index,source:current.source}).then(async voice=>{
+  const promise=api.speak({id:current.id,segment:index,source:current.source,...(current.selection?{text:current.selection}:{})}).then(async voice=>{
     if(player!==current)return null
     const bytes=decodeVoiceBytes(voice)
     const buf=await current.ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
@@ -639,24 +641,29 @@ export function stopVoice(){
   }
   current.cache.clear()
 }
+// Un message reçu ou le vôtre n'a pas de barre d'actions : elle n'y apparaît que
+// pendant la lecture d'un passage surligné.
+function selectionControls(m){
+  return preparing?.id===m.id||player?.id===m.id?'<div class="line wrap answerActions">'+playerControls(m)+'</div>':''
+}
 function textOf(id){
   const m=message(id)
   if(!m)throw Error('Message absent de la page actuelle.')
   return activeVersion(m)?m.summary:m.body
 }
-async function speakMessage(id,{full=false,auto=false}={}){
+export async function speakMessage(id,{full=false,auto=false,selection=''}={}){
   const m=message(id)
   if(!m)return
   stopVoice()
   audioNotices.delete(m.id)
   const level=activeBriefLevel()
-  const requestedSource=full?'body':activeVersion(m)?'summary':undefined
-  const request={id:m.id,mode:!full&&level!=='complet'&&!activeVersion(m)?'brief':'full'}
+  const requestedSource=selection?'selection':full?'body':activeVersion(m)?'summary':undefined
+  const request={id:m.id,mode:!selection&&!full&&level!=='complet'&&!activeVersion(m)?'brief':'full'}
   preparing=request
   renderConversation()
   let voice
   try{
-    voice=await api.speak({id:m.id,segment:0,...(requestedSource?{source:requestedSource}:{})})
+    voice=await api.speak({id:m.id,segment:0,...(requestedSource?{source:requestedSource}:{}),...(selection?{text:selection}:{})})
   }catch(error){
     if(preparing!==request)return
     preparing=null
@@ -686,7 +693,7 @@ async function speakMessage(id,{full=false,auto=false}={}){
       const firstBuf=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
       if(s.f?.id!==m.thread){ctx.close().catch(()=>{});return}
       const current={
-        kind:'webaudio',id:m.id,thread:m.thread,source:actualSource,mode,briefLevel:voice.briefLevel||'',
+        kind:'webaudio',id:m.id,thread:m.thread,source:actualSource,selection,mode,briefLevel:voice.briefLevel||'',
         segment,total,ctx,buffers:new Map([[segment,firstBuf]]),loading:new Map(),scheduled:new Map(),
         nextToSchedule:segment,cursorTime:ctx.currentTime+0.01,seekSegment:-1,seekOffset:0,
         paused:false,ended:false,timer:null,attempt:null
@@ -701,7 +708,7 @@ async function speakMessage(id,{full=false,auto=false}={}){
     }
   }
   const {audio,url}=buildHtmlAudio(voice)
-  player={kind:'html',id:m.id,thread:m.thread,source:actualSource,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
+  player={kind:'html',id:m.id,thread:m.thread,source:actualSource,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
   renderConversation()
   if(segment+1<total)prefetchAhead(player,segment+1)
   if(player?.audio===audio)await playVoice(player,{auto})
@@ -729,6 +736,7 @@ async function intervene(key,operation,args){
   await go('reload')
 }
 export function startConversation(){
+  startSelection(speakMessage)
   // Ne pas reconstruire le fil ni replier un outil pour actualiser la durée.
   setInterval(()=>{
     if(!document.hidden)for(const el of all('.feed [data-since]')){

@@ -2,7 +2,7 @@ import { $,all,api,state as s,esc,icon,note,actForm,toast,fail,waiting,errorHtml
 
 // Un seul essai à la fois : le suivant coupe le précédent.
 let playing=null
-async function listen(spoken,voice){
+export async function listen(spoken,voice){
   playing?.pause()
   const sound=await api.sayWord({spoken,...(voice?{voice}:{})})
   const url=URL.createObjectURL(new Blob([Uint8Array.from(atob(sound.audio),c=>c.charCodeAt(0))],{type:'audio/wav'}))
@@ -11,7 +11,7 @@ async function listen(spoken,voice){
   playing.playbackRate=sound.speedApplied===false?Math.min(1.5,Math.max(0.7,(Number(s.prefs.speed)||175)/175)):1
   await playing.play()
 }
-async function busy(control,action){
+export async function busy(control,action){
   control.disabled=true
   try{return await action()}catch(error){fail(error)}finally{control.disabled=false}
 }
