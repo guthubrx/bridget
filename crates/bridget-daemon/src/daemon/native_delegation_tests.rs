@@ -279,7 +279,6 @@ fn spec269_refus_avant_lease_conserve_sans_inventer_un_rapport_git() {
         });
         task.cwd = "/remote269/retained".into();
         task.workspace = Some(WorkspaceRecord {
-            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             state: WorkspaceState::Active,
             commit_view: None,
@@ -1209,6 +1208,15 @@ pub(super) fn routing168_plan(
 
 #[test]
 fn spec221_c14_two_eligible_exclude_denied_before_frozen_decision() {
+    check_remote_probe(false);
+}
+
+#[test]
+fn revision6_reprise_sans_modele_garde_le_modele_impose() {
+    check_remote_probe(true);
+}
+
+fn check_remote_probe(resume: bool) {
     use bridget_transport::protocol::*;
     let (state, config, rx, _reader, mut request, root) = routing168_fixture(3);
     {
@@ -1258,7 +1266,14 @@ fn spec221_c14_two_eligible_exclude_denied_before_frozen_decision() {
                         build: "fixture171".into(),
                         capability: ClientCapability::RemoteWorkerV1
                     },
-                    capabilities: vec![WorkerCapability::CandidateProbeV2]
+                    capabilities: if resume {
+                        vec![
+                            WorkerCapability::CandidateProbeV2,
+                            WorkerCapability::SessionResumeV1,
+                        ]
+                    } else {
+                        vec![WorkerCapability::CandidateProbeV2]
+                    }
                 }
             }
         ),
@@ -1272,6 +1287,22 @@ fn spec221_c14_two_eligible_exclude_denied_before_frozen_decision() {
             panic!("sonde attendue")
         };
         assert_eq!(probe.candidates.len(), 3);
+        assert_eq!(probe.resume, resume);
+        if !resume {
+            let mut retry = probe.clone();
+            retry.resume = true;
+            retry.correlation_id = uuid::Uuid::new_v4().to_string();
+            retry.connection_epoch.clear();
+            assert_eq!(
+                remote_candidate_probe_v2(
+                    &responder_state,
+                    retry,
+                    Instant::now() + Duration::from_millis(100)
+                )
+                .unwrap_err(),
+                WorkerRefusal::CapabilityRequired
+            );
+        }
         let now = unix_timestamp();
         let verdicts = probe
             .candidates
@@ -1321,6 +1352,15 @@ fn spec221_c14_two_eligible_exclude_denied_before_frozen_decision() {
             .is_none()
         );
     });
+    if resume {
+        request.resume_task_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(request.model.is_none());
+        state
+            .lock()
+            .unwrap()
+            .provider_limits
+            .record_model_not_accepted("cartae", "native-test", "m000", unix_timestamp());
+    }
     let canonical =
         serde_json::to_vec(&NativeDelegationRequest::AutoDelegateV2(request.clone())).unwrap();
     let mut plan = routing168_plan(&state, &request);
@@ -17515,7 +17555,6 @@ fn spec206_durable_refusal_replay_and_cleanup_guidance_without_spawn() {
         assert_eq!(done["status"], "failed");
         // Un rapport achevé peut être indisponible ; ne jamais le dire confirmé.
         task.workspace = Some(crate::delegation::WorkspaceRecord {
-            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             commit_view: None,
             state: crate::delegation::WorkspaceState::Kept,
@@ -23831,7 +23870,6 @@ fn native174_delai_transport_statut_failed_guide_sans_reouvrir() {
     // Variante ACP active avec worktree sale conservé (incident ad12784c).
     task.error = Some("livraison échouée: timeout ACP pour session/prompt".into());
     task.workspace = Some(crate::delegation::WorkspaceRecord {
-        salvage: None,
         strategy: crate::delegation::WorkspaceStrategy::Worktree,
         state: crate::delegation::WorkspaceState::Kept,
         toplevel: "/tmp/repo".into(),
@@ -30237,7 +30275,6 @@ fn spec340_factual_summary_projects_authoritative_execution_git_and_warnings() {
 
     // 1. Worktree propre avec 2 commits : zéro alerte, ligne Commits présente.
     task.workspace = Some(crate::delegation::WorkspaceRecord {
-        salvage: None,
         strategy: crate::delegation::WorkspaceStrategy::Worktree,
         state: crate::delegation::WorkspaceState::Kept,
         toplevel: "/tmp/repo".into(),
@@ -31032,7 +31069,6 @@ fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_
     let base_sha = "1111111111111111111111111111111111111111";
     let head_sha = "2222222222222222222222222222222222222222";
     task.workspace = Some(WorkspaceRecord {
-        salvage: None,
         strategy: crate::delegation::WorkspaceStrategy::Worktree,
         state: WorkspaceState::Active,
         toplevel: "/tmp/parix".into(),
@@ -31112,7 +31148,6 @@ fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_
     // Le worker repond ensuite au Reconcile du rapport Git declenche par cancel_tree/cleanup.
     let responder = state.clone();
     let expected_ws = WorkspaceRecord {
-        salvage: None,
         strategy: crate::delegation::WorkspaceStrategy::Worktree,
         state: WorkspaceState::Active,
         toplevel: "/tmp/parix".into(),

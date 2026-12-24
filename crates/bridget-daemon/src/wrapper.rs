@@ -5183,6 +5183,7 @@ fn spawn_managed_session_transport(
 // Le code de sortie est celui du wrapper supervisé, jamais celui du fournisseur.
 // Les anciens workers gardent leur reçu negotiation_failed et le format de retour.
 pub(crate) const WORKSPACE_TRUST_EXIT: i32 = 78;
+pub(crate) const RESUME_SESSION_MISSING_EXIT: i32 = 79;
 
 pub(crate) fn workspace_trust_refused(error: &(dyn std::error::Error + 'static)) -> bool {
     matches!(
@@ -5221,8 +5222,10 @@ pub fn launch_managed_acp(
     })();
     if let Err(error) = &result {
         let detail = error.to_string();
-        let kind = if detail == "resume_session_missing" {
-            "resume_session_missing"
+        let kind = if detail == crate::native_session::MISSING {
+            crate::native_session::MISSING
+        } else if detail == "spawn_timeout" {
+            "spawn_timeout"
         } else if detail.contains("impossible de lancer l'adaptateur ACP")
             && (detail.contains("os error 2") || detail.contains("No such file"))
         {
@@ -5751,6 +5754,21 @@ fn spawn_initial_managed_transport(
         };
         Ok((transport, resumed, None))
     }
+}
+
+fn announce_saved_session(
+    writer: &Arc<Mutex<Option<BufWriter<UnixStream>>>>,
+    session_resumed: Option<bool>,
+) -> bool {
+    send_wrapper_message(
+        writer,
+        WrapperToDaemon::JournalReady {
+            receipt_probe: false,
+            session_resumed,
+            session_saved: true,
+        },
+    );
+    writer.lock().recover_poison().is_some()
 }
 
 /// Publier avant tout résultat du premier tour, y compris si EOF arrive
@@ -6678,7 +6696,8 @@ fn launch_session_with_status(
         send_wrapper_message(&writer, WrapperToDaemon::TerminalSessionReady);
     }
     let mut last_heartbeat = Instant::now();
-    let mut announce_session = remote_result_context.is_some() && native_bootstrap.is_some();
+    let remote_native = remote_result_context.is_some() && native_bootstrap.is_some();
+    let mut announce_session = remote_native;
     let mut last_provider_spawn = Instant::now();
     let mut consecutive_fast_failures = 0_u32;
     let mut workspace_repair_barrier: Option<
@@ -6772,19 +6791,10 @@ fn launch_session_with_status(
         // Claude écrit le fichier après system/init. ACP ne fournit un
         // identifiant durable que si session/load est implémenté.
         if announce_session && let Some(id) = transport.durable_session_id() {
-            if crate::native_session::load(&session_root, &my_name, &definition.protocol).as_ref()
-                == Some(&id)
-            {
-                send_wrapper_message(
-                    &writer,
-                    WrapperToDaemon::JournalReady {
-                        receipt_probe: false,
-                        session_resumed,
-                        session_saved: true,
-                    },
-                );
-            }
-            announce_session = false;
+            announce_session =
+                crate::native_session::load(&session_root, &my_name, &definition.protocol).as_ref()
+                    == Some(&id)
+                    && !announce_saved_session(&writer, session_resumed);
         }
         if let Err(error) = idempotent_deliveries.retry_reply(&writer) {
             error!("réponse conservée, reprise non confirmée : {error}");
@@ -6866,6 +6876,7 @@ fn launch_session_with_status(
                 ) {
                     break;
                 }
+                announce_session = remote_native;
                 continue;
             }
             Ok(_) => match decode(line.trim()) {
@@ -7171,6 +7182,7 @@ fn launch_session_with_status(
                 ) {
                     break;
                 }
+                announce_session = remote_native;
                 continue;
             }
         }

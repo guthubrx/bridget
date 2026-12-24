@@ -2027,7 +2027,6 @@ fn spec221_c19_worker_reader_reopens_receipt_but_rejects_new_prepare_without_eff
     command.instance_id.clear();
     command.generation = 0;
     let record = WorkspaceRecord {
-        salvage: None,
         strategy: WorkspaceStrategy::CommitView,
         commit_view: None,
         state: WorkspaceState::Kept,
@@ -7954,6 +7953,26 @@ fn worker172_release_apres_attestation_lente_garde_revision_et_expiration() {
 }
 
 #[test]
+fn revision6_session_source_protegee_apres_release() {
+    let fixture = Fixture::new();
+    let mut runtime = runtime_fixture(&fixture);
+    let source = uuid::Uuid::new_v4().to_string();
+    let dir = runtime.config.state_root.join("sessions").join(&source);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("codex_provider_thread");
+    std::fs::write(&file, "fil").unwrap();
+    std::fs::write(dir.join("native_session"), "codex_provider_thread").unwrap();
+    runtime
+        .released_sources
+        .insert(command().command_id, source);
+    runtime.collect_native_sessions(i64::MAX).unwrap();
+    assert!(file.exists());
+    runtime.released_sources.clear();
+    runtime.collect_native_sessions(i64::MAX).unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
 fn worker162_marqueur_et_permis_precedent_release() {
     let fixture = Fixture::new();
     let store = fixture.open();
@@ -10604,14 +10623,6 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
         let mut expected = store.command(&launched).unwrap();
         let mut request = prepared.request.clone();
         request.resume = None;
-        let mut original = prepared.prepared.clone();
-        original
-            .workspace
-            .as_mut()
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .remove("salvage");
         let workspace_proof =
             proof::read_workspace_receipt(&runtime.store.root, &runtime.identity, &successor)
                 .unwrap()
@@ -10620,7 +10631,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
             workspace_proof.prepare_digest,
             json_digest(&(&successor, &request)).unwrap()
         );
-        expected.preparation = Some((request, original));
+        expected.preparation = Some((request, prepared.prepared.clone()));
         assert_eq!(
             fs::read(store.command_path(&launched)).unwrap(),
             serde_json::to_vec(&expected).unwrap()
@@ -10643,6 +10654,10 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
         fs::read(Path::new(&record.path).join("travail.txt")).unwrap(),
         b"travail a conserver\n"
     );
+    let retained_workspace = runtime.prepared[&successor.command_id]
+        .prepared
+        .workspace
+        .clone();
     let mut previous = successor.clone();
     previous.generation = 1;
     previous.instance_id = "previous-reprise-339".into();
@@ -10657,7 +10672,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
             &previous,
             &resume,
             &resumed.placement,
-            resumed.workspace.as_ref(),
+            retained_workspace.as_ref(),
         )
         .unwrap();
     assert_eq!(prepared.placement, resumed.placement);

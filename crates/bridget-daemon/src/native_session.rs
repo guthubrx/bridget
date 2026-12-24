@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MISSING: &str = "resume_session_missing";
+pub(crate) const MISSING: &str = "resume_session_missing";
 const MARKER: &str = "native_session";
 const REJECTED: &str = "resume_rejected";
 
@@ -98,16 +98,35 @@ pub(crate) fn start(
             );
             return Ok((spawn(None)?, None));
         }
-        Err(_) => return Err(MISSING.into()),
+        Err(error) => return Err(error),
     };
     let (transport, resumed) = if let Some(launch) = launch {
-        if launch.remaining().is_zero()
-            || !matches!(fs::symlink_metadata(dir.join(REJECTED)), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-        {
-            return Err(MISSING.into());
+        if launch.remaining().is_zero() {
+            return Err("spawn_timeout".into());
+        }
+        match fs::symlink_metadata(dir.join(REJECTED)) {
+            Ok(_) => return Err(MISSING.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         let id = load(root, &launch.source_child, protocol).ok_or(MISSING)?;
-        let transport = spawn(Some(&id)).map_err(|_| MISSING)?;
+        let transport = spawn(Some(&id)).map_err(|error| -> Error {
+            if let Some(bridget_transport::TransportError::DeliveryFailed(reason)) =
+                error.downcast_ref()
+            {
+                if reason == MISSING
+                    || reason.starts_with("thread/resume Codex retourne un autre fil")
+                    || reason.starts_with("thread/resume:")
+                        && reason.contains("codex_thread_not_found")
+                {
+                    return MISSING.into();
+                }
+                if reason == "spawn_timeout" {
+                    return "spawn_timeout".into();
+                }
+            }
+            error
+        })?;
         let resumed = match transport.resume_confirmation() {
             Some(ResumeConfirmation::Pending) => None,
             Some(ResumeConfirmation::Rejected) => return Err(MISSING.into()),
@@ -125,7 +144,7 @@ pub(crate) fn start(
             && let Err(error) = write_private_file_atomic(&dir.join(file), id.as_bytes())
         {
             if launch.is_some() {
-                return Err(MISSING.into());
+                return Err(error.into());
             }
             log::warn!("Identifiant de session non conservé pour {child} : {error}");
         }
@@ -186,6 +205,35 @@ mod tests {
     }
 
     #[test]
+    fn revision6_reprise_preserve_la_cause_du_refus() {
+        let root = std::env::temp_dir().join(child());
+        let launch = Launch {
+            source_child: child(),
+            deadline_at: i64::MAX,
+        };
+        let source = root.join(&launch.source_child);
+        create_private_dir(&source).unwrap();
+        write_private_file_atomic(&source.join("codex_provider_thread"), b"fil").unwrap();
+        for cause in [
+            "workspace_trust_required",
+            "command_missing",
+            "model_not_accepted",
+            "timeout",
+            "thread/resume: erreur Codex (code -32600)",
+        ] {
+            let result = start(&root, &child(), "codex_app_server", Some(&launch), |id| {
+                assert_eq!(id, Some("fil"));
+                Err(bridget_transport::TransportError::DeliveryFailed(cause.into()).into())
+            });
+            let err = result.err().unwrap();
+            assert!(
+                matches!(err.downcast_ref(), Some(bridget_transport::TransportError::DeliveryFailed(reason)) if reason == cause)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn resume339_bail_expire_interdit_la_reprise() {
         let root = std::env::temp_dir().join(format!("bridget-bail-{}", uuid::Uuid::new_v4()));
         let child = uuid::Uuid::new_v4().to_string();
@@ -198,7 +246,7 @@ mod tests {
         let result = start(&root, &child, "claude_stream_json", Some(&launch), |_| {
             panic!("bail expiré")
         });
-        assert_eq!(result.err().unwrap().to_string(), MISSING);
+        assert_eq!(result.err().unwrap().to_string(), "spawn_timeout");
         fs::remove_dir_all(root).unwrap();
     }
 

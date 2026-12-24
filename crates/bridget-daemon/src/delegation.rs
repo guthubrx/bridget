@@ -1019,8 +1019,6 @@ impl WorkspaceSalvage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceRecord {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub salvage: Option<WorkspaceSalvage>,
     pub strategy: WorkspaceStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_view: Option<CommitViewRecord>,
@@ -1182,6 +1180,8 @@ pub(crate) struct Task {
     pub session_resumed: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_session_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_salvage: Option<WorkspaceSalvage>,
     pub task_id: String,
     #[serde(default)]
     pub root_owner_agent_id: String,

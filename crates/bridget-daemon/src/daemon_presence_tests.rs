@@ -17376,6 +17376,22 @@ fn spec240_late_prepare_expiry_preserves_worker_without_creating_a_task() {
             parent,
             workspace: None,
         };
+        let mut resume = prepare.clone();
+        resume.resume = Some(WorkerSessionResume {
+            child_id: uuid::Uuid::new_v4().to_string(),
+            execution_cwd: "/remote".into(),
+            worktree: None,
+        });
+        let result = remote_worker_roundtrip(
+            &shared,
+            &worker,
+            &command,
+            WorkerRequestOperation::PrepareDiagnosed {
+                prepare: Box::new(WorkerRequestOperation::Prepare { prepare: resume }),
+            },
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert_eq!(result.unwrap_err(), WorkerRefusal::CapabilityRequired);
         let operation = WorkerRequestOperation::PrepareDiagnosed {
             prepare: Box::new(WorkerRequestOperation::Prepare { prepare }),
         };

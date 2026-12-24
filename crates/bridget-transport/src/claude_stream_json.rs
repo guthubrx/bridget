@@ -493,18 +493,25 @@ impl ClaudeStreamJsonTransport {
         };
         if let Some(rx) = confirmation {
             // Le canal de contrôle ne contient aucune consigne.
-            if write_control(&transport.writer, "bridget-resume", "initialize").is_err()
-                || crate::managed_session::StartupBudget::recv(
-                    &rx,
-                    RESUME_HANDSHAKE.saturating_sub(started.elapsed()),
-                )
-                .is_err()
+            let proof = write_control(&transport.writer, "bridget-resume", "initialize")
+                .map_err(|_| "resume_session_missing")
+                .and_then(|_| {
+                    crate::managed_session::StartupBudget::recv(
+                        &rx,
+                        RESUME_HANDSHAKE.saturating_sub(started.elapsed()),
+                    )
+                    .map_err(|error| match error {
+                        mpsc::RecvTimeoutError::Timeout => "spawn_timeout",
+                        mpsc::RecvTimeoutError::Disconnected => "resume_session_missing",
+                    })
+                });
+            if proof.is_err()
                 || !transport.is_alive()
                 || transport.resume_confirmation() == Some(ResumeConfirmation::Rejected)
             {
                 transport.shutdown();
                 return Err(TransportError::DeliveryFailed(
-                    "resume_session_missing".into(),
+                    proof.err().unwrap_or("resume_session_missing").into(),
                 ));
             }
         }

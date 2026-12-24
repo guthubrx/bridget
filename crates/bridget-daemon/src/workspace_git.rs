@@ -1327,14 +1327,12 @@ pub(crate) fn create(
             "worktree ou décalage non canonique".into(),
         ));
     }
-    protect_branch(&preflight.toplevel, &branch).map_err(|error| {
-        residue(
-            "workspace_create_failed",
-            format!("protection impossible, worktree et branche conservés : {error}"),
-        )
-    })?;
+    if let Err(error) = protect_branch(&preflight.toplevel, &branch) {
+        log::warn!(
+            "Protection de la branche {branch} indisponible, reprise tardive incertaine : {error}"
+        );
+    }
     Ok(WorkspaceRecord {
-        salvage: None,
         strategy: WorkspaceStrategy::Worktree,
         commit_view: None,
         state: WorkspaceState::Active,
@@ -1461,7 +1459,9 @@ fn retained_report(record: &WorkspaceRecord) -> Result<Option<WorkspaceRecord>, 
 }
 
 // Uniquement une indication pour le propriétaire. Aucun objet n’est appliqué.
-fn with_salvage(mut record: WorkspaceRecord) -> Result<WorkspaceRecord, String> {
+pub(crate) fn salvage(
+    record: &WorkspaceRecord,
+) -> Result<Option<crate::delegation::WorkspaceSalvage>, String> {
     let id = Path::new(&record.path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -1476,9 +1476,10 @@ fn with_salvage(mut record: WorkspaceRecord) -> Result<WorkspaceRecord, String> 
         &pattern,
     ];
     let reference = run_git(Path::new(&record.toplevel), &args, READ_TIMEOUT)?.complete()?;
-    record.salvage = valid_reference(&reference, id)
-        .then_some(crate::delegation::WorkspaceSalvage { reference });
-    Ok(record)
+    Ok(
+        valid_reference(&reference, id)
+            .then_some(crate::delegation::WorkspaceSalvage { reference }),
+    )
 }
 
 pub(crate) fn valid_reference(reference: &str, id: &str) -> bool {
@@ -1502,7 +1503,7 @@ pub(crate) fn restore_retained(record: &WorkspaceRecord) -> Result<WorkspaceReco
     let existing = retained_report(record)?;
     protect_branch(root, &record.branch)?;
     if let Some(report) = existing {
-        return with_salvage(report);
+        return Ok(report);
     }
     if let Ok((admin, _)) = registered_anchor(record, path.to_owned()) {
         // Le checkout a disparu, mais le registre et l'index appartiennent
@@ -1549,7 +1550,7 @@ pub(crate) fn restore_retained(record: &WorkspaceRecord) -> Result<WorkspaceReco
         .complete()
         .map_err(|_| conflict)?;
     }
-    with_salvage(retained_report(record)?.ok_or(conflict)?)
+    retained_report(record)?.ok_or_else(|| conflict.into())
 }
 
 // O(a+w), a ancêtres du parent, w entrées du registre (sortie/fichiers bornés).

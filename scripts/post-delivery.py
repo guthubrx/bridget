@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 import shlex
@@ -270,6 +271,21 @@ def check_and_clean_local_git(
         else:
             report["preserved_branches"].append({"branch": branch, "reason": "non_fusionnee"})
 
+    if not dry_run and not common.returncode:
+        directory = repo_root / common.stdout.strip() / "bridget-resume"
+        if not directory.is_symlink() and directory.is_dir():
+            # Relire les noms complets après les suppressions, même en cas de tag homonyme.
+            refs = run_cmd(["git", "for-each-ref", "--format=%(refname:strip=2)", "refs/heads"], cwd=repo_root)
+            if refs.returncode == 0:
+                live = {hashlib.sha256(b.encode()).hexdigest() for b in refs.stdout.splitlines()}
+                try:
+                    for marker in directory.iterdir():
+                        if marker.name in live or not re.fullmatch(r"[a-f0-9]{64}", marker.name):
+                            continue
+                        if not marker.is_symlink() and marker.is_file() and not retained_marker(marker):
+                            marker.unlink(missing_ok=True)
+                except OSError as error:
+                    print(f"[post-delivery] Nettoyage des marqueurs incomplet ({error})", file=sys.stderr)
     return report
 
 
@@ -277,9 +293,11 @@ def retained_branch(common: Path, branch: str) -> bool:
     """Même clé et rétention que workspace_git et native_session."""
     directory = common / "bridget-resume"
     marker = directory / hashlib.sha256(branch.encode()).hexdigest()
+    return directory.is_symlink() or marker.is_symlink() or retained_marker(marker)
+
+
+def retained_marker(marker: Path) -> bool:
     try:
-        if directory.is_symlink() or marker.is_symlink():
-            return True
         duration = int(marker.read_text(encoding="ascii"))
         return duration < 86400 or time.time() - marker.stat().st_mtime <= duration
     except FileNotFoundError:

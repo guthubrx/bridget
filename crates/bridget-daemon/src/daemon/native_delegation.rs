@@ -2537,6 +2537,9 @@ fn observe_routing_candidates_for_project(
         .map_err(|error| error.to_string())?;
     let admission_id = auto_admission_id(&canonical);
     let now = unix_timestamp();
+    let auto_model_selection = request.model.is_none()
+        && request.resume_task_id.is_none()
+        && request.pin.as_ref().is_none_or(|p| p.model.is_none());
     let (required_tools, requires_workspace_write) = if producer_source.is_some()
         && request.posture == Some(SpawnPosture::Discovery)
         && matches!(request.workspace, Some(WorkspaceRequest::CommitView {}))
@@ -2722,8 +2725,6 @@ fn observe_routing_candidates_for_project(
                 )) {
                     continue;
                 }
-                let auto_model_selection = request.model.is_none()
-                    && request.pin.as_ref().is_none_or(|p| p.model.is_none());
                 if auto_model_selection
                     && st.provider_limits.is_model_rejected(
                         &candidate.machine_id,
@@ -3205,8 +3206,6 @@ fn observe_routing_candidates_for_project(
                 && routing_fact_fresh(received_at, unix_timestamp(), ttl)
             {
                 let (connection, engine, agent_type, model) = &candidate_connections[&candidate_id];
-                let auto_model_selection = request.model.is_none()
-                    && request.pin.as_ref().is_none_or(|p| p.model.is_none());
                 if auto_model_selection
                     && state
                         .lock()
@@ -10283,7 +10282,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "head_on_branch":workspace.head_on_branch,"commit_count":workspace.commit_count,
             "commits":workspace.commits,"truncated":workspace.truncated,"dirty":workspace.dirty,
             "retention":{"code":code,"message":message,"recovery":recovery}});
-        if let Some(salvage) = &workspace.salvage {
+        if let Some(salvage) = &task.workspace_salvage {
             view["workspace"]["salvage"] = json!(salvage);
             view["workspace"]["salvage"]["message"] = json!(salvage.message());
         }
@@ -13643,6 +13642,14 @@ fn delegate_remote_with_routing(
             {
                 return Err("remote_placement_changed".into());
             }
+            let salvage = prepared
+                .workspace
+                .as_mut()
+                .and_then(Value::as_object_mut)
+                .and_then(|view| view.remove("salvage"))
+                .map(serde_json::from_value::<crate::delegation::WorkspaceSalvage>)
+                .transpose()
+                .map_err(|_| "remote_workspace_invalid")?;
             let record = prepared
                 .workspace
                 .as_ref()
@@ -13722,7 +13729,7 @@ fn delegate_remote_with_routing(
                 return Err("remote_workspace_missing".into());
             }
             if let Some(ws) = &record
-                && let Some(salvage) = &ws.salvage
+                && let Some(salvage) = &salvage
                 && (resume_anchor.is_none()
                     || !Path::new(&ws.path)
                         .file_name()
@@ -13733,6 +13740,7 @@ fn delegate_remote_with_routing(
             {
                 return Err("remote_workspace_invalid".into());
             }
+            task.workspace_salvage = salvage;
             task.workspace = record;
             task.remote_placement = Some(prepared.placement.clone());
             task.cwd = prepared.placement.execution_cwd.clone();
@@ -14023,7 +14031,7 @@ pub(super) fn recheck_remote_dispatch(
 fn mission_instructions(task: &Task, body: &str) -> String {
     let text = task.round_body.as_deref().unwrap_or(body);
     if task.round_no() == 1
-        && let Some(saved) = task.workspace.as_ref().and_then(|ws| ws.salvage.as_ref())
+        && let Some(saved) = task.workspace_salvage.as_ref()
     {
         return format!("[Bridget] {}\n\n{text}", saved.message());
     }
@@ -14850,7 +14858,8 @@ fn delegate_worktree(
                 if std::fs::canonicalize(&cwd).ok().as_deref() != Some(Path::new(&cwd)) {
                     return Err("workspace_path_unsafe".into());
                 }
-                return match admit(WorkspacePass::Restored(&restored))? {
+                let salvage = crate::workspace_git::salvage(&restored)?;
+                return match admit(WorkspacePass::Restored(&restored, salvage.as_ref()))? {
                     WorkspaceAdmission::View(view) => Ok(view),
                     _ => Err(session_resume::WORKSPACE.into()),
                 };
@@ -15124,7 +15133,10 @@ fn wait_tasks(
 #[derive(Clone, Copy)]
 enum WorkspacePass<'a> {
     Shared,
-    Restored(&'a WorkspaceRecord),
+    Restored(
+        &'a WorkspaceRecord,
+        Option<&'a crate::delegation::WorkspaceSalvage>,
+    ),
     Remote {
         prepared: &'a bridget_transport::protocol::WorkerPrepared,
         task_id: &'a str,
@@ -16137,7 +16149,7 @@ fn admit_delegate(
                     effective,
                 )
             }
-            WorkspacePass::Shared | WorkspacePass::Restored(_) | WorkspacePass::Probe => {
+            WorkspacePass::Shared | WorkspacePass::Restored(..) | WorkspacePass::Probe => {
                 let service_tier = auto_receipt
                     .filter(|receipt| receipt.metadata_version == 2)
                     .map(recovered_routing_request)
@@ -16315,7 +16327,7 @@ fn admit_delegate(
                 }
                 (scoped, snapshot, child)
             }
-            WorkspacePass::Shared | WorkspacePass::Restored(_) | WorkspacePass::Remote { .. } => {
+            WorkspacePass::Shared | WorkspacePass::Restored(..) | WorkspacePass::Remote { .. } => {
                 (scoped, permission_snapshot, frozen_cwd)
             }
             WorkspacePass::Probe => unreachable!(),
@@ -16388,7 +16400,7 @@ fn admit_delegate(
                 return Err("retention_saturated".into());
             }
         }
-        let task_id = if matches!(pass, WorkspacePass::Shared | WorkspacePass::Restored(_)) {
+        let task_id = if matches!(pass, WorkspacePass::Shared | WorkspacePass::Restored(..)) {
             Uuid::new_v4().to_string()
         } else {
             task_id_for_pass(pass).to_owned()
@@ -16498,6 +16510,10 @@ fn admit_delegate(
             result_sent: false,
             session_resume: resumed.as_ref().map(session_resume::link),
             remote_session_saved: false,
+            workspace_salvage: match pass {
+                WorkspacePass::Restored(_, salvage) => salvage.cloned(),
+                _ => None,
+            },
             session_resumed: resumed.is_none().then_some(false),
             cleanup_done: false,
             failure_sent: false,
@@ -16514,7 +16530,7 @@ fn admit_delegate(
             quota_waits: Vec::new(),
             quota_hold: None,
             workspace: if let WorkspacePass::Commit { record, .. }
-            | WorkspacePass::Restored(record) = pass
+            | WorkspacePass::Restored(record, _) = pass
             {
                 let mut record = record.clone();
                 record.state = crate::delegation::WorkspaceState::Active;
@@ -16580,7 +16596,7 @@ fn admit_delegate(
         }
         let mut view = current_task_view(st, &record, true)?;
         if let Some(workspace) = &record.workspace
-            && workspace.salvage.is_none()
+            && record.workspace_salvage.is_none()
         {
             view["workspace"] = json!({"state":workspace.state,"path":workspace.path,
                     "branch":workspace.branch,"base_commit":workspace.base_commit});
@@ -20022,10 +20038,6 @@ fn complete_workspace_report(state: &Arc<Mutex<DaemonState>>, job: WorkspaceRepo
         }
     };
     workspace.state = WorkspaceState::Kept;
-    // Un reçu strict de worker peut omettre l'avis transmis à la reprise.
-    if workspace.salvage.is_none() {
-        workspace.salvage = job.workspace.salvage.clone();
-    }
     task.workspace = Some(workspace);
     task.workspace_report_mission = Some(task.mission.clone());
     if matches!(

@@ -3065,8 +3065,13 @@ for line in sys.stdin: pass
             case,
             "missing-early" | "missing" | "exit" | "error" | "timeout"
         ) {
+            let expected = if case == "timeout" {
+                "spawn_timeout"
+            } else {
+                "resume_session_missing"
+            };
             assert!(
-                matches!(launch,Err(TransportError::DeliveryFailed(reason)) if reason=="resume_session_missing"),
+                matches!(launch,Err(TransportError::DeliveryFailed(reason)) if reason == expected),
                 "{case}"
             );
             if case == "timeout" {

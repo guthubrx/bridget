@@ -555,7 +555,7 @@ impl AcpTransport {
                 "session/new"
             };
             let session = request(&writer, &waiters, &next_id, method, params)
-                .map_err(classify_session_open_error)?;
+                .map_err(|error| classify_session_open_error(error, requested.is_some()))?;
             // La réponse de load peut être vide. Toute identité retournée
             // doit correspondre à la requête acquittée.
             let session_id = match (requested, session.get("sessionId")) {
@@ -2173,16 +2173,26 @@ fn force_stop_transport(
     completions.lock().recover_poison().clear();
 }
 
-fn classify_session_open_error(error: TransportError) -> TransportError {
+fn classify_session_open_error(error: TransportError, resume: bool) -> TransportError {
     if let TransportError::DeliveryFailed(raw) = &error
         && let Ok(response) = serde_json::from_str::<Value>(raw)
-        && response["code"].as_i64() == Some(-32600)
-        && response["message"].as_str().is_some_and(|message| {
-            message.starts_with("Invalid request: Workspace Trust Required:")
-                || message.starts_with("Workspace Trust Required:")
-        })
+        && let Some(message) = response["message"].as_str()
     {
-        return TransportError::DeliveryFailed(WORKSPACE_TRUST_REQUIRED.into());
+        if response["code"].as_i64() == Some(-32600)
+            && (message.starts_with("Invalid request: Workspace Trust Required:")
+                || message.starts_with("Workspace Trust Required:"))
+        {
+            return TransportError::DeliveryFailed(WORKSPACE_TRUST_REQUIRED.into());
+        }
+        if resume {
+            let message = message.to_ascii_lowercase();
+            if message.starts_with("unknown session")
+                || message.starts_with("session not found")
+                || message.starts_with("session ") && message.contains(" does not exist")
+            {
+                return TransportError::DeliveryFailed("resume_session_missing".into());
+            }
+        }
     }
     error
 }
