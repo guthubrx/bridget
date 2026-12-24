@@ -1993,7 +1993,7 @@ fn socket_path() -> PathBuf {
         .socket
 }
 
-fn unix_now_secs() -> i64 {
+pub(crate) fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

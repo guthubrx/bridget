@@ -15,6 +15,12 @@ path = "src/lib.rs"
 test-support = []
 # Secours du coordinateur pendant une transition de formats. Refuse les nouveaux mandats.
 operator-recovery = []
+desktop-link = []
+
+[[bin]]
+name = "bridget-desktop-link"
+path = "src/bin/bridget-desktop-link.rs"
+required-features = ["desktop-link"]
 
 [[bin]]
 name = "bridget"

@@ -104,7 +104,7 @@ struct PrivateIdentity {
     credential: IdentityCredential,
 }
 
-fn credential_path(root: &Path, instance_id: &str) -> PathBuf {
+pub(crate) fn credential_path(root: &Path, instance_id: &str) -> PathBuf {
     root.join("agent-names").join(format!(
         "proof-{:x}.json",
         Sha256::digest(instance_id.as_bytes())
