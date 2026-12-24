@@ -47,8 +47,8 @@ test('la prononciation refuse un code ou un texte vide',()=>{
 })
 
 test('seuls les mots douteux et inconnus sont proposés au modèle',()=>{
-  const text='Le déploiement du workflow est terminé avec GitLab, RGPD et xzt, sans FFmpeg ni Twinz. C’est la IV e version, cf plus haut.'
-  assert.deepEqual(doubtfulWords(text,[{word:'Twinz',spoken:''}]),['workflow','GitLab','RGPD','xzt'])
+  const text='Le déploiement du workflow est terminé avec GitLab, RGPD, xzt et RATP, sans FFmpeg ni Twinz. C’est la IV e version, cf plus haut.'
+  assert.deepEqual(doubtfulWords(text,[{word:'Twinz',spoken:''}]),['workflow','GitLab','RATP'])
   assert.deepEqual(doubtfulWords('Une phrase française ordinaire, sans aucune difficulté de lecture pour la voix.',[]),[])
 })
 
@@ -58,11 +58,11 @@ test('un mot nouveau est demandé une seule fois, puis appliqué ; un échec att
   const words=new Pronunciations({ask:async list=>{
     asked.push(list)
     await new Promise(resolve=>setTimeout(resolve,10))
-    return {ok:true,words:{workflow:'ouorque flo',GitLab:'',RGPD:'<script>',intrus:'intrus'}}
+    return {ok:true,words:{workflow:'ouorque flo',GitLab:'',RATP:'<script>',intrus:'intrus'}}
   }})
-  await Promise.all([words.learn(store,'workflow GitLab RGPD'),words.learn(store,'workflow GitLab RGPD')])
-  assert.deepEqual(asked,[['workflow','GitLab','RGPD']])
-  assert.equal(words.rules(store)('workflow GitLab RGPD intrus'),'ouorque flo GitLab RGPD intrus')
+  await Promise.all([words.learn(store,'workflow GitLab RATP'),words.learn(store,'workflow GitLab RATP')])
+  assert.deepEqual(asked,[['workflow','GitLab','RATP']])
+  assert.equal(words.rules(store)('workflow GitLab RATP intrus'),'ouorque flo GitLab RATP intrus')
   assert.deepEqual(words.list(store).entries.map(row=>row.word),['workflow'])
   const failing=new Pronunciations({ask:async()=>{asked.push('échec');return {ok:false,reason:'Aucun abonnement.'}}})
   await failing.learn(store,'webhook')

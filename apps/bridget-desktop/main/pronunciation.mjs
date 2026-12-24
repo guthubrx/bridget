@@ -13,7 +13,7 @@ const RETRY_MS=600000
 // MCP ou PDF sont déjà bien lus : ne pas les ajouter.
 const BUILTIN={
   FFmpeg:'èf-èf-ème-pègue',ssh:'èsse-èsse-ache',CLI:'cé elle i',CI:'cé-i',SQL:'èsse-ku-èl',SQLite:'S Q Laïte',
-  JWT:'ji-doublevé-té',JSON:'djésonne',nginx:'ènne-jine-ixe',
+  JWT:'ji-doublevé-té',JSON:'djésonne',YAML:'yamèle',nginx:'ènne-jine-ixe',
   Kairn:'Kèrne',Gemini:'Gémini',neon:'néon'
 }
 const VOWEL=/[aeiouyàâäéèêëîïôöùûüœæ]/i
@@ -55,12 +55,13 @@ export function doubtfulWords(text,entries){
   const found=new Map()
   for(const [word] of String(text||'').matchAll(/(?<![\p{L}\p{N}])\p{L}[\p{L}]*(?:\.(?:js|io|ts|py|ai))?(?![\p{L}\p{N}])/gu)){
     if(word.length<2||word.length>40||IGNORED.test(word)||known.has(keyOf(word))||known.has(word.toLowerCase())||found.has(keyOf(word)))continue
-    const noVowel=!VOWEL.test(word)
+    // Un sigle sans voyelle est épelé juste par la voix (GLM, HTTP). Le modèle l'abîmait.
+    if(!VOWEL.test(word))continue
     const acronym=word===word.toUpperCase()&&word.length<=6
     const mixed=/\p{Ll}\p{Lu}|\p{Lu}{2}\p{Ll}/u.test(word)
     // Graphies rares en français, courantes en anglais technique.
     const foreign=/w|k|sh|ee|oo|th(?!é|è|e|i|o|y|r)|ght|(?<!^)y(?=$)|ing$|ck/i.test(word)||word.includes('.')
-    if(noVowel||acronym||mixed||foreign)found.set(keyOf(word),word)
+    if(acronym||mixed||foreign)found.set(keyOf(word),word)
   }
   return [...found.values()].slice(0,BATCH)
 }
