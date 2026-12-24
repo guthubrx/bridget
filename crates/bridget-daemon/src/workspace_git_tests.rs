@@ -1721,3 +1721,65 @@ fn spec234_read_only_compact_plan_on_operator_repository() {
         "head_and_worktrees_unchanged":true})
     );
 }
+
+#[test]
+fn un_depot_sans_adresse_distante_est_reconnu_par_son_chemin() {
+    let origin = |code: i32, stdout: &str| GitOutput {
+        code: Some(code),
+        stdout: stdout.into(),
+        stderr: String::new(),
+        truncated: false,
+    };
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("identite-{}", uuid::Uuid::new_v4().simple()));
+    let (root, other) = (base.join("local"), base.join("autre"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let path = root.to_str().unwrap().to_owned();
+    let url = "https://exemple.invalid/a.git";
+    let added = origin(0, "https://exemple.invalid/a.git\n");
+    assert!(identity_matches(&origin(1, ""), &root, &path));
+    // Une adresse ajoutée après coup ne change pas le dépôt déjà rattaché.
+    assert!(identity_matches(&added, &root, &path));
+    // La même racine écrite avec une barre finale reste la même racine.
+    assert!(identity_matches(
+        &origin(1, ""),
+        Path::new(&format!("{path}/")),
+        &path
+    ));
+    assert!(identity_matches(&origin(1, ""), &root, &format!("{path}/")));
+    // Un dossier qui n'est plus un dépôt lisible, une sortie coupée, une autre racine.
+    assert!(!identity_matches(&origin(128, ""), &root, &path));
+    let cut = GitOutput {
+        truncated: true,
+        ..origin(0, "")
+    };
+    assert!(!identity_matches(&cut, &root, &path));
+    assert!(!identity_matches(&origin(1, ""), &other, &path));
+    assert!(!identity_matches(&origin(1, ""), &root, ""));
+    // Un lien symbolique mis à la place du dépôt désigne un autre dépôt.
+    fs::remove_dir(&root).unwrap();
+    std::os::unix::fs::symlink(&other, &root).unwrap();
+    fs::create_dir(other.join("projet")).unwrap();
+    for form in ["", "/", "/.", "/projet", "/./projet"] {
+        let form = format!("{path}{form}");
+        assert!(
+            !identity_matches(&origin(1, ""), Path::new(&form), &form),
+            "{form}"
+        );
+        assert!(Path::new(&form).is_dir(), "{form}");
+    }
+    let absent = other.join("absent");
+    let expected = absent.to_str().unwrap();
+    assert!(!identity_matches(&origin(1, ""), &absent, expected));
+    // Avec une adresse, le contrôle d'origine est inchangé.
+    assert!(identity_matches(&added, &other, url));
+    assert!(!identity_matches(
+        &origin(0, "https://exemple.invalid/b.git\n"),
+        &other,
+        url
+    ));
+    fs::remove_dir_all(&base).unwrap();
+}

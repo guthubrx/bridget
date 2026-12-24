@@ -25,7 +25,7 @@ class PostDeploySmokeTests(unittest.TestCase):
         res = smoke.check_same_host_git_prepare(prep_script)
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["with_origin_ok"])
-        self.assertEqual(res["without_origin_refusal"], "project_preparation_git_remote_missing")
+        self.assertTrue(res["without_origin_ok"])
 
     def test_rollback_pointer_validation_detects_valid_and_missing_targets(self):
         with tempfile.TemporaryDirectory() as tmp:
