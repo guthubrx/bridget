@@ -222,6 +222,14 @@ export class Workspace {
   }
 }
 
+// Un refus de Bridget dit pourquoi et quoi faire : le rendre tel quel.
+export function refusalText(output){
+  const start=output.indexOf('{'),end=output.lastIndexOf('}')
+  try{
+    const result=JSON.parse(output.slice(start,end+1).replace(/\r?\n/g,''))
+    return result.status==='refused'&&typeof result.message==='string'?result.message.slice(0,1000):''
+  }catch{return ''}
+}
 // Un terminal séparé affiche la commande proposée. L'utilisateur la valide lui-même.
 // Les paramètres ne sont jamais interpolés dans la ligne de commande du shell.
 export async function humanTerminal(p,decision,emit) {
@@ -253,12 +261,13 @@ export async function humanTerminal(p,decision,emit) {
   try {
     const shell=pty().spawn('/bin/zsh',['-f','-c',prompt,'bridget-decision',program('bridget'),...args],
       {cwd:p?.root||homedir(),cols:100,rows:18,env:environment()})
-    shell.onData(data=>emit({type:'confirmation',id,data}))
+    let output=''
+    shell.onData(data=>{output=(output+data).slice(-16000);emit({type:'confirmation',id,data})})
     const end=Promise.withResolvers()
     shell.onExit(async({exitCode,signal})=>{
       try{
         await rm(file,{force:true}).catch(()=>emit({type:'issue',message:'Le fichier temporaire de réponse est encore présent.'}))
-        emit({type:'confirmed',id,exitCode:signal?null:exitCode})
+        emit({type:'confirmed',id,exitCode:signal?null:exitCode,...(exitCode?{message:refusalText(output)}:{})})
       }finally{end.resolve()}
     })
     return {id,exited:end.promise,answer:key=>shell.write(key==='Enter'?'\r':'\x1b')}

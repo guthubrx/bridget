@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
 import { Bridge } from '../main/bridge.mjs'
+import { refusalText } from '../main/workspace.mjs'
 
 test('le rôle de conseiller suit la session actuelle de chaque agent',async t=>{
   const s=new Store(':memory:')
@@ -27,4 +28,10 @@ test('le rôle de conseiller suit la session actuelle de chaque agent',async t=>
   assert.deepEqual(await bridge.advisors(p),{})
   answer=null
   assert.equal(await bridge.advisors(p),null,'un service plus ancien ne propose pas ce rôle')
+})
+test('un refus de nomination garde l’explication de Bridget',()=>{
+  const refusal=JSON.stringify({version:1,status:'refused',code:'advisor_project_unknown',message:'Ouvrez-le dans son projet.'})
+  // Le pseudo-terminal coupe les longues lignes et ajoute des retours chariot.
+  assert.equal(refusalText('Entrée pour confirmer\r\n'+refusal.slice(0,40)+'\r\n'+refusal.slice(40)+'\r\n'),'Ouvrez-le dans son projet.')
+  for(const other of ['','service injoignable','{"status":"granted","message":"x"}'])assert.equal(refusalText(other),'')
 })
