@@ -240,7 +240,7 @@ function active(j){
   const show=j.kind==='delegate'?'Sous-agent · ':''
   const problem=['failed','refused','unknown','paused','decision'].includes(j.phase)
   return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+
-    icon(problem?'CircleAlert':done(j)?'CircleCheck':'Clock3',15)+'<strong>'+esc(show+(j.details.notWritten?'Message non transmis.':quota?(j.details.switching?'Changement de compte en cours…':'Quota épuisé, l’agent attend la recharge.'):pendingText[j.phase]))+'</strong></div>'+
+    icon(problem?'CircleAlert':done(j)?'CircleCheck':'Clock3',15)+'<strong>'+esc(show+(j.details.notWritten?'Message non transmis.':quota?(j.details.replaced?'Changement de compte en cours…':'Quota épuisé, l’agent attend la recharge.'):pendingText[j.phase]))+'</strong></div>'+
     (reason?'<p class="reason">'+esc(reason)+'</p>':'')+
     publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||'')+'</div>'+
     (j.details.pending||[]).map(p=>'<div class="need">'+icon('MessageCircleQuestion',15)+esc(p.summary||'Autorisation demandée')+'</div>').join('')+
@@ -248,7 +248,7 @@ function active(j){
       'Ouvrir les éléments vérifiés et les décisions disponibles pour ce travail.','small '+(intervention?'ask':'outlined'),j.key)+
     (canInspect?button('inspect','RefreshCw','Vérifier','Relire le reçu sans renvoyer de message.','small',j.key):'')+
     (j.child&&!done(j)?button('guide','MessageSquareText','Intervenir','Adresser une précision à ce sous-agent uniquement.','small',j.key):'')+
-    (quota&&canCancel&&!j.details.switching&&j.kind==='mission'?button('switchAccount','Shuffle','Changer de compte','Refaire cette demande tout de suite sur un autre compte. Le nouvel agent reçoit un résumé de la conversation. Le travail déjà écrit reste dans son dossier.','small outlined',j.key):'')+
+    (quota&&canCancel&&!j.details.replaced&&j.kind==='mission'?button('switchAccount','Shuffle','Changer de compte','Refaire cette demande tout de suite sur un autre compte. Le nouvel agent reçoit un résumé de la conversation. Le travail déjà écrit reste dans son dossier.','small outlined',j.key):'')+
     (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
     (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+'</div></article>'
 }
@@ -269,8 +269,17 @@ function readerName(id){
   }
   return s.agents.find(a=>a.address?.toLowerCase()===id)?.name||'un autre agent'
 }
+// Dire ce que l'agent a gardé en mémoire, seulement quand c'est établi.
+function wakeNote(j){
+  const note=j?.payload?.resume&&j.details.resumed===true?['Sunrise','Réveillé, avec toute sa mémoire']:
+    j?.payload?.recap==='memory'?['BookOpenText','Conversation perdue par le moteur : il repart d’un résumé']:
+    j?.payload?.recap==='account'?['Shuffle','Repris sur un autre compte, avec un résumé']:null
+  return note?'<div class="sentState">'+icon(note[0],13)+'<span>'+note[1]+'</span></div>':''
+}
 function display(m){
   const j=job(m.job)
+  // La même demande est repartie : une seule bulle, celle qui a abouti.
+  if(m.role==='user'&&j?.details?.replaced&&done(j)&&echo.order.some(o=>o.role==='user'&&o.id>m.id&&job(o.job)?.payload?.recap))return ''
   if(echo.silent.has(m.id))return priorActivity(m,openStates)
   // La réponse synchronisée porte aussi le récit. Le reçu et l'ancre du double
   // masqué restent joignables depuis elle.
@@ -288,7 +297,7 @@ function display(m){
     '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Transmis pendant le travail':'Sera lu à la prochaine pause')+'</small>':'')+
     button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
-    (j?.payload?.resume&&typeof j.details.resumed==='boolean'?'<div class="sentState">'+icon(j.details.resumed?'Sunrise':'BookOpenText',13)+'<span>'+(j.details.resumed?'Réveillé, avec toute sa mémoire':'Réveillé avec un résumé de la conversation')+'</span></div>':'')+priorActivity(m,openStates)+
+wakeNote(j)+priorActivity(m,openStates)+
     (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.

@@ -15,7 +15,7 @@ function publicJob(job){
   if(!job)return null
   const p=job.payload
   return {...job,details:{...job.details,human:(job.details.human||[]).map(h=>({...h,canAccept:sufficientFacts(h.facts)}))},payload:{target:p.target,name:p.name,question:p.question,options:p.options,files:p.files,
-    address:p.address,reference:p.reference,base:p.args?.expected_base_commit,workspace:p.args?.workspace?.strategy,resume:Boolean(p.args?.resume_task_id)}}
+    address:p.address,reference:p.reference,base:p.args?.expected_base_commit,workspace:p.args?.workspace?.strategy,resume:Boolean(p.args?.resume_task_id),recap:p.recap}}
 }
 function agentData(row) {
   const clean={...row,name:line(row.name)}

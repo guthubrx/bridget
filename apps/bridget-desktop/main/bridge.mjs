@@ -296,6 +296,7 @@ export function taskProgress(v) {
   if(v.quota_switch_report?.kind)details.switched=v.quota_switch_report.kind
   details.waiting=waiting
   if(typeof v.session_resumed==='boolean')details.resumed=v.session_resumed
+  if(phase==='failed'&&/^resume_session_missing\b/.test(String(v.error?.code||v.error||'')))details.lostMemory=true
   if(waiting)details.reason='Bridget vérifie encore les sous-agents ou le dossier de travail.'
   if(incomplete)details.reason='Le reçu est disponible. La réponse intégrale reste à récupérer.'
   const body=phase==='finished'?(typeof v.result==='string'?v.result:typeof v.result?.text==='string'?v.result.text:cut(v.summary,260000)):undefined

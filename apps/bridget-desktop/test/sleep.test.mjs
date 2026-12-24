@@ -34,14 +34,13 @@ function bench(t,{resumable=true}={}){
   const started=()=>calls.filter(c=>['bridget_auto_delegate','bridget_task_continue'].includes(c[0]))
   return {s,f,sim,calls,actions,send,finish,started}
 }
-test('un agent endormi est réveillé dans sa propre conversation, avec un résumé de secours',async t=>{
+test('un agent endormi est réveillé dans sa propre conversation, sans qu’on la lui répète',async t=>{
   const b=bench(t),first=await b.send('Le mot secret est libellule')
   await b.finish(first)
   const second=await b.send('Quel est le mot secret ?'),args=b.started().at(-1)[1]
   assert.equal(b.started().at(-1)[0],'bridget_auto_delegate')
   assert.equal(args.resume_task_id,s_task(b,first))
-  assert.doesNotMatch(args.task,/libellule/,'la conversation ne lui est pas répétée')
-  assert.match(args.resume_fallback_context,/libellule/)
+  assert.doesNotMatch(JSON.stringify(args),/libellule/)
   assert.notEqual(second.task,first.task)
 })
 const s_task=(b,job)=>b.s.job(job.key).task
@@ -58,18 +57,28 @@ test('après huit tours, l’agent s’endort puis se réveille avec sa mémoire
   assert.ok(b.calls.some(c=>c[0]==='bridget_task_cancel'))
   assert.equal(b.started().at(-1)[1].resume_task_id,s_task(b,first))
 })
-test('si la conversation est perdue, le résumé la remplace sans demander de renvoyer',async t=>{
+for(const [when,lose] of [['refusée à l’admission',b=>{b.sim.refuse='resume_session_missing'}],
+  ['perdue au démarrage du moteur',b=>{b.sim.extra={status:'failed',error:'resume_session_missing: aucune conversation'}}]])
+test('conversation '+when+' : la demande repart seule avec un résumé, une seule fois',async t=>{
   const b=bench(t),first=await b.send('Le mot secret est libellule')
-  await b.finish(first);b.sim.refuse='resume_session_missing'
-  const second=await b.send('Et maintenant ?'),args=b.started().at(-1)[1],refused=b.started().at(-2)[1]
+  await b.finish(first);lose(b)
+  const second=await b.send('Et maintenant ?')
+  b.sim.extra={};b.sim.refuse=null
+  await until(()=>b.started().length===3)
+  const args=b.started()[2][1]
+  assert.equal(b.started()[1][1].resume_task_id,s_task(b,first))
   assert.equal(args.resume_task_id,undefined)
-  assert.equal(args.resume_fallback_context,undefined)
   assert.match(args.task,/libellule[\s\S]*Et maintenant/)
-  assert.notEqual(args.request_id,refused.request_id)
-  await until(()=>b.s.job(second.key).phase!=='emitted')
-  const job=b.s.job(second.key)
-  assert.equal(job.details.resumed,false)
-  assert.equal(job.payload.args.request_id,args.request_id,'le reçu se relit avec la bonne clé')
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+  const lost=b.s.job(second.key),last=b.s.one("SELECT * FROM jobs WHERE thread=? ORDER BY rowid DESC LIMIT 1",b.f.id)
+  assert.equal(lost.details.replaced,'memory')
+  assert.equal(last.payload.recap,'memory')
+  await new Promise(r=>setTimeout(r,60))
+  assert.equal(b.started().length,3,'aucun nouvel essai en boucle')
+  b.sim.status='result_available';await b.actions.inspect(last.key)
+  await until(()=>b.s.job(last.key).phase==='finished')
+  await b.send('Suite')
+  assert.equal(b.started().at(-1)[1].resume_task_id,last.task,'le réveil suivant reprend la nouvelle conversation')
 })
 test('un travail arrêté garde aussi sa mémoire ; un ancien service garde l’ancien parcours',async t=>{
   const b=bench(t),first=await b.send('Un')

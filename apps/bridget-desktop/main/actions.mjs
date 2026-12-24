@@ -60,7 +60,7 @@ export function recentContext(store,id) {
 function lastTask(store,thread,agent,options,reference) {
   if(agent.lifetime!=='persistent' || thread.handoff!=null)return null
   const last=store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND task IS NOT NULL ORDER BY started DESC,rowid DESC LIMIT 1",thread.id)
-  if(!last||last.payload.transferred||last.details.switching||!['finished','failed','cancelled'].includes(last.phase)||last.payload.target!==agent.id)return null
+  if(!last||last.payload.transferred||last.details.replaced||!['finished','failed','cancelled'].includes(last.phase)||last.payload.target!==agent.id)return null
   if(JSON.stringify(options)!==JSON.stringify(last.payload.options)||agent.mandate!==last.payload.mandate)return null
   if(JSON.stringify(last.payload.reference??null)!==JSON.stringify(reference))return null
   return last
@@ -173,7 +173,10 @@ export class Actions {
             'La tâche Kairn diffère de celle présentée. Rouvrez la délégation.')
         }
         payload.reference=share?{project_id:f.kairn.project,item_id:f.kairn.item}:null
-        const last=kind==='mission'?lastTask(store,f,agent,opts,payload.reference):null
+        const replaced=kind==='mission'&&store.one("SELECT json_extract(details,'$.replaced') why FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",f.id)?.why
+        if(replaced)payload.recap=replaced
+        // Une reprise qui vient d'échouer n'est jamais retentée : ce nouveau départ part du résumé.
+        const last=kind==='mission'&&!replaced?lastTask(store,f,agent,opts,payload.reference):null
         const next=last?await this.continuation(project,last,rights?.resumable===true):null
         const continuing=next==='continue'?last.task:null
         const context=delegating?clean(q.context):(f.handoff??(continuing?'':this.sameAgentContext(f,65536-Buffer.byteLength(compose(text,agent,'',parts,refText)))))
@@ -188,12 +191,7 @@ export class Actions {
           payload.call='bridget_auto_delegate'
           payload.args=missionArgs({root:project.root,text:task,head,key,lifetime:delegating?'temporary':agent.lifetime},opts,models,project.settings)
           if(payload.reference)payload.args.roadmap_ref=payload.reference
-          if(waking){
-            payload.args.resume_task_id=last.task
-            const room=65536-Buffer.byteLength(task)
-            const summary=Buffer.from('Contexte transmis pour cet échange\n'+context).subarray(0,Math.max(0,room)).toString().replace(/\uFFFD+$/u,'')
-            if(context&&summary)payload.args.resume_fallback_context=summary
-          }
+          if(waking)payload.args.resume_task_id=last.task
         }
       }
       if(this.bridge.session) await this.bridge.session(project)
@@ -235,21 +233,28 @@ export class Actions {
     requireThat(stopped(live),'L’agent finit de s’endormir. Votre texte est conservé : renvoyez-le dans quelques secondes.')
     return 'resume'
   }
+  // Remettre la même demande en tête : un nouvel agent la reçoit avec un résumé.
+  // L'ancienne bulle s'efface dès que la nouvelle existe.
+  again(job){
+    const {store}=this
+    const asked=store.one("SELECT * FROM messages WHERE thread=? AND job=? AND role='user' ORDER BY id LIMIT 1",job.thread,job.key)
+    requireThat(asked,'La demande d’origine est introuvable. Récupérez son texte puis renvoyez-la.')
+    const first=store.waiting.list(job.thread)[0]
+    const row=store.waiting.add({thread:job.thread,target:job.payload.target,text:asked.body,files:asked.files||[],refs:asked.meta?.refs||[]})
+    if(first)store.waiting.move(row.id,first.id)
+    return row
+  }
   // Quota épuisé : refaire la demande sur un autre compte, sans attendre.
   async switchAccount(key){
     const {store}=this,j=await this.inspect(key)
     requireThat(j?.kind==='mission'&&j.phase==='paused'&&j.details.quotaWait,'Ce travail n’attend plus de quota. Relisez son état.')
     requireThat(!j.payload.options?.account,'Un compte précis est choisi pour cet agent. Changez-le dans sa fiche ou au-dessus de la saisie.')
-    const asked=store.one("SELECT * FROM messages WHERE thread=? AND job=? AND role='user' ORDER BY id LIMIT 1",j.thread,key)
-    requireThat(asked,'La demande d’origine est introuvable. Arrêtez ce travail puis renvoyez-la.')
-    const first=store.waiting.list(j.thread)[0]
-    const row=store.waiting.add({thread:j.thread,target:j.payload.target,text:asked.body,files:asked.files||[],refs:asked.meta?.refs||[]})
-    if(first)store.waiting.move(row.id,first.id)
-    this.update(key,j.phase,{details:{switching:true}})
+    const row=this.again(j)
+    this.update(key,j.phase,{details:{replaced:'account'}})
     try{await this.intervene(key,'cancel')}
     catch(error){
       store.waiting.remove(row.id)
-      if(!closed.has(store.job(key).phase))this.update(key,store.job(key).phase,{details:{switching:false}})
+      if(!closed.has(store.job(key).phase))this.update(key,store.job(key).phase,{details:{replaced:null}})
       throw error
     }
     for(let i=0;i<40&&!closed.has(store.job(key).phase);i++){
@@ -281,7 +286,7 @@ export class Actions {
     const f=store.getThread(thread)
     if(f.archived)return
     const last=store.one("SELECT phase,details FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
-    if(!force&&last&&last.phase!=='finished'&&!last.details.switching){
+    if(!force&&last&&last.phase!=='finished'&&!last.details.replaced){
       store.waiting.mark(row.id,'held','Le travail précédent s’est arrêté avant la fin. Choisissez « Envoyer maintenant » pour poursuivre.')
       this.emit({type:'text',thread})
       return
@@ -391,13 +396,10 @@ export class Actions {
     }catch(error) {
       // Un refus d'attestation peut masquer une admission. Seuls les contrôles
       // préalables dont le rejet est établi autorisent une autre demande.
+      // Refus prouvé avant tout lancement : la même demande repart avec un résumé.
       if(payload.args?.resume_task_id&&lostSession.has(error.refusal)){
-        // Refus prouvé avant tout lancement : une nouvelle clé ne crée aucun double.
-        const {resume_task_id:_task,resume_fallback_context:summary,...args}=payload.args
-        const task=summary&&Buffer.byteLength(args.task)+Buffer.byteLength(summary)<65000?summary+'\n\n'+args.task:args.task
-        const next={...job,payload:{...payload,args:{...args,task,request_id:randomUUID()}}}
-        this.store.run("UPDATE jobs SET payload=?,details=json_set(details,'$.resumed',json('false')) WHERE key=?",JSON.stringify(next.payload),key)
-        return this.dispatch(p,next)
+        this.again(job)
+        return this.update(key,'refused',{details:{code:error.refusal,replaced:'memory'}})
       }
       const known=['invalid_arguments','invalid_params','invalid_intent','communication_projects_unsupported'].includes(error.code)
         || error.code==='native_delegation_refused'&&sureRefusals.has(error.refusal)
@@ -407,7 +409,12 @@ export class Actions {
     }
   }
   complete(key,{phase,...changes}) {
-    const previous=this.store.job(key).phase
+    const before=this.store.job(key),previous=before.phase
+    // Conversation perdue : le moteur a échoué avant toute consigne.
+    if(phase==='failed'&&!closed.has(previous)&&changes.details?.lostMemory&&before.payload.args?.resume_task_id){
+      this.again(before)
+      changes.details={...changes.details,replaced:'memory'}
+    }
     const job=this.update(key,phase,changes)
     if(job.phase==='finished'&&previous!==job.phase)this.afterResult(job)
     return job
@@ -472,7 +479,7 @@ export class Actions {
     if(!j.task && j.kind!=='message'){
       // La clé de la demande est connue avant l'envoi. Seule la liaison peut
       // avoir conservé l'admission si la fenêtre n'a pas reçu la réponse.
-      const proof=await bridge.call(p,'admission_receipt',{request_id:j.payload.args?.request_id||j.key})
+      const proof=await bridge.call(p,'admission_receipt',{request_id:j.key})
       if(!uuid(proof?.task_id) || !Number.isSafeInteger(proof.round) || proof.round<1)
         return !proof&&sureRefusals.has(j.details.code)?this.update(key,'refused',{details:{reason:'Bridget a refusé cette demande. Aucun agent n’a démarré : vous pouvez la renvoyer.'}}):j
       requireThat(!j.payload.args?.task_id||j.payload.args.task_id===proof.task_id,'Le reçu indique une autre mission. Aucun renvoi.')
