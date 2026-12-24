@@ -148,6 +148,7 @@ fn native150_delai_requete_sans_champ_garde_les_octets_149() {
         posture: None,
         reply_timeout: None,
         workspace: None,
+        resume_task_id: None,
         keep_alive_secs: None,
         brief: None,
         child_requests: None,

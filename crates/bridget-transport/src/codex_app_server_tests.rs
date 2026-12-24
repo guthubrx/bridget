@@ -6145,3 +6145,93 @@ fn spec404_codex_token_usage_totals_extracts_uncached_cached_and_output() {
         Some((5000, 1800, 250, 40000))
     );
 }
+
+#[test]
+fn resume339_codex_verifie_le_fil_avant_tout_tour() {
+    let root = root("resume339");
+    for id in ["fil-attendu", "fil-etranger"] {
+        let trace = root.join(id);
+        let mut options = repair185_options(&trace);
+        options.command = "/usr/bin/python3".into();
+        options.args=vec!["-u".into(),"-c".into(),r#"
+import json,sys
+for line in sys.stdin:
+ q=json.loads(line)
+ with open(sys.argv[1],"a") as log: log.write(line)
+ if "id" not in q: continue
+ m=q.get("method"); r={}
+ if m=="initialize": r={"userAgent":"fixture339","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}
+ if m=="config/read": r={"config":{"approval_policy":"never","sandbox_mode":"read-only"}}
+ if m=="thread/resume":
+  assert q["params"]["threadId"]=="fil-attendu"
+  r={"thread":{"id":sys.argv[2]}}
+ print(json.dumps({"id":q["id"],"result":r}),flush=True)
+"#.into(),trace.to_string_lossy().into_owned(),id.into()];
+        options.thread_bootstrap = CodexThreadBootstrap::Resume {
+            thread_id: "fil-attendu".into(),
+        };
+        let result = CodexAppServerTransport::spawn_repair_with_environment(options, &[], false);
+        if id == "fil-attendu" {
+            let transport = result.unwrap();
+            assert_eq!(transport.durable_session_id().as_deref(), Some(id));
+            transport.stop();
+        } else {
+            assert!(result.is_err());
+        }
+        let calls = std::fs::read_to_string(trace).unwrap();
+        assert_eq!(calls.matches("thread/resume").count(), 1);
+        assert!(!calls.contains("thread/start") && !calls.contains("turn/start"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn revision339_reprise_geree_exclut_historique_volumineux() {
+    let budget = crate::managed_session::StartupBudget::new(Duration::from_secs(2), None);
+    let (_, params) = budget.run(|| {
+        thread_bootstrap_request(
+            &CodexThreadBootstrap::Resume {
+                thread_id: "fil".into(),
+            },
+            Path::new("/tmp"),
+            None,
+            false,
+        )
+    });
+    assert_eq!(params["excludeTurns"], true);
+}
+
+#[test]
+fn revision339_codex_budget_unique_initialisation_et_reprise() {
+    let root = root("budget339");
+    let trace = root.join("trace.jsonl");
+    let mut options = repair185_options(&trace);
+    options.command = "python3".into();
+    let script = r#"
+import json, sys, time
+for line in sys.stdin:
+    q = json.loads(line)
+    if "id" not in q:
+        continue
+    r = {}
+    if q["method"] == "initialize":
+        r = {"userAgent":"fixture339","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}
+    if q["method"] == "config/read":
+        r = {"config":{"approval_policy":"never","sandbox_mode":"read-only"}}
+    if q["method"] == "thread/resume":
+        r = {"thread":{"id":"fil339"}}
+    time.sleep(.25)
+    print(json.dumps({"id":q["id"],"result":r}), flush=True)
+"#;
+    options.args = vec!["-c".into(), script.into()];
+    options.thread_bootstrap = CodexThreadBootstrap::Resume {
+        thread_id: "fil339".into(),
+    };
+    let budget = crate::managed_session::StartupBudget::new(Duration::from_millis(420), None);
+    let result =
+        budget.run(|| CodexAppServerTransport::spawn_repair_with_environment(options, &[], false));
+    assert!(
+        matches!(result, Err(TransportError::DeliveryFailed(reason)) if reason.contains("échéance"))
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

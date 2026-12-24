@@ -294,6 +294,31 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "La stratégie ou le SHA demandé exige Git, mais ce dossier n’a pas été reconnu comme dépôt source. Vérifier git rev-parse --show-toplevel dans cwd sur la machine du parent. Ne pas inventer un dépôt, changer le SHA ou déplacer un dossier pour passer le contrôle. Un travail réellement hors Git exige de confirmer ce besoin avant de corriger ses paramètres.",
             Some("cwd"),
         ),
+        "resume_task_unavailable" => (
+            "Vérifiez le task_id dans les missions du même propriétaire.",
+            "La tâche est introuvable, inaccessible ou exclue de la reprise. Un lecteur neutre et une vue de commit ne partagent aucune conversation. Demandez au propriétaire de choisir sa propre mission ordinaire.",
+            Some("resume_task_id"),
+        ),
+        "resume_task_active" => (
+            "Relisez le statut de la mission encore ouverte et attendez la confirmation de son arrêt.",
+            "La tâche ou une autre reprise de cette conversation reste active ou son arrêt est incertain. Conservez les clés. Utilisez bridget_task_continue uniquement si continuable est vrai et que cette suite est autorisée.",
+            Some("resume_task_id"),
+        ),
+        "resume_session_missing" => (
+            "Vérifiez la disponibilité de la session sur la machine de la tâche close.",
+            "La session du moteur est absente ou sa reprise ne peut être confirmée. Après vérification du reçu et de l'arrêt, créez une mission ordinaire en joignant le résumé dont vous disposez à sa consigne.",
+            Some("resume_task_id"),
+        ),
+        "resume_workspace_missing" => (
+            "Retrouvez le dossier et la stratégie de la tâche close sur sa machine.",
+            "Vérifiez le cwd et la stratégie de la mission close. Bridget recrée un worktree retiré si sa branche existe encore. Si la branche est perdue, demandez à l'utilisateur quelle nouvelle mission autoriser.",
+            Some("workspace"),
+        ),
+        "resume_route_unavailable" => (
+            "Vérifiez la machine, le compte, le moteur et le modèle de la tâche close.",
+            "La route initiale ne peut être confirmée. Vérifiez le catalogue et la capacité de reprise sur cette machine. Conservez les clés et demandez à l'utilisateur de rétablir la connexion si elle est indisponible.",
+            Some("resume_task_id"),
+        ),
         "keep_alive_out_of_range" => (
             "Donner keep_alive_secs entre 60 et 7200 secondes (2 h au plus), ou omettre ce champ.",
             "Ce paramètre borne la disponibilité conservée de l’enfant ; il ne règle ni l’attente d’un appel ni la durée de sa mission. Corriger le champ seulement après lecture du sort de l’admission ; ne pas remplacer une tâche connue ou d’issue inconnue.",
@@ -803,6 +828,12 @@ mod tests {
 pub(super) fn worker_action(reason: bridget_transport::protocol::WorkerRefusal) -> &'static str {
     use bridget_transport::protocol::WorkerRefusal::*;
     match reason {
+        ResumeSessionMissing => {
+            "Vérifiez la session du moteur sur cet hôte. Si elle est perdue, après confirmation de l'arrêt, créez une mission ordinaire avec un résumé dans la consigne."
+        }
+        ResumeWorkspaceMissing => {
+            "Vérifiez que le dossier de la tâche close existe toujours sur cet hôte et que le worktree est resté sur sa branche."
+        }
         UnsupportedVersion | CapabilityRequired => {
             "Faites charger une version Bridget compatible sur les deux composants de cette machine ; conservez la tâche et son reçu."
         }

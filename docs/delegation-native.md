@@ -2,6 +2,16 @@
 
 [English](delegation-native.md) · [Français](delegation-native.fr.md) · [Documentation](README.md)
 
+## Resume a closed mission’s conversation
+
+Check `features.resume_task_id` in `bridget_capabilities`. Once the child has stopped, call `bridget_delegate` or `bridget_auto_delegate` with a fresh `request_id`, the prompt and the previous `task_id` as `resume_task_id`. Keep the project, working directory and strategy (`shared` or `worktree`). You can pass the current HEAD in `expected_base_commit` even if the repository has advanced. The new mission starts at round 1.
+
+Only the owner can resume a conversation, one mission at a time. Check the task (`resume_task_unavailable`, neutral readers and commit views excluded), shutdown (`resume_task_active`), host, connection, engine and model (`resume_route_unavailable`). If the worker restarted between preparation and launch, check the receipt before retrying.
+
+Read `session_resumed` in the receipt and `bridget_task_status`. A pending confirmation gives `null`, a confirmed resume gives `true` and a failed resume gives `false`. On `resume_session_missing`, check shutdown and prompt delivery before starting an ordinary mission with your own summary. Claude can report a mismatched identity after the first prompt. Bridget does not repeat the prompt.
+
+Bridget recreates a missing checkout on its retained branch. On `resume_workspace_missing`, check the shared directory or branch. Bridget leaves conflicting paths untouched. Review the Git reference in the prompt and in `workspace.salvage.reference` before recovering uncommitted changes. Bridget never applies them automatically. Default retention is 30 days, subject to a limit of 512 extended tasks and the engine’s own history. See [decision 288](decisions/288-reprise-conversation.md).
+
 ## Continue admitted work — version 0.8.8
 
 A newly admitted mission keeps its authority after its originating conversation

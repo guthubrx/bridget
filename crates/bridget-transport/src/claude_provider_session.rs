@@ -57,13 +57,13 @@ impl ProviderSessionStore {
     }
 
     pub fn load(&self) -> Option<String> {
-        let raw = fs::read_to_string(self.path()).ok()?;
-        let id = raw.trim();
-        if id.is_empty() {
-            None
-        } else {
-            Some(id.to_string())
+        if self.root.is_symlink() || self.root.join(&self.agent).is_symlink() {
+            return None;
         }
+        let raw = crate::fsutil::read_bounded_regular(&self.path(), 1024).ok()?;
+        let id = raw.trim();
+        (!id.is_empty() && !id.starts_with('-') && !id.chars().any(char::is_control))
+            .then(|| id.to_owned())
     }
 
     pub fn store(&self, session_id: &str) -> std::io::Result<()> {
@@ -310,5 +310,21 @@ mod tests {
         store.clear().unwrap();
         assert_eq!(store.load(), None);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn revision339_lecture_claude_refuse_lien_et_identifiant_non_borne() {
+        let root = std::env::temp_dir().join(format!("session339-{}", uuid::Uuid::new_v4()));
+        let store = ProviderSessionStore::new(&root, "agent");
+        fs::create_dir_all(root.join("agent")).unwrap();
+        fs::write(root.join("hors-session"), "autre").unwrap();
+        std::os::unix::fs::symlink(root.join("hors-session"), store.path()).unwrap();
+        assert_eq!(store.load(), None);
+        fs::remove_file(store.path()).unwrap();
+        for invalid in ["x".repeat(1025), "-option".into(), "a\nb".into()] {
+            fs::write(store.path(), invalid).unwrap();
+            assert_eq!(store.load(), None);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

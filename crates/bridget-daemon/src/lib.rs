@@ -68,6 +68,7 @@ pub mod memory;
 pub(crate) mod mobile;
 mod native_permission_observer;
 pub(crate) mod native_permissions;
+mod native_session;
 mod observation;
 pub mod project_compat;
 pub(crate) mod project_preparation;

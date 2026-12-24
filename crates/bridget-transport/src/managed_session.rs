@@ -12,6 +12,79 @@ use crate::protocol::{
 use crate::transport::{Transport, TransportError};
 use bridget_core::BridgetMessage;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::AtomicBool,
+    mpsc::{Receiver, RecvTimeoutError},
+};
+use std::time::{Duration, Instant};
+
+/// Échéance monotone de la négociation synchrone sur le fil de lancement.
+/// Les lecteurs et le traitement des tours ne l'héritent pas.
+#[derive(Clone)]
+pub struct StartupBudget {
+    deadline: Instant,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+thread_local! {
+    static STARTUP: std::cell::RefCell<Option<StartupBudget>> = const { std::cell::RefCell::new(None) };
+}
+impl StartupBudget {
+    pub fn new(remaining: Duration, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            deadline: Instant::now() + remaining.min(Duration::from_secs(20)),
+            cancelled,
+        }
+    }
+    pub fn run<R>(&self, start: impl FnOnce() -> R) -> R {
+        struct Reset(Option<StartupBudget>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STARTUP.set(self.0.take());
+            }
+        }
+        let _guard = Reset(STARTUP.replace(Some(self.clone())));
+        start()
+    }
+    pub fn remaining(&self) -> Duration {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Duration::ZERO;
+        }
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+    pub(crate) fn active() -> bool {
+        STARTUP.with_borrow(Option::is_some)
+    }
+    pub(crate) fn check() -> Result<(), TransportError> {
+        let expired = |b: &Self| b.remaining().is_zero();
+        if STARTUP.with_borrow(|scope| scope.as_ref().is_some_and(expired)) {
+            return Err(TransportError::DeliveryFailed("spawn_timeout".into()));
+        }
+        Ok(())
+    }
+    pub(crate) fn recv<T>(rx: &Receiver<T>, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        let Some(budget) = STARTUP.with_borrow(Clone::clone) else {
+            return rx.recv_timeout(timeout);
+        };
+        let until = Instant::now() + timeout;
+        loop {
+            let remaining = budget
+                .remaining()
+                .min(until.saturating_duration_since(Instant::now()));
+            if remaining.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                result => return result,
+            }
+        }
+    }
+}
 
 /// Arrêt borné d'un enfant DÉTENU depuis son lancement. Le groupe n'est
 /// utilisable que si l'appelant l'a créé avec process_group(0). Aucun SIGKILL,
@@ -35,10 +108,14 @@ pub fn stop_owned_child(
             return Ok(());
         }
         // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
-        if unsafe { libc::kill(target, signal) } < 0
-            && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        {
-            return Err(std::io::Error::last_os_error());
+        if unsafe { libc::kill(target, signal) } < 0 {
+            let error = std::io::Error::last_os_error();
+            // macOS répond EPERM pour un groupe dont le chef vient de finir sans être
+            // encore récolté. Rien n'est conclu ici : la boucle constate la disparition,
+            // sinon le signal suivant part et l'échec final reste annoncé.
+            if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+                return Err(error);
+            }
         }
         let deadline = started + budget.mul_f64((index + 1) as f64 / 2.0);
         while std::time::Instant::now() < deadline {
@@ -279,6 +356,14 @@ fn continuation_fallback(
     }
 }
 
+/// Certains moteurs n'identifient la session chargée qu'au premier tour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResumeConfirmation {
+    Pending,
+    Confirmed,
+    Rejected,
+}
+
 /// Contrat commun d'une session enfant gérée.
 ///
 /// `Transport` porte la livraison et l'état de vie ; ce trait ajoute
@@ -379,6 +464,17 @@ pub trait ManagedSession: Transport {
     /// absente : le consommateur doit refuser les opérations qui la requièrent.
     fn provider_identity(&self) -> Option<ManagedProviderIdentity> {
         None
+    }
+
+    /// None pour les pilotes dont le démarrage vérifie déjà le fil.
+    fn resume_confirmation(&self) -> Option<ResumeConfirmation> {
+        None
+    }
+
+    /// Identifiant durable réutilisable par un nouvel enfant, distinct de
+    /// l'identifiant de connexion du processus courant.
+    fn durable_session_id(&self) -> Option<String> {
+        self.provider_identity()?.provider_thread_id
     }
 
     /// La capacité se lit uniquement depuis la baseline associée à cette
@@ -499,6 +595,23 @@ mod tests {
         // wait() sans borne immobiliserait ce test au lieu de confirmer INT.
         // SAFETY: kill(pid, 0) est l'idiome POSIX de sonde d'existence ; aucun signal n'est envoyé.
         assert!(unsafe { libc::kill(-(child.id() as i32), 0) } < 0);
+    }
+
+    /// Un enfant qui finit pendant l'arrêt est un arrêt réussi. Sur macOS, l'instant
+    /// entre sa fin et sa récolte répond EPERM : répéter pour passer par cette fenêtre.
+    #[test]
+    fn enfant_qui_finit_pendant_l_arret_est_confirme() {
+        use std::os::unix::process::CommandExt;
+        for attempt in 0..150u64 {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", ":"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(attempt * 40));
+            stop_owned_child(&mut child, true, std::time::Duration::from_secs(2))
+                .unwrap_or_else(|error| panic!("essai {attempt} : {error}"));
+        }
     }
 
     #[test]

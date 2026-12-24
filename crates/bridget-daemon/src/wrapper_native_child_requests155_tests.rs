@@ -88,6 +88,7 @@ fn spec172_remote_reconnect_deadline_preserves_provider_and_stops_retrying() {
         instance_id: "instance172",
         fallback_name: "agent172",
         terminal_session: false,
+        session_resumed: None,
         termination: None,
         deadline: Some(started + Duration::from_millis(60)),
     });

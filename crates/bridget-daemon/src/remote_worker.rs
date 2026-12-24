@@ -702,11 +702,37 @@ fn fenced_prepare_canon(request: &WorkerPrepare) -> WorkerPrepare {
     canon
 }
 
-fn fenced_prepare_digest(
+// Après Release, le worker relit la seule préparation durable.
+// La reprise est liée au jeton en mémoire jusqu’au Start.
+fn workspace_digest(
     command: &WorkerCommandIdentity,
     request: &WorkerPrepare,
+    fenced: bool,
 ) -> Result<String, WorkerStoreError> {
-    json_digest(&(command, fenced_prepare_canon(request)))
+    if !fenced && request.resume.is_none() {
+        return json_digest(&(command, request));
+    }
+    let mut durable = if fenced {
+        fenced_prepare_canon(request)
+    } else {
+        request.clone()
+    };
+    durable.resume = None;
+    json_digest(&(command, durable))
+}
+
+fn restore_resume_workspace(
+    record: &crate::delegation::WorkspaceRecord,
+) -> Result<crate::delegation::WorkspaceRecord, WorkerRefusal> {
+    crate::workspace_git::restore_retained(record).map_err(resume_workspace_error)
+}
+
+fn resume_workspace_error(code: String) -> WorkerRefusal {
+    if code == "resume_workspace_missing" {
+        WorkerRefusal::ResumeWorkspaceMissing
+    } else {
+        WorkerRefusal::PlacementMismatch
+    }
 }
 
 pub(crate) fn same_workspace_anchor(
@@ -833,11 +859,7 @@ fn view_anchor_receipt_at(
         return Err(WorkerStoreError::Conflict);
     }
     if let Some(request) = request {
-        let expected = if current.fenced_previous.is_some() {
-            fenced_prepare_digest(command, request)?
-        } else {
-            json_digest(&(command, request))?
-        };
+        let expected = workspace_digest(command, request, current.fenced_previous.is_some())?;
         if current.prepare_digest != expected {
             return Err(WorkerStoreError::Conflict);
         }
@@ -1250,7 +1272,10 @@ impl WorkerStore {
         let mut receipt = self
             .read_command(identity)?
             .ok_or(WorkerStoreError::Unknown)?;
-        let canon = (prepared.request.clone(), prepared.prepared.clone());
+        let mut canon = (prepared.request.clone(), prepared.prepared.clone());
+        // La reprise n'autorise qu'un Start sur le jeton en mémoire.
+        // Le reçu conserve exactement le schéma historique.
+        canon.0.resume = None;
         if receipt.phase != WorkerCommandPhase::Reserved
             || receipt.placement != prepared.prepared.placement
             || prepared.command.command_id != identity.command_id
@@ -2073,18 +2098,34 @@ impl WorkerStore {
             Ok(cmds) => cmds,
             Err(_) => return report,
         };
+        let mut protected_paths = protected_paths.clone();
         let mut active_command_ids: HashSet<String> = protected_command_ids.clone();
         let mut active_task_ids: HashSet<String> = protected_task_ids.clone();
         let mut command_updated_at: BTreeMap<String, i64> = BTreeMap::new();
+        // Plusieurs commandes successives peuvent désigner le même chemin.
+        // Lire toute l'activité avant de borner le nombre de retraits.
+        let mut activity = BTreeMap::<PathBuf, i64>::new();
         for cmd in &commands {
             let last_ts = cmd.deadline_at.min(now).max(cmd.updated_at);
             command_updated_at.insert(cmd.identity.command_id.clone(), last_ts);
+            let checkout = cmd
+                .preparation
+                .as_ref()
+                .and_then(|(_, p)| p.workspace.as_ref())
+                .and_then(|ws| ws["path"].as_str());
+            if let Some(path) = checkout {
+                let latest = activity.entry(PathBuf::from(path)).or_default();
+                *latest = (*latest).max(last_ts);
+            }
             if !matches!(
                 cmd.phase,
                 WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
             ) {
                 active_command_ids.insert(cmd.identity.command_id.clone());
                 active_task_ids.insert(cmd.identity.task_id.clone());
+                if let Some(path) = checkout {
+                    protected_paths.insert(PathBuf::from(path));
+                }
             }
         }
 
@@ -2117,11 +2158,8 @@ impl WorkerStore {
         let mut known_repo_toplevels: BTreeSet<PathBuf> = BTreeSet::new();
         let mut receipt_worktree_paths: HashSet<PathBuf> = HashSet::new();
         let mut hit_limit = false;
+        let mut worktrees = BTreeMap::<PathBuf, (PathBuf, bool)>::new();
         for entry in entries.flatten() {
-            if candidates.len() >= max_purges {
-                hit_limit = true;
-                break;
-            }
             let path = entry.path();
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
@@ -2143,27 +2181,47 @@ impl WorkerStore {
             else {
                 continue;
             };
-            if let Some(rec) = receipt.record.as_ref()
-                && matches!(rec.strategy, crate::delegation::WorkspaceStrategy::Worktree)
-            {
-                let tl = PathBuf::from(&rec.toplevel);
-                if !tl.as_os_str().is_empty() {
-                    known_repo_toplevels.insert(tl);
-                }
-                receipt_worktree_paths.insert(PathBuf::from(&rec.path));
-            }
-            if active_command_ids.contains(&receipt.command.command_id)
-                || active_task_ids.contains(&receipt.command.task_id)
-            {
-                continue;
-            }
+            let active = active_command_ids.contains(&receipt.command.command_id)
+                || active_task_ids.contains(&receipt.command.task_id);
             let last_activity = command_updated_at
                 .get(&receipt.command.command_id)
                 .copied()
                 .unwrap_or(0)
                 .max(receipt_mtime);
+            if let Some(rec) = receipt.record.as_ref()
+                && matches!(rec.strategy, crate::delegation::WorkspaceStrategy::Worktree)
+            {
+                let tl = PathBuf::from(&rec.toplevel);
+                let wt = PathBuf::from(&rec.path);
+                receipt_worktree_paths.insert(wt.clone());
+                if receipt.commit_view.is_some()
+                    || tl.as_os_str().is_empty()
+                    || wt.parent() != Some(tl.join(".worktrees").as_path())
+                {
+                    protected_paths.insert(wt);
+                    continue;
+                }
+                // Même actif, ce reçu atteste le dépôt pour le balayage
+                // des autres chemins orphelins. Seul son checkout est protégé.
+                known_repo_toplevels.insert(tl.clone());
+                if active {
+                    protected_paths.insert(wt);
+                    continue;
+                }
+                let latest = activity.entry(wt.clone()).or_default();
+                *latest = (*latest).max(last_activity);
+                let (_, dirty) = worktrees.entry(wt).or_insert((tl, false));
+                *dirty |= rec.dirty == Some(true);
+                continue;
+            }
+            if active {
+                continue;
+            }
+            if candidates.len() >= max_purges {
+                hit_limit = true;
+                continue;
+            }
             let age_secs = now.saturating_sub(last_activity);
-
             if let Some(view) = receipt.commit_view.as_ref() {
                 if !view.closed || !valid_digest(&view.key) {
                     continue;
@@ -2212,46 +2270,39 @@ impl WorkerStore {
                     key: view.key.clone(),
                     view_path,
                 });
-            } else if let Some(record) = receipt.record.as_ref()
-                && matches!(
-                    record.strategy,
-                    crate::delegation::WorkspaceStrategy::Worktree
-                )
-            {
-                let min_age = if record.dirty == Some(true) {
-                    dirty_salvage_retention_secs
-                } else {
-                    clean_worktree_retention_secs
-                };
-                if age_secs < min_age {
-                    continue;
-                }
-                let toplevel = PathBuf::from(&record.toplevel);
-                let wt_path = PathBuf::from(&record.path);
-                if wt_path.parent() != Some(toplevel.join(".worktrees").as_path()) {
-                    continue;
-                }
-                if protected_paths.contains(&wt_path) {
-                    continue;
-                }
-                if age_secs < dirty_salvage_retention_secs && skipped_dirty.contains_key(&wt_path) {
-                    continue;
-                }
-                if !fs::symlink_metadata(&wt_path).is_ok_and(|m| m.is_dir()) {
-                    continue;
-                }
-                let short_id = wt_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&receipt.command.task_id)
-                    .to_owned();
-                candidates.push(Candidate::Worktree {
-                    toplevel,
-                    worktree_path: wt_path,
-                    short_id,
-                    age_secs,
-                });
             }
+        }
+        for (wt_path, (toplevel, dirty)) in worktrees {
+            if candidates.len() >= max_purges {
+                hit_limit = true;
+                break;
+            }
+            let age_secs = now.saturating_sub(activity[&wt_path]);
+            let min_age = if dirty {
+                dirty_salvage_retention_secs
+            } else {
+                clean_worktree_retention_secs
+            };
+            if age_secs < min_age
+                || protected_paths.contains(&wt_path)
+                || (age_secs < dirty_salvage_retention_secs && skipped_dirty.contains_key(&wt_path))
+                || !fs::symlink_metadata(&wt_path).is_ok_and(|m| m.is_dir())
+            {
+                continue;
+            }
+            let Some(short_id) = wt_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            candidates.push(Candidate::Worktree {
+                toplevel,
+                worktree_path: wt_path,
+                short_id,
+                age_secs,
+            });
         }
 
         // Balayage complémentaire des worktrees orphelins (dont le reçu > 7 j a
@@ -2303,7 +2354,8 @@ impl WorkerStore {
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
-                    let age_secs = now.saturating_sub(wt_mtime);
+                    let last_activity = activity.get(&wt_path).copied().unwrap_or_default();
+                    let age_secs = now.saturating_sub(wt_mtime.max(last_activity));
                     if age_secs < clean_worktree_retention_secs {
                         continue;
                     }
@@ -2442,7 +2494,7 @@ impl WorkerStore {
             report.salvage_refs_expired += crate::disk_maintenance::prune_expired_salvage_refs(
                 &repo,
                 now,
-                cfg.salvage_ref_retention_days,
+                cfg.salvage_ref_retention_days.max(cfg.db_retention_days),
             );
         }
         let _ = crate::disk_maintenance::trim_federation_logs_default();
@@ -4647,7 +4699,7 @@ impl WorkerStore {
             return Err(WorkerStoreError::Conflict);
         }
         self.fenced_workspace_locked(previous, placement, workspace)?;
-        let digest = fenced_prepare_digest(command, request)?;
+        let digest = workspace_digest(command, request, true)?;
         let path = self.workspace_path(command);
         let proof = proof::BindProof {
             version: STORE_VERSION,
@@ -4699,9 +4751,10 @@ impl WorkerStore {
         command: &WorkerCommandIdentity,
         request: &WorkerPrepare,
         root: &Path,
+        retained: Option<crate::delegation::WorkspaceRecord>,
     ) -> Result<crate::delegation::WorkspaceRecord, WorkerStoreError> {
         self.health()?;
-        let digest = json_digest(&(command, request))?;
+        let digest = workspace_digest(command, request, false)?;
         let path = self.workspace_path(command);
         if let Some(receipt) = proof::read_workspace_receipt(&self.root, &self.worker, command)? {
             if receipt.worker != self.worker
@@ -4726,6 +4779,29 @@ impl WorkerStore {
         else {
             return Err(WorkerRefusal::InvalidEnvelope.into());
         };
+        let mut receipt = WorkspacePreparationReceipt {
+            version: STORE_VERSION,
+            worker: self.worker.clone(),
+            command: command.clone(),
+            prepare_digest: digest,
+            fenced_previous: None,
+            record: None,
+            commit_view: None,
+        };
+        if let Some(record) = retained {
+            let _guard = self
+                .transition
+                .lock()
+                .map_err(|_| WorkerStoreError::Quarantined)?;
+            if proof::read_bind(&self.root, &self.worker, command)?.is_some() {
+                return Err(WorkerStoreError::Conflict);
+            }
+            self.admit(MAX_METADATA_BYTES as u64, 1)?;
+            private_dir(&self.root.join("workspaces"))?;
+            receipt.record = Some(record.clone());
+            self.persist(&path, &receipt)?;
+            return Ok(record);
+        }
         if let Some(commit) = request.base_commit.as_deref() {
             crate::workspace_failure::stage(
                 bridget_transport::protocol::WorkspacePrepareStage::Import,
@@ -4745,15 +4821,6 @@ impl WorkerStore {
         {
             return Err(WorkerStoreError::Conflict);
         }
-        let mut receipt = WorkspacePreparationReceipt {
-            version: STORE_VERSION,
-            worker: self.worker.clone(),
-            command: command.clone(),
-            prepare_digest: digest,
-            fenced_previous: None,
-            record: None,
-            commit_view: None,
-        };
         {
             let _guard = self
                 .transition
@@ -5988,6 +6055,7 @@ struct WorkerRuntime {
     prepared: BTreeMap<String, PreparedRuntime>,
     held: BTreeMap<String, HeldRuntime>,
     running: BTreeMap<String, RunningManagedChild>,
+    released_sources: BTreeMap<String, String>,
     abandoned: BTreeMap<String, std::process::Child>,
     view_sources: BTreeMap<String, ViewSourceProcess>,
     view_reports: BTreeMap<String, ViewReportRead>,
@@ -5998,6 +6066,7 @@ struct WorkerRuntime {
     deterministic_gates: BTreeMap<String, PendingDeterministicGate>,
     last_maintenance: Instant,
     last_collection: Instant,
+    last_session_collection: Option<Instant>,
     last_disk_sweep: Instant,
     skipped_dirty_worktrees: BTreeMap<PathBuf, Instant>,
     idle_reconciled_seq: Option<u64>,
@@ -8503,6 +8572,7 @@ impl WorkerRuntime {
             prepared: BTreeMap::new(),
             held: BTreeMap::new(),
             running: BTreeMap::new(),
+            released_sources: BTreeMap::new(),
             abandoned: BTreeMap::new(),
             view_sources: BTreeMap::new(),
             view_reports: BTreeMap::new(),
@@ -8512,6 +8582,7 @@ impl WorkerRuntime {
             view_file_audits: BTreeMap::new(),
             deterministic_gates: BTreeMap::new(),
             last_maintenance: Instant::now() - Duration::from_secs(1),
+            last_session_collection: None,
             last_collection: Instant::now() - Duration::from_secs(10),
             last_disk_sweep: Instant::now() - Duration::from_secs(60),
             skipped_dirty_worktrees: BTreeMap::new(),
@@ -8785,6 +8856,32 @@ impl WorkerRuntime {
     ) -> Result<WorkerPrepared, WorkerRefusal> {
         self.prepare_for(command, request, None, false)
     }
+    /// Entretien horaire hors du verrou de transition. Inclure les
+    /// préparations en attente de Start, y compris sans reçu de commande.
+    fn collect_native_sessions(&self, now: i64) -> Result<(), WorkerRefusal> {
+        let commands = self.store.commands().map_err(refuse)?;
+        let running = commands
+            .iter()
+            .filter(|cmd| {
+                !matches!(
+                    cmd.phase,
+                    WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
+                )
+            })
+            .filter_map(|cmd| cmd.child_id.as_deref());
+        let sources = self
+            .prepared
+            .values()
+            .chain(self.held.values().map(|h| &h.prepared))
+            .filter_map(|p| p.request.resume.as_ref().map(|s| s.child_id.as_str()));
+        let live = running
+            .chain(sources)
+            .chain(self.released_sources.values().map(String::as_str))
+            .collect();
+        crate::native_session::collect(&self.config.state_root.join("sessions"), now, &live);
+        Ok(())
+    }
+
     fn prepare_for(
         &mut self,
         command: &WorkerCommandIdentity,
@@ -8842,17 +8939,72 @@ impl WorkerRuntime {
         if let Some((selection, _, _)) = &routing {
             self.check_routing_connection(&registry, request, selection)?;
         }
-        let (mut mapping, mut cwd) = self.mapping_for(
-            request,
-            &registry,
-            routing.as_ref().map(|(selection, _, _)| selection.workload),
-        )?;
+        let (mut mapping, mut cwd) = self
+            .mapping_for(
+                request,
+                &registry,
+                routing.as_ref().map(|(selection, _, _)| selection.workload),
+            )
+            .map_err(|reason| match reason {
+                WorkerRefusal::PlacementMismatch
+                    if request
+                        .resume
+                        .as_ref()
+                        .is_some_and(|r| r.worktree.is_none()) =>
+                {
+                    WorkerRefusal::ResumeWorkspaceMissing
+                }
+                _ => reason,
+            })?;
         let mut inspected_base = None;
         // Les droits et la définition sont revalidés avant toute création de
         // worktree. Une révocation entre Probe et Prepare reste donc sans
         // slot, répertoire ni lancement fournisseur.
-        if let Some(bridget_transport::protocol::WorkspaceRequest::Worktree { base_ref, branch }) =
-            &request.workspace
+        let mut retained = None;
+        let mut execution_cwd = cwd.clone();
+        if let Some(resume) = &request.resume {
+            let mismatch = if resume.worktree.is_some() {
+                WorkerRefusal::PlacementMismatch
+            } else {
+                WorkerRefusal::ResumeWorkspaceMissing
+            };
+            if let Some(anchor) = &resume.worktree {
+                let root = self.checkout_root(&mapping, &cwd).map_err(|_| mismatch)?;
+                let record: crate::delegation::WorkspaceRecord =
+                    serde_json::from_value(anchor.clone()).map_err(|_| mismatch)?;
+                if !matches!(
+                    record.strategy,
+                    crate::delegation::WorkspaceStrategy::Worktree
+                ) || record.commit_view.is_some()
+                    || matches!(
+                        &request.workspace,
+                        Some(bridget_transport::protocol::WorkspaceRequest::Worktree {
+                            branch: Some(name), ..
+                        }) if name != &record.branch
+                    )
+                    || Path::new(&record.toplevel) != root
+                    || !Path::new(&record.path).starts_with(root.join(".worktrees"))
+                {
+                    return Err(mismatch);
+                }
+                execution_cwd =
+                    Path::new(&record.path).join(cwd.strip_prefix(&root).map_err(|_| mismatch)?);
+                if inspect_only {
+                    crate::workspace_git::inspect_retained(&record)
+                        .map_err(resume_workspace_error)?;
+                }
+                retained = Some(record);
+            }
+            inspected_base = request.base_commit.clone();
+            if execution_cwd != Path::new(&resume.execution_cwd) {
+                return Err(mismatch);
+            }
+            // join("") ajouterait un séparateur absent du chemin figé.
+            execution_cwd = PathBuf::from(&resume.execution_cwd);
+        } else if let Some(bridget_transport::protocol::WorkspaceRequest::Worktree {
+            base_ref,
+            branch,
+        }) = &request.workspace
         {
             // Pour un worktree, `base_commit` qualifie la base future choisie
             // par `base_ref`, pas le HEAD courant du dépôt source. Ce même
@@ -8884,6 +9036,8 @@ impl WorkerRuntime {
         }
         let initial =
             self.inspect_candidate(&registry, request, &mapping, &cwd, &mut operation, None)?;
+        self.read_view()
+            .check_resume_session(request, &initial.definition.protocol)?;
         if let Some((_, expected_definition, expected_permission)) = &routing {
             if initial.definition.digest != *expected_definition {
                 return Err(WorkerRefusal::DefinitionChanged);
@@ -8913,7 +9067,7 @@ impl WorkerRuntime {
                     origin_cwd: request.origin_cwd.clone(),
                     source_root_identity: request.source_root_identity.clone(),
                     relative_cwd: request.relative_cwd.clone(),
-                    execution_cwd: cwd.to_string_lossy().into_owned(),
+                    execution_cwd: execution_cwd.to_string_lossy().into_owned(),
                     base_commit: inspected_base,
                     definition_digest: initial.definition.digest.clone(),
                     permission_digest: json_digest(&initial.child_policy).map_err(refuse)?,
@@ -8925,6 +9079,7 @@ impl WorkerRuntime {
                 prepared_at: worker_now(),
             });
         }
+        let mut salvage = None;
         let mut worktree_base = None;
         let mut workspace = None;
         if matches!(
@@ -8932,23 +9087,36 @@ impl WorkerRuntime {
             Some(bridget_transport::protocol::WorkspaceRequest::Worktree { .. })
         ) {
             let root = self.checkout_root(&mapping, &cwd)?;
+            if let Some(record) = retained.as_mut() {
+                *record = restore_resume_workspace(record)?;
+                record.state = crate::delegation::WorkspaceState::Active;
+                record.commits.clear();
+            }
             let record = self
                 .store
-                .prepare_workspace(command, request, &root)
+                .prepare_workspace(command, request, &root, retained)
                 .map_err(refuse)?;
-            worktree_base = Some(record.base_commit.clone());
+            if request.resume.is_none() {
+                worktree_base = Some(record.base_commit.clone());
+            } else {
+                salvage = crate::workspace_git::salvage(&record).map_err(resume_workspace_error)?;
+            }
             workspace = Some(serde_json::to_value(&record).map_err(unavailable)?);
             cwd = self.remap_prepared_worktree(&mut mapping, &cwd, &record)?;
         }
-        if !matches!(
-            request.workspace,
-            Some(bridget_transport::protocol::WorkspaceRequest::Worktree { .. })
-        ) && let Some(base) = request.base_commit.as_deref()
+        if request.resume.is_none()
+            && !matches!(
+                request.workspace,
+                Some(bridget_transport::protocol::WorkspaceRequest::Worktree { .. })
+            )
+            && let Some(base) = request.base_commit.as_deref()
         {
             let root = self.checkout_root(&mapping, &cwd)?;
             self.refresh_shared_workspace(&root, base)?;
         }
-        Self::verify_base_commit(&cwd, request.base_commit.as_deref())?;
+        if request.resume.is_none() {
+            Self::verify_base_commit(&cwd, request.base_commit.as_deref())?;
+        }
         // Le second contrôle conserve le verdict exact du cwd de worktree
         // choisi, après que le premier a fermé toute création sur révocation.
         let readiness =
@@ -8959,7 +9127,7 @@ impl WorkerRuntime {
         if Instant::now() >= expires {
             return Err(WorkerRefusal::PrepareExpired);
         }
-        let prepared = WorkerPrepared {
+        let mut prepared = WorkerPrepared {
             workspace,
             placement: RemotePlacement {
                 machine_id: self.identity.machine_id.clone(),
@@ -8992,6 +9160,10 @@ impl WorkerRuntime {
                 expires,
             },
         );
+        // Seule la réponse au maître porte l’avis, hors des reçus stricts.
+        if let (Some(view), Some(saved)) = (&mut prepared.workspace, salvage) {
+            view["salvage"] = serde_json::json!(saved);
+        }
         Ok(prepared)
     }
 
@@ -9057,10 +9229,16 @@ impl WorkerRuntime {
         previous.validate()?;
         request.validate()?;
         placement.validate()?;
-        if previous.task_id != command.task_id
-            || previous.command_id == command.command_id
-            || !placement.matches_worker(&self.identity)
-            || !matches!(
+        // Sans stratégie explicite, seule une reprise attestée en dossier
+        // partagé peut être préparée sans ancre de worktree.
+        let implicit_shared = request
+            .resume
+            .as_ref()
+            .is_some_and(|r| r.worktree.is_none())
+            && request.workspace.is_none()
+            && workspace.is_none();
+        let workspace_matches = implicit_shared
+            || matches!(
                 (&request.workspace, workspace),
                 (
                     Some(
@@ -9072,7 +9250,11 @@ impl WorkerRuntime {
                     Some(bridget_transport::protocol::WorkspaceRequest::Shared {}),
                     None
                 )
-            )
+            );
+        if previous.task_id != command.task_id
+            || previous.command_id == command.command_id
+            || !placement.matches_worker(&self.identity)
+            || !workspace_matches
         {
             return Err(WorkerRefusal::InvalidEnvelope);
         }
@@ -9130,8 +9312,15 @@ impl WorkerRuntime {
             } else if !matches!(
                 original.strategy,
                 crate::delegation::WorkspaceStrategy::Worktree
-            ) || request.base_commit.as_deref() != Some(original.base_commit.as_str())
-                || placement.base_commit.as_deref() != Some(original.base_commit.as_str())
+            ) || request.base_commit != placement.base_commit
+                || (request.resume.is_none()
+                    && request.base_commit.as_deref() != Some(original.base_commit.as_str()))
+                || request.resume.as_ref().is_some_and(|resume| {
+                    resume
+                        .worktree
+                        .as_ref()
+                        .is_none_or(|anchor| !same_workspace_anchor(&original, anchor))
+                })
                 || !matches!(&request.workspace,
                     Some(bridget_transport::protocol::WorkspaceRequest::Worktree { branch, .. })
                         if branch.as_ref().is_none_or(|value| value == &original.branch))
@@ -9143,7 +9332,9 @@ impl WorkerRuntime {
             self.store
                 .fenced_placement(previous, placement)
                 .map_err(refuse_fenced_workspace)?;
-            if request.base_commit.is_none() || request.base_commit != placement.base_commit {
+            if (request.resume.is_none() && request.base_commit.is_none())
+                || request.base_commit != placement.base_commit
+            {
                 return Err(WorkerRefusal::PlacementMismatch);
             }
             None
@@ -9196,9 +9387,17 @@ impl WorkerRuntime {
             }
             cwd
         } else if let Some(original) = &original {
+            if request.resume.is_some() {
+                if self.checkout_root(&mapping, &source_cwd)? != Path::new(&original.toplevel) {
+                    return Err(WorkerRefusal::PlacementMismatch);
+                }
+                restore_resume_workspace(original)?;
+            }
             self.remap_prepared_worktree(&mut mapping, &source_cwd, original)?
         } else {
-            Self::verify_base_commit(&source_cwd, request.base_commit.as_deref())?;
+            if request.resume.is_none() {
+                Self::verify_base_commit(&source_cwd, request.base_commit.as_deref())?;
+            }
             source_cwd
         };
         if cwd != Path::new(&placement.execution_cwd) {
@@ -9209,9 +9408,12 @@ impl WorkerRuntime {
         {
             let report = crate::workspace_git::report(original)
                 .map_err(|_| WorkerRefusal::PlacementMismatch)?;
-            if report.head_commit.as_deref() != Some(original.base_commit.as_str())
-                || report.head_on_branch != Some(true)
-            {
+            let head = if request.resume.is_some() {
+                original.head_commit.as_deref()
+            } else {
+                Some(original.base_commit.as_str())
+            };
+            if report.head_commit.as_deref() != head || report.head_on_branch != Some(true) {
                 return Err(WorkerRefusal::PlacementMismatch);
             }
         }
@@ -9224,6 +9426,15 @@ impl WorkerRuntime {
         operation
             .finish()
             .map_err(|_| WorkerRefusal::PermissionsChanged)?;
+        self.read_view()
+            .check_resume_session(request, &readiness.definition.protocol)?;
+        if request
+            .resume
+            .as_ref()
+            .is_some_and(|resume| Path::new(&resume.execution_cwd) != cwd)
+        {
+            return Err(WorkerRefusal::PlacementMismatch);
+        }
         if let Some(value) = fenced_routing {
             if readiness.definition.digest != value.expected_definition_digest {
                 return Err(WorkerRefusal::DefinitionChanged);
@@ -9419,6 +9630,9 @@ impl WorkerRuntime {
             || prepared.prepared.definition != start.definition
             || prepared.prepared.child_policy != start.child_policy
             || prepared.prepared.effective_posture != start.effective_posture
+            || prepared.request.resume.as_ref().map(|r| &r.child_id)
+                != start.resume_child_id.as_ref()
+            || (prepared.request.resume.is_some() && start.neutral_context)
             || !safe_component(&start.child_id)
             || !safe_component(&command.instance_id)
         {
@@ -9518,6 +9732,12 @@ impl WorkerRuntime {
                 crate::wrapper::NATIVE_MISSION_BOOTSTRAP_ENV.into(),
                 OsString::from(
                     serde_json::to_string(&crate::wrapper::NativeMissionBootstrap {
+                        resume: start.resume_child_id.clone().map(|source_child| {
+                            crate::native_session::Launch {
+                                source_child,
+                                deadline_at: start.deadline_at,
+                            }
+                        }),
                         instance_id: command.instance_id.clone(),
                         mission_id: start.mission_id.clone(),
                     })
@@ -9804,6 +10024,10 @@ impl WorkerRuntime {
         };
         // L'autorité sur le processus est conservée avant toute autre opération
         // faillible, y compris la configuration de son canal et le stockage.
+        if let Some(source) = held.prepared.request.resume {
+            self.released_sources
+                .insert(command.command_id.clone(), source.child_id);
+        }
         self.running.insert(command.command_id.clone(), child);
         let child = self.running.get_mut(&command.command_id).unwrap();
         let error = release_error.or_else(|| child.set_status_nonblocking().err().map(Into::into));
@@ -9963,6 +10187,7 @@ impl WorkerRuntime {
             }
             if exit.is_some() && child.reap_terminated_group().map_err(unavailable)? {
                 self.running.remove(&command.command_id);
+                self.released_sources.remove(&command.command_id);
                 self.finish_command(command)?;
                 return Ok(Self::observation(
                     WorkerCommandPhase::Terminal,
@@ -10375,6 +10600,13 @@ impl WorkerRuntime {
         } else {
             Duration::from_secs(10)
         };
+        if self
+            .last_session_collection
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
+        {
+            self.collect_native_sessions(worker_now())?;
+            self.last_session_collection = Some(Instant::now());
+        }
         if self.last_collection.elapsed() >= collect_interval {
             let removed = self.store.collect(worker_now()).map_err(refuse)?;
             if !self.cancel_signal_issued.is_empty() {
@@ -11162,6 +11394,7 @@ struct MasterWorkerFeatures {
     workspace_view_create: bool,
     execution_status: bool,
     neutral_context: bool,
+    session_resume: bool,
     program_compatibility: bool,
     private_identity: bool,
 }
@@ -11191,6 +11424,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::WorkspaceViewCreateV1 => self.workspace_view_create,
             WorkerCapability::ExecutionStatusV1 => self.execution_status,
             WorkerCapability::NeutralContextV1 => self.neutral_context,
+            WorkerCapability::SessionResumeV1 => self.session_resume,
             WorkerCapability::ProgramCompatibilityV1 => self.program_compatibility,
             WorkerCapability::PrivateIdentityV1 => self.private_identity && self.origin_proof,
         }
@@ -11216,6 +11450,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::WorkspaceViewCreateV1,
             WorkerCapability::ExecutionStatusV1,
             WorkerCapability::NeutralContextV1,
+            WorkerCapability::SessionResumeV1,
             WorkerCapability::ProgramCompatibilityV1,
             WorkerCapability::PrivateIdentityV1,
         ]
@@ -11327,6 +11562,7 @@ fn probe_worker_capability(
                 workspace_view_create: has("worker_workspace_view_create_v1"),
                 execution_status: has("worker_execution_status_v1"),
                 neutral_context: has("worker_neutral_context_v1"),
+                session_resume: has("worker_session_resume_v1"),
                 program_compatibility: has("worker_program_compatibility_v1"),
                 private_identity: has("worker_private_identity_v1"),
             })
@@ -12495,9 +12731,43 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
         "la branche et le commit doivent rester intacts dans .git"
     );
 
+    // La reprise terminée il y a une heure protège le chemin, même si
+    // le premier reçu est échu et si le lot est limité à une suppression.
+    write_ws(
+        "cmd-suite",
+        "task-suite",
+        "bridget/dirty456",
+        &wt_dirty,
+        &base_sha,
+    );
+    let suite = WorkerCommandIdentity {
+        command_id: "cmd-suite".into(),
+        task_id: "task-suite".into(),
+        instance_id: "inst-1".into(),
+        generation: 1,
+    };
+    let last = std::time::UNIX_EPOCH + Duration::from_secs(now as u64 + 48 * 3600);
+    File::open(store.workspace_path(&suite))
+        .unwrap()
+        .set_modified(last)
+        .unwrap();
+    skipped_dirty.clear();
+    let recent = store.prune_stale_workspace_checkouts_with_config(
+        now + 49 * 3600,
+        &cfg,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &mut skipped_dirty,
+        1,
+    );
+    assert_eq!(recent.worktrees_removed, 0);
+    assert!(wt_dirty.join("uncommitted.txt").is_file());
+    skipped_dirty.clear();
+
     // Apres 49 h : wt_dirty est sauve sans perte dans refs/bridget-salvage/dirty456 puis retire du disque.
     let salvaged = store.prune_stale_workspace_checkouts_with_config(
-        now + 49 * 3600,
+        now + 97 * 3600,
         &cfg,
         &HashSet::new(),
         &HashSet::new(),

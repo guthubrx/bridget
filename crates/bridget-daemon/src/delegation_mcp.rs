@@ -914,6 +914,7 @@ fn parse_auto_delegate_object(
             }
         },
         workspace,
+        resume_task_id: None,
         keep_alive_secs: match obj.get("keep_alive_secs") {
             None => None,
             Some(Value::Number(v)) if v.is_u64() => v.as_u64(),
@@ -2386,6 +2387,13 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         json!({"name":"bridget_graph_cancel","description":"Annule un graphe de missions Bridget. Stoppe les étapes actives et annule celles en attente.","inputSchema":{"type":"object","properties":{"graph_id":{"type":"string","minLength":1,"maxLength":128}},"required":["graph_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}}),
     ];
     for tool in &mut definitions {
+        if matches!(
+            tool["name"].as_str(),
+            Some("bridget_delegate" | "bridget_auto_delegate")
+        ) {
+            let properties = &mut tool["inputSchema"]["properties"];
+            properties["resume_task_id"] = json!({"type":"string","format":"uuid","description":"Nouvelle mission dans la conversation d'une tâche close du même propriétaire, après arrêt confirmé. Même machine, compte, moteur, modèle et dossier. Lire session_resumed dans le statut."});
+        }
         if tool["name"] == "bridget_auto_delegate" {
             tool["inputSchema"]["properties"]["tier"] = tier_schema.clone();
             tool["inputSchema"]["properties"]["tier_reason"] = tier_reason_schema.clone();
@@ -2623,6 +2631,7 @@ fn execute_with_proof(
             "workspace",
             "child_requests",
             "keep_alive_secs",
+            "resume_task_id",
             "brief",
             "fallback",
             "resume_on_limit",
@@ -2649,6 +2658,7 @@ fn execute_with_proof(
             "workspace",
             "child_requests",
             "keep_alive_secs",
+            "resume_task_id",
             "brief",
             "urgent",
             "deliverable",
@@ -2844,6 +2854,7 @@ fn execute_with_proof(
                 _ => return Err(ClientError::InvalidParams("child_requests invalide".into())),
             },
             workspace: args.get("workspace").map(parse_workspace).transpose()?,
+            resume_task_id: args.get("resume_task_id").map(|_| string("resume_task_id")).transpose()?,
             keep_alive_secs: match args.get("keep_alive_secs") {
                 None => None,
                 Some(Value::Number(value)) if value.is_u64() => value.as_u64(),
@@ -2967,6 +2978,7 @@ fn execute_with_proof(
                 _ => return Err(ClientError::InvalidParams("reply_timeout invalide".into())),
             },
             workspace: args.get("workspace").map(parse_workspace).transpose()?,
+            resume_task_id: args.get("resume_task_id").map(|_| string("resume_task_id")).transpose()?,
             keep_alive_secs: match args.get("keep_alive_secs") {
                 None => None,
                 Some(Value::Number(value)) if value.is_u64() => value.as_u64(),
@@ -3097,6 +3109,19 @@ fn execute_with_proof(
         },
         _ => unreachable!(),
     };
+    let source = match &request {
+        NativeDelegationRequest::Delegate { resume_task_id, .. }
+        | NativeDelegationRequest::AutoDelegateV2(AutoDelegateV2 { resume_task_id, .. }) => {
+            resume_task_id.as_deref()
+        }
+        _ => None,
+    };
+    bridget_transport::protocol::validate_session_resume(source).map_err(|code| {
+        ClientError::InvalidParams(format!(
+            "{code} : renseignez resume_task_id avec l’identifiant de la mission close."
+        ))
+    })?;
+    let wants_resume = source.is_some();
     // Worktree sans base_ref mais avec un commit attendu : partir de ce commit, comme
     // les graphes, au lieu de résoudre HEAD puis refuser expected_base_commit_mismatch
     // (inc-20261211-a4e51a89).
@@ -3171,6 +3196,10 @@ fn execute_with_proof(
         }
     }
     let required_feature = match &request {
+        _ if wants_resume => Some((
+            "session_resume_v1",
+            "resume_route_unavailable : chargez un maître avec session_resume_v1 avant cette demande.",
+        )),
         NativeDelegationRequest::CancelAdmission { .. } => Some((
             "admission_cancel_v1",
             "admission_cancel_master_upgrade_required",
@@ -3208,6 +3237,18 @@ fn execute_with_proof(
         let supported = match connection.exchange(&WrapperToDaemon::DaemonIdentityRequest)? {
             DaemonToWrapper::DaemonIdentityReport { features, .. } => {
                 features.iter().any(|candidate| candidate == feature)
+                    && (!wants_resume
+                        || !matches!(&request, NativeDelegationRequest::AutoDelegateV2(_))
+                        || features.iter().any(|feature| feature == "auto_delegate_v2"))
+                    && (!wants_resume
+                        || !matches!(
+                            &request,
+                            NativeDelegationRequest::Delegate {
+                                machine_id: Some(_),
+                                ..
+                            }
+                        )
+                        || features.iter().any(|feature| feature == "remote_worker_v1"))
                     && (!matches!(&request,NativeDelegationRequest::AutoDelegateV2(auto)
                             if matches!(auto.workspace,Some(WorkspaceRequest::CommitView {})))
                         || features

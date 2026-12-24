@@ -344,6 +344,7 @@ fn delegate(root: &Path, key: &str, task: &str) -> NativeDelegationRequest {
         reply_timeout: None,
         child_requests: None,
         workspace: None,
+        resume_task_id: None,
         keep_alive_secs: None,
         brief: None,
     }
@@ -948,22 +949,26 @@ fn guidance156_e2e_completed_round_requires_continue_before_new_work() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let mut steer = BridgetMessage::new(PARENT, child, "steer not supported");
-    steer.id = "g156-stream-steer".into();
-    steer.intent = Some(MessageIntent::SteerCurrent);
-    sender.send(WrapperToDaemon::SendIdempotent {
-        message: steer,
-        message_id: "g156-stream-steer".into(),
-        issued_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64,
-    });
-    let reply = sender.receive();
-    assert!(
-        matches!(reply,DaemonToWrapper::IdempotencyResult {issue:IdempotencyIssue::Rejected {ref category,..},..} if category=="steer_unavailable"),
-        "{reply:?}"
+    // Claude accepte le guidage après écho. Ce fournisseur n'a pas
+    // renvoyé la consigne, le transport doit donc refuser sans écrire.
+    send_guidance156(
+        &mut sender,
+        child,
+        "g156-stream-steer",
+        Some(MessageIntent::SteerCurrent),
+        "GUIDANCE156_SANS_ECHO",
     );
+    let ready = Instant::now() + Duration::from_secs(5);
+    while phase156(&f, "g156-stream-steer").as_deref() != Some("indeterminate") {
+        assert!(Instant::now() < ready, "refus du guidage sans écho absent");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!evidence152(&f).iter().any(|e| {
+        e["event"] == "prompt"
+            && e["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("GUIDANCE156_SANS_ECHO"))
+    }));
     send_guidance156(
         &mut sender,
         child,

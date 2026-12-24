@@ -1494,7 +1494,24 @@ fn recover_commands(inner: &mut FleetInner, desired: &DesiredFleet) -> Result<()
                 continue;
             }
         }
-        if command.remote_placement.is_some() {
+        // Une délégation native reste récupérable entre Starting et la
+        // publication de l'état désiré. Les autres lancements locaux sans
+        // entrée durable gardent la clôture conservatrice ci-dessous.
+        let native_starting = command.remote_placement.is_none()
+            && command.state == SpawnCommandState::Starting
+            && command.resolved_definition.is_some()
+            && command
+                .instance_id
+                .as_deref()
+                .map(|instance| inner.idempotency.agent_link_for_child(instance))
+                .transpose()?
+                .flatten()
+                .is_some_and(|link| {
+                    link.role == "native_delegate"
+                        && link.delegation_id.is_some()
+                        && link.state != AgentLinkState::Closed
+                });
+        if command.remote_placement.is_some() || native_starting {
             let equipier = desired.equipiers.get(&command.name);
             // Une clôture durable ou une génération postérieure interdit une résurrection.
             if equipier.is_some_and(|entry| {
@@ -1511,6 +1528,17 @@ fn recover_commands(inner: &mut FleetInner, desired: &DesiredFleet) -> Result<()
                 .spawn_order(&key)?
                 .ok_or(IdempotencyError::CorruptRecord("canon distant absent"))?;
             validate_order(&order, true)?;
+            if native_starting
+                && (!order.persistent
+                    || order.remote_placement.is_some()
+                    || order
+                        .ownership
+                        .as_ref()
+                        .is_none_or(|o| o.role != "native_delegate")
+                    || order.requested_name.as_ref() != Some(&command.name))
+            {
+                return Err(FleetError::InvalidOrder("ordre natif incohérent"));
+            }
             let instance_id = command
                 .instance_id
                 .clone()

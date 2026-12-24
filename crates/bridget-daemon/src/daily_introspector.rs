@@ -1033,6 +1033,7 @@ mod tests {
                     posture: None,
                     reply_timeout: None,
                     workspace: None,
+                    resume_task_id: None,
                     keep_alive_secs: None,
                     brief: None,
                     child_requests: None,

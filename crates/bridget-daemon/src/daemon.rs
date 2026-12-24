@@ -5235,6 +5235,22 @@ fn drain_managed_events(
                         .relaunch_requesters
                         .remove(&lease.command_id)
                         .unwrap_or_default();
+                    if kind == "resume_session_missing"
+                        && let Ok(Some(mut task)) = st.delegation_store.for_child(&lease.name)
+                        && task.child_instance.as_deref() == Some(&lease.instance_id)
+                        && task.session_resume.is_some()
+                        && !task.terminal()
+                    {
+                        task.state = "failed".into();
+                        task.session_resumed = Some(false);
+                        task.error = Some(kind.clone());
+                        if let Err(error) = st.delegation_store.save(&task) {
+                            warn!(
+                                "Échec d'enregistrement du refus de reprise pour {} : {error}",
+                                task.task_id
+                            );
+                        }
+                    }
                     let refusal = match kind.as_str() {
                         "command_missing" => SpawnRefusal::CommandMissing {
                             command: reason.clone(),
@@ -6522,7 +6538,37 @@ fn reserve_managed_recoveries(
             );
             continue;
         }
+        let native = candidate
+            .lease
+            .ownership
+            .as_ref()
+            .is_some_and(|o| o.role == "native_delegate");
         if native_children.contains(&candidate.lease.name) {
+            if native {
+                state.fleet.fail(
+                    &candidate.lease,
+                    "daemon_restarted",
+                    "reprise native refusée",
+                )?;
+            }
+            continue;
+        }
+        let current = |task: crate::delegation::Task| {
+            !task.terminal()
+                && (task.session_resume.is_none()
+                    || task.child_instance.as_ref() == Some(&candidate.lease.instance_id))
+        };
+        if native
+            && !state
+                .delegation_store
+                .for_child(&candidate.lease.name)?
+                .is_some_and(current)
+        {
+            let _ = state.fleet.fail(
+                &candidate.lease,
+                "recovery_failed",
+                "tâche native absente ou close",
+            );
             continue;
         }
         if candidate.lease.deadline_at <= now {
@@ -6714,6 +6760,14 @@ fn reserve_managed_recoveries(
                     .fleet
                     .fail(&recovery.lease, "recovery_failed", &reason);
                 continue;
+            }
+            // Le premier événement de démarrage peut précéder la
+            // réconciliation de la présence par recover_child.
+            if task.session_resume.is_some()
+                && task.child_instance.as_ref() != Some(&recovery.lease.instance_id)
+            {
+                task.child_instance = Some(recovery.lease.instance_id.clone());
+                state.delegation_store.save(&task)?;
             }
         }
         verified.push(recovery);
@@ -17287,6 +17341,7 @@ fn handle_worker_message(
                             | WorkerCapability::ProviderAccountsV1
                             | WorkerCapability::WorkspaceViewV1
                             | WorkerCapability::ExecutionStatusV1
+                            | WorkerCapability::SessionResumeV1
                             | WorkerCapability::NeutralContextV1
                             | WorkerCapability::ProgramCompatibilityV1
                             | WorkerCapability::PrivateIdentityV1
@@ -17549,15 +17604,23 @@ fn handle_worker_message(
                     && let Ok(Some(mut task)) = st.delegation_store.get(&response.command.task_id)
                     && (task.state == "starting"
                         || (task.state == "failed"
-                            && task.error.as_deref() == Some("remote_start_failed")))
+                            && (task.error.as_deref() == Some("remote_start_failed")
+                                || (task.session_resume.is_some()
+                                    && observation.exit_code.is_some()
+                                    && task.error.as_deref()
+                                        == Some("remote_start_failed:negotiation_failed")))))
                     && task.mission_issued_at.is_none()
                 {
-                    let detail = native_delegation::startup_failure_detail(
-                        failure,
-                        observation.exit_code,
-                        &task.definition.protocol,
-                    );
-                    task.error = Some(detail);
+                    task.error = Some(if task.session_resume.is_some()
+                        && failure == bridget_transport::protocol::WorkerStartupFailure::NegotiationFailed
+                        && observation.exit_code == Some(crate::wrapper::RESUME_SESSION_MISSING_EXIT)
+                    {
+                        task.state = "failed".into();
+                        task.session_resumed = Some(false);
+                        "resume_session_missing".into()
+                    } else {
+                        native_delegation::startup_failure_detail(failure,observation.exit_code,&task.definition.protocol)
+                    });
                     if st.delegation_store.save(&task).is_err() {
                         return refused(WorkerRefusal::StoreUnavailable);
                     }
@@ -17998,6 +18061,13 @@ fn remote_worker_roundtrip_with_send_deadline(
         {
             return Err(WorkerRefusal::WorkerUnavailable);
         }
+        if operation.requires_session_resume()
+            && !session
+                .capabilities
+                .contains(&WorkerCapability::SessionResumeV1)
+        {
+            return Err(WorkerRefusal::CapabilityRequired);
+        }
         if matches!(&operation, WorkerRequestOperation::PrepareDiagnosed { .. })
             && !session
                 .capabilities
@@ -18320,6 +18390,13 @@ fn remote_candidate_probe_v2(
         if !session
             .capabilities
             .contains(&WorkerCapability::CandidateProbeV2)
+        {
+            return Err(WorkerRefusal::CapabilityRequired);
+        }
+        if probe.resume
+            && !session
+                .capabilities
+                .contains(&WorkerCapability::SessionResumeV1)
         {
             return Err(WorkerRefusal::CapabilityRequired);
         }
@@ -19266,9 +19343,17 @@ fn handle_wrapper_message_with_peer(
             wrapper_dispatch::on_disk_space(fact, conn_id, state)
         }
 
-        WrapperToDaemon::JournalReady { receipt_probe } => {
-            wrapper_dispatch::on_journal_ready(receipt_probe, conn_id, state)
-        }
+        WrapperToDaemon::JournalReady {
+            receipt_probe,
+            session_saved,
+            session_resumed,
+        } => wrapper_dispatch::on_journal_ready(
+            receipt_probe,
+            session_resumed,
+            session_saved,
+            conn_id,
+            state,
+        ),
 
         WrapperToDaemon::TerminalSessionReady => {
             wrapper_dispatch::on_terminal_session_ready(conn_id, state)
@@ -20277,18 +20362,27 @@ fn temoin_commande_controle_est_recue_puis_resolue_par_le_wrapper_cible() {
             ..
         })
     ));
-    // L'ordre arrive intact, avec le nom enregistré par Bridget.
+    let frame = presence_tests::read_control(&mut target_reader);
+    let DaemonToWrapper::ControlExecutionDispatch {
+        issuer_scope,
+        command: dispatched,
+    } = frame
+    else {
+        panic!("trame inattendue {frame:?}");
+    };
+    assert_eq!(issuer_scope, "012_scope_controltestx");
+    // La remise porte le libellé de l'émetteur relu dans le registre.
     let mut expected = command.clone();
     let message = expected.message.as_mut().unwrap();
-    message.from_display_name = provider_display_name(&shared.lock().unwrap(), &message.from);
-    assert_ne!(expected, command, "le faux nom doit être remplacé");
-    assert!(matches!(
-        presence_tests::read_control(&mut target_reader),
-        DaemonToWrapper::ControlExecutionDispatch {
-            issuer_scope,
-            command: dispatched,
-        } if issuer_scope == "012_scope_controltestx" && dispatched == expected
-    ));
+    message.from_display_name = shared
+        .lock()
+        .unwrap()
+        .store
+        .agent_display_name(&message.from)
+        .unwrap();
+    assert!(message.from_display_name.is_some());
+    assert_eq!(dispatched, expected);
+    assert_ne!(dispatched, command, "le faux nom doit être remplacé");
     let report = handle_wrapper_message(
         "conn-1",
         WrapperToDaemon::ControlExecutionReported {

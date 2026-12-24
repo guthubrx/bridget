@@ -923,7 +923,7 @@ fn native154_partage_discovery_termine_et_statut_compatibles150() {
         "detail":null,"mailbox":null,"suspended":false,"resume_attempts":0,"pending_requests":[],"recent_requests":[],"substitution":null,"quota_wait":null,
         // Champs additifs postérieurs : 32ca19fc (limites de rondes explicites) et
         // 54addd7e (fiche factuelle faisant autorité, calculée par Bridget).
-        "round_limit":8,"rounds_remaining":7});
+        "round_limit":8,"rounds_remaining":7,"session_resumed":false});
     // Fiche calculée à part : la macro json! atteint sa limite de récursion sinon.
     expected["factual_summary"] = json!({"agent_type":"native-test","authority":"bridget","duration_secs":null,"effort":"high",
         "fallback":{"used":false},"git":{"report_status":"not_applicable","strategy":"shared"},
@@ -1987,7 +1987,7 @@ fn native154_conservation_retention_150_active_kept_et_rejeu_expire() {
 
 // Même harnais que workspace_git_tests : l'environnement privé appartient au
 // fils de test. Git lent dort dans son propre PID Python, sans enfant orphelin.
-// Six usages : création, rapport, délai, version, même clé et trace de fin.
+// Création, rapport, délai, version, même clé, trace de fin et rétention.
 fn isolated154(case: &str, test: &str, check: impl FnOnce(&Path)) {
     const KEY: &str = "BRIDGET_NATIVE154_ISOLATED_ROOT";
     if let Some(root) = std::env::var_os(KEY) {
@@ -2027,7 +2027,7 @@ fn isolated154(case: &str, test: &str, check: impl FnOnce(&Path)) {
         // Bien au-delà du délai Git de 20 s : la borne reste lisible sous charge.
         "timeout" => 90,
         "create" | "same-key" | "report" => 2,
-        "trace" | "old" => 0,
+        "trace" | "old" | "retention" => 0,
         _ => panic!("cas privé inconnu"),
     };
     let script = format!(
@@ -2708,4 +2708,308 @@ fn native175_conservation_expliquee_sans_mutation_ni_autorisation_de_retrait() {
         );
         assert!(Path::new(&task.cwd).is_dir());
     }
+}
+
+#[test]
+fn resume339_worktree_conserve_repris_sans_creation_et_deplacement_refuse() {
+    let fixture = fixture154("resume339");
+    let request = |key| request154(&fixture.root, key, Some(json!({"strategy":"worktree"})));
+    let mut source = task154(&fixture, &call154(&fixture, request("source339")));
+    {
+        let mut st = fixture.state.lock().unwrap();
+        st.db_path = fixture.root.parent().unwrap().join("resume339.db");
+        let lease = st.managed_spawns.remove(&source.task_id).unwrap().lease;
+        st.fleet
+            .register_connected(&lease, &lease.instance_id, unix_timestamp())
+            .unwrap();
+        st.fleet.mark_stopped(&source.child).unwrap();
+        source.state = "result_available".into();
+        source.cleanup_done = true;
+        source.result_sent = true;
+        source.result = Some("travail".into());
+        source.child_instance = Some(lease.instance_id);
+        source.workspace.as_mut().unwrap().state = crate::delegation::WorkspaceState::Kept;
+        st.delegation_store.save(&source).unwrap();
+    }
+    let dir = fixture
+        .root
+        .parent()
+        .unwrap()
+        .join("sessions")
+        .join(&source.child);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
+    let mut next = request("reprise339");
+    if let NativeDelegationRequest::Delegate { resume_task_id, .. } = &mut next {
+        *resume_task_id = Some(source.task_id.clone());
+    }
+    let original = Path::new(&source.cwd);
+    let absent = original.with_extension("absent");
+    fs::rename(original, &absent).unwrap();
+    std::os::unix::fs::symlink(&absent, original).unwrap();
+    assert_eq!(
+        delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap_err(),
+        "workspace_path_unsafe"
+    );
+    fs::remove_file(original).unwrap();
+    fs::rename(&absent, original).unwrap();
+    fs::write(original.join("modification"), "locale").unwrap();
+    let before = git154(&fixture.root, &["worktree", "list", "--porcelain"]);
+    let receipt =
+        delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap();
+    let resumed = task154(&fixture, &receipt);
+    assert_eq!(resumed.cwd, source.cwd);
+    assert_ne!(resumed.task_id, source.task_id);
+    assert_eq!(
+        resumed.workspace.unwrap().branch,
+        source.workspace.unwrap().branch
+    );
+    assert_eq!(
+        git154(&fixture.root, &["worktree", "list", "--porcelain"]),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(original.join("modification")).unwrap(),
+        "locale"
+    );
+}
+
+#[test]
+fn revision339_reconstitue_worktree_sur_branche_conservee() {
+    let fixture = fixture154("resume339");
+    let request = |key| request154(&fixture.root, key, Some(json!({"strategy":"worktree"})));
+    let mut source = task154(&fixture, &call154(&fixture, request("source339")));
+    {
+        let mut st = fixture.state.lock().unwrap();
+        st.db_path = fixture.root.parent().unwrap().join("resume339.db");
+        let lease = st.managed_spawns.remove(&source.task_id).unwrap().lease;
+        st.fleet
+            .register_connected(&lease, &lease.instance_id, unix_timestamp())
+            .unwrap();
+        st.fleet.mark_stopped(&source.child).unwrap();
+        source.state = "result_available".into();
+        source.cleanup_done = true;
+        source.result_sent = true;
+        source.result = Some("travail".into());
+        source.child_instance = Some(lease.instance_id);
+        source.workspace.as_mut().unwrap().state = crate::delegation::WorkspaceState::Kept;
+        st.delegation_store.save(&source).unwrap();
+    }
+    let dir = fixture
+        .root
+        .parent()
+        .unwrap()
+        .join("sessions")
+        .join(&source.child);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
+    let mut next = request("reprise339");
+    if let NativeDelegationRequest::Delegate { resume_task_id, .. } = &mut next {
+        *resume_task_id = Some(source.task_id.clone());
+    }
+    let original = Path::new(&source.cwd);
+    let head = git154(original, &["rev-parse", "HEAD"]);
+    fs::remove_file(original.join(".git")).unwrap();
+    assert_eq!(
+        crate::workspace_git::restore_retained(source.workspace.as_ref().unwrap()).unwrap_err(),
+        "workspace_path_unsafe"
+    );
+    fs::remove_dir_all(original).unwrap();
+    let restored =
+        crate::workspace_git::restore_retained(source.workspace.as_ref().unwrap()).unwrap();
+    assert_eq!(restored.head_commit.as_deref(), Some(head.trim()));
+    assert_eq!(git154(original, &["rev-parse", "HEAD"]), head);
+    git154(
+        &fixture.root,
+        &["worktree", "remove", original.to_str().unwrap()],
+    );
+    let branch = source.workspace.as_ref().unwrap().branch.clone();
+    git154(&fixture.root, &["branch", "-d", &branch]);
+    assert_eq!(
+        delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap_err(),
+        "resume_workspace_missing"
+    );
+    assert!(!original.exists());
+    git154(&fixture.root, &["branch", &branch, head.trim()]);
+    let receipt =
+        delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap();
+    assert_eq!(task154(&fixture, &receipt).cwd, source.cwd);
+    assert_eq!(git154(original, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn revision6_marqueur_non_inscriptible_ne_bloque_pas_la_creation() {
+    let f = fixture154("residu4");
+    let plan = crate::workspace_git::preflight(&f.root, None, Some("bridget/ab12cd34")).unwrap();
+    // Un simple chmod est réparé par create_private_dir.
+    let marker_dir = f.root.join(".git/bridget-resume");
+    fs::write(&marker_dir, "obstacle").unwrap();
+    let record =
+        crate::workspace_git::create(&plan, "ab12cd34-0000-4000-8000-000000000001").unwrap();
+    assert_eq!(record.branch, "bridget/ab12cd34");
+    assert_eq!(Path::new(&record.path), f.root.join(".worktrees/ab12cd34"));
+    assert!(Path::new(&record.path).join(".git").is_file());
+    assert_eq!(fs::read_to_string(marker_dir).unwrap(), "obstacle");
+}
+
+#[test]
+fn revision4_echec_restauration_retrait_du_seul_nouveau_dossier() {
+    let f = fixture154("echec4");
+    let record = seed_workspace154(&f).workspace.unwrap();
+    let path = Path::new(&record.path);
+    let index = Path::new(&git154(path, &["rev-parse", "--absolute-git-dir"])).join("index");
+    let bytes = fs::read(&index).unwrap();
+    fs::remove_dir_all(path).unwrap();
+    fs::write(f.root.join(".git/bridget-resume"), "obstacle").unwrap();
+    assert!(crate::workspace_git::restore_retained(&record).is_err());
+    assert!(!path.exists());
+    fs::remove_file(f.root.join(".git/bridget-resume")).unwrap();
+    // L'ancre est présente, mais la lecture de l'index échoue après création.
+    fs::write(&index, b"invalide").unwrap();
+    assert!(crate::workspace_git::restore_retained(&record).is_err());
+    assert!(!path.exists());
+    assert!(
+        fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    fs::write(index, bytes).unwrap();
+    crate::workspace_git::restore_retained(&record).unwrap();
+    assert!(path.join(".git").is_file());
+}
+
+#[test]
+fn revision5_sauvetages_distincts_et_checkout_propre() {
+    let f = fixture154("sauvegarde4");
+    let record = seed_workspace154(&f).workspace.unwrap();
+    let path = Path::new(&record.path);
+    let id = path.file_name().unwrap().to_str().unwrap();
+    let save = |text: &str| {
+        fs::write(path.join("note"), text).unwrap();
+        crate::disk_maintenance::salvage_dirty_worktree_to_git(&f.root, path, id).unwrap()
+    };
+    let first = save("premier");
+    fs::write(path.join("a.rs"), "index").unwrap();
+    git154(path, &["add", "a.rs"]);
+    fs::write(path.join("a.rs"), "fichier").unwrap();
+    fs::remove_file(path.join("sub/a.rs")).unwrap();
+    let last = save("récent");
+    let refs = git154(
+        &f.root,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/bridget-salvage/",
+        ],
+    );
+    assert!(refs.contains(&first) && refs.contains(&last));
+    git154(&f.root, &["worktree", "remove", "--force", &record.path]);
+    let restored = crate::workspace_git::restore_retained(&record).unwrap();
+    let reference = crate::workspace_git::salvage(&restored)
+        .unwrap()
+        .unwrap()
+        .reference;
+    assert_eq!(git154(&f.root, &["rev-parse", &reference]), last);
+    assert!(git154(path, &["status", "--porcelain"]).is_empty());
+    assert!(!path.join("note").exists());
+    fs::write(path.join("note"), "travail en cours").unwrap();
+    crate::workspace_git::restore_retained(&record).unwrap();
+    assert_eq!(
+        fs::read_to_string(path.join("note")).unwrap(),
+        "travail en cours"
+    );
+}
+
+#[test]
+fn revision4_branche_avancee_reference_visible_sans_ecrasement() {
+    let f = fixture154("avance4");
+    let mut task = seed_workspace154(&f);
+    let record = task.workspace.as_ref().unwrap();
+    let path = Path::new(&record.path);
+    let id = path.file_name().unwrap().to_str().unwrap();
+    let reference = format!("refs/bridget-salvage/{id}");
+    fs::write(path.join("note"), "brouillon").unwrap();
+    crate::disk_maintenance::salvage_dirty_worktree_to_git(&f.root, path, id).unwrap();
+    git154(&f.root, &["worktree", "remove", "--force", &record.path]);
+    fs::write(f.root.join("note"), "travail plus récent").unwrap();
+    git154(&f.root, &["add", "note"]);
+    git154(
+        &f.root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "suite",
+        ],
+    );
+    git154(&f.root, &["branch", "-f", &record.branch, "HEAD"]);
+    let recovered = crate::workspace_git::restore_retained(record).unwrap();
+    assert_eq!(
+        fs::read_to_string(path.join("note")).unwrap(),
+        "travail plus récent"
+    );
+    assert_eq!(
+        git154(&f.root, &["show", &format!("{reference}:note")]),
+        "brouillon"
+    );
+    task.workspace_salvage = crate::workspace_git::salvage(&recovered).unwrap();
+    task.workspace = Some(recovered);
+    let stored = serde_json::to_value(&task).unwrap();
+    assert!(stored["workspace"].get("salvage").is_none());
+    assert_eq!(stored["workspace_salvage"]["reference"], reference);
+    let view = task_view(&task, None, true);
+    assert_eq!(view["workspace"]["salvage"]["reference"], reference);
+    assert!(
+        remote_mission_message(&task)
+            .unwrap()
+            .body
+            .contains(&reference)
+    );
+}
+
+#[test]
+fn revision5_retention_commune_au_worker_et_a_la_branche() {
+    isolated154(
+        "retention",
+        "revision5_retention_commune_au_worker_et_a_la_branche",
+        |root| {
+            let config = crate::disk_maintenance::DiskMaintenanceConfig {
+                db_retention_days: 12,
+                ..Default::default()
+            };
+            config.save(&root.join("ns")).unwrap();
+            let f = fixture154("retention5");
+            let record = seed_workspace154(&f).workspace.unwrap();
+            crate::workspace_git::restore_retained(&record).unwrap();
+            let marker = fs::read_dir(f.root.join(".git/bridget-resume"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(
+                fs::read_to_string(marker).unwrap(),
+                (12 * 86400).to_string()
+            );
+
+            let sessions = root.join("worker/sessions");
+            let dir = sessions.join(Uuid::new_v4().to_string());
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("codex_provider_thread");
+            fs::write(&file, b"thread").unwrap();
+            fs::write(dir.join("native_session"), b"codex_provider_thread").unwrap();
+            for day in [11, 13] {
+                crate::native_session::collect(
+                    &sessions,
+                    unix_timestamp() + day * 86400,
+                    &HashSet::new(),
+                );
+                assert_eq!(file.exists(), day == 11);
+            }
+        },
+    )
 }

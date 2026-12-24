@@ -2,6 +2,16 @@
 
 [English](delegation-native.md) · [Français](delegation-native.fr.md)
 
+## Retrouver la conversation d’une mission close
+
+Vérifiez `features.resume_task_id` dans `bridget_capabilities`. Après l’arrêt confirmé, appelez `bridget_delegate` ou `bridget_auto_delegate` avec un nouveau `request_id`, la consigne et l’ancien `task_id` dans `resume_task_id`. Gardez le projet, le dossier et la stratégie (`shared` ou `worktree`). Un HEAD courant dans `expected_base_commit` est accepté même si le dépôt a avancé. La nouvelle mission commence à la ronde 1.
+
+Seul le propriétaire peut reprendre une conversation, une mission à la fois. Vérifiez la tâche (`resume_task_unavailable`, lecteurs neutres et vues de commit exclus), son arrêt (`resume_task_active`), la machine, le compte, le moteur et le modèle (`resume_route_unavailable`). Si le worker a redémarré entre préparation et lancement, vérifiez le reçu avant de recommencer.
+
+Consultez `session_resumed` dans le reçu et `bridget_task_status`. La valeur `null` indique une preuve en attente, `true` confirme la reprise et `false` indique son échec. En cas de `resume_session_missing`, vérifiez l’arrêt et la remise de la consigne avant de lancer vous-même une mission ordinaire avec résumé. Claude peut signaler une identité différente après le premier envoi. Bridget ne répète pas la consigne.
+
+Si le worktree manque, Bridget le recrée sur sa branche. Vérifiez le dossier partagé ou la branche en cas de `resume_workspace_missing`. Un chemin occupé ou détourné reste intact. Comparez la référence `workspace.salvage.reference` signalée dans le statut et la consigne avant de reprendre des modifications non commitées. Bridget ne les applique pas. La conservation par défaut est de 30 jours, dans la limite de 512 tâches prolongées et de l’historique disponible chez le moteur. Voir la [décision 288](decisions/288-reprise-conversation.md).
+
 ## Continuer le travail confié — version 0.8.8
 
 Une nouvelle mission admise conserve son autorité après la fin du tour de

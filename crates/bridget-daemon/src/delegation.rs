@@ -1001,6 +1001,21 @@ pub(crate) struct CommitViewRecord {
     pub intent_digest: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceSalvage {
+    pub reference: String,
+}
+
+impl WorkspaceSalvage {
+    pub fn message(&self) -> String {
+        format!(
+            "Travail non commité conservé dans {}. Comparez avec git diff HEAD {} avant de modifier ce dossier.",
+            self.reference, self.reference
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceRecord {
@@ -1152,7 +1167,21 @@ impl StartRecovery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SessionResume {
+    pub root_task_id: String,
+    pub child_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_resume: Option<SessionResume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_resumed: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_session_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_salvage: Option<WorkspaceSalvage>,
     pub task_id: String,
     #[serde(default)]
     pub root_owner_agent_id: String,
@@ -1542,6 +1571,10 @@ impl DelegationStore {
             task_id TEXT PRIMARY KEY, owner_instance TEXT NOT NULL,
             request_id TEXT NOT NULL, canonical BLOB NOT NULL, payload TEXT NOT NULL,
             UNIQUE(owner_instance, request_id));
+            CREATE UNIQUE INDEX IF NOT EXISTS native_live_conversation
+            ON native_delegations(json_extract(payload,'$.session_resume.root_task_id'))
+            WHERE json_extract(payload,'$.session_resume.root_task_id') IS NOT NULL AND
+                (coalesce(json_extract(payload,'$.cleanup_done'),0)=0 OR json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available'));
             CREATE UNIQUE INDEX IF NOT EXISTS native_delegations_mission ON native_delegations(json_extract(payload,'$.mission'));
             CREATE UNIQUE INDEX IF NOT EXISTS native_delegations_owner_request ON native_delegations(json_extract(payload,'$.owner'),request_id);
             CREATE INDEX IF NOT EXISTS native_delegations_failed_agent ON native_delegations(json_extract(payload,'$.owner'),json_extract(payload,'$.state'));
@@ -1687,6 +1720,7 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             )?;
         }
         crate::convergence_metrics::ensure_schema(&tx)?;
+        crate::advisors::ensure_schema(&tx)?;
         // Note facultative du parent sur une mission rendue ; la dernière note gagne.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS mission_quality_notes(
@@ -3175,6 +3209,14 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             }
         }
         Ok(out)
+    }
+
+    /// O(log n) via l'index unique, commun aux demandes automatiques et explicites.
+    pub fn live_conversation(&self, root: &str) -> Result<bool, String> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM native_delegations
+            WHERE json_extract(payload,'$.session_resume.root_task_id')=?1 AND
+            (coalesce(json_extract(payload,'$.cleanup_done'),0)=0 OR json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available')))",
+            [root], |row| row.get(0)).map_err(|error| error.to_string())
     }
 
     pub fn get(&self, task_id: &str) -> Result<Option<Task>, String> {

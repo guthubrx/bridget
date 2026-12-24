@@ -65,6 +65,12 @@ impl Default for DiskMaintenanceConfig {
     }
 }
 
+/// Les racines de données des workers peuvent être distinctes du namespace
+/// où la commande de maintenance enregistre la politique de l’hôte.
+pub(crate) fn conversation_retention_secs() -> i64 {
+    DiskMaintenanceConfig::load_default().retention_secs()
+}
+
 impl DiskMaintenanceConfig {
     pub fn normalized(mut self) -> Self {
         self.commit_view_retention_hours = self.commit_view_retention_hours.clamp(1, 720);
@@ -76,6 +82,10 @@ impl DiskMaintenanceConfig {
         self.db_sweep_interval_hours = self.db_sweep_interval_hours.clamp(1, 168);
         self.keep_db_backups = self.keep_db_backups.clamp(1, 10);
         self
+    }
+
+    pub(crate) fn retention_secs(&self) -> i64 {
+        i64::from(self.db_retention_days) * 86_400
     }
 
     pub fn load(namespace_root: &Path) -> Self {
@@ -410,7 +420,7 @@ pub fn run_db_maintenance(
 ) -> Result<DbMaintenanceReport, String> {
     let cfg = cfg.clone().normalized();
     let now = now_unix();
-    let cutoff = now.saturating_sub(i64::from(cfg.db_retention_days) * 86_400);
+    let cutoff = now.saturating_sub(cfg.retention_secs());
     let expired_cutoff = cutoff.min(now.saturating_sub(86_400));
 
     let db_bytes_before = fs::symlink_metadata(db_path).map(|m| m.len()).unwrap_or(0);
@@ -607,7 +617,7 @@ pub(crate) fn trim_federation_logs_default() -> usize {
 /// Sauvegarde sans perte tous les fichiers modifiés et non suivis (hors `.gitignore`) d'un
 /// worktree sale dans une référence Git dédiée `refs/bridget-salvage/<short_id>`, sans jamais
 /// modifier `HEAD` ni aucune branche `refs/heads/*`, en utilisant un index temporaire privé.
-/// Retourne le SHA du commit de sauvetage attesté dans `refs/bridget-salvage/<short_id>`.
+/// Retourne le SHA après création exclusive de la référence.
 pub(crate) fn salvage_dirty_worktree_to_git(
     toplevel: &Path,
     worktree_path: &Path,
@@ -652,9 +662,9 @@ pub(crate) fn salvage_dirty_worktree_to_git(
             .env("GIT_INDEX_FILE", &tmp_idx)
             .env("LC_ALL", "C")
             .env("GIT_AUTHOR_NAME", "Bridget Salvage")
-            .env("GIT_AUTHOR_EMAIL", "salvage@localhost")
+            .env("GIT_AUTHOR_EMAIL", "salvage@example.com")
             .env("GIT_COMMITTER_NAME", "Bridget Salvage")
-            .env("GIT_COMMITTER_EMAIL", "salvage@localhost")
+            .env("GIT_COMMITTER_EMAIL", "salvage@example.com")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -687,11 +697,15 @@ pub(crate) fn salvage_dirty_worktree_to_git(
         if commit_sha.len() != 40 || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("salvage_commit_invalid".into());
         }
-        let ref_name = format!("refs/bridget-salvage/{clean_id}");
+        let mut ref_name = format!("refs/bridget-salvage/{clean_id}");
+        if run_with_idx(&["show-ref", "--verify", "--quiet", &ref_name]).is_ok() {
+            ref_name.push_str(&format!("-{}", uuid::Uuid::new_v4().simple()));
+        }
+        // L'ancien objet vide exige une création, même en cas de course.
         let upd = Command::new("git")
             .arg("-C")
             .arg(toplevel)
-            .args(["update-ref", &ref_name, &commit_sha])
+            .args(["update-ref", "--no-deref", &ref_name, &commit_sha, ""])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -731,7 +745,7 @@ pub(crate) fn prune_expired_salvage_refs(toplevel: &Path, now: i64, retention_da
         .arg(toplevel)
         .args([
             "for-each-ref",
-            "--format=%(refname) %(committerdate:unix)",
+            "--format=%(refname) %(committerdate:unix) %(objectname)",
             "refs/bridget-salvage",
         ])
         .stdin(Stdio::null())
@@ -757,11 +771,14 @@ pub(crate) fn prune_expired_salvage_refs(toplevel: &Path, now: i64, retention_da
         let Ok(ts) = ts_str.parse::<i64>() else {
             continue;
         };
+        let Some(expected) = parts.next() else {
+            continue;
+        };
         if ts < cutoff {
             let ok = Command::new("git")
                 .arg("-C")
                 .arg(toplevel)
-                .args(["update-ref", "-d", refname])
+                .args(["update-ref", "--no-deref", "-d", refname, expected])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

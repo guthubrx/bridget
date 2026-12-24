@@ -51,6 +51,7 @@ fn delegate_request(request_id: &str, instruction: &str) -> NativeDelegationRequ
         reply_timeout: None,
         child_requests: None,
         workspace: None,
+        resume_task_id: None,
         keep_alive_secs: None,
         brief: None,
     }
@@ -107,6 +108,10 @@ pub(crate) fn task(
         result: None,
         error: None,
         result_sent: false,
+        session_resume: None,
+        remote_session_saved: false,
+        workspace_salvage: None,
+        session_resumed: None,
         cleanup_done: false,
         failure_sent: false,
         reply_timeout: None,

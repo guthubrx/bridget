@@ -215,6 +215,14 @@ fn allowed(args: &[&str]) -> bool {
         ["cat-file", "--batch-command"] => true,
         ["read-tree", "-mu", "HEAD"] => true,
         [
+            "for-each-ref",
+            "--sort=-refname",
+            "--sort=-committerdate",
+            "--count=1",
+            "--format=%(refname)",
+            pattern,
+        ] if pattern.starts_with("refs/bridget-salvage/") => true,
+        [
             "config",
             "--local",
             "--no-includes",
@@ -265,8 +273,12 @@ fn allowed(args: &[&str]) -> bool {
             origin,
             commit,
         ] => Path::new(origin).is_absolute() && sha(commit),
+        ["checkout-index", "--all"] => true,
         ["worktree", "repair", "--", path] => Path::new(path).is_absolute(),
         ["worktree", "list", "--porcelain"] | ["worktree", "list", "--porcelain", "-z"] => true,
+        ["worktree", "add", "--", path, branch] => {
+            validate_branch(branch).is_ok() && Path::new(path).is_absolute()
+        }
         ["worktree", "add", "-b", branch, "--", path, base]
         | [
             "worktree",
@@ -460,6 +472,7 @@ fn capture_with_objects(
     let timeout = timeout.min(
         if args.first() == Some(&"worktree") && args.get(1) == Some(&"add")
             || args.first() == Some(&"read-tree")
+            || args.first() == Some(&"checkout-index")
         {
             WORKTREE_ADD_TIMEOUT
         } else if args.first() == Some(&"fetch") {
@@ -1197,15 +1210,7 @@ pub(crate) fn create(
     // Deux `git worktree add` simultanés dans un même dépôt se gênent : l'un
     // lit le dossier à moitié créé de l'autre (commondir absent). Un verrou
     // par dépôt sérialise l'extraction sans bloquer les autres projets.
-    let lock = {
-        static LOCKS: std::sync::OnceLock<
-            std::sync::Mutex<
-                std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>,
-            >,
-        > = std::sync::OnceLock::new();
-        let mut locks = LOCKS.get_or_init(Default::default).lock().recover_poison();
-        std::sync::Arc::clone(locks.entry(preflight.toplevel.clone()).or_default())
-    };
+    let lock = extraction_lock(&preflight.toplevel);
     let _serialized = lock.lock().recover_poison();
     let compact = crate::workspace_failure::stage(
         bridget_transport::protocol::WorkspacePrepareStage::CompactPlan,
@@ -1322,6 +1327,11 @@ pub(crate) fn create(
             "worktree ou décalage non canonique".into(),
         ));
     }
+    if let Err(error) = protect_branch(&preflight.toplevel, &branch) {
+        log::warn!(
+            "Protection de la branche {branch} indisponible, reprise tardive incertaine : {error}"
+        );
+    }
     Ok(WorkspaceRecord {
         strategy: WorkspaceStrategy::Worktree,
         commit_view: None,
@@ -1354,21 +1364,209 @@ fn release_unused_branch(cwd: &Path, branch: &str, base: &str) -> bool {
         list.split('\0')
             .any(|field| field == format!("branch {reference}"))
     });
-    if used != Ok(false) {
+    let unprotected = branch_marker(cwd, branch).is_ok_and(|marker| {
+        matches!(fs::symlink_metadata(marker), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    });
+    if used != Ok(false) || !unprotected {
         return false;
     }
     run_git(cwd, &["update-ref", "-d", &reference, base], READ_TIMEOUT)
         .is_ok_and(|output| output.success())
 }
 
+fn extraction_lock(root: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Default::default).lock().recover_poison();
+    std::sync::Arc::clone(locks.entry(root.to_path_buf()).or_default())
+}
+
+// Conservé dans le répertoire commun même après "git worktree remove".
+// Le nom ne dépend jamais directement d'une référence fournie par le client.
+fn branch_marker(root: &Path, branch: &str) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let common =
+        root.join(run_git(root, &["rev-parse", "--git-common-dir"], READ_TIMEOUT)?.complete()?);
+    let common = common.canonicalize().map_err(|e| e.to_string())?;
+    let dir = common.join("bridget-resume");
+    if dir.is_symlink() {
+        return Err("workspace_path_unsafe".into());
+    }
+    Ok(dir.join(format!("{:x}", Sha256::digest(branch.as_bytes()))))
+}
+
+fn protect_branch(root: &Path, branch: &str) -> Result<(), String> {
+    let path = branch_marker(root, branch)?;
+    let duration = crate::disk_maintenance::conversation_retention_secs();
+    bridget_transport::fsutil::write_private_file_atomic(&path, duration.to_string().as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+/// Contrôle en lecture seule, y compris avant l'admission distante.
+pub(crate) fn inspect_retained(record: &WorkspaceRecord) -> Result<(), String> {
+    retained_report(record).map(|_| ())
+}
+
+fn retained_report(record: &WorkspaceRecord) -> Result<Option<WorkspaceRecord>, String> {
+    let root = Path::new(&record.toplevel);
+    let path = Path::new(&record.path);
+    let conflict = "workspace_path_unsafe";
+    let dir = path.parent().ok_or(conflict)?;
+    let parent = dir.parent().ok_or(conflict)?;
+    validate_branch(&record.branch)?;
+    if record.commit_view.is_some()
+        || !matches!(record.strategy, WorkspaceStrategy::Worktree)
+        || !root.is_absolute()
+        || !parent.starts_with(root)
+        || dir != parent.join(".worktrees")
+        || parent.canonicalize().ok().as_deref() != Some(parent)
+        || dir.is_symlink()
+        || path.is_symlink()
+        || !path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        || executable_configuration(root)?
+        || Path::new(&run_git(parent, &["rev-parse", "--show-toplevel"], READ_TIMEOUT)?.complete()?)
+            != root
+    {
+        return Err(conflict.into());
+    }
+    let reference = format!("refs/heads/{}", record.branch);
+    let found = run_git(
+        root,
+        &["show-ref", "--verify", "--quiet", &reference],
+        READ_TIMEOUT,
+    )?;
+    if found.code == Some(1) {
+        return Err("resume_workspace_missing".into());
+    }
+    found.complete().map_err(|_| conflict)?;
+    if !path.try_exists().map_err(|_| conflict)? {
+        return Ok(None);
+    }
+    // Une restauration interrompue peut avoir laissé un dossier sans
+    // fichier de liaison. Le registre parent à lui seul ne suffit plus.
+    if !fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file()) {
+        return Err(conflict.into());
+    }
+    let report = report(record).map_err(|_| conflict)?;
+    if report.head_on_branch != Some(true) {
+        return Err(conflict.into());
+    }
+    Ok(Some(report))
+}
+
+// Uniquement une indication pour le propriétaire. Aucun objet n’est appliqué.
+pub(crate) fn salvage(
+    record: &WorkspaceRecord,
+) -> Result<Option<crate::delegation::WorkspaceSalvage>, String> {
+    let id = Path::new(&record.path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("workspace_path_unsafe")?;
+    let pattern = format!("refs/bridget-salvage/{id}*");
+    let args = [
+        "for-each-ref",
+        "--sort=-refname",
+        "--sort=-committerdate",
+        "--count=1",
+        "--format=%(refname)",
+        &pattern,
+    ];
+    let reference = run_git(Path::new(&record.toplevel), &args, READ_TIMEOUT)?.complete()?;
+    Ok(
+        valid_reference(&reference, id)
+            .then_some(crate::delegation::WorkspaceSalvage { reference }),
+    )
+}
+
+pub(crate) fn valid_reference(reference: &str, id: &str) -> bool {
+    let base = format!("refs/bridget-salvage/{id}");
+    id.len() == 8
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && (reference == base
+            || reference
+                .strip_prefix(&format!("{base}-"))
+                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// Aucune création de branche ni réinitialisation. Si seul le dossier
+/// manque, conserver le registre Git et son index, même après un incident.
+pub(crate) fn restore_retained(record: &WorkspaceRecord) -> Result<WorkspaceRecord, String> {
+    let root = Path::new(&record.toplevel);
+    let path = Path::new(&record.path);
+    let conflict = "workspace_path_unsafe";
+    let lock = extraction_lock(root);
+    let _guard = lock.lock().recover_poison();
+    let existing = retained_report(record)?;
+    protect_branch(root, &record.branch)?;
+    if let Some(report) = existing {
+        return Ok(report);
+    }
+    if let Ok((admin, _)) = registered_anchor(record, path.to_owned()) {
+        // Le checkout a disparu, mais le registre et l'index appartiennent
+        // toujours à cette branche. Ne jamais forcer ni écraser l'index.
+        use std::os::unix::fs::DirBuilderExt;
+        if !matches!(fs::symlink_metadata(admin.join("locked")),Err(e) if e.kind()==io::ErrorKind::NotFound)
+        {
+            return Err(conflict.into());
+        }
+        let parent = path.parent().ok_or(conflict)?;
+        fs::create_dir_all(parent).map_err(|_| conflict)?;
+        let staging = parent.join(format!(".restore-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .map_err(|_| conflict)?;
+        let extract = || -> Result<(), String> {
+            if report_at(record, &admin, &staging)?.head_on_branch != Some(true) {
+                return Err(conflict.into());
+            }
+            capture(
+                &staging,
+                &["checkout-index", "--all"],
+                WORKTREE_ADD_TIMEOUT,
+                Some((&admin, &staging)),
+            )?
+            .complete()?;
+            let gitfile = staging.join(".git");
+            use std::io::Write;
+            let mut file = fs::File::create_new(gitfile).map_err(|_| conflict)?;
+            writeln!(file, "gitdir: {}", admin.display()).map_err(|_| conflict)?;
+            fs::rename(&staging, path).map_err(|_| conflict.into())
+        };
+        if extract().is_err() {
+            let _ = fs::remove_dir_all(staging);
+            return Err(conflict.into());
+        }
+    } else {
+        run_git(
+            root,
+            &["worktree", "add", "--", &record.path, &record.branch],
+            WORKTREE_ADD_TIMEOUT,
+        )?
+        .complete()
+        .map_err(|_| conflict)?;
+    }
+    retained_report(record)?.ok_or_else(|| conflict.into())
+}
+
 // O(a+w), a ancêtres du parent, w entrées du registre (sortie/fichiers bornés).
 // Le parent est la source de confiance. On ne lit JAMAIS path/.git enfant.
 fn report_anchor(workspace: &WorkspaceRecord) -> Result<(PathBuf, PathBuf), String> {
-    use std::os::unix::fs::OpenOptionsExt;
     let path = PathBuf::from(&workspace.path);
     if path.canonicalize().ok().as_ref() != Some(&path) {
         return Err("worktree absent ou chemin remplacé".into());
     }
+    registered_anchor(workspace, path)
+}
+fn registered_anchor(
+    workspace: &WorkspaceRecord,
+    path: PathBuf,
+) -> Result<(PathBuf, PathBuf), String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let parent = PathBuf::from(&workspace.toplevel);
     if path == parent || !path.starts_with(&parent) {
         return Err("ancre du parent hors de la structure attendue".into());

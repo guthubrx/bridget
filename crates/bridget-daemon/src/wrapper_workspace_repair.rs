@@ -225,6 +225,12 @@ pub(super) fn apply(
             instance,
             socket,
             Some((&prepared.child_policy, &capability.thread_id)),
+            &context
+                .store_root
+                .parent()
+                .ok_or("remote_result_context_invalid")?
+                .join("sessions"),
+            None,
             None,
         ) {
             Ok(new) => new,

@@ -14,7 +14,7 @@ Le conseiller garde son identité d'agent. Il n'est jamais assimilé à l'utilis
 
 La portée « projet » vise le projet de l'agent au moment de la nomination. Le conseiller et l'agent visé doivent y travailler. Un projet inconnu, différent ou contradictoire ne donne aucun droit. Un conseiller qui change de dossier n'emporte pas son rôle.
 
-Le rôle suit l'identifiant permanent de l'agent, donc aussi ses redémarrages. Bridget ne donne jamais cet identifiant à un autre agent.
+Le rôle suit l'identifiant permanent de l'agent, donc aussi ses redémarrages. Bridget ne donne jamais cet identifiant à un autre agent. Quand un agent endormi reprend sa conversation, il reçoit un nouvel identifiant : le rôle y est déplacé, sans rester sur l'ancien (voir la décision 288).
 
 Seul Bridget écrit « l'utilisateur » ou « conseiller de l'utilisateur » dans un nom affiché. Un agent qui choisit ce nom est montré par son identifiant.
 

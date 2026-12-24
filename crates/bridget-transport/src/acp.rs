@@ -113,6 +113,7 @@ pub struct AcpOptions {
 /// mode, modèle et niveau de réflexion), rétrocompatibles via `Default`.
 #[derive(Debug, Clone, Default)]
 pub struct AcpSessionConfig {
+    pub resume_session_id: Option<String>,
     pub client_info: Option<(String, String)>,
     pub auth_method_id: Option<String>,
     pub session_mode: Option<String>,
@@ -284,6 +285,7 @@ struct TurnWorker {
 }
 
 pub struct AcpTransport {
+    load_session: bool,
     connection_id: String,
     alive: Arc<AtomicBool>,
     shutdown_started: Arc<AtomicBool>,
@@ -486,6 +488,7 @@ impl AcpTransport {
         let active_session = Arc::new(Mutex::new(None));
         let child = Arc::new(Mutex::new(child));
         let reader_handle = spawn_reader(
+            context.session_config.resume_session_id.is_some(),
             stdout,
             writer.clone(),
             waiters.clone(),
@@ -502,7 +505,12 @@ impl AcpTransport {
             test_observer.clone(),
         );
 
-        let setup = (|| -> Result<String, TransportError> {
+        let setup = (|| -> Result<(String, bool), TransportError> {
+            // Un adaptateur qui ne lit plus son entrée ne doit pas bloquer
+            // la négociation sur un grand inventaire MCP.
+            if crate::managed_session::StartupBudget::active() {
+                startup_pipe(&writer, true)?;
+            }
             let (client_name, client_version) = match &context.session_config.client_info {
                 Some((name, version)) => (name.as_str(), version.as_str()),
                 None => ("bridget", env!("CARGO_PKG_VERSION")),
@@ -528,26 +536,43 @@ impl AcpTransport {
                     json!({ "methodId": method_id }),
                 )?;
             }
-            let session = request(
-                &writer,
-                &waiters,
-                &next_id,
-                "session/new",
-                json!({
-                    "cwd": std::env::current_dir().map_err(|err| TransportError::Io(err.to_string()))?,
-                    "mcpServers": context.mcp_servers
-                }),
-            )
-            .map_err(classify_session_open_error)?;
-            let session_id = session
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    TransportError::DeliveryFailed(
-                        "session/new ne retourne pas sessionId".to_string(),
-                    )
-                })?
-                .to_string();
+            let load_session =
+                initialize.pointer("/agentCapabilities/loadSession") == Some(&Value::Bool(true));
+            let requested = context.session_config.resume_session_id.as_deref();
+            let mut params = json!({
+                "cwd": std::env::current_dir().map_err(|err| TransportError::Io(err.to_string()))?,
+                "mcpServers": context.mcp_servers
+            });
+            let method = if let Some(id) = requested {
+                if !load_session || id.trim().is_empty() {
+                    return Err(TransportError::DeliveryFailed(
+                        "resume_session_missing".into(),
+                    ));
+                }
+                params["sessionId"] = json!(id);
+                "session/load"
+            } else {
+                "session/new"
+            };
+            let session = request(&writer, &waiters, &next_id, method, params)
+                .map_err(|error| classify_session_open_error(error, requested.is_some()))?;
+            // La réponse de load peut être vide. Toute identité retournée
+            // doit correspondre à la requête acquittée.
+            let session_id = match (requested, session.get("sessionId")) {
+                (Some(id), None) if session.is_object() => id.to_owned(),
+                (Some(id), Some(actual)) if actual.as_str() == Some(id) => id.to_owned(),
+                (Some(_), _) => {
+                    return Err(TransportError::DeliveryFailed(
+                        "resume_session_missing".into(),
+                    ));
+                }
+                (None, Some(Value::String(id))) => id.clone(),
+                _ => {
+                    return Err(TransportError::DeliveryFailed(
+                        "session/new ne retourne pas sessionId".into(),
+                    ));
+                }
+            };
             if let Some(requested_mode) = context.session_config.session_mode.as_deref() {
                 let available_modes: Vec<&str> = session
                     .pointer("/modes/availableModes")
@@ -642,9 +667,13 @@ impl AcpTransport {
                     }),
                 );
             }
-            Ok(session_id)
+            if crate::managed_session::StartupBudget::active() {
+                startup_pipe(&writer, false)?;
+            }
+            crate::managed_session::StartupBudget::check()?;
+            Ok((session_id, load_session))
         })();
-        let session_id = match setup {
+        let (session_id, load_session) = match setup {
             Ok(session_id) => session_id,
             Err(error) => {
                 writer.lock().recover_poison().take();
@@ -684,6 +713,7 @@ impl AcpTransport {
             test_observer,
         });
         Ok(Self {
+            load_session,
             connection_id: format!("acp-{pid}"),
             alive,
             provider_observation: options.provider_observation,
@@ -901,6 +931,10 @@ impl ManagedSession for AcpTransport {
             mode: PresenceMode::Acp,
             location: None,
         }
+    }
+
+    fn durable_session_id(&self) -> Option<String> {
+        self.load_session.then(|| self.session_id.clone())
     }
 
     fn provider_identity(&self) -> Option<ManagedProviderIdentity> {
@@ -1574,6 +1608,7 @@ fn record_denied_permission(denied: &Arc<Mutex<Vec<String>>>, payload: &Value) {
 #[allow(clippy::too_many_arguments)]
 // 15 paramètres : regroupement différé (programme 260, lot 9).
 fn spawn_reader(
+    loading: bool,
     stdout: ChildStdout,
     writer: Writer,
     waiters: Waiters,
@@ -1649,6 +1684,11 @@ fn spawn_reader(
             match value.get("method").and_then(Value::as_str) {
                 Some("session/update") => {
                     let session_id = active_session.lock().recover_poison().clone();
+                    // session/load rejoue l'historique avant sa réponse. Ces
+                    // fragments ne sont ni un nouveau tour ni une réponse.
+                    if loading && session_id.is_none() {
+                        continue;
+                    }
                     if let (Some(observer), Some(text)) =
                         (&test_observer, update_text(&value, session_id.as_deref()))
                     {
@@ -2133,18 +2173,36 @@ fn force_stop_transport(
     completions.lock().recover_poison().clear();
 }
 
-fn classify_session_open_error(error: TransportError) -> TransportError {
+fn classify_session_open_error(error: TransportError, resume: bool) -> TransportError {
     if let TransportError::DeliveryFailed(raw) = &error
         && let Ok(response) = serde_json::from_str::<Value>(raw)
-        && response["code"].as_i64() == Some(-32600)
-        && response["message"].as_str().is_some_and(|message| {
-            message.starts_with("Invalid request: Workspace Trust Required:")
-                || message.starts_with("Workspace Trust Required:")
-        })
+        && let Some(message) = response["message"].as_str()
     {
-        return TransportError::DeliveryFailed(WORKSPACE_TRUST_REQUIRED.into());
+        if response["code"].as_i64() == Some(-32600)
+            && (message.starts_with("Invalid request: Workspace Trust Required:")
+                || message.starts_with("Workspace Trust Required:"))
+        {
+            return TransportError::DeliveryFailed(WORKSPACE_TRUST_REQUIRED.into());
+        }
+        if resume {
+            let message = message.to_ascii_lowercase();
+            if message.starts_with("unknown session")
+                || message.starts_with("session not found")
+                || message.starts_with("session ") && message.contains(" does not exist")
+            {
+                return TransportError::DeliveryFailed("resume_session_missing".into());
+            }
+        }
     }
     error
+}
+
+fn startup_pipe(writer: &Writer, nonblocking: bool) -> Result<(), TransportError> {
+    use std::os::fd::AsRawFd;
+    let writer = writer.lock().recover_poison();
+    let pipe = writer.as_ref().ok_or(TransportError::AgentDead)?;
+    crate::posix::set_nonblocking(pipe.as_raw_fd(), nonblocking)
+        .map_err(|error| TransportError::Io(error.to_string()))
 }
 
 fn request(
@@ -2154,6 +2212,7 @@ fn request(
     method: &str,
     params: Value,
 ) -> Result<Value, TransportError> {
+    crate::managed_session::StartupBudget::check()?;
     let id = next_id.fetch_add(1, Ordering::SeqCst);
     let (sender, receiver) = mpsc::channel();
     let key = id.to_string();
@@ -2165,8 +2224,7 @@ fn request(
         waiters.lock().recover_poison().remove(&key);
         return Err(error);
     }
-    let result = receiver
-        .recv_timeout(REQUEST_TIMEOUT)
+    let result = crate::managed_session::StartupBudget::recv(&receiver, REQUEST_TIMEOUT)
         .map_err(|_| TransportError::DeliveryFailed(format!("timeout ACP pour {method}")));
     if result.is_err() {
         waiters.lock().recover_poison().remove(&key);

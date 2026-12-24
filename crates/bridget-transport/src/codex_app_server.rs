@@ -762,6 +762,7 @@ impl CodexAppServerTransport {
                     }),
                 )?;
             }
+            crate::managed_session::StartupBudget::check()?;
             Ok(thread_id)
         })();
         let thread_id = match setup {
@@ -3440,7 +3441,7 @@ fn thread_bootstrap_request(
         }
         CodexThreadBootstrap::Resume { thread_id } => {
             let mut params = json!({ "threadId": thread_id });
-            if interactive {
+            if interactive || crate::managed_session::StartupBudget::active() {
                 // Le contrôleur ne consomme aucun ancien tour. Codex garde
                 // l'historique et la TUI le lit par son propre client natif.
                 // Une reprise réelle peut sinon répondre avec > 79 Mo.
@@ -3475,6 +3476,7 @@ fn request_with_timeout(
     params: Value,
     timeout: Duration,
 ) -> Result<ServerResponse, TransportError> {
+    crate::managed_session::StartupBudget::check()?;
     let id = next_id.fetch_add(1, Ordering::SeqCst);
     let (sender, receiver) = mpsc::channel();
     waiters.lock().recover_poison().insert(id, sender);
@@ -3485,7 +3487,7 @@ fn request_with_timeout(
         waiters.lock().recover_poison().remove(&id);
         return Err(error);
     }
-    let result = receiver.recv_timeout(timeout);
+    let result = crate::managed_session::StartupBudget::recv(&receiver, timeout);
     // Un fournisseur muet ne doit pas accumuler un waiter à chaque contrôle.
     // La réponse tardive reste ignorée, jamais réattribuée au contrôle suivant.
     if result.is_err() {
@@ -5090,6 +5092,14 @@ fn codex_turn_terminal(value: &Value, status: &str) -> ManagedTerminal {
 
 fn provider_error_reason(error: &Value) -> String {
     let code = error.get("code").and_then(Value::as_i64);
+    if code == Some(-32600)
+        && error["message"].as_str().is_some_and(|message| {
+            message.starts_with("no rollout found for thread id ")
+                || message.starts_with("thread not found:")
+        })
+    {
+        return "codex_thread_not_found (-32600)".into();
+    }
     if code == Some(-32001) {
         return CODEX_SATURATED_REASON.to_string();
     }

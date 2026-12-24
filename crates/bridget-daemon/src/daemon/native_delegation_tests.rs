@@ -1137,7 +1137,10 @@ fn routing168_update(state: &Arc<Mutex<DaemonState>>, change: impl FnOnce(&mut V
     let path = st.registry.source().to_owned();
     let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     change(&mut value);
-    std::fs::write(&path, value.to_string()).unwrap();
+    // Une révision de même longueur peut garder le même mtime au cours
+    // d'un tick du système de fichiers. Publier un nouvel inode comme en production.
+    bridget_transport::fsutil::write_private_file_atomic(&path, value.to_string().as_bytes())
+        .unwrap();
     st.registry = AgentRegistry::load_from_path(path).unwrap();
 }
 
@@ -1205,6 +1208,15 @@ pub(super) fn routing168_plan(
 
 #[test]
 fn spec221_c14_two_eligible_exclude_denied_before_frozen_decision() {
+    check_remote_probe(false);
+}
+
+#[test]
+fn revision6_reprise_sans_modele_garde_le_modele_impose() {
+    check_remote_probe(true);
+}
+
+fn check_remote_probe(resume: bool) {
     use bridget_transport::protocol::*;
     let (state, config, rx, _reader, mut request, root) = routing168_fixture(3);
     {
@@ -1254,7 +1266,14 @@ fn spec221_c14_two_eligible_exclude_denied_before_frozen_decision() {
                         build: "fixture171".into(),
                         capability: ClientCapability::RemoteWorkerV1
                     },
-                    capabilities: vec![WorkerCapability::CandidateProbeV2]
+                    capabilities: if resume {
+                        vec![
+                            WorkerCapability::CandidateProbeV2,
+                            WorkerCapability::SessionResumeV1,
+                        ]
+                    } else {
+                        vec![WorkerCapability::CandidateProbeV2]
+                    }
                 }
             }
         ),
@@ -1268,6 +1287,22 @@ fn spec221_c14_two_eligible_exclude_denied_before_frozen_decision() {
             panic!("sonde attendue")
         };
         assert_eq!(probe.candidates.len(), 3);
+        assert_eq!(probe.resume, resume);
+        if !resume {
+            let mut retry = probe.clone();
+            retry.resume = true;
+            retry.correlation_id = uuid::Uuid::new_v4().to_string();
+            retry.connection_epoch.clear();
+            assert_eq!(
+                remote_candidate_probe_v2(
+                    &responder_state,
+                    retry,
+                    Instant::now() + Duration::from_millis(100)
+                )
+                .unwrap_err(),
+                WorkerRefusal::CapabilityRequired
+            );
+        }
         let now = unix_timestamp();
         let verdicts = probe
             .candidates
@@ -1317,6 +1352,15 @@ fn spec221_c14_two_eligible_exclude_denied_before_frozen_decision() {
             .is_none()
         );
     });
+    if resume {
+        request.resume_task_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(request.model.is_none());
+        state
+            .lock()
+            .unwrap()
+            .provider_limits
+            .record_model_not_accepted("cartae", "native-test", "m000", unix_timestamp());
+    }
     let canonical =
         serde_json::to_vec(&NativeDelegationRequest::AutoDelegateV2(request.clone())).unwrap();
     let mut plan = routing168_plan(&state, &request);
@@ -15861,6 +15905,7 @@ pub(super) fn request(key: &str) -> NativeDelegationRequest {
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         posture: Some(SpawnPosture::Discovery),
         reply_timeout: None,
+        resume_task_id: None,
         keep_alive_secs: None,
         brief: None,
         child_requests: None,
@@ -20912,6 +20957,7 @@ fn native148_glm_catalogue_uses_native_registry_and_discovery_permissions() {
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         posture: Some(SpawnPosture::Discovery),
         reply_timeout: None,
+        resume_task_id: None,
         keep_alive_secs: None,
         brief: None,
         child_requests: None,
@@ -32003,7 +32049,10 @@ fn desktop_client(
     st.native_permission_facts.clear();
     // La préparation commune donne un droit à cette instance ; un vrai client neuf n'en a pas.
     st.delegation_store.forget_grants();
-    let root = st.socket_path.parent().unwrap().to_path_buf();
+    // Le nom de la preuve est fixe. Isoler la socket par essai pour
+    // ne jamais réutiliser celle d'un autre client dans TMPDIR.
+    let root = st.fixture_root.as_ref().unwrap().0.clone();
+    st.socket_path = root.join("bridget.sock");
     (host, root)
 }
 
@@ -32646,6 +32695,46 @@ fn stopped_task_preserved_journal_readable_by_owner_only() {
     assert_eq!(bad["status"], "refused", "{bad}");
     assert_eq!(bad["code"], "invalid_request", "{bad}");
 
+    cleanup(&config);
+}
+
+#[test]
+fn resume339_auto_retrouve_le_compte_et_le_modele_du_recu() {
+    let (state, config, _rx, _reader, mut request, root) = routing168_fixture(3);
+    request.model = Some("m002".into());
+    let admit =
+        |req: &AutoDelegateV2| admit_auto_routing("conn-1", req, None, None, None, None, &state);
+    let first = admit(&request).unwrap();
+    let source = first["task_id"].as_str().unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.db_path = root.join("resume339.db");
+        let mut task = st.delegation_store.get(source).unwrap().unwrap();
+        task.state = "result_available".into();
+        task.child_instance = Some(Uuid::new_v4().to_string());
+        task.cleanup_done = true;
+        task.result = Some("terminé".into());
+        task.result_sent = true;
+        st.delegation_store.save(&task).unwrap();
+        let dir = root.join("sessions").join(&task.child);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
+    }
+    request.resume_task_id = Some(source.into());
+    request.request_id = "nouvelle339".into();
+    request.model = None;
+    let mut wrong = request.clone();
+    wrong.connection_id = Some("autre".into());
+    assert_eq!(admit(&wrong).unwrap_err(), "resume_route_unavailable");
+    let next = admit(&request).unwrap();
+    assert_ne!(next["task_id"], source);
+    assert!(next["session_resumed"].is_null());
+    let receipt = routing168_receipt(&state, &request);
+    let metadata: Value = serde_json::from_slice(&receipt.metadata).unwrap();
+    assert_eq!(metadata["decision"]["model"], "m002");
+    assert_eq!(metadata["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(admit(&request).unwrap(), next);
+    drop(state);
     cleanup(&config);
 }
 

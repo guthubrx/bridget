@@ -46,6 +46,7 @@ fn spec297_published_auto_fields_reach_transport() {
     let properties = schema["properties"].as_object().unwrap();
     let mut args = json!({
         "request_id":"same297", "task":"lecture", "cwd":"/source",
+        "resume_task_id":uuid::Uuid::new_v4().to_string(),
         "quota_fallback_authorized":false, "resume_on_limit":true, "machine_id":"fixture", "project_id":"fixture",
         "engine":"codex", "connection_id":"fixture", "model":"fixture", "effort":"medium",
         "workload":"general", "expected_base_commit":"a".repeat(40), "posture":"discovery", "context":"neutral",
@@ -1320,6 +1321,7 @@ fn native160_optin_sans_champ_octets_identiques() {
             "reply_timeout",
             "request_id",
             "resume_on_limit",
+            "resume_task_id",
             "task",
             "workspace"
         ]
@@ -2016,5 +2018,46 @@ fn neutral_context_is_documented_and_closed() {
                 Err(ClientError::InvalidParams(message)) if message.contains("neutral")
             ));
         }
+    }
+}
+
+#[test]
+fn resume339_champs_mcp_et_refus_locaux_sans_echo() {
+    let catalogue = tools(&json!({}));
+    let identity = ResolvedIdentity {
+        name: "parent".into(),
+        instance_id: "instance".into(),
+        delegated_origin: None,
+    };
+    for tool in ["bridget_delegate", "bridget_auto_delegate"] {
+        let schema =
+            &catalogue.iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"];
+        assert_eq!(schema["resume_task_id"]["format"], "uuid");
+        let mut args = json!({"request_id":"reprise339","task":"consigne","cwd":"/source","resume_task_id":"invalide"});
+        if tool == "bridget_delegate" {
+            args["agent_type"] = json!("fixture");
+            args["model"] = json!("modele");
+        }
+        let call = |args: &Value| {
+            execute_with_proof(
+                &identity,
+                tool,
+                args,
+                Path::new("/missing/never-connected339.sock"),
+                None,
+            )
+        };
+        let Err(ClientError::InvalidParams(msg)) = call(&args) else {
+            panic!("refus attendu")
+        };
+        assert!(msg.contains("resume_task_id"));
+        args["resume_task_id"] = json!(uuid::Uuid::new_v4().to_string());
+        assert!(matches!(
+            call(&args),
+            Err(ClientError::Technical {
+                code: "daemon_unreachable",
+                ..
+            })
+        ));
     }
 }

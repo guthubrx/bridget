@@ -457,6 +457,24 @@ impl WorkerReadView<'_> {
         }
         Ok(())
     }
+    pub(super) fn check_resume_session(
+        &self,
+        request: &WorkerPrepare,
+        protocol: &str,
+    ) -> Result<(), WorkerRefusal> {
+        if let Some(resume) = &request.resume
+            && crate::native_session::load(
+                &self.config.state_root.join("sessions"),
+                &resume.child_id,
+                protocol,
+            )
+            .is_none()
+        {
+            return Err(WorkerRefusal::ResumeSessionMissing);
+        }
+        Ok(())
+    }
+
     pub(super) fn remap_prepared_worktree(
         &self,
         mapping: &mut ProjectMapping,
@@ -529,6 +547,9 @@ impl WorkerReadView<'_> {
         view_report: Option<&crate::delegation::WorkspaceRecord>,
     ) -> Result<AgentRegistry, WorkerRefusal> {
         *workspace_report = None;
+        if before_release {
+            self.check_resume_session(&prepared.request, &prepared.prepared.definition.protocol)?;
+        }
         let mut operation = if before_release {
             crate::native_permissions::PermissionReadOperation::default()
         } else {
@@ -571,11 +592,11 @@ impl WorkerReadView<'_> {
             )
             .map_err(refuse)?
             .ok_or(WorkerRefusal::UnknownExecution)?;
-            let expected_digest = if receipt.fenced_previous.is_some() {
-                fenced_prepare_digest(&prepared.command, &prepared.request)
-            } else {
-                json_digest(&(&prepared.command, &prepared.request))
-            }
+            let expected_digest = workspace_digest(
+                &prepared.command,
+                &prepared.request,
+                receipt.fenced_previous.is_some(),
+            )
             .map_err(refuse)?;
             if receipt.worker != *self.identity
                 || receipt.command != prepared.command
@@ -716,8 +737,15 @@ impl WorkerReadView<'_> {
                 && if is_view {
                     report.dirty != Some(false)
                 } else {
-                    report.head_commit.as_ref() != Some(&record.base_commit)
-                        || report.head_on_branch != Some(true)
+                    let head = if prepared.request.resume.is_some() {
+                        record
+                            .head_commit
+                            .as_ref()
+                            .ok_or(WorkerRefusal::ResumeWorkspaceMissing)?
+                    } else {
+                        &record.base_commit
+                    };
+                    report.head_commit.as_ref() != Some(head) || report.head_on_branch != Some(true)
                 }
             {
                 return Err(WorkerRefusal::PlacementMismatch);
@@ -740,6 +768,7 @@ impl WorkerReadView<'_> {
                 cwd = self.remap_prepared_worktree(&mut mapping, &cwd, record)?;
             }
         } else if before_release
+            && prepared.request.resume.is_none()
             && let Some(base) = prepared.prepared.placement.base_commit.as_deref()
         {
             let observed = crate::workspace_git::run_git(
@@ -1768,6 +1797,7 @@ impl ProbeReadContext {
         mapping_revision: u64,
     ) -> WorkerPrepare {
         WorkerPrepare {
+            resume: None,
             service_tier: None,
             machine_id: self.identity.machine_id.clone(),
             project_id: candidate.project_id.clone(),
@@ -1804,6 +1834,7 @@ impl ProbeReadContext {
         operation: &mut crate::native_permissions::PermissionReadOperation,
         diagnostics: Option<(&ProbePermissionDiagnostics<'_>, &str)>,
         mut phases: Option<&mut CandidatePhases>,
+        resume: bool,
     ) -> CandidateProbeVerdict {
         let started = Instant::now();
         let mapping_revision =
@@ -1845,8 +1876,9 @@ impl ProbeReadContext {
                 .read_view()
                 .mapping_paths_and_git(&request, mapping, workload)
                 .map_err(|_| CandidateProbeRefusal::MappingUnavailable)?;
-            if let Err((reason, closed_code)) =
-                self.probe_workspace_preconditions_with_code(&request, &mapping, &cwd)
+            if !resume
+                && let Err((reason, closed_code)) =
+                    self.probe_workspace_preconditions_with_code(&request, &mapping, &cwd)
             {
                 if let Some(code) = closed_code {
                     eprintln!(
@@ -1876,6 +1908,7 @@ impl ProbeReadContext {
                 &request.relative_cwd,
                 &request.workspace,
                 &request.base_commit,
+                resume,
                 workload,
             )) {
                 Ok(key) => key,
@@ -2023,6 +2056,7 @@ impl ProbeReadContext {
                             &mut operation,
                             None,
                             None,
+                            false,
                         ),
                         Err(_) => CandidateProbeVerdict::Ineligible {
                             candidate_id: candidate.candidate_id.clone(),
@@ -2207,6 +2241,7 @@ impl ProbeReadContext {
                     &mut operation,
                     Some((&diagnostics, candidate.candidate_id.as_str())),
                     Some(&mut phases),
+                    probe.resume,
                 ) {
                     CandidateProbeVerdict::Eligible {
                         mapping_revision,

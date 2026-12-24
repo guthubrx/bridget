@@ -17356,6 +17356,7 @@ fn spec240_late_prepare_expiry_preserves_worker_without_creating_a_task() {
         bridget_transport::protocol::validate_permissions(&parent, true)
             .expect("preuve complète de la fixture, sans contourner le validateur réel");
         let prepare = WorkerPrepare {
+            resume: None,
             machine_id: "cartae".into(),
             project_id: "project".into(),
             provisioning_revision: 1,
@@ -17375,6 +17376,22 @@ fn spec240_late_prepare_expiry_preserves_worker_without_creating_a_task() {
             parent,
             workspace: None,
         };
+        let mut resume = prepare.clone();
+        resume.resume = Some(WorkerSessionResume {
+            child_id: uuid::Uuid::new_v4().to_string(),
+            execution_cwd: "/remote".into(),
+            worktree: None,
+        });
+        let result = remote_worker_roundtrip(
+            &shared,
+            &worker,
+            &command,
+            WorkerRequestOperation::PrepareDiagnosed {
+                prepare: Box::new(WorkerRequestOperation::Prepare { prepare: resume }),
+            },
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert_eq!(result.unwrap_err(), WorkerRefusal::CapabilityRequired);
         let operation = WorkerRequestOperation::PrepareDiagnosed {
             prepare: Box::new(WorkerRequestOperation::Prepare { prepare }),
         };
@@ -19021,6 +19038,8 @@ fn journal_ready_atteste_le_gate_attach_apres_register() {
         handle_wrapper_message(
             "conn-1",
             WrapperToDaemon::JournalReady {
+                session_saved: false,
+                session_resumed: None,
                 receipt_probe: false
             },
             &shared
@@ -19547,6 +19566,8 @@ fn inscription_claude_geree_expose_acp_domaine_et_accepte_attach() {
         handle_wrapper_message(
             "89000000-0000-4000-8000-000000000112",
             WrapperToDaemon::JournalReady {
+                session_saved: false,
+                session_resumed: None,
                 receipt_probe: false
             },
             &shared,
@@ -24350,7 +24371,7 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
     std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
     std::fs::write(
             &adapter,
-            "#!/bin/sh\nread initialize\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread session\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"fixture-session\"}}'\nwhile read line; do :; done\n",
+            "#!/bin/sh\necho $$ > \"$0.pid\"\nread initialize\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread session\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"fixture-session\"}}'\nwhile read line; do :; done\n",
         )
         .unwrap();
     std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -24383,7 +24404,7 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
     };
     let (managed_tx, managed_rx) = mpsc::channel();
     let mut state = DaemonState::new(&config, managed_tx.clone()).unwrap();
-    let (lease, _stop) = install_managed_test_spawn(&mut state, "spawn-e2e", false);
+    let (lease, stop_requested) = install_managed_test_spawn(&mut state, "spawn-e2e", false);
     let mut prepared = managed_test_prepared(&lease, &root);
     prepared.agent_type = "fixture".to_string();
     prepared.command = adapter.to_string_lossy().into_owned();
@@ -24412,7 +24433,20 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
     let connection_state = Arc::clone(&shared);
     let connection = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        handle_connection(stream, connection_state).unwrap();
+        // Une déconnexion ordonnée pendant la réponse à Register peut
+        // fermer la socket avec des données en vol, avant le prochain ACK.
+        if let Err(error) = handle_connection(stream, connection_state) {
+            assert!(
+                stop_requested.is_requested()
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                        )),
+                "déconnexion inattendue : {error}"
+            );
+        }
     });
     let (event_tx, event_rx) = mpsc::channel();
     let _supervisor = ManagedSupervisorGuard::from_existing_sender(
@@ -24459,6 +24493,16 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
         .unwrap();
     assert!(crate::managed_process::group_exists(marker.pgid).unwrap());
 
+    let adapter_pid = std::fs::read_to_string(root.join("adapter.sh.pid"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let adapter_birth = crate::managed_process::process_birth(adapter_pid).unwrap();
+    assert_ne!(adapter_pid, marker.pgid);
+    // SAFETY: sonde sans signal de l'adaptateur de la fixture.
+    let adapter_group = unsafe { libc::getpgid(adapter_pid as i32) };
+    assert_eq!(adapter_group, marker.pgid as i32);
     let stop_state = Arc::clone(&shared);
     let (result_tx, result_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -24506,6 +24550,10 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
         })
     ));
     assert!(!crate::managed_process::group_exists(marker.pgid).unwrap());
+    assert_ne!(
+        crate::managed_process::process_birth(adapter_pid).ok(),
+        Some(adapter_birth)
+    );
     assert!(
         marker_store
             .load("89000000-0000-4000-8000-000000000102")

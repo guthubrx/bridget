@@ -1466,6 +1466,8 @@ pub(super) fn on_daemon_identity_request(
                 "worker_model_options_v1".to_string(),
                 "worker_provider_accounts_v1".to_string(),
                 "worker_execution_status_v1".to_string(),
+                "session_resume_v1".to_string(),
+                "worker_session_resume_v1".to_string(),
                 "worker_neutral_context_v1".to_string(),
                 "worker_program_compatibility_v1".to_string(),
                 "worker_private_identity_v1".to_string(),
@@ -1799,6 +1801,8 @@ pub(super) fn on_attach_rejected(
 
 pub(super) fn on_journal_ready(
     receipt_probe: bool,
+    session_resumed: Option<bool>,
+    session_saved: bool,
     conn_id: &str,
     state: &Arc<Mutex<DaemonState>>,
 ) -> Option<DaemonToWrapper> {
@@ -1816,6 +1820,28 @@ pub(super) fn on_journal_ready(
         });
     };
     presence.journal_available = true;
+    let child = presence.name.clone();
+    if (session_saved || session_resumed.is_some())
+        && !st.auxiliary_connections.contains(conn_id)
+        && let Ok(Some(mut task)) = st.delegation_store.for_child(&child)
+        && task.child_instance.as_deref() == Some(&instance_id)
+        && ((session_saved && task.remote_placement.is_some() && !task.remote_session_saved)
+            || (session_resumed.is_some()
+                && task.session_resume.is_some()
+                && task.session_resumed.is_none()))
+    {
+        if task.session_resume.is_some() && task.session_resumed.is_none() {
+            task.session_resumed = session_resumed;
+            if session_resumed == Some(false) && !task.terminal() {
+                task.state = "failed".into();
+                task.error = Some("resume_session_missing".into());
+            }
+        }
+        task.remote_session_saved |= session_saved && task.remote_placement.is_some();
+        if let Err(error) = st.delegation_store.save(&task) {
+            warn!("reprise non enregistrée pour {} : {error}", task.task_id);
+        }
+    }
     if receipt_probe {
         // La connexion et l'instance sont authentifiées comme pour un
         // ACK normal. Aucun corps ni ordre d'exécution n'est renvoyé.

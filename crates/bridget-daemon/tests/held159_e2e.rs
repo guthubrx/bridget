@@ -731,6 +731,7 @@ fn bootstrap159(
             reply_timeout: None,
             child_requests: Some("forward".into()),
             workspace: None,
+            resume_task_id: None,
             keep_alive_secs: Some(300),
             brief: None,
         },

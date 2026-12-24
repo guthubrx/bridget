@@ -733,3 +733,7 @@ fn accepts(root: &Value, s: &Value, v: &Value, depth: u8) -> bool {
 #[cfg(test)]
 #[path = "provider_program_compat_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "native_session_live_tests.rs"]
+mod live_resume;

@@ -2248,6 +2248,19 @@ fn spec168_v2_persiste_decision_fermee_et_admission_atomique() {
     task.task_id = "16800000-0000-4000-8000-000000000001".into();
     task.child = "16800000-0000-4000-8000-000000000002".into();
     task.mission = "16800000-0000-4000-8000-000000000003".into();
+    use crate::advisors::{Role, ensure_schema, role_of, set};
+    ensure_schema(store.test_connection()).unwrap();
+    let mut source = legacy_task151();
+    source.owner = task.owner.clone();
+    source.root_owner_agent_id = task.owner.clone();
+    source.cleanup_done = true;
+    source.state = "result_available".into();
+    store.insert(&source, "source-v2", b"source").unwrap();
+    set(store.test_connection(), &source.child, Some(&Role::All), 11).unwrap();
+    task.session_resume = Some(SessionResume {
+        root_task_id: source.task_id.clone(),
+        child_id: source.child.clone(),
+    });
     store.take_changes();
     store
         .test_connection()
@@ -2299,6 +2312,11 @@ fn spec168_v2_persiste_decision_fermee_et_admission_atomique() {
         "choix v2 intact après réouverture sans la faute"
     );
     assert!(store.get(&task.task_id).unwrap().is_none());
+    assert_eq!(
+        role_of(store.test_connection(), &source.child).unwrap(),
+        Some(Role::All)
+    );
+    assert_eq!(role_of(store.test_connection(), &task.child).unwrap(), None);
     store
         .admit_auto_task(&chosen, &task, &receipt.request_id, b"delegate", 14)
         .unwrap();
@@ -2311,6 +2329,14 @@ fn spec168_v2_persiste_decision_fermee_et_admission_atomique() {
     assert_eq!(admitted.state, AutoAdmissionState::Admitted);
     assert_eq!(admitted.metadata, final_metadata);
     assert!(reopened.get(&task.task_id).unwrap().is_some());
+    assert_eq!(
+        role_of(reopened.test_connection(), &source.child).unwrap(),
+        None
+    );
+    assert_eq!(
+        role_of(reopened.test_connection(), &task.child).unwrap(),
+        Some(Role::All)
+    );
     assert_eq!(
         reopened
             .admit_auto_task(&chosen, &task, &receipt.request_id, b"delegate", 15)

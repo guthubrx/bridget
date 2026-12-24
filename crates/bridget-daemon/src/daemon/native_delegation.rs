@@ -7,6 +7,8 @@ pub(crate) mod operator_grant;
 mod permission_change;
 #[path = "native_quota_questions.rs"]
 mod quota_questions;
+#[path = "native_session_resume.rs"]
+mod session_resume;
 #[path = "native_start_recovery.rs"]
 mod start_recovery;
 #[path = "native_workspace_preparation.rs"]
@@ -1037,7 +1039,17 @@ fn routing_source_base(request: &AutoDelegateV2) -> bridget_transport::protocol:
     bridget_transport::protocol::WorkerSourceBase {
         cwd: request.cwd.clone(),
         expected_base_commit: request.expected_base_commit.clone(),
-        workspace: request.workspace.clone(),
+        // Le HEAD que le parent atteste aujourd'hui n'est pas la référence
+        // depuis laquelle le worktree avait été créé.
+        workspace: match &request.workspace {
+            Some(WorkspaceRequest::Worktree { branch, .. }) if request.resume_task_id.is_some() => {
+                Some(WorkspaceRequest::Worktree {
+                    base_ref: None,
+                    branch: branch.clone(),
+                })
+            }
+            workspace => workspace.clone(),
+        },
         workload: request.workload,
     }
 }
@@ -1357,6 +1369,9 @@ fn project_probe_constraints(result: &mut Value, reasons: &[Value]) {
             None => {
                 use bridget_transport::protocol::WorkerRefusal::*;
                 match serde_json::from_value::<bridget_transport::protocol::WorkerRefusal>(reason["code"].clone()).ok() {
+                    Some(reason @ (ResumeSessionMissing | ResumeWorkspaceMissing)) => (
+                        admission_guidance::worker_action(reason),
+                        "Si la reprise est impossible, demandez à l'utilisateur de décider de la suite avant de créer une autre mission."),
                     Some(UnsupportedVersion | CapabilityRequired) => (
                         "Comparez la version chargée et les capacités réellement négociées par le maître et ce worker. Une capacité déclarée dans un catalogue ne prouve pas sa négociation.",
                         "Si un composant chargé est incompatible, demandez à l'utilisateur sa mise à jour ciblée ; ne changez ni moteur ni modèle pour contourner le contrôle."),
@@ -1770,6 +1785,11 @@ fn prepare_routing_projects_with_producer(
     // Contrôle réel du fait fournisseur avant toute copie. Pas de droit neuf.
     if !foreign {
         crate::native_permissions::prove_parent_permissions(&parent, parent.revision)?;
+    }
+    if request.resume_task_id.is_some() {
+        // Une reprise exige une correspondance existante. Aucune copie ni
+        // création de projet avant la vérification du dossier par le worker.
+        return Ok(());
     }
     let local_source_root = if foreign {
         None
@@ -2517,6 +2537,9 @@ fn observe_routing_candidates_for_project(
         .map_err(|error| error.to_string())?;
     let admission_id = auto_admission_id(&canonical);
     let now = unix_timestamp();
+    let auto_model_selection = request.model.is_none()
+        && request.resume_task_id.is_none()
+        && request.pin.as_ref().is_none_or(|p| p.model.is_none());
     let (required_tools, requires_workspace_write) = if producer_source.is_some()
         && request.posture == Some(SpawnPosture::Discovery)
         && matches!(request.workspace, Some(WorkspaceRequest::CommitView {}))
@@ -2702,8 +2725,6 @@ fn observe_routing_candidates_for_project(
                 )) {
                     continue;
                 }
-                let auto_model_selection = request.model.is_none()
-                    && request.pin.as_ref().is_none_or(|p| p.model.is_none());
                 if auto_model_selection
                     && st.provider_limits.is_model_rejected(
                         &candidate.machine_id,
@@ -2889,7 +2910,13 @@ fn observe_routing_candidates_for_project(
                 workspace: request.workspace.as_ref().map(|workspace| match workspace {
                     WorkspaceRequest::Worktree { branch, .. } => WorkspaceRequest::Worktree {
                         base_ref: request.expected_base_commit.clone(),
-                        branch: branch.clone(),
+                        // La sonde de création exige une branche libre. Une
+                        // reprise vérifie la branche existante au Prepare.
+                        branch: if request.resume_task_id.is_some() {
+                            None
+                        } else {
+                            branch.clone()
+                        },
                     },
                     other => other.clone(),
                 }),
@@ -2945,6 +2972,7 @@ fn observe_routing_candidates_for_project(
             let wanted: HashSet<String> =
                 candidates.iter().map(|c| c.candidate_id.clone()).collect();
             let probe = CandidateProbeV2 {
+                resume: request.resume_task_id.is_some(),
                 requires_workspace_write,
                 required_tools: required_tools.clone(),
                 version: WORKER_CANDIDATE_PROBE_V2_VERSION,
@@ -3178,8 +3206,6 @@ fn observe_routing_candidates_for_project(
                 && routing_fact_fresh(received_at, unix_timestamp(), ttl)
             {
                 let (connection, engine, agent_type, model) = &candidate_connections[&candidate_id];
-                let auto_model_selection = request.model.is_none()
-                    && request.pin.as_ref().is_none_or(|p| p.model.is_none());
                 if auto_model_selection
                     && state
                         .lock()
@@ -4763,6 +4789,7 @@ fn routing_delegate(
         context: request.context,
         reply_timeout: request.reply_timeout,
         workspace,
+        resume_task_id: request.resume_task_id.clone(),
         keep_alive_secs: request.keep_alive_secs,
         brief: request.brief.clone(),
         child_requests: request.child_requests.clone(),
@@ -5587,10 +5614,12 @@ fn admit_auto_routing_with_producer(
     if canonical.len() > crate::delegation::MAX_AUTO_ADMISSION_CANONICAL_BYTES {
         return Err("auto_admission_invalid:canonical_too_large".into());
     }
-    let (registry, coordinator) = {
+    bridget_transport::protocol::validate_session_resume(request.resume_task_id.as_deref())?;
+    let (registry, coordinator, pinned) = {
         let mut st = state.lock().recover_poison();
         recheck_attested_thread(&st, conn, thread)?;
-        let (owner, _) = live_connection_identity(&st, conn).ok_or("identity_unavailable")?;
+        let (owner, instance) =
+            live_connection_identity(&st, conn).ok_or("identity_unavailable")?;
         if let Some(receipt) = st
             .delegation_store
             .auto_admission_receipt(&owner, &request.request_id)?
@@ -5666,13 +5695,22 @@ fn admit_auto_routing_with_producer(
         let registry = AgentRegistry::load_from_path(st.registry.source().to_path_buf())
             .map_err(|_| "routing_policy_unavailable")?;
         let coordinator = routing_coordinator(&registry, &st.host);
-        (registry, coordinator)
+        let pinned = session_resume::pin(&st, &owner, &instance, &registry, request)?;
+        (registry, coordinator, pinned)
     };
     validate_routing_parent_source_with_producer(conn, request, attested, state, producer_source)?;
-    let mut plan = routing_admission_plan(&registry, &coordinator, request)?;
+    let mut plan =
+        routing_admission_plan(&registry, &coordinator, pinned.as_ref().unwrap_or(request))
+            .map_err(|code| {
+                if pinned.is_some() {
+                    session_resume::ROUTE.to_owned()
+                } else {
+                    code
+                }
+            })?;
     prepare_routing_projects_with_producer(
         conn,
-        request,
+        pinned.as_ref().unwrap_or(request),
         &mut plan,
         attested,
         thread,
@@ -5682,12 +5720,15 @@ fn admit_auto_routing_with_producer(
     let mut quota_switch_meta: Option<QuotaSwitchMeta> = None;
     if let Err(code) = observe_routing_candidates_with_producer(
         conn,
-        request,
+        pinned.as_ref().unwrap_or(request),
         &mut plan,
         attested,
         state,
         producer_source,
     ) {
+        if pinned.is_some() {
+            return Err(session_resume::ROUTE.into());
+        }
         let mut recovered_via_same_class_switch = false;
         let is_quota_exhausted =
             code == "provider_quota_exhausted" || code.starts_with("provider_quota_exhausted:");
@@ -6317,6 +6358,7 @@ fn delegate_from_auto(
         context: None,
         reply_timeout: request.reply_timeout,
         workspace: request.workspace.clone(),
+        resume_task_id: None,
         keep_alive_secs: request.keep_alive_secs,
         brief: request.brief.clone(),
         child_requests: request.child_requests.clone(),
@@ -6449,6 +6491,11 @@ fn auto_terminal_refusal_code(code: &str) -> Option<&str> {
             | "workspace_requires_development"
             | "neutral_context_options_invalid"
             | "neutral_context_requires_claude"
+            | "resume_task_unavailable"
+            | "resume_task_active"
+            | "resume_workspace_missing"
+            | "resume_session_missing"
+            | "resume_route_unavailable"
             | "neutral_context_unavailable_on_machine"
     ) {
         return Some(canonical);
@@ -9522,7 +9569,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         }
     };
     let mut view = json!({"version":1,"task_id":task.task_id,"status":task.state,
-        "child_agent_id":task.child,"message_id":task.mission,
+        "child_agent_id":task.child,"message_id":task.mission,"session_resumed":task.session_resumed,
         "agent_type":agent_type,"model":model,"effort":effort,"cwd":task.cwd,"posture":task.effective_posture.or(*posture),
         "mission_deadline_at":task.mission_deadline_at,
         "round":task.round_no(),"round_limit":crate::delegation::MAX_TASK_ROUNDS,"rounds_remaining":crate::delegation::MAX_TASK_ROUNDS.saturating_sub(task.round_no()),"idle_deadline_at":task.idle_deadline_at,"continuable":task.remote_placement.is_none() && task.continuable_at(unix_timestamp()),
@@ -9740,6 +9787,12 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
                 "Si le worker n’annonce pas start_recovery_v1 ou si les reprises sont épuisées, demandez à l’utilisateur d’autoriser la mise à jour du worker par la maintenance native ou de décider du sort de cette mission."
             );
         }
+    }
+    if let Some("resume_session_missing") = task.projected_error()
+        && let Some(hint) = admission_guidance::refusal("resume_session_missing")
+    {
+        view["error_message"] = hint["detail"]["message"].clone();
+        view["error_recovery"] = hint["detail"]["recovery"].clone();
     }
     view["mission_reply_timeout_secs"] =
         json!(task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS));
@@ -10229,6 +10282,10 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "head_on_branch":workspace.head_on_branch,"commit_count":workspace.commit_count,
             "commits":workspace.commits,"truncated":workspace.truncated,"dirty":workspace.dirty,
             "retention":{"code":code,"message":message,"recovery":recovery}});
+        if let Some(salvage) = &task.workspace_salvage {
+            view["workspace"]["salvage"] = json!(salvage);
+            view["workspace"]["salvage"]["message"] = json!(salvage.message());
+        }
     }
     if let Some(repair) = task.workspace_repairs.last() {
         view["workspace_repair"] = json!({
@@ -12379,7 +12436,18 @@ fn handle_with_fact_inner_core(
         _ => None,
     };
     if matches!(workspace, Some(WorkspaceRequest::CommitView {})) {
-        let refusal = if !crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED {
+        let refusal = if matches!(
+            &request,
+            NativeDelegationRequest::Delegate {
+                resume_task_id: Some(_),
+                ..
+            } | NativeDelegationRequest::AutoDelegateV2(AutoDelegateV2 {
+                resume_task_id: Some(_),
+                ..
+            })
+        ) {
+            Some("resume_task_unavailable")
+        } else if !crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED {
             Some("workspace_commit_view_not_enabled")
         } else if !matches!(&request, NativeDelegationRequest::AutoDelegateV2(_)) {
             Some("expected_base_commit_required")
@@ -13266,6 +13334,7 @@ fn delegate_remote_with_routing(
             // Un rejeu ne relance jamais un bootstrap dont l'issue est inconnue.
             return current_task_view(&st, &saved, true);
         }
+        let resumed = session_resume::check(&st, &owner, &instance, request)?;
         let parent = parent_fact(&st, &owner, &instance, Some(request_id), attested)?
             .ok_or("permission_attestation_unavailable")?;
         let provision = st.registry.machine(machine)?;
@@ -13330,6 +13399,9 @@ fn delegate_remote_with_routing(
             }
         }
         let prepare = WorkerPrepare {
+            resume: resumed
+                .as_ref()
+                .map(|old| session_resume::worker_request(&old.child, old)),
             service_tier: routing
                 .as_ref()
                 .and_then(|(auto, _, _)| auto.service_tier.clone()),
@@ -13359,7 +13431,7 @@ fn delegate_remote_with_routing(
             effort: effort.clone(),
             posture: *posture,
             parent: parent.clone(),
-            workspace: if inspect_only {
+            workspace: if inspect_only || resumed.is_some() {
                 workspace.clone()
             } else {
                 None
@@ -13381,7 +13453,20 @@ fn delegate_remote_with_routing(
         routing_prepare_operation(prepare.clone(), routing.as_ref(), inspect_only),
         Instant::now() + Duration::from_secs(30),
     )
-    .map_err(|e| format!("remote_prepare:{e:?}"))?;
+    .map_err(|e| match e {
+        WorkerRefusal::ResumeSessionMissing => "resume_session_missing".into(),
+        WorkerRefusal::ResumeWorkspaceMissing => session_resume::WORKSPACE.into(),
+        WorkerRefusal::PlacementMismatch
+            if prepare
+                .resume
+                .as_ref()
+                .is_some_and(|r| r.worktree.is_some()) =>
+        {
+            "workspace_path_unsafe".into()
+        }
+        _ if prepare.resume.is_some() => session_resume::ROUTE.into(),
+        _ => format!("remote_prepare:{e:?}"),
+    })?;
     let WorkerResponseOperation::Prepared { mut prepared } = response else {
         return Err("remote_prepare_invalid".into());
     };
@@ -13442,6 +13527,10 @@ fn delegate_remote_with_routing(
         }
     }
     // Garder les deux valeurs d'origine figées après transfert de Prepare.
+    let resume_anchor = prepare
+        .resume
+        .as_ref()
+        .and_then(|source| source.worktree.clone());
     let expected_source = (prepare.origin_cwd.clone(), prepare.relative_cwd.clone());
     let outcome = (|| -> Result<(), String> {
         if matches!(workspace, Some(WorkspaceRequest::CommitView {})) {
@@ -13469,10 +13558,12 @@ fn delegate_remote_with_routing(
             task.commit_view_prepare = Some(binding);
             st.delegation_store.save(&task)?;
         }
-        if matches!(
-            workspace,
-            Some(WorkspaceRequest::Worktree { .. } | WorkspaceRequest::CommitView {})
-        ) {
+        if (resume_anchor.is_none() || inspect_only)
+            && matches!(
+                workspace,
+                Some(WorkspaceRequest::Worktree { .. } | WorkspaceRequest::CommitView {})
+            )
+        {
             prepare.workspace = workspace.clone();
             let response = remote_worker_roundtrip(
                 state,
@@ -13551,6 +13642,14 @@ fn delegate_remote_with_routing(
             {
                 return Err("remote_placement_changed".into());
             }
+            let salvage = prepared
+                .workspace
+                .as_mut()
+                .and_then(Value::as_object_mut)
+                .and_then(|view| view.remove("salvage"))
+                .map(serde_json::from_value::<crate::delegation::WorkspaceSalvage>)
+                .transpose()
+                .map_err(|_| "remote_workspace_invalid")?;
             let record = prepared
                 .workspace
                 .as_ref()
@@ -13600,6 +13699,12 @@ fn delegate_remote_with_routing(
                     {
                         return Err("remote_workspace_invalid".into());
                     }
+                } else if let Some(anchor) = &resume_anchor {
+                    if !crate::remote_worker::same_workspace_anchor(record, anchor)
+                        || Path::new(&task.cwd) != Path::new(&prepared.placement.execution_cwd)
+                    {
+                        return Err("workspace_path_unsafe".into());
+                    }
                 } else {
                     let expected_branch = match workspace {
                         Some(WorkspaceRequest::Worktree { branch, .. }) => branch
@@ -13623,6 +13728,19 @@ fn delegate_remote_with_routing(
             ) {
                 return Err("remote_workspace_missing".into());
             }
+            if let Some(ws) = &record
+                && let Some(salvage) = &salvage
+                && (resume_anchor.is_none()
+                    || !Path::new(&ws.path)
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .is_some_and(|id| {
+                            crate::workspace_git::valid_reference(&salvage.reference, id)
+                        }))
+            {
+                return Err("remote_workspace_invalid".into());
+            }
+            task.workspace_salvage = salvage;
             task.workspace = record;
             task.remote_placement = Some(prepared.placement.clone());
             task.cwd = prepared.placement.execution_cwd.clone();
@@ -13910,6 +14028,16 @@ pub(super) fn recheck_remote_dispatch(
     Ok(())
 }
 
+fn mission_instructions(task: &Task, body: &str) -> String {
+    let text = task.round_body.as_deref().unwrap_or(body);
+    if task.round_no() == 1
+        && let Some(saved) = task.workspace_salvage.as_ref()
+    {
+        return format!("[Bridget] {}\n\n{text}", saved.message());
+    }
+    text.to_owned()
+}
+
 pub(super) fn remote_mission_message(task: &Task) -> Result<bridget_core::BridgetMessage, String> {
     let NativeDelegationRequest::Delegate { task: body, .. } = &task.request else {
         return Err("invalid_record".into());
@@ -13917,7 +14045,7 @@ pub(super) fn remote_mission_message(task: &Task) -> Result<bridget_core::Bridge
     let mut message = bridget_core::BridgetMessage::new(
         &task.owner,
         &task.child,
-        task.round_body.as_deref().unwrap_or(body),
+        mission_instructions(task, body),
     );
     message.id = task.mission.clone();
     message.reply = true;
@@ -14506,6 +14634,7 @@ fn start_remote_task_with(
             },
         );
         let start = WorkerStart {
+            resume_child_id: task.session_resume.as_ref().map(|r| r.child_id.clone()),
             prepared_token: prepared.token.clone(),
             child_id: task.child.clone(),
             mission_id: task.mission.clone(),
@@ -14723,19 +14852,13 @@ fn delegate_worktree(
     auto_receipt: Option<&AutoAdmissionReceipt>,
     state: &Arc<Mutex<DaemonState>>,
 ) -> Result<Value, String> {
-    let (cwd, selected_request, selected_definition, substitution) = {
+    let admit = |pass: WorkspacePass<'_>| {
         let mut st = state.lock().recover_poison();
         recheck_attested_thread(&st, conn, thread)?;
-        match admit_delegate(
-            conn,
-            request,
-            project,
-            fact,
-            &mut st,
-            WorkspacePass::Probe,
-            auto_receipt,
-        )
-        .map_err(|error| {
+        admit_delegate(conn, request, project, fact, &mut st, pass, auto_receipt)
+    };
+    let (cwd, selected_request, selected_definition, substitution) = {
+        match admit(WorkspacePass::Probe).map_err(|error| {
             // Un rejeu Auto pendant l'extraction (jusqu'à WORKTREE_ADD_TIMEOUT)
             // attend le même reçu : le client sait déjà relire admission_pending.
             if auto_receipt.is_some() && error == "workspace_creation_in_progress" {
@@ -14745,6 +14868,17 @@ fn delegate_worktree(
             }
         })? {
             WorkspaceAdmission::View(view) => return Ok(view),
+            WorkspaceAdmission::Restore(record, cwd) => {
+                let restored = crate::workspace_git::restore_retained(&record)?;
+                if std::fs::canonicalize(&cwd).ok().as_deref() != Some(Path::new(&cwd)) {
+                    return Err("workspace_path_unsafe".into());
+                }
+                let salvage = crate::workspace_git::salvage(&restored)?;
+                return match admit(WorkspacePass::Restored(&restored, salvage.as_ref()))? {
+                    WorkspaceAdmission::View(view) => Ok(view),
+                    _ => Err(session_resume::WORKSPACE.into()),
+                };
+            }
             WorkspaceAdmission::Probe(cwd, selected, definition, substitution) => {
                 (cwd, selected, definition, substitution)
             }
@@ -15014,6 +15148,10 @@ fn wait_tasks(
 #[derive(Clone, Copy)]
 enum WorkspacePass<'a> {
     Shared,
+    Restored(
+        &'a WorkspaceRecord,
+        Option<&'a crate::delegation::WorkspaceSalvage>,
+    ),
     Remote {
         prepared: &'a bridget_transport::protocol::WorkerPrepared,
         task_id: &'a str,
@@ -15042,6 +15180,7 @@ enum WorkspacePass<'a> {
 
 enum WorkspaceAdmission {
     View(Value),
+    Restore(WorkspaceRecord, String),
     Probe(
         PathBuf,
         NativeDelegationRequest,
@@ -15268,7 +15407,7 @@ fn catalogue_projection177(
     permission: Option<&ParentPermission>,
     verdict_cwd: Option<&Path>,
 ) -> Value {
-    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
+    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
     if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
         result["operator_grant"] = json!(if bridget_transport::protocol::operator_has_full_access(
             operator
@@ -15665,11 +15804,13 @@ fn admit_delegate(
         workspace,
         keep_alive_secs,
         brief,
+        resume_task_id,
         ..
     } = request
     else {
         return Err("invalid_request".into());
     };
+    bridget_transport::protocol::validate_session_resume(resume_task_id.as_deref())?;
     if request_id.is_empty()
         || request_id.len() > 128
         || request_id.chars().any(bridget_core::is_disallowed_control)
@@ -15734,6 +15875,9 @@ fn admit_delegate(
         .is_some_and(|mode| !matches!(mode, "deny" | "forward"))
     {
         return Err("invalid_request".into());
+    }
+    if *context == Some(MissionContext::Neutral) && resume_task_id.is_some() {
+        return Err("resume_task_unavailable".into());
     }
     if *context == Some(MissionContext::Neutral) {
         neutral_context_admissible(
@@ -15831,6 +15975,15 @@ fn admit_delegate(
             return Err("workspace_creation_in_progress".into());
         }
         super::specialist_requests::guard_child_admission(st, &owner)?;
+        let resumed = session_resume::check(st, &owner, &instance, request)?;
+        if matches!(pass, WorkspacePass::Probe)
+            && let Some(old) = resumed
+        {
+            return Ok(WorkspaceAdmission::Restore(
+                old.workspace.ok_or(session_resume::WORKSPACE)?,
+                old.cwd,
+            ));
+        }
         let fact = parent_fact(st, &owner, &instance, Some(request_id), attested)?;
         if child_requests.as_deref() == Some("forward")
             && fact.as_ref().is_none_or(|fact| {
@@ -15900,6 +16053,21 @@ fn admit_delegate(
             )?
         } else {
             return Err("permission_attestation_unavailable".into());
+        };
+        let frozen_cwd = if let Some(old) = &resumed
+            && old.remote_placement.is_none()
+            && old.workspace.is_some()
+        {
+            let path = PathBuf::from(&old.cwd);
+            let parent = fact.as_ref().ok_or("permission_attestation_unavailable")?;
+            if !path.starts_with(&frozen_cwd)
+                || crate::lifecycle::source_root(parent, &path).is_err()
+            {
+                return Err("workspace_path_unsafe".into());
+            }
+            path
+        } else {
+            frozen_cwd
         };
         crate::communication::project_scope(
             agent_communication_project(st, &owner).as_ref(),
@@ -15996,7 +16164,7 @@ fn admit_delegate(
                     effective,
                 )
             }
-            WorkspacePass::Shared | WorkspacePass::Probe => {
+            WorkspacePass::Shared | WorkspacePass::Restored(..) | WorkspacePass::Probe => {
                 let service_tier = auto_receipt
                     .filter(|receipt| receipt.metadata_version == 2)
                     .map(recovered_routing_request)
@@ -16116,6 +16284,9 @@ fn admit_delegate(
         else {
             return Err("invalid_request".into());
         };
+        if let Some(old) = &resumed {
+            session_resume::verify_target(old, &raw_definition, &frozen_cwd)?;
+        }
         let effective_posture = Some(resolved_posture);
         if matches!(pass, WorkspacePass::Probe) {
             return Ok(WorkspaceAdmission::Probe(
@@ -16171,7 +16342,7 @@ fn admit_delegate(
                 }
                 (scoped, snapshot, child)
             }
-            WorkspacePass::Shared | WorkspacePass::Remote { .. } => {
+            WorkspacePass::Shared | WorkspacePass::Restored(..) | WorkspacePass::Remote { .. } => {
                 (scoped, permission_snapshot, frozen_cwd)
             }
             WorkspacePass::Probe => unreachable!(),
@@ -16244,7 +16415,7 @@ fn admit_delegate(
                 return Err("retention_saturated".into());
             }
         }
-        let task_id = if matches!(pass, WorkspacePass::Shared) {
+        let task_id = if matches!(pass, WorkspacePass::Shared | WorkspacePass::Restored(..)) {
             Uuid::new_v4().to_string()
         } else {
             task_id_for_pass(pass).to_owned()
@@ -16352,6 +16523,13 @@ fn admit_delegate(
             result: None,
             error: None,
             result_sent: false,
+            session_resume: resumed.as_ref().map(session_resume::link),
+            remote_session_saved: false,
+            workspace_salvage: match pass {
+                WorkspacePass::Restored(_, salvage) => salvage.cloned(),
+                _ => None,
+            },
+            session_resumed: resumed.is_none().then_some(false),
             cleanup_done: false,
             failure_sent: false,
             reply_timeout: reply_timeout.and_then(|secs| i64::try_from(secs).ok()),
@@ -16366,10 +16544,20 @@ fn admit_delegate(
             unacked_rounds: Vec::new(),
             quota_waits: Vec::new(),
             quota_hold: None,
-            workspace: if let WorkspacePass::Commit { record, .. } = pass {
-                Some(record.clone())
+            workspace: if let WorkspacePass::Commit { record, .. }
+            | WorkspacePass::Restored(record, _) = pass
+            {
+                let mut record = record.clone();
+                record.state = crate::delegation::WorkspaceState::Active;
+                Some(record)
             } else {
-                None
+                resumed
+                    .as_ref()
+                    .and_then(|old| old.workspace.clone())
+                    .map(|mut record| {
+                        record.state = crate::delegation::WorkspaceState::Active;
+                        record
+                    })
             },
             workspace_report_mission: None,
         };
@@ -16422,9 +16610,11 @@ fn admit_delegate(
                 .remove(&(record.owner.clone(), request_id.clone()));
         }
         let mut view = current_task_view(st, &record, true)?;
-        if let Some(workspace) = &record.workspace {
+        if let Some(workspace) = &record.workspace
+            && record.workspace_salvage.is_none()
+        {
             view["workspace"] = json!({"state":workspace.state,"path":workspace.path,
-                "branch":workspace.branch,"base_commit":workspace.base_commit});
+                    "branch":workspace.branch,"base_commit":workspace.base_commit});
         }
         if shared_writers > 0 {
             view["shared_writers"] = json!(shared_writers);
@@ -17252,6 +17442,13 @@ pub(super) fn native_child_env(task: &Task, prepared: &mut PreparedSpawn) -> Res
     prepared.env.insert(
         crate::wrapper::NATIVE_MISSION_BOOTSTRAP_ENV.into(),
         serde_json::to_string(&crate::wrapper::NativeMissionBootstrap {
+            resume: task
+                .session_resume
+                .as_ref()
+                .map(|source| crate::native_session::Launch {
+                    source_child: source.child_id.clone(),
+                    deadline_at: prepared.lease.deadline_at,
+                }),
             instance_id: prepared.lease.instance_id.clone(),
             mission_id: task.mission.clone(),
         })
@@ -19107,6 +19304,46 @@ fn restart_identity(st: &DaemonState, task: &Task) -> Result<ManagedIdentity, St
     let NativeDelegationRequest::Delegate { agent_type, .. } = &task.request else {
         return Err(mismatch.into());
     };
+    // Avant register_connected, seul le bail durable atteste le lancement.
+    // Le vérifier aussi pendant une nouvelle panne de la récupération.
+    if task.session_resume.is_some()
+        && let Some(candidate) = st
+            .fleet
+            .recovery_candidates()
+            .into_iter()
+            .find(|c| c.lease.name == task.child && c.lease.remote_placement.is_none())
+    {
+        let lease = candidate.lease;
+        let owner = lease.ownership.as_ref().ok_or(mismatch)?;
+        let link = st
+            .fleet
+            .agent_link_for_child(&lease.instance_id)
+            .map_err(|e| e.to_string())?
+            .ok_or(mismatch)?;
+        if !lease.persistent
+            || candidate.runtime_execution.is_some()
+            || candidate.agent_type != *agent_type
+            || candidate.cwd != Path::new(&task.cwd)
+            || candidate.resolved_definition.as_ref() != Some(&task.definition)
+            || task.child_instance.as_ref() != Some(&lease.instance_id)
+            || lease.link_id.as_ref() != Some(&link.link_id)
+            || owner.delegation_id.as_ref() != Some(&task.task_id)
+            || owner.role != "native_delegate"
+            || link.role != owner.role
+            || owner.delegation_id != link.delegation_id
+            || owner.parent_instance_id != link.parent_instance_id
+            || owner.parent_execution_id != link.parent_execution_id
+            || (link.parent_instance_id != task.owner_instance
+                && link.parent_instance_id != task.origin_owner_instance)
+        {
+            return Err(mismatch.into());
+        }
+        return Ok(ManagedIdentity {
+            instance_id: lease.instance_id,
+            command_id: lease.command_id,
+            generation: lease.generation,
+        });
+    }
     let entry = st
         .fleet
         .desired_entry(&task.child)
@@ -19354,6 +19591,9 @@ fn close_lost_execution(st: &DaemonState, task: &Task, reason: &str) -> Result<(
 /// e exécutions, p interruptions ; L(c) est le coût SQL de latest_in_chain.
 /// La tâche est persistée avant la fermeture conditionnelle de sa feuille.
 pub(super) fn fail_restart(st: &DaemonState, task: &mut Task, reason: &str) -> Result<(), String> {
+    if reason == "resume_session_missing" && task.session_resume.is_some() {
+        task.session_resumed.get_or_insert(false);
+    }
     task.state = "failed".into();
     task.error = Some(reason.into());
     st.delegation_store.save(task)?;
@@ -19406,11 +19646,16 @@ pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, S
         ) {
             let decision: Result<ManagedIdentity, String> = (|| {
                 let identity = restart_identity(st, &task)?;
-                if st
-                    .fleet
-                    .desired_entry(&task.child)
-                    .map_err(|error| error.to_string())?
-                    .is_none_or(|entry| entry.lifecycle_state != DesiredLifecycleState::Running)
+                let launching = st.fleet.recovery_candidates().iter().any(|c| {
+                    c.lease.command_id == identity.command_id
+                        && c.lease.instance_id == identity.instance_id
+                });
+                if !launching
+                    && st
+                        .fleet
+                        .desired_entry(&task.child)
+                        .map_err(|error| error.to_string())?
+                        .is_none_or(|entry| entry.lifecycle_state != DesiredLifecycleState::Running)
                 {
                     return Err("unreachable".into());
                 }
@@ -21675,7 +21920,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 let mut message = bridget_core::BridgetMessage::new(
                     &task.owner,
                     &task.child,
-                    task.round_body.as_deref().unwrap_or(body),
+                    mission_instructions(&task, body),
                 );
                 message.id = task.mission.clone();
                 message.reply = true;
@@ -23239,7 +23484,31 @@ pub(super) fn purge_retained(
                 .get(child)
                 .is_some_and(|entry| entry.lifecycle_state == DesiredLifecycleState::Running)
     };
-    let purged = st.delegation_store.purge_trees(now, bound, max_trees, |tree| {
+    let retention = if bound.is_none() {
+        crate::disk_maintenance::conversation_retention_secs()
+    } else {
+        0
+    };
+    let resumable = |task: &Task| {
+        task.child_instance.is_some()
+            && Uuid::parse_str(&task.child).is_ok()
+            && (!task.guarded || task.guard_released)
+            && session_resume::eligible(task)
+            && now.saturating_sub(task.completed_at.unwrap_or(task.updated_at)) <= retention
+            && if task.remote_placement.is_some() {
+                task.remote_session_saved
+            } else {
+                st.db_path.parent().is_some_and(|root| {
+                    crate::native_session::load(
+                        &root.join("sessions"),
+                        &task.child,
+                        &task.definition.protocol,
+                    )
+                    .is_some()
+                })
+            }
+    };
+    let purged = st.delegation_store.purge_with_sessions(now, bound, max_trees,resumable, |tree| {
         if tree.iter().any(|task| may_run(&task.child)) {
             return false;
         }
@@ -23351,6 +23620,20 @@ pub(super) fn copy_delivery_acks(st: &DaemonState) -> Result<usize, String> {
 /// purge de borne, puis pierres tombales de plus de 30 jours. Au plus 128 arbres
 /// supprimés par passage, âge et borne cumulés.
 pub(super) fn maintain_retention(st: &mut DaemonState, now: i64) {
+    if let Some(root) = st.db_path.parent()
+        && let Ok(tasks) = st.delegation_store.tasks()
+    {
+        let mut live = HashSet::new();
+        for task in &tasks {
+            if task.remote_placement.is_none() && (!task.terminal() || !task.cleanup_done) {
+                live.insert(task.child.as_str());
+                if let Some(source) = &task.session_resume {
+                    live.insert(source.child_id.as_str());
+                }
+            }
+        }
+        crate::native_session::collect(&root.join("sessions"), now, &live);
+    }
     let max_trees = crate::disk_hygiene::MAX_ENTRIES_PER_PASS;
     let mut trees = purge_retained(st, now, None, max_trees);
     let auto_limit = max_trees.saturating_sub(trees);
@@ -25708,6 +25991,7 @@ mod spec326_lot1_tests {
             posture: Some(SpawnPosture::Development),
             reply_timeout: None,
             workspace: Some(WorkspaceRequest::Shared {}),
+            resume_task_id: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,
@@ -25852,6 +26136,7 @@ mod spec326_lot1_tests {
             posture: Some(SpawnPosture::Development),
             reply_timeout: None,
             workspace: None,
+            resume_task_id: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,
@@ -25941,6 +26226,7 @@ mod spec326_lot1_tests {
             posture: Some(SpawnPosture::Discovery),
             reply_timeout: None,
             workspace: None,
+            resume_task_id: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,
@@ -26241,6 +26527,7 @@ mod spec326_lot1_tests {
             posture: Some(SpawnPosture::Discovery),
             reply_timeout: Some(3000),
             workspace: Some(WorkspaceRequest::CommitView {}),
+            resume_task_id: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,
