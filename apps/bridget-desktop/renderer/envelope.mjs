@@ -46,14 +46,14 @@ export function readEnvelope(text){
     return {type:'message',title:sender(m[1]),kind:m[3]?'Message':'Réponse attendue',text:body}
   }
   m=/^💬 Instruction de l['’]utilisateur \(id=[^)\n]+\)\n<([^>\n]+)>\n([\s\S]*?)\n<\/\1>/u.exec(raw)
-  if(m)return {type:'message',title:/^Sentinelle proactive Bridget/u.test(m[2])?'Sentinelle Bridget':'Consigne transmise',kind:'',text:m[2].trim()}
+  if(m)return {type:'message',title:m[2].startsWith('Sentinelle proactive Bridget')?'Sentinelle Bridget':'Consigne transmise',kind:'',text:m[2].trim()}
   m=/^🧵 Sollicitation Bridget dans le fil (\S+) \(nouveautés jusqu['’]à (\d+), id [^)\n]+\) :\n\n(?:Titre du fil Bridget : (".*")\n\n)?/u.exec(raw)
   if(m){
     let title='Fil partagé'
     try{if(m[3])title=JSON.parse(m[3])||title}catch{ /* Titre illisible : garder le nom générique. */ }
     const body=clean(raw.slice(m[0].length))
     return {type:'thread',title:String(title),kind:'Nouveautés',
-      text:/^Sollicitation dans le fil /u.test(body)?'Du nouveau dans ce fil partagé, jusqu’au message '+m[2]+'.':body}
+      text:body.startsWith('Sollicitation dans le fil ')?'Du nouveau dans ce fil partagé, jusqu’au message '+m[2]+'.':body}
   }
   m=/^(📥|🔔) (\d+) (?:messages|notifications) Bridget group[^\n]*:\n/u.exec(raw)
   if(m){

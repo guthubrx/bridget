@@ -5,7 +5,7 @@ const methods = [
  'findMessages','steps','stepDetail','story','shownImages','fork','held','archiveList','archiveImport','syncControl','syncStatus','savePiece',
  'tree','project','editProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','agent','newThread','thread','list','editThread','draft','changeTarget','back',
  'send','receipt','inspect','intervene','context','openFiles','attach','preview','piece','folder','diff','terminal','input',
- 'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','types','spawn','connect','questions',
+ 'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','advisors','types','spawn','connect','questions',
  'decision','confirm','models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','pronunciations','pronounce','unpronounce','sayWord','transform','speak','items','link','knowledge','searchKnowledge','suggest','source','iris',
  'page','pageBounds','external','closeReady','copy','ready','version'
 ]

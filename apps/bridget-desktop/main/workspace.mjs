@@ -232,6 +232,9 @@ export async function humanTerminal(p,decision,emit) {
     requireThat(['read','edit','revoke'].includes(decision.choice)&&!(decision.choice==='edit'&&p.settings.readOnly),'Ce niveau de délégation est interdit dans ce projet.')
     args=['delegate-grant',decision.address,'--cwd',p.root,'--posture',decision.choice==='edit'?'development':'discovery']
     args.push(decision.choice==='revoke'?'--revoke':'--operator')
+  }else if(decision.kind==='advisor'){
+    requireThat(uuid(decision.address)&&['project','all','revoke'].includes(decision.choice),'Agent ou portée du rôle inconnu.')
+    args=decision.choice==='revoke'?['advisor','revoke',decision.address]:['advisor','grant',decision.address,'--scope',decision.choice]
   }else if(decision.kind==='permission'){
     requireThat(decision.options.includes(decision.choice)&&['accept','decline'].includes(decision.choice),'Choix non proposé.')
     args=['inbox','resolve',decision.id,decision.choice]
