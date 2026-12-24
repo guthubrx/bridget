@@ -811,6 +811,10 @@ fn presence_within_retention_mutant_exempt_connected(presence: &Presence) -> boo
 }
 const ATTACH_VIEW_BUFFER_BYTES: usize = 1024 * 1024;
 const ATTACH_VIEW_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Attente maximale d'un correspondant qui ne lit plus du tout. Chaque octet
+/// accepté relance ce délai : un lecteur lent mais vivant n'est pas coupé.
+/// Plus long que le délai de coupure du relais (35 s).
+const STALLED_READER_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Plafond global (toutes connexions attach confondues) des accusés tardifs.
 /// Chaque entrée expire aussi après `PENDING_ATTACH_SEND_TTL`.
 const MAX_PENDING_ATTACH_SENDS: usize = 1024;
@@ -8108,6 +8112,11 @@ fn handle_connection(
     state: Arc<Mutex<DaemonState>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let peer_uid = unix_peer_uid(&stream).ok();
+    // Sans borne, une réponse jamais lue garde son activité ouverte et bloque
+    // la mise à jour du maître. Les copies de cette socket partagent le délai.
+    // Sans effet si le client est déjà reparti (refus sur macOS) : sa demande
+    // reçue reste à traiter.
+    let _ = stream.set_write_timeout(Some(STALLED_READER_WRITE_TIMEOUT));
     let conn_id = state.lock().recover_poison().next_conn_id();
     log::debug!("handle_connection: nouvelle connexion {}", conn_id);
     let reader_stream = stream.try_clone()?;
@@ -20485,7 +20494,13 @@ fn spec_068_register_rejoue_apres_registered_les_incidents_delegues_en_ordre() {
     let server_state = Arc::clone(&shared);
     let server = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
+        let socket = stream.try_clone().unwrap();
         handle_connection(stream, server_state).unwrap();
+        // Un correspondant qui ne lit plus ne retient jamais le maître sans fin.
+        assert_eq!(
+            socket.write_timeout().unwrap(),
+            Some(STALLED_READER_WRITE_TIMEOUT)
+        );
     });
     let stream = UnixStream::connect(&config.socket_path).unwrap();
     let read_stream = stream.try_clone().unwrap();

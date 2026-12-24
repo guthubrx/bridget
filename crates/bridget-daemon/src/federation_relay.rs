@@ -29,6 +29,10 @@ const PONG_TIMEOUT: Duration = Duration::from_secs(35);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_SLICE_MS: i32 = 500;
 
+/// Tours de boucle, tous moteurs confondus : repère d'une boucle à vide.
+#[cfg(test)]
+static POLL_ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 const FRAME_OPEN: u8 = 1;
 const FRAME_DATA: u8 = 2;
 const FRAME_WINDOW: u8 = 3;
@@ -542,7 +546,10 @@ impl<'a> MuxEngine<'a> {
                 to_close.push(stream_id);
                 continue;
             }
-            if (revents & libc::POLLOUT) != 0 {
+            // macOS signale un client parti par POLLHUP seul, sans POLLOUT. Tenter
+            // l'écriture dans ce cas aussi : son échec libère le flux des deux
+            // côtés, au lieu de garder la réponse non lue et l'émetteur bloqué.
+            if (revents & (libc::POLLOUT | libc::POLLHUP)) != 0 {
                 match drain_stream_writes(st) {
                     Ok(delta) => {
                         if delta > 0 {
@@ -679,6 +686,12 @@ impl<'a> MuxEngine<'a> {
                 if !st.to_socket.is_empty() {
                     events |= libc::POLLOUT;
                 }
+                // POLLHUP est rendu même sans événement demandé : un flux qui
+                // attend seulement l'autre machine ferait tourner la boucle à
+                // vide. La trame WINDOW, EOF, DATA ou CLOSE attendue le reprend.
+                if events == 0 {
+                    continue;
+                }
                 let idx = pollfds.len();
                 pollfds.push(libc::pollfd {
                     fd: st.stream.as_raw_fd(),
@@ -696,6 +709,8 @@ impl<'a> MuxEngine<'a> {
                     POLL_SLICE_MS,
                 )
             };
+            #[cfg(test)]
+            POLL_ROUNDS.fetch_add(1, Ordering::Relaxed);
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
@@ -1189,6 +1204,70 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
 
         drop(_slow_client);
+        drop(harness);
+        backend.join().unwrap();
+    }
+
+    /// Incident du 24/12/2026 : un client part sans lire une grosse réponse. Le
+    /// flux restait ouvert des deux côtés et l'émetteur distant bloqué.
+    #[test]
+    fn relay_frees_the_remote_writer_when_the_client_leaves_without_reading() {
+        let dir = temp_dir("abandon");
+        let backend_sock = dir.join("backend.sock");
+        let listener = UnixListener::bind(&backend_sock).unwrap();
+        let (released, wait_released) = std::sync::mpsc::channel();
+        let backend = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let failed = conn.write_all(&vec![b'Z'; 4 * 1024 * 1024]).is_err();
+            let _ = released.send(failed);
+        });
+        let harness = MuxHarness::start(
+            dir.clone(),
+            backend_sock,
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+        );
+        let client = UnixStream::connect(&harness.client_sock).unwrap();
+        // Laisser la fenêtre se remplir avant le départ du client.
+        thread::sleep(Duration::from_millis(300));
+        drop(client);
+        let failed = wait_released.recv_timeout(Duration::from_secs(5));
+        drop(harness);
+        backend.join().unwrap();
+        assert_eq!(failed, Ok(true), "l'émetteur distant doit être libéré");
+    }
+
+    /// Émetteur parti, fenêtre épuisée, lecteur en pause : la boucle attend sans
+    /// occuper le processeur, puis remet la fin quand le lecteur reprend.
+    #[test]
+    fn relay_waits_without_spinning_then_delivers_the_tail() {
+        let dir = temp_dir("tail");
+        let backend_sock = dir.join("backend.sock");
+        let listener = UnixListener::bind(&backend_sock).unwrap();
+        let total = INITIAL_WINDOW as usize + 64 * 1024;
+        let backend = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.write_all(&vec![b'Q'; total]).unwrap();
+        });
+        let harness = MuxHarness::start(
+            dir.clone(),
+            backend_sock,
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+        );
+        let mut client = UnixStream::connect(&harness.client_sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let before = POLL_ROUNDS.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(500));
+        let rounds = POLL_ROUNDS.load(Ordering::Relaxed) - before;
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).unwrap();
+        assert_eq!(received.len(), total);
+        assert!(rounds < 20_000, "la boucle tourne à vide : {rounds} tours");
+        drop(client);
         drop(harness);
         backend.join().unwrap();
     }

@@ -865,7 +865,8 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
         if not starting and is_master and not gate_acquired:
             # La préparation précède la création du reçu de commande.
             # Réserver la bascule côté coordinateur avant le dernier contrôle.
-            reserve_deadline = time.monotonic() + drain_timeout
+            # Une réponse en cours se termine en 60 s au plus côté maître.
+            reserve_deadline = time.monotonic() + (max(drain_timeout, 65) if drain_timeout else 0)
             while True:
                 reservation = run_cmd([str(link_path), "updates", "prepare-protected", gate_token], timeout=8)
                 try:
@@ -884,7 +885,8 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
                 if reply.get("code") == "update_operations_active" and time.monotonic() < reserve_deadline:
                     time.sleep(1)
                     continue
-                require_restart_condition(False, "réservation non confirmée, vérifier les préparations en cours et la version du coordinateur")
+                refusal = reply.get("code") if isinstance(reply.get("code"), str) else "sans réponse lisible"
+                require_restart_condition(False, f"réservation non confirmée, réponse du maître : {{refusal}}. update_operations_active = une préparation, un lancement ou une réponse est encore en cours")
             print(f"GATE:protected_active_restart({{gate_reason}})")
             # Recontrôler sous le bail. Ne pas retenir le service si une
             # commande est apparue pendant la réservation.
