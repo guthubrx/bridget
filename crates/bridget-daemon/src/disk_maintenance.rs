@@ -65,6 +65,12 @@ impl Default for DiskMaintenanceConfig {
     }
 }
 
+/// Les racines de données des workers peuvent être distinctes du namespace
+/// où la commande de maintenance enregistre la politique de l’hôte.
+pub(crate) fn conversation_retention_secs() -> i64 {
+    DiskMaintenanceConfig::load_default().retention_secs()
+}
+
 impl DiskMaintenanceConfig {
     pub fn normalized(mut self) -> Self {
         self.commit_view_retention_hours = self.commit_view_retention_hours.clamp(1, 720);
@@ -76,6 +82,10 @@ impl DiskMaintenanceConfig {
         self.db_sweep_interval_hours = self.db_sweep_interval_hours.clamp(1, 168);
         self.keep_db_backups = self.keep_db_backups.clamp(1, 10);
         self
+    }
+
+    pub(crate) fn retention_secs(&self) -> i64 {
+        i64::from(self.db_retention_days) * 86_400
     }
 
     pub fn load(namespace_root: &Path) -> Self {
@@ -410,7 +420,7 @@ pub fn run_db_maintenance(
 ) -> Result<DbMaintenanceReport, String> {
     let cfg = cfg.clone().normalized();
     let now = now_unix();
-    let cutoff = now.saturating_sub(i64::from(cfg.db_retention_days) * 86_400);
+    let cutoff = now.saturating_sub(cfg.retention_secs());
     let expired_cutoff = cutoff.min(now.saturating_sub(86_400));
 
     let db_bytes_before = fs::symlink_metadata(db_path).map(|m| m.len()).unwrap_or(0);
@@ -607,8 +617,7 @@ pub(crate) fn trim_federation_logs_default() -> usize {
 /// Sauvegarde sans perte tous les fichiers modifiés et non suivis (hors `.gitignore`) d'un
 /// worktree sale dans une référence Git dédiée `refs/bridget-salvage/<short_id>`, sans jamais
 /// modifier `HEAD` ni aucune branche `refs/heads/*`, en utilisant un index temporaire privé.
-/// Retourne le SHA après création exclusive de la référence et publication
-/// de la preuve qui permettra de restaurer le bon checkout.
+/// Retourne le SHA après création exclusive de la référence.
 pub(crate) fn salvage_dirty_worktree_to_git(
     toplevel: &Path,
     worktree_path: &Path,
@@ -678,37 +687,13 @@ pub(crate) fn salvage_dirty_worktree_to_git(
     };
 
     let result = (|| -> Result<String, String> {
-        let branch = run_with_idx(&["symbolic-ref", "--short", "HEAD"])?;
-        // Conserver aussi l'index : le contenu préparé peut différer à
-        // la fois du dernier commit et du fichier visible. En cas de
-        // conflits non résolus, write-tree échoue et le dossier reste.
-        let staged =
-            crate::workspace_git::run_git(worktree_path, &["write-tree"], Duration::from_secs(30))?
-                .complete()?;
-        let staged_commit = run_with_idx(&[
-            "commit-tree",
-            &staged,
-            "-p",
-            &head_sha,
-            "-m",
-            "Index avant sauvegarde",
-        ])?;
-        run_with_idx(&["read-tree", &staged])?;
+        run_with_idx(&["read-tree", &head_sha])?;
         let mut add_args = vec!["-c", "advice.addIgnoredFile=false", "add", "-A", "--", "."];
         add_args.extend(BUILD_OUTPUT_EXCLUDES);
         run_with_idx(&add_args)?;
         let tree_sha = run_with_idx(&["write-tree"])?;
         let msg = format!("bridget-salvage: {clean_id}");
-        let commit_sha = run_with_idx(&[
-            "commit-tree",
-            &tree_sha,
-            "-p",
-            &head_sha,
-            "-p",
-            &staged_commit,
-            "-m",
-            &msg,
-        ])?;
+        let commit_sha = run_with_idx(&["commit-tree", &tree_sha, "-p", &head_sha, "-m", &msg])?;
         if commit_sha.len() != 40 || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("salvage_commit_invalid".into());
         }
@@ -744,13 +729,6 @@ pub(crate) fn salvage_dirty_worktree_to_git(
         if !ver.status.success() || String::from_utf8_lossy(&ver.stdout).trim() != commit_sha {
             return Err("salvage_verify_mismatch".into());
         }
-        crate::workspace_git::save_salvage(
-            toplevel,
-            worktree_path,
-            &branch,
-            &ref_name,
-            &commit_sha,
-        )?;
         Ok(commit_sha)
     })();
 

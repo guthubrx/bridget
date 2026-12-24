@@ -80,7 +80,6 @@ fn lineage_task(task_id: &str, owner: &str, state: &str) -> crate::delegation::T
             child_requests: None,
             workspace: None,
             resume_task_id: None,
-            resume_fallback_context: None,
             keep_alive_secs: None,
             brief: None,
         },

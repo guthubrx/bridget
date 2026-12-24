@@ -1987,7 +1987,7 @@ fn native154_conservation_retention_150_active_kept_et_rejeu_expire() {
 
 // Même harnais que workspace_git_tests : l'environnement privé appartient au
 // fils de test. Git lent dort dans son propre PID Python, sans enfant orphelin.
-// Six usages : création, rapport, délai, version, même clé et trace de fin.
+// Création, rapport, délai, version, même clé, trace de fin et rétention.
 fn isolated154(case: &str, test: &str, check: impl FnOnce(&Path)) {
     const KEY: &str = "BRIDGET_NATIVE154_ISOLATED_ROOT";
     if let Some(root) = std::env::var_os(KEY) {
@@ -2027,7 +2027,7 @@ fn isolated154(case: &str, test: &str, check: impl FnOnce(&Path)) {
         // Bien au-delà du délai Git de 20 s : la borne reste lisible sous charge.
         "timeout" => 90,
         "create" | "same-key" | "report" => 2,
-        "trace" | "old" => 0,
+        "trace" | "old" | "retention" => 0,
         _ => panic!("cas privé inconnu"),
     };
     let script = format!(
@@ -2731,17 +2731,17 @@ fn resume339_worktree_conserve_repris_sans_creation_et_deplacement_refuse() {
         source.workspace.as_mut().unwrap().state = crate::delegation::WorkspaceState::Kept;
         st.delegation_store.save(&source).unwrap();
     }
+    let dir = fixture
+        .root
+        .parent()
+        .unwrap()
+        .join("sessions")
+        .join(&source.child);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
     let mut next = request("reprise339");
-    if let NativeDelegationRequest::Delegate {
-        resume_task_id,
-        resume_fallback_context,
-        ..
-    } = &mut next
-    {
+    if let NativeDelegationRequest::Delegate { resume_task_id, .. } = &mut next {
         *resume_task_id = Some(source.task_id.clone());
-        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-            "contexte privé".into(),
-        ));
     }
     let original = Path::new(&source.cwd);
     let absent = original.with_extension("absent");
@@ -2795,17 +2795,17 @@ fn revision339_reconstitue_worktree_sur_branche_conservee() {
         source.workspace.as_mut().unwrap().state = crate::delegation::WorkspaceState::Kept;
         st.delegation_store.save(&source).unwrap();
     }
+    let dir = fixture
+        .root
+        .parent()
+        .unwrap()
+        .join("sessions")
+        .join(&source.child);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
     let mut next = request("reprise339");
-    if let NativeDelegationRequest::Delegate {
-        resume_task_id,
-        resume_fallback_context,
-        ..
-    } = &mut next
-    {
+    if let NativeDelegationRequest::Delegate { resume_task_id, .. } = &mut next {
         *resume_task_id = Some(source.task_id.clone());
-        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-            "contexte privé".into(),
-        ));
     }
     let original = Path::new(&source.cwd);
     let head = git154(original, &["rev-parse", "HEAD"]);
@@ -2879,7 +2879,7 @@ fn revision4_echec_restauration_retrait_du_seul_nouveau_dossier() {
 }
 
 #[test]
-fn revision4_sauvetages_distincts_et_restauration_sans_ecrasement() {
+fn revision5_sauvetages_distincts_et_checkout_propre() {
     let f = fixture154("sauvegarde4");
     let record = seed_workspace154(&f).workspace.unwrap();
     let path = Path::new(&record.path);
@@ -2905,11 +2905,10 @@ fn revision4_sauvetages_distincts_et_restauration_sans_ecrasement() {
     assert!(refs.contains(&first) && refs.contains(&last));
     git154(&f.root, &["worktree", "remove", "--force", &record.path]);
     let restored = crate::workspace_git::restore_retained(&record).unwrap();
-    assert!(restored.salvage.unwrap().restored);
-    assert_eq!(git154(path, &["show", ":a.rs"]), "index");
-    assert_eq!(fs::read_to_string(path.join("a.rs")).unwrap(), "fichier");
-    assert!(!path.join("sub/a.rs").exists());
-    assert_eq!(fs::read_to_string(path.join("note")).unwrap(), "récent");
+    let reference = restored.salvage.unwrap().reference;
+    assert_eq!(git154(&f.root, &["rev-parse", &reference]), last);
+    assert!(git154(path, &["status", "--porcelain"]).is_empty());
+    assert!(!path.join("note").exists());
     fs::write(path.join("note"), "travail en cours").unwrap();
     crate::workspace_git::restore_retained(&record).unwrap();
     assert_eq!(
@@ -2956,11 +2955,53 @@ fn revision4_branche_avancee_reference_visible_sans_ecrasement() {
     task.workspace = Some(recovered);
     let view = task_view(&task, None, true);
     assert_eq!(view["workspace"]["salvage"]["reference"], reference);
-    assert_eq!(view["workspace"]["salvage"]["restored"], false);
     assert!(
         remote_mission_message(&task)
             .unwrap()
             .body
             .contains(&reference)
     );
+}
+
+#[test]
+fn revision5_retention_commune_au_worker_et_a_la_branche() {
+    isolated154(
+        "retention",
+        "revision5_retention_commune_au_worker_et_a_la_branche",
+        |root| {
+            let config = crate::disk_maintenance::DiskMaintenanceConfig {
+                db_retention_days: 12,
+                ..Default::default()
+            };
+            config.save(&root.join("ns")).unwrap();
+            let f = fixture154("retention5");
+            let record = seed_workspace154(&f).workspace.unwrap();
+            crate::workspace_git::restore_retained(&record).unwrap();
+            let marker = fs::read_dir(f.root.join(".git/bridget-resume"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(
+                fs::read_to_string(marker).unwrap(),
+                (12 * 86400).to_string()
+            );
+
+            let sessions = root.join("worker/sessions");
+            let dir = sessions.join(Uuid::new_v4().to_string());
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("codex_provider_thread");
+            fs::write(&file, b"thread").unwrap();
+            fs::write(dir.join("native_session"), b"codex_provider_thread").unwrap();
+            for day in [11, 13] {
+                crate::native_session::collect(
+                    &sessions,
+                    unix_timestamp() + day * 86400,
+                    &HashSet::new(),
+                );
+                assert_eq!(file.exists(), day == 11);
+            }
+        },
+    )
 }

@@ -1005,22 +1005,14 @@ pub(crate) struct CommitViewRecord {
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceSalvage {
     pub reference: String,
-    pub restored: bool,
 }
 
 impl WorkspaceSalvage {
     pub fn message(&self) -> String {
-        if self.restored {
-            format!(
-                "Travail non commité restauré depuis {}. Vérifiez git status avant de continuer.",
-                self.reference
-            )
-        } else {
-            format!(
-                "Travail non commité conservé dans {}. Restauration automatique impossible sans risque. Comparez avec git diff HEAD {} avant de modifier ce dossier.",
-                self.reference, self.reference
-            )
-        }
+        format!(
+            "Travail non commité conservé dans {}. Comparez avec git diff HEAD {} avant de modifier ce dossier.",
+            self.reference, self.reference
+        )
     }
 }
 
@@ -1335,21 +1327,6 @@ pub(crate) fn format_pre_timeout_warning(task_id: &str, remaining_secs: i64) -> 
 }
 
 impl Task {
-    pub(crate) fn resume_fallback(
-        &self,
-    ) -> Option<&bridget_transport::protocol::ResumeFallbackContext> {
-        if self.round_no() != 1 || self.mission_issued_at.is_some() {
-            return None;
-        }
-        match &self.request {
-            NativeDelegationRequest::Delegate {
-                resume_fallback_context,
-                ..
-            } => resume_fallback_context.as_ref(),
-            _ => None,
-        }
-    }
-
     pub(crate) fn admitted_parent(
         &self,
     ) -> Result<Option<&bridget_transport::protocol::ProviderPermissions>, String> {
@@ -1743,6 +1720,7 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             )?;
         }
         crate::convergence_metrics::ensure_schema(&tx)?;
+        crate::advisors::ensure_schema(&tx)?;
         // Note facultative du parent sur une mission rendue ; la dernière note gagne.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS mission_quality_notes(

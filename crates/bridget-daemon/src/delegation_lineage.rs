@@ -61,16 +61,8 @@ fn tree_age(tree: &[Task]) -> i64 {
 
 impl Task {
     pub(crate) fn conversation(&self) -> &str {
-        // Un repli attesté commence une conversation distincte. Sans preuve
-        // d'issue, conserver le verrou de la conversation demandée.
         self.session_resume
             .as_ref()
-            .filter(|_| {
-                self.session_resumed != Some(false)
-                    || (self.state == "failed"
-                        && self.error.as_deref() == Some("resume_session_missing")
-                        && self.mission_issued_at.is_none())
-            })
             .map_or(&self.task_id, |resume| &resume.root_task_id)
     }
 

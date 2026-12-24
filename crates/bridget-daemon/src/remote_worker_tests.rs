@@ -4110,7 +4110,7 @@ fn c19_control_request(runtime: &WorkerRuntime, prepared: &PreparedRuntime) -> W
         command,
         request: WorkerRequestOperation::StartDetailed {
             start: WorkerStart {
-                resume_fallback_context: None,
+                resume_child_id: None,
                 neutral_context: false,
                 prepared_token: prepared.prepared.token.clone(),
                 child_id: "view-child".into(),
@@ -8637,7 +8637,7 @@ fn worker162_runtime_rejeu_reserved_reste_unknown_sans_bootstrap() {
     let mut placement = placement();
     placement.definition_digest = definition.digest.clone();
     let mut start = WorkerStart {
-        resume_fallback_context: None,
+        resume_child_id: None,
         neutral_context: false,
         prepared_token: "token-perdu".into(),
         child_id: "child162".into(),
@@ -8737,7 +8737,7 @@ fn worker162_reprise_frontieres_durables_ne_reemet_ni_bootstrap_ni_release() {
         let mut placement = placement();
         placement.definition_digest = definition.digest.clone();
         let start = WorkerStart {
-            resume_fallback_context: None,
+            resume_child_id: None,
             neutral_context: false,
             prepared_token: "token-avant-crash".into(),
             child_id: "child162".into(),
@@ -9913,7 +9913,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     quota_command.instance_id = "instance-quota198".into();
     quota_command.generation = 1;
     let quota_start = WorkerStart {
-        resume_fallback_context: None,
+        resume_child_id: None,
         neutral_context: false,
         prepared_token: root_prepared.token.clone(),
         child_id: "child-quota198".into(),
@@ -10299,7 +10299,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     launched.instance_id = "new-instance-198".into();
     launched.generation = 2;
     let start = WorkerStart {
-        resume_fallback_context: None,
+        resume_child_id: None,
         neutral_context: false,
         prepared_token: fresh.token.clone(),
         child_id: "child-198".into(),
@@ -10443,7 +10443,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     refused_command.instance_id = "i".repeat(201);
     refused_command.generation = 1;
     let start = WorkerStart {
-        resume_fallback_context: None,
+        resume_child_id: None,
         neutral_context: false,
         prepared_token: ready.token,
         child_id: "child162".into(),
@@ -10488,7 +10488,6 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     let child = uuid::Uuid::new_v4().to_string();
     resume.resume = Some(bridget_transport::protocol::WorkerSessionResume {
         child_id: child.clone(),
-        fallback_allowed: false,
         execution_cwd: record.path.clone(),
         worktree: prepared.workspace.clone(),
     });
@@ -10532,7 +10531,6 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
         }
         shared.resume = Some(bridget_transport::protocol::WorkerSessionResume {
             child_id: child.clone(),
-            fallback_allowed: false,
             execution_cwd: project.to_string_lossy().into_owned(),
             worktree: None,
         });
@@ -10577,14 +10575,14 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     git(&project, &["branch", &record.branch, retained_head.trim()]);
     let resumed = runtime.prepare(&successor, &resume).unwrap();
     assert_eq!(resumed.placement.execution_cwd, record.path);
+    let reference = resumed.workspace.as_ref().unwrap()["salvage"]["reference"]
+        .as_str()
+        .unwrap();
     assert_eq!(
-        resumed.workspace.as_ref().unwrap()["salvage"]["restored"],
-        true
-    );
-    assert_eq!(
-        fs::read_to_string(checkout.join("note")).unwrap(),
+        git(&project, &["show", &format!("{reference}:note")]).trim(),
         "brouillon"
     );
+    assert!(!checkout.join("note").exists());
     {
         // Un lecteur antérieur refuse toute extension de WorkerPrepare.
         let mut launched = successor.clone();
@@ -10603,26 +10601,35 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
             .unwrap();
         let prepared = &runtime.prepared[&successor.command_id];
         store.bind_preparation(&launched, prepared).unwrap();
-        use bridget_transport::protocol::WorkerStartupFailure;
-        store
-            .record_startup_outcome(
-                &launched,
-                Some(WorkerStartupFailure::ResumeSessionMissing),
-                Some(1),
-            )
-            .unwrap();
-        let receipt = store.command_path(&launched);
-        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
-        assert!(raw["preparation"][0].get("resume").is_none());
-        assert_eq!(raw["startup_failure"], "negotiation_failed");
+        let mut expected = store.command(&launched).unwrap();
+        let mut request = prepared.request.clone();
+        request.resume = None;
+        let mut original = prepared.prepared.clone();
+        original
+            .workspace
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("salvage");
+        let workspace_proof =
+            proof::read_workspace_receipt(&runtime.store.root, &runtime.identity, &successor)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            workspace_proof.prepare_digest,
+            json_digest(&(&successor, &request)).unwrap()
+        );
+        expected.preparation = Some((request, original));
+        assert_eq!(
+            fs::read(store.command_path(&launched)).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
         drop(store);
         let store = WorkerStore::open(&root, runtime.identity.clone()).unwrap();
-        let expected = Some((prepared.request.clone(), prepared.prepared.clone()));
-        assert_eq!(store.command(&launched).unwrap().preparation, expected);
-        assert_eq!(store.commands().unwrap()[0].preparation, expected);
         assert_eq!(
-            store.command(&launched).unwrap().startup_failure,
-            Some(WorkerStartupFailure::ResumeSessionMissing)
+            store.commands().unwrap()[0].preparation,
+            expected.preparation
         );
     }
     runtime
@@ -10663,7 +10670,9 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
         "codex_provider_thread",
     )
     .unwrap();
-    let later = worker_now() + crate::native_session::RETENTION_SECS + 60;
+    let later = worker_now()
+        + crate::disk_maintenance::DiskMaintenanceConfig::default().retention_secs()
+        + 60;
     runtime.collect_native_sessions(later).unwrap();
     assert!(sessions.join(&child).join("codex_provider_thread").exists());
     runtime.prepared.remove(&successor.command_id);
@@ -11604,7 +11613,7 @@ fn spec185_capabilities_remain_independent_and_reject_unoffered_origin_proof() {
 
 fn start198(deadline_at: i64) -> WorkerStart {
     WorkerStart {
-        resume_fallback_context: None,
+        resume_child_id: None,
         neutral_context: false,
         prepared_token: "token-198".into(),
         child_id: "child-198".into(),

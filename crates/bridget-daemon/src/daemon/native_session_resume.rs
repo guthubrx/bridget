@@ -1,9 +1,9 @@
 //! Admission d'une nouvelle tâche dans une conversation close.
 //! Aucune permission ni identité d'enfant n'est héritée.
 use super::*;
-use crate::delegation::{SessionResume, WorkspaceStrategy};
+use crate::delegation::SessionResume;
 use bridget_transport::protocol::{
-    ResolvedAgentDefinition, WorkerSessionResume, validate_session_resume,
+    ResolvedAgentDefinition, WorkerCapability, WorkerSessionResume, validate_session_resume,
 };
 
 pub(super) const ROUTE: &str = "resume_route_unavailable";
@@ -18,6 +18,24 @@ pub(super) fn link(task: &Task) -> SessionResume {
     }
 }
 
+pub(super) fn eligible(task: &Task) -> bool {
+    !requests_neutral_context(&task.request)
+        && task.commit_view_prepare.is_none()
+        && task.workspace.as_ref().is_none_or(|record| {
+            matches!(
+                record.strategy,
+                crate::delegation::WorkspaceStrategy::Worktree
+            )
+        })
+        && !matches!(
+            task.request,
+            NativeDelegationRequest::Delegate {
+                workspace: Some(WorkspaceRequest::CommitView {}),
+                ..
+            }
+        )
+}
+
 fn source(
     st: &DaemonState,
     owner: &str,
@@ -30,20 +48,8 @@ fn source(
     let old = st.delegation_store.get(id)?.ok_or(UNAVAILABLE)?;
     if !can_own_task(st, &old, owner, instance)?
         || context.is_some()
-        || requests_neutral_context(&old.request)
-        || old.commit_view_prepare.is_some()
+        || !eligible(&old)
         || matches!(workspace, Some(WorkspaceRequest::CommitView {}))
-        || old
-            .workspace
-            .as_ref()
-            .is_some_and(|w| matches!(w.strategy, WorkspaceStrategy::CommitView))
-        || matches!(
-            old.request,
-            NativeDelegationRequest::Delegate {
-                workspace: Some(WorkspaceRequest::CommitView {}),
-                ..
-            }
-        )
     {
         return Err(UNAVAILABLE.into());
     }
@@ -109,6 +115,17 @@ fn source(
     }
     if old.child_instance.is_none() || uuid::Uuid::parse_str(&old.child).is_err() {
         return Err("resume_session_missing".into());
+    }
+    if let Some(remote) = &old.remote_placement {
+        let provision = st.registry.machine(&remote.machine_id).map_err(|_| ROUTE)?;
+        let worker = st.remote_workers.get(&remote.machine_id).ok_or(ROUTE)?;
+        if provision.worker_id != remote.worker_id
+            || !worker
+                .capabilities
+                .contains(&WorkerCapability::SessionResumeV1)
+        {
+            return Err(ROUTE.into());
+        }
     }
     Ok(old)
 }
@@ -176,37 +193,19 @@ pub(super) fn pin(
         });
     let candidate = candidates.next().ok_or(ROUTE)?;
     let pin = request.pin.as_ref();
+    let conflicts =
+        |asked: &Option<String>, expected: &String| asked.as_ref().is_some_and(|v| v != expected);
     if candidates.next().is_some()
-        || request
-            .project_id
-            .as_ref()
-            .is_some_and(|p| project_id.as_ref() != Some(p))
-        || [
-            (request.machine_id.as_ref(), &candidate.machine_id),
-            (
-                pin.and_then(|p| p.machine_id.as_ref()),
-                &candidate.machine_id,
-            ),
-            (request.engine.as_ref(), &candidate.engine),
-            (pin.and_then(|p| p.engine.as_ref()), &candidate.engine),
-            (request.model.as_ref(), model),
-            (pin.and_then(|p| p.model.as_ref()), model),
-            (request.connection_id.as_ref(), &candidate.connection_id),
-        ]
-        .into_iter()
-        .any(|(asked, expected)| asked.is_some_and(|v| v != expected))
-    {
-        return Err(ROUTE.into());
-    }
-    if let Some(remote) = &old.remote_placement
-        && !st
-            .remote_workers
-            .get(&remote.machine_id)
-            .is_some_and(|worker| {
-                worker
-                    .capabilities
-                    .contains(&bridget_transport::protocol::WorkerCapability::SessionResumeV1)
-            })
+        || request.project_id.is_some() && &request.project_id != project_id
+        || conflicts(&request.machine_id, &candidate.machine_id)
+        || conflicts(&request.engine, &candidate.engine)
+        || conflicts(&request.model, model)
+        || conflicts(&request.connection_id, &candidate.connection_id)
+        || pin.is_some_and(|pin| {
+            conflicts(&pin.machine_id, &candidate.machine_id)
+                || conflicts(&pin.model, model)
+                || conflicts(&pin.engine, &candidate.engine)
+        })
     {
         return Err(ROUTE.into());
     }
@@ -228,8 +227,6 @@ pub(super) fn check(
 ) -> Result<Option<Task>, String> {
     let NativeDelegationRequest::Delegate {
         resume_task_id,
-        resume_fallback_context,
-        task,
         machine_id,
         project_id,
         agent_type,
@@ -243,11 +240,7 @@ pub(super) fn check(
     else {
         return Err(UNAVAILABLE.into());
     };
-    validate_session_resume(
-        resume_task_id.as_deref(),
-        resume_fallback_context.as_ref(),
-        task,
-    )?;
+    validate_session_resume(resume_task_id.as_deref())?;
     let Some(id) = resume_task_id else {
         return Ok(None);
     };
@@ -274,21 +267,7 @@ pub(super) fn check(
     {
         return Err(ROUTE.into());
     }
-    if let Some(remote) = &old.remote_placement {
-        let provision = st.registry.machine(&remote.machine_id).map_err(|_| ROUTE)?;
-        if provision.worker_id != remote.worker_id
-            || !st
-                .remote_workers
-                .get(&remote.machine_id)
-                .is_some_and(|session| {
-                    session
-                        .capabilities
-                        .contains(&bridget_transport::protocol::WorkerCapability::SessionResumeV1)
-                })
-        {
-            return Err(ROUTE.into());
-        }
-    } else {
+    if old.remote_placement.is_none() {
         let target = st
             .registry
             .resolved_definition(agent_type)
@@ -299,9 +278,7 @@ pub(super) fn check(
             .parent()
             .ok_or("resume_session_missing")?
             .join("sessions");
-        if resume_fallback_context.is_none()
-            && crate::native_session::load(&root, &old.child, &old.definition.protocol).is_none()
-        {
+        if crate::native_session::load(&root, &old.child, &old.definition.protocol).is_none() {
             return Err("resume_session_missing".into());
         }
     }
@@ -330,11 +307,7 @@ pub(super) fn verify_target(
     Ok(())
 }
 
-pub(super) fn worker_request(
-    child: &str,
-    task: &Task,
-    fallback_allowed: bool,
-) -> WorkerSessionResume {
+pub(super) fn worker_request(child: &str, task: &Task) -> WorkerSessionResume {
     let worktree = task.workspace.as_ref().map(|record| {
         let mut anchor = record.clone();
         anchor.commits.clear();
@@ -343,7 +316,6 @@ pub(super) fn worker_request(
     WorkerSessionResume {
         child_id: child.into(),
         execution_cwd: task.cwd.clone(),
-        fallback_allowed,
         worktree,
     }
 }

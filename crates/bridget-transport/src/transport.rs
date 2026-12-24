@@ -53,43 +53,22 @@ pub trait Transport: Send {
 /// Le wrapper doit les conserver et fermer les admissions, jamais relancer.
 #[derive(Debug)]
 pub struct RetainedStart {
-    group_stopped: bool,
-    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
+    child: std::process::Child,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 impl RetainedStart {
     pub(crate) fn new(child: std::process::Child, reader: std::thread::JoinHandle<()>) -> Self {
-        Self::shared(
-            std::sync::Arc::new(std::sync::Mutex::new(child)),
-            Some(reader),
-        )
-    }
-    pub(crate) fn shared(
-        child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
-        reader: Option<std::thread::JoinHandle<()>>,
-    ) -> Self {
         Self {
             child,
-            reader,
-            group_stopped: false,
+            reader: Some(reader),
         }
     }
     pub fn process_id(&self) -> u32 {
-        self.child.lock().unwrap_or_else(|e| e.into_inner()).id()
+        self.child.id()
     }
     pub fn stop(&mut self, budget: std::time::Duration) -> std::io::Result<()> {
         let deadline = std::time::Instant::now() + budget;
-        {
-            let mut child = self
-                .child
-                .try_lock()
-                .map_err(|_| std::io::Error::other("processus encore occupé"))?;
-            if !self.group_stopped {
-                let group = crate::managed_session::adapter_owns_group(&child);
-                crate::managed_session::stop_owned_child(&mut child, group, budget)?;
-                self.group_stopped = true;
-            }
-        }
+        crate::managed_session::stop_owned_child(&mut self.child, true, budget)?;
         while self.reader.as_ref().is_some_and(|v| !v.is_finished()) {
             if std::time::Instant::now() >= deadline {
                 return Err(std::io::Error::new(
@@ -105,26 +84,5 @@ impl RetainedStart {
                 .map_err(|_| std::io::Error::other("lecture fournisseur en échec"))?;
         }
         Ok(())
-    }
-}
-
-impl Drop for RetainedStart {
-    fn drop(&mut self) {
-        // Un échec de la preuve douce interdit déjà tout repli. Quand le
-        // propriétaire renonce définitivement au lancement, fermer aussi
-        // le groupe qui n'a pas coopéré, sans convertir le refus en succès.
-        if !self.group_stopped {
-            match self.child.try_lock() {
-                Ok(mut child) => {
-                    if let Err(error) = crate::managed_session::terminate_adapter(&mut child) {
-                        log::warn!("Arrêt final du lancement non confirmé : {error}");
-                    }
-                }
-                Err(_) => log::warn!("Arrêt final du lancement non confirmé, processus occupé"),
-            }
-        }
-        if let Some(reader) = self.reader.take() {
-            crate::managed_session::finish_thread(reader);
-        }
     }
 }

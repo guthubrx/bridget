@@ -618,9 +618,9 @@ fn publish_remote_final(
     Ok(true)
 }
 
-// Un fournisseur peut avoir son propre groupe de processus. Le gestionnaire
-// du signal écrit un booléen. Le thread principal ferme ensuite le transport
-// qu'il possède, sans rechercher de PID externe.
+// Seulement pour une mission native liée à l'instance de ce wrapper. Le
+// gestionnaire du signal ne fait qu'écrire un booléen ; le thread principal
+// ferme ensuite le transport qu'il possède, sans rechercher de PID externe.
 struct NativeTerminationSignal {
     requested: Arc<AtomicBool>,
     registration: signal_hook::SigId,
@@ -4920,10 +4920,9 @@ fn spawn_managed_session_transport(
     socket: &Path,
     repair: Option<(&serde_json::Value, &str)>,
     session_root: &Path,
-    resume: Option<(&str, &crate::native_session::Launch)>,
+    resume_id: Option<&str>,
     neutral: Option<&NeutralReader>,
 ) -> Result<Box<dyn ManagedSession>, Box<dyn std::error::Error>> {
-    let resume_id = resume.map(|(id, _)| id);
     let child_policy = repair
         .map(|v| Ok(Some(v.0.clone())))
         .unwrap_or_else(|| {
@@ -4953,7 +4952,6 @@ fn spawn_managed_session_transport(
             let is_cursor = matches!(basename, Some("cursor-agent" | "agent"));
             let mut acp_args = Vec::with_capacity(native_args.len() + 4);
             let mut session_config = bridget_transport::acp::AcpSessionConfig {
-                inherit_wrapper_group: inherit_stderr,
                 resume_session_id: resume_id.map(str::to_owned),
                 ..Default::default()
             };
@@ -5095,16 +5093,13 @@ fn spawn_managed_session_transport(
                 neutral: neutral.cloned(),
             };
             let environment = string_environment(mcp_environment);
-            if let Some((id, launch)) = resume {
-                return Ok(Box::new(
-                    ClaudeStreamJsonTransport::spawn_resuming_with_budget(
-                        options,
-                        &environment,
-                        inherit_stderr,
-                        id,
-                        launch.remaining(),
-                    )?,
-                ));
+            if let Some(id) = resume_id {
+                return Ok(Box::new(ClaudeStreamJsonTransport::spawn_resuming(
+                    options,
+                    &environment,
+                    inherit_stderr,
+                    id,
+                )?));
             }
             if inherit_stderr {
                 Ok(Box::new(
@@ -5157,7 +5152,7 @@ fn spawn_managed_session_transport(
                 dynamic_tool_handler,
             };
             let environment = string_environment(mcp_environment);
-            if repair.is_some() || resume_id.is_some() {
+            if repair.is_some() {
                 return Ok(Box::new(
                     CodexAppServerTransport::spawn_repair_with_environment(
                         options,
@@ -5716,53 +5711,45 @@ fn spawn_initial_managed_transport(
         );
         Ok((Box::new(native), None, Some(binding)))
     } else {
-        let budget = native.and_then(|b| b.resume.as_ref()).map(|launch| {
-            bridget_transport::managed_session::StartupBudget::new(
-                launch.remaining(),
-                termination.map(|t| t.requested.clone()),
-            )
-        });
         let spawn = |id: Option<&str>| {
-            let start = || {
-                spawn_managed_session_transport(
-                    agent_type,
-                    definition,
-                    native_args,
-                    mcp_environment,
-                    mcp_servers.clone(),
-                    inherit_stderr,
-                    home,
-                    effective_name.clone(),
-                    instance_id,
-                    socket,
-                    None,
-                    session_root,
-                    id.zip(native.and_then(|bootstrap| bootstrap.resume.as_ref())),
-                    neutral,
-                )
-            };
-            if let Some(budget) = &budget {
-                if budget.remaining().is_zero() {
-                    return Err("resume_session_missing".into());
-                }
-                budget.run(start)
-            } else {
-                start()
-            }
+            spawn_managed_session_transport(
+                agent_type,
+                definition,
+                native_args,
+                mcp_environment,
+                mcp_servers.clone(),
+                inherit_stderr,
+                home,
+                effective_name.clone(),
+                instance_id,
+                socket,
+                None,
+                session_root,
+                id,
+                neutral,
+            )
         };
-        if let Some(bootstrap) = native.filter(|_| neutral.is_none()) {
-            let (transport, resumed) = crate::native_session::start(
+        let Some(bootstrap) = native.filter(|_| neutral.is_none()) else {
+            return Ok((spawn(None)?, None, None));
+        };
+        let start = || {
+            crate::native_session::start(
                 session_root,
                 effective_name.as_deref().ok_or("identity_unavailable")?,
-                &bootstrap.mission_id,
                 &definition.protocol,
                 bootstrap.resume.as_ref(),
                 spawn,
-            )?;
-            Ok((transport, resumed, None))
-        } else {
-            Ok((spawn(None)?, None, None))
-        }
+            )
+        };
+        let (transport, resumed) = match &bootstrap.resume {
+            Some(launch) => bridget_transport::managed_session::StartupBudget::new(
+                launch.remaining(),
+                termination.map(|t| t.requested.clone()),
+            )
+            .run(start)?,
+            None => start()?,
+        };
+        Ok((transport, resumed, None))
     }
 }
 
@@ -6308,18 +6295,17 @@ fn launch_session_with_status(
         journal_root = context.journal_root();
         crate::environment::ensure_private_directory(&journal_root)?;
     }
-    // ACP partage le groupe du wrapper et conserve la disposition
-    // ordinaire de TERM. Codex géré possède un groupe distinct à fermer.
-    let handle_term = native_bootstrap.is_some()
-        || (managed_reporter.is_some() && definition.protocol == "codex_app_server");
+    let native_bootstrap_for_signal = native_bootstrap.as_ref();
     // Fixture de crash : SIGTERM doit terminer le wrapper bloqué sur la FIFO.
     // Comme les handlers daemon cfg(test), aucun handler coopératif n'est installé.
     #[cfg(feature = "test-support")]
-    let handle_term = handle_term && {
+    let native_bootstrap_for_signal = native_bootstrap_for_signal.filter(|_| {
         !(std::env::var_os(crate::test_sync::DIRECTORY_ENV).is_some()
             && std::env::var("BRIDGET_T010_DEFAULT_TERM").ok().as_deref() == Some("1"))
-    };
-    let native_termination = handle_term.then(NativeTerminationSignal::new).transpose()?;
+    });
+    let native_termination = native_bootstrap_for_signal
+        .map(|_| NativeTerminationSignal::new())
+        .transpose()?;
     #[cfg(target_os = "linux")]
     let remote_drain = remote_result_context
         .as_ref()
@@ -7894,7 +7880,14 @@ fn relay_resume_rejection(
     mut reconnect: impl FnMut() -> bool,
 ) -> bool {
     loop {
-        send_wrapper_message(writer, WrapperToDaemon::SessionResumeRejected);
+        send_wrapper_message(
+            writer,
+            WrapperToDaemon::JournalReady {
+                receipt_probe: false,
+                session_saved: false,
+                session_resumed: Some(false),
+            },
+        );
         if writer.lock().recover_poison().is_some() {
             return true;
         }

@@ -965,6 +965,16 @@ impl RemoteFixture {
         control: &mut Control,
         label: &str,
     ) -> (WorkerCommandIdentity, WorkerStart, i64, ManagedMarker) {
+        let (command, start) = self.prepare_only(control, label, None);
+        self.start_prepared(control, label, command, start)
+    }
+    fn prepare_only(
+        &mut self,
+        control: &mut Control,
+        label: &str,
+        resume: Option<WorkerSessionResume>,
+    ) -> (WorkerCommandIdentity, WorkerStart) {
+        let resume_child_id = resume.as_ref().map(|r| r.child_id.clone());
         let mut command = WorkerCommandIdentity {
             command_id: format!("command162-{label}"),
             task_id: format!("task162-{label}"),
@@ -972,7 +982,7 @@ impl RemoteFixture {
             generation: 0,
         };
         let prepare = WorkerPrepare {
-            resume: None,
+            resume,
             service_tier: None,
             machine_id: identity().machine_id,
             project_id: "project162".into(),
@@ -1017,7 +1027,7 @@ impl RemoteFixture {
         command.instance_id = format!("instance162-{label}");
         command.generation = if label == "restart" { 2 } else { 1 };
         let start = WorkerStart {
-            resume_fallback_context: None,
+            resume_child_id,
             neutral_context: false,
             prepared_token: prepared.token,
             child_id: uuid::Uuid::new_v4().to_string(),
@@ -1029,6 +1039,15 @@ impl RemoteFixture {
             effective_posture: prepared.effective_posture,
             deadline_at: now() + 120,
         };
+        (command, start)
+    }
+    fn start_prepared(
+        &mut self,
+        control: &mut Control,
+        label: &str,
+        command: WorkerCommandIdentity,
+        start: WorkerStart,
+    ) -> (WorkerCommandIdentity, WorkerStart, i64, ManagedMarker) {
         if label == "restart" {
             let mut stale = start.clone();
             stale.prepared_token = format!("previous-{}", stale.prepared_token);
@@ -1508,6 +1527,38 @@ fn worker163_probe_groupe_huit_profils_sans_prepare_ni_lancement() {
             .iter()
             .all(|event| event["event"] != "started162")
     );
+}
+
+#[test]
+fn revision5_worker_redemarre_entre_prepare_et_start_sans_lancement() {
+    let mut f = RemoteFixture::new();
+    let mut control = f.start_worker();
+    let child_id = uuid::Uuid::new_v4().to_string();
+    let dir = f.worker_state.join("sessions").join(&child_id);
+    fs::create_dir_all(&dir).unwrap();
+    support::private_write(&dir.join("codex_provider_thread"), b"thread-before").unwrap();
+    let resume = WorkerSessionResume {
+        child_id,
+        execution_cwd: f
+            .fixture
+            .root
+            .join("project")
+            .to_string_lossy()
+            .into_owned(),
+        worktree: None,
+    };
+    let (command, start) = f.prepare_only(&mut control, "resume", Some(resume));
+    drop(control);
+    f.stop_worker();
+    let mut next = f.start_worker();
+    assert_eq!(
+        next.request(&command, WorkerRequestOperation::Start { start }),
+        WorkerResponseOperation::Rejected {
+            reason: WorkerRefusal::PrepareExpired
+        }
+    );
+    assert!(!f.receipt_path(&command).exists());
+    assert_eq!(f.starts(&command.instance_id), 0);
 }
 
 #[test]
@@ -2970,7 +3021,7 @@ fn worker168_probe128_connexion_revoquee_prepare_et_base_epinglee() {
     inspection_start_command.instance_id = uuid::Uuid::new_v4().to_string();
     inspection_start_command.generation = 1;
     let inspection_start = WorkerStart {
-        resume_fallback_context: None,
+        resume_child_id: None,
         neutral_context: false,
         prepared_token: inspected.token.clone(),
         child_id: uuid::Uuid::new_v4().to_string(),
@@ -3165,7 +3216,7 @@ fn worker168_probe128_connexion_revoquee_prepare_et_base_epinglee() {
     start_command.instance_id = uuid::Uuid::new_v4().to_string();
     start_command.generation = 1;
     let start = WorkerStart {
-        resume_fallback_context: None,
+        resume_child_id: None,
         neutral_context: false,
         prepared_token: prepared.token,
         child_id: uuid::Uuid::new_v4().to_string(),

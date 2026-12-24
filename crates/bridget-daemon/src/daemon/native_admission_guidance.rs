@@ -306,7 +306,7 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
         ),
         "resume_session_missing" => (
             "Vérifiez la disponibilité de la session sur la machine de la tâche close.",
-            "La session du moteur est absente ou sa reprise ne peut être confirmée. Après vérification du reçu et de l'arrêt, demandez à l'utilisateur le contexte à fournir dans resume_fallback_context pour une nouvelle demande avec repli.",
+            "La session du moteur est absente ou sa reprise ne peut être confirmée. Après vérification du reçu et de l'arrêt, créez une mission ordinaire en joignant le résumé dont vous disposez à sa consigne.",
             Some("resume_task_id"),
         ),
         "resume_workspace_missing" => (
@@ -829,7 +829,7 @@ pub(super) fn worker_action(reason: bridget_transport::protocol::WorkerRefusal) 
     use bridget_transport::protocol::WorkerRefusal::*;
     match reason {
         ResumeSessionMissing => {
-            "Vérifiez la session du moteur sur cet hôte. Si elle est perdue, demandez à l'utilisateur le contexte à transmettre pour un repli explicite."
+            "Vérifiez la session du moteur sur cet hôte. Si elle est perdue, après confirmation de l'arrêt, créez une mission ordinaire avec un résumé dans la consigne."
         }
         ResumeWorkspaceMissing => {
             "Vérifiez que le dossier de la tâche close existe toujours sur cet hôte et que le worktree est resté sur sa branche."

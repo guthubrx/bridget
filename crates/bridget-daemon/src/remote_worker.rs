@@ -332,16 +332,12 @@ pub struct WorkerCommandReceipt {
     pub workspace_repair_history: Vec<bridget_transport::protocol::WorkspaceRepairStatusV1>,
     #[serde(default)]
     pub startup_failed: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_startup_failure"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_failure: Option<bridget_transport::protocol::WorkerStartupFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_exit_code: Option<i32>,
     /// Canon préparé conservé avant bootstrap pour les rechecks après reprise.
-    #[serde(default, serialize_with = "serialize_preparation")]
+    #[serde(default)]
     preparation: Option<(WorkerPrepare, WorkerPrepared)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     routing: Option<RoutingPreparation>,
@@ -349,82 +345,7 @@ pub struct WorkerCommandReceipt {
     pub updated_at: i64,
 }
 
-// Le format historique du reçu et WorkerPrepare refusent les champs
-// inconnus. Sur disque seulement, le jeton opaque désigne une annexe
-// privée liée au canon complet. Aucun résumé n'est dans cette annexe.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResumeProof {
-    command: WorkerCommandIdentity,
-    token: String,
-    resume: bridget_transport::protocol::WorkerSessionResume,
-    #[serde(default)]
-    missing: bool,
-}
-
-// Le lecteur de retour ne connaît pas non plus le nouveau sous-code.
-// Garder sa catégorie historique dans le reçu et la précision dans l'annexe.
-fn serialize_startup_failure<S: serde::Serializer>(
-    value: &Option<bridget_transport::protocol::WorkerStartupFailure>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    use bridget_transport::protocol::WorkerStartupFailure as Failure;
-    match value {
-        Some(Failure::ResumeSessionMissing) => Failure::NegotiationFailed.serialize(serializer),
-        other => other.serialize(serializer),
-    }
-}
-
-fn resume_proof_path(root: &Path, command: &WorkerCommandIdentity) -> PathBuf {
-    root.join("commands")
-        .join(format!("{}.resume", marker_key(command)))
-}
-
-fn serialize_preparation<S: serde::Serializer>(
-    value: &Option<(WorkerPrepare, WorkerPrepared)>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    if let Some((request, prepared)) = value
-        && request.resume.is_some()
-    {
-        let mut strict = request.clone();
-        strict.resume = None;
-        let mut pointer = prepared.clone();
-        pointer.token = format!(
-            "resume:{}",
-            json_digest(value).map_err(serde::ser::Error::custom)?
-        );
-        return (strict, pointer).serialize(serializer);
-    }
-    value.serialize(serializer)
-}
-
 impl WorkerCommandReceipt {
-    fn load_resume(&mut self, root: &Path) -> Result<(), WorkerStoreError> {
-        let Some((request, prepared)) = &mut self.preparation else {
-            return Ok(());
-        };
-        let Some(digest) = prepared.token.strip_prefix("resume:").map(str::to_owned) else {
-            return Ok(());
-        };
-        let proof: ResumeProof =
-            read_optional(&resume_proof_path(root, &self.identity), MAX_METADATA_BYTES)?
-                .ok_or(WorkerStoreError::Quarantined)?;
-        if proof.command != self.identity || request.resume.is_some() {
-            return Err(WorkerStoreError::Conflict);
-        }
-        use bridget_transport::protocol::WorkerStartupFailure as Failure;
-        if proof.missing && self.startup_failure == Some(Failure::NegotiationFailed) {
-            self.startup_failure = Some(Failure::ResumeSessionMissing);
-        }
-        request.resume = Some(proof.resume);
-        prepared.token = proof.token;
-        if json_digest(&self.preparation)? != digest {
-            return Err(WorkerStoreError::Conflict);
-        }
-        Ok(())
-    }
-
     fn effective_placement(&self) -> &RemotePlacement {
         self.workspace_repair
             .as_ref()
@@ -781,11 +702,23 @@ fn fenced_prepare_canon(request: &WorkerPrepare) -> WorkerPrepare {
     canon
 }
 
-fn fenced_prepare_digest(
+// Après Release, le worker relit la seule préparation durable.
+// La reprise est liée au jeton en mémoire jusqu’au Start.
+fn workspace_digest(
     command: &WorkerCommandIdentity,
     request: &WorkerPrepare,
+    fenced: bool,
 ) -> Result<String, WorkerStoreError> {
-    json_digest(&(command, fenced_prepare_canon(request)))
+    if !fenced && request.resume.is_none() {
+        return json_digest(&(command, request));
+    }
+    let mut durable = if fenced {
+        fenced_prepare_canon(request)
+    } else {
+        request.clone()
+    };
+    durable.resume = None;
+    json_digest(&(command, durable))
 }
 
 fn restore_resume_workspace(
@@ -926,11 +859,7 @@ fn view_anchor_receipt_at(
         return Err(WorkerStoreError::Conflict);
     }
     if let Some(request) = request {
-        let expected = if current.fenced_previous.is_some() {
-            fenced_prepare_digest(command, request)?
-        } else {
-            json_digest(&(command, request))?
-        };
+        let expected = workspace_digest(command, request, current.fenced_previous.is_some())?;
         if current.prepare_digest != expected {
             return Err(WorkerStoreError::Conflict);
         }
@@ -1343,7 +1272,18 @@ impl WorkerStore {
         let mut receipt = self
             .read_command(identity)?
             .ok_or(WorkerStoreError::Unknown)?;
-        let canon = (prepared.request.clone(), prepared.prepared.clone());
+        let mut canon = (prepared.request.clone(), prepared.prepared.clone());
+        // La reprise n'autorise qu'un Start sur le jeton en mémoire.
+        // Le reçu conserve exactement le schéma historique.
+        if canon.0.resume.take().is_some()
+            && let Some(view) = canon
+                .1
+                .workspace
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            view.remove("salvage");
+        }
         if receipt.phase != WorkerCommandPhase::Reserved
             || receipt.placement != prepared.prepared.placement
             || prepared.command.command_id != identity.command_id
@@ -1362,28 +1302,7 @@ impl WorkerStore {
         if bytes.len() > MAX_METADATA_BYTES {
             return Err(WorkerStoreError::Quota);
         }
-        if let Some(resume) = &prepared.request.resume {
-            let proof = ResumeProof {
-                command: identity.clone(),
-                token: prepared.prepared.token.clone(),
-                resume: resume.clone(),
-                missing: receipt.startup_failure
-                    == Some(
-                        bridget_transport::protocol::WorkerStartupFailure::ResumeSessionMissing,
-                    ),
-            };
-            let size = serde_json::to_vec(&proof)
-                .map_err(|_| WorkerStoreError::Quota)?
-                .len();
-            if size > MAX_METADATA_BYTES {
-                return Err(WorkerStoreError::Quota);
-            }
-            self.admit((bytes.len() + size) as u64, 1)?;
-            // Une interruption avant le reçu laisse une annexe sans effet.
-            self.persist(&resume_proof_path(&self.root, identity), &proof)?;
-        } else {
-            self.admit(bytes.len() as u64, 0)?;
-        }
+        self.admit(bytes.len() as u64, 0)?;
         self.persist(&self.command_path(identity), &receipt)
     }
 
@@ -1409,22 +1328,6 @@ impl WorkerStore {
             receipt.terminal_exit_code = exit_code;
         }
         if before != (receipt.startup_failure, receipt.terminal_exit_code) {
-            if before.0.is_none()
-                && receipt.startup_failure
-                    == Some(bridget_transport::protocol::WorkerStartupFailure::ResumeSessionMissing)
-                && let Some((request, prepared)) = &receipt.preparation
-                && let Some(resume) = &request.resume
-            {
-                self.persist(
-                    &resume_proof_path(&self.root, identity),
-                    &ResumeProof {
-                        command: identity.clone(),
-                        token: prepared.token.clone(),
-                        resume: resume.clone(),
-                        missing: true,
-                    },
-                )?;
-            }
             self.persist(&self.command_path(identity), &receipt)?;
             eprintln!(
                 "bridget_remote_start171 {}",
@@ -1927,11 +1830,6 @@ impl WorkerStore {
                     File::open(self.root.join("start198"))?.sync_all()?;
                 }
                 fs::remove_file(self.command_path(&command.identity))?;
-                match fs::remove_file(resume_proof_path(&self.root, &command.identity)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
                 File::open(self.root.join("commands"))?.sync_all()?;
                 if let Some(child_id) = command.child_id.as_deref() {
                     let stderr_dir = self.root.join("managed-stderr").join(child_id);
@@ -2218,12 +2116,12 @@ impl WorkerStore {
         for cmd in &commands {
             let last_ts = cmd.deadline_at.min(now).max(cmd.updated_at);
             command_updated_at.insert(cmd.identity.command_id.clone(), last_ts);
-            if let Some(path) = cmd
+            let checkout = cmd
                 .preparation
                 .as_ref()
                 .and_then(|(_, p)| p.workspace.as_ref())
-                .and_then(|ws| ws["path"].as_str())
-            {
+                .and_then(|ws| ws["path"].as_str());
+            if let Some(path) = checkout {
                 let latest = activity.entry(PathBuf::from(path)).or_default();
                 *latest = (*latest).max(last_ts);
             }
@@ -2233,14 +2131,7 @@ impl WorkerStore {
             ) {
                 active_command_ids.insert(cmd.identity.command_id.clone());
                 active_task_ids.insert(cmd.identity.task_id.clone());
-                // La mission en cours peut réutiliser le dossier que le reçu
-                // d'une ancienne commande terminale rendrait éligible.
-                if let Some((_, prepared)) = &cmd.preparation
-                    && let Some(path) = prepared
-                        .workspace
-                        .as_ref()
-                        .and_then(|workspace| workspace["path"].as_str())
-                {
+                if let Some(path) = checkout {
                     protected_paths.insert(PathBuf::from(path));
                 }
             }
@@ -2611,7 +2502,7 @@ impl WorkerStore {
             report.salvage_refs_expired += crate::disk_maintenance::prune_expired_salvage_refs(
                 &repo,
                 now,
-                cfg.salvage_ref_retention_days.max(90),
+                cfg.salvage_ref_retention_days.max(cfg.db_retention_days),
             );
         }
         let _ = crate::disk_maintenance::trim_federation_logs_default();
@@ -4816,7 +4707,7 @@ impl WorkerStore {
             return Err(WorkerStoreError::Conflict);
         }
         self.fenced_workspace_locked(previous, placement, workspace)?;
-        let digest = fenced_prepare_digest(command, request)?;
+        let digest = workspace_digest(command, request, true)?;
         let path = self.workspace_path(command);
         let proof = proof::BindProof {
             version: STORE_VERSION,
@@ -4871,7 +4762,7 @@ impl WorkerStore {
         retained: Option<crate::delegation::WorkspaceRecord>,
     ) -> Result<crate::delegation::WorkspaceRecord, WorkerStoreError> {
         self.health()?;
-        let digest = json_digest(&(command, request))?;
+        let digest = workspace_digest(command, request, false)?;
         let path = self.workspace_path(command);
         if let Some(receipt) = proof::read_workspace_receipt(&self.root, &self.worker, command)? {
             if receipt.worker != self.worker
@@ -8982,32 +8873,21 @@ impl WorkerRuntime {
     /// préparations en attente de Start, y compris sans reçu de commande.
     fn collect_native_sessions(&self, now: i64) -> Result<(), WorkerRefusal> {
         let commands = self.store.commands().map_err(refuse)?;
-        let mut live = HashSet::new();
-        for command in &commands {
-            if matches!(
-                command.phase,
-                WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
-            ) {
-                continue;
-            }
-            if let Some(child) = &command.child_id {
-                live.insert(child.as_str());
-            }
-            if let Some((request, _)) = &command.preparation
-                && let Some(source) = &request.resume
-            {
-                live.insert(source.child_id.as_str());
-            }
-        }
-        for prepared in self
+        let running = commands
+            .iter()
+            .filter(|cmd| {
+                !matches!(
+                    cmd.phase,
+                    WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
+                )
+            })
+            .filter_map(|cmd| cmd.child_id.as_deref());
+        let sources = self
             .prepared
             .values()
             .chain(self.held.values().map(|h| &h.prepared))
-        {
-            if let Some(source) = &prepared.request.resume {
-                live.insert(source.child_id.as_str());
-            }
-        }
+            .filter_map(|p| p.request.resume.as_ref().map(|s| s.child_id.as_str()));
+        let live = running.chain(sources).collect();
         crate::native_session::collect(&self.config.state_root.join("sessions"), now, &live);
         Ok(())
     }
@@ -9753,12 +9633,8 @@ impl WorkerRuntime {
             || prepared.prepared.definition != start.definition
             || prepared.prepared.child_policy != start.child_policy
             || prepared.prepared.effective_posture != start.effective_posture
-            || prepared
-                .request
-                .resume
-                .as_ref()
-                .is_some_and(|r| r.fallback_allowed)
-                != start.resume_fallback_context.is_some()
+            || prepared.request.resume.as_ref().map(|r| &r.child_id)
+                != start.resume_child_id.as_ref()
             || (prepared.request.resume.is_some() && start.neutral_context)
             || !safe_component(&start.child_id)
             || !safe_component(&command.instance_id)
@@ -9859,21 +9735,12 @@ impl WorkerRuntime {
                 crate::wrapper::NATIVE_MISSION_BOOTSTRAP_ENV.into(),
                 OsString::from(
                     serde_json::to_string(&crate::wrapper::NativeMissionBootstrap {
-                        resume: prepared
-                            .request
-                            .resume
-                            .as_ref()
-                            .map(|source| {
-                                crate::native_session::stage(
-                                    &self.config.state_root.join("sessions"),
-                                    &start.child_id,
-                                    &source.child_id,
-                                    start.deadline_at,
-                                    start.resume_fallback_context.as_ref(),
-                                )
-                            })
-                            .transpose()
-                            .map_err(|_| WorkerRefusal::ResumeSessionMissing)?,
+                        resume: start.resume_child_id.clone().map(|source_child| {
+                            crate::native_session::Launch {
+                                source_child,
+                                deadline_at: start.deadline_at,
+                            }
+                        }),
                         instance_id: command.instance_id.clone(),
                         mission_id: start.mission_id.clone(),
                     })
@@ -10300,7 +10167,6 @@ impl WorkerRuntime {
                     Some(match kind.as_str() {
                         "command_missing" => Failure::CommandMissing,
                         "model_not_accepted" => Failure::ModelNotAccepted,
-                        "resume_session_missing" => Failure::ResumeSessionMissing,
                         _ => Failure::NegotiationFailed,
                     })
                 }

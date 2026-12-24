@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn stop_interactive_server(child: &mut Child, socket: &Path) -> std::io::Result<()> {
-    crate::managed_session::terminate_adapter(child)?;
+    crate::managed_session::stop_owned_child(child, true, Duration::from_secs(4))?;
     match std::fs::remove_file(socket) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -330,7 +330,7 @@ pub struct CodexAppServerTransport {
     alive: Arc<AtomicBool>,
     shutdown_started: AtomicBool,
     busy: Arc<AtomicBool>,
-    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
+    private_profile_instructions: Arc<Mutex<Option<String>>>,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     queue_capacity: usize,
     writer: Writer,
@@ -475,7 +475,6 @@ impl CodexAppServerTransport {
                 "queue Codex de capacité nulle".to_string(),
             ));
         }
-        let bounded_failure = bounded_failure || crate::managed_session::StartupBudget::active();
         let mut command = Command::new(&options.command);
         crate::protocol::recheck_frozen_inputs(&options.command, environment)
             .map_err(TransportError::DeliveryFailed)?;
@@ -555,17 +554,10 @@ impl CodexAppServerTransport {
             if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
             {
                 let error = std::io::Error::last_os_error();
-                let mut owner =
-                    crate::transport::RetainedStart::shared(Arc::new(Mutex::new(child)), None);
-                if owner
-                    .stop(crate::managed_session::StartupBudget::cleanup())
-                    .is_err()
-                {
-                    return Err(TransportError::StartUnconfirmed {
-                        reason: format!("stdin Codex non bloquant: {error}"),
-                        owner: Box::new(owner),
-                    });
-                }
+                crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(4))
+                    .map_err(|stop| {
+                        TransportError::Io(format!("stdin Codex non bloquant: {error}; {stop}"))
+                    })?;
                 return Err(TransportError::Io(format!(
                     "stdin Codex non bloquant: {error}"
                 )));
@@ -586,7 +578,7 @@ impl CodexAppServerTransport {
         let alive = Arc::new(AtomicBool::new(true));
         let next_id = Arc::new(AtomicU64::new(1));
         let journal = Arc::new(Mutex::new(None));
-        let private_instructions = Arc::new(Mutex::new(Default::default()));
+        let private_profile_instructions = Arc::new(Mutex::new(None));
         let queue = Arc::new((
             Mutex::new(QueueState {
                 messages: VecDeque::new(),
@@ -655,8 +647,12 @@ impl CodexAppServerTransport {
             }
             let cwd =
                 std::env::current_dir().map_err(|error| TransportError::Io(error.to_string()))?;
-            let (thread_method, mut thread_params) =
-                thread_bootstrap_request(&options.thread_bootstrap, &cwd, options.model.as_deref());
+            let (thread_method, mut thread_params) = thread_bootstrap_request(
+                &options.thread_bootstrap,
+                &cwd,
+                options.model.as_deref(),
+                interactive_socket.is_some(),
+            );
             if !matches!(options.thread_bootstrap, CodexThreadBootstrap::Start) {
                 // Le serveur résout lui-même profils et -c. Sans projection
                 // de SES réglages effectifs, resume restaure l'ancien choix
@@ -782,10 +778,7 @@ impl CodexAppServerTransport {
                         writer.take();
                     }
                     let mut owner = crate::transport::RetainedStart::new(child, reader_handle);
-                    if owner
-                        .stop(crate::managed_session::StartupBudget::cleanup())
-                        .is_err()
-                    {
+                    if owner.stop(Duration::from_secs(4)).is_err() {
                         return Err(TransportError::StartUnconfirmed {
                             reason: error.to_string(),
                             owner: Box::new(owner),
@@ -793,16 +786,15 @@ impl CodexAppServerTransport {
                     }
                     return Err(error);
                 }
-                if let Ok(mut writer) = writer.try_lock() {
-                    writer.take();
-                }
+                writer.lock().recover_poison().take();
                 if let Some(socket) = interactive_socket {
                     stop_interactive_server(&mut child, socket)
                         .map_err(|stop| TransportError::Io(format!("{error} ; {stop}")))?;
-                } else if let Err(stop) = crate::managed_session::terminate_adapter(&mut child) {
-                    log::warn!("Arrêt après erreur de négociation Codex : {stop}");
+                } else {
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
-                crate::managed_session::finish_thread(reader_handle);
+                let _ = reader_handle.join();
                 return Err(error);
             }
         };
@@ -826,7 +818,7 @@ impl CodexAppServerTransport {
             busy: busy.clone(),
             thread_id: thread_id.clone(),
             journal: journal.clone(),
-            private_instructions: private_instructions.clone(),
+            private_profile_instructions: private_profile_instructions.clone(),
             active_detail: active_detail.clone(),
             pending_request: pending_request.clone(),
             child_requests: child_requests.clone(),
@@ -857,7 +849,7 @@ impl CodexAppServerTransport {
             alive,
             shutdown_started: AtomicBool::new(false),
             busy,
-            private_instructions,
+            private_profile_instructions,
             queue,
             queue_capacity: options.queue_capacity,
             writer,
@@ -1020,11 +1012,7 @@ impl CodexAppServerTransport {
                 );
             }
         }
-        // Une écriture en cours peut occuper son budget complet. Le
-        // signal au groupe doit partir dans le délai du superviseur.
-        if let Ok(mut writer) = self.writer.try_lock() {
-            writer.take();
-        }
+        self.writer.lock().recover_poison().take();
         let mut child = self.child.lock().recover_poison();
         if let Some(socket) = &self.interactive_socket {
             if let Err(error) = stop_interactive_server(&mut child, socket) {
@@ -1034,17 +1022,17 @@ impl CodexAppServerTransport {
                     detail: error.to_string(),
                 });
             }
-        } else if let Err(error) = crate::managed_session::terminate_adapter(&mut child) {
-            self.push_internal(ManagedEventKind::Error {
-                detail: error.to_string(),
-            });
+        } else {
+            // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
+            let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+            let _ = child.wait();
         }
         drop(child);
         if let Some(handle) = self.reader_handle.lock().recover_poison().take() {
-            crate::managed_session::finish_thread(handle);
+            let _ = handle.join();
         }
         if let Some(handle) = self.worker_handle.lock().recover_poison().take() {
-            crate::managed_session::finish_thread(handle);
+            let _ = handle.join();
         }
         if let Some(journal) = self.journal.lock().recover_poison().take() {
             journal.stop();
@@ -1428,17 +1416,7 @@ impl ManagedSession for CodexAppServerTransport {
         &mut self,
         instructions: &str,
     ) -> Result<(), TransportError> {
-        self.private_instructions.lock().recover_poison().profile = Some(instructions.to_string());
-        Ok(())
-    }
-
-    fn set_resume_fallback(
-        &mut self,
-        mission: &str,
-        context: String,
-    ) -> Result<(), TransportError> {
-        self.private_instructions.lock().recover_poison().fallback =
-            Some((mission.into(), context));
+        *self.private_profile_instructions.lock().recover_poison() = Some(instructions.to_string());
         Ok(())
     }
 
@@ -1581,7 +1559,7 @@ struct Worker {
     busy: Arc<AtomicBool>,
     thread_id: String,
     journal: Journal,
-    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
+    private_profile_instructions: Arc<Mutex<Option<String>>>,
     active_detail: ActiveTurnDetail,
     pending_request: PendingRequest,
     child_requests: ChildRequests,
@@ -1794,13 +1772,19 @@ pub fn program_contract_requests() -> Vec<(&'static str, Value)> {
     let id = "00000000-0000-4000-8000-000000000001";
     let cwd = Path::new("/tmp");
     let policy = json!({"approval_policy":"never","approvals_reviewer":"user","sandbox_policy":{"type":"readOnly","networkAccess":false}});
-    let start = thread_bootstrap_request(&CodexThreadBootstrap::Start, cwd, Some("gpt-6.1-sol"));
+    let start = thread_bootstrap_request(
+        &CodexThreadBootstrap::Start,
+        cwd,
+        Some("gpt-6.1-sol"),
+        false,
+    );
     let resume = thread_bootstrap_request(
         &CodexThreadBootstrap::Resume {
             thread_id: id.into(),
         },
         cwd,
         Some("gpt-6.1-sol"),
+        false,
     );
     let fork = thread_bootstrap_request(
         &CodexThreadBootstrap::Fork {
@@ -1808,6 +1792,7 @@ pub fn program_contract_requests() -> Vec<(&'static str, Value)> {
         },
         cwd,
         Some("gpt-6.1-sol"),
+        false,
     );
     vec![
         ("initialize", initialization_parameters()),
@@ -1828,10 +1813,10 @@ pub fn program_contract_requests() -> Vec<(&'static str, Value)> {
 
 fn start_turn_with_retry(worker: &Worker, message: &BridgetMessage) -> Result<String, String> {
     let instructions = worker
-        .private_instructions
+        .private_profile_instructions
         .lock()
         .recover_poison()
-        .for_message(&message.id);
+        .clone();
     // Les outils exposent leurs capacités ; le pilote ne promet ni interface
     // de rendu ni disponibilité du sandbox et ne transforme pas un document
     // HTML en ordre de publication ou d'exécution.
@@ -3444,6 +3429,7 @@ fn thread_bootstrap_request(
     bootstrap: &CodexThreadBootstrap,
     cwd: &Path,
     model: Option<&str>,
+    interactive: bool,
 ) -> (&'static str, Value) {
     match bootstrap {
         CodexThreadBootstrap::Start => {
@@ -3455,9 +3441,12 @@ fn thread_bootstrap_request(
         }
         CodexThreadBootstrap::Resume { thread_id } => {
             let mut params = json!({ "threadId": thread_id });
-            // Aucun client Bridget ne consomme les anciens tours. Leur retour
-            // peut dépasser la limite de trame avant même la première consigne.
-            params["excludeTurns"] = json!(true);
+            if interactive || crate::managed_session::StartupBudget::active() {
+                // Le contrôleur ne consomme aucun ancien tour. Codex garde
+                // l'historique et la TUI le lit par son propre client natif.
+                // Une reprise réelle peut sinon répondre avec > 79 Mo.
+                params["excludeTurns"] = json!(true);
+            }
             if let Some(model) = model {
                 params["model"] = json!(model);
             }

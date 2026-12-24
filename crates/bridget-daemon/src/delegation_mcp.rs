@@ -915,7 +915,6 @@ fn parse_auto_delegate_object(
         },
         workspace,
         resume_task_id: None,
-        resume_fallback_context: None,
         keep_alive_secs: match obj.get("keep_alive_secs") {
             None => None,
             Some(Value::Number(v)) if v.is_u64() => v.as_u64(),
@@ -2394,7 +2393,6 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         ) {
             let properties = &mut tool["inputSchema"]["properties"];
             properties["resume_task_id"] = json!({"type":"string","format":"uuid","description":"Nouvelle mission dans la conversation d'une tâche close du même propriétaire, après arrêt confirmé. Même machine, compte, moteur, modèle et dossier. Lire session_resumed dans le statut."});
-            properties["resume_fallback_context"] = json!({"type":"string","minLength":1,"maxLength":65536,"description":"Seulement avec resume_task_id. Contexte privé ajouté avant la consigne si la reprise échoue. Au plus 65536 octets UTF-8 avec task. Sans ce champ un échec interdit tout départ sans mémoire."});
         }
         if tool["name"] == "bridget_auto_delegate" {
             tool["inputSchema"]["properties"]["tier"] = tier_schema.clone();
@@ -2634,7 +2632,6 @@ fn execute_with_proof(
             "child_requests",
             "keep_alive_secs",
             "resume_task_id",
-            "resume_fallback_context",
             "brief",
             "fallback",
             "resume_on_limit",
@@ -2662,7 +2659,6 @@ fn execute_with_proof(
             "child_requests",
             "keep_alive_secs",
             "resume_task_id",
-            "resume_fallback_context",
             "brief",
             "urgent",
             "deliverable",
@@ -2859,7 +2855,6 @@ fn execute_with_proof(
             },
             workspace: args.get("workspace").map(parse_workspace).transpose()?,
             resume_task_id: args.get("resume_task_id").map(|_| string("resume_task_id")).transpose()?,
-            resume_fallback_context: args.get("resume_fallback_context").map(|_| string("resume_fallback_context").map(bridget_transport::protocol::ResumeFallbackContext)).transpose()?,
             keep_alive_secs: match args.get("keep_alive_secs") {
                 None => None,
                 Some(Value::Number(value)) if value.is_u64() => value.as_u64(),
@@ -2984,7 +2979,6 @@ fn execute_with_proof(
             },
             workspace: args.get("workspace").map(parse_workspace).transpose()?,
             resume_task_id: args.get("resume_task_id").map(|_| string("resume_task_id")).transpose()?,
-            resume_fallback_context: args.get("resume_fallback_context").map(|_| string("resume_fallback_context").map(bridget_transport::protocol::ResumeFallbackContext)).transpose()?,
             keep_alive_secs: match args.get("keep_alive_secs") {
                 None => None,
                 Some(Value::Number(value)) if value.is_u64() => value.as_u64(),
@@ -3115,25 +3109,19 @@ fn execute_with_proof(
         },
         _ => unreachable!(),
     };
-    let wants_resume = match &request {
-        NativeDelegationRequest::Delegate {
-            resume_task_id,
-            resume_fallback_context,
-            task,
-            ..
+    let source = match &request {
+        NativeDelegationRequest::Delegate { resume_task_id, .. }
+        | NativeDelegationRequest::AutoDelegateV2(AutoDelegateV2 { resume_task_id, .. }) => {
+            resume_task_id.as_deref()
         }
-        | NativeDelegationRequest::AutoDelegateV2(AutoDelegateV2 {
-            resume_task_id,
-            resume_fallback_context,
-            task,
-            ..
-        }) => {
-            bridget_transport::protocol::validate_session_resume(resume_task_id.as_deref(), resume_fallback_context.as_ref(), task)
-                .map_err(|code| ClientError::InvalidParams(format!("{code} : renseignez resume_task_id avec l’identifiant de la mission close. Si vous ajoutez resume_fallback_context, donnez un texte non vide de 64 Kio au plus avec la consigne.")))?;
-            resume_task_id.is_some()
-        }
-        _ => false,
+        _ => None,
     };
+    bridget_transport::protocol::validate_session_resume(source).map_err(|code| {
+        ClientError::InvalidParams(format!(
+            "{code} : renseignez resume_task_id avec l’identifiant de la mission close."
+        ))
+    })?;
+    let wants_resume = source.is_some();
     // Worktree sans base_ref mais avec un commit attendu : partir de ce commit, comme
     // les graphes, au lieu de résoudre HEAD puis refuser expected_base_commit_mismatch
     // (inc-20261211-a4e51a89).

@@ -230,7 +230,6 @@ pub(super) fn delegate_request(
         posture,
         reply_timeout: None,
         resume_task_id: None,
-        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
         child_requests: None,
@@ -599,7 +598,7 @@ fn native155_denyenv_absent_et_heritage_forward_retire() {
             crate::wrapper::NATIVE_CHILD_REQUESTS_ENV.into(),
             "forward".into(),
         );
-        native_child_env(&st, &task, &mut prepared).unwrap();
+        native_child_env(&task, &mut prepared).unwrap();
         assert!(
             !prepared
                 .env
@@ -6405,7 +6404,7 @@ fn resume339_session(st: &DaemonState, task: &Task) {
 }
 
 #[test]
-fn resume339_refus_avant_creation_et_repli_prive() {
+fn resume339_refus_avant_creation_et_rejeu() {
     let (mut st, config, rx, _reader) = fixture_with_reader("resume339");
     let mut source = resume339_source(&mut st);
     let request = resume339_request(&source, "suite339");
@@ -6438,18 +6437,8 @@ fn resume339_refus_avant_creation_et_repli_prive() {
         changed[field] = value;
         refuse(&mut st, serde_json::from_value(changed).unwrap(), code);
     }
-    let mut request = request;
-    if let NativeDelegationRequest::Delegate {
-        resume_fallback_context,
-        ..
-    } = &mut request
-    {
-        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-            "secret-339".into(),
-        ));
-    }
+    resume339_session(&st, &source);
     let receipt = handle_locked("conn-1", request.clone(), &mut st).unwrap();
-    assert!(!receipt.to_string().contains("secret-339"));
     assert!(receipt["session_resumed"].is_null());
     let id = receipt["task_id"].as_str().unwrap();
     assert_ne!(id, source.task_id);
@@ -6471,7 +6460,7 @@ fn resume339_refus_avant_creation_et_repli_prive() {
     let ManagedSupervisorCommand::Start { prepared, .. } = rx.try_recv().unwrap() else {
         panic!("lancement attendu")
     };
-    assert!(!format!("{:?}", prepared.env).contains("secret-339"));
+    assert_eq!(prepared.lease.name, task.child);
     let _ = fs::remove_file(config.db_path);
 }
 
@@ -6654,63 +6643,14 @@ fn resume339_source_referencable_plusieurs_semaines_apres_nettoyage() {
     resume339_session(&st, &source);
     let now = unix_timestamp();
     let day = 86400;
-    assert_eq!(purge_retained(&st, now + 30 * day, None, usize::MAX), 0);
+    assert_eq!(purge_retained(&st, now + 29 * day, None, usize::MAX), 0);
     let request = resume339_request(&source, "reprise-tardive339");
     assert!(
         session_resume::check(&st, &source.owner, &source.owner_instance, &request)
             .unwrap()
             .is_some()
     );
-    assert_eq!(purge_retained(&st, now + 91 * day, None, usize::MAX), 1);
-    let _ = fs::remove_file(config.db_path);
-}
-
-#[test]
-fn revision339_advisor_suit_le_repli_sans_vol_par_son_ancetre() {
-    use crate::advisors::{Role, role_of, set};
-    let (mut st, config, _rx, _reader) = fixture_with_reader("adv339");
-    let mut source = resume339_source(&mut st);
-    resume339_close(&mut st, &mut source);
-    resume339_session(&st, &source);
-    set(st.store.connection(), &source.child, Some(&Role::All), 1).unwrap();
-    let mut next = resume339_request(&source, "repli339");
-    if let NativeDelegationRequest::Delegate {
-        resume_fallback_context,
-        ..
-    } = &mut next
-    {
-        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
-            "résumé".into(),
-        ));
-    }
-    let receipt = handle_locked("conn-1", next, &mut st).unwrap();
-    let mut second = st
-        .delegation_store
-        .get(receipt["task_id"].as_str().unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        role_of(st.store.connection(), &second.child).unwrap(),
-        Some(Role::All)
-    );
-    assert!(second.resume_fallback().is_some());
-    second.mission_issued_at = Some(unix_timestamp());
-    assert!(second.resume_fallback().is_none());
-    second.session_resumed = Some(false);
-    resume339_close(&mut st, &mut second);
-    let other = handle_locked("conn-1", resume339_request(&source, "ancetre339"), &mut st).unwrap();
-    assert_eq!(
-        role_of(
-            st.store.connection(),
-            other["child_agent_id"].as_str().unwrap()
-        )
-        .unwrap(),
-        None
-    );
-    assert_eq!(
-        role_of(st.store.connection(), &second.child).unwrap(),
-        Some(Role::All)
-    );
+    assert_eq!(purge_retained(&st, now + 31 * day, None, usize::MAX), 1);
     let _ = fs::remove_file(config.db_path);
 }
 

@@ -4791,7 +4791,6 @@ fn routing_delegate(
         reply_timeout: request.reply_timeout,
         workspace,
         resume_task_id: request.resume_task_id.clone(),
-        resume_fallback_context: request.resume_fallback_context.clone(),
         keep_alive_secs: request.keep_alive_secs,
         brief: request.brief.clone(),
         child_requests: request.child_requests.clone(),
@@ -5616,11 +5615,7 @@ fn admit_auto_routing_with_producer(
     if canonical.len() > crate::delegation::MAX_AUTO_ADMISSION_CANONICAL_BYTES {
         return Err("auto_admission_invalid:canonical_too_large".into());
     }
-    bridget_transport::protocol::validate_session_resume(
-        request.resume_task_id.as_deref(),
-        request.resume_fallback_context.as_ref(),
-        &request.task,
-    )?;
+    bridget_transport::protocol::validate_session_resume(request.resume_task_id.as_deref())?;
     let (registry, coordinator, pinned) = {
         let mut st = state.lock().recover_poison();
         recheck_attested_thread(&st, conn, thread)?;
@@ -6365,7 +6360,6 @@ fn delegate_from_auto(
         reply_timeout: request.reply_timeout,
         workspace: request.workspace.clone(),
         resume_task_id: None,
-        resume_fallback_context: None,
         keep_alive_secs: request.keep_alive_secs,
         brief: request.brief.clone(),
         child_requests: request.child_requests.clone(),
@@ -8914,9 +8908,6 @@ pub(super) fn startup_failure_detail(
     protocol: &str,
 ) -> String {
     use bridget_transport::protocol::WorkerStartupFailure;
-    if failure == WorkerStartupFailure::ResumeSessionMissing {
-        return "resume_session_missing".into();
-    }
     let code = match (protocol, failure, exit) {
         (
             "acp",
@@ -13409,19 +13400,9 @@ fn delegate_remote_with_routing(
             }
         }
         let prepare = WorkerPrepare {
-            resume: resumed.as_ref().map(|old| {
-                session_resume::worker_request(
-                    &old.child,
-                    old,
-                    matches!(
-                        request,
-                        NativeDelegationRequest::Delegate {
-                            resume_fallback_context: Some(_),
-                            ..
-                        }
-                    ),
-                )
-            }),
+            resume: resumed
+                .as_ref()
+                .map(|old| session_resume::worker_request(&old.child, old)),
             service_tier: routing
                 .as_ref()
                 .and_then(|(auto, _, _)| auto.service_tier.clone()),
@@ -14630,7 +14611,7 @@ fn start_remote_task_with(
             },
         );
         let start = WorkerStart {
-            resume_fallback_context: task.resume_fallback().cloned(),
+            resume_child_id: task.session_resume.as_ref().map(|r| r.child_id.clone()),
             prepared_token: prepared.token.clone(),
             child_id: task.child.clone(),
             mission_id: task.mission.clone(),
@@ -14848,63 +14829,13 @@ fn delegate_worktree(
     auto_receipt: Option<&AutoAdmissionReceipt>,
     state: &Arc<Mutex<DaemonState>>,
 ) -> Result<Value, String> {
-    if let NativeDelegationRequest::Delegate {
-        resume_task_id: Some(_),
-        request_id,
-        ..
-    } = request
-    {
-        let old = {
-            let st = state.lock().recover_poison();
-            recheck_attested_thread(&st, conn, thread)?;
-            let (owner, instance) =
-                live_connection_identity(&st, conn).ok_or("identity_unavailable")?;
-            let canonical = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-            if let Some(mut saved) = st
-                .delegation_store
-                .by_agent_request(&owner, request_id, &canonical)?
-            {
-                recover_owner(&st, &mut saved, &owner, &instance)?;
-                return current_task_view(&st, &saved, true);
-            }
-            session_resume::check(&st, &owner, &instance, request)?
-                .ok_or(session_resume::WORKSPACE)?
-        };
-        // Git hors du mutex. Le puits revérifie propriétaire et conversation
-        // avant insertion, sans passer par la création d'un autre worktree.
-        let record = old.workspace.as_ref().ok_or(session_resume::WORKSPACE)?;
-        let restored = crate::workspace_git::restore_retained(record)?;
-        if std::fs::canonicalize(&old.cwd).ok().as_deref() != Some(Path::new(&old.cwd)) {
-            return Err("workspace_path_unsafe".into());
-        }
+    let admit = |pass: WorkspacePass<'_>| {
         let mut st = state.lock().recover_poison();
         recheck_attested_thread(&st, conn, thread)?;
-        return match admit_delegate(
-            conn,
-            request,
-            project,
-            fact,
-            &mut st,
-            WorkspacePass::Restored(&restored),
-            auto_receipt,
-        )? {
-            WorkspaceAdmission::View(view) => Ok(view),
-            _ => Err(session_resume::WORKSPACE.into()),
-        };
-    }
+        admit_delegate(conn, request, project, fact, &mut st, pass, auto_receipt)
+    };
     let (cwd, selected_request, selected_definition, substitution) = {
-        let mut st = state.lock().recover_poison();
-        recheck_attested_thread(&st, conn, thread)?;
-        match admit_delegate(
-            conn,
-            request,
-            project,
-            fact,
-            &mut st,
-            WorkspacePass::Probe,
-            auto_receipt,
-        )
-        .map_err(|error| {
+        match admit(WorkspacePass::Probe).map_err(|error| {
             // Un rejeu Auto pendant l'extraction (jusqu'à WORKTREE_ADD_TIMEOUT)
             // attend le même reçu : le client sait déjà relire admission_pending.
             if auto_receipt.is_some() && error == "workspace_creation_in_progress" {
@@ -14914,6 +14845,16 @@ fn delegate_worktree(
             }
         })? {
             WorkspaceAdmission::View(view) => return Ok(view),
+            WorkspaceAdmission::Restore(record, cwd) => {
+                let restored = crate::workspace_git::restore_retained(&record)?;
+                if std::fs::canonicalize(&cwd).ok().as_deref() != Some(Path::new(&cwd)) {
+                    return Err("workspace_path_unsafe".into());
+                }
+                return match admit(WorkspacePass::Restored(&restored))? {
+                    WorkspaceAdmission::View(view) => Ok(view),
+                    _ => Err(session_resume::WORKSPACE.into()),
+                };
+            }
             WorkspaceAdmission::Probe(cwd, selected, definition, substitution) => {
                 (cwd, selected, definition, substitution)
             }
@@ -15212,6 +15153,7 @@ enum WorkspacePass<'a> {
 
 enum WorkspaceAdmission {
     View(Value),
+    Restore(WorkspaceRecord, String),
     Probe(
         PathBuf,
         NativeDelegationRequest,
@@ -15438,7 +15380,7 @@ fn catalogue_projection177(
     permission: Option<&ParentPermission>,
     verdict_cwd: Option<&Path>,
 ) -> Value {
-    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"resume_fallback_context":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
+    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
     if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
         result["operator_grant"] = json!(if bridget_transport::protocol::operator_has_full_access(
             operator
@@ -15835,23 +15777,13 @@ fn admit_delegate(
         workspace,
         keep_alive_secs,
         brief,
+        resume_task_id,
         ..
     } = request
     else {
         return Err("invalid_request".into());
     };
-    if let NativeDelegationRequest::Delegate {
-        resume_task_id,
-        resume_fallback_context,
-        ..
-    } = request
-    {
-        bridget_transport::protocol::validate_session_resume(
-            resume_task_id.as_deref(),
-            resume_fallback_context.as_ref(),
-            task,
-        )?;
-    }
+    bridget_transport::protocol::validate_session_resume(resume_task_id.as_deref())?;
     if request_id.is_empty()
         || request_id.len() > 128
         || request_id.chars().any(bridget_core::is_disallowed_control)
@@ -15917,15 +15849,7 @@ fn admit_delegate(
     {
         return Err("invalid_request".into());
     }
-    if *context == Some(MissionContext::Neutral)
-        && matches!(
-            request,
-            NativeDelegationRequest::Delegate {
-                resume_task_id: Some(_),
-                ..
-            }
-        )
-    {
+    if *context == Some(MissionContext::Neutral) && resume_task_id.is_some() {
         return Err("resume_task_unavailable".into());
     }
     if *context == Some(MissionContext::Neutral) {
@@ -16025,6 +15949,14 @@ fn admit_delegate(
         }
         super::specialist_requests::guard_child_admission(st, &owner)?;
         let resumed = session_resume::check(st, &owner, &instance, request)?;
+        if matches!(pass, WorkspacePass::Probe)
+            && let Some(old) = resumed
+        {
+            return Ok(WorkspaceAdmission::Restore(
+                old.workspace.ok_or(session_resume::WORKSPACE)?,
+                old.cwd,
+            ));
+        }
         let fact = parent_fact(st, &owner, &instance, Some(request_id), attested)?;
         if child_requests.as_deref() == Some("forward")
             && fact.as_ref().is_none_or(|fact| {
@@ -17446,11 +17378,7 @@ pub(super) fn resumed_launch_registry(
 
 /// Politique figée et mission d'origine, avec l'instance du bail effectivement relancé.
 /// O(b) temps et mémoire, b octets des politiques, sources et identifiants sérialisés.
-pub(super) fn native_child_env(
-    st: &DaemonState,
-    task: &Task,
-    prepared: &mut PreparedSpawn,
-) -> Result<(), String> {
+pub(super) fn native_child_env(task: &Task, prepared: &mut PreparedSpawn) -> Result<(), String> {
     prepared
         .env
         .remove(crate::wrapper::NATIVE_CHILD_REQUESTS_ENV);
@@ -17486,19 +17414,10 @@ pub(super) fn native_child_env(
             resume: task
                 .session_resume
                 .as_ref()
-                .map(|source| {
-                    crate::native_session::stage(
-                        &st.db_path
-                            .parent()
-                            .ok_or("resume_session_missing")?
-                            .join("sessions"),
-                        &task.child,
-                        &source.child_id,
-                        prepared.lease.deadline_at,
-                        task.resume_fallback(),
-                    )
-                })
-                .transpose()?,
+                .map(|source| crate::native_session::Launch {
+                    source_child: source.child_id.clone(),
+                    deadline_at: prepared.lease.deadline_at,
+                }),
             instance_id: prepared.lease.instance_id.clone(),
             mission_id: task.mission.clone(),
         })
@@ -17701,7 +17620,7 @@ fn spawn_task(st: &mut DaemonState, task: &mut Task) -> Result<(), String> {
     .map_err(|error| error.to_string())?
     {
         SpawnDecision::Ready(mut prepared) => {
-            native_child_env(st, task, &mut prepared)?;
+            native_child_env(task, &mut prepared)?;
             task.child_instance = Some(prepared.lease.instance_id.clone());
             task.state = "starting".into();
             st.delegation_store.save(task)?;
@@ -23538,22 +23457,17 @@ pub(super) fn purge_retained(
                 .get(child)
                 .is_some_and(|entry| entry.lifecycle_state == DesiredLifecycleState::Running)
     };
+    let retention = if bound.is_none() {
+        crate::disk_maintenance::conversation_retention_secs()
+    } else {
+        0
+    };
     let resumable = |task: &Task| {
         task.child_instance.is_some()
             && Uuid::parse_str(&task.child).is_ok()
             && (!task.guarded || task.guard_released)
-            && !requests_neutral_context(&task.request)
-            && task.commit_view_prepare.is_none()
-            && task.commit_view_binding().is_none()
-            && !matches!(
-                task.request,
-                NativeDelegationRequest::Delegate {
-                    workspace: Some(WorkspaceRequest::CommitView {}),
-                    ..
-                }
-            )
-            && now.saturating_sub(task.completed_at.unwrap_or(task.updated_at))
-                <= crate::native_session::RETENTION_SECS
+            && session_resume::eligible(task)
+            && now.saturating_sub(task.completed_at.unwrap_or(task.updated_at)) <= retention
             && if task.remote_placement.is_some() {
                 task.remote_session_saved
             } else {
@@ -26051,7 +25965,6 @@ mod spec326_lot1_tests {
             reply_timeout: None,
             workspace: Some(WorkspaceRequest::Shared {}),
             resume_task_id: None,
-            resume_fallback_context: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,
@@ -26197,7 +26110,6 @@ mod spec326_lot1_tests {
             reply_timeout: None,
             workspace: None,
             resume_task_id: None,
-            resume_fallback_context: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,
@@ -26288,7 +26200,6 @@ mod spec326_lot1_tests {
             reply_timeout: None,
             workspace: None,
             resume_task_id: None,
-            resume_fallback_context: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,
@@ -26590,7 +26501,6 @@ mod spec326_lot1_tests {
             reply_timeout: Some(3000),
             workspace: Some(WorkspaceRequest::CommitView {}),
             resume_task_id: None,
-            resume_fallback_context: None,
             keep_alive_secs: None,
             brief: None,
             child_requests: None,

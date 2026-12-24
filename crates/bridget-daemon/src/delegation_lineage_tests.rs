@@ -52,7 +52,6 @@ fn delegate_request(request_id: &str, instruction: &str) -> NativeDelegationRequ
         child_requests: None,
         workspace: None,
         resume_task_id: None,
-        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
     }

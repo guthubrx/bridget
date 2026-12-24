@@ -463,7 +463,6 @@ impl WorkerReadView<'_> {
         protocol: &str,
     ) -> Result<(), WorkerRefusal> {
         if let Some(resume) = &request.resume
-            && !resume.fallback_allowed
             && crate::native_session::load(
                 &self.config.state_root.join("sessions"),
                 &resume.child_id,
@@ -593,11 +592,11 @@ impl WorkerReadView<'_> {
             )
             .map_err(refuse)?
             .ok_or(WorkerRefusal::UnknownExecution)?;
-            let expected_digest = if receipt.fenced_previous.is_some() {
-                fenced_prepare_digest(&prepared.command, &prepared.request)
-            } else {
-                json_digest(&(&prepared.command, &prepared.request))
-            }
+            let expected_digest = workspace_digest(
+                &prepared.command,
+                &prepared.request,
+                receipt.fenced_previous.is_some(),
+            )
             .map_err(refuse)?;
             if receipt.worker != *self.identity
                 || receipt.command != prepared.command
@@ -880,7 +879,6 @@ fn diagnostic_paths(
         enrollment,
         config.registry_path.clone(),
         config.credential_path.clone(),
-        resume_proof_path(&root, command),
     ])
 }
 #[cfg(any(test, target_os = "linux"))]
@@ -1006,7 +1004,7 @@ fn diagnose_inner(
     if enrolled.version != STORE_VERSION || enrolled.worker != *identity || enrolled.quarantined {
         return Err("diagnostic_enrollment_invalid".into());
     }
-    let mut receipt: WorkerCommandReceipt = read_optional(path, MAX_METADATA_BYTES)
+    let receipt: WorkerCommandReceipt = read_optional(path, MAX_METADATA_BYTES)
         .map_err(|_| "diagnostic_receipt_invalid")?
         .ok_or("diagnostic_receipt_unavailable")?;
     if receipt.version != STORE_VERSION
@@ -1016,9 +1014,6 @@ fn diagnose_inner(
     {
         return Err("diagnostic_identity_mismatch".into());
     }
-    receipt
-        .load_resume(&root)
-        .map_err(|_| "diagnostic_receipt_invalid")?;
     let trace = ReadTrace::default();
     trace.at("preparation");
     let outcome = (|| -> Result<(), WorkerRefusal> {
@@ -2351,7 +2346,6 @@ pub(super) fn validate_worker_command(
     if receipt.worker != *worker || receipt.version != STORE_VERSION {
         return Err(WorkerStoreError::Conflict);
     }
-    receipt.load_resume(root)?;
     receipt.placement.validate()?;
     let expected_fence = receipt
         .pre_start_fence

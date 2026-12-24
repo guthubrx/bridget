@@ -4647,7 +4647,7 @@ struct SupervisedProcess {
     child: SupervisedChild,
     registered: Option<(String, String)>,
     connected: bool,
-    pending_failure: Option<Box<ManagedSupervisorEvent>>,
+    failure_sent: bool,
     stop: Arc<ManagedStopControl>,
     stop_attempted: bool,
 }
@@ -4864,7 +4864,7 @@ fn handle_managed_command(
                             child: SupervisedChild(child),
                             registered: None,
                             connected: false,
-                            pending_failure: None,
+                            failure_sent: false,
                             stop,
                             stop_attempted: false,
                         },
@@ -4962,21 +4962,12 @@ fn poll_managed_processes(
             }
         }
 
-        // Un refus est aussi une preuve de fin pour une demande d'arrêt
-        // concurrente. Ne le publier qu'une fois le groupe disparu.
-        if process.pending_failure.is_some() {
-            if matches!(process.child.reap_daemon_shutdown(), Ok(true))
-                && let Some(failure) = process.pending_failure.take()
-            {
-                let _ = events.send(*failure);
-                finished.push(instance_id.clone());
-            }
-            continue;
-        }
-
         // Délai absolu avant Connected : le client a déjà (ou va) recevoir un
         // refus — le processus enfant ne doit PAS survivre (fantôme hors quota).
-        if !process.connected && unix_timestamp() >= process.prepared.lease.deadline_at {
+        if !process.connected
+            && !process.failure_sent
+            && unix_timestamp() >= process.prepared.lease.deadline_at
+        {
             let reason = "délai absolu dépassé avant Connected".to_string();
             let _ = fleet.fail(&process.prepared.lease, "spawn_timeout", &reason);
             if reap_failed_managed_child(process, events, "spawn_timeout", reason) {
@@ -5005,21 +4996,25 @@ fn poll_managed_processes(
                         "StartupFailed non corrélé".to_string(),
                     )
                 };
-                let _ = fleet.fail(&process.prepared.lease, &kind, &reason);
-                if reap_failed_managed_child(process, events, &kind, reason) {
-                    finished.push(instance_id.clone());
+                if !process.failure_sent {
+                    let _ = fleet.fail(&process.prepared.lease, &kind, &reason);
+                    if reap_failed_managed_child(process, events, &kind, reason) {
+                        finished.push(instance_id.clone());
+                    }
+                    continue;
                 }
-                continue;
             }
             Ok(Some(ManagedStatus::BootstrapReady(_))) => {
-                let reason = "second BootstrapReady interdit".to_string();
-                let _ = fleet.fail(&process.prepared.lease, "negotiation_failed", &reason);
-                if reap_failed_managed_child(process, events, "negotiation_failed", reason) {
-                    finished.push(instance_id.clone());
+                if !process.failure_sent {
+                    let reason = "second BootstrapReady interdit".to_string();
+                    let _ = fleet.fail(&process.prepared.lease, "negotiation_failed", &reason);
+                    if reap_failed_managed_child(process, events, "negotiation_failed", reason) {
+                        finished.push(instance_id.clone());
+                    }
+                    continue;
                 }
-                continue;
             }
-            Err(error) => {
+            Err(error) if !process.failure_sent => {
                 let reason = error.to_string();
                 let _ = fleet.fail(&process.prepared.lease, "negotiation_failed", &reason);
                 if reap_failed_managed_child(process, events, "negotiation_failed", reason) {
@@ -5027,7 +5022,7 @@ fn poll_managed_processes(
                 }
                 continue;
             }
-            Ok(None) => {}
+            Ok(None) | Err(_) => {}
         }
 
         let exited = match process.child.try_wait() {
@@ -5039,12 +5034,15 @@ fn poll_managed_processes(
                         conn_id: process.registered.as_ref().map(|value| value.0.clone()),
                         reason,
                     });
-                } else {
+                } else if !process.failure_sent {
                     let _ = fleet.fail(&process.prepared.lease, "negotiation_failed", &reason);
-                    if reap_failed_managed_child(process, events, "negotiation_failed", reason) {
-                        finished.push(instance_id.clone());
-                    }
-                    continue;
+                    let _ = events.send(ManagedSupervisorEvent::Failed {
+                        lease: process.prepared.lease.clone(),
+                        kind: "negotiation_failed".to_string(),
+                        reason,
+                        conn_id: process.registered.as_ref().map(|value| value.0.clone()),
+                    });
+                    process.failure_sent = true;
                 }
                 let _ = process.child.remove_marker();
                 finished.push(instance_id.clone());
@@ -5061,6 +5059,7 @@ fn poll_managed_processes(
         }
 
         if !process.connected
+            && !process.failure_sent
             && !process.child.status_is_open()
             && let Some((conn_id, _)) = process.registered.clone()
         {
@@ -5097,7 +5096,7 @@ fn poll_managed_processes(
     }
 }
 
-/// Termine le groupe avant de publier l'échec (SIGTERM, jamais SIGKILL).
+/// Émet l'échec au client et termine le groupe (SIGTERM, jamais SIGKILL).
 /// Retourne true si le groupe a disparu et peut quitter `active`.
 fn reap_failed_managed_child(
     process: &mut SupervisedProcess,
@@ -5106,32 +5105,33 @@ fn reap_failed_managed_child(
     reason: String,
 ) -> bool {
     let conn_id = process.registered.as_ref().map(|value| value.0.clone());
-    let failure = ManagedSupervisorEvent::Failed {
+    let _ = events.send(ManagedSupervisorEvent::Failed {
         lease: process.prepared.lease.clone(),
         kind: kind.to_string(),
         reason,
         conn_id,
-    };
+    });
+    process.failure_sent = true;
     match process.child.stop() {
         Ok(ManagedStopResult::Stopped | ManagedStopResult::StoppedForced { .. }) => {
-            let _ = events.send(failure);
-            return true;
+            let _ = process.child.remove_marker();
+            true
         }
         Ok(ManagedStopResult::Timeout) => {
             warn!(
                 "groupe encore vivant après SIGTERM suite à échec de spawn {} - pas de SIGKILL",
                 process.prepared.lease.name
             );
+            false
         }
         Err(error) => {
             warn!(
                 "arrêt du groupe après échec de spawn {} impossible: {error}",
                 process.prepared.lease.name
             );
+            false
         }
     }
-    process.pending_failure = Some(Box::new(failure));
-    false
 }
 
 fn drain_managed_events(
@@ -6538,13 +6538,13 @@ fn reserve_managed_recoveries(
             );
             continue;
         }
+        let native = candidate
+            .lease
+            .ownership
+            .as_ref()
+            .is_some_and(|o| o.role == "native_delegate");
         if native_children.contains(&candidate.lease.name) {
-            if candidate
-                .lease
-                .ownership
-                .as_ref()
-                .is_some_and(|o| o.role == "native_delegate")
-            {
+            if native {
                 state.fleet.fail(
                     &candidate.lease,
                     "daemon_restarted",
@@ -6553,22 +6553,16 @@ fn reserve_managed_recoveries(
             }
             continue;
         }
-        if candidate
-            .lease
-            .ownership
-            .as_ref()
-            .is_some_and(|o| o.role == "native_delegate")
-            && state
+        let current = |task: crate::delegation::Task| {
+            !task.terminal()
+                && (task.session_resume.is_none()
+                    || task.child_instance.as_ref() == Some(&candidate.lease.instance_id))
+        };
+        if native
+            && !state
                 .delegation_store
                 .for_child(&candidate.lease.name)?
-                .is_none_or(|task| {
-                    // Les missions sans reprise de conversation peuvent
-                    // conserver l'instance de la génération connectée tant
-                    // que le nouveau wrapper ne s'est pas enregistré.
-                    task.terminal()
-                        || (task.session_resume.is_some()
-                            && task.child_instance.as_ref() != Some(&candidate.lease.instance_id))
-                })
+                .is_some_and(current)
         {
             let _ = state.fleet.fail(
                 &candidate.lease,
@@ -6759,7 +6753,7 @@ fn reserve_managed_recoveries(
             // cette mission en échec. Les gardes de définition, droits et
             // identité restent appliquées ; l'admission neuve vérifie le nonce.
             let authorized = native_delegation::resumed_launch_registry(state, &task)
-                .and_then(|_| native_delegation::native_child_env(state, &task, &mut recovery));
+                .and_then(|_| native_delegation::native_child_env(&task, &mut recovery));
             if let Err(reason) = authorized {
                 native_delegation::fail_restart(state, &mut task, &reason)?;
                 let _ = state
@@ -17613,18 +17607,15 @@ fn handle_worker_message(
                             && task.error.as_deref() == Some("remote_start_failed")))
                     && task.mission_issued_at.is_none()
                 {
-                    let detail = native_delegation::startup_failure_detail(
-                        failure,
-                        observation.exit_code,
-                        &task.definition.protocol,
-                    );
-                    if failure
-                        == bridget_transport::protocol::WorkerStartupFailure::ResumeSessionMissing
+                    task.error = Some(if task.session_resume.is_some()
+                        && failure == bridget_transport::protocol::WorkerStartupFailure::NegotiationFailed
                     {
                         task.state = "failed".into();
                         task.session_resumed = Some(false);
-                    }
-                    task.error = Some(detail);
+                        "resume_session_missing".into()
+                    } else {
+                        native_delegation::startup_failure_detail(failure,observation.exit_code,&task.definition.protocol)
+                    });
                     if st.delegation_store.save(&task).is_err() {
                         return refused(WorkerRefusal::StoreUnavailable);
                     }
@@ -19333,9 +19324,6 @@ fn handle_wrapper_message_with_peer(
             wrapper_dispatch::on_disk_space(fact, conn_id, state)
         }
 
-        WrapperToDaemon::SessionResumeRejected => {
-            wrapper_dispatch::on_session_resume_rejected(conn_id, state)
-        }
         WrapperToDaemon::JournalReady {
             receipt_probe,
             session_saved,

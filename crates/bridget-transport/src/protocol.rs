@@ -1911,32 +1911,9 @@ pub struct FallbackTarget {
     pub effort: Option<String>,
 }
 
-/// Le canon privé doit distinguer deux replis. Le formatage de diagnostic
-/// ne doit jamais recopier le texte dans un journal.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ResumeFallbackContext(pub String);
-
-impl std::fmt::Debug for ResumeFallbackContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<contexte privé>")
-    }
-}
-
-pub fn validate_session_resume(
-    source: Option<&str>,
-    fallback: Option<&ResumeFallbackContext>,
-    task: &str,
-) -> Result<(), &'static str> {
+pub fn validate_session_resume(source: Option<&str>) -> Result<(), &'static str> {
     if source.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
         return Err("resume_task_unavailable");
-    }
-    if fallback.is_some_and(|context| {
-        source.is_none()
-            || context.0.trim().is_empty()
-            || context.0.len().saturating_add(task.len()) > 65536
-    }) {
-        return Err("invalid_request");
     }
     Ok(())
 }
@@ -2011,12 +1988,6 @@ pub enum NativeDelegationRequest {
             deserialize_with = "deserialize_present_optional"
         )]
         resume_task_id: Option<String>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_present_optional"
-        )]
-        resume_fallback_context: Option<ResumeFallbackContext>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_alive_secs: Option<u64>,
         // Un null explicite reste présent pour le refus métier ; l'absence
@@ -2953,12 +2924,6 @@ pub struct AutoDelegateV2 {
         deserialize_with = "deserialize_present_optional"
     )]
     pub resume_task_id: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_present_optional"
-    )]
-    pub resume_fallback_context: Option<ResumeFallbackContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4431,7 +4396,6 @@ pub struct WorkerResultIdentity {
 pub struct WorkerSessionResume {
     pub child_id: String,
     pub execution_cwd: String,
-    pub fallback_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<serde_json::Value>,
 }
@@ -4503,7 +4467,7 @@ pub struct WorkerStart {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_present_optional"
     )]
-    pub resume_fallback_context: Option<ResumeFallbackContext>,
+    pub resume_child_id: Option<String>,
     pub prepared_token: String,
     pub child_id: String,
     pub mission_id: String,
@@ -4610,7 +4574,6 @@ pub enum WorkerCommandPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerStartupFailure {
-    ResumeSessionMissing,
     CommandMissing,
     NegotiationFailed,
     InvalidStatus,
@@ -4622,7 +4585,6 @@ impl WorkerStartupFailure {
     pub fn code(self) -> &'static str {
         match self {
             Self::ModelNotAccepted => "model_not_accepted",
-            Self::ResumeSessionMissing => "resume_session_missing",
             Self::CommandMissing => "command_missing",
             Self::NegotiationFailed => "negotiation_failed",
             Self::InvalidStatus => "invalid_status",
@@ -5253,9 +5215,11 @@ impl WorkerPrepare {
 
 impl WorkerStart {
     pub fn validate(&self) -> Result<(), WorkerRefusal> {
-        worker_require(self.resume_fallback_context.as_ref().is_none_or(|context| {
-            !self.neutral_context && !context.0.trim().is_empty() && context.0.len() <= 65536
-        }))?;
+        worker_require(
+            self.resume_child_id
+                .as_ref()
+                .is_none_or(|id| !self.neutral_context && uuid::Uuid::parse_str(id).is_ok()),
+        )?;
         self.placement.validate()?;
         worker_require(
             worker_atom(&self.prepared_token, MAX_WORKER_ATOM_BYTES)
@@ -7107,9 +7071,6 @@ pub enum WrapperToDaemon {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         receipt_probe: bool,
     },
-    /// L'enfant authentifié a reçu une session différente de celle demandée
-    /// ou a perdu le moteur avant la confirmation du premier tour.
-    SessionResumeRejected,
     /// La session native a démarré dans un terminal qui possède son cycle de
     /// vie. Fait lié à la connexion, à réannoncer après chaque reconnexion.
     /// Ne se déduit ni du protocole fournisseur ni de la présence d'un journal.

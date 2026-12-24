@@ -2208,7 +2208,6 @@ while read remaining; do :; done
         &[],
         Vec::new(),
         AcpSessionConfig {
-            inherit_wrapper_group: false,
             resume_session_id: None,
             client_info: Some(("zed".into(), "0.0.0".into())),
             auth_method_id: Some("oauth-personal".into()),
@@ -3447,14 +3446,7 @@ while read remaining; do :; done
 }
 
 #[test]
-fn resume339_arguments_prives_non_journalises_par_le_parent() {
-    let input =
-        serde_json::json!({"arguments":{"resume_fallback_context":"secret339","task":"travail"}});
-    assert!(!compact_acp_raw_input(&input).contains("secret339"));
-}
-
-#[test]
-fn revision339_acp_groupe_isole_et_echeance_commune() {
+fn revision339_acp_echeance_commune() {
     let path = std::env::temp_dir().join(format!("acp339-{}", uuid::Uuid::new_v4()));
     let options = AcpOptions {
         command: "python3".into(),
@@ -3491,87 +3483,6 @@ for line in sys.stdin:
         )
     });
     assert!(matches!(result, Err(TransportError::DeliveryFailed(_))));
-    let ids = std::fs::read_to_string(&path)
-        .unwrap()
-        .split_whitespace()
-        .map(|s| s.parse::<i32>().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(ids[0], ids[1]);
-    // SAFETY: sonde sans signal du groupe créé par le test.
-    assert_eq!(unsafe { libc::kill(-ids[0], 0) }, -1);
+    assert!(path.exists());
     std::fs::remove_file(path).unwrap();
-}
-
-fn revision4_adapter(refus: bool) -> Result<AcpTransport, TransportError> {
-    let script = r#"
-import signal,sys,time
-signal.signal(signal.SIGTERM,signal.SIG_IGN)
-signal.signal(signal.SIGINT,signal.SIG_IGN)
-sys.stdin.readline()
-print('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}',flush=True)
-sys.stdin.readline()
-if sys.argv[1]=="true":
- print('{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"data":{"workspacePath":"/private/test620"},"message":"Invalid request: Workspace Trust Required: /private/test620 is not trusted. Run agent with --trust"}}',flush=True)
-else:
- print('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture"}}',flush=True)
-time.sleep(6)
-"#;
-    AcpTransport::spawn(AcpOptions {
-        command: "python3".into(),
-        args: vec!["-c".into(), script.into(), refus.to_string()],
-        permissions: "deny".into(),
-        queue_capacity: 2,
-        notify_timeout_secs: 1,
-        provider_observation: None,
-    })
-}
-
-#[test]
-fn revision4_acp_refus_initial_conserve() {
-    let err = revision4_adapter(true).err().unwrap();
-    assert!(
-        matches!(err, TransportError::DeliveryFailed(ref reason) if reason==WORKSPACE_TRUST_REQUIRED),
-        "{err}"
-    );
-}
-
-#[test]
-fn revision4_acp_arret_borne_sortie_ouverte() {
-    let transport = revision4_adapter(false).unwrap();
-    let now = Instant::now();
-    transport.shutdown();
-    assert!(
-        transport
-            .child
-            .lock()
-            .unwrap()
-            .try_wait()
-            .unwrap()
-            .is_some()
-    );
-    assert!(now.elapsed() < Duration::from_secs(4));
-}
-
-#[test]
-fn revision4_acp_annulation_forcee() {
-    let transport = revision4_adapter(false).unwrap();
-    force_stop_transport(
-        &transport.writer,
-        &transport.child,
-        &transport.queue,
-        &transport.events,
-        &Default::default(),
-        &Default::default(),
-        &transport.alive,
-        "arrêt forcé",
-    );
-    assert!(
-        transport
-            .child
-            .lock()
-            .unwrap()
-            .try_wait()
-            .unwrap()
-            .is_some()
-    );
 }
