@@ -4479,7 +4479,7 @@ impl LinkWorker {
             let mut reply = bridget_core::BridgetMessage::new(
                 self.agent_id.clone(),
                 pending.from.clone(),
-                text.clone(),
+                without_relay_heading(text).to_string(),
             );
             reply.id = reply_id(&pending.request_id);
             reply.in_reply_to = Some(pending.request_id.clone());
@@ -4601,6 +4601,24 @@ fn reply_refusal_is_final(reason: &str) -> bool {
     .iter()
     .any(|code| reason.starts_with(code))
         || reason.contains(crate::daemon::ENDED_MISSION_RECIPIENT_MARK)
+}
+
+/// L'en-tête « ↪ Réponse à … » dit au lecteur du fil à qui l'agent s'adresse.
+/// Le destinataire, lui, reçoit déjà la réponse sous le nom de l'agent. Une
+/// réponse réduite à cet en-tête est transmise telle quelle.
+fn without_relay_heading(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let first = trimmed.lines().next().unwrap_or_default();
+    if !first.starts_with("↪ Réponse à ") {
+        return text;
+    }
+    let Some((_, rest)) = trimmed.split_once("(relayée par Bridget) :") else {
+        return text;
+    };
+    if !first.contains("(relayée par Bridget) :") || rest.trim().is_empty() {
+        return text;
+    }
+    rest.trim_start()
 }
 
 pub(crate) fn reply_id(request_id: &str) -> String {
@@ -4826,6 +4844,13 @@ pub(crate) fn envelope(message: &bridget_core::BridgetMessage) -> String {
             message.id,
             message.body,
             bridget_core::envelope::NO_REPLY_INTERACTIVE_NOTICE
+        );
+    }
+    if bridget_core::envelope::is_human_instruction(message) {
+        // L'en-tête garde sa forme pour les interfaces qui le reconnaissent.
+        return format!(
+            "💬 Message Bridget de l’utilisateur (id {}) :\n\n{}\n\n— Réponds dans ce tour : Bridget transmettra ta réponse finale à l’utilisateur, qui a écrit ce message lui-même dans Bridget Desktop. Réponds-lui normalement, sans en-tête ni envoi Bridget.",
+            message.id, message.body
         );
     }
     format!(

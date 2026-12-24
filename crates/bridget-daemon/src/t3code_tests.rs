@@ -4837,3 +4837,34 @@ fn reponse_vers_agent_de_mission_terminee_est_un_refus_definitif() {
         "agent introuvable: x : aucune route active à cet instant."
     ));
 }
+
+#[test]
+fn un_message_de_l_utilisateur_n_est_pas_presente_comme_celui_d_un_agent() {
+    let mut message = bridget_core::BridgetMessage::new("operateur", "agent", "Je fais quoi ?");
+    message.reply = true;
+    message.from_display_name = Some("Agent (14431)".into());
+    assert!(envelope(&message).contains("ne lui est pas adressée"));
+    message.origin = Some(bridget_core::MessageOrigin::Human);
+    let rendered = envelope(&message);
+    assert!(rendered.starts_with("💬 Message Bridget de l’utilisateur (id "));
+    assert!(rendered.contains("Je fais quoi ?"));
+    assert!(!rendered.contains("ne lui est pas adressée"));
+    assert!(!rendered.contains("14431"));
+}
+
+#[test]
+fn la_reponse_transmise_perd_seulement_son_en_tete_de_relais() {
+    let heading = "↪ Réponse à 11111111-2222-4333-8444-555555555555 (relayée par Bridget) :";
+    assert_eq!(
+        without_relay_heading(&format!("{heading}\n\n**Oui**, livre.")),
+        "**Oui**, livre."
+    );
+    for intact in [
+        "Réponse simple",
+        heading,
+        "Voir « ↪ Réponse à X (relayée par Bridget) : » plus haut.",
+        "↪ Réponse à la question\n\nTexte (relayée par Bridget) : fin",
+    ] {
+        assert_eq!(without_relay_heading(intact), intact);
+    }
+}

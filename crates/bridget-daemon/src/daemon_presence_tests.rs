@@ -27199,3 +27199,42 @@ fn watch_tasks_missions_actives_et_changements_depuis_creation() {
     drop(st);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+#[test]
+fn bridget_desktop_est_atteste_par_sa_presence_jamais_par_le_message() {
+    let (mut st, _config) = state_with_registered_agent("bureau-utilisateur");
+    let (writer, _peer) = control_socket("bureau-utilisateur");
+    st.connections.insert("conn-1".into(), writer);
+    let agent = st.conn_names["conn-1"].clone();
+    let mut message = bridget_core::BridgetMessage::new(&agent, "cible", "Continue");
+    message.origin = Some(bridget_core::MessageOrigin::Human);
+    // Un agent ordinaire qui se déclare humain n'obtient rien.
+    assert!(!sent_by_desktop_operator(&st, &message));
+    assert!(matches!(
+        guidance_source(&st, Some("conn-1")).0,
+        crate::guidance::GuidanceActor::Agent { .. }
+    ));
+    normalize_guidance_origin(&st, "conn-1", &mut message, false);
+    assert!(message.origin.is_none());
+    {
+        let presence = st.presences.get_mut("instance-1").unwrap();
+        presence.transport = "operator".into();
+        presence.agent_type = "operator".into();
+        presence.mode = Some(PresenceMode::Cli);
+        presence.host = "essai".into();
+    }
+    assert!(sent_by_desktop_operator(&st, &message));
+    assert_eq!(
+        guidance_source(&st, Some("conn-1")).0,
+        crate::guidance::GuidanceActor::AttachedHuman
+    );
+    // Un sous-agent qui parle au nom de cette identité reste un sous-agent.
+    message.delegated_origin = Some(bridget_core::DelegatedOrigin {
+        provider: "codex".into(),
+        child_ref: "0123456789abcdef".into(),
+    });
+    assert!(!sent_by_desktop_operator(&st, &message));
+    message.delegated_origin = None;
+    st.presences.get_mut("instance-1").unwrap().agent_type = "claude".into();
+    assert!(!sent_by_desktop_operator(&st, &message));
+}
