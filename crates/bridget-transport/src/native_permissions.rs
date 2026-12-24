@@ -51,6 +51,9 @@ pub fn provider_has_unrestricted_source_scope(parent: &ProviderPermissions) -> b
     {
         return true;
     }
+    if operator_has_full_access(parent) {
+        return true;
+    }
     if parent.driver == "acp"
         && parent.runtime_mode == "full-access"
         && policy["kind"] == "acp"
@@ -108,6 +111,20 @@ pub fn provider_allows_source(parent: &ProviderPermissions, cwd: &str) -> bool {
     provider_has_unrestricted_source_scope(parent)
 }
 
+/// Politique exacte d'un poste auquel une personne a donné l'accès complet.
+pub fn operator_full_policy() -> Value {
+    serde_json::json!({"kind":"project","write":true,"network":true,"access":"full"})
+}
+
+/// Le libellé seul ne suffit pas : la politique doit correspondre en entier.
+pub fn operator_has_full_access(fact: &ProviderPermissions) -> bool {
+    fact.source == "operator_grant"
+        && fact.driver == "operator"
+        && fact.runtime_mode == "full-access"
+        && fact.interaction_mode == "default"
+        && fact.provider_policy == operator_full_policy()
+}
+
 pub fn validate_permissions(fact: &ProviderPermissions, t3: bool) -> Result<(), String> {
     let fail = || "permission_attestation_unavailable".to_string();
     let atom = |s: &str, max: usize| {
@@ -160,10 +177,11 @@ pub fn validate_permissions(fact: &ProviderPermissions, t3: bool) -> Result<(), 
     };
     match fact.driver.as_str() {
         "operator" => {
-            if fact.runtime_mode != "approval-required"
+            let bounded = fact.runtime_mode == "approval-required"
+                && policy
+                    == &serde_json::json!({"kind":"project","write":fact.interaction_mode=="default","network":false});
+            if !(bounded || operator_has_full_access(fact))
                 || fact.revision != 1
-                || policy
-                    != &serde_json::json!({"kind":"project","write":fact.interaction_mode=="default","network":false})
                 || fact.cwd == "/"
                 || std::path::Path::new(&fact.cwd)
                     .components()

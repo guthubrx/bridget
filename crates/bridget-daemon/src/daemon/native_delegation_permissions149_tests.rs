@@ -1749,6 +1749,68 @@ fn cycle_de_vie(
         .map(|entree| entree.lifecycle_state)
 }
 
+/// Travail lancé depuis Bridget Desktop : le service redémarre, son client
+/// n'est pas encore revenu. Le vrai démarrage doit reprendre ce travail, et
+/// seulement lui si l'accès a été retiré entre-temps.
+#[test]
+#[cfg(not(feature = "operator-recovery"))]
+fn redemarrage_reprend_un_travail_de_bridget_desktop_sauf_si_l_acces_est_retire() {
+    for retire in [false, true] {
+        let (mut st, config, rx, _reader) = fixture_with_reader("redemarrage-bureau");
+        let mut task = mission_native(&mut st, &rx, "r-bureau", "working");
+        let project = bridget_transport::protocol::CommunicationProject {
+            host: st.host.clone(),
+            root: task.cwd.clone(),
+        };
+        let parent = bridget_transport::protocol::ProviderPermissions {
+            version: 1,
+            source: "operator_grant".into(),
+            run_id: Uuid::new_v4().to_string(),
+            provider_session_id: task.owner.clone(),
+            provider_instance_id: task.owner_instance.clone(),
+            revision: 1,
+            driver: "operator".into(),
+            cwd: task.cwd.clone(),
+            runtime_mode: "full-access".into(),
+            interaction_mode: "default".into(),
+            provider_policy: bridget_transport::protocol::operator_full_policy(),
+        };
+        let host = st.host.clone();
+        st.delegation_store.set_operator_host(&host, true).unwrap();
+        st.delegation_store
+            .set_mandate(&parent, &project, SpawnPosture::Development)
+            .unwrap();
+        task.permission_snapshot = Some(bridget_transport::protocol::NativePermissionSnapshot {
+            version: 1,
+            source: "operator_grant".into(),
+            owner_agent_id: task.owner.clone(),
+            owner_instance_id: task.owner_instance.clone(),
+            parent,
+            child_policy: json!({"kind":"codex","approval_policy":"never","approvals_reviewer":"user",
+                "sandbox_policy":{"type":"dangerFullAccess"}}),
+            project_cwd: task.cwd.clone(),
+        });
+        st.delegation_store.save(&task).unwrap();
+        if retire {
+            st.delegation_store.set_operator_host(&host, false).unwrap();
+        }
+        st.router.unregister_by_conn("conn-1");
+        redemarrer_flotte(&mut st, &config);
+        let reprises = super::super::reserve_managed_recoveries(&mut st, unix_timestamp()).unwrap();
+        let after = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+        if retire {
+            assert!(reprises.is_empty());
+            assert_eq!(after.state, "failed");
+            assert_eq!(after.error.as_deref(), Some("permission_not_inherited"));
+        } else {
+            assert_eq!(reprises.len(), 1, "{:?}", after.error);
+            assert_eq!(reprises[0].0.lease.name, task.child);
+            assert_eq!(after.state, "working");
+        }
+        drop(st);
+    }
+}
+
 #[test]
 fn native149_redemarrage_echoue_les_missions_engagees_sans_relancer_ni_toucher_aux_durables() {
     use crate::desired_state::DesiredLifecycleState::{Running, Stopped};
@@ -6409,6 +6471,50 @@ fn resume339_refus_avant_creation_et_repli_prive() {
         panic!("lancement attendu")
     };
     assert!(!format!("{:?}", prepared.env).contains("secret-339"));
+    let _ = fs::remove_file(config.db_path);
+}
+
+#[test]
+fn resume339_un_conseiller_garde_son_role_au_reveil() {
+    use crate::advisors::{Role, role_of, set};
+    let (mut st, config, _rx, _reader) = fixture_with_reader("conseiller339");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    resume339_session(&st, &source);
+    let conn = st.store.connection();
+    set(conn, &source.child, Some(&Role::All), 1).unwrap();
+    set(conn, "autre-agent", Some(&Role::All), 1).unwrap();
+    let wake = |st: &mut DaemonState, key: &str| {
+        let receipt = handle_locked("conn-1", resume339_request(&source, key), st).unwrap();
+        st.delegation_store
+            .get(receipt["task_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let role = |st: &DaemonState, agent: &str| role_of(st.store.connection(), agent).unwrap();
+    let mut second = wake(&mut st, "reveil-1");
+    assert_eq!(role(&st, &second.child), Some(Role::All));
+    assert_eq!(
+        role(&st, &source.child),
+        None,
+        "le rôle suit, sans se copier"
+    );
+    // Un réveil échoué, recommencé depuis la même source, garde aussi le rôle.
+    second.state = "failed".into();
+    second.cleanup_done = true;
+    st.delegation_store.save(&second).unwrap();
+    let third = wake(&mut st, "reveil-2");
+    assert_eq!(role(&st, &third.child), Some(Role::All));
+    assert_eq!(role(&st, &second.child), None);
+    assert_eq!(role(&st, "autre-agent"), Some(Role::All));
+    // Un rôle retiré ne revient pas au réveil suivant.
+    set(st.store.connection(), &third.child, None, 2).unwrap();
+    let mut third = third;
+    third.state = "failed".into();
+    third.cleanup_done = true;
+    st.delegation_store.save(&third).unwrap();
+    let fourth = wake(&mut st, "reveil-3");
+    assert_eq!(role(&st, &fourth.child), None);
     let _ = fs::remove_file(config.db_path);
 }
 

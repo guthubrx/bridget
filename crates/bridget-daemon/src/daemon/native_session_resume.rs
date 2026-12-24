@@ -27,6 +27,30 @@ pub(super) fn link(task: &Task) -> SessionResume {
     }
 }
 
+/// Une reprise donne un nouvel identifiant au même agent. Le rôle donné par
+/// l'utilisateur le suit, y compris après une reprise échouée puis recommencée.
+/// Le propriétaire de la tâche a déjà été vérifié. Un seul identifiant le garde.
+pub(super) fn keep_advisor(st: &DaemonState, old: &Task, new: &Task) -> Result<(), String> {
+    let root = |task: &Task| {
+        task.session_resume
+            .as_ref()
+            .map_or(&task.task_id, |resume| &resume.root_task_id)
+            .clone()
+    };
+    let conn = st.store.connection();
+    for agent in crate::advisors::agents(conn).map_err(|error| error.to_string())? {
+        let holder = st.delegation_store.for_child(&agent)?;
+        if agent == new.child
+            || holder.is_none_or(|task| task.owner != old.owner || root(&task) != root(old))
+        {
+            continue;
+        }
+        crate::advisors::follow(conn, &agent, &new.child, unix_timestamp())
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn source(
     st: &DaemonState,
     owner: &str,

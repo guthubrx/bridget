@@ -1,3 +1,4 @@
+mod advisors;
 pub mod agent_profile;
 pub mod artifact_blob_store;
 pub mod artifact_policy;

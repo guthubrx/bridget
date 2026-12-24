@@ -6,6 +6,7 @@ mod graph_git_train;
 mod late_worker_prepares;
 mod native_child_requests;
 mod native_delegation;
+pub(crate) const OPERATOR_ACCESS_PROOF: &str = native_delegation::operator_grant::ACCESS_PROOF;
 mod native_graphs;
 mod native_provider_catalogue;
 pub(crate) use native_delegation::catalogue_entries;
@@ -1219,6 +1220,8 @@ struct DaemonState {
     native_permission_refusals: HashMap<String, String>,
     // Vérifications d'origine en cours, une seule peut valider sa décision par cible.
     operator_grants_in_progress: HashMap<String, Uuid>,
+    /// Un client absent au démarrage a droit au même délai de retour.
+    started_at_unix: i64,
     workspace_work: Arc<Mutex<native_delegation::WorkspaceWork>>,
     /// La projection projet historique ne conserve pas son origine.
     t3_project_connections: HashSet<String>,
@@ -5598,6 +5601,7 @@ impl DaemonState {
             native_permission_facts: HashMap::new(),
             native_permission_refusals: HashMap::new(),
             operator_grants_in_progress: HashMap::new(),
+            started_at_unix: unix_timestamp(),
             workspace_work: Arc::new(Mutex::new(native_delegation::WorkspaceWork::default())),
             t3_project_connections: HashSet::new(),
             observations,
@@ -6719,7 +6723,7 @@ fn reserve_managed_recoveries(
             // Un cache volatil vide après redémarrage ne doit pas transformer
             // cette mission en échec. Les gardes de définition, droits et
             // identité restent appliquées ; l'admission neuve vérifie le nonce.
-            let authorized = native_delegation::native_launch_registry(state, &task)
+            let authorized = native_delegation::resumed_launch_registry(state, &task)
                 .and_then(|_| native_delegation::native_child_env(state, &task, &mut recovery));
             if let Err(reason) = authorized {
                 native_delegation::fail_restart(state, &mut task, &reason)?;
@@ -6800,14 +6804,10 @@ fn defer_idempotent_delivery(
     }
     // Le journal et l'idempotence conservent l'Agent ID. Le seul nom destiné
     // au fournisseur est une projection de présentation ajoutée à la remise.
-    message.from_display_name = provider_display_name(state, &message.from);
-    message.thread_display_title = provider_thread_display_title(state, &message);
     // Projection de remise seulement : les octets durables et leur canon gardent
-    // l'enveloppe d'origine, comme pour le nom affiché et la promotion.
-    if message.origin.is_none() && sent_by_desktop_operator(state, &message) {
-        message.origin = Some(bridget_core::MessageOrigin::Human);
-        message.from_display_name = Some("l’utilisateur".to_string());
-    }
+    // l'enveloppe d'origine, comme pour la promotion.
+    project_sender(state, &mut message);
+    message.thread_display_title = provider_thread_display_title(state, &message);
     // Même autorité que Deliver classique : relire à la poussée. Les octets
     // persistés (souvent sans deadline pour reply=false) ne doivent pas
     // condamner le tour au notify figé du fleet (600 s mesuré sur relec6).
@@ -11390,7 +11390,11 @@ fn provider_display_name(st: &DaemonState, sender: &str) -> Option<String> {
     if sender == UI_HUMAN_SENDER {
         Some("Utilisateur".to_string())
     } else {
-        st.store.agent_display_name(sender).ok().flatten()
+        st.store
+            .agent_display_name(sender)
+            .ok()
+            .flatten()
+            .filter(|name| !claims_user_authority(name))
     }
 }
 
@@ -11977,6 +11981,22 @@ struct NativeProjectRetry {
     worktree: Option<String>,
 }
 
+/// Client de commande tel que Bridget Desktop : jamais un agent, ni une
+/// connexion auxiliaire, ni un enfant lancé par Bridget.
+fn command_client(st: &DaemonState, conn: &str, host: &str) -> bool {
+    !st.auxiliary_connections.contains(conn)
+        && st.conn_hosts.get(conn).is_some_and(|known| known == host)
+        && live_connection_identity(st, conn).is_some_and(|(_, instance)| {
+            !st.managed_by_instance.contains_key(&instance)
+                && st.presences.get(&instance).is_some_and(|p| {
+                    p.transport == "operator"
+                        && p.agent_type == "operator"
+                        && p.mode == Some(PresenceMode::Cli)
+                        && p.host == host
+                })
+        })
+}
+
 fn native_project_retry_matches(st: &DaemonState, conn: &str, fact: &NativeProjectRetry) -> bool {
     use bridget_transport::protocol::CommunicationProjectSource;
     st.native_project_retries.get(conn) == Some(fact)
@@ -11986,6 +12006,7 @@ fn native_project_retry_matches(st: &DaemonState, conn: &str, fact: &NativeProje
                 native_delegation::native_communication_project_worker(st, conn, &fact.root)
                     == Some((fact.worker.clone(), command.clone()))
             }
+            (CommunicationProjectSource::Git, None) => command_client(st, conn, &fact.host),
             (CommunicationProjectSource::T3, None) => {
                 !st.auxiliary_connections.contains(conn)
                     && st
@@ -12199,6 +12220,39 @@ fn announce_communication_project_inner(
     } else {
         (None, false, "project_authority_unestablished".to_owned())
     };
+    // Bridget Desktop ouvre aussi des dossiers sans Git. Leur chemin réel suffit
+    // à les reconnaître ; aucun autre client n'obtient ce repli.
+    let plain_directory = resolved.is_none()
+        && !unavailable
+        && source == CommunicationProjectSource::Git
+        && (local || foreign)
+        && std::path::Path::new(root).parent().is_some()
+        && command_client(&state.lock().recover_poison(), conn_id, host);
+    let (resolved, unavailable, resolution_cause) = if !plain_directory {
+        (resolved, unavailable, resolution_cause)
+    } else if local {
+        (
+            crate::communication::resolve_communication_project(
+                root,
+                host,
+                CommunicationProjectSource::T3,
+                worktree,
+            ),
+            false,
+            resolution_cause,
+        )
+    } else {
+        match origin_proof::communication_project(
+            state,
+            &proof_host,
+            root,
+            CommunicationProjectSource::T3,
+            worktree,
+        ) {
+            Ok(project) => (project, false, resolution_cause),
+            Err(code) => (None, true, code),
+        }
+    };
     let verified = resolved.is_some();
     let mut st = state.lock().recover_poison();
     let unchanged = generation == st.instance_id
@@ -12273,7 +12327,7 @@ fn announce_communication_project_inner(
                 },
             );
         } else if foreign
-            && source == CommunicationProjectSource::T3
+            && (source == CommunicationProjectSource::T3 || command_client(&st, conn_id, host))
             && let Some(owner) = &owner
         {
             st.native_project_retries.insert(
@@ -12282,7 +12336,7 @@ fn announce_communication_project_inner(
                     sequence: announcement_sequence,
                     owner: owner.clone(),
                     worker: proof_host.clone(),
-                    source: CommunicationProjectSource::T3,
+                    source,
                     command: None,
                     root: root.to_owned(),
                     host: host.to_owned(),
@@ -12379,7 +12433,38 @@ fn announce_communication_project_inner(
         None
     };
     invalidate_human_authority(&mut st);
+    let from_desktop = project.is_some() && command_client(&st, conn_id, host);
     drop(st);
+    if from_desktop && let Err(code) = native_delegation::operator_grant::open(state, conn_id) {
+        warn!("mandat de Bridget Desktop non établi : {code}");
+        // Un poste momentanément injoignable sera relu à son prochain signal.
+        if foreign
+            && matches!(
+                code.as_str(),
+                "origin_worker_unavailable" | "origin_proof_busy" | "origin_proof_unavailable"
+            )
+            && let Some(owner) = &owner
+        {
+            let mut st = state.lock().recover_poison();
+            if command_client(&st, conn_id, host)
+                && !st.native_project_retries.contains_key(conn_id)
+            {
+                st.native_project_retries.insert(
+                    conn_id.to_owned(),
+                    NativeProjectRetry {
+                        sequence: announcement_sequence,
+                        owner: owner.clone(),
+                        worker: proof_host.clone(),
+                        source,
+                        command: None,
+                        root: root.to_owned(),
+                        host: host.to_owned(),
+                        worktree: worktree.map(str::to_owned),
+                    },
+                );
+            }
+        }
+    }
     let warnings = if project.is_none() {
         if let Some(diag) = diag_to_log {
             eprintln!("bridget_communication_project {diag}");
@@ -12560,6 +12645,66 @@ fn artifact_read_response(
 
 // T015–T025 : mêmes faits sur les cinq puits ; aucun from/origin client ne prouve un droit.
 // O(log p+log routes), identité primaire ou auxiliaire attestée149 réutilisée.
+/// L'agent est-il conseiller pour cette cible ? La portée « projet » vise le
+/// projet fixé à la nomination : les deux agents doivent y travailler. Un projet
+/// inconnu ou contradictoire ne vaut jamais accord.
+fn advises(st: &DaemonState, agent: &str, target: &str) -> Result<bool, String> {
+    use crate::advisors::Role;
+    Ok(
+        match crate::advisors::role_of(st.store.connection(), agent).map_err(|e| e.to_string())? {
+            None => false,
+            Some(Role::All) => true,
+            Some(Role::Project(project)) => [agent, target]
+                .iter()
+                .all(|id| advisor_project(st, id).as_ref() == Some(&project)),
+        },
+    )
+}
+
+/// Projet d'un agent pour ce rôle ; aucun si sa connexion en annonce plusieurs.
+fn advisor_project(
+    st: &DaemonState,
+    agent: &str,
+) -> Option<bridget_transport::protocol::CommunicationProject> {
+    let conflicting = st
+        .router
+        .get_agent(routing_agent_id(agent))
+        .and_then(|route| st.communication_projects.get(&route.connection_id))
+        .is_some_and(|fact| fact.2);
+    (!conflicting)
+        .then(|| agent_communication_project(st, agent))
+        .flatten()
+}
+
+/// Nom montré au destinataire. Seul Bridget écrit « l'utilisateur » ou
+/// « conseiller de l'utilisateur » ; un nom reçu du client est toujours remplacé.
+fn project_sender(st: &DaemonState, message: &mut bridget_core::BridgetMessage) {
+    use bridget_core::MessageOrigin::{Human, System};
+    message.from_display_name = provider_display_name(st, &message.from);
+    if message.origin.is_none() && sent_by_desktop_operator(st, message) {
+        message.origin = Some(Human);
+        message.from_display_name = Some("l’utilisateur".to_string());
+    } else if !matches!(message.origin, Some(Human | System))
+        && message.delegated_origin.is_none()
+        && advises(st, &message.from, &message.to).unwrap_or(false)
+    {
+        message.from_display_name = Some(match message.from_display_name.take() {
+            Some(name) if !name.trim().is_empty() => format!("{name}, conseiller de l’utilisateur"),
+            _ => "un conseiller de l’utilisateur".to_string(),
+        });
+    }
+}
+
+/// Un agent choisit son nom ; il ne peut pas y prendre l'autorité de l'utilisateur.
+/// Seules les lettres comptent, pour ignorer casse, accents, espaces et ponctuation.
+fn claims_user_authority(name: &str) -> bool {
+    let letters: String = crate::store::fold_for_search(name)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    letters == "lutilisateur" || letters.contains("conseillerdelutilisateur")
+}
+
 /// Présence de Bridget Desktop, où seule une personne écrit. O(log p).
 /// Le type vient de la route vivante, jamais du message : un agent géré, un
 /// enfant de mission ou une présence d'un autre type n'obtient rien ici.
@@ -12714,6 +12859,10 @@ fn guidance_facts(
         && !conn.is_some_and(|conn| {
             native_delegation::admitted_task_communication248(st, conn, target, None, false)
         });
+    let advisor = match &identity {
+        Some((agent, _)) => advises(st, agent, target)?,
+        None => false,
+    };
     let control =
         crate::referent_control::read(st.store.connection()).map_err(|e| e.to_string())?;
     let paused = matches!(
@@ -12747,6 +12896,7 @@ fn guidance_facts(
         actor_is_target: identity.as_ref().is_some_and(|(agent, _)| agent == target),
         actor_is_parent: parent,
         actor_is_child: child,
+        actor_is_advisor: advisor,
         actor_is_author: false,
         message_editable: false,
         recipient_turn_active: false,
@@ -12970,6 +13120,15 @@ fn guidance_mid_turn_ok(
         unix_timestamp(),
     )
     .is_ok_and(|mut facts| {
+        // Un conseiller entre dans un tour quand il le demande, pas par un
+        // message ordinaire.
+        facts.actor_is_advisor &= matches!(
+            message.intent,
+            Some(
+                bridget_core::MessageIntent::SteerCurrent
+                    | bridget_core::MessageIntent::InterruptAndStart
+            )
+        );
         let actor = match &facts.actor {
             crate::guidance::GuidanceActor::Agent { id } => Some(id.clone()),
             _ => None,
@@ -13153,7 +13312,7 @@ fn guidance_refusal_fields(refusal: crate::guidance::GuidanceRefusal) -> (&'stat
     match refusal {
         GuidanceRefusal::IntentNotPermitted { reason } => ("intent_not_permitted", reason.to_string()),
         GuidanceRefusal::ReferentPaused => ("referent_paused", "referent_paused".into()),
-        GuidanceRefusal::MissionActive => ("mission_active", "Cet enfant exécute une mission native : intent=interrupt n’y est pas permis et n’a pas interrompu son travail. Pour corriger sa trajectoire sans perdre son contexte, renvoyez la consigne avec intent=steer : Codex la reçoit aussitôt, Claude à la fin de l’outil en cours, dans le même tour. Pour une consigne différée, intent=queue attend le prochain tour ; après résultat, task_continue ouvre une nouvelle ronde si l’enfant est encore gardé. Si le travail courant est devenu périmé, seul son propriétaire peut demander bridget_task_cancel, puis vérifier la clôture et conserver les fichiers avant toute suite autorisée. Ne pas recréer une mission d’issue inconnue ni employer un autre canal pour contourner ce refus. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.".into()),
+        GuidanceRefusal::MissionActive => ("mission_active", "Cet enfant exécute une mission native : intent=interrupt n’y est pas permis et n’a pas interrompu son travail. Pour corriger sa trajectoire sans perdre son contexte, renvoyez la consigne avec intent=steer : Codex la reçoit aussitôt, Claude à la fin de l’outil en cours, dans le même tour. Pour une consigne différée, intent=queue attend le prochain tour ; après résultat, task_continue ouvre une nouvelle ronde si l’enfant est encore gardé. Si le travail courant est devenu périmé, seul son propriétaire peut demander bridget_task_cancel (ou un conseiller nommé par l’utilisateur, avec l’identifiant de cet agent comme task_id), puis vérifier la clôture et conserver les fichiers avant toute suite autorisée. Ne pas recréer une mission d’issue inconnue ni employer un autre canal pour contourner ce refus. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.".into()),
         GuidanceRefusal::NotEditable => ("not_held", "not_held".into()),
         GuidanceRefusal::NoActiveTurn => ("no_active_turn", "no_active_turn".into()),
         GuidanceRefusal::SteerUnavailable => ("steer_unavailable", "steer_unavailable".into()),
@@ -15081,6 +15240,12 @@ fn handle_execution_control_authorized(
             }
             None => Err("invalid_command"),
         }
+    } else if conn_id
+        .and_then(|conn| live_connection_identity(st, conn))
+        .is_some_and(|(agent, _)| advises(st, &agent, &target.target_agent).unwrap_or(false))
+    {
+        // Sans message, aucun motif à fournir : le rôle couvre déjà cette cible.
+        Ok(Vec::new())
     } else if let Some(conn) = conn_id {
         crate::communication::project_scope_typed(
             connection_communication_project(st, conn).as_ref(),
@@ -15297,11 +15462,15 @@ fn handle_execution_control_authorized(
             ExecutionControlOutcome::Refused(ExecutionControlRefusal::NotPermitted),
         );
     }
+    let mut dispatched = command.clone();
+    if let Some(message) = dispatched.message.as_mut() {
+        project_sender(st, message);
+    }
     if push_control_message_until(
         &writer,
         &DaemonToWrapper::ControlExecutionDispatch {
             issuer_scope: issuer_scope.to_string(),
-            command: command.clone(),
+            command: dispatched,
         },
         Instant::now() + CANCEL_NOTIFICATION_BUDGET,
     )
@@ -17109,6 +17278,8 @@ fn handle_worker_message(
                     || capabilities.contains(&WorkerCapability::CandidateProbeV2))
                 && (!capabilities.contains(&WorkerCapability::OriginProjectContextV1)
                     || capabilities.contains(&WorkerCapability::OriginProofV1))
+                && (!capabilities.contains(&WorkerCapability::PrivateIdentityV1)
+                    || capabilities.contains(&WorkerCapability::OriginProofV1))
                 && (!capabilities.contains(&WorkerCapability::ModelOptionsV1)
                     || capabilities.contains(&WorkerCapability::ProviderCatalogueV1))
                 && (!capabilities.contains(&WorkerCapability::WorkspaceViewCreateV1)
@@ -17136,6 +17307,7 @@ fn handle_worker_message(
                             | WorkerCapability::SessionResumeV1
                             | WorkerCapability::NeutralContextV1
                             | WorkerCapability::ProgramCompatibilityV1
+                            | WorkerCapability::PrivateIdentityV1
                     ) || (crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED
                         && matches!(capability, WorkerCapability::WorkspaceViewCreateV1))
                 })

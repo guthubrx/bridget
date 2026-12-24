@@ -1580,6 +1580,8 @@ impl DelegationStore {
             CREATE TABLE IF NOT EXISTS native_operator_mandates (
                 agent TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE,
                 project TEXT NOT NULL, mandate TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS native_operator_hosts (
+                host TEXT PRIMARY KEY, decision TEXT NOT NULL);
             CREATE TRIGGER IF NOT EXISTS clear_mandate_on_grant_update AFTER UPDATE ON native_delegation_grants
             BEGIN DELETE FROM native_operator_mandates WHERE instance=OLD.owner_instance; END;
             CREATE TRIGGER IF NOT EXISTS clear_mandate_on_grant_delete AFTER DELETE ON native_delegation_grants
@@ -3683,6 +3685,80 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Accès complet d'un poste. Seuls les mandats issus de cet accès sont
+    /// retirés : un droit limité, donné à un seul client, reste tel quel.
+    pub(super) fn set_operator_host(&self, host: &str, full: bool) -> Result<(), String> {
+        // Répéter la même décision ne retire aucun droit aux travaux en cours.
+        if full && self.operator_host(host)? {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let run = |sql: &str, values: &[&dyn rusqlite::ToSql]| {
+            tx.execute(sql, values).map_err(|e| e.to_string())
+        };
+        run(
+            "DELETE FROM native_delegation_grants WHERE owner_instance IN (
+                 SELECT instance FROM native_operator_mandates WHERE json_extract(project,'$.host')=?1
+                 AND json_extract(mandate,'$.provider_policy.access')='full')",
+            &[&host],
+        )?;
+        if full {
+            run(
+                "INSERT INTO native_operator_hosts(host,decision) VALUES(?1,?2)
+                 ON CONFLICT(host) DO UPDATE SET decision=excluded.decision",
+                &[&host, &uuid::Uuid::new_v4().to_string()],
+            )?;
+        } else {
+            run("DELETE FROM native_operator_hosts WHERE host=?1", &[&host])?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub(super) fn operator_host(&self, host: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_operator_hosts WHERE host=?1)",
+                [host],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Une personne a-t-elle décidé pour ce seul client ? Le mandat complet du
+    /// poste ne doit alors ni remplacer ni élargir cette décision.
+    pub(super) fn own_decision(&self, agent: &str, instance: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_delegation_grants WHERE owner_instance=?2)
+                 OR EXISTS(SELECT 1 FROM native_operator_mandates WHERE agent=?1
+                     AND COALESCE(json_extract(mandate,'$.provider_policy.access'),'')<>'full')",
+                params![agent, instance],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_grants(&self) {
+        self.conn
+            .execute("DELETE FROM native_delegation_grants", [])
+            .unwrap();
+    }
+
+    /// Retrait d'un client absent : il ne retrouvera aucun droit à son retour.
+    pub(super) fn revoke_absent(&self, agent: &str) -> Result<(), String> {
+        for sql in [
+            "INSERT OR IGNORE INTO native_delegation_revocations(agent_id) VALUES(?1)",
+            "DELETE FROM native_operator_mandates WHERE agent=?1",
+        ] {
+            self.conn.execute(sql, [agent]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub(super) fn operator_mandate(

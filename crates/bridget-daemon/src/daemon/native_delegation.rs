@@ -2,7 +2,7 @@
 #[path = "native_admission_guidance.rs"]
 mod admission_guidance;
 #[path = "operator_grant.rs"]
-mod operator_grant;
+pub(crate) mod operator_grant;
 #[path = "native_permission_change.rs"]
 mod permission_change;
 #[path = "native_quota_questions.rs"]
@@ -7703,17 +7703,47 @@ fn failure(code: &str) -> Value {
             | "operator_project_required"
             | "operator_grant_changed"
             | "operator_recovery_read_only"
+            | "operator_host_required"
+            | "operator_host_outdated"
     ) {
         let message = if code == "operator_recovery_read_only" {
             "Demandez au responsable du service de vérifier la version active avant d’accorder ce mandat. Le coordinateur utilise la version de secours. Les droits actuels restent vérifiés et révocables. Cette demande ne les a pas modifiés."
+        } else if code == "operator_host_outdated" {
+            "Mettez Bridget à jour sur ce poste, puis recommencez. Sa version ne sait pas encore confirmer cette demande. Aucun droit n'a changé."
+        } else if code == "operator_host_required" {
+            "Lancez cette commande sur le poste qui utilise Bridget Desktop, dans une version à jour. Bridget n'a pas pu confirmer qu'elle vient de ce poste. Aucun droit n'a changé."
         } else if code == "operator_grant_changed" {
             "Relisez les droits du client. Une décision plus récente a remplacé cette demande pendant la vérification du dossier. Cette demande ne modifie aucun droit."
         } else if code == "operator_binding_required" {
             "Vérifiez sur le poste concerné que le client de commande est connecté avec sa propre identité. Une session de modèle ne peut recevoir ce mandat. Aucun changement de droit."
         } else {
-            "Ouvrez le dépôt Git sur la machine du client et vérifiez sa liaison au projet avant de confirmer l’autorisation. Le dossier demandé n’a pas été vérifié pour ce client. Les autres projets restent inchangés."
+            "Ouvrez le dossier du projet sur la machine du client et vérifiez sa liaison avant de confirmer l’autorisation. Le dossier demandé n’a pas été vérifié pour ce client. Les autres projets restent inchangés."
         };
         return json!({"version":1,"status":"refused","code":code,"message":message,"detail":{"scope":"this_request","stage":"operator_grant"}});
+    }
+    let advisor_message = match code {
+        "advisor_not_eligible" => Some(
+            "Choisissez un agent que l’utilisateur a lancé lui-même. Le sous-agent d’un autre agent et la liaison du Bureau ne peuvent pas devenir conseillers. Aucun rôle n’a changé.",
+        ),
+        "advisor_project_unknown" => Some(
+            "Bridget ne connaît pas le projet de cet agent, ou en voit plusieurs. Ouvrez-le dans son projet puis recommencez, ou nommez-le pour tous les projets. Aucun rôle n’a changé.",
+        ),
+        "advisor_storage_unavailable" => Some(
+            "Le registre des conseillers n’a pas pu être lu ou modifié. Relisez la liste avant de recommencer. Les autres droits ne sont pas concernés.",
+        ),
+        "advisor_nothing_to_stop" => Some(
+            "Cette mission est déjà terminée : il n’y a rien à arrêter. Son résultat appartient à son parent. Demandez-le-lui par un message si vous en avez besoin.",
+        ),
+        "advisor_paused" => Some(
+            "L’utilisateur a mis en pause les actions automatiques. Le rôle de conseiller est suspendu pendant ce temps. La mission visée continue. Informez l’utilisateur si l’arrêt est urgent.",
+        ),
+        "advisor_rate_limited" => Some(
+            "Cet agent vient déjà d’être interrompu : une fois par 30 secondes et trois fois par 10 minutes au plus. Attendez, puis relisez son état avant d’insister. La mission visée continue.",
+        ),
+        _ => None,
+    };
+    if let Some(message) = advisor_message {
+        return json!({"version":1,"status":"refused","code":code,"message":message,"detail":{"scope":"this_request","stage":"advisor"}});
     }
     if code == "tier_confirmation_required" {
         return json!({"version":1,"status":"refused","code":code,
@@ -8635,6 +8665,7 @@ pub(super) fn may_resume(
             .quota_waits
             .last()
             .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
+        || operator_grant::still_recorded(st, task).is_err()
     {
         return Ok(false);
     }
@@ -11497,6 +11528,7 @@ fn foreign_catalogue177(
     let origin_machine = super::origin_proof::host_for_owner(&st, &owner)?;
     result["verdict_context"]["machine_id"] = json!(origin_machine);
     super::native_provider_catalogue::enrich(&st, &mut result, &origin_machine);
+    with_advisor_scope(&st, &owner, &mut result)?;
     Ok(Some(result))
 }
 
@@ -12016,6 +12048,133 @@ pub(super) fn parent_fact_pub(
     parent_fact(st, owner, instance, request_id, attested)
 }
 
+fn advisor_facts(
+    st: &DaemonState,
+    conn: &str,
+    task: &Task,
+) -> Result<crate::guidance::GuidanceFacts, String> {
+    super::guidance_facts(
+        st,
+        Some(conn),
+        &task.child,
+        crate::guidance::GuidanceAction::Interrupt,
+        crate::guidance::GuidancePath::Cancel,
+        None,
+        // Un sous-agent interne n'a pas cet outil ; un enfant natif a sa propre identité.
+        false,
+        unix_timestamp(),
+    )
+}
+
+fn advisor_covers(st: &DaemonState, conn: &str, task: &Task) -> Result<bool, String> {
+    let facts = advisor_facts(st, conn, task)?;
+    Ok(facts.actor_is_advisor
+        && !facts.actor_is_target
+        && matches!(facts.actor, crate::guidance::GuidanceActor::Agent { .. }))
+}
+
+/// Arrêter sans devenir le parent : ni résultat, ni dossier, ni question de la
+/// mission ne sont rendus, et une mission déjà finie garde son état.
+/// Mêmes gardes qu'une interruption : pause générale et fréquence.
+fn advisor_stop(
+    st: &mut DaemonState,
+    conn: &str,
+    advisor: &str,
+    mut task: Task,
+) -> Result<Value, String> {
+    use crate::guidance::GuidanceRefusal;
+    if task.terminal() {
+        return Err("advisor_nothing_to_stop".into());
+    }
+    if task.state != "cancelling" {
+        let mut facts = advisor_facts(st, conn, &task)?;
+        // Cette garde vise `interrupt`, qui laisserait la mission ouverte.
+        facts.target_has_active_native_task = false;
+        crate::guidance::authorize(&facts).map_err(|refusal| match refusal {
+            GuidanceRefusal::ReferentPaused => "advisor_paused",
+            GuidanceRefusal::InterruptRateLimited { .. } => "advisor_rate_limited",
+            _ => "task_unavailable",
+        })?;
+        st.idempotency
+            .record_guidance_event(
+                facts.now,
+                advisor,
+                &task.child,
+                "interrupt",
+                "cancel",
+                Some(&task.task_id),
+                "admitted",
+            )
+            .map_err(|error| error.to_string())?;
+        task.state = "cancelling".into();
+        st.delegation_store.save(&task)?;
+    }
+    Ok(json!({"version":1,"task_id":task.task_id,"child_agent_id":task.child,"status":task.state}))
+}
+
+/// Le rôle paraît dans les capacités de l'agent, quel que soit son poste.
+fn with_advisor_scope(st: &DaemonState, owner: &str, result: &mut Value) -> Result<(), String> {
+    if let Some(role) = crate::advisors::role_of(st.store.connection(), owner)
+        .map_err(|_| "advisor_storage_unavailable")?
+    {
+        result["advisor_scope"] = json!(role.scope());
+    }
+    Ok(())
+}
+
+/// Nommer, retirer ou lister les conseillers. Même preuve humaine que les mandats.
+fn advisor(
+    state: &Arc<Mutex<DaemonState>>,
+    conn: &str,
+    agent: Option<&str>,
+    scope: Option<bridget_transport::protocol::AdvisorScope>,
+) -> Result<Value, String> {
+    use crate::advisors::Role;
+    use bridget_transport::protocol::AdvisorScope;
+    let st = state.lock().recover_poison();
+    operator_grant::require_human(&st, conn)?;
+    let store = st.store.connection();
+    let Some(agent) = agent else {
+        let advisors = crate::advisors::list(store).map_err(|_| "advisor_storage_unavailable")?;
+        return Ok(json!({"version":1,"status":"listed","advisors":advisors}));
+    };
+    bridget_core::router::validate_agent_id(agent).map_err(|_| "agent_unavailable")?;
+    if scope.is_some() {
+        // Un agent lancé par l'utilisateur depuis le Bureau est une mission dont le
+        // parent est la liaison du Bureau : il peut être nommé même endormi. Le
+        // sous-agent d'un autre agent reste exclu.
+        let launched = st
+            .delegation_store
+            .for_child(agent)?
+            .map(|task| super::desktop_operator(&st, &task.owner, &task.owner_instance));
+        let connected = st
+            .router
+            .get_agent(agent)
+            .and_then(|route| live_connection_identity(&st, &route.connection_id))
+            .and_then(|(_, instance)| st.presences.get(&instance));
+        match (launched, connected) {
+            (Some(false), _) => return Err("advisor_not_eligible".into()),
+            (_, Some(presence)) if presence.transport == "operator" => {
+                return Err("advisor_not_eligible".into());
+            }
+            (None, None) => return Err("agent_unavailable".into()),
+            _ => {}
+        }
+    }
+    let role = match scope {
+        None => None,
+        Some(AdvisorScope::All) => Some(Role::All),
+        Some(AdvisorScope::Project) => Some(Role::Project(
+            super::advisor_project(&st, agent).ok_or("advisor_project_unknown")?,
+        )),
+    };
+    crate::advisors::set(store, agent, role.as_ref(), unix_timestamp())
+        .map_err(|_| "advisor_storage_unavailable")?;
+    Ok(
+        json!({"version":1,"status":if scope.is_some() {"granted"} else {"revoked"},"agent_id":agent,"scope":scope}),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_with_fact_inner(
     conn: &str,
@@ -12039,6 +12198,24 @@ fn handle_with_fact_inner(
                 failure("operator_recovery_read_only")
             } else {
                 operator_grant::grant(state, conn, &agent_id, &host, &cwd, posture)
+                    .unwrap_or_else(|code| failure(&code))
+            };
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
+        NativeDelegationRequest::Advisor { agent_id, scope } => {
+            let result = if cfg!(feature = "operator-recovery") && agent_id.is_some() {
+                failure("operator_recovery_read_only")
+            } else {
+                advisor(state, conn, agent_id.as_deref(), scope)
+                    .unwrap_or_else(|code| failure(&code))
+            };
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
+        NativeDelegationRequest::OperatorAccess { host, full, proof } => {
+            let result = if cfg!(feature = "operator-recovery") && full {
+                failure("operator_recovery_read_only")
+            } else {
+                operator_grant::access(state, conn, &host, full, proof.as_ref())
                     .unwrap_or_else(|code| failure(&code))
             };
             DaemonToWrapper::NativeDelegationResult { result }
@@ -13751,7 +13928,12 @@ pub(super) fn recheck_remote_dispatch(
     task: &Task,
     proof: &Task,
 ) -> Result<(), String> {
-    operator_grant::recheck(st, task)?;
+    if task.state == "working" {
+        // Travail déjà remis : son client peut être fermé, seul un retrait l'arrête.
+        operator_grant::still_recorded(st, task)?;
+    } else {
+        operator_grant::recheck(st, task)?;
+    }
     let NativeDelegationRequest::Delegate { agent_type, .. } = &task.request else {
         return Err("invalid_record".into());
     };
@@ -15212,7 +15394,11 @@ fn catalogue_projection177(
 ) -> Value {
     let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"resume_fallback_context":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
     if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
-        result["operator_grant"] = json!(if operator.provider_policy["write"] == true {
+        result["operator_grant"] = json!(if bridget_transport::protocol::operator_has_full_access(
+            operator
+        ) {
+            "full"
+        } else if operator.provider_policy["write"] == true {
             "development"
         } else {
             "discovery"
@@ -16401,6 +16587,12 @@ fn admit_delegate(
             st.delegation_store
                 .insert(&record, request_id, &canonical)?;
         }
+        if let Some(old) = &resumed
+            && let Err(error) = session_resume::keep_advisor(st, old, &record)
+        {
+            // La reprise est admise ; un rôle non transmis reste absent, jamais élargi.
+            warn!("rôle de conseiller non transmis à la reprise : {error}");
+        }
         if matches!(pass, WorkspacePass::Commit { .. }) {
             // La place réservée devient la tâche durable sous le même verrou.
             st.workspace_work
@@ -16474,6 +16666,16 @@ fn handle_locked_with_remote_proof(
     } = request
     {
         operator_grant::require_human(st, conn)?;
+        if revoke
+            && st.router.get_agent(&agent_id).is_none()
+            && bridget_core::router::validate_agent_id(&agent_id).is_ok()
+        {
+            st.operator_grants_in_progress.remove(&agent_id);
+            st.delegation_store.revoke_absent(&agent_id)?;
+            return Ok(
+                json!({"version":1,"status":"revoked","agent_id":agent_id,"cwd":cwd,"posture":posture}),
+            );
+        }
         let route = st.router.get_agent(&agent_id).ok_or("agent_unavailable")?;
         let (_, instance) =
             live_connection_identity(st, &route.connection_id).ok_or("agent_unavailable")?;
@@ -16549,6 +16751,7 @@ fn handle_locked_with_remote_proof(
                 &mut result,
                 &crate::build_info::local_host(),
             );
+            with_advisor_scope(st, &owner, &mut result)?;
             Ok(result)
         }
         NativeDelegationRequest::Delegate { .. } => {
@@ -16585,10 +16788,19 @@ fn handle_locked_with_remote_proof(
         }
         NativeDelegationRequest::TaskJournal { .. } => Err("invalid_request".into()),
         NativeDelegationRequest::Cancel { task_id } => {
-            let mut task = st
-                .delegation_store
-                .get(task_id)?
-                .ok_or("task_unavailable")?;
+            // Un conseiller connaît l'agent, pas forcément sa mission.
+            let known = st.delegation_store.get(task_id)?;
+            let mut task = match known {
+                Some(task) => task,
+                None => st
+                    .delegation_store
+                    .for_child(task_id)?
+                    .filter(|task| advisor_covers(st, conn, task).unwrap_or(false))
+                    .ok_or("task_unavailable")?,
+            };
+            if !can_own_task(st, &task, &owner, &instance)? && advisor_covers(st, conn, &task)? {
+                return advisor_stop(st, conn, &owner, task);
+            }
             recover_owner(st, &mut task, &owner, &instance)?;
             if task.guarded && task.state == "result_available" {
                 task.guard_released = true;
@@ -17064,6 +17276,8 @@ fn handle_locked_with_remote_proof(
         }
         NativeDelegationRequest::Grant { .. }
         | NativeDelegationRequest::OperatorGrant { .. }
+        | NativeDelegationRequest::Advisor { .. }
+        | NativeDelegationRequest::OperatorAccess { .. }
         | NativeDelegationRequest::Specialists { .. }
         | NativeDelegationRequest::DelegateGraph(_)
         | NativeDelegationRequest::GraphStatus { .. }
@@ -17131,8 +17345,17 @@ pub(super) fn native_launch_registry(
     st: &DaemonState,
     task: &Task,
 ) -> Result<AgentRegistry, String> {
-    task.admitted_parent()?;
     operator_grant::recheck(st, task)?;
+    resumed_launch_registry(st, task)
+}
+
+/// Même relecture pour un travail déjà commencé, dont le client peut être absent.
+pub(super) fn resumed_launch_registry(
+    st: &DaemonState,
+    task: &Task,
+) -> Result<AgentRegistry, String> {
+    task.admitted_parent()?;
+    operator_grant::still_recorded(st, task)?;
     if st.delegation_store.revoked_agent(&task.owner)?
         || st
             .delegation_store
@@ -18896,6 +19119,10 @@ fn relaunch_quota_task(st: &mut DaemonState, task: &mut Task, now: i64) -> Resul
     {
         return Err("native_execution_changed".into());
     }
+    // Un retrait arrête la relance, avant comme après le retour du quota.
+    if let Err(code) = operator_grant::still_recorded(st, task) {
+        return fail_quota_task(st, task, &code, now);
+    }
     let control =
         crate::referent_control::read(st.store.connection()).map_err(|error| error.to_string())?;
     if !matches!(
@@ -19387,7 +19614,7 @@ pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, S
                 {
                     return Err("unreachable".into());
                 }
-                native_launch_registry(st, &task)?;
+                resumed_launch_registry(st, &task)?;
                 if effective_deadline(st, &task, now)?.is_some_and(|deadline| now >= deadline) {
                     return Err("mission_reply_timeout".into());
                 }
@@ -21308,7 +21535,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     .last()
                     .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
             {
+                // Un accès retiré termine la relance au lieu de la laisser attendre.
                 if task.remote_placement.is_some()
+                    && operator_grant::still_recorded(&st, &task).is_ok()
                     && task
                         .quota_waits
                         .last()

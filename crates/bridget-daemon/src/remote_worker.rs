@@ -11325,6 +11325,7 @@ struct MasterWorkerFeatures {
     neutral_context: bool,
     session_resume: bool,
     program_compatibility: bool,
+    private_identity: bool,
 }
 impl MasterWorkerFeatures {
     fn supports(&self, capability: WorkerCapability) -> bool {
@@ -11354,6 +11355,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::NeutralContextV1 => self.neutral_context,
             WorkerCapability::SessionResumeV1 => self.session_resume,
             WorkerCapability::ProgramCompatibilityV1 => self.program_compatibility,
+            WorkerCapability::PrivateIdentityV1 => self.private_identity && self.origin_proof,
         }
     }
     fn capabilities(&self) -> Vec<WorkerCapability> {
@@ -11379,6 +11381,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::NeutralContextV1,
             WorkerCapability::SessionResumeV1,
             WorkerCapability::ProgramCompatibilityV1,
+            WorkerCapability::PrivateIdentityV1,
         ]
         .into_iter()
         .filter(|v| {
@@ -11490,6 +11493,7 @@ fn probe_worker_capability(
                 neutral_context: has("worker_neutral_context_v1"),
                 session_resume: has("worker_session_resume_v1"),
                 program_compatibility: has("worker_program_compatibility_v1"),
+                private_identity: has("worker_private_identity_v1"),
             })
         }
         _ => Err("worker_capability_required".into()),
