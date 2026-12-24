@@ -276,8 +276,8 @@ export function navigation(){
         for(const p of s.projects)if(p.business_project===bp.id)covered.add(p.id)
         return businessProjectBranch(bp)
       }).join('')+s.projects.filter(p=>!covered.has(p.id)).map(p=>branch(p)).join('')+
-        (!remote()&&s.projects.length>1?button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool'):'')+
-        button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur le Mac. Les documents restent à cet emplacement.','fill navTool')
+        (s.projects.length>1?button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool'):'')+
+        button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur ce poste. Les documents restent à cet emplacement.','fill navTool')
     }
     const changed=draw(nav(),startHtml+controlsHtml+multiHtml+quickHtml+bodyHtml)
     nav().scrollTop=scroll
@@ -354,12 +354,11 @@ export function header(){
   const tool=(id,i,tip)=>button('panel',i,'',tip,s.panel?.type===id?'isOn':'',id)
   const sep='<i class="split"></i>'
   draw($('#tools'),(f?button('agentUsage','ChartNoAxesCombined','','Consommation liée à cet agent. Seules les mesures prouvées sur ce poste sont attribuées.')+
-    button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p&&!remote()?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
+    button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
     tool('diff','GitCompare','Changements Git dans le dossier du Mac. Aucun changement de branche.')+
-    tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
-    button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':''))+
+    (remote()?sep:tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
+    button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':'')))+
     button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
-    (remote()&&s.p?button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':''):'')+
     themeButton)
 }
 export function homeScreen(){
@@ -370,14 +369,6 @@ export function homeScreen(){
       note('Les mesures de Bridget restent accessibles. Vous pouvez aussi ouvrir un autre poste.')+
       button('retryStation','RefreshCw','Revoir la connexion','Relire le poste des conversations. Aucun envoi.','outlined')+
       button('stations','Monitor','Ouvrir un poste','Voir les postes associés.','outlined')+'</div>'
-    return
-  }
-  if(remote()){
-    $('.feed').innerHTML='<div class="emptyHome">'+mark+'<h1>'+esc(p?.name||stationNow?.label)+'</h1>'+
-      (p&&agents(p).length?note('Choisissez un agent pour reprendre votre conversation.')+
-      button('history','History','Conversations','Afficher les échanges de ce poste.','primary'):
-      note('Aucune conversation sur ce poste. Ouvrez la machine qui conserve votre fil.'))+
-      button('stations','Monitor','Ouvrir un poste','Voir les postes associés et accéder à leurs conversations.','outlined')+'</div>'
     return
   }
   $('.feed').innerHTML='<div class="emptyHome">'+mark+'<h1>'+esc(p?p.name:'Bridget Desktop')+'</h1>'+
@@ -401,7 +392,7 @@ function advisorItems(a){
     item('advisor','ShieldCheck','Promouvoir conseiller','Lui permettre de réorienter et d’arrêter les autres agents, en votre nom.',a.id))
 }
 async function loadAdvisors(){
-  if(s.offline||remote())return
+  if(s.offline)return
   const roles=await api.advisors()
   const before=JSON.stringify(s.advisors)
   s.advisors=roles
@@ -420,13 +411,13 @@ async function context(value,el,event){
     html=head(n+' fils sélectionnés')+
       item('openLabelsMenu','Tags','Libellés…','Ajouter ou retirer des dossiers sur ces '+n+' fils.',id+':'+ctxLabel)+
       item('multiNewLabel','FolderPlus','Créer un dossier avec ces '+n+' fils','Créer un nouveau dossier et y classer cette sélection.',id)+
-      '<hr>'+(!remote()?item('batchPin','Pin','Épingler / Désépingler','Basculer l’épingle en tête de dossier pour ces '+n+' fils.',id):'')+
+      '<hr>'+item('batchPin','Pin','Épingler / Désépingler','Basculer l’épingle en tête de dossier pour ces '+n+' fils.',id)+
       item('batchQuick','Zap','Accès rapides','Ajouter ou retirer ces '+n+' fils des accès rapides.',id)+
       (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Retirer ces '+n+' fils de « '+esc(label(ctxLabel)?.name||'ce dossier')+' » sans supprimer les conversations.',id+':'+ctxLabel):'')
     return popup(el,html,'',pos)
   }
   const move=a&&canTransfer()?item('transfer','ArrowRightLeft',transferText(a),'Déplacer les fils, les pièces et les brouillons. La session et le dossier restent sur leur machine.',id):''
-  if(type==='agent'&&a&&(moving(a)||remote()))html=head(a.name)+
+  if(type==='agent'&&a&&moving(a))html=head(a.name)+
     (!moving(a)&&!s.offline?item('openLabelsMenu','Tags','Libellés…','Choisir un ou plusieurs dossiers pour cet agent (façon Gmail).',id+':'+ctxLabel):'')+
     item('profile','Contact','Voir la fiche','Consulter le rôle et les consignes.',id)+move+
     item('history','History','Ses conversations','Retrouver ses fils et ses archives.',id)+
@@ -446,13 +437,13 @@ async function context(value,el,event){
     item('newLabel','FolderPlus','Créer un sous-dossier','Ajouter un dossier fils dans '+l.name+'.',id)+
     item('editLabel','Pencil','Renommer ou déplacer','Changer le nom ou le dossier parent.',id)+
     '<hr>'+item('unlabel','FolderMinus','Dissoudre le dossier','Remonter les sous-dossiers au niveau supérieur sans supprimer les conversations.',id)
-  if(type==='project'&&p&&!remote())html=head(p.name)+
+  if(type==='project'&&p)html=head(p.name)+
     item('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent du projet existant.',id)+
     item('newGroup','FolderPlus','Créer un groupe','Ranger vos agents. Vous pourrez imbriquer les groupes.',id)+
     (api.archiveList?item('archiveList','History','Récupérer des conversations','Choisir les échanges à importer depuis une archive locale.',id):'')+
     (enabled('bridget',p)?item('directory','ContactRound','Répertoire Bridget','Rattacher un agent déjà connu de Bridget.',id):'')+
     '<hr>'+item('projectSettings','Settings','Paramètres du projet','Changer les liaisons et les réglages de ce dossier.',id)
-  if(type==='group'&&g&&!remote())html=head(g.name)+
+  if(type==='group'&&g)html=head(g.name)+
     item('newAgent','UserRoundPlus','Ajouter un agent','Ajouter un profil dans ce groupe.',g.project+':'+id)+
     item('newGroup','FolderPlus','Créer un sous-groupe','Ajouter un groupe dans ce groupe.',g.project+':'+id)+
     item('editGroup','Pencil','Renommer ou déplacer','Changer le nom ou le groupe parent.',id)+
@@ -719,10 +710,10 @@ export async function profile(host,id){
   if(!a)throw Error('Ce profil ne figure plus dans le projet.')
   const p=project(a.project)
   const transfer=canTransfer()?button('transfer','ArrowRightLeft',transferText(a),'Consulter la passation et les dossiers autorisés.','outlined',a.id):''
-  if(moving(a)||remote()){
+  if(moving(a)){
     host.innerHTML='<div class="stack profile"><h2>'+esc(a.name)+'</h2>'+note(p.name+' · '+labels[a.kind])+
       (a.mandate?'<h3>Rôle et consignes</h3><div class="copyable">'+esc(a.mandate)+'</div>':'')+
-      (a.groupId?note(path(group(a.groupId))):'')+note(moving(a)?'Cette copie est en lecture seule.':'Les réglages permanents se modifient sur le poste de cet agent.')+transfer+'</div>'
+      (a.groupId?note(path(group(a.groupId))):'')+note('Cette copie est en lecture seule.')+transfer+'</div>'
     return
   }
   let opts={...a.options}
@@ -780,8 +771,32 @@ async function edit(id,patch){
   await go('refresh')
   if(id===s.f?.id||f.archived===false&&'archived' in patch)await go('open',id)
 }
+// Dans un navigateur, choisir le dossier dans une liste présentée par le poste.
+function pickFolder(){
+  return new Promise(resolve=>{
+    let chosen=null
+    const d=dialog('Ouvrir un projet','<div class="stack folderPick"></div>','wide',()=>resolve(chosen))
+    const host=$('.folderPick',d)
+    const show=async path=>{
+      try{
+        const here=await api.folders({path})
+        if(!d.isConnected)return
+        host.innerHTML='<div class="copyable">'+esc(here.path)+'</div><div class="line wrap">'+
+          (here.parent?'<button type="button" class="bt small outlined" data-path="'+esc(here.parent)+'">'+icon('ArrowUp',14)+'Dossier parent</button>':'')+
+          here.roots.filter(r=>r!==here.path).map(r=>'<button type="button" class="bt small" data-path="'+esc(r)+'">'+icon('House',14)+esc(r)+'</button>').join('')+'</div>'+
+          '<div class="folderRows">'+(here.entries.map(x=>'<button type="button" class="hit" data-path="'+esc(x.path)+'">'+icon('Folder')+'<span>'+esc(x.name)+'</span></button>').join('')||note('Aucun sous-dossier.'))+'</div>'+
+          '<div class="line end formEnd"><button type="button" class="bt primary" data-choose>Ouvrir ce dossier</button></div>'
+        for(const el of all('[data-path]',host))el.onclick=()=>show(el.dataset.path)
+        $('[data-choose]',host).onclick=()=>{chosen=here.path;closeDialog()}
+      }catch(error){fail(error)}
+    }
+    show('')
+  })
+}
 async function pickProject(){
-  const p=await api.project()
+  const path=remote()?await pickFolder():null
+  if(remote()&&!path)return
+  const p=await api.project(path?{path}:{})
   if(!p)return
   await go('refresh')
   const recent=(await api.list({project:p.id})).rows[0]

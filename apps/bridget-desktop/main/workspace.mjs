@@ -1,8 +1,9 @@
 import { constants } from 'node:fs'
 import { realpath, readdir, stat, lstat, open, mkdir, writeFile, rm } from 'node:fs/promises'
-import { basename, join, relative, resolve, sep, isAbsolute, extname } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep, isAbsolute, extname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
+import { spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
@@ -165,6 +166,30 @@ export class Workspace {
     }
     return describe(file.name,await bounded(join(this.dir,id)))
   }
+  // Contenu d'origine, pour l'enregistrer depuis un navigateur.
+  async pieceData(p,id){
+    const file=this.file(p,id)
+    const bytes=await bounded(join(this.dir,id),storedLimit)
+    requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
+    return {name:file.name,mime:file.mime,data:bytes.toString('base64')}
+  }
+  // Un navigateur ne peut pas ouvrir la fenêtre de choix du système : lui
+  // présenter les dossiers du poste, sans en lire le contenu.
+  async folders(path=''){
+    const roots=[homedir(),...(process.platform==='darwin'?['/Volumes']:[])]
+    const here=path?await this.browse(path):homedir()
+    const rows=await readdir(here,{withFileTypes:true}).catch(()=>{throw Error('Ce dossier ne peut pas être lu sur ce poste.')})
+    const entries=rows.filter(x=>x.isDirectory()&&!x.name.startsWith('.')).map(x=>({name:x.name,path:join(here,x.name)}))
+      .sort((a,b)=>a.name.localeCompare(b.name,'fr',{numeric:true})).slice(0,1000)
+    const parent=dirname(here)
+    return {path:here,parent:roots.some(r=>parent===r||!outside(relative(r,parent)))?parent:null,roots,entries}
+  }
+  async browse(path){
+    requireThat(typeof path==='string'&&isAbsolute(path),'Choisissez un dossier de ce poste.')
+    const full=await realpath(path).catch(()=>{throw Error('Ce dossier n’existe plus sur ce poste.')})
+    requireThat((await lstat(full)).isDirectory()&&[homedir(),'/Volumes'].some(r=>full===r||!outside(relative(r,full))),'Ce dossier n’est pas accessible depuis Bridget Desktop.')
+    return full
+  }
   async content(p,files,local) {
     requireThat(Array.isArray(files)&&files.length<=12,'Joignez au plus douze pièces.')
     const out=[]
@@ -235,6 +260,17 @@ export function refusalText(output){
     return /^\p{Lu}.*\.$/u.test(last)&&!last.startsWith('Entrée pour confirmer')?last.slice(0,1000):''
   }
 }
+// Sur un serveur Linux, « script » fournit le pseudo-terminal sans module compilé.
+function confirmationShell(args,options){
+  let native
+  try{native=pty()}catch(error){if(process.platform!=='linux')throw error}
+  if(native)return native.spawn('/bin/zsh',args,options)
+  const line=['/bin/zsh',...args].map(a=>"'"+String(a).replaceAll("'","'\\''")+"'").join(' ')
+  const child=spawn('/usr/bin/script',['-qfec',line,'/dev/null'],{cwd:options.cwd,env:options.env,stdio:['pipe','pipe','pipe']})
+  child.stdin.on('error',()=>{})
+  return {write:data=>child.stdin.write(data),onData:fn=>{child.stdout.on('data',d=>fn(String(d)));child.stderr.on('data',d=>fn(String(d)))},
+    onExit:fn=>{let over=false;const end=(exitCode,signal)=>{if(!over){over=true;fn({exitCode:exitCode??1,signal})}};child.on('close',end);child.on('error',()=>end(127,null))}}
+}
 // Un terminal séparé affiche la commande proposée. L'utilisateur la valide lui-même.
 // Les paramètres ne sont jamais interpolés dans la ligne de commande du shell.
 export async function humanTerminal(p,decision,emit) {
@@ -264,7 +300,7 @@ export async function humanTerminal(p,decision,emit) {
   }
   const prompt='printf "%s\\n" "Entrée pour confirmer, Échap pour annuler."\nread -rsk1 touche\n[[ "$touche" == $\'\\n\' || "$touche" == $\'\\r\' ]] || exit 125\nexec "$@"'
   try {
-    const shell=pty().spawn('/bin/zsh',['-f','-c',prompt,'bridget-decision',program('bridget'),...args],
+    const shell=confirmationShell(['-f','-c',prompt,'bridget-decision',program('bridget'),...args],
       {cwd:p?.root||homedir(),cols:100,rows:18,env:environment()})
     let output=''
     shell.onData(data=>{output=(output+data).slice(-16000);emit({type:'confirmation',id,data})})

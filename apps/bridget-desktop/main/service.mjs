@@ -143,16 +143,30 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     safeEmit({type:'launch',full})
   }
   bridge.onAccess=launchAccess
+  // Un navigateur n'a pas de flux d'événements : garder l'issue pour qu'il la relise.
+  const results=new Map()
+  function settled(data){
+    if(data.type!=='confirmed')return
+    results.set(data.id,{exitCode:data.exitCode,...(data.message?{message:data.message}:{})})
+    if(results.size>40)results.delete(results.keys().next().value)
+  }
+  // Une page fermée pendant la question ne doit pas bloquer les décisions suivantes.
+  function expire(){
+    const open=prompt
+    setTimeout(()=>{if(prompt===open&&!open.sent){open.sent=true;open.answer('Escape')}},180000).unref()
+  }
   async function accessDecision(choice){
     requireThat(['full','off'].includes(choice),'Accès inconnu.')
     const terminal=await humanTerminal(null,{kind:'access',choice},data=>{
       if(data.type==='confirmed'){
         if(data.exitCode===0&&!stopping)launchAccess(choice==='full')
         prompt=null
+        settled(data)
       }
       safeEmit(data)
     })
     prompt={...terminal,request:{kind:'access',choice}}
+    expire()
     return {id:prompt.id}
   }
   async function decision({key,kind,id,choice,shown,answers,revision,project:projectId,agent}){
@@ -198,6 +212,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
           const record=kind==='rights'&&stage==='submitted'?{root:p.root,choice,time:Date.now()}:previous?.record
           if(!stopping)s.setPref(saved,{stage,request,record})
           prompt=null
+          settled(data)
           // L'agent apprend son rôle de la bouche de l'utilisateur, une seule fois.
           if(kind==='advisor'&&stage==='submitted'&&choice!=='revoke'&&!stopping)
             bridge.call(p,'bridget_send',advisorMessage(request.address,choice)).catch(()=>safeEmit({type:'issue',message:'Le rôle est donné. L’agent n’a pas pu en être averti : dites-le-lui dans la conversation.'}))
@@ -205,6 +220,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
         safeEmit(data)
       })
       prompt={...terminal,request,projectId:p.id,key}
+      expire()
       return {id:prompt.id}
     }catch(error){s.setPref(saved,previous);throw error}
   }
@@ -290,6 +306,9 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     attach:({id,path})=>workspace.attach(project(id),path,true),
     preview:({id,path})=>workspace.preview(project(id),path),
+    pieceData:({id,file})=>workspace.pieceData(project(id),file),
+    folders:({path}={})=>workspace.folders(path),
+    decisionResult:({id})=>results.get(id)||null,
     piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),
     folder:({id,path})=>workspace.list(project(id),path),
     diff:({id})=>workspace.diff(project(id)),
@@ -420,7 +439,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   }
   return {
     commands,store:s,bridge,workspace,actions,archive,
-    closeTerminals,
+    closeTerminals,browse:path=>workspace.browse(path),
     async close(){
       await closeTerminals()
       stopping=true

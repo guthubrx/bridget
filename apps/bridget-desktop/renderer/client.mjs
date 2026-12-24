@@ -28,14 +28,30 @@ function scoped(name,params){
 }
 const localOnly=new Set(['stations','devices','deviceCode','deviceRevoke','ready','copy','version','closeReady','listen',
   'pageBounds','page','external','savePiece'])
-const forbidden=new Set(['project','archiveList','archiveImport','syncControl','input','terminal','preview','folder','spawn','attach','diff','settings',
-  'editProject','businessProject','assignBusinessProject','group','ungroup','agent','types','deviceCode','deviceRevoke','devices','decision','confirm','link'])
+// Ces gestes ouvrent ou accordent tout sur un poste : ils se font dans son application.
+const forbidden=new Set(['input','terminal','deviceCode','deviceRevoke','devices'])
+// Questions posées par le système dans la fenêtre du Mac, posées ici par la page.
+const questions=(name,p)=>name==='spawn'?['Lancer cet agent dans Bridget ?',(p.data?.name||'Cet agent')+' travaillera en lecture dans le projet choisi.','Lancer']:
+  name==='intervene'&&p.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']:
+  name==='intervene'&&p.operation==='switch'?['Changer de compte ?','Ce travail s’arrête et la même demande repart sur un autre compte, avec un résumé.','Changer de compte']:
+  name==='intervene'&&p.operation==='respond'&&p.args?.decision==='accept'?['Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser']:null
+let ask=async()=>false
+export const setAsker=fn=>{ask=fn}
+async function save({id,file}){
+  const piece=await call('pieceData',{id,file},current&&!current.local?current.id:'')
+  const url=URL.createObjectURL(new Blob([Uint8Array.from(atob(piece.data),c=>c.charCodeAt(0))],{type:piece.mime||'application/octet-stream'}))
+  const link=document.createElement('a')
+  link.href=url;link.download=piece.name
+  document.body.append(link);link.click();link.remove()
+  setTimeout(()=>URL.revokeObjectURL(url),60000)
+  return true
+}
 const safeURL=address=>{
   const u=new URL(address)
   if(!['https:','http:'].includes(u.protocol)||u.username||u.password)throw Error('Adresse web non autorisée.')
   return u.href
 }
-const denied=()=>{throw Error('Cette action se confirme sur le poste qui détient le fil.')}
+const denied=()=>{throw Error('Cette action se fait dans l’application Bridget Desktop de ce poste.')}
 async function post(path,body,headers,reading=false){
   const interrupted=()=>{throw Error(reading?
     'Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.':
@@ -132,8 +148,13 @@ export const client=new Proxy({},{
     }
     if(remote()){
       if(name==='openFiles')return upload
-      if(name==='archiveList'||name==='archiveImport')return undefined
+      if(name==='savePiece')return save
       if(forbidden.has(name)&&!(native&&localOnly.has(name)))return denied
+      return async(args={})=>{
+        const question=questions(name,args)
+        if(question&&!await ask(...question))return null
+        return remember(name,await call(name,{...scoped(name,args),...(question?{confirmed:true}:{})},current&&!current.local?current.id:''))
+      }
     }
     if(localOnly.has(name))return native?.[name]
     return async(args={})=>remember(name,await call(name,scoped(name,args),current&&!current.local?current.id:''))

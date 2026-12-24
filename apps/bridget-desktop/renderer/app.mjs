@@ -1,5 +1,5 @@
-import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done } from './ui.mjs'
-import { initialize,browser,current,stations,changeStation,firstThread,setReadOnly } from './client.mjs'
+import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog } from './ui.mjs'
+import { initialize,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
 import { mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
@@ -248,6 +248,7 @@ async function incoming(e){
   else document.dispatchEvent(new CustomEvent('native',{detail:e}))
 }
 async function start(){
+  setAsker(askDialog)
   await initialize()
   try{Object.assign(s,await api.tree())}
   catch(e){

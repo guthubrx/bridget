@@ -584,5 +584,5 @@ test('commandes distantes autorisées pour Web sans exposer settings',()=>{
   assert.equal(allowedRemote('prepareBrief',{id:1}),true)
   assert.equal(allowedRemote('voicePrefs',{briefLevel:'detaille',briefModel:'auto'}),true)
   assert.equal(allowedRemote('agentVoice',{id:'a',voice:'kyutai:custom:yves',autoSpeak:true}),true)
-  assert.equal(allowedRemote('settings',{}),false)
+  assert.equal(allowedRemote('settings',{}),true)
 })

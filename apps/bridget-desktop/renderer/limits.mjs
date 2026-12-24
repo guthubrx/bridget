@@ -1,5 +1,5 @@
 import { $,state as s,api,esc,icon,agent,enabled,defaults,button,note,select,waiting,empty,errorHtml,go,register,stamp } from './ui.mjs'
-import { stations,remote,current,browser } from './client.mjs'
+import { stations,browser } from './client.mjs'
 import { provider,connections,rememberQuota } from './picker.mjs'
 import { accountName,subscriptionSummary,suggestion } from './subscriptions.mjs'
 import { accountActions,startAccounts } from './account-admin.mjs'
@@ -23,7 +23,7 @@ function impacted(entry){
   const name=r.row?accountName(r.row):options.account?accountName({label:options.account}):''
   const description=[titleFor[r.type],name,options.model,options.machine&&labelOfMachine(options.machine)].filter(Boolean).join(' · ')
   const open=a.latest?button('adjustAccount','MessageSquareText','Ouvrir le fil','Vérifier le destinataire et choisir le compte du prochain envoi. Le brouillon reste intact.','small outlined',a.id):''
-  const profile=remote()?'':button('profileQuota','SlidersHorizontal','Profil','Modifier le choix par défaut de cet agent.','small',a.id)
+  const profile=button('profileQuota','SlidersHorizontal','Profil','Modifier le choix par défaut de cet agent.','small',a.id)
   return '<div class="ovLine"><div class="grow"><strong>'+esc(labelOfAgent(a.id))+'</strong><div class="ovQuiet '+
     (restricted?'quotaAlert':'')+'">'+esc(description)+'</div></div><div class="ovButtons">'+open+profile+'</div></div>'
 }
@@ -188,8 +188,7 @@ function projectSummary(p,entries){
   const affected=entries.filter(x=>blocked(x.result))
   const rest=entries.filter(x=>!blocked(x.result))
   return '<section><div class="ovTop"><h3>Prochains envois · '+esc(p.name)+'</h3>'+
-    (remote()?note('Les réglages communs se modifient sur '+current.label+'.'):
-    button('settings','SlidersHorizontal','Choix par défaut','Vérifier les choix du bureau et du projet.','small outlined','execution'))+'</div>'+
+    (button('settings','SlidersHorizontal','Choix par défaut','Vérifier les choix du bureau et du projet.','small outlined','execution'))+'</div>'+
     (entries.length?note('Préférences des profils, hors changement ponctuel. La disponibilité sera vérifiée à l’envoi.'):'')+
     affected.map(impacted).join('')+(rest.length>5?'<details class="ovImpacted"><summary>'+(affected.length?plural(rest.length,'autre profil','autres profils'):plural(rest.length,'profil'))+'</summary>'+
     rest.map(impacted).join('')+'</details>':rest.map(impacted).join(''))+
@@ -219,7 +218,7 @@ async function drawLimits({put,area,active,refresh,tabs}){
   if(!p&&!canRead){
     if(offline){host.innerHTML='';return}
     host.innerHTML=empty('Aucun relevé disponible','Activez la liaison avec Bridget sur un projet ou ouvrez le bureau relié au service de mesures.')+
-      (!remote()&&s.p?button('settings','Plug','Liaisons du projet','Voir les intégrations actives.','outlined','project'):'')
+      (s.p?button('settings','Plug','Liaisons du projet','Voir les intégrations actives.','outlined','project'):'')
     return
   }
   let accounts,entries=[],subtitle,projectRows,routing=[]
@@ -330,7 +329,6 @@ export function startLimits(){
       return go('visit',{link:{thread:a.latest,agent:a.id,target:a.id,generation:a.generation,version:f.version},choose:true})
     },
     async profileQuota(id){
-      if(remote())return
       const a=agent(id)
       if(!a||a.custody!=='active')throw Error('Le profil a changé de poste.')
       if(a.project!==s.p?.id)await go('home',a.project)

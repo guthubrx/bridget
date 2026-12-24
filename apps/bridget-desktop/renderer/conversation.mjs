@@ -3,7 +3,6 @@ import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,ti
 import { otherMessage,priorActivity,sourceNotice,wiredSteps,ensureVisibleInFeed } from './history.mjs'
 import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
-import { remote } from './client.mjs'
 import { prose,userProse } from './prose.mjs'
 import { mountMinimap } from './minimap.mjs'
 import { storyHtml } from './story.mjs'
@@ -222,7 +221,7 @@ function assistant(m,j,receipt=j){
     '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
-      !m.meta.partial&&!remote()&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
+      !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
     (receipt?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
     '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     messageGestures(m)+
@@ -236,7 +235,7 @@ function active(j){
     j.details.reason||j.details.error||j.details.quota||''
   const intervention=j.phase==='decision'
   const canInspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
-  const canCancel=!remote()&&!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending
+  const canCancel=!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending
   const show=j.kind==='delegate'?'Sous-agent · ':''
   const problem=['failed','refused','unknown','paused','decision'].includes(j.phase)
   return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+

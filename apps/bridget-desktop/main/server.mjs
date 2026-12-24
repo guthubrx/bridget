@@ -73,7 +73,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     }
   }
   try{
-    service=desktopService({dir,binary,cli,env,emit,stationLabel:label,pick:async()=>local.getStore()?.files||[],
+    service=desktopService({dir,binary,cli,env,emit,stationLabel:label,pick:async()=>local.getStore()?.files||(local.getStore()?.folder?[await service.browse(local.getStore().folder)]:[]),
       confirm:async()=>local.getStore()?.confirmed===true})
     const devices=new Devices(service.store)
     devices.onRevoke=device=>mesh?.forget(device)
@@ -89,7 +89,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         const {name,params}=q
         if(readsJournal.has(name)&&sync?.checkpoint)await sync.checkpoint
         const result=await guardCommand(service.store,q,()=>{
-          if(remote)return handleRemote(service,q,device)
+          if(remote)return local.run({confirmed:params.confirmed===true,folder:name==='project'?params.path:undefined},()=>handleRemote(service,q,device))
           requireThat(Object.hasOwn(service.commands,name),'Action inconnue sur ce poste.')
           return local.run(q.meta,()=>service.commands[name](params))
         })

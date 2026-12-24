@@ -165,6 +165,16 @@ export function formDialog(title,content,primary,fn,cls=''){
   $('input:not([type=hidden]),textarea,select',form)?.focus()
   return form
 }
+// Une question avant un geste qui arrête, autorise ou lance quelque chose.
+export function askDialog(title,text,label){
+  return new Promise(resolve=>{
+    let yes=false
+    const d=dialog(title,'<div class="stack"><p>'+esc(text)+'</p><div class="line end formEnd"><button type="button" class="bt outlined" data-no>Annuler</button><button type="button" class="bt primary" data-yes>'+esc(label)+'</button></div></div>','',()=>resolve(yes))
+    $('[data-no]',d).onclick=()=>closeDialog()
+    $('[data-yes]',d).onclick=()=>{yes=true;closeDialog()}
+    $('[data-yes]',d).focus()
+  })
+}
 export function popup(el,html,cls='',pos){
   dismiss()
   const m=document.createElement('div')

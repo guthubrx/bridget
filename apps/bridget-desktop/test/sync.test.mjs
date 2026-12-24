@@ -46,7 +46,7 @@ test('la détection des réponses en cours utilise l’index des seuls tours act
 
 test('désactivé par défaut, lecture à distance, mise en route et reprise sur place',async t=>{
   const {s,sync,archive,ids,open,threadOf,turn,final}=sample(t)
-  assert.equal(allowedRemote('syncControl',{}),false)
+  assert.equal(allowedRemote('syncControl',{}),true)
   assert.equal(allowedRemote('syncStatus',{}),true)
   await sync.tick(true)
   assert.equal(sync.status().mode,'off')

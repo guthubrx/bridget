@@ -29,8 +29,7 @@ async function file({host,t,p}){
   const content=f.src?'<button type="button" class="pic" data-act="zoom" data-tip="Agrandir cette image."><img alt="'+esc(f.name)+'" src="'+esc(f.src)+'"></button>':
     f.text!=null?'<pre class="fileText">'+esc(f.text)+'</pre>':note('Aperçu indisponible pour ce format de fichier.')
   host.innerHTML='<div><h2>'+esc(f.name)+'</h2>'+note(filename)+'</div>'+
-    (copy&&(f.large||!f.src&&f.text==null)?(remote()?note('Ouvrez cette pièce dans l’application du poste source pour enregistrer son original.'):
-      button('savePiece','Download','Enregistrer une copie','Choisir où conserver une copie du fichier original.','outlined',t.id)):'')+
+    (copy&&(f.large||!f.src&&f.text==null)?(button('savePiece','Download','Enregistrer une copie','Choisir où conserver une copie du fichier original.','outlined',t.id)):'')+
     (f.large&&f.text!=null?note('Aperçu du début du fichier. L’original complet est conservé.'):'')+
     (s.f&&!s.f.archived&&!f.large&&(f.src||f.text!=null)?button('attachCopy','Paperclip','Joindre au brouillon','Conserver une copie avec le brouillon. Rien ne sera envoyé.','outlined',t.id):'')+content
 }
@@ -75,7 +74,7 @@ function web({host,t}){
   bounds()
 }
 async function webLink(url){
-  if(s.prefs.externalLinks||s.remote)return api.external({url})
+  if(s.prefs.externalLinks||remote())return api.external({url})
   const existing=s.tabs.find(v=>v.type==='web')
   if(existing)existing.url=url
   return go('panel',{type:'web',url})
@@ -203,7 +202,7 @@ export function startWorkspace(){
       return go('panel',{type:'piece',id,label:f.name})
     },
     async savePiece(file){
-      if(!remote()&&await api.savePiece({id:s.p.id,file}))toast('Copie enregistrée.')
+      if(await api.savePiece({id:s.p.id,file}))toast('Copie enregistrée.')
     },
     async attachCopy(id){
       const f=s.panel.type==='piece'?{id,name:s.panel.label}:await api.attach({id:s.p.id,path:id})

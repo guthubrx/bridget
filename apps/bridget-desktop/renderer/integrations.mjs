@@ -8,7 +8,7 @@ const stages={a_faire:'À faire',a_faire_plus_tard:'Plus tard',en_cours:'En cour
 const stateText=value=>typeof value==='string'?(Object.hasOwn(stages,value)?stages[value]:value.replaceAll('_',' ')):''
 const block=(title,text)=>text?'<section class="sourceBlock"><h3>'+esc(title)+'</h3>'+prose(text)+'</section>':''
 const provider=()=>current?.label||'le poste propriétaire'
-const off=k=>note('Cette liaison est désactivée pour ce dossier.')+(remote()?'':button('settings','Plug','Paramètres du projet','Voir les réglages de '+k+'.','outlined','project'))
+const off=k=>note('Cette liaison est désactivée pour ce dossier.')+(button('settings','Plug','Paramètres du projet','Voir les réglages de '+k+'.','outlined','project'))
 export const heading=(name,tip)=>'<div class="bar"><h2>'+esc(name)+'</h2>'+button('renderPanel','RefreshCw','',tip)+'</div>'
 function proofs(items){
   return items?.length?'<section class="sourceBlock"><h3>Preuves et livrables</h3>'+items.map(x=>prose(x)).join('')+'</section>':''
@@ -68,13 +68,13 @@ async function choices(host,p,f,offset=0){
   if(!f){host.innerHTML=note('Choisissez une conversation avant de la relier à une tâche.');return}
   host.innerHTML=waiting('Lecture des tâches du projet')
   const {rows,total}=await api.items({id:p.id,offset})
-  const matches=remote()||offset?[]:await api.suggest({id:f.id}).catch(()=>[])
+  const matches=offset?[]:await api.suggest({id:f.id}).catch(()=>[])
   host.innerHTML='<input class="textBox" type="search" aria-label="Rechercher une tâche" placeholder="Titre ou référence de tâche"><div class="taskList"></div>'
   function paint(query){
     const text=fold(query)
     const result=$('.taskList',host)
     const filtered=rows.filter(v=>!text||fold([v.title,v.id,v.goal].join(' ')).includes(text))
-    const b=v=>remote()?'<div class="hit">'+icon('ClipboardList')+summaryFor(v)+'</div>':'<button type="button" class="hit chooseTask" data-id="'+esc(v.id)+'" data-tip="Vérifier cette tâche avant de la lier à la conversation.">'+icon('ClipboardList')+summaryFor(v)+'</button>'
+    const b=v=>'<button type="button" class="hit chooseTask" data-id="'+esc(v.id)+'" data-tip="Vérifier cette tâche avant de la lier à la conversation.">'+icon('ClipboardList')+summaryFor(v)+'</button>'
     result.innerHTML=(!query&&matches.length?'<h3>Titres proches du fil</h3>'+note('Propositions tirées des mots communs. Vous choisissez le lien.')+matches.map(b).join(''):'')+
       '<h3>Tâches du projet</h3>'+(filtered.map(b).join('')||empty('Aucune tâche correspondante'))+
       '<div class="bar">'+(offset?'<button class="bt prev">Précédentes</button>':'')+
@@ -95,7 +95,7 @@ async function task(host,f){
   let data
   try{data=await api.knowledge({id:f.id})}
   catch(e){host.innerHTML='<h3>'+esc(f.kairn.title)+'</h3>'+errorHtml(e)+note('Dernier titre conservé avec le fil.')+
-    (remote()?'':button('unlink','','Dissocier','Retirer la référence locale de ce fil.','outlined'));return}
+    button('unlink','','Dissocier','Retirer la référence locale de ce fil.','outlined');return}
   const share=f.kairn.share
   host.innerHTML='<div><h2>'+esc(data.title)+'</h2>'+note(data.item+' · '+data.project)+'</div><div>'+
     row('Avancement',stateText(data.state))+row('Responsable',data.owner)+row('Référence transmise',share?'Nouvelles missions Bridget':'Non')+'</div>'+
@@ -105,18 +105,17 @@ async function task(host,f){
     (data.visuals.length?'<section class="sourceBlock"><h3>Preuves visuelles</h3>'+visuals(data.visuals,data.project)+'</section>':'')+
     (data.knowledge.length?'<h3>Connaissances liées</h3>'+records(data.knowledge,data.project):'')+
     (data.error?errorHtml(data.error):'')+(data.more?note('D’autres résultats sont disponibles dans la mémoire du projet.'):'')+
-    (remote()?'':'<div class="line wrap">'+button('kairnMode','Search','Changer de tâche','Choisir une autre tâche pour ce fil.','small outlined','choose')+
+    ('<div class="line wrap">'+button('kairnMode','Search','Changer de tâche','Choisir une autre tâche pour ce fil.','small outlined','choose')+
     button('unlink','Unlink','Dissocier','Retirer uniquement la référence conservée dans ce fil.','small outlined')+
     '<button class="bt small outlined adjustShare">'+icon('Settings2',14)+'Partage</button></div>')
-  if(!remote())$('.adjustShare',host).onclick=()=>confirmTask(f,{id:data.item,title:data.title,goal:data.goal},share)
+  $('.adjustShare',host).onclick=()=>confirmTask(f,{id:data.item,title:data.title,goal:data.goal},share)
   wireRecords(host,data.knowledge)
 }
 async function kairn({host,t,p,f}){
   if(!enabled('kairn',p)){host.innerHTML=off('Kairn');return}
   const mode=t.mode==='memory'?'memory':!f?.kairn||t.mode==='choose'?'choose':'task'
   host.innerHTML=heading('Kairn','Actualiser depuis le projet Kairn sans modifier ses données.')+
-    (remote()?note('Lecture depuis '+provider()+'.'+(f?.kairn?'':' Aucune tâche liée à cette conversation.')):'')+
-    '<div class="line wrap segment">'+button('kairnMode','ClipboardList',remote()&&!f?.kairn?'Tâches du projet':'Tâche du fil',remote()?'Consulter les tâches disponibles sur le poste qui détient ce fil.':'Voir ou choisir la tâche liée à cette conversation.','small '+(mode!=='memory'?'isOn':''),'task')+
+    '<div class="line wrap segment">'+button('kairnMode','ClipboardList','Tâche du fil','Voir ou choisir la tâche liée à cette conversation.','small '+(mode!=='memory'?'isOn':''),'task')+
     button('kairnMode','BookOpen','Mémoire du projet','Chercher des décisions, livrables et connaissances dans Kairn.','small '+(mode==='memory'?'isOn':''),'memory')+'</div>'+
     '<div class="stack linked"></div>'+
     (p.settings.kairnUrl?button('link','ExternalLink','Ouvrir Kairn','Ouvrir l’adresse configurée pour ce projet.','outlined',p.settings.kairnUrl):'')

@@ -1,6 +1,6 @@
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
-import { browser,remote,stations } from './client.mjs'
+import { browser,stations } from './client.mjs'
 import { fit } from './layout.mjs'
 import { displayMachine } from './subscriptions.mjs'
 import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepareQuota } from './picker.mjs'
@@ -137,7 +137,6 @@ export function controls(){
     locked()?'<div class="line wrap">'+icon('LockKeyhole')+'<span>Lecture seule · '+(moved?'Transfert vers ':'Préparation pour ')+esc(peer?.label||'l’autre poste')+'</span>'+
       (!browser?button('transfer','ArrowRightLeft','Voir le transfert','Vérifier le poste responsable et reprendre la même passation.','small outlined',owner.id):
         moved&&peer?button('follow','ArrowRight','Ouvrir','Retrouver le fil sur son nouveau poste.','small outlined',owner.id):'')+'</div>':
-    disconnected&&remote()?'<span>Envoi à cet agent désactivé dans les réglages du projet.</span>':
     disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Projet et liaisons pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):
     unlaunched?'<span>Bridget Desktop n’a pas encore le droit de lancer des agents.</span>'+launchNote():''
   updateButtons()

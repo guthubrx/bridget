@@ -3,17 +3,21 @@ import { join } from 'node:path'
 import { chmodSync } from 'node:fs'
 import { requireThat } from './store.mjs'
 
-// Les opérations locales (ex. choix de dossier et de terminal) ne sont jamais
-// enregistrées sur l'écoute HTTP. Un pair n'offre aucun deuxième saut.
+// Le navigateur agit par le même service que la fenêtre du Mac : il a les mêmes
+// commandes, avec les mêmes confirmations. Restent sur le poste : le terminal,
+// l'accès complet et l'association des appareils. Un pair n'offre aucun deuxième saut.
 const remote=new Set([
   'tree','thread','list','findMessages','steps','story','shownImages','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','startConversation','fork','held','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',
-  'label','unlabel','setAgentLabels','reorderTree','setQuickAccess'
+  'label','unlabel','setAgentLabels','reorderTree','setQuickAccess',
+  'intervene','decision','decisionResult','confirm','advisors','rights','types','spawn','agent','group','ungroup','folders','project',
+  'editProject','businessProject','assignBusinessProject','settings','attach','preview','folder','diff','pieceData','link',
+  'archiveList','archiveImport','syncControl'
 ])
 export function allowedRemote(name,params){
-  if(name==='intervene')return params?.operation==='guide'||params?.operation==='respond'&&params.args?.decision==='decline'
+  if(name==='decision')return params?.kind!=='access'
   return remote.has(name)
 }
 export function checkRequest(q){

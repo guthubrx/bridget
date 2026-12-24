@@ -206,7 +206,6 @@ async function refreshBriefModels(control,{all:showAll=false,allToggle=null,onRe
 
 function generation(host){
   const prefs=s.prefs
-  const isRemote=remote()
   const activeProject=s.p
   const currentLevel=['essentiel','court','detaille','complet'].includes(prefs.briefLevel)?prefs.briefLevel:'court'
   const currentModel=prefs.briefModel||'auto'
@@ -219,7 +218,7 @@ function generation(host){
     '<p class="note briefPrivacy"></p></div>'
   const projectToggle=activeProject?check('projectBriefDisabled','Désactiver le résumé vocal pour le projet « '+activeProject.name+' »',
     Boolean(activeProject.settings?.spokenBriefDisabled),'Les réponses du projet « '+activeProject.name+' » seront toujours lues en texte complet.'):''
-  const ollamaBlock=isRemote?'':
+  const ollamaBlock=
     head('Rédaction locale facultative (Ollama)','Pour le bouton Résumer et les titres automatiques sur ce Mac.')+
     '<div class="models">'+choiceField('writer','Modèle de rédaction','Utiliser celui du fil local',prefs.writer,'Lecture des modèles locaux')+'</div>'+
     check('autoTitle','Proposer automatiquement un titre au premier résultat',prefs.autoTitle,'Un titre saisi à la main ne sera pas remplacé.')+
@@ -232,14 +231,14 @@ function generation(host){
   const voiceField=select('voice','Voix',[['','Par défaut'],...voiceInitial],prefs.voice)+
     '<div class="sources" aria-live="polite" aria-busy="true">'+waiting('Lecture des voix disponibles')+'</div>'
   host.innerHTML='<form class="stack">'+
-    (isRemote?'':'<div class="bar"><h3>Lecture vocale</h3>'+icon('Volume2')+'</div>')+
+    '<div class="bar"><h3>Lecture vocale</h3>'+icon('Volume2')+'</div>'+
     gauge+
     modelField+
     projectToggle+
     '<div class="voices">'+voiceField+'</div>'+
     '<label class="speed">Vitesse de lecture <input type="range" min="125" max="260" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
     ollamaBlock+
-    footer(isRemote?'Enregistrer':'Appliquer au bureau')+'</form><section class="stack pronunciations"></section>'
+    footer('Appliquer au bureau')+'</form><section class="stack pronunciations"></section>'
   pronunciationList($('.pronunciations',host),()=>form.elements.voice.value)
   const form=$('form',host)
   const updateBriefState=()=>{
@@ -273,24 +272,17 @@ function generation(host){
   const allToggle=form.elements.showAllBriefModels
   allToggle.onchange=()=>refreshBriefModels(form.elements.briefModel,{all:allToggle.checked,allToggle,onReady:updateBriefState})
   refreshBriefModels(form.elements.briefModel,{all:false,allToggle,onReady:updateBriefState})
-  if(!isRemote)refreshChoices(form.elements.writer,()=>api.models(),'Aucun modèle conversationnel dans Ollama.')
+  refreshChoices(form.elements.writer,()=>api.models(),'Aucun modèle conversationnel dans Ollama.')
   actForm(form,async v=>{
     const briefLevel=v.briefLevel||'court'
     const briefModel=v.briefModel||'auto'
     const proj=s.p
     const projectBriefDisabled=proj?Boolean(v.projectBriefDisabled):undefined
-    if(isRemote){
-      s.prefs=await api.voicePrefs({voice:v.voice||'',speed:Number(v.speed),briefLevel,briefModel,
-        ...(proj?{project:proj.id,projectBriefDisabled}:{})})
-      await go('refresh')
-      toast('Réglages de lecture vocale enregistrés sur '+(current?.label||'ce poste')+'.')
-    }else{
-      if(proj&&Boolean(proj.settings?.spokenBriefDisabled)!==Boolean(projectBriefDisabled)){
-        await api.editProject({id:proj.id,name:proj.name,settings:{...proj.settings,spokenBriefDisabled:Boolean(projectBriefDisabled)}})
-      }
-      await write({...v,briefLevel,briefModel,autoTitle:!!v.autoTitle,autoSummary:!!v.autoSummary,brief:!!v.brief,speed:Number(v.speed)})
-      toast('Réglages de rédaction et de lecture enregistrés.')
+    if(proj&&Boolean(proj.settings?.spokenBriefDisabled)!==Boolean(projectBriefDisabled)){
+      await api.editProject({id:proj.id,name:proj.name,settings:{...proj.settings,spokenBriefDisabled:Boolean(projectBriefDisabled)}})
     }
+    await write({...v,briefLevel,briefModel,autoTitle:!!v.autoTitle,autoSummary:!!v.autoSummary,brief:!!v.brief,speed:Number(v.speed)})
+    toast('Réglages de rédaction et de lecture enregistrés.')
   })
 }
 
@@ -348,7 +340,7 @@ async function accountView(host,machines=false,force=false){
     machines?'État des machines, incidents et activité.':'Voir les réserves du parc et les profils concernés dans Consommation.','outlined small',machines?'machines':'accounts')
   if(!enabled('bridget')){
     host.innerHTML=(stations?.measurements?destination:'')+note('Les choix du projet dépendent de sa liaison avec Bridget.')+
-      (!remote()&&s.p?button('settings','Plug','Liaisons du projet','Voir les liaisons et leur portée.','outlined','project'):'')
+      (s.p?button('settings','Plug','Liaisons du projet','Voir les liaisons et leur portée.','outlined','project'):'')
     return
   }
   host.innerHTML='<div class="ovFlex">'+destination+(machines&&(stations?.tools||stations?.toolsOrigin)?button('serviceView','SlidersHorizontal','Gérer les machines','Parc et diagnostics.','outlined','fleet'):'')+
@@ -404,7 +396,7 @@ async function devices(host){
 }
 function synchronization(host){
   const place=current?.label||'ce poste'
-  const control=!remote()
+  const control=true
   const amount=(n,unit)=>n.toLocaleString('fr-FR')+' '+unit+(n>1?'s':'')
   const when=ts=>{
     const date=new Date(ts)
@@ -501,7 +493,7 @@ function settings(id=''){
           '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form>'
       }:devices),
       section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
-    section('responses',remote()?'Lecture vocale':'Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
+    section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser'],execution),
@@ -519,13 +511,9 @@ function settings(id=''){
         note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')
     })
   ]
-  if(remote()){
-    sections=sections.filter(x=>x===appearance||['accounts','machines','service','about','devices','sync','responses'].includes(x.id))
-    if(!sections.some(x=>x.id===id))id=appearance.id
-  }
   s.settings?.detruire()
   s.settings=window.SettingsKit.creerModaleParametres({
-    hote:$('#desktop'),titre:'Paramètres',sections,sectionInitiale:remote()?appearance.id:'general',raccourciClavier:false,afficherRecherche:true,
+    hote:$('#desktop'),titre:'Paramètres',sections,sectionInitiale:'general',raccourciClavier:false,afficherRecherche:true,
     surOuverture(){
       s.settingsOpen=true
       $('#app').inert=true

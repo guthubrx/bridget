@@ -34,18 +34,36 @@ async function nativeConfirmation(request,description){
     const reply=await api.decision(request)
     if(!d.isConnected)return api.confirm({id:reply.id,key:'Escape'})
     prompt.id=reply.id
-    info.innerHTML='<div class="line wrap">'+icon('Keyboard')+'Appuyez sur <kbd>Entrée</kbd> pour confirmer ou <kbd>Échap</kbd> pour annuler.</div>'
+    info.innerHTML='<div class="line wrap">'+icon('Keyboard')+'Appuyez sur <kbd>Entrée</kbd> pour confirmer ou <kbd>Échap</kbd> pour annuler.</div>'+
+      '<div class="line end formEnd"><button type="button" class="bt outlined" data-key="Escape">Annuler</button><button type="button" class="bt primary" data-key="Enter">Confirmer</button></div>'
     d.tabIndex=-1
     d.focus()
-    d.onkeydown=e=>{
-      if(!['Enter','Escape'].includes(e.key)||!e.isTrusted||e.repeat||prompt.sent)return
-      e.preventDefault()
-      e.stopPropagation()
+    const decide=async key=>{
+      if(prompt.sent)return
       prompt.sent=true
       info.innerHTML=waiting('Vérification du reçu')
-      api.confirm({id:prompt.id,key:e.key}).catch(fail)
+      try{
+        await api.confirm({id:prompt.id,key})
+        if(remote())await settle(prompt)
+      }catch(error){fail(error)}
     }
+    d.onkeydown=e=>{
+      if(!['Enter','Escape'].includes(e.key)||!e.isTrusted||e.repeat||prompt.sent||e.key==='Enter'&&e.target.closest?.('[data-key]'))return
+      e.preventDefault()
+      e.stopPropagation()
+      decide(e.key)
+    }
+    for(const el of all('[data-key]',info))el.onclick=e=>{if(e.isTrusted)decide(el.dataset.key)}
   }catch(e){if(d.isConnected)info.innerHTML=errorHtml(e);else fail(e)}
+}
+// Sans flux d'événements, relire l'issue. Aucune décision n'est renvoyée.
+async function settle(prompt){
+  for(let i=0;i<120&&confirming===prompt;i++){
+    const result=await api.decisionResult({id:prompt.id}).catch(()=>null)
+    if(result)return confirmed({type:'confirmed',id:prompt.id,...result})
+    await new Promise(next=>setTimeout(next,500))
+  }
+  if(confirming===prompt)prompt.info.innerHTML=errorHtml('L’issue n’est pas encore connue. Rouvrez cette fenêtre pour vérifier avant de recommencer.')
 }
 function confirmed(e){
   if(e.type!=='confirmed'||e.id!==confirming?.id)return
@@ -79,12 +97,11 @@ function permissions(j){
   return list(j.details.pending).map((r,i)=>{
     const h=list(j.details.human).find(v=>v.request===r.request_id)
     const buttons=[]
-    if(!remote()&&h?.canAccept&&h.options.includes('accept'))buttons.push(cmd('allow','Autoriser une fois',i))
-    if(h?!remote()&&h.options.includes('decline'):r.verdict==='parent')buttons.push(cmd('decline','Refuser',i,'X'))
+    if(h?.canAccept&&h.options.includes('accept'))buttons.push(cmd('allow','Autoriser une fois',i))
+    if(h?h.options.includes('decline'):r.verdict==='parent')buttons.push(cmd('decline','Refuser',i,'X'))
     return '<section class="askSection"><h3>'+esc(r.summary||'Demande de permission')+'</h3>'+
       (r.deadline_at?note('Avant le '+stamp(r.deadline_at*1000)):'')+
       (h?facts(h):note(j.details.attentionWarning||'Le reçu ne précise pas tous les effets. Consultez la demande complète dans le journal avant tout accord.'))+
-      (remote()?note('Pour donner votre accord, ouvrez ce reçu dans l’application sur '+current.label+'.'):'')+
       '<div class="line wrap">'+buttons.join('')+(remote()?'':button('serviceView','List','Journal','Ouvrir les missions et les demandes dans le journal Bridget.','small','activity'))+'</div></section>'
   }).join('')
 }
@@ -115,11 +132,6 @@ async function questions(container,source){
     const requests=await api.questions(source)
     if(!container.isConnected||!requests.length){container.replaceChildren();return}
     const title=source.key?'Questions de l’agent':'Questions adressées à ce bureau'
-    if(remote()){
-      container.innerHTML='<h3>'+title+'</h3>'+note('Pour répondre à ces questions, ouvrez l’application sur '+current.label+'.')+
-        requests.flatMap(r=>list(r.questions)).map(q=>'<p>'+esc(q.question)+'</p>').join('')
-      return
-    }
     container.innerHTML='<h3>'+title+'</h3>'+note(source.key?'Ces demandes viennent de la session de cet agent. Vérifiez le sujet avant de répondre.':'Vérifiez le sujet de la mission avant de choisir une reprise.')+
       requests.map(q=>'<button type="button" class="hit question" '+(!q.can_respond?'disabled':'')+' data-tip="Voir le texte et les choix de la question en attente.">'+icon('MessageCircleQuestion')+
         '<span class="grow"><strong>'+esc(q.questions?.[0]?.header||'Question')+'</strong><small>'+
@@ -159,7 +171,7 @@ function details(j){
       note('Pour un autre travail, ouvrez un fil vide. Cette demande reste suivie ici.')+
       button('new','SquarePen','Ouvrir un autre fil','Ouvrir un fil vide avec le même agent. Aucun message ne sera transmis.','small outlined',b.target):'')+
     (!done(j)&&j.task?'<div class="line wrap">'+(j.child?button('guide','MessageCircle','Intervenir','Donner une précision au sous-agent chargé de cette mission.','small outlined',j.key):'')+
-    (remote()?'':button('cancelWork','Square','Arrêter','Demander un arrêt explicite puis attendre son reçu.','small danger',j.key))+'</div>':'')
+    button('cancelWork','Square','Arrêter','Demander un arrêt explicite puis attendre son reçu.','small danger',j.key)+'</div>':'')
 }
 async function receipts({host,t,p,f}){
   const j=await api.receipt({key:t.id})
@@ -219,7 +231,6 @@ async function openContact(p,entry,groupId){
   if(p.id!==s.p?.id)throw Error('Le projet a changé. Rouvrez le répertoire.')
   const linked=contact(p,entry.address)
   if(linked)return go('agent',linked.id)
-  if(remote())throw Error('Rattachez d’abord cet agent sur '+current.label+'.')
   const a=await api.agent({project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,
     groupId,lifetime:entry.persistent?'persistent':'temporary'}})
   await go('refresh')
@@ -229,8 +240,7 @@ async function directory({host,p,f}){
   if(!enabled('bridget',p))throw Error('La liaison Bridget est coupée pour ce projet.')
   const [roster,inbox]=await Promise.allSettled([api.directory({id:p.id,all:true}),api.inbox({id:p.id})])
   host.innerHTML=heading('Répertoire Bridget','Bridget indique les agents annoncés et leur projet. Le rattachement ne donne aucun droit d’envoi supplémentaire.')+
-    (remote()?note('Les agents déjà rattachés s’ouvrent ici. Pour en ajouter, utilisez l’application sur '+current.label+'.'):
-    '<div class="line wrap">'+button('serviceView','List','Journal complet','Ouvrir les missions et les graphes dans le Bureau.','small outlined','activity')+
+    ('<div class="line wrap">'+(remote()?'':button('serviceView','List','Journal complet','Ouvrir les missions et les graphes dans le Bureau.','small outlined','activity'))+
       (api.archiveList?button('archiveList','History','Récupérer des conversations','Choisir des agents et leurs échanges dans les archives du poste.','small outlined',p.id):'')+
       button('newAgent','UserRoundPlus','Ajouter','Rattacher un agent ou préparer un nouveau profil dans ce projet.','small outlined',p.id)+'</div>')+
    '<div class="questionList"></div>'+
@@ -248,7 +258,7 @@ async function directory({host,p,f}){
       $('.roster',host).innerHTML=rows.map((entry,i)=>{
         if(here&&entry.external||!fold([entry.name,entry.type,entry.host,entry.model,entry.root].join(' ')).includes(filter))return ''
         const linked=contact(p,entry.address)
-        const readOnly=remote()&&!linked
+        const readOnly=false
         const hint=(linked?'Ouvrir la conversation de cet agent.':readOnly?'Pour écrire à cet agent, rattachez-le dans l’application sur '+current.label+'.':'Ajouter ce profil à gauche en gardant la session existante. Aucun nouveau lancement.')+
           ' Projet déclaré par Bridget sur '+entry.projectHost+' · '+entry.root
         const tag=readOnly?'div class="hit"':'button class="hit connectProfile" data-index="'+i+'"'
@@ -278,8 +288,7 @@ async function subagent({host,p,t}){
   host.innerHTML+='<div>'+row('Confiée par',found.by||parent.name)+(found.by?row('Dans le fil de',parent.name):'')+row('État',verdicts[found.phase])+row('Machine',found.machine&&displayMachine(found.machine))+row('Modèle',found.model&&modelLabel(found.model))+
     (Number.isFinite(found.age)?row('Depuis',duration(found.age*1000)):'')+'</div>'+
     note('L’agent qui a délégué reçoit le résultat et les décisions de cette mission. Un message direct ouvre un fil séparé.')+
-    (found.address&&remote()&&!contact(p,found.address)?note('Pour écrire directement à ce sous-agent, rattachez-le sur '+current.label+'.'):
-      found.address?button('openChild','MessageSquareText','Écrire au sous-agent','Rattacher la session existante sans nouvel agent ni message automatique.','primary',found.id):'')+
+    (found.address?button('openChild','MessageSquareText','Écrire au sous-agent','Rattacher la session existante sans nouvel agent ni message automatique.','primary',found.id):'')+
     button('agent','MessagesSquare','Ouvrir le fil de '+parent.name,'Retrouver votre dernier échange avec cet agent.','outlined',parent.id)+
     button('serviceView','List','Journal des missions','Consulter le détail dans le Bureau.','small','activity')
 }

@@ -1,6 +1,6 @@
 import { $,state as s,api,agent,project,enabled,defaults,esc,avatar,icon,button,select,note,stamp,statusNames,
   empty,errorHtml,waiting,formDialog,go,register } from './ui.mjs'
-import { current,remote,stations } from './client.mjs'
+import { stations } from './client.mjs'
 import { provider,modelLabel,rememberQuota } from './picker.mjs'
 import { accountName } from './subscriptions.mjs'
 import { missionStatus } from './mission.mjs'
@@ -40,7 +40,7 @@ function jobRow(j,attention=false){
   const source=[owner?.name,project(j.project)?.name,stamp(j.started)]
   const info=j.phase==='unknown'?'L’envoi n’est pas confirmé. Vérifiez le reçu avant toute nouvelle demande.':
     j.phase==='paused'?'Le travail est conservé. Vérifiez le motif de la pause avant d’intervenir.':
-    j.phase==='decision'&&remote()?'Accord à confirmer dans l’application sur '+current.label+'.':''
+    ''
   return '<article class="ovJob"><div class="ovTop"><div class="ovFlex">'+avatar(owner)+'<span class="ovQuiet">'+line(source)+
     '</span></div>'+badge(statusNames[j.phase],j.phase)+'</div><h3>'+esc(summary)+'</h3>'+
     (j.summary&&j.question?note(j.question):'')+(info?note(info):'')+

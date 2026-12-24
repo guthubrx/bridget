@@ -192,12 +192,20 @@ test('accès expiré, taille des requêtes, cadence et aucun contournement par u
   assert.match(await response.text(),/une minute/)
 })
 
-test('le navigateur et les pairs ne peuvent ni ouvrir un terminal, ni accorder des droits, ni choisir une adresse réseau',async()=>{
-  for(const name of ['terminal','input','project','openFiles','attach','preview','folder','settings','editProject','businessProject','assignBusinessProject','spawn',
-    'archiveImport','archiveList','console','page','deviceCode','deviceRevoke','peer','confirm','decision','constructor','__proto__']){
+test('le navigateur a les commandes de la fenêtre, sauf le terminal, l’accès complet et les appareils',async()=>{
+  for(const name of ['terminal','input','openFiles','console','page','deviceCode','deviceRevoke','devices','peer','constructor','__proto__',
+    'transferInfo','prepareTransfer','commitTransfer','abortTransfer']){
     assert.equal(allowedRemote(name,{}),false,name)
     await assert.rejects(handleRemote({commands:{[name]:()=>true}},{name,params:{}}),/poste/)
   }
+  assert.equal(allowedRemote('decision',{kind:'access',choice:'full'}),false)
+  for(const kind of ['advisor','permission','answer'])assert.equal(allowedRemote('decision',{kind}),true,kind)
+  for(const name of ['confirm','decisionResult','agent','project','folders','editProject','settings','spawn','preview','folder','diff','link','syncControl','pieceData'])
+    assert.equal(allowedRemote(name,{}),true,name)
+  // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
+  const window=readFileSync(new URL('../preload.cjs',import.meta.url),'utf8').match(/const methods = \[([\s\S]*?)\]/)[1].match(/'(\w+)'/g).map(x=>x.slice(1,-1))
+  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','closeReady','commitTransfer','copy','deviceCode','deviceRevoke','devices','external','input',
+    'openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','savePiece','stations','subscription','terminal','transferInfo','version'])
   for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
     assert.equal(allowedRemote(name,{}),true,name)
   }
@@ -205,7 +213,7 @@ test('le navigateur et les pairs ne peuvent ni ouvrir un terminal, ni accorder d
   const seenRemote=[]
   await handleRemote({commands:{setAgentLabels:p=>{seenRemote.push(p);return {updated:1}}}},{name:'setAgentLabels',params:{agents:['a1'],add:['l1'],manual:false}})
   assert.equal(seenRemote[0].manual,true)
-  assert.equal(allowedRemote('intervene',{operation:'respond',args:{decision:'accept'}}),false)
+  assert.equal(allowedRemote('intervene',{operation:'respond',args:{decision:'accept'}}),true)
   assert.equal(allowedRemote('draft',{}),true)
   const service={commands:{tree:()=>({view:{private:true},prefs:{},projects:[]}),draft:q=>q}}
   await assert.rejects(handleRemote(service,{name:'tree',station:'autre',params:{}}),/relais/)
@@ -594,4 +602,29 @@ test('les lectures Efficacité partagent le cache par filtre, sans confondre pé
   assert.equal((await read({simulation})).simulation.simulated_api_usd,2)
   assert.equal((await read()).kpis.total_tasks,0)
   assert.equal(calls,5)
+})
+
+test('depuis un navigateur : ouvrir un projet, arrêter avec accord, relire une décision, sans rien accorder par défaut',async t=>{
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'bureau-'))),station=await startStation({dir,config:{id:'atelier',label:'Atelier'}})
+  t.after(async()=>{await station.stop();rmSync(dir,{recursive:true,force:true})})
+  const web=(name,params={})=>station.invoke({name,params},'téléphone')
+  const home=await web('folders')
+  assert.equal(home.parent,null,'on ne remonte pas au-dessus des dossiers personnels')
+  assert.ok(home.entries.every(e=>!e.name.startsWith('.')&&e.path.startsWith(home.path)))
+  for(const path of ['/etc','..','/',home.path+'/../..'])await assert.rejects(web('folders',{path}),/dossier/i,path)
+  await assert.rejects(web('project',{path:'/etc'}),/accessible|dossier/)
+  assert.equal(await web('project'),null,'aucun dossier choisi, aucun projet')
+  const p=station.service.store.project(dir),a=station.service.store.agent(p.id,{name:'Alice',kind:'local'}),f=await web('newThread',{agent:a.id})
+  assert.ok(f.id)
+  // Sans accord explicite de la page, l'arrêt ne part pas.
+  let stopped=0
+  station.service.actions.intervene=async()=>{stopped++;return {key:'k',details:{},payload:{}}}
+  assert.equal(await web('intervene',{key:'k',operation:'cancel'}),null)
+  assert.equal(stopped,0)
+  await web('intervene',{key:'k',operation:'cancel',confirmed:true})
+  assert.equal(stopped,1)
+  assert.equal(await web('decisionResult',{id:'inconnue'}),null)
+  await assert.rejects(web('decision',{kind:'access',choice:'full'}),/poste/)
+  await web('group',{project:p.id,data:{name:'Façades'}})
+  assert.ok((await web('tree')).groups.some(g=>g.name==='Façades'))
 })

@@ -163,7 +163,7 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
 .lockedScreen :is(button,a){color:var(--accent);background:none;border:0;text-decoration:underline}
 .browser #appShell .as-brand-row{padding-left:14px}
 .browser #appShell.is-navrail .as-brand-row{margin-top:4px;padding-left:0}
-.remote :is([data-act=project],[data-act=newAgent],[data-act=rights],[data-act=setRights],[data-act=serviceView],.gRow .plus,.gRow .ctx){display:none!important}
+.remote [data-act=serviceView]{display:none!important}
 @media(max-width:760px){
  .browser #appShell,.browser #appShell.is-navrail{grid-template-columns:minmax(0,1fr);height:100dvh}
  .browser #appShell #appSidebar{position:fixed;inset:0 auto 0 0;width:min(84vw,315px);height:100dvh;z-index:101;transform:translateX(-104%);visibility:hidden}
@@ -203,3 +203,13 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
 
 .destinationPath{overflow-wrap:anywhere;white-space:pre-wrap;color:var(--muted);font-size:13px;line-height:1.55}
 #location>.destinationPath{margin-top:-10px}
+
+.folderPick .folderRows{max-height:min(46vh,420px);overflow:auto;border:1px solid var(--border);border-radius:10px;padding:4px}
+.folderPick .folderRows .hit{margin:1px 0;cursor:pointer}.folderPick .folderRows .hit:hover{background:var(--hover)}
+/* Au doigt, rien ne se survole : garder le menu de chaque agent à portée. */
+@media (hover:none),(max-width:760px){
+ .browser #desktop .aRow>.ctx.bt,.browser #desktop .gRow>.ctx.bt{display:flex;opacity:1;pointer-events:auto;background:none;width:34px;height:34px}
+ .browser #desktop .aRow>.ctx svg,.browser #desktop .gRow>.ctx svg{visibility:visible}
+ .browser #desktop .aRow>.person{padding-right:38px}
+}
+@media (hover:none){.browser .prompt .line:has(kbd){display:none}}

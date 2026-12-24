@@ -39,7 +39,7 @@ test('speechSegments découpe une longue réponse avec un premier passage court'
 
 test('voicePrefs reste autorisé à distance sans ouvrir settings',()=>{
   assert.equal(allowedRemote('voicePrefs',{}),true)
-  assert.equal(allowedRemote('settings',{}),false)
+  assert.equal(allowedRemote('settings',{}),true)
 })
 
 test('la voix utilise Kyutai en priorité par segments sans Ollama, avec repli macOS',async t=>{
