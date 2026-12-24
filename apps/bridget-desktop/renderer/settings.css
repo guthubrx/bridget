@@ -90,5 +90,5 @@
 @media(max-width:620px){
   .sayForm,.sayText{grid-template-columns:minmax(0,1fr)}
   .sayText{gap:2px}
-  .sayRow{grid-template-columns:minmax(0,1fr) 84px auto;gap:6px}
+  .sayRow{grid-template-columns:minmax(0,1fr) 98px auto;gap:6px}
 }
