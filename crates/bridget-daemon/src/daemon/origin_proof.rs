@@ -454,6 +454,40 @@ pub(super) fn communication_project(
     }
 }
 
+/// Le poste annoncé conserve-t-il bien cette clé ? Hors du verrou principal.
+pub(super) fn holds_credential(
+    state: &Arc<Mutex<DaemonState>>,
+    host: &str,
+    agent_id: &str,
+    instance_id: &str,
+    credential: &bridget_transport::protocol::IdentityCredential,
+) -> Result<bool, String> {
+    let digest = crate::mcp_identity::credential_digest(credential);
+    let local = {
+        let st = state.lock().recover_poison();
+        (host == st.host).then(|| st.socket_path.parent().map(Path::to_path_buf))
+    };
+    if let Some(root) = local {
+        return Ok(root.is_some_and(|root| {
+            crate::mcp_identity::holds_credential(&root, agent_id, instance_id, &digest)
+        }));
+    }
+    match exchange(
+        state,
+        host,
+        None,
+        OriginProofOperation::PrivateIdentity {
+            agent_id: agent_id.to_owned(),
+            instance_id: instance_id.to_owned(),
+            digest,
+        },
+        Duration::from_secs(10),
+    )? {
+        OriginProofResult::PrivateIdentity { known } => Ok(known),
+        _ => Err("origin_proof_unavailable".into()),
+    }
+}
+
 /// Lecture bornée des métadonnées fichiers/dossiers sur le maître ou un worker connecté.
 /// Utilisée par `bridget_wake` (`watch.paths`) à 0 jeton, sans shell.
 pub(super) fn stat_paths(

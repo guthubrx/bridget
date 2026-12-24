@@ -2,7 +2,7 @@
 #[path = "native_admission_guidance.rs"]
 mod admission_guidance;
 #[path = "operator_grant.rs"]
-mod operator_grant;
+pub(crate) mod operator_grant;
 #[path = "native_permission_change.rs"]
 mod permission_change;
 #[path = "native_quota_questions.rs"]
@@ -7665,7 +7665,7 @@ fn failure(code: &str) -> Value {
         let message = if code == "operator_recovery_read_only" {
             "Demandez au responsable du service de vérifier la version active avant d’accorder ce mandat. Le coordinateur utilise la version de secours. Les droits actuels restent vérifiés et révocables. Cette demande ne les a pas modifiés."
         } else if code == "operator_host_required" {
-            "Lancez cette commande sur le poste qui utilise Bridget Desktop. Son nom n'a pas été reconnu. Aucun droit n'a changé."
+            "Lancez cette commande sur le poste qui utilise Bridget Desktop, dans une version à jour. Bridget n'a pas pu confirmer qu'elle vient de ce poste. Aucun droit n'a changé."
         } else if code == "operator_grant_changed" {
             "Relisez les droits du client. Une décision plus récente a remplacé cette demande pendant la vérification du dossier. Cette demande ne modifie aucun droit."
         } else if code == "operator_binding_required" {
@@ -8595,6 +8595,7 @@ pub(super) fn may_resume(
             .quota_waits
             .last()
             .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
+        || operator_grant::still_recorded(st, task).is_err()
     {
         return Ok(false);
     }
@@ -11994,11 +11995,11 @@ fn handle_with_fact_inner(
             };
             DaemonToWrapper::NativeDelegationResult { result }
         }
-        NativeDelegationRequest::OperatorAccess { host, full } => {
+        NativeDelegationRequest::OperatorAccess { host, full, proof } => {
             let result = if cfg!(feature = "operator-recovery") && full {
                 failure("operator_recovery_read_only")
             } else {
-                operator_grant::access(state, conn, &host, full)
+                operator_grant::access(state, conn, &host, full, proof.as_ref())
                     .unwrap_or_else(|code| failure(&code))
             };
             DaemonToWrapper::NativeDelegationResult { result }
@@ -16301,6 +16302,16 @@ fn handle_locked_with_remote_proof(
     } = request
     {
         operator_grant::require_human(st, conn)?;
+        if revoke
+            && st.router.get_agent(&agent_id).is_none()
+            && bridget_core::router::validate_agent_id(&agent_id).is_ok()
+        {
+            st.operator_grants_in_progress.remove(&agent_id);
+            st.delegation_store.revoke_absent(&agent_id)?;
+            return Ok(
+                json!({"version":1,"status":"revoked","agent_id":agent_id,"cwd":cwd,"posture":posture}),
+            );
+        }
         let route = st.router.get_agent(&agent_id).ok_or("agent_unavailable")?;
         let (_, instance) =
             live_connection_identity(st, &route.connection_id).ok_or("agent_unavailable")?;
@@ -16959,8 +16970,14 @@ pub(super) fn native_launch_registry(
     st: &DaemonState,
     task: &Task,
 ) -> Result<AgentRegistry, String> {
-    task.admitted_parent()?;
     operator_grant::recheck(st, task)?;
+    resumed_launch_registry(st, task)
+}
+
+/// Même relecture pour un travail déjà commencé, dont le client peut être absent.
+fn resumed_launch_registry(st: &DaemonState, task: &Task) -> Result<AgentRegistry, String> {
+    task.admitted_parent()?;
+    operator_grant::still_recorded(st, task)?;
     if st.delegation_store.revoked_agent(&task.owner)?
         || st
             .delegation_store
@@ -18737,6 +18754,10 @@ fn relaunch_quota_task(st: &mut DaemonState, task: &mut Task, now: i64) -> Resul
         {
             return Ok(());
         }
+        // Un retrait pendant l'attente du quota arrête la relance.
+        if let Err(code) = operator_grant::still_recorded(st, task) {
+            return fail_quota_task(st, task, &code, now);
+        }
         wait.phase = QuotaWaitPhase::Relaunching;
         *task
             .quota_waits
@@ -19195,7 +19216,7 @@ pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, S
                 {
                     return Err("unreachable".into());
                 }
-                native_launch_registry(st, &task)?;
+                resumed_launch_registry(st, &task)?;
                 if effective_deadline(st, &task, now)?.is_some_and(|deadline| now >= deadline) {
                     return Err("mission_reply_timeout".into());
                 }

@@ -182,6 +182,30 @@ fn load_credential(
     Ok(identity.credential)
 }
 
+/// Empreinte d'une clé, seule forme transmise d'un poste à l'autre.
+pub(crate) fn credential_digest(credential: &IdentityCredential) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(credential.expose_for_attestation().as_bytes())
+    )
+}
+
+/// Vrai si cette clé est conservée dans l'espace privé de ce poste. Un autre
+/// poste peut annoncer le même nom, pas y écrire.
+pub(crate) fn holds_credential(
+    root: &Path,
+    agent_id: &str,
+    instance_id: &str,
+    digest: &str,
+) -> bool {
+    load_credential(root, agent_id, instance_id)
+        .is_ok_and(|credential| credential_digest(&credential) == digest)
+}
+
+pub(crate) fn forget_credential(root: &Path, instance_id: &str) {
+    let _ = std::fs::remove_file(credential_path(root, instance_id));
+}
+
 /// Fixture de protocole uniquement : aucun vrai daemon n'est simulé ici.
 /// Les tests d'autorisation obtiennent leur preuve par Registered.
 #[cfg(test)]

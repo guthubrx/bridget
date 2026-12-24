@@ -257,6 +257,20 @@ fn execute_with_context(
                 let entries = stat_watched_paths(paths)?;
                 OriginProofResult::PathsStatted { entries }
             }
+            OriginProofOperation::PrivateIdentity {
+                agent_id,
+                instance_id,
+                digest,
+            } => OriginProofResult::PrivateIdentity {
+                known: crate::environment::Namespace::from_environment().is_ok_and(|namespace| {
+                    crate::mcp_identity::holds_credential(
+                        &namespace.root,
+                        agent_id,
+                        instance_id,
+                        digest,
+                    )
+                }),
+            },
             OriginProofOperation::Attest {
                 expected_thread,
                 proof,

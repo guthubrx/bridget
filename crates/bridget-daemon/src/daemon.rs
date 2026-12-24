@@ -6,6 +6,7 @@ mod graph_git_train;
 mod late_worker_prepares;
 mod native_child_requests;
 mod native_delegation;
+pub(crate) const OPERATOR_ACCESS_PROOF: &str = native_delegation::operator_grant::ACCESS_PROOF;
 mod native_graphs;
 mod native_provider_catalogue;
 pub(crate) use native_delegation::catalogue_entries;
@@ -11954,6 +11955,22 @@ struct NativeProjectRetry {
     worktree: Option<String>,
 }
 
+/// Client de commande tel que Bridget Desktop : jamais un agent, ni une
+/// connexion auxiliaire, ni un enfant lancé par Bridget.
+fn command_client(st: &DaemonState, conn: &str, host: &str) -> bool {
+    !st.auxiliary_connections.contains(conn)
+        && st.conn_hosts.get(conn).is_some_and(|known| known == host)
+        && live_connection_identity(st, conn).is_some_and(|(_, instance)| {
+            !st.managed_by_instance.contains_key(&instance)
+                && st.presences.get(&instance).is_some_and(|p| {
+                    p.transport == "operator"
+                        && p.agent_type == "operator"
+                        && p.mode == Some(PresenceMode::Cli)
+                        && p.host == host
+                })
+        })
+}
+
 fn native_project_retry_matches(st: &DaemonState, conn: &str, fact: &NativeProjectRetry) -> bool {
     use bridget_transport::protocol::CommunicationProjectSource;
     st.native_project_retries.get(conn) == Some(fact)
@@ -11963,6 +11980,7 @@ fn native_project_retry_matches(st: &DaemonState, conn: &str, fact: &NativeProje
                 native_delegation::native_communication_project_worker(st, conn, &fact.root)
                     == Some((fact.worker.clone(), command.clone()))
             }
+            (CommunicationProjectSource::Git, None) => command_client(st, conn, &fact.host),
             (CommunicationProjectSource::T3, None) => {
                 !st.auxiliary_connections.contains(conn)
                     && st
@@ -12182,13 +12200,8 @@ fn announce_communication_project_inner(
         && !unavailable
         && source == CommunicationProjectSource::Git
         && (local || foreign)
-        && {
-            let st = state.lock().recover_poison();
-            owner
-                .as_ref()
-                .and_then(|(_, instance)| st.presences.get(instance))
-                .is_some_and(|p| p.transport == "operator" && p.agent_type == "operator")
-        };
+        && std::path::Path::new(root).parent().is_some()
+        && command_client(&state.lock().recover_poison(), conn_id, host);
     let (resolved, unavailable, resolution_cause) = if !plain_directory {
         (resolved, unavailable, resolution_cause)
     } else if local {
@@ -12288,7 +12301,7 @@ fn announce_communication_project_inner(
                 },
             );
         } else if foreign
-            && source == CommunicationProjectSource::T3
+            && (source == CommunicationProjectSource::T3 || command_client(&st, conn_id, host))
             && let Some(owner) = &owner
         {
             st.native_project_retries.insert(
@@ -12297,7 +12310,7 @@ fn announce_communication_project_inner(
                     sequence: announcement_sequence,
                     owner: owner.clone(),
                     worker: proof_host.clone(),
-                    source: CommunicationProjectSource::T3,
+                    source,
                     command: None,
                     root: root.to_owned(),
                     host: host.to_owned(),
@@ -12394,7 +12407,11 @@ fn announce_communication_project_inner(
         None
     };
     invalidate_human_authority(&mut st);
+    let from_desktop = project.is_some() && command_client(&st, conn_id, host);
     drop(st);
+    if from_desktop && let Err(code) = native_delegation::operator_grant::open(state, conn_id) {
+        warn!("mandat de Bridget Desktop non établi : {code}");
+    }
     let warnings = if project.is_none() {
         if let Some(diag) = diag_to_log {
             eprintln!("bridget_communication_project {diag}");

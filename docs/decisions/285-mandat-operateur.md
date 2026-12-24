@@ -20,10 +20,16 @@ Décision de l'utilisateur. Les agents lancés depuis Bridget Desktop doivent tr
 
 `bridget desktop-access full` donne cet accès à tous les projets que Bridget Desktop ouvre sur ce poste, y compris les futurs. `bridget desktop-access off` le retire. La commande exige un terminal interactif et le rôle de contrôle humain. Bridget Desktop, un agent ou un fil ne peut pas l'émettre.
 
-Le service écrit alors un mandat par projet, au premier usage, avec la politique exacte `access: full`. Il suit les contrôles ordinaires : identité du client, projet reconnu, vérification avant remise et retrait. Retirer un seul client reste possible et l'emporte. Une mission demandée en lecture reste en lecture.
+Le service écrit alors un mandat par projet, quand Bridget Desktop annonce ce projet. Il a la politique exacte `access: full` et suit les contrôles ordinaires : identité du client, projet reconnu, vérification avant remise et retrait. Une simple lecture n'écrit jamais de mandat. Une mission demandée en lecture reste en lecture.
+
+Une décision prise pour un seul client l'emporte toujours : son retrait ou son droit limité n'est ni remplacé ni élargi par l'accès du poste, même sous une autre instance. Un client absent peut être retiré.
+
+Le nom du poste est déclaré par le client. Il ne prouve rien. Le service demande donc au poste annoncé de retrouver la clé privée remise à ce client lors de son enregistrement. La commande dépose de même une clé, le temps de la décision. Seule une empreinte circule. Une autre machine de la flotte ne peut ni prendre cette décision à la place du poste, ni en profiter.
+
+Un travail déjà commencé continue quand Bridget Desktop est fermé ou quand le service redémarre. Seul un retrait l'arrête, y compris pendant une pause ou une attente de quota.
 
 Un dossier sans Git est reconnu par son chemin réel, pour un client de commande seulement.
 
-Conséquence assumée : tout programme du même compte capable d'utiliser la liaison de Bridget Desktop peut lancer un agent avec cet accès. Un tel programme possède déjà les droits de ce compte. Sans cette décision humaine, rien ne change pour les autres utilisateurs.
+Conséquence assumée : tout programme du même compte, sur ce poste, qui utilise la liaison de Bridget Desktop peut lancer un agent avec cet accès. Un tel programme possède déjà les droits de ce compte. Sans cette décision humaine, rien ne change pour les autres utilisateurs.
 
-Une version antérieure ne connaît pas cette politique. Elle refuse ces mandats au lieu de les élargir. Le format de retour n'a donc pas changé.
+Une version antérieure ne connaît pas cette politique. Elle refuse ces mandats au lieu de les élargir. Elle ne connaît pas non plus `off` : retirer l'accès avant un retour volontaire à une version antérieure, sinon il redevient actif avec la version suivante.

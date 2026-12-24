@@ -3691,6 +3691,38 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .map_err(|e| e.to_string())
     }
 
+    /// Une personne a-t-elle décidé pour ce seul client ? Le mandat complet du
+    /// poste ne doit alors ni remplacer ni élargir cette décision.
+    pub(super) fn own_decision(&self, agent: &str, instance: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_delegation_grants WHERE owner_instance=?2)
+                 OR EXISTS(SELECT 1 FROM native_operator_mandates WHERE agent=?1
+                     AND COALESCE(json_extract(mandate,'$.provider_policy.access'),'')<>'full')",
+                params![agent, instance],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_grants(&self) {
+        self.conn
+            .execute("DELETE FROM native_delegation_grants", [])
+            .unwrap();
+    }
+
+    /// Retrait d'un client absent : il ne retrouvera aucun droit à son retour.
+    pub(super) fn revoke_absent(&self, agent: &str) -> Result<(), String> {
+        for sql in [
+            "INSERT OR IGNORE INTO native_delegation_revocations(agent_id) VALUES(?1)",
+            "DELETE FROM native_operator_mandates WHERE agent=?1",
+        ] {
+            self.conn.execute(sql, [agent]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn operator_mandate(
         &self,
         agent: &str,

@@ -3160,13 +3160,30 @@ fn cmd_desktop_access(args: &[String]) {
     if !require_interactive_terminal("desktop-access") {
         crate::cli_table::exit(1);
     }
+    // Clé déposée sur ce poste, le temps de la décision : elle prouve d'où vient
+    // la commande, même quand le coordinateur est une autre machine.
+    let name = crate::daemon::OPERATOR_ACCESS_PROOF;
+    let root = crate::environment::Namespace::from_environment()
+        .map(|namespace| namespace.root)
+        .unwrap_or_else(|error| exit_argument_error(&error));
+    let proof = full.then(|| {
+        bridget_transport::protocol::IdentityCredential::new(uuid::Uuid::new_v4().to_string())
+    });
+    if let Some(proof) = &proof
+        && let Err(error) = crate::mcp_identity::save_credential(&root, name, name, proof.clone())
+    {
+        exit_argument_error(&error);
+    }
     let request = WrapperToDaemon::NativeDelegation {
         request: NativeDelegationRequest::OperatorAccess {
             host: crate::wrapper::host_name(),
             full,
+            proof,
         },
     };
-    match send_control_request(request) {
+    let answer = send_control_request(request);
+    crate::mcp_identity::forget_credential(&root, name);
+    match answer {
         Ok(DaemonToWrapper::NativeDelegationResult { result }) => {
             println!("{result}");
             if !matches!(result["status"].as_str(), Some("granted" | "revoked")) {

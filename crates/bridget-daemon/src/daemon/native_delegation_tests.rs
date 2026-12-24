@@ -31948,27 +31948,43 @@ fn mandate335_operator_requires_explicit_human_and_rechecks_project_and_revocati
     cleanup(&config);
 }
 
+/// Client de commande prêt, sa clé conservée ou non sur ce poste.
+#[cfg(not(feature = "operator-recovery"))]
+fn desktop_client(
+    shared: &Arc<Mutex<DaemonState>>,
+    conn: &str,
+    instance: &str,
+) -> (String, PathBuf) {
+    use bridget_transport::protocol::{IdentityCredential, PresenceMode};
+    let mut st = shared.lock().unwrap();
+    negotiate_operator_control(&mut st);
+    st.peer_uids
+        .insert("human".into(), bridget_transport::fsutil::effective_uid());
+    let host = st.host.clone();
+    let p = st.presences.get_mut(instance).unwrap();
+    p.host = host.clone();
+    p.transport = "operator".into();
+    p.agent_type = "operator".into();
+    p.mode = Some(PresenceMode::Cli);
+    st.conn_hosts.insert(conn.into(), host.clone());
+    st.identity_credentials
+        .insert(conn.into(), IdentityCredential::new("cle-du-client".into()));
+    st.native_permission_facts.clear();
+    // La préparation commune donne un droit à cette instance ; un vrai client neuf n'en a pas.
+    st.delegation_store.forget_grants();
+    let root = st.socket_path.parent().unwrap().to_path_buf();
+    (host, root)
+}
+
 #[test]
 #[cfg(not(feature = "operator-recovery"))]
 fn acces_complet_donne_par_une_personne_couvre_tous_les_projets_du_poste() {
-    use bridget_transport::protocol::{CommunicationProjectSource, PresenceMode};
+    use bridget_transport::protocol::{CommunicationProjectSource, IdentityCredential};
     let (shared, config, _rx, _reader, auto, _root) = routing168_fixture(1);
     // Dossier sans Git : Bridget Desktop doit aussi pouvoir y travailler.
     let folder = PathBuf::from(&auto.cwd).canonicalize().unwrap();
     let cwd = folder.to_string_lossy().into_owned();
-    let host = {
-        let mut st = shared.lock().unwrap();
-        negotiate_operator_control(&mut st);
-        let host = st.host.clone();
-        let p = st.presences.get_mut("instance-1").unwrap();
-        p.host = host.clone();
-        p.transport = "operator".into();
-        p.agent_type = "operator".into();
-        p.mode = Some(PresenceMode::Cli);
-        st.conn_hosts.insert("conn-1".into(), host.clone());
-        st.native_permission_facts.clear();
-        host
-    };
+    let (host, root) = desktop_client(&shared, "conn-1", "instance-1");
     let ask = |conn: &str, request| {
         let DaemonToWrapper::NativeDelegationResult { result } = handle(conn, request, &shared)
         else {
@@ -31976,38 +31992,68 @@ fn acces_complet_donne_par_une_personne_couvre_tous_les_projets_du_poste() {
         };
         result
     };
-    let access = |full| NativeDelegationRequest::OperatorAccess {
-        host: host.clone(),
-        full,
-    };
+    let name = operator_grant::ACCESS_PROOF;
+    let key = IdentityCredential::new("cle-de-la-commande".into());
+    let access =
+        |full, proof: Option<&IdentityCredential>| NativeDelegationRequest::OperatorAccess {
+            host: host.clone(),
+            full,
+            proof: proof.cloned(),
+        };
     let current = || parent_fact(&shared.lock().unwrap(), OWNER, "instance-1", None, None);
-    // Ni Bridget Desktop ni un agent ne peut s'accorder cet accès.
-    assert_ne!(ask("conn-1", access(true))["status"], "granted");
+    let announce = || {
+        let answer = announce_communication_project(
+            &shared,
+            "conn-1",
+            &cwd,
+            CommunicationProjectSource::Git,
+            &host,
+            None,
+        );
+        assert!(
+            matches!(
+                answer,
+                DaemonToWrapper::ProjectContextResult {
+                    project: Some(_),
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+    };
+    // Ni Bridget Desktop, ni une commande venue d'un autre poste.
+    assert_ne!(ask("conn-1", access(true, Some(&key)))["status"], "granted");
+    assert_ne!(ask("human", access(true, None))["status"], "granted");
+    assert_eq!(
+        ask("human", access(true, Some(&key)))["code"],
+        "operator_host_required"
+    );
+    crate::mcp_identity::save_credential(&root, name, name, key.clone()).unwrap();
+    assert_eq!(ask("human", access(true, Some(&key)))["status"], "granted");
+    // Un client qui se dit de ce poste sans y avoir sa clé n'obtient rien.
+    announce();
     assert!(current().unwrap().is_none());
-    assert_eq!(ask("human", access(true))["status"], "granted");
-    // Tant que le projet n'est pas reconnu, rien n'est ouvert.
-    assert_eq!(current().unwrap_err(), "operator_project_required");
-    let announced = announce_communication_project(
-        &shared,
-        "conn-1",
-        &cwd,
-        CommunicationProjectSource::Git,
-        &host,
-        None,
-    );
-    assert!(
-        matches!(
-            announced,
-            DaemonToWrapper::ProjectContextResult {
-                project: Some(_),
-                ..
-            }
-        ),
-        "{announced:?}"
-    );
+    crate::mcp_identity::save_credential(
+        &root,
+        OWNER,
+        "instance-1",
+        IdentityCredential::new("autre-cle".into()),
+    )
+    .unwrap();
+    announce();
+    assert!(current().unwrap().is_none());
+    crate::mcp_identity::save_credential(
+        &root,
+        OWNER,
+        "instance-1",
+        IdentityCredential::new("cle-du-client".into()),
+    )
+    .unwrap();
+    announce();
     let fact = current().unwrap().unwrap();
     assert_eq!(fact.cwd, cwd);
     assert!(crate::native_permissions::unrestricted_source_scope(&fact));
+    announce();
     assert_eq!(current().unwrap().unwrap(), fact, "le mandat reste stable");
     assert_eq!(
         ask("conn-1", NativeDelegationRequest::Catalogue)["operator_grant"],
@@ -32053,22 +32099,158 @@ fn acces_complet_donne_par_une_personne_couvre_tous_les_projets_du_poste() {
     forged.provider_policy = json!({"kind":"project","write":true,"network":false});
     assert!(bridget_transport::protocol::validate_permissions(&forged, false).is_err());
     // Répéter la décision ne coupe pas le travail en cours ; la retirer, si.
-    assert_eq!(ask("human", access(true))["status"], "granted");
+    assert_eq!(ask("human", access(true, Some(&key)))["status"], "granted");
     assert_eq!(current().unwrap().unwrap(), fact);
-    assert_ne!(ask("conn-1", access(false))["status"], "revoked");
-    assert_eq!(ask("human", access(false))["status"], "revoked");
+    assert_ne!(ask("conn-1", access(false, None))["status"], "revoked");
+    assert_eq!(ask("human", access(false, None))["status"], "revoked");
+    announce();
     assert!(current().unwrap().is_none());
-    // Un retrait visant ce seul client l'emporte sur l'accès du poste.
-    assert_eq!(ask("human", access(true))["status"], "granted");
+    // Redonner l'accès sert aussitôt les clients déjà ouverts.
+    assert_eq!(ask("human", access(true, Some(&key)))["status"], "granted");
     assert!(current().unwrap().is_some());
-    let revoke = NativeDelegationRequest::Grant {
-        agent_id: OWNER.into(),
-        cwd: cwd.clone(),
-        posture: SpawnPosture::Discovery,
-        revoke: true,
+    cleanup(&config);
+}
+
+#[test]
+#[cfg(not(feature = "operator-recovery"))]
+fn une_decision_propre_a_un_client_l_emporte_sur_l_acces_du_poste() {
+    use bridget_transport::protocol::{CommunicationProjectSource, IdentityCredential};
+    let (shared, config, _rx, _reader, auto, _root) = routing168_fixture(1);
+    let cwd = PathBuf::from(&auto.cwd)
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (host, root) = desktop_client(&shared, "conn-1", "instance-1");
+    crate::mcp_identity::save_credential(
+        &root,
+        OWNER,
+        "instance-1",
+        IdentityCredential::new("cle-du-client".into()),
+    )
+    .unwrap();
+    shared
+        .lock()
+        .unwrap()
+        .delegation_store
+        .set_operator_host(&host, true)
+        .unwrap();
+    let announce = || {
+        announce_communication_project(
+            &shared,
+            "conn-1",
+            &cwd,
+            CommunicationProjectSource::Git,
+            &host,
+            None,
+        )
     };
-    assert_eq!(ask("human", revoke)["status"], "revoked");
+    let current = || parent_fact(&shared.lock().unwrap(), OWNER, "instance-1", None, None);
+    let grant = |posture, revoke| {
+        let DaemonToWrapper::NativeDelegationResult { result } = handle(
+            "human",
+            NativeDelegationRequest::Grant {
+                agent_id: OWNER.into(),
+                cwd: cwd.clone(),
+                posture,
+                revoke,
+            },
+            &shared,
+        ) else {
+            panic!()
+        };
+        result
+    };
+    announce();
+    assert!(current().unwrap().is_some());
+    // Retrait, puis simple droit de lecture : l'accès complet ne revient pas.
+    assert_eq!(grant(SpawnPosture::Discovery, true)["status"], "revoked");
+    announce();
     assert_eq!(current().unwrap_err(), "delegation_grant_required");
+    assert_eq!(grant(SpawnPosture::Discovery, false)["status"], "granted");
+    announce();
+    assert!(current().unwrap().is_none());
+    {
+        // Mandat borné donné à une instance précédente du même client.
+        let st = shared.lock().unwrap();
+        let store = &st.delegation_store;
+        store.set_operator_host(&host, false).unwrap();
+        store.set_operator_host(&host, true).unwrap();
+        assert!(store.own_decision(OWNER, "instance-1").unwrap());
+        assert!(!store.own_decision("autre", "autre-instance").unwrap());
+    }
+    // Un client absent peut être retiré : il ne retrouve rien à son retour.
+    shared.lock().unwrap().router.unregister_by_conn("conn-1");
+    assert_eq!(grant(SpawnPosture::Discovery, true)["status"], "revoked");
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .delegation_store
+            .revoked_agent(OWNER)
+            .unwrap()
+    );
+    cleanup(&config);
+}
+
+#[test]
+#[cfg(not(feature = "operator-recovery"))]
+fn un_travail_lance_par_bridget_desktop_survit_au_redemarrage_du_service() {
+    use bridget_transport::protocol::{CommunicationProjectSource, IdentityCredential};
+    let (shared, config, _rx, _reader, mut auto, _root) = routing168_fixture(1);
+    let cwd = PathBuf::from(&auto.cwd)
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (host, root) = desktop_client(&shared, "conn-1", "instance-1");
+    crate::mcp_identity::save_credential(
+        &root,
+        OWNER,
+        "instance-1",
+        IdentityCredential::new("cle-du-client".into()),
+    )
+    .unwrap();
+    shared
+        .lock()
+        .unwrap()
+        .delegation_store
+        .set_operator_host(&host, true)
+        .unwrap();
+    announce_communication_project(
+        &shared,
+        "conn-1",
+        &cwd,
+        CommunicationProjectSource::Git,
+        &host,
+        None,
+    );
+    auto.cwd = cwd;
+    auto.task = "Travail à conserver".into();
+    auto.request_id = "acces-complet-redemarrage".into();
+    routing168_service(&shared, "http://127.0.0.1:1/v1/systemone");
+    let accepted = admit_auto_routing("conn-1", &auto, None, None, None, None, &shared).unwrap();
+    let mut st = shared.lock().unwrap();
+    let task = st
+        .delegation_store
+        .get(accepted["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    operator_grant::recheck(&st, &task).unwrap();
+    // Au démarrage, aucun client n'est encore revenu.
+    st.router.unregister_by_conn("conn-1");
+    assert_eq!(
+        operator_grant::recheck(&st, &task).unwrap_err(),
+        "agent_unavailable"
+    );
+    operator_grant::still_recorded(&st, &task).unwrap();
+    // Un retrait entre-temps l'arrête, avec un motif que la reprise sait classer.
+    st.delegation_store.set_operator_host(&host, false).unwrap();
+    assert_eq!(
+        operator_grant::still_recorded(&st, &task).unwrap_err(),
+        "permission_not_inherited"
+    );
+    drop(st);
     cleanup(&config);
 }
 
