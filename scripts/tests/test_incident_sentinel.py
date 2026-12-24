@@ -268,6 +268,37 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(rep2["wake_count"], 0)
             self.assertEqual(rep2["suppressed_count"], 3)
 
+    def test_incident_missed_while_maintainer_was_offline_is_delivered_once_on_return(self) -> None:
+        now = 1_798_061_549
+        with tempfile.TemporaryDirectory() as tmp:
+            db, inc_db = Path(tmp) / "bridget.db", Path(tmp) / "incidents.db"
+            create_fixture_db(db).close()
+            reg = sentinel._load_registry_module()
+            con = reg.connect_db(inc_db)
+            missed = reg.report_incident(
+                con, signature="stuck_dispatching:agent-1", build_id="build-1", title="Livraison bloquee",
+                summary="1 message", severity="blocking", reporter="incident-sentinel", now=now,
+            )["incident"]["incident_id"]
+            con.close()
+
+            def passage(at: int, state: str) -> dict:
+                with (
+                    mock.patch.object(
+                        sentinel, "find_bridget_maintainer", return_value={"status": "ok", "agent_id": "maint"}
+                    ),
+                    mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="ok", stderr="")),
+                ):
+                    return sentinel.run_sentinel(
+                        db_path=db, incidents_db_path=inc_db, bridget_bin="/fake/bridget", now=at,
+                        disk_paths=[], send=True, live_agents={"maint": {"state": state}},
+                    )
+
+            self.assertEqual(passage(now + 300, "offline")["wake_count"], 0)
+            back = passage(now + 36_000, "connected")
+            self.assertEqual([x["incident"]["incident_id"] for x in back["to_wake"]], [missed])
+            self.assertEqual(back["wake_result"]["mode"], "direct_queue")
+            self.assertEqual(passage(now + 36_300, "connected")["wake_count"], 0)
+
     def test_native_result_uses_completed_at_not_task_created_at(self) -> None:
         now = 1_796_397_100
         with tempfile.TemporaryDirectory() as tmp:

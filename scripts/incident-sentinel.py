@@ -919,6 +919,16 @@ def format_wake_message(
     return "\n".join(lines)
 
 
+def undelivered_incidents(reg: Any, reg_con: sqlite3.Connection, now: int) -> list[dict[str, Any]]:
+    """Incidents ouverts des sept derniers jours, jamais remis ni pris en charge."""
+    rows = reg_con.execute(
+        "SELECT * FROM incidents WHERE status = 'open' AND wake_count = 0 AND owner_agent IS NULL "
+        "AND created_at >= ? ORDER BY created_at LIMIT 10",
+        (now - 7 * 86400,),
+    ).fetchall()
+    return [reg._row_to_dict(row) for row in rows]
+
+
 def run_sentinel(
     db_path: Path,
     incidents_db_path: Path,
@@ -1030,6 +1040,22 @@ def run_sentinel(
                 to_wake.append(outcome)
             else:
                 suppressed.append(outcome)
+
+        # Incidents ouverts pendant une absence du mainteneur : leur anomalie peut
+        # avoir disparu depuis, et plus rien ne les lui signalerait.
+        if maintainer.get("status") == "ok" and not reg.is_paused(reg_con)[0]:
+            online, _ = wake_mod.is_maintainer_online(
+                con, str(maintainer["agent_id"]), live_agents=resolved_live, bridget_bin=bridget_bin
+            )
+            if online:
+                known = {x["incident"]["incident_id"] for x in to_wake}
+                to_wake.extend(
+                    {"action": "caught_up", "should_wake": True, "reason": "never_delivered", "incident": inc}
+                    for inc in undelivered_incidents(reg, reg_con, now_ts)
+                    if inc["incident_id"] not in known
+                )
+                caught = {x["incident"]["incident_id"] for x in to_wake}
+                suppressed = [x for x in suppressed if (x.get("incident") or {}).get("incident_id") not in caught]
 
         report: dict[str, Any] = {
             "host": host_name,
