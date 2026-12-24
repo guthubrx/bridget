@@ -31,6 +31,7 @@ let stdin = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { stdin += chunk; });
 process.stdin.on('end', () => {
+  if (args.includes('--pronounce')) return process.stdout.write(JSON.stringify({ version: 1, status: 'ok', words: {} }));
   fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, stdinLen: stdin.length, stdinHead: stdin.slice(0, 60) }) + '\\n');
   if (mode === 'unknown') {
     process.stderr.write('sous-commande inconnue: brief\\n');

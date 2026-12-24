@@ -21,7 +21,7 @@ test('speechText nettoie le code, les liens bruts et les chemins longs',()=>{
   assert.ok(!cleaned.includes('/Volumes/8TB2'))
   assert.ok(!cleaned.includes('https://'))
   assert.ok(cleaned.includes('le bilan'))
-  assert.ok(cleaned.includes('Kairn'))
+  assert.ok(cleaned.includes('Kèrne'))
   assert.ok(cleaned.includes('Suite après le code.'))
   assert.equal(speechText('```sh\necho ok\n```'),'Réponse technique uniquement.')
   assert.equal(speechText('En service depuis 15 h 57 sur `gemini-4-neon`.'),'En service depuis quinze heures cinquante-sept sur Gémini quatre néon.')

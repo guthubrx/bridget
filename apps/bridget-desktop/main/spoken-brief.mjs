@@ -273,6 +273,16 @@ export class SpokenBriefService {
     }
     return {ok:false,reason:'Résumé vocal indisponible sur ce poste.'}
   }
+  // Demande au petit modèle comment écrire des mots inconnus pour la voix.
+  async pronounce(words,modelPref='auto'){
+    const bin=resolveCli(this.cli)
+    if(!bin)return {ok:false,reason:'Commande bridget absente sur ce poste.'}
+    const res=await this.runner(bin,['brief','--pronounce','--model',modelPref],{
+      env:this.env||environment(),timeout:BRIEF_TIMEOUT_MS,input:words.join('\n')+'\n'
+    })
+    if(res.data?.status==='ok'&&res.data.words&&typeof res.data.words==='object')return {ok:true,words:res.data.words}
+    return {ok:false,reason:String(res.data?.reason||'Les propositions automatiques ne sont pas disponibles sur ce poste.').slice(0,240)}
+  }
   async resolve(store,id,opts={}){
     const m=store.must('messages',id)
     if(opts.forceFull)return {text:m.body,mode:'full',level:'complet'}

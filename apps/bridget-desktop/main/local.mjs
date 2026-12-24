@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { run } from './system.mjs'
 import { requireThat } from './store.mjs'
 import { spokenFrench } from './spoken-french.mjs'
+import { Pronunciations, pronunciationRules, checkSpoken } from './pronunciation.mjs'
 import { SpokenBriefService } from './spoken-brief.mjs'
 import { AudioCache, trimWavSilence, concatWavs, normalizeTempoRate, applyWavTempo } from './audio-cache.mjs'
 
@@ -12,12 +14,13 @@ const ttsApi=()=>process.env.BRIDGET_TTS_URL||'http://127.0.0.1:9472'
 const ENGLISH_VOICES=new Set(['kyutai:alba','kyutai:george','kyutai:jane','kyutai:michael','alba','george','jane','michael'])
 const MAX_TEXT=1000000
 const MAX_SEGMENTS=120
+const LEARN_WAIT_MS=1500
 const instruction={
   title:'Nomme cet échange en français en six mots au maximum. Donne un titre précis sans guillemets ni ponctuation finale.',
   summary:'Formule la réponse orale en français comme si tu parlais directement à la personne que tu tutoies. Deux phrases, trente mots au maximum. Donne uniquement la conclusion et ce que tu attends de la personne. Conserve les mesures décisives en chiffres, les négations et les réserves. Si une personne doit donner son accord, formule clairement la demande à la première personne, par exemple « J’ai besoin de ton accord pour continuer. » N’utilise ni impératif ni abréviation. Oublie les détails secondaires et les titres. Ne confirme jamais une action qui attend un accord.'
 }
 
-export function speechText(raw,lang='fr'){
+export function speechText(raw,lang='fr',pronounce=pronunciationRules()){
   let text=String(raw||'')
   text=text.replace(/```[\s\S]*?```/g,'\n')
   text=text.replace(/!\[([^\]]*)\]\([^)]*\)/g,'$1')
@@ -35,7 +38,7 @@ export function speechText(raw,lang='fr'){
   text=text.replace(/(?<!\w)\*([^*\n]+)\*(?!\w)/g,'$1')
   text=text.replace(/~~([^~]+)~~/g,'$1')
   text=text.replace(/\r\n?/g,'\n').replace(/[ \t]+/g,' ').replace(/\n{2,}/g,'\n').trim()
-  if(lang!=='en')text=spokenFrench(text)
+  if(lang!=='en')text=spokenFrench(text,pronounce)
   return text||'Réponse technique uniquement.'
 }
 
@@ -58,8 +61,8 @@ function splitLong(sentence,limit){
   return parts
 }
 
-export function speechSegments(raw,lang='fr'){
-  const clean=speechText(raw,lang)
+export function speechSegments(raw,lang='fr',pronounce=pronunciationRules()){
+  const clean=speechText(raw,lang,pronounce)
   const paragraphs=clean.split('\n').map(p=>p.trim()).filter(Boolean)
   const sentences=[]
   for(const p of paragraphs){
@@ -155,10 +158,44 @@ export class Local {
     this.active=new Map()
     this.voiceLangs=new Map()
     this.brief=new SpokenBriefService({local:this,cli,env,runner:briefRunner})
+    this.pronunciations=new Pronunciations({ask:(words,model)=>this.brief.pronounce(words,model)})
+    this.readings=new Map()
     this.audioCache=audioCacheDir?new AudioCache(audioCacheDir,{maxBytes:audioCacheMaxBytes}):null
   }
   briefModels(opts){return this.brief.listOptions(opts)}
-  prepareBrief(store,id){return this.brief.prepare(store,id)}
+  prepareBrief(store,id){
+    const m=store.must('messages',id)
+    if(m.role==='assistant'&&!m.meta?.partial)this.learnWords(store,m,m.body)
+    return this.brief.prepare(store,id)
+  }
+  // Mêmes choix que le résumé : rien ne part si le projet l'interdit, si la
+  // lecture est réglée sur le texte complet ou si le modèle choisi est local.
+  async learnWords(store,m,text){
+    const {level,modelPref}=this.brief.effectiveConfig(store,m)
+    if(level==='complet'||modelPref.startsWith('ollama:'))return
+    await this.pronunciations.learn(store,speechText(text,'en'),modelPref).catch(()=>{})
+  }
+  // Les passages d'une même lecture gardent le même découpage, même si un mot
+  // est appris ou corrigé entre deux passages.
+  segmentsFor(store,m,source,lang,index){
+    const key=[m.id,lang,createHash('sha256').update(source).digest('hex')].join(':')
+    const known=index>0?this.readings.get(key):null
+    const segments=known||speechSegments(source,lang,this.pronunciations.rules(store))
+    this.readings.delete(key)
+    this.readings.set(key,segments)
+    if(this.readings.size>20)this.readings.delete(this.readings.keys().next().value)
+    return segments
+  }
+  // Essai d'une prononciation avant de l'enregistrer.
+  async sayWord({spoken,voice}={},prefs={}){
+    const text=checkSpoken(spoken)
+    const requested=String(voice||prefs.voice||'').trim()
+    if(!requested||requested.startsWith('kyutai:')){
+      try{return await this.speakWithKyutai(text+'.',requested||'kyutai:estelle',normalizeTempoRate(prefs.speed))}
+      catch(error){if(error?.fatal||process.platform!=='darwin')throw error}
+    }
+    return this.speakWithMac(text,requested.startsWith('kyutai:')?'':requested,prefs.speed)
+  }
   clearAudioCache(agentId){return this.audioCache?this.audioCache.clearAgent(agentId):Promise.resolve()}
   clearAudioCacheForAgents(agentIds){return this.audioCache?this.audioCache.clearAgents(agentIds):Promise.resolve()}
   async models(){
@@ -357,8 +394,15 @@ export class Local {
       agentVoice||(typeof prefs.voice==='string'?prefs.voice.trim():'')
     const knownLang=this.voiceLangs.get(requested)
     const lang=(typeof opts.lang==='string'&&/^en\b/i.test(opts.lang))||knownLang==='en'||ENGLISH_VOICES.has(requested.toLowerCase())?'en':'fr'
-    const segments=speechSegments(spokenSource,lang)
     const index=opts.segment==null?0:Number(opts.segment)
+    if(index===0&&lang==='fr'){
+      // Au premier passage seulement, et sans retenir la lecture plus d'un instant.
+      const learning=this.learnWords(store,m,spokenSource)
+      let timer
+      await Promise.race([learning,new Promise(resolve=>{timer=setTimeout(resolve,LEARN_WAIT_MS)})])
+      clearTimeout(timer)
+    }
+    const segments=this.segmentsFor(store,m,spokenSource,lang,index)
     requireThat(Number.isInteger(index)&&index>=0&&index<segments.length,'Passage audio introuvable.')
     const chunk=segments[index]
     const wantKyutai=!requested||requested.startsWith('kyutai:')

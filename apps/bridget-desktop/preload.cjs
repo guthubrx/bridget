@@ -6,7 +6,7 @@ const methods = [
  'tree','project','editProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','agent','newThread','thread','list','editThread','draft','changeTarget','back',
  'send','receipt','inspect','intervene','context','openFiles','attach','preview','piece','folder','diff','terminal','input',
  'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','types','spawn','connect','questions',
- 'decision','confirm','models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','transform','speak','items','link','knowledge','searchKnowledge','suggest','source','iris',
+ 'decision','confirm','models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','pronunciations','pronounce','unpronounce','sayWord','transform','speak','items','link','knowledge','searchKnowledge','suggest','source','iris',
  'page','pageBounds','external','closeReady','copy','ready','version'
 ]
 const data=Object.fromEntries(methods.map(name=>[name,async(params={})=>{

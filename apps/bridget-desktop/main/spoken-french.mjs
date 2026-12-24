@@ -6,11 +6,6 @@ const TENS=['','','vingt','trente','quarante','cinquante','soixante','soixante',
 const MONTHS=['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre']
 const MEASURES={ms:'millisecondes',s:'secondes',min:'minutes',Go:'gigaoctets',Gio:'gigaoctets',Mo:'mégaoctets',Mio:'mégaoctets',Ko:'kilooctets',ko:'kilooctets',Kio:'kilooctets',To:'téraoctets',Tio:'téraoctets',km:'kilomètres',cm:'centimètres',mm:'millimètres',m:'mètres',kg:'kilos',GHz:'gigahertz',MHz:'mégahertz',Hz:'hertz',px:'pixels'}
 const ORDINALS={cinq:'cinquième',neuf:'neuvième'}
-// Ajustements phonétiques ciblés pour la voix française locale (Kyutai).
-const PRONUNCIATIONS=[
-  [/\bgemini\b/gi,'Gémini'],
-  [/\bneon\b/gi,'néon'],
-]
 
 function below100(n){
   if(n<20)return UNITS[n]
@@ -51,7 +46,7 @@ function ordinal(n,suffix){
   return words.slice(0,-last.length)+(ORDINALS[last]||(last==='un'?'unième':last.replace(/(e|s)$/,'')+'ième'))
 }
 
-export function spokenFrench(raw){
+export function spokenFrench(raw,pronounce=text=>text){
   let text=String(raw||'').replace(/[\u00a0\u202f\u2009]/g,' ').replace(/[’]/g,"'")
   // Lignes de séparation d'un tableau et traits.
   text=text.replace(/^[\s:,|_=*-]*-{2,}[\s:,|_=*-]*$/gm,'')
@@ -59,6 +54,8 @@ export function spokenFrench(raw){
   text=text.replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi,'')
   text=text.replace(/\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}\b/gi,'')
   text=text.replace(/\b([a-z]+)-\d{8}(?:-[\w-]*)?/gi,'$1')
+  // Avant les chiffres et la ponctuation : « Node.js » doit encore être entier.
+  text=pronounce(text)
   // Dates, puis heures.
   text=text.replace(/\b(\d{4})-(\d{2})-(\d{2})(?:T(?=\d)|\b)/g,(all,y,m,d)=>m>=1&&m<=12&&d>=1&&d<=31?date(+d,+m,+y)+' ':all)
   text=text.replace(/\b(\d{1,2})\/(\d{2})\/(\d{4})\b/g,(all,d,m,y)=>m>=1&&m<=12&&d>=1&&d<=31?date(+d,+m,+y):all)
@@ -84,7 +81,6 @@ export function spokenFrench(raw){
   text=text.replace(/\d+/g,all=>digits(all))
   text=text.replace(/ ?(?:→|->|=>|⇒) ?/g,', ').replace(/≥/g,' au moins ').replace(/≤/g,' au plus ').replace(/≈|~/g,' environ ').replace(/×/g,' fois ').replace(/&/g,' et ').replace(/ = /g,' égale ')
   text=text.replace(/[()[\]{}]/g,', ').replace(/[«»"“”`*#|<>\\^_]/g,' ').replace(/[\p{Extended_Pictographic}\ufe0f\u200d]/gu,'')
-  for(const [pattern,spoken] of PRONUNCIATIONS)text=text.replace(pattern,spoken)
   // Chaque ligne devient une phrase : sans point, les titres et les listes se collent.
   return text.split('\n').map(line=>{
     const clean=line.replace(/\s+/g,' ').replace(/ ([,.…])/g,'$1').replace(/(?:,\s*)+(?=[,.;:!?…])/g,'').replace(/(?:, ?){2,}/g,', ').replace(/^[\s,.;:-]+|[\s,;:-]+$/g,'').trim()

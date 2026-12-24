@@ -338,6 +338,10 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       }
       return saved
     },
+    pronunciations:()=>local.pronunciations.list(s),
+    pronounce:({word,spoken}={})=>local.pronunciations.save(s,{word,spoken}),
+    unpronounce:({word}={})=>local.pronunciations.remove(s,{word}),
+    sayWord:({spoken,voice}={})=>local.sayWord({spoken,voice},s.pref('prefs')||{}),
     transform:({id,kind})=>local.transform(s,id,kind),
     speak:({id,segment,source,voice})=>local.speak(s,id,{segment,source,voice}),
     items:({id,offset})=>links.items(id,offset),

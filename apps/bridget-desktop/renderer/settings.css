@@ -78,3 +78,17 @@
 @media(max-height:500px) and (max-width:760px){
   #desktop .sk-nav-title,#desktop .sk-search-wrap,#desktop .sk-head-desc{display:none}
 }
+.pronunciations{border-top:var(--line);padding-top:17px;gap:14px}
+.sayForm{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:10px 12px}
+.sayActions{grid-column:1/-1;flex-wrap:wrap}
+.sayRows{display:grid}
+.sayRow{display:grid;grid-template-columns:minmax(0,1fr) 150px auto;align-items:center;gap:12px;padding:5px 0;border-top:var(--line)}
+.sayRow:first-child{border-top:0}
+.sayText{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:12px;overflow-wrap:anywhere}
+.sayText strong{font-weight:560}
+.sayRow small{color:var(--muted);font-size:11.5px;text-align:right}
+@media(max-width:620px){
+  .sayForm,.sayText{grid-template-columns:minmax(0,1fr)}
+  .sayText{gap:2px}
+  .sayRow{grid-template-columns:minmax(0,1fr) 84px auto;gap:6px}
+}

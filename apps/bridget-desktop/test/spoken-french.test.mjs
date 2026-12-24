@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { numberWords, spokenFrench } from '../main/spoken-french.mjs'
+import { pronunciationRules } from '../main/pronunciation.mjs'
 
 test('les nombres suivent l’orthographe française',()=>{
   for(const [n,words] of Object.entries({0:'zéro',16:'seize',21:'vingt et un',70:'soixante-dix',71:'soixante et onze',80:'quatre-vingts',81:'quatre-vingt-un',91:'quatre-vingt-onze',99:'quatre-vingt-dix-neuf',100:'cent',200:'deux cents',201:'deux cent un',512:'cinq cent douze',1024:'mille vingt-quatre',2026:'deux mille vingt-six',80000:'quatre-vingt mille',200000:'deux cent mille',1000000:'un million',3500001:'trois millions cinq cent mille un'}))assert.equal(numberWords(n),words)
@@ -22,8 +23,9 @@ test('aucun chiffre ni symbole n’arrive à la voix',()=>{
     'Incident inc-20261223-e0a429dd clos':'Incident inc clos.',
   }
   for(const [raw,spoken] of Object.entries(cases)){
-    assert.equal(spokenFrench(raw),spoken)
-    assert.doesNotMatch(spokenFrench(raw),/[\d`%*|_#]/)
+    const read=spokenFrench(raw,pronunciationRules())
+    assert.equal(read,spoken)
+    assert.doesNotMatch(read,/[\d`%*|_#]/)
   }
 })
 

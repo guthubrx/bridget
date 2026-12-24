@@ -87,6 +87,8 @@ export class Store {
         created INTEGER NOT NULL,
         PRIMARY KEY(message, level, model_pref, body_hash)
       );
+      CREATE TABLE IF NOT EXISTS pronunciations(key TEXT PRIMARY KEY, word TEXT NOT NULL, spoken TEXT NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('manual','auto')), updated INTEGER NOT NULL);
       UPDATE jobs SET phase='failed',ended=unixepoch()*1000,details='{"error":"Réponse interrompue sur ce poste. Votre question reste dans le fil."}' WHERE kind='local' AND phase IN ('working','emitted');
       UPDATE jobs SET phase='unknown' WHERE phase='emitted';
       UPDATE jobs SET phase='refused', details='{"error":"Fermeture avant transmission. Le texte est récupérable."}' WHERE phase='prepared';
@@ -221,6 +223,16 @@ export class Store {
     this.run(`INSERT OR REPLACE INTO spoken_briefs(message,level,model_pref,body_hash,text,engine,model,duration_ms,created)
       VALUES(?,?,?,?,?,?,?,?,?)`,message,level,modelPref,bodyHash,text,engine,model,durationMs,Date.now())
   }
+  // Une proposition vide signifie « bien lu tel quel » : le mot n'est plus redemandé.
+  pronunciations(){return this.all('SELECT * FROM pronunciations ORDER BY word COLLATE NOCASE')}
+  savePronunciation(key,{word,spoken,source}){
+    this.run('INSERT OR REPLACE INTO pronunciations(key,word,spoken,source,updated) VALUES(?,?,?,?,?)',key,word,spoken,source,Date.now())
+    return this.one('SELECT word,spoken,source,updated FROM pronunciations WHERE key=?',key)
+  }
+  proposePronunciation(key,{word,spoken}){
+    return this.run("INSERT OR IGNORE INTO pronunciations(key,word,spoken,source,updated) VALUES(?,?,?,'auto',?)",key,word,spoken,Date.now()).changes>0
+  }
+  removePronunciation(key){return this.run('DELETE FROM pronunciations WHERE key=?',key).changes>0}
   project(root,common=root,name=basename(root)||root){
     const previous=this.one('SELECT * FROM projects WHERE root=?',root)
     if(previous) {

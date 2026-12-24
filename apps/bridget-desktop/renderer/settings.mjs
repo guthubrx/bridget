@@ -6,6 +6,7 @@ import { accountName,displayMachine,subscriptionSummary } from './subscriptions.
 import { stopVoice } from './conversation.mjs'
 import { browser,current,stations,remote } from './client.mjs'
 import { fit } from './layout.mjs'
+import { pronunciationList } from './pronunciation.mjs'
 
 const names={bridget:'Bridget',kairn:'Kairn',iris:'Iris'}
 const captions={bridget:'Agents, messages, abonnements et missions. La connexion présente le bureau sous sa propre identité.',
@@ -240,7 +241,8 @@ function generation(host){
     '<div class="voices">'+voiceField+'</div>'+
     '<label class="speed">Vitesse de lecture <input type="range" min="125" max="260" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
     ollamaBlock+
-    footer(isRemote?'Enregistrer':'Appliquer au bureau')+'</form>'
+    footer(isRemote?'Enregistrer':'Appliquer au bureau')+'</form><section class="stack pronunciations"></section>'
+  pronunciationList($('.pronunciations',host),()=>form.elements.voice.value)
   const form=$('form',host)
   const updateBriefState=()=>{
     const level=form.elements.briefLevel.value||'court'
@@ -497,7 +499,7 @@ function settings(id=''){
           '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form>'
       }:devices),
       section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
-    section('responses',remote()?'Lecture vocale':'Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse'],generation),
+    section('responses',remote()?'Lecture vocale':'Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation'],execution),
