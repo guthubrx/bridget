@@ -6786,6 +6786,12 @@ fn defer_idempotent_delivery(
     // au fournisseur est une projection de présentation ajoutée à la remise.
     message.from_display_name = provider_display_name(state, &message.from);
     message.thread_display_title = provider_thread_display_title(state, &message);
+    // Projection de remise seulement : les octets durables et leur canon gardent
+    // l'enveloppe d'origine, comme pour le nom affiché et la promotion.
+    if message.origin.is_none() && sent_by_desktop_operator(state, &message) {
+        message.origin = Some(bridget_core::MessageOrigin::Human);
+        message.from_display_name = Some("l’utilisateur".to_string());
+    }
     // Même autorité que Deliver classique : relire à la poussée. Les octets
     // persistés (souvent sans deadline pour reply=false) ne doivent pas
     // condamner le tour au notify figé du fleet (600 s mesuré sur relec6).
@@ -12592,6 +12598,34 @@ fn artifact_read_response(
 
 // T015–T025 : mêmes faits sur les cinq puits ; aucun from/origin client ne prouve un droit.
 // O(log p+log routes), identité primaire ou auxiliaire attestée149 réutilisée.
+/// Présence de Bridget Desktop, où seule une personne écrit. O(log p).
+/// Le type vient de la route vivante, jamais du message : un agent géré, un
+/// enfant de mission ou une présence d'un autre type n'obtient rien ici.
+/// Même borne que l'ADR 027 : un processus hostile du même compte reste hors
+/// de portée de cette attestation.
+fn desktop_operator(st: &DaemonState, agent: &str, instance: &str) -> bool {
+    st.presences.get(instance).is_some_and(|p| {
+        p.name == agent
+            && p.transport == "operator"
+            && p.agent_type == "operator"
+            && p.mode == Some(bridget_transport::protocol::PresenceMode::Cli)
+            && bridget_core::host_is_attested(&p.host)
+    }) && !st.managed_by_instance.contains_key(instance)
+        && matches!(st.delegation_store.for_child(agent), Ok(None))
+}
+
+/// Expéditeur attesté comme Bridget Desktop au moment de la remise.
+fn sent_by_desktop_operator(st: &DaemonState, message: &bridget_core::BridgetMessage) -> bool {
+    message.delegated_origin.is_none()
+        && st
+            .router
+            .get_agent(&message.from)
+            .and_then(|route| live_connection_identity(st, &route.connection_id))
+            .is_some_and(|(agent, instance)| {
+                agent == message.from && desktop_operator(st, &agent, &instance)
+            })
+}
+
 fn guidance_source(
     st: &DaemonState,
     conn: Option<&str>,
@@ -12621,6 +12655,11 @@ fn guidance_source(
         actor
     } else if ui {
         GuidanceActor::BareClient
+    } else if identity
+        .as_ref()
+        .is_some_and(|(agent, instance)| desktop_operator(st, agent, instance))
+    {
+        GuidanceActor::AttachedHuman
     } else if let Some((agent, _)) = &identity {
         GuidanceActor::Agent { id: agent.clone() }
     } else {

@@ -49,6 +49,14 @@ pub fn wrap_envelope(msg: &BridgetMessage) -> String {
             body = msg.body,
         );
     }
+    if msg.reply && is_human_instruction(msg) {
+        // L'utilisateur écrit depuis Bridget Desktop : sa réponse passe par Bridget.
+        return format!(
+            "💬 Message de l’utilisateur (reply=yes, id={id})\n<{delim}>\n{body}\n</{delim}>\n\n⚠ L’utilisateur a écrit ce message lui-même et lit ta réponse dans Bridget. Réponds-lui avec: bridget reply \"ta réponse\"",
+            id = msg.id,
+            body = msg.body,
+        );
+    }
     if msg.reply {
         // reply=yes : l'expéditeur attend une réponse.
         // On rend l'instruction impossible à ignorer.
@@ -177,6 +185,19 @@ mod tests {
         message.from = "agent177".into();
         message.origin = None;
         assert!(wrap_envelope(&message).contains(NO_REPLY_NOTICE));
+    }
+
+    #[test]
+    fn une_demande_de_l_utilisateur_garde_son_canal_de_reponse() {
+        let mut message = BridgetMessage::new("operateur", "agent", "Où en es-tu ?");
+        message.reply = true;
+        assert!(wrap_envelope(&message).contains("💬 operateur → agent (reply=yes"));
+        message.origin = Some(crate::MessageOrigin::Human);
+        let rendered = wrap_envelope(&message);
+        assert!(rendered.starts_with("💬 Message de l’utilisateur (reply=yes"));
+        assert!(rendered.contains("Où en es-tu ?"));
+        assert!(rendered.contains("bridget reply"));
+        assert!(!rendered.contains("operateur"));
     }
 
     #[test]

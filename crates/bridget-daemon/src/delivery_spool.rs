@@ -74,6 +74,14 @@ pub(crate) fn reconcile_delivery_replay(
     old.deadline_at = new.deadline_at;
     old.from_display_name = new.from_display_name.clone();
     old.thread_display_title = new.thread_display_title.clone();
+    // L'attestation de l'utilisateur est relue à chaque remise : Bridget Desktop
+    // peut avoir redémarré entre deux tentatives. Toute autre origine reste figée.
+    let user = |origin: &Option<bridget_core::MessageOrigin>| {
+        matches!(origin, None | Some(bridget_core::MessageOrigin::Human))
+    };
+    if user(&old.origin) && user(&new.origin) {
+        old.origin = new.origin;
+    }
     *old_mid = *new_mid;
     if serde_json::to_vec(&comparable).map_err(|e| e.to_string())?
         != serde_json::to_vec(incoming).map_err(|e| e.to_string())?
@@ -303,6 +311,17 @@ mod tests {
             message.thread_display_title = Some("Titre".into());
         }
         spool.defer(&replay).unwrap();
+        // L'attestation de l'utilisateur peut apparaître ou manquer, pas une autre origine.
+        for (origin, accepted) in [
+            (bridget_core::MessageOrigin::Human, true),
+            (bridget_core::MessageOrigin::System, false),
+        ] {
+            let mut attested = replay.clone();
+            if let DaemonToWrapper::DeliverIdempotent { message, .. } = &mut attested {
+                message.origin = Some(origin);
+            }
+            assert_eq!(spool.defer(&attested).is_ok(), accepted);
+        }
         if let DaemonToWrapper::DeliverIdempotent { message, .. } = &mut replay {
             message.body = "autre contenu".into();
         }
