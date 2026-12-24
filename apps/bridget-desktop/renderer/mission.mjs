@@ -1,3 +1,4 @@
+import { atBottom } from './feed.mjs'
 import { $,all,state as s,esc,button,row,note,stamp,dialog,register,go,closeDialog,enabled } from './ui.mjs'
 import { stations,browser } from './client.mjs'
 import { totals } from './stats.mjs'
@@ -96,6 +97,7 @@ export function workLink(j){
 // reçu partagé entre la demande et le résultat se place près du résultat.
 export function markWork(){
   const f=s.f,d=s.report,host=$('.feed')
+  const end=atBottom(host)
   for(const el of all('.workMark',host))el.remove()
   if(!f||!d?.byThread.has(f.id))return
   const pending=new Map(),placed=new Set()
@@ -108,7 +110,6 @@ export function markWork(){
       pending.get(msg.id).push(m)
     }
   }
-  const end=host.scrollTop+host.clientHeight>=host.scrollHeight-60
   for(const [id,items] of pending){
     const block=$('[data-message="'+id+'"]',host)
     if(!block)continue

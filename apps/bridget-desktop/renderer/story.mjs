@@ -28,9 +28,12 @@ export const imageStrip=images=>images?.length?'<div class="msgThumbs storyThumb
   '" data-tip="Agrandir '+esc(f.name)+'" aria-label="Agrandir '+esc(f.name)+'"><span class="thumbFallback">'+icon('Image',18)+'</span></div>').join('')+'</div>':''
 
 // detail(block) fournit un contenu déjà reçu. Sinon il est lu à l'ouverture.
-export function storyHtml(blocks,{key,live=false,openStates,detail,fullProse=prose}){
+export function storyHtml(blocks,options){
+  return '<div class="story">'+storyParts(blocks,options).map(([,html])=>html).join('')+'</div>'
+}
+export function storyParts(blocks,{key,live=false,openStates,detail,fullProse=prose}){
   const lastWork=live&&blocks.at(-1)?.type==='work'?blocks.at(-1):null
-  return '<div class="story">'+blocks.map(b=>{
+  const render=b=>{
     const id=key+'-'+b.id
     const enter=live?fresh(id):''
     if(b.type==='say')return '<div class="storySay responseText gk-prose'+enter+'" data-gk-prose="true"'+(b.time?' data-tip="'+esc(time(b.time,true))+'"':'')+'>'+fullProse(withoutRelay(b.text))+'</div>'
@@ -41,7 +44,11 @@ export function storyHtml(blocks,{key,live=false,openStates,detail,fullProse=pro
       '<summary data-tip="Voir le détail des opérations. Rien ne sera relancé.">'+icon(icons[main],15)+'<span>'+esc(workTitle(b.counts,b.images?.length))+'</span>'+
       (b.failed?'<em>'+b.failed+(b.failed>1?' échecs':' échec')+'</em>':'')+icon('ChevronRight',13)+'</summary><div class="storyDetail">'+(detail?detail(b):'')+'</div></details>'+
       (running&&b.last?.label&&b.last.running?'<div class="storyNow"><i></i><span>'+esc(b.last.label)+'</span></div>':'')+imageStrip(b.images)+'</div>'
-  }).join('')+(live&&!(lastWork?.last?.running&&lastWork.last.label)?'<div class="storyNow isThinking"><i></i><span>Réflexion en cours</span></div>':'')+'</div>'
+  }
+  const parts=blocks.map(b=>[b.id,render(b)])
+  if(live&&!(lastWork?.last?.running&&lastWork.last.label))
+    parts.push(['thinking','<div class="storyNow isThinking"><i></i><span>Réflexion en cours</span></div>'])
+  return parts
 }
 export async function loadStory(host,id,turn,{key,openStates,wire,before=null}){
   if(before==null)host.innerHTML=waiting('Lecture du travail')

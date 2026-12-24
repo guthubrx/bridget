@@ -1,3 +1,5 @@
+import { limitedUntil } from './client.mjs'
+import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
   done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
 import { otherMessage,priorActivity,sourceNotice,wiredSteps,ensureVisibleInFeed } from './history.mjs'
@@ -76,38 +78,72 @@ const pendingText={
 }
 const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload.name||''
 
+const pendingImages=new Map()
 export async function loadImageSrc(projectId,fileId){
   const key=projectId+':'+fileId
   if(imageCache.has(key))return imageCache.get(key)
+  if(pendingImages.has(key))return pendingImages.get(key)
   const pending=api.piece({id:projectId,file:fileId}).then(res=>{
-    const src=res?.src||null
+    if(!res?.src)return null
     if(imageCache.size>=60)imageCache.delete(imageCache.keys().next().value)
-    imageCache.set(key,src)
-    return src
-  }).catch(()=>{imageCache.delete(key);return null})
-  imageCache.set(key,pending)
+    imageCache.set(key,res.src)
+    return res.src
+  }).catch(()=>null).finally(()=>pendingImages.delete(key))
+  pendingImages.set(key,pending)
   return pending
 }
 
 export const openImageLightbox=(projectId,file,name='Image')=>
   openLightbox({file,name,load:id=>loadImageSrc(projectId,id)})
 
-export function hydrateImageThumbs(root,projectId=s.f?.project){
-  if(!root||!projectId)return
-  for(const el of all('[data-img-file]',root)){
-    const fileId=el.dataset.imgFile
-    if(!fileId||el.dataset.loaded)continue
+// Ne demander que les images proches de la lecture. Le chargement différé
+// de la balise img seule arrive trop tard, après le transfert de la pièce.
+const watching=new Map(),visible=new Set()
+let loading=0
+const observer=new IntersectionObserver(entries=>{
+  for(const {target:el,isIntersecting} of entries){
+    if(isIntersecting&&watching.has(el))visible.add(el)
+    else visible.delete(el)
+  }
+  loadVisible()
+},{rootMargin:'320px'})
+function forget(el){
+  observer.unobserve(el)
+  watching.delete(el)
+  visible.delete(el)
+}
+function loadVisible(){
+  for(const el of visible){
+    if(loading>=3||s.offline||limitedUntil>Date.now())return
+    const project=watching.get(el)
+    forget(el)
+    if(!el.isConnected)continue
     el.dataset.loaded='1'
-    loadImageSrc(projectId,fileId).then(src=>{
-      if(!src||!el.isConnected)return
+    loading++
+    loadImageSrc(project,el.dataset.imgFile).then(src=>{
+      if(!src){
+        delete el.dataset.loaded
+        el.retryAt=Math.max(Date.now()+15000,limitedUntil)
+        return
+      }
+      if(!el.isConnected)return
       const img=document.createElement('img')
       img.src=src
       img.alt=el.dataset.imgName||'Image'
-      img.loading='lazy'
       el.querySelector('.thumbFallback')?.remove()
       el.prepend(img)
-    })
+    }).finally(()=>{loading--;loadVisible()})
   }
+}
+export function hydrateImageThumbs(root,projectId=s.f?.project){
+  if(!root||!projectId)return
+  for(const el of watching.keys())if(!el.isConnected)forget(el)
+  for(const el of all('[data-img-file]',root)){
+    if(!el.dataset.imgFile||el.dataset.loaded||watching.has(el)||el.retryAt>Date.now())continue
+    watching.set(el,projectId)
+    observer.observe(el)
+  }
+  loadVisible()
 }
 
 function disclosure(key,summary,body,cls='',tip=''){
@@ -307,19 +343,29 @@ function outgoing(f){
   if(f.messages.some(m=>m.job===key)||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
   return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'</div>'
 }
-const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
 export function renderConversation({end=false,earlier=false}={}){
   const host=$('.feed'),f=s.f
   if(!f)return
-  const near=follow(host),previous=host.scrollTop,old=host.scrollHeight
+  const near=atBottom(host),previous=host.scrollTop,old=host.scrollHeight
+  // Si les premières étapes quittent la fenêtre d'historique, suivre le
+  // passage lu même quand sa position dans le document change.
+  const top=host.getBoundingClientRect().top
+  const anchor=!near&&!end&&!earlier&&all('.story > *,[data-message] > .answer > .responseText,.mine',host)
+    .find(el=>el.getBoundingClientRect().bottom>top)
+  const offset=anchor&&anchor.getBoundingClientRect().top
   const a=target()
   echo=echoes(f)
   const leaving=outgoing(f)
-  host.innerHTML=f.messages.length||leaving?'<div class="transcript">'+
-    (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')+
-    echo.order.map(m=>display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')).join('')+
-    leaving+(f.asleep&&!leaving&&!f.hasNewer?'<p class="asleep" role="status">'+icon('Moon',14)+'<span>En sommeil. Écrivez-lui pour le réveiller, il se souvient de cette conversation.</span></p>':'')+
-    (f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')+'</div>':
+  if(f.messages.length||leaving){
+    for(const mark of all('.transcript > .workMark',host))mark.remove()
+    updateFeed(host,f.id,[
+      ['older',(f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')],
+      ...echo.order.map(m=>[m.id,display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')]),
+      ['sending',leaving],
+      ['sleep',(f.asleep&&!leaving&&!f.hasNewer?'<p class="asleep" role="status">'+icon('Moon',14)+'<span>En sommeil. Écrivez-lui pour le réveiller, il se souvient de cette conversation.</span></p>':'')],
+      ['newer',(f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')]
+    ])
+  }else host.innerHTML=
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
@@ -330,18 +376,26 @@ export function renderConversation({end=false,earlier=false}={}){
   mountMinimap($('.chat'),host)
   keepOpen(host)
   if(player)wirePlayer()
-  host.scrollTop=earlier?host.scrollHeight-old+previous:end||near?host.scrollHeight:previous
+  if(earlier)host.scrollTop=host.scrollHeight-old+previous
+  else if(end||near)host.scrollTop=host.scrollHeight
+  else if(anchor?.isConnected)host.scrollTop+=anchor.getBoundingClientRect().top-offset
+  else host.scrollTop=previous
   maybePrepareBrief()
   refreshAside().catch(()=>{})
 }
+const wiredDetails=new WeakSet()
 function keepOpen(host){
-  for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
-    if(!d.isConnected)return
-    if(d.open){
-      openStates.add(d.dataset.collapse)
-      ensureVisibleInFeed(d)
-    }else openStates.delete(d.dataset.collapse)
-  })
+  for(const d of all('details[data-collapse]',host)){
+    if(wiredDetails.has(d))continue
+    wiredDetails.add(d)
+    d.addEventListener('toggle',()=>{
+      if(!d.isConnected)return
+      if(d.open){
+        openStates.add(d.dataset.collapse)
+        ensureVisibleInFeed(d)
+      }else openStates.delete(d.dataset.collapse)
+    })
+  }
 }
 function wireInteractiveProse(host,projectId){
   if(host._proseWired)return
@@ -386,7 +440,7 @@ export function chunk(e){
     streamTimers.delete(e.key)
     const host=$('.feed')
     if(!host)return
-    const near=follow(host)
+    const near=atBottom(host)
     const node=all('[data-job]',host).find(el=>el.dataset.job===e.key)
     const targetNode=node&&$('.partial',node)
     if(targetNode){
@@ -804,7 +858,7 @@ export function startConversation(){
   register({
     showSending(message){
       sending=message
-      renderConversation({end:true})
+      renderConversation()
     },
     hideSending(){sending=null;renderConversation()},
     showPassage(id,focus){

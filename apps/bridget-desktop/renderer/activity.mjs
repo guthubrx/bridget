@@ -1,6 +1,6 @@
 import { $,state as s,api,agent,project,enabled,defaults,esc,avatar,icon,button,select,note,stamp,statusNames,
   empty,errorHtml,waiting,formDialog,go,register } from './ui.mjs'
-import { stations } from './client.mjs'
+import { stations,current } from './client.mjs'
 import { provider,modelLabel,rememberQuota } from './picker.mjs'
 import { accountName } from './subscriptions.mjs'
 import { missionStatus } from './mission.mjs'

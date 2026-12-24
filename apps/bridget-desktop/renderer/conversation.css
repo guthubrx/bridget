@@ -242,8 +242,8 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .storyNow>i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--accent);animation:storyPulse 1.4s ease-in-out infinite}
 .storyNow:not(.isThinking)>span{font-family:var(--mono);font-size:12px}
 .storyThumbs{margin:8px 0 2px;gap:9px}
-.storyThumbs .msgThumb{width:auto;min-width:92px;height:168px;max-width:min(100%,320px)}
-.storyThumbs .msgThumb img{width:auto;height:100%;max-width:100%;object-fit:cover;object-position:top left}
+.storyThumbs .msgThumb{width:min(100%,320px);height:168px;grid-template:100% / 100%}
+.storyThumbs .msgThumb img{object-fit:contain}
 @container(max-width:550px){.storyThumbs .msgThumb{height:124px;min-width:60px;max-width:calc(50% - 5px)}}
 .fresh{animation:storyIn .28s ease-out}
 .activityBody>.story{color:var(--text)}

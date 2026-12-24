@@ -1,5 +1,5 @@
 import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog } from './ui.mjs'
-import { initialize,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker } from './client.mjs'
+import { initialize,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
 import { mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
@@ -185,13 +185,18 @@ function connect(p){
 const readReceipts=createReceiptReader()
 function poll(){
   if(s.stopping)return
+  if(limitedUntil>Date.now()){
+    setTimeout(poll,limitedUntil-Date.now())
+    return
+  }
   refreshChildren()
   if(stations){
     if(!document.hidden&&!s.sending)api.changes().then(v=>{
       if(s.noTree){location.reload();return}
-      if(v.revision!==s.revision||s.offline)changed({type:'remote-change'})
+      if(v.revision!==s.revision||s.offline||limitedUntil>lastContact)changed({type:'remote-change'})
       else lastContact=Date.now()
-    }).catch(()=>{
+    }).catch(error=>{
+      if(error.status===429)return fail(error)
       if(s.offline)return
       availability(lastContact)
       controls()

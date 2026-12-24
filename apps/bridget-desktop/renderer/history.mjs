@@ -1,7 +1,8 @@
+import { updateRows } from './feed.mjs'
 import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,closeDialog,note,stamp,
   duration,errorHtml,empty,waiting,fail } from './ui.mjs'
 import { stations } from './client.mjs'
-import { loadStory,storyGroups,storyHtml } from './story.mjs'
+import { loadStory,storyGroups,storyParts } from './story.mjs'
 import { readEnvelope } from './envelope.mjs'
 import { prose } from './prose.mjs'
 
@@ -191,15 +192,15 @@ function findMessages(){
 
 export function priorActivity(m,openStates){
   if(!m.meta.steps&&!activeStatus.has(m.meta.status))return ''
-  const {started,ended,status,story=[]}=m.meta
+  const {started,ended,status}=m.meta
   const key='journal-'+m.id
   const openAttr=openStates?.has(key)?' open':''
   const hint='Déplier les messages d’avancement et les opérations publiées. Les heures proviennent de l’historique conservé. Aucune commande ne sera relancée.'
   if(activeStatus.has(status)&&!ended){
     const running=status==='running'
-    const elapsed=running&&started?'Travail en cours · '+duration(Math.max(0,Date.now()-started)):overview[status]||'Travail en cours'
+    const elapsed=overview[status]||'Travail en cours'
     const clock=running&&started?' data-since="'+Number(started)+'" data-since-prefix="Travail en cours · "':''
-    return '<div class="liveActivity" data-live-story="'+m.id+'">'+storyHtml(story,{key:'t'+m.id,live:running,openStates})+
+    return '<div class="liveActivity" data-live-story="'+m.id+'"><div class="story"></div>'+
       '<div class="liveHead"><span'+clock+'>'+esc(elapsed)+'</span><i></i><time>'+esc(stamp(started))+'</time></div></div>'
   }
   const text=ended&&started&&ended>=started?'Travail effectué en '+duration(ended-started):
@@ -263,8 +264,11 @@ async function loadSteps(box,id,turn,offset=0,range={}){
   }catch(error){host.innerHTML=errorHtml(error)}
 }
 const timeLabel=ts=>ts?new Date(ts).toLocaleTimeString('fr-FR'):''
+const wiredGroups=new WeakSet()
 function wireGroups(host,id,turn){
   for(const box of storyGroups(host)){
+    if(wiredGroups.has(box))continue
+    wiredGroups.add(box)
     const load=()=>{if(!$('.storyDetail',box).childElementCount)loadSteps(box,id,turn,0,{first:Number(box.dataset.from),last:Number(box.dataset.to)})}
     box.addEventListener('toggle',()=>{if(box.open)load()})
     if(box.open)load()
@@ -273,7 +277,11 @@ function wireGroups(host,id,turn){
 export function wiredSteps(host,f,{openStates,afterStory}={}){
   for(const live of all('[data-live-story]',host)){
     const m=f.messages.find(v=>v.id===Number(live.dataset.liveStory))
-    if(m?.meta?.turn)wireGroups(live,f.id,m.meta.turn)
+    if(!m)continue
+    updateRows($('.story',live),storyParts(m.meta.story||[],{key:'t'+m.id,live:m.meta.status==='running',openStates}))
+    const timer=$('[data-since]',live)
+    if(timer)timer.textContent=timer.dataset.sincePrefix+duration(Math.max(0,Date.now()-Number(timer.dataset.since)))
+    if(m.meta.turn)wireGroups(live,f.id,m.meta.turn)
   }
   for(const box of all('[data-journal],[data-record]',host)){
     const row=f.messages.find(m=>m.id===Number(box.dataset.journal))

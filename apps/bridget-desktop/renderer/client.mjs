@@ -54,12 +54,17 @@ const safeURL=address=>{
   return u.href
 }
 const denied=()=>{throw Error('Cette action se fait dans l’application Bridget Desktop de ce poste.')}
+export let limitedUntil=0
 async function post(path,body,headers,reading=false){
   const interrupted=()=>{throw Error(reading?
     'Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.':
     'Réponse interrompue. Vérifiez le résultat dans le Bureau avant de répéter cette action.')}
   const res=await fetch('./'+path,{method:'POST',credentials:'same-origin',redirect:'error',headers:{...headers,Accept:'application/json'},body,cache:'no-store'})
     .catch(interrupted)
+  if(res.status===429){
+    limitedUntil=Date.now()+60000
+    throw Object.assign(Error('Trop de demandes depuis ce navigateur. La lecture reprendra automatiquement dans une minute. Vérifiez le résultat avant de répéter une action.'),{status:429})
+  }
   if(res.status===401){
     // Une navigation ferme aussi les lectures, délais et composants de la session.
     // Ne pas retirer les nœuds pendant que ses autres réponses sont encore en vol.

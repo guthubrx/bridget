@@ -148,6 +148,7 @@ try{
   await page.click('[data-act=returnToWork]')
   await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
   await page.waitForSelector('#msg')
+  await checkReading(page)
   await page.locator('.as-brand-logo img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())
   if(process.platform==='darwin'){
     await page.locator('[data-act=listen]').first().click()
@@ -275,8 +276,10 @@ try{
   })
   await panel('kairn')
   await page.getByText('Profil en travers coté',{exact:true}).first().waitFor()
-  assert.equal(await page.locator('#right .adjustShare,#right [data-act=unlink],#right [data-id=choose]').count(),0)
-  assert.match(await page.innerText('#right'),/Mac de l’atelier/)
+  assert.equal(await page.innerText('#right .adjustShare'),'Partage')
+  assert.equal(await page.innerText('#right [data-act=unlink]'),'Dissocier')
+  assert.equal(await page.innerText('#right [data-act=kairnMode][data-id=choose]'),'Changer de tâche')
+  assert.match(await page.innerText('#right'),/D3D-07/)
   await capture('web-10-kairn')
   await page.locator('.proofPair button').filter({hasText:'Après'}).first().click()
   await page.waitForFunction(()=>document.querySelector('.proofImage img')?.naturalWidth>0)
@@ -295,9 +298,8 @@ try{
   await panel('directory')
   const contact=page.locator('.roster .hit').filter({hasText:'Alignement des façades'})
   await contact.waitFor()
-  assert.equal(await contact.evaluate(el=>el.tagName),'DIV')
-  assert.match(await contact.getAttribute('data-tip'),/Mac de l’atelier/)
-  assert.equal(await page.locator('.roster .connectProfile').count(),0)
+  assert.equal(await contact.evaluate(el=>el.matches('button.connectProfile')),true)
+  assert.match(await contact.getAttribute('data-tip'),/Ajouter ce profil.*Aucun nouveau lancement/)
   const [entry]=await call('directory',{id:p.id,all:true})
   const linked=await call('agent',{project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,lifetime:'temporary'}})
   const other=await call('newThread',{agent:linked.id,title:'Fil déjà rattaché'})
@@ -328,7 +330,9 @@ try{
   const fullChoice=await page.innerText('.route')
   await page.setViewportSize({width:390,height:844})
   assert.ok(await page.locator('.route').evaluate(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.left>=0&&r.right<=innerWidth}),'Le modèle reste visible sur téléphone.')
-  assert.equal(await page.locator('[data-act=cancelWork]').count(),0)
+  // Seules les deux missions encore ouvertes peuvent être arrêtées.
+  assert.equal(await page.locator('.feed [data-act=cancelWork]').count(),2)
+  assert.equal(await page.locator('.feed article[data-message] [data-act=cancelWork]').count(),0)
   await capture('web-02-mobile')
   await page.click('#mobileMenuBtn')
   await page.waitForSelector('.as-sidebar.is-mobile-open')
@@ -401,21 +405,28 @@ try{
   assert.ok(await page.locator('.sk-nav-list').evaluate(el=>el.scrollWidth===el.clientWidth))
   const source=attachSample(owner,readings.tracked.created*1000-62000)
   cleanup.push(()=>source.db.close())
+  // Les lectures du répertoire et des missions utilisent le dossier importé.
+  for(const [id,name] of [['one','atelier'],['two','plans']]){
+    const folder=join(dir,'source-fictive',name)
+    mkdirSync(folder)
+    source.db.prepare('UPDATE projection_projects SET workspace_root=? WHERE project_id=?').run(folder,id)
+  }
   try{
     await page.locator('.sk-nav').getByText('Synchronisation',{exact:true}).click()
     await page.getByText('Synchronisation désactivée',{exact:true}).waitFor()
     await owner.call('syncControl',{action:'start'})
     await page.getByText('2 fils dans 2 projets',{exact:true}).waitFor()
-    assert.equal(await page.locator('[data-sync]').count(),0)
+    assert.equal(await page.innerText('[data-sync=pause]'),'Mettre en pause')
+    assert.equal(await page.innerText('[data-sync=refresh]'),'Actualiser')
     assert.ok(await page.locator('.sk-body').evaluate(el=>el.scrollWidth===el.clientWidth))
     await capture('web-12-suivi')
   }finally{await owner.call('syncControl',{action:'pause'})}
-  await page.locator('.sk-nav').getByText('Cet appareil',{exact:true}).click()
+  await page.locator('.sk-nav').getByText('Appareils',{exact:true}).click()
   await page.waitForSelector('form[action="./logout"]')
   await capture('web-09-deconnexion')
   await page.setViewportSize({width:1420,height:900})
   assert.equal(await page.innerText('.route'),fullChoice)
-  await page.locator('.sk-nav').getByText('Cet appareil',{exact:true}).click()
+  await page.locator('.sk-nav').getByText('Appareils',{exact:true}).click()
   disconnecting=true
   await page.getByText('Déconnecter ce navigateur',{exact:true}).click()
   await page.waitForSelector('[name=code]')
@@ -458,4 +469,49 @@ try{
   await owner.close()
   await daemon.closeChildren()
   for(const end of cleanup)await end()
+}
+
+// Simuler des arrivées dans la vue, sans écrire dans l'historique du poste.
+async function checkReading(page){
+  const checks=await page.evaluate(async()=>{
+    const {state}=await import('./ui.mjs')
+    const {renderConversation}=await import('./conversation.mjs')
+    const feed=document.querySelector('.feed'),original=state.f
+    const messages=[]
+    const append=()=>messages.push({id:90000+messages.length,role:'assistant',
+      body:'Vérification du dossier '+messages.length,time:Date.now(),meta:{partial:true},files:[]})
+    try{
+      state.f={...original,messages}
+      for(let i=0;i<30;i++)append()
+      renderConversation({end:true})
+      const positions=[0,1,8,380,0].map(up=>{
+        feed.scrollTop=feed.scrollHeight-feed.clientHeight-up
+        const y=feed.scrollTop
+        const passage=feed.querySelector('article .responseText')
+        const selection=getSelection()
+        selection.selectAllChildren(passage)
+        append()
+        renderConversation()
+        const gap=feed.scrollHeight-feed.clientHeight-feed.scrollTop
+        return passage.isConnected&&selection.toString().includes('Vérification')&&
+          (up?feed.scrollTop===y:gap<1)
+      })
+      const block={type:'work',id:1,from:1,to:2,counts:{image:1},images:[{id:'essai',name:'Aperçu'}]}
+      messages.at(-1).meta={partial:true,status:'running',turn:'essai',story:[block],started:Date.now()}
+      renderConversation({end:true})
+      const thumb=feed.querySelector('.storyThumbs .msgThumb')
+      const img=document.createElement('img')
+      thumb.replaceChildren(img)
+      thumb.dataset.loaded='1'
+      const height=feed.scrollHeight
+      block.counts.read=1
+      renderConversation()
+      return [...positions,img.isConnected&&feed.scrollHeight===height]
+    }finally{
+      getSelection().removeAllRanges()
+      state.f=original
+      renderConversation({end:true})
+    }
+  })
+  assert.deepEqual(checks,[true,true,true,true,true,true])
 }

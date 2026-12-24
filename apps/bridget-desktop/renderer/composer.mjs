@@ -346,7 +346,7 @@ async function send(){
       }
     }catch(error){await giveBack();throw error}
     if(s.f?.id===f.id){
-      await go('reload',{resetDraft:true,end:true})
+      await go('reload',{resetDraft:true,end:Boolean(f.hasNewer)})
     }
   }finally{
     s.sending=false
