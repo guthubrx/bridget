@@ -1275,15 +1275,7 @@ impl WorkerStore {
         let mut canon = (prepared.request.clone(), prepared.prepared.clone());
         // La reprise n'autorise qu'un Start sur le jeton en mémoire.
         // Le reçu conserve exactement le schéma historique.
-        if canon.0.resume.take().is_some()
-            && let Some(view) = canon
-                .1
-                .workspace
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-        {
-            view.remove("salvage");
-        }
+        canon.0.resume = None;
         if receipt.phase != WorkerCommandPhase::Reserved
             || receipt.placement != prepared.prepared.placement
             || prepared.command.command_id != identity.command_id
@@ -4772,7 +4764,7 @@ impl WorkerStore {
             {
                 return Err(WorkerStoreError::Conflict);
             }
-            let mut record = receipt.record.ok_or(WorkerStoreError::Workspace(
+            let record = receipt.record.ok_or(WorkerStoreError::Workspace(
                 WorkerRefusal::WorkspacePrepareIncomplete,
             ))?;
             crate::workspace_failure::stage(
@@ -4780,9 +4772,6 @@ impl WorkerStore {
                 crate::workspace_git::report(&record),
             )
             .map_err(workspace_failure)?;
-            if let Some(retained) = retained {
-                record.salvage = retained.salvage;
-            }
             return Ok(record);
         }
         let Some(bridget_transport::protocol::WorkspaceRequest::Worktree { base_ref, branch }) =
@@ -4809,11 +4798,7 @@ impl WorkerStore {
             }
             self.admit(MAX_METADATA_BYTES as u64, 1)?;
             private_dir(&self.root.join("workspaces"))?;
-            // Le reçu privé d'espace de travail reste lisible par l'ancien
-            // worker. La preuve Git permet de retrouver la référence.
-            let mut strict = record.clone();
-            strict.salvage = None;
-            receipt.record = Some(strict);
+            receipt.record = Some(record.clone());
             self.persist(&path, &receipt)?;
             return Ok(record);
         }
@@ -6070,6 +6055,7 @@ struct WorkerRuntime {
     prepared: BTreeMap<String, PreparedRuntime>,
     held: BTreeMap<String, HeldRuntime>,
     running: BTreeMap<String, RunningManagedChild>,
+    released_sources: BTreeMap<String, String>,
     abandoned: BTreeMap<String, std::process::Child>,
     view_sources: BTreeMap<String, ViewSourceProcess>,
     view_reports: BTreeMap<String, ViewReportRead>,
@@ -8586,6 +8572,7 @@ impl WorkerRuntime {
             prepared: BTreeMap::new(),
             held: BTreeMap::new(),
             running: BTreeMap::new(),
+            released_sources: BTreeMap::new(),
             abandoned: BTreeMap::new(),
             view_sources: BTreeMap::new(),
             view_reports: BTreeMap::new(),
@@ -8887,7 +8874,10 @@ impl WorkerRuntime {
             .values()
             .chain(self.held.values().map(|h| &h.prepared))
             .filter_map(|p| p.request.resume.as_ref().map(|s| s.child_id.as_str()));
-        let live = running.chain(sources).collect();
+        let live = running
+            .chain(sources)
+            .chain(self.released_sources.values().map(String::as_str))
+            .collect();
         crate::native_session::collect(&self.config.state_root.join("sessions"), now, &live);
         Ok(())
     }
@@ -9089,6 +9079,7 @@ impl WorkerRuntime {
                 prepared_at: worker_now(),
             });
         }
+        let mut salvage = None;
         let mut worktree_base = None;
         let mut workspace = None;
         if matches!(
@@ -9107,6 +9098,8 @@ impl WorkerRuntime {
                 .map_err(refuse)?;
             if request.resume.is_none() {
                 worktree_base = Some(record.base_commit.clone());
+            } else {
+                salvage = crate::workspace_git::salvage(&record).map_err(resume_workspace_error)?;
             }
             workspace = Some(serde_json::to_value(&record).map_err(unavailable)?);
             cwd = self.remap_prepared_worktree(&mut mapping, &cwd, &record)?;
@@ -9134,7 +9127,7 @@ impl WorkerRuntime {
         if Instant::now() >= expires {
             return Err(WorkerRefusal::PrepareExpired);
         }
-        let prepared = WorkerPrepared {
+        let mut prepared = WorkerPrepared {
             workspace,
             placement: RemotePlacement {
                 machine_id: self.identity.machine_id.clone(),
@@ -9167,6 +9160,10 @@ impl WorkerRuntime {
                 expires,
             },
         );
+        // Seule la réponse au maître porte l’avis, hors des reçus stricts.
+        if let (Some(view), Some(saved)) = (&mut prepared.workspace, salvage) {
+            view["salvage"] = serde_json::json!(saved);
+        }
         Ok(prepared)
     }
 
@@ -10027,6 +10024,10 @@ impl WorkerRuntime {
         };
         // L'autorité sur le processus est conservée avant toute autre opération
         // faillible, y compris la configuration de son canal et le stockage.
+        if let Some(source) = held.prepared.request.resume {
+            self.released_sources
+                .insert(command.command_id.clone(), source.child_id);
+        }
         self.running.insert(command.command_id.clone(), child);
         let child = self.running.get_mut(&command.command_id).unwrap();
         let error = release_error.or_else(|| child.set_status_nonblocking().err().map(Into::into));
@@ -10186,6 +10187,7 @@ impl WorkerRuntime {
             }
             if exit.is_some() && child.reap_terminated_group().map_err(unavailable)? {
                 self.running.remove(&command.command_id);
+                self.released_sources.remove(&command.command_id);
                 self.finish_command(command)?;
                 return Ok(Self::observation(
                     WorkerCommandPhase::Terminal,
@@ -12650,7 +12652,6 @@ fn spec409_prune_stale_workspace_checkouts_removes_clean_worktree_and_preserves_
             prepare_digest: digest_bytes(cmd_id.as_bytes()),
             fenced_previous: None,
             record: Some(crate::delegation::WorkspaceRecord {
-                salvage: None,
                 strategy: crate::delegation::WorkspaceStrategy::Worktree,
                 state: crate::delegation::WorkspaceState::Kept,
                 toplevel: repo.to_string_lossy().into_owned(),
@@ -12839,7 +12840,6 @@ fn spec409_prune_stale_commit_view_removes_readonly_tree_and_keeps_open_view() {
             prepare_digest: digest_bytes(cmd_id.as_bytes()),
             fenced_previous: None,
             record: Some(crate::delegation::WorkspaceRecord {
-                salvage: None,
                 strategy: crate::delegation::WorkspaceStrategy::CommitView,
                 state: if closed {
                     crate::delegation::WorkspaceState::Kept
@@ -13018,7 +13018,6 @@ fn prune_stale_commit_view_without_record_and_orphan_worktree_salvaged() {
         prepare_digest: digest_bytes(b"cmd-active"),
         fenced_previous: None,
         record: Some(crate::delegation::WorkspaceRecord {
-            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             state: crate::delegation::WorkspaceState::Active,
             toplevel: repo.to_string_lossy().into_owned(),

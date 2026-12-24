@@ -210,7 +210,7 @@ fn resume339_moteur_reel() {
         match open(Some(&missing)) {
             Err(TransportError::DeliveryFailed(reason)) => {
                 let code = match engine.as_str() {
-                    "claude" if reason == "resume_session_missing" => reason,
+                    _ if reason == "resume_session_missing" => reason,
                     "codex"
                         if reason.starts_with("thread/resume:") && reason.contains("-32600") =>
                     {

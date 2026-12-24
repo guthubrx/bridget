@@ -62,9 +62,7 @@ impl StartupBudget {
     pub(crate) fn check() -> Result<(), TransportError> {
         let expired = |b: &Self| b.remaining().is_zero();
         if STARTUP.with_borrow(|scope| scope.as_ref().is_some_and(expired)) {
-            return Err(TransportError::DeliveryFailed(
-                "resume_session_missing".into(),
-            ));
+            return Err(TransportError::DeliveryFailed("spawn_timeout".into()));
         }
         Ok(())
     }

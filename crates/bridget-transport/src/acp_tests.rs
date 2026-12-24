@@ -3358,7 +3358,7 @@ fn incident620_session_new_workspace_trust_is_a_closed_error() {
         "timeout ACP pour session/new",
     ] {
         assert!(matches!(
-            classify_session_open_error(TransportError::DeliveryFailed(raw.into())),
+            classify_session_open_error(TransportError::DeliveryFailed(raw.into()), false),
             TransportError::DeliveryFailed(reason) if reason == raw
         ));
     }

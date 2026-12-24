@@ -5092,6 +5092,14 @@ fn codex_turn_terminal(value: &Value, status: &str) -> ManagedTerminal {
 
 fn provider_error_reason(error: &Value) -> String {
     let code = error.get("code").and_then(Value::as_i64);
+    if code == Some(-32600)
+        && error["message"].as_str().is_some_and(|message| {
+            message.starts_with("no rollout found for thread id ")
+                || message.starts_with("thread not found:")
+        })
+    {
+        return "codex_thread_not_found (-32600)".into();
+    }
     if code == Some(-32001) {
         return CODEX_SATURATED_REASON.to_string();
     }

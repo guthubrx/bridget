@@ -5462,6 +5462,19 @@ impl WorkerRequest {
 }
 
 impl WorkerRequestOperation {
+    pub fn requires_session_resume(&self) -> bool {
+        match self {
+            Self::Prepare { prepare }
+            | Self::PrepareV2 { prepare, .. }
+            | Self::PrepareFenced { prepare, .. } => prepare.resume.is_some(),
+            Self::PrepareDiagnosed { prepare } => prepare.requires_session_resume(),
+            Self::Start { start } | Self::StartDetailed { start } => {
+                start.resume_child_id.is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub fn requires_provider_accounts(&self) -> bool {
         match self {
             Self::Start { start } | Self::StartDetailed { start } => {

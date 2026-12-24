@@ -2838,17 +2838,18 @@ fn revision339_reconstitue_worktree_sur_branche_conservee() {
 }
 
 #[test]
-fn revision4_echec_protection_cite_les_residus() {
+fn revision6_marqueur_non_inscriptible_ne_bloque_pas_la_creation() {
     let f = fixture154("residu4");
     let plan = crate::workspace_git::preflight(&f.root, None, Some("bridget/ab12cd34")).unwrap();
-    fs::write(f.root.join(".git/bridget-resume"), "obstacle").unwrap();
-    let err =
-        crate::workspace_git::create(&plan, "ab12cd34-0000-4000-8000-000000000001").unwrap_err();
-    assert!(
-        err.contains("bridget/ab12cd34")
-            && err.contains(f.root.join(".worktrees/ab12cd34").to_str().unwrap()),
-        "{err}"
-    );
+    // Un simple chmod est réparé par create_private_dir.
+    let marker_dir = f.root.join(".git/bridget-resume");
+    fs::write(&marker_dir, "obstacle").unwrap();
+    let record =
+        crate::workspace_git::create(&plan, "ab12cd34-0000-4000-8000-000000000001").unwrap();
+    assert_eq!(record.branch, "bridget/ab12cd34");
+    assert_eq!(Path::new(&record.path), f.root.join(".worktrees/ab12cd34"));
+    assert!(Path::new(&record.path).join(".git").is_file());
+    assert_eq!(fs::read_to_string(marker_dir).unwrap(), "obstacle");
 }
 
 #[test]
@@ -2905,7 +2906,10 @@ fn revision5_sauvetages_distincts_et_checkout_propre() {
     assert!(refs.contains(&first) && refs.contains(&last));
     git154(&f.root, &["worktree", "remove", "--force", &record.path]);
     let restored = crate::workspace_git::restore_retained(&record).unwrap();
-    let reference = restored.salvage.unwrap().reference;
+    let reference = crate::workspace_git::salvage(&restored)
+        .unwrap()
+        .unwrap()
+        .reference;
     assert_eq!(git154(&f.root, &["rev-parse", &reference]), last);
     assert!(git154(path, &["status", "--porcelain"]).is_empty());
     assert!(!path.join("note").exists());
@@ -2952,7 +2956,11 @@ fn revision4_branche_avancee_reference_visible_sans_ecrasement() {
         git154(&f.root, &["show", &format!("{reference}:note")]),
         "brouillon"
     );
+    task.workspace_salvage = crate::workspace_git::salvage(&recovered).unwrap();
     task.workspace = Some(recovered);
+    let stored = serde_json::to_value(&task).unwrap();
+    assert!(stored["workspace"].get("salvage").is_none());
+    assert_eq!(stored["workspace_salvage"]["reference"], reference);
     let view = task_view(&task, None, true);
     assert_eq!(view["workspace"]["salvage"]["reference"], reference);
     assert!(

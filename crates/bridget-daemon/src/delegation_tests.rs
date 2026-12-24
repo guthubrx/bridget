@@ -67,7 +67,6 @@ fn spec221_c19_reader_reopens_task_and_workspace_without_quarantine() {
     };
     *workspace = Some(bridget_transport::protocol::WorkspaceRequest::CommitView {});
     task.workspace = Some(WorkspaceRecord {
-        salvage: None,
         strategy: WorkspaceStrategy::CommitView,
         commit_view: None,
         state: WorkspaceState::Kept,
@@ -799,7 +798,6 @@ fn native154_stockage_workspace_sans_signal_lineage() {
     let receiver = store.change_receiver().unwrap();
     receiver.try_recv().unwrap();
     task.workspace = Some(WorkspaceRecord {
-        salvage: None,
         strategy: WorkspaceStrategy::Worktree,
         commit_view: None,
         state: WorkspaceState::Active,

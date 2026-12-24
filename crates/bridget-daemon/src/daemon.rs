@@ -17604,11 +17604,16 @@ fn handle_worker_message(
                     && let Ok(Some(mut task)) = st.delegation_store.get(&response.command.task_id)
                     && (task.state == "starting"
                         || (task.state == "failed"
-                            && task.error.as_deref() == Some("remote_start_failed")))
+                            && (task.error.as_deref() == Some("remote_start_failed")
+                                || (task.session_resume.is_some()
+                                    && observation.exit_code.is_some()
+                                    && task.error.as_deref()
+                                        == Some("remote_start_failed:negotiation_failed")))))
                     && task.mission_issued_at.is_none()
                 {
                     task.error = Some(if task.session_resume.is_some()
                         && failure == bridget_transport::protocol::WorkerStartupFailure::NegotiationFailed
+                        && observation.exit_code == Some(crate::wrapper::RESUME_SESSION_MISSING_EXIT)
                     {
                         task.state = "failed".into();
                         task.session_resumed = Some(false);
@@ -18056,6 +18061,13 @@ fn remote_worker_roundtrip_with_send_deadline(
         {
             return Err(WorkerRefusal::WorkerUnavailable);
         }
+        if operation.requires_session_resume()
+            && !session
+                .capabilities
+                .contains(&WorkerCapability::SessionResumeV1)
+        {
+            return Err(WorkerRefusal::CapabilityRequired);
+        }
         if matches!(&operation, WorkerRequestOperation::PrepareDiagnosed { .. })
             && !session
                 .capabilities
@@ -18378,6 +18390,13 @@ fn remote_candidate_probe_v2(
         if !session
             .capabilities
             .contains(&WorkerCapability::CandidateProbeV2)
+        {
+            return Err(WorkerRefusal::CapabilityRequired);
+        }
+        if probe.resume
+            && !session
+                .capabilities
+                .contains(&WorkerCapability::SessionResumeV1)
         {
             return Err(WorkerRefusal::CapabilityRequired);
         }

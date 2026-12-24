@@ -31,6 +31,28 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 class PostDeliveryTests(unittest.TestCase):
+    def test_prune_only_expired_orphan_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "commit", "--allow-empty", "-m", "base")
+            directory = repo / ".git" / "bridget-resume"
+            directory.mkdir()
+            existing = directory / hashlib.sha256(b"main").hexdigest()
+            expired = directory / ("a" * 64)
+            recent = directory / ("b" * 64)
+            link = directory / ("c" * 64)
+            invalid = directory / ("z" * 64)
+            for marker in (existing, expired, recent, invalid):
+                marker.write_text("86400", encoding="ascii")
+                if marker != recent:
+                    os.utime(marker, (1, 1))
+            link.symlink_to(existing)
+            post_delivery.check_and_clean_local_git(repo, prune_remotes=False, dry_run=True)
+            self.assertTrue(expired.exists())
+            post_delivery.check_and_clean_local_git(repo, prune_remotes=False)
+            self.assertEqual(set(directory.iterdir()), {existing, recent, link, invalid})
+
     def test_retained_conversation_branch_survives_checkout_removal(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -47,6 +69,7 @@ class PostDeliveryTests(unittest.TestCase):
             os.utime(marker, (1, 1))
             report = post_delivery.check_and_clean_local_git(repo, prune_remotes=False)
             self.assertEqual(report["removed_branches"], [branch])
+            self.assertFalse(marker.exists())
 
     def test_git_cleanup_removes_only_merged_branches_and_preserves_unmerged_and_untracked(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -3968,6 +3968,30 @@ url = "https://mcp.heygen.com/mcp/v1/"
 }
 
 #[test]
+fn revision6_session_sauvee_reannoncee_sur_la_nouvelle_socket() {
+    let (a, b) = UnixStream::pair().unwrap();
+    drop(b);
+    let writer = Arc::new(Mutex::new(Some(BufWriter::new(a))));
+    assert!(!announce_saved_session(&writer, Some(true)));
+    for _ in 0..2 {
+        let (a, b) = UnixStream::pair().unwrap();
+        *writer.lock().unwrap() = Some(BufWriter::new(a));
+        assert!(announce_saved_session(&writer, Some(true)));
+        b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut line = String::new();
+        BufReader::new(b).read_line(&mut line).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<WrapperToDaemon>(&line).unwrap(),
+            WrapperToDaemon::JournalReady {
+                receipt_probe: false,
+                session_saved: true,
+                session_resumed: Some(true)
+            }
+        ));
+    }
+}
+
+#[test]
 fn revision339_rejet_sur_socket_rompue_reemis_avant_sortie() {
     let (a, b) = UnixStream::pair().unwrap();
     drop(b);

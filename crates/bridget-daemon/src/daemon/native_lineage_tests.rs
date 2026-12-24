@@ -104,6 +104,7 @@ fn lineage_task(task_id: &str, owner: &str, state: &str) -> crate::delegation::T
         result_sent: false,
         session_resume: None,
         remote_session_saved: false,
+        workspace_salvage: None,
         session_resumed: None,
         cleanup_done: false,
         failure_sent: false,
