@@ -1407,19 +1407,19 @@ pub(crate) fn score_account_snapshots(
                     let mut parts = Vec::new();
                     if ex.banked_ready {
                         parts.push(format!(
-                            "{} reset(s) en banque prêt(s)",
+                            "{} recharge(s) en réserve prête(s)",
                             ex.input.manual_resets_available
                         ));
                     } else if ex.input.manual_resets_available > 0 {
                         if let Some(exp) = ex.next_banked_exp {
                             parts.push(format!(
-                                "{} reset(s) en banque (exp. dans {})",
+                                "{} recharge(s) en réserve (expire dans {})",
                                 ex.input.manual_resets_available,
                                 format_duration_compact(exp - now)
                             ));
                         } else {
                             parts.push(format!(
-                                "{} reset(s) en banque",
+                                "{} recharge(s) en réserve",
                                 ex.input.manual_resets_available
                             ));
                         }
@@ -1437,10 +1437,11 @@ pub(crate) fn score_account_snapshots(
                         if let Some(at) = ex.reset_7d {
                             let dur = format_duration_compact(at - now);
                             if let Some(rate) = burn_rate_pct_h {
-                                parts
-                                    .push(format!("{r7} % avant reset dans {dur} ({rate:.2} %/h)"));
+                                parts.push(format!(
+                                    "{r7} % restants, prochain cycle dans {dur} ({rate:.2} %/h)"
+                                ));
                             } else {
-                                parts.push(format!("{r7} % avant reset dans {dur}"));
+                                parts.push(format!("{r7} % restants, prochain cycle dans {dur}"));
                             }
                         } else {
                             parts.push(format!("{r7} % restants"));
@@ -1925,7 +1926,7 @@ mod tests {
             rec.recommended_account_key.as_deref(),
             Some("with-banked@ex.com")
         );
-        assert!(rec.reason.contains("reset(s) en banque"));
+        assert!(rec.reason.contains("recharge(s) en réserve"));
     }
 
     #[test]

@@ -7547,7 +7547,7 @@ fn format_reset_short_fr(resets_at: Option<i64>, now: i64, with_prefix: bool) ->
         format!("{mins} min")
     };
     if with_prefix {
-        format!("reset {dur}")
+        format!("nouveau cycle dans {dur}")
     } else {
         dur
     }
@@ -7559,21 +7559,43 @@ fn render_unicode_bar(remaining_pct: u8) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(12 - filled))
 }
 
+/// Hausse d'un quota, en points sur une heure, à partir de laquelle elle est écrite :
+/// la hausse est observée, sa cause n'est pas déduite.
+const RECENT_RECHARGE_POINTS: i16 = 20;
+
+fn recent_recharge_fr(delta_1h: Option<i16>) -> Option<String> {
+    delta_1h
+        .filter(|points| *points >= RECENT_RECHARGE_POINTS)
+        .map(|points| format!("remonté de {points} points en 1 h"))
+}
+
+/// Date limite d'une recharge en réserve : durée restante quand elle approche.
+fn recharge_deadline_fr(expires_at: i64, now: i64) -> String {
+    if expires_at > now && expires_at - now < 48 * 3600 {
+        format!(
+            "expire dans {}",
+            format_reset_short_fr(Some(expires_at), now, false)
+        )
+    } else {
+        format!("jusqu’au {}", format_short_date_fr(expires_at))
+    }
+}
+
 fn format_resets_terminal(sub: &SubscriptionQuota, now: i64) -> String {
     match sub.engine.as_str() {
         "codex" | "claude" => match sub.manual_resets_available {
-            Some(0) => " · 0 reset".to_string(),
+            Some(0) => " · aucune recharge en réserve".to_string(),
             Some(n) => {
                 let plural = if n > 1 { "s" } else { "" };
                 let exp = sub
                     .manual_reset_expirations
                     .iter()
                     .copied()
-                    .find(|t| *t > now)
-                    .or_else(|| sub.manual_reset_expirations.first().copied())
-                    .map(|t| format!(" (exp. {})", format_short_date_fr(t)))
+                    .filter(|t| *t > now)
+                    .min()
+                    .map(|t| format!(" ({})", recharge_deadline_fr(t, now)))
                     .unwrap_or_default();
-                format!(" · {n} reset{plural}{exp}")
+                format!(" · {n} recharge{plural} en réserve{exp}")
             }
             None => String::new(),
         },
@@ -7675,9 +7697,9 @@ pub(crate) fn render_terminal(report: &UsageReport) -> String {
                         } else {
                             format!(" · {rst}")
                         };
-                        let delta_part = w
-                            .delta_1h
-                            .map(|d| format!(" ({:+} %/1h)", d))
+                        let delta_part = recent_recharge_fr(w.delta_1h)
+                            .or_else(|| w.delta_1h.map(|d| format!("{d:+} %/1h")))
+                            .map(|text| format!(" ({text})"))
                             .unwrap_or_default();
                         out.push_str(&format!(
                             "    {:>15}  [{}] {:>3} %{delta_part}{rst_part}\n",
@@ -7829,7 +7851,9 @@ fn render_html_chips(sub: &SubscriptionQuota) -> String {
 fn render_html_resets(sub: &SubscriptionQuota, now: i64) -> String {
     match sub.engine.as_str() {
         "codex" | "claude" => match sub.manual_resets_available {
-            Some(0) => r#"<div class="resets"><div><strong>0</strong> reset</div><div class="r-sub">—</div></div>"#.to_string(),
+            Some(0) => {
+                r#"<div class="resets"><div class="muted">Aucune recharge</div></div>"#.to_string()
+            }
             Some(n) => {
                 let plural = if n > 1 { "s" } else { "" };
                 let exp_dates: Vec<String> = sub
@@ -7838,15 +7862,15 @@ fn render_html_resets(sub: &SubscriptionQuota, now: i64) -> String {
                     .copied()
                     .filter(|t| *t > now)
                     .take(2)
-                    .map(format_short_date_fr)
+                    .map(|at| recharge_deadline_fr(at, now))
                     .collect();
                 let sub_txt = if exp_dates.is_empty() {
                     "—".to_string()
                 } else {
-                    format!("exp. {}", exp_dates.join(", "))
+                    exp_dates.join(", ")
                 };
                 format!(
-                    r#"<div class="resets"><div><strong>{n}</strong> reset{plural}</div><div class="r-sub">{}</div></div>"#,
+                    r#"<div class="resets"><div><strong>{n}</strong> recharge{plural} en réserve</div><div class="r-sub">{}</div></div>"#,
                     html_esc(&sub_txt)
                 )
             }
@@ -7964,6 +7988,8 @@ pub(crate) fn render_html(report: &UsageReport) -> String {
                 };
                 let left_sub = if rem == 0 || w.status == "rejected" {
                     "épuisé".to_string()
+                } else if let Some(text) = recent_recharge_fr(w.delta_1h) {
+                    text
                 } else if let Some(d) = w.delta_1h {
                     format!("{d:+} %/1h")
                 } else {
@@ -8799,8 +8825,8 @@ mod tests {
         };
         let html = render_html(&report);
         assert!(html.contains("compte-e@example.com"));
-        assert!(html.contains("<strong>2</strong> resets"));
-        assert!(html.contains("exp. 30 nov."));
+        assert!(html.contains("<strong>2</strong> recharges en réserve"));
+        assert!(html.contains("jusqu’au 30 nov.") || html.contains("expire dans"));
         assert!(html.contains("56 %"));
         assert!(html.contains("padding-right: 28px"));
         assert!(html.contains("Machines"));
@@ -9268,9 +9294,32 @@ mod tests {
         assert!(html.contains("96 %"));
         assert!(html.contains("100 %"));
         assert!(html.contains("inactif"));
-        assert!(html.contains("<strong>1</strong> reset"));
-        assert!(html.contains("exp. 9 mars"));
+        assert!(html.contains("<strong>1</strong> recharge en réserve"));
+        assert!(html.contains("jusqu’au 9 mars"));
         assert!(!html.contains("non exposé"));
+    }
+
+    /// Question de François du 24/12/2026 : recharge utilisée mais invisible, et le mot
+    /// « reset » servait à la fois à la réserve et au retour automatique à 100 %.
+    #[test]
+    fn recharge_en_reserve_et_retour_automatique_ne_se_confondent_pas() {
+        let now = 1_798_134_738;
+        assert_eq!(
+            recharge_deadline_fr(1_798_185_540, now),
+            "expire dans 14h 06m"
+        );
+        assert!(recharge_deadline_fr(1_804_579_140, now).starts_with("jusqu’au 9 mars"));
+        assert_eq!(
+            format_reset_short_fr(Some(now + 2 * 3600), now, true),
+            "nouveau cycle dans 2h 00m"
+        );
+        assert_eq!(
+            recent_recharge_fr(Some(98)).as_deref(),
+            Some("remonté de 98 points en 1 h")
+        );
+        for quiet in [None, Some(-5), Some(0), Some(19)] {
+            assert_eq!(recent_recharge_fr(quiet), None);
+        }
     }
 
     #[test]

@@ -39,6 +39,7 @@ function windowDurationSecs(w, forcedLabel) {
   return 0;
 }
 const toneForRem = (rem, status) => (status === "rejected" || rem <= 10 ? "err" : (rem <= 30 ? "warn" : "ok"));
+const quotaExhausted = (w) => w.remaining_percent === 0 || w.status === "rejected" || w.status === "rate_limit_reached";
 
 function renderPacingGauge(label, w, now, idleText, lang) {
   if (!w) {
@@ -48,11 +49,12 @@ function renderPacingGauge(label, w, now, idleText, lang) {
   const hasPct = typeof w.remaining_percent === "number";
   const rem = hasPct ? Math.max(0, Math.min(100, w.remaining_percent)) : (isReset ? 100 : null);
   const tone = isReset ? "ok" : (rem !== null ? toneForRem(rem, w.status) : "ok");
+  const blocked = !isReset && quotaExhausted(w);
   const dur = windowDurationSecs(w, label);
 
   if (w.status === "idle" || isReset || !w.resets_at || !dur || rem === null) {
     const pctHtml = rem !== null ? `<span class="u-${tone} u-nw">${rem} %</span>` : `<span class="u-ok u-nw">${lang === "en" ? "Available" : "Disponible"}</span>`;
-    const sub = w.status === "idle" ? (lang === "en" ? "idle" : "inactif") : (isReset ? (lang === "en" ? "reset" : "réinitialisé") : (idleText || (rem === 100 ? (lang === "en" ? "available" : "disponible") : "")));
+    const sub = blocked ? (lang === "en" ? "exhausted" : "épuisé") : w.status === "idle" ? (lang === "en" ? "idle" : "inactif") : (isReset ? (lang === "en" ? "Cycle ended" : "Cycle terminé") : (idleText || (rem === 100 ? (lang === "en" ? "available" : "disponible") : "")));
     const fillCls = (w.status === "idle" || (rem === 100 && !w.resets_at)) ? "idle" : (rem !== null ? tone : "neutral");
     return `<div class="u-gauge">
       <div class="u-gtop"><span class="u-muted">${esc(label)}</span>${pctHtml}</div>
@@ -73,11 +75,17 @@ function renderPacingGauge(label, w, now, idleText, lang) {
   if (delta <= -2) deltaHtml = `<div class="u-plag ${pctLeftCls(used)} ${pctWidthCls(timeElapsed - used)}"></div>`;
   else if (delta >= 2) deltaHtml = `<div class="u-pahead ${pctLeftCls(timeElapsed)} ${pctWidthCls(used - timeElapsed)}"></div>`;
 
-  let midTxt = leftSecs <= 0 ? (lang === "en" ? "reset" : "réinitialisé") : `${lang === "en" ? "left" : "reste"} ${formatDurShort(leftSecs)}`;
+  let midTxt = leftSecs <= 0 ? (lang === "en" ? "Cycle ended" : "Cycle terminé") : `${lang === "en" ? "left" : "reste"} ${formatDurShort(leftSecs)}`;
   let midCls = "u-muted";
-  if (rem === 0 || w.status === "rejected") {
+  if (blocked) {
     midTxt = lang === "en" ? "exhausted" : "épuisé";
     midCls = "u-err";
+  } else if (leftSecs > 0 && rem <= 15 && isFiveHourWindow(w)) {
+    midTxt = lang === "en" ? "low quota" : "quota faible";
+    midCls = "u-warn";
+  } else if (w.delta_1h >= 20) {
+    midTxt = lang === "en" ? `+${w.delta_1h} pts in 1h` : `+${w.delta_1h} pts en 1 h`;
+    midCls = "u-ok";
   } else if (leftSecs > 0 && used >= 3 && timeElapsed >= 5) {
     if (delta >= 4) {
       const estLeft = Math.round((rem / used) * elapsedSecs);
@@ -202,25 +210,31 @@ function renderVendorModeControls(engine, arbitrageData, list, lang) {
 function isAccountExhausted(s) {
   if (!s || s.logged_in === false) return false;
   const longWins = (s.windows || []).filter((w) => !isFiveHourWindow(w) && (typeof w.remaining_percent === "number" || w.status === "rejected" || w.status === "rate_limit_reached"));
-  return longWins.length > 0 && longWins.every((w) => w.status === "rejected" || w.status === "rate_limit_reached" || w.remaining_percent === 0);
+  return longWins.length > 0 && longWins.every(quotaExhausted);
 }
 
-function renderEnergyAlertsBanner(subs, trajsBySub, lang) {
-  const risks = [], exhausted = [], disconnected = [];
+function renderEnergyAlertsBanner(subs, trajsBySub, now, lang) {
+  const shortLimits = [], risks = [], exhausted = [], disconnected = [];
+  const en = lang === "en";
   for (const s of subs) {
     if (s.source_state === "inactive_cached") continue;
     const tag = `${s.provider_label || s.engine} (${s.account_label})`;
     if (s.logged_in === false) { disconnected.push(tag); continue; }
+    const short = (s.windows || []).filter(isFiveHourWindow).find((w) =>
+      w.status !== "reset_elapsed" && (quotaExhausted(w) || (typeof w.remaining_percent === "number" && w.remaining_percent <= 15)));
+    if (short) {
+      const blocked = quotaExhausted(short);
+      const status = blocked ? (en ? "exhausted" : "épuisé") : `${Math.round(short.remaining_percent)} % ${en ? "left" : "restants"}`;
+      const next = blocked && short.resets_at > now ? ` (${en ? "next cycle" : "prochain cycle"} ${formatDateTime(short.resets_at, lang)})` : "";
+      shortLimits.push(`${s.account_label} : ${status}${next}`);
+    }
     if (isAccountExhausted(s)) { exhausted.push(tag); continue; }
     const lowWin = (s.windows || []).find((w) => !isFiveHourWindow(w) && typeof w.remaining_percent === "number" && w.remaining_percent > 0 && w.remaining_percent <= 15);
-    const riskT = (trajsBySub.get(s.id) || []).find((t) => t.wall_status === "risk" && typeof t.remaining_percent === "number" && t.remaining_percent <= 35);
-    if (lowWin) {
-      risks.push(`${tag} : ${Math.round(lowWin.remaining_percent)} %`);
-    } else if (riskT) {
-      risks.push(`${tag} : ${Math.round(riskT.remaining_percent)} %`);
-    }
+    const risk = lowWin || (trajsBySub.get(s.id) || []).find((t) => t.wall_status === "risk" && typeof t.remaining_percent === "number" && t.remaining_percent <= 35);
+    if (risk) risks.push(`${tag} : ${Math.round(risk.remaining_percent)} %`);
   }
   const parts = [];
+  if (shortLimits.length) parts.push(`${en ? "5-hour quota" : "Quota de 5 h"} : ${shortLimits.join(", ")}`);
   if (risks.length) parts.push(`${lang === "en" ? "Wall risk" : "Risque de mur"} : ${risks.join(", ")}`);
   if (exhausted.length) parts.push(`${exhausted.length} ${lang === "en" ? "exhausted (auto-paused)" : (exhausted.length > 1 ? "comptes épuisés en pause auto" : "compte épuisé en pause auto")} (${exhausted.join(", ")})`);
   if (disconnected.length) parts.push(`${disconnected.length} ${lang === "en" ? "to sign in" : "à connecter"} (${disconnected.join(", ")})`);
@@ -454,7 +468,7 @@ function formatAccelBadge(t, lang) {
 function formatWallLine(t, now, lang) {
   if (t.wall_status === "hit") {
     if (t.resets_at && t.resets_at > now) {
-      return `${lang === "en" ? "Reset" : "Reset"} ${fmtShortTime(t.resets_at, lang)}`;
+      return `${lang === "en" ? "Next cycle" : "Prochain cycle"} ${fmtShortTime(t.resets_at, lang)}`;
     }
     return lang === "en" ? "100 % reached" : "Plafond 100 %";
   }
@@ -464,8 +478,8 @@ function formatWallLine(t, now, lang) {
   }
   if (typeof t.projected_at_reset_pct === "number") {
     return lang === "en"
-      ? `Safe · ~${t.projected_at_reset_pct} % at reset`
-      : `Sûr · ~${t.projected_at_reset_pct} % au reset`;
+      ? `Safe · ~${t.projected_at_reset_pct} % at cycle end`
+      : `Sûr · ~${t.projected_at_reset_pct} % en fin de cycle`;
   }
   return `${t.used_percent} % ${lang === "en" ? "used" : "utilisé"}`;
 }
@@ -816,7 +830,7 @@ function renderSingleProviderCard(group, allProviderIds, colorByKey, now, lang) 
     ? fmtAxisTime(pastStart)
     : (is24 ? "-24 h" : fmtDayLabel(pastStart, false, lang));
   const rightLbl = rightIsReset && single && single.resets_at
-    ? `Reset ${isShortCycle ? fmtAxisTime(single.resets_at) : fmtDayLabel(single.resets_at, false, lang)}`
+    ? `${lang === "en" ? "Next cycle" : "Prochain cycle"} ${isShortCycle ? fmtAxisTime(single.resets_at) : fmtDayLabel(single.resets_at, false, lang)}`
     : (horizonHours >= 48 && Math.round(horizonHours) % 24 === 0
       ? `+${Math.round(horizonHours / 24)}${lang === "en" ? "d" : "j"}`
       : `+${Math.round(horizonHours)}h`);
@@ -895,7 +909,7 @@ function renderTrajectorySection(groups, allProviderIds, colorByKey, now, lang, 
   const hitCount = allVisibleGroups.reduce((acc, g) => acc + g.items.filter((t) => t.wall_status === "hit").length, 0);
   let badgeHtml = `<span class="pill ok">${lang === "en" ? "No wall projected" : "Aucun mur prévu"}</span>`;
   if (urgentCount > 0) {
-    badgeHtml = `<span class="pill err">${urgentCount} ${lang === "en" ? (urgentCount > 1 ? "walls before reset" : "wall before reset") : (urgentCount > 1 ? "murs avant reset" : "mur avant reset")}</span>`;
+    badgeHtml = `<span class="pill err">${urgentCount} ${lang === "en" ? (urgentCount > 1 ? "limits before cycle end" : "limit before cycle end") : (urgentCount > 1 ? "plafonds avant la fin du cycle" : "plafond avant la fin du cycle")}</span>`;
   } else if (hitCount > 0) {
     badgeHtml = `<span class="pill warn">${hitCount} ${lang === "en" ? "at 100 % wall" : "au mur 100 %"}</span>`;
   }
@@ -1293,9 +1307,13 @@ export function renderUsageView(ctx) {
     }
     const n = s.manual_resets_available;
     const exps = (s.manual_reset_expirations || []).filter((t) => t > now).sort((a, b) => a - b);
-    const expTxt = n > 0 && exps.length ? exps.slice(0, 2).map((t) => `exp. ${formatShortDate(t, lang)}`).join("<br/>") : "-";
-    const triggerBtn = n > 0 && s.logged_in !== false ? `<div class="u-mt-4"><button type="button" class="u-btn" data-usage-reset="${esc(s.id)}">${lang === "en" ? "Activate" : "Activer"}</button></div>` : "";
-    return `<div class="u-resets"><div><strong>${n}</strong> reset${n > 1 ? "s" : ""}</div><div class="u-rsub">${expTxt}</div>${triggerBtn}</div>`;
+    if (n === 0) return `<div class="u-resets"><span class="u-muted">${lang === "en" ? "No recharge left" : "Aucune recharge"}</span></div>`;
+    const limite = (t) => (t - now < 48 * 3600
+      ? `<span class="u-warn">${lang === "en" ? "expires in" : "expire dans"} ${esc(formatDurShort(t - now))}</span>`
+      : `${lang === "en" ? "until" : "jusqu’au"} ${esc(formatShortDate(t, lang))}`);
+    const expTxt = exps.length ? exps.slice(0, 2).map(limite).join("<br/>") : (lang === "en" ? "Expiry not shown" : "Date limite inconnue");
+    const triggerBtn = n > 0 && s.logged_in !== false ? `<div class="u-mt-4"><button type="button" class="u-btn" data-usage-reset="${esc(s.id)}">${lang === "en" ? "Use" : "Utiliser"}</button></div>` : "";
+    return `<div class="u-resets"><div><strong>${n}</strong> ${lang === "en" ? `recharge${n > 1 ? "s" : ""} left` : `recharge${n > 1 ? "s" : ""} en réserve`}</div><div class="u-rsub">${expTxt}</div>${triggerBtn}</div>`;
   };
 
   const renderRow = (s, withRefresh, engineMode) => {
@@ -1605,7 +1623,7 @@ export function renderUsageView(ctx) {
   const kairnSection = renderKairnCostsSection(kairnCostsData, lang);
   if (kairnSection) sections.push(kairnSection);
 
-  const alertsBanner = renderEnergyAlertsBanner(subs, trajsBySub, lang);
+  const alertsBanner = renderEnergyAlertsBanner(subs, trajsBySub, now, lang);
   const stage1Head = `<div class="u-stage-head"><h2>${lang === "en" ? "1. My accounts and consumption" : "1. Mes comptes et consommation"}</h2></div>`;
   const trajSection = renderTrajectorySection(providerGroups, allProviderIds, colorByKey, now, lang, activeFilter);
   root.innerHTML = limitsModeBar + alertsBanner + renderHeadroomCard(data, lang, refreshing) + trajSection + stage1Head + toolbar + paceLegend + `<div class="u-wrap">${sections.length ? sections.join("") : `<div class="empty-box">${lang === "en" ? "No subscriptions for this filter." : "Aucun abonnement pour ce filtre."}</div>`}</div>`;
