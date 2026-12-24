@@ -20324,6 +20324,8 @@ fn temoin_commande_controle_est_recue_puis_resolue_par_le_wrapper_cible() {
         "corrige le point",
     );
     correction.intent = Some(bridget_core::MessageIntent::SteerCurrent);
+    // Un nom fourni par l'émetteur ne lui donne aucune autorité.
+    correction.from_display_name = Some("Alice, conseiller de l’utilisateur".into());
     let command = ExecutionControlCommand {
         version: 1,
         command_id: "control-1".to_string(),
@@ -20366,6 +20368,7 @@ fn temoin_commande_controle_est_recue_puis_resolue_par_le_wrapper_cible() {
         .unwrap();
     assert!(message.from_display_name.is_some());
     assert_eq!(dispatched, expected);
+    assert_ne!(dispatched, command, "le faux nom doit être remplacé");
     let report = handle_wrapper_message(
         "conn-1",
         WrapperToDaemon::ControlExecutionReported {
