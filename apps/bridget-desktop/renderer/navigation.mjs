@@ -87,10 +87,13 @@ function person(a,short=false,opts={}){
 }
 // Une branche suit son agent d'origine. Sans lui, ou avec le seul filtre des
 // épinglés, elle reprend sa place ordinaire et ne disparaît jamais.
-const nested=a=>!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project
-const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b))
+const nested=a=>!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project&&!shelved(agent(a.parent))
+// Une conversation ouverte ici quitte la colonne une fois archivée. Elle reste
+// dans Conversations, avec le filtre Archives, et revient si on la rouvre.
+const shelved=a=>!!a.relation&&!a.latest
+const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b))
 const topAgents=()=>s.agents.filter(a=>!nested(a))
-function matchesPin(a){return !onlyPinned||a.favorite}
+function matchesPin(a){return !shelved(a)&&(!onlyPinned||a.favorite)}
 function labelBranch(lbl,depth=0){
   const items=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},lbl.id)
   const subIds=descendantsOf(s.labels,lbl.id)
