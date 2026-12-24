@@ -598,6 +598,7 @@ fn run_with_args(args: Vec<String>) {
         "spawn" => cmd_spawn(&args[2..]),
         "delegate-grant" => cmd_delegate_grant(&args[2..]),
         "advisor" => cmd_advisor(&args[2..]),
+        "desktop-access" => cmd_desktop_access(&args[2..]),
         "auto-delegate" => cmd_auto_delegate(&args[2..]),
         "delegate" => cmd_delegate(&args[2..]),
         "task" => cmd_task(&args[2..]),
@@ -1207,6 +1208,7 @@ fn print_usage() {
            spawn <TYPE>           Lance un équipier géré (--persistent | --no-persistent) [--agent-id UUID] [--posture discovery|development]\n  \
            delegate-grant <N>     Autorise la délégation dans une racine (--cwd CHEMIN --posture discovery|development) [--revoke | --operator]\n  \
            advisor <OP>           Conseillers de l’utilisateur : list | grant <N> [--scope project|all] | revoke <N>\n  \
+           desktop-access <ETAT>  Accès complet des agents lancés depuis Bridget Desktop sur ce poste : full | off\n  \
            auto-delegate <OPTS>   Admission configurée native (auto-delegate --help)\n  \
            delegate <MISSION>     Choisit un profil, crée un agent et confie la mission (delegate --help)\n  \
            clients check         Vérifie les versions locales avant installation (--json)\n  \\
@@ -3218,6 +3220,71 @@ fn cmd_advisor(args: &[String]) {
         }
         Err(error) => {
             eprintln!("bridget advisor : résultat non confirmé : {error}");
+            crate::cli_table::exit(1);
+        }
+    }
+}
+
+/// Accès complet pour les agents lancés depuis Bridget Desktop sur ce poste.
+/// Une seule décision humaine, valable pour tous ses projets et retirable.
+fn cmd_desktop_access(args: &[String]) {
+    use bridget_transport::protocol::NativeDelegationRequest;
+    let full = match args {
+        [value] if value == "full" => true,
+        [value] if value == "off" => false,
+        _ => exit_argument_error("desktop-access attend full ou off"),
+    };
+    if !require_interactive_terminal("desktop-access") {
+        crate::cli_table::exit(1);
+    }
+    // Clé déposée sur ce poste, le temps de la décision : elle prouve d'où vient
+    // la commande, même quand le coordinateur est une autre machine.
+    let name = crate::daemon::OPERATOR_ACCESS_PROOF;
+    let root = crate::environment::Namespace::from_environment()
+        .map(|namespace| namespace.root)
+        .unwrap_or_else(|error| exit_argument_error(&error));
+    let proof = full.then(|| {
+        bridget_transport::protocol::IdentityCredential::new(uuid::Uuid::new_v4().to_string())
+    });
+    if let Some(proof) = &proof
+        && let Err(error) = crate::mcp_identity::save_credential(&root, name, name, proof.clone())
+    {
+        exit_argument_error(&error);
+    }
+    let request = WrapperToDaemon::NativeDelegation {
+        request: NativeDelegationRequest::OperatorAccess {
+            host: crate::wrapper::host_name(),
+            full,
+            proof,
+        },
+    };
+    // Le service interroge ce poste, puis chaque projet déjà ouvert.
+    let answer = send_control_request_within(request, std::time::Duration::from_secs(60));
+    crate::mcp_identity::forget_credential(&root, name);
+    match answer {
+        Ok(DaemonToWrapper::NativeDelegationResult { result }) => match result["status"].as_str() {
+            Some("granted") => println!(
+                "Accès complet donné aux agents lancés depuis Bridget Desktop sur ce poste."
+            ),
+            Some("revoked") => println!(
+                "Accès complet retiré. Bridget Desktop ne lance plus d'agent sur ce poste."
+            ),
+            _ => {
+                eprintln!(
+                    "{}",
+                    result["message"]
+                        .as_str()
+                        .unwrap_or("Bridget a refusé cette demande. Aucun droit n'a changé.")
+                );
+                crate::cli_table::exit(1);
+            }
+        },
+        Ok(other) => {
+            eprintln!("bridget desktop-access : réponse inattendue : {other:?}");
+            crate::cli_table::exit(1);
+        }
+        Err(error) => {
+            eprintln!("bridget desktop-access : résultat non confirmé : {error}");
             crate::cli_table::exit(1);
         }
     }

@@ -1468,6 +1468,7 @@ pub(super) fn on_daemon_identity_request(
                 "worker_execution_status_v1".to_string(),
                 "worker_neutral_context_v1".to_string(),
                 "worker_program_compatibility_v1".to_string(),
+                "worker_private_identity_v1".to_string(),
                 "worker_workspace_view_v1".to_string(),
                 "commit_view_files_v1".to_string(),
                 "routing_catalogue_v1".to_string(),

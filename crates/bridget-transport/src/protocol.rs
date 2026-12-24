@@ -2077,6 +2077,16 @@ pub enum NativeDelegationRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<AdvisorScope>,
     },
+    /// Accès complet donné une fois par une personne à tous les projets que
+    /// Bridget Desktop ouvre sur un poste, présents et à venir. Réservé au
+    /// contrôle humain ; une ancienne implémentation refuse cette trame entière.
+    OperatorAccess {
+        host: String,
+        full: bool,
+        /// Clé écrite par la commande sur ce poste, que son worker doit retrouver.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<IdentityCredential>,
+    },
     /// Réservé au contrôle humain local ; jamais exposé comme outil d'agent.
     Grant {
         agent_id: String,
@@ -3478,6 +3488,8 @@ pub enum WorkerCapability {
     WorkspaceViewCreateV1,
     ExecutionStatusV1,
     NeutralContextV1,
+    /// Confirmer qu'une clé privée est conservée sur ce poste.
+    PrivateIdentityV1,
 }
 
 /// Cause C19 fermée partagée avec le reçu/helper ; jamais de texte fournisseur.
@@ -3705,6 +3717,13 @@ pub enum OriginProofOperation {
     },
     /// Lecture métadonnées (stat / mtime / taille / nb entrées) de chemins absolus, sans shell.
     StatPaths { paths: Vec<String> },
+    /// Confirmer qu'une clé privée est bien conservée sur ce poste. Seule son
+    /// empreinte circule ; la réponse est oui ou non.
+    PrivateIdentity {
+        agent_id: String,
+        instance_id: String,
+        digest: String,
+    },
 }
 
 /// Empreinte lecture seule d'un fichier ou dossier surveillé par une sonde `watch.paths`.
@@ -3753,6 +3772,9 @@ pub enum OriginProofResult {
     },
     PathsStatted {
         entries: Vec<WatchedPathStat>,
+    },
+    PrivateIdentity {
+        known: bool,
     },
     Rejected {
         reason: WorkerRefusal,
@@ -3888,6 +3910,19 @@ impl OriginProofRequest {
                 )?;
                 Ok(())
             }
+            OriginProofOperation::PrivateIdentity {
+                agent_id,
+                instance_id,
+                digest,
+            } => {
+                require(worker_atom(agent_id, 256), "agent_id")?;
+                require(worker_atom(instance_id, 256), "instance_id")?;
+                require(
+                    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "digest",
+                )?;
+                Ok(())
+            }
         }
     }
 }
@@ -3956,6 +3991,7 @@ impl OriginProofResponse {
                 }
                 Ok(())
             }
+            OriginProofResult::PrivateIdentity { .. } => Ok(()),
             OriginProofResult::PathsStatted { entries } => worker_require(
                 entries.len() <= MAX_WAKE_WATCH_PATHS
                     && entries

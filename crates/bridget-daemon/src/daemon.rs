@@ -6,6 +6,7 @@ mod graph_git_train;
 mod late_worker_prepares;
 mod native_child_requests;
 mod native_delegation;
+pub(crate) const OPERATOR_ACCESS_PROOF: &str = native_delegation::operator_grant::ACCESS_PROOF;
 mod native_graphs;
 mod native_provider_catalogue;
 pub(crate) use native_delegation::catalogue_entries;
@@ -1219,6 +1220,8 @@ struct DaemonState {
     native_permission_refusals: HashMap<String, String>,
     // Vérifications d'origine en cours, une seule peut valider sa décision par cible.
     operator_grants_in_progress: HashMap<String, Uuid>,
+    /// Un client absent au démarrage a droit au même délai de retour.
+    started_at_unix: i64,
     workspace_work: Arc<Mutex<native_delegation::WorkspaceWork>>,
     /// La projection projet historique ne conserve pas son origine.
     t3_project_connections: HashSet<String>,
@@ -5581,6 +5584,7 @@ impl DaemonState {
             native_permission_facts: HashMap::new(),
             native_permission_refusals: HashMap::new(),
             operator_grants_in_progress: HashMap::new(),
+            started_at_unix: unix_timestamp(),
             workspace_work: Arc::new(Mutex::new(native_delegation::WorkspaceWork::default())),
             t3_project_connections: HashSet::new(),
             observations,
@@ -6702,7 +6706,7 @@ fn reserve_managed_recoveries(
             // Un cache volatil vide après redémarrage ne doit pas transformer
             // cette mission en échec. Les gardes de définition, droits et
             // identité restent appliquées ; l'admission neuve vérifie le nonce.
-            let authorized = native_delegation::native_launch_registry(state, &task)
+            let authorized = native_delegation::resumed_launch_registry(state, &task)
                 .and_then(|_| native_delegation::native_child_env(&task, &mut recovery));
             if let Err(reason) = authorized {
                 native_delegation::fail_restart(state, &mut task, &reason)?;
@@ -11960,6 +11964,22 @@ struct NativeProjectRetry {
     worktree: Option<String>,
 }
 
+/// Client de commande tel que Bridget Desktop : jamais un agent, ni une
+/// connexion auxiliaire, ni un enfant lancé par Bridget.
+fn command_client(st: &DaemonState, conn: &str, host: &str) -> bool {
+    !st.auxiliary_connections.contains(conn)
+        && st.conn_hosts.get(conn).is_some_and(|known| known == host)
+        && live_connection_identity(st, conn).is_some_and(|(_, instance)| {
+            !st.managed_by_instance.contains_key(&instance)
+                && st.presences.get(&instance).is_some_and(|p| {
+                    p.transport == "operator"
+                        && p.agent_type == "operator"
+                        && p.mode == Some(PresenceMode::Cli)
+                        && p.host == host
+                })
+        })
+}
+
 fn native_project_retry_matches(st: &DaemonState, conn: &str, fact: &NativeProjectRetry) -> bool {
     use bridget_transport::protocol::CommunicationProjectSource;
     st.native_project_retries.get(conn) == Some(fact)
@@ -11969,6 +11989,7 @@ fn native_project_retry_matches(st: &DaemonState, conn: &str, fact: &NativeProje
                 native_delegation::native_communication_project_worker(st, conn, &fact.root)
                     == Some((fact.worker.clone(), command.clone()))
             }
+            (CommunicationProjectSource::Git, None) => command_client(st, conn, &fact.host),
             (CommunicationProjectSource::T3, None) => {
                 !st.auxiliary_connections.contains(conn)
                     && st
@@ -12182,6 +12203,39 @@ fn announce_communication_project_inner(
     } else {
         (None, false, "project_authority_unestablished".to_owned())
     };
+    // Bridget Desktop ouvre aussi des dossiers sans Git. Leur chemin réel suffit
+    // à les reconnaître ; aucun autre client n'obtient ce repli.
+    let plain_directory = resolved.is_none()
+        && !unavailable
+        && source == CommunicationProjectSource::Git
+        && (local || foreign)
+        && std::path::Path::new(root).parent().is_some()
+        && command_client(&state.lock().recover_poison(), conn_id, host);
+    let (resolved, unavailable, resolution_cause) = if !plain_directory {
+        (resolved, unavailable, resolution_cause)
+    } else if local {
+        (
+            crate::communication::resolve_communication_project(
+                root,
+                host,
+                CommunicationProjectSource::T3,
+                worktree,
+            ),
+            false,
+            resolution_cause,
+        )
+    } else {
+        match origin_proof::communication_project(
+            state,
+            &proof_host,
+            root,
+            CommunicationProjectSource::T3,
+            worktree,
+        ) {
+            Ok(project) => (project, false, resolution_cause),
+            Err(code) => (None, true, code),
+        }
+    };
     let verified = resolved.is_some();
     let mut st = state.lock().recover_poison();
     let unchanged = generation == st.instance_id
@@ -12256,7 +12310,7 @@ fn announce_communication_project_inner(
                 },
             );
         } else if foreign
-            && source == CommunicationProjectSource::T3
+            && (source == CommunicationProjectSource::T3 || command_client(&st, conn_id, host))
             && let Some(owner) = &owner
         {
             st.native_project_retries.insert(
@@ -12265,7 +12319,7 @@ fn announce_communication_project_inner(
                     sequence: announcement_sequence,
                     owner: owner.clone(),
                     worker: proof_host.clone(),
-                    source: CommunicationProjectSource::T3,
+                    source,
                     command: None,
                     root: root.to_owned(),
                     host: host.to_owned(),
@@ -12362,7 +12416,38 @@ fn announce_communication_project_inner(
         None
     };
     invalidate_human_authority(&mut st);
+    let from_desktop = project.is_some() && command_client(&st, conn_id, host);
     drop(st);
+    if from_desktop && let Err(code) = native_delegation::operator_grant::open(state, conn_id) {
+        warn!("mandat de Bridget Desktop non établi : {code}");
+        // Un poste momentanément injoignable sera relu à son prochain signal.
+        if foreign
+            && matches!(
+                code.as_str(),
+                "origin_worker_unavailable" | "origin_proof_busy" | "origin_proof_unavailable"
+            )
+            && let Some(owner) = &owner
+        {
+            let mut st = state.lock().recover_poison();
+            if command_client(&st, conn_id, host)
+                && !st.native_project_retries.contains_key(conn_id)
+            {
+                st.native_project_retries.insert(
+                    conn_id.to_owned(),
+                    NativeProjectRetry {
+                        sequence: announcement_sequence,
+                        owner: owner.clone(),
+                        worker: proof_host.clone(),
+                        source,
+                        command: None,
+                        root: root.to_owned(),
+                        host: host.to_owned(),
+                        worktree: worktree.map(str::to_owned),
+                    },
+                );
+            }
+        }
+    }
     let warnings = if project.is_none() {
         if let Some(diag) = diag_to_log {
             eprintln!("bridget_communication_project {diag}");
@@ -17176,6 +17261,8 @@ fn handle_worker_message(
                     || capabilities.contains(&WorkerCapability::CandidateProbeV2))
                 && (!capabilities.contains(&WorkerCapability::OriginProjectContextV1)
                     || capabilities.contains(&WorkerCapability::OriginProofV1))
+                && (!capabilities.contains(&WorkerCapability::PrivateIdentityV1)
+                    || capabilities.contains(&WorkerCapability::OriginProofV1))
                 && (!capabilities.contains(&WorkerCapability::ModelOptionsV1)
                     || capabilities.contains(&WorkerCapability::ProviderCatalogueV1))
                 && (!capabilities.contains(&WorkerCapability::WorkspaceViewCreateV1)
@@ -17202,6 +17289,7 @@ fn handle_worker_message(
                             | WorkerCapability::ExecutionStatusV1
                             | WorkerCapability::NeutralContextV1
                             | WorkerCapability::ProgramCompatibilityV1
+                            | WorkerCapability::PrivateIdentityV1
                     ) || (crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED
                         && matches!(capability, WorkerCapability::WorkspaceViewCreateV1))
                 })

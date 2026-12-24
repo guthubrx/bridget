@@ -1745,6 +1745,68 @@ fn cycle_de_vie(
         .map(|entree| entree.lifecycle_state)
 }
 
+/// Travail lancé depuis Bridget Desktop : le service redémarre, son client
+/// n'est pas encore revenu. Le vrai démarrage doit reprendre ce travail, et
+/// seulement lui si l'accès a été retiré entre-temps.
+#[test]
+#[cfg(not(feature = "operator-recovery"))]
+fn redemarrage_reprend_un_travail_de_bridget_desktop_sauf_si_l_acces_est_retire() {
+    for retire in [false, true] {
+        let (mut st, config, rx, _reader) = fixture_with_reader("redemarrage-bureau");
+        let mut task = mission_native(&mut st, &rx, "r-bureau", "working");
+        let project = bridget_transport::protocol::CommunicationProject {
+            host: st.host.clone(),
+            root: task.cwd.clone(),
+        };
+        let parent = bridget_transport::protocol::ProviderPermissions {
+            version: 1,
+            source: "operator_grant".into(),
+            run_id: Uuid::new_v4().to_string(),
+            provider_session_id: task.owner.clone(),
+            provider_instance_id: task.owner_instance.clone(),
+            revision: 1,
+            driver: "operator".into(),
+            cwd: task.cwd.clone(),
+            runtime_mode: "full-access".into(),
+            interaction_mode: "default".into(),
+            provider_policy: bridget_transport::protocol::operator_full_policy(),
+        };
+        let host = st.host.clone();
+        st.delegation_store.set_operator_host(&host, true).unwrap();
+        st.delegation_store
+            .set_mandate(&parent, &project, SpawnPosture::Development)
+            .unwrap();
+        task.permission_snapshot = Some(bridget_transport::protocol::NativePermissionSnapshot {
+            version: 1,
+            source: "operator_grant".into(),
+            owner_agent_id: task.owner.clone(),
+            owner_instance_id: task.owner_instance.clone(),
+            parent,
+            child_policy: json!({"kind":"codex","approval_policy":"never","approvals_reviewer":"user",
+                "sandbox_policy":{"type":"dangerFullAccess"}}),
+            project_cwd: task.cwd.clone(),
+        });
+        st.delegation_store.save(&task).unwrap();
+        if retire {
+            st.delegation_store.set_operator_host(&host, false).unwrap();
+        }
+        st.router.unregister_by_conn("conn-1");
+        redemarrer_flotte(&mut st, &config);
+        let reprises = super::super::reserve_managed_recoveries(&mut st, unix_timestamp()).unwrap();
+        let after = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+        if retire {
+            assert!(reprises.is_empty());
+            assert_eq!(after.state, "failed");
+            assert_eq!(after.error.as_deref(), Some("permission_not_inherited"));
+        } else {
+            assert_eq!(reprises.len(), 1, "{:?}", after.error);
+            assert_eq!(reprises[0].0.lease.name, task.child);
+            assert_eq!(after.state, "working");
+        }
+        drop(st);
+    }
+}
+
 #[test]
 fn native149_redemarrage_echoue_les_missions_engagees_sans_relancer_ni_toucher_aux_durables() {
     use crate::desired_state::DesiredLifecycleState::{Running, Stopped};
