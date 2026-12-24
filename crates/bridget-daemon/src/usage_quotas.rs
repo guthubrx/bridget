@@ -3917,37 +3917,46 @@ fn parse_claude_oauth_usage_response(val: &Value, now: i64) -> Option<ClaudeOAut
     })
 }
 
-fn read_local_claude_oauth_token(profile_dir: Option<&str>) -> Option<String> {
-    let extract = |raw: &str| -> Option<String> {
-        let val: Value = serde_json::from_str(raw.trim()).ok()?;
-        val.get("claudeAiOauth")
-            .and_then(|o| o.get("accessToken"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    if let Some(dir) = profile_dir.filter(|s| !s.trim().is_empty()) {
-        let p = Path::new(dir).join(".credentials.json");
-        if let Ok(raw) = fs::read_to_string(p)
-            && let Some(tok) = extract(&raw)
-        {
-            return Some(tok);
-        }
+fn parse_claude_oauth_token(raw: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    value
+        .get("claudeAiOauth")?
+        .get("accessToken")?
+        .as_str()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+fn read_claude_oauth_file(dir: &Path) -> Option<String> {
+    let raw = fs::read(dir.join(".credentials.json")).ok()?;
+    parse_claude_oauth_token(&raw)
+}
+
+fn read_claude_oauth_token(
+    profile_dir: Option<&Path>,
+    default_dir: Option<&Path>,
+    read_default_keychain: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(dir) = profile_dir
+        && Some(dir) != default_dir
+    {
+        // Les identifiants par défaut ne prouvent pas le compte d'un profil séparé.
+        return read_claude_oauth_file(dir);
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home)
-            .join(".claude")
-            .join(".credentials.json");
-        if let Ok(raw) = fs::read_to_string(p)
-            && let Some(tok) = extract(&raw)
-        {
-            return Some(tok);
-        }
-    }
+    default_dir
+        .and_then(read_claude_oauth_file)
+        .or_else(read_default_keychain)
+}
+
+fn local_default_claude_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
+}
+
+fn read_default_claude_keychain() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("security")
+        let out = Command::new("security")
             .args([
                 "find-generic-password",
                 "-s",
@@ -3958,13 +3967,13 @@ fn read_local_claude_oauth_token(profile_dir: Option<&str>) -> Option<String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()
-            && out.status.success()
-            && let Ok(text) = String::from_utf8(out.stdout)
-            && let Some(tok) = extract(&text)
-        {
-            return Some(tok);
+            .ok()?;
+        if !out.status.success() {
+            return None;
         }
+        parse_claude_oauth_token(&out.stdout)
     }
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
@@ -3975,8 +3984,16 @@ fn probe_claude_oauth_usage(
     now: i64,
 ) -> Result<ClaudeOAuthUsageResult, String> {
     let body = if is_local {
-        let token = read_local_claude_oauth_token(profile_dir)
-            .ok_or_else(|| "jeton OAuth Claude introuvable localement".to_string())?;
+        let default_dir = local_default_claude_dir();
+        let profile_dir = profile_dir
+            .filter(|dir| !dir.trim().is_empty())
+            .map(Path::new);
+        let token = read_claude_oauth_token(
+            profile_dir,
+            default_dir.as_deref(),
+            read_default_claude_keychain,
+        )
+        .ok_or_else(|| "identifiants de sonde Claude indisponibles pour ce profil".to_string())?;
         let resp =
             minreq::get("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")
                 .with_header("Authorization", format!("Bearer {token}"))
@@ -6588,6 +6605,17 @@ fn collect_usage_targeted_inner(
             Some((_, prev_is_local, _)) => group.is_local && !prev_is_local,
         };
         if !fresh && prefer_slot {
+            if group.is_local
+                && let Some(dir) = group
+                    .profile_dir
+                    .as_deref()
+                    .filter(|dir| !dir.trim().is_empty())
+                && Some(Path::new(dir)) != local_default_claude_dir().as_deref()
+                && read_claude_oauth_file(Path::new(dir)).is_none()
+            {
+                // Une autre machine peut mesurer le même compte avec son propre profil.
+                continue;
+            }
             claude_oauth_jobs.insert(
                 acc_key,
                 (
@@ -9090,6 +9118,56 @@ mod tests {
         assert!(html.contains("Disponible"));
         assert!(!html.contains("100 %</span>"));
         assert!(!html.contains("unknown"));
+    }
+
+    #[test]
+    fn claude_oauth_profile_never_borrows_default_credentials() {
+        let root = std::env::temp_dir().join(format!(
+            "bridget-claude-oauth-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let scoped = root.join("compte-separe");
+        let primary = root.join("compte-principal");
+        fs::create_dir_all(&scoped).unwrap();
+        fs::create_dir_all(&primary).unwrap();
+        fs::write(
+            primary.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"essai-principal"}}"#,
+        )
+        .unwrap();
+
+        let unreachable_keychain = || panic!("le trousseau principal ne doit pas être lu");
+        assert_eq!(
+            read_claude_oauth_token(Some(&scoped), Some(&primary), unreachable_keychain),
+            None
+        );
+        fs::write(scoped.join(".credentials.json"), r#"{"claudeAiOauth":{}}"#).unwrap();
+        assert_eq!(
+            read_claude_oauth_token(Some(&scoped), Some(&primary), unreachable_keychain),
+            None
+        );
+        fs::write(
+            scoped.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"essai-separe"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_claude_oauth_token(Some(&scoped), Some(&primary), unreachable_keychain).as_deref(),
+            Some("essai-separe")
+        );
+        assert_eq!(
+            read_claude_oauth_token(None, Some(&primary), unreachable_keychain).as_deref(),
+            Some("essai-principal")
+        );
+        assert_eq!(
+            read_claude_oauth_token(Some(&primary), None, unreachable_keychain).as_deref(),
+            Some("essai-principal")
+        );
+        assert_eq!(
+            read_claude_oauth_token(None, None, || Some("essai-trousseau".into())).as_deref(),
+            Some("essai-trousseau")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
