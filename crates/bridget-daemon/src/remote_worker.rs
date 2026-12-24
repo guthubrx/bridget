@@ -9665,6 +9665,7 @@ impl WorkerRuntime {
                                     &self.config.state_root.join("sessions"),
                                     &start.child_id,
                                     &source.child_id,
+                                    start.deadline_at,
                                     start.resume_fallback_context.as_ref(),
                                 )
                             })

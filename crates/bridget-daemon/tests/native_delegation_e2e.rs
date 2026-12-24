@@ -585,10 +585,14 @@ fn provider_recovery152(complete152: bool) -> String {
        agent_id=os.environ.get("BRIDGET_AGENT_ID"),
        argv=sys.argv[1:],
        native_bootstrap=json.loads(os.environ.get("BRIDGET_NATIVE_MISSION_BOOTSTRAP", "null")))"#;
-    let resumed_init = r#"initialized = "--resume" in args
-if initialized:
-    emit({"type": "system", "subtype": "init", "model": model,
-          "session_id": args[args.index("--resume") + 1]})
+    let resumed_init = r#"initialized = False
+if "--resume" in args:
+    emit({"type": "system", "subtype": "hook_started"})
+    init = json.loads(sys.stdin.readline())
+    assert init["type"] == "control_request" and init["request"]["subtype"] == "initialize"
+    assert init["request_id"] == "bridget-resume"
+    emit({"type": "control_response", "response":{"subtype":"success","request_id":init["request_id"]}})
+    record("resume_ready")
 for line in sys.stdin:"#;
     let permissions = r#"mode = args[args.index("--permission-mode") + 1]
 assert mode == "dontAsk"
@@ -620,6 +624,10 @@ if "--restricted" not in args:
     };
     let observed_init = r#"def emit(frame):
     if frame.get("type") == "system" and frame.get("subtype") == "init":
+        if "--resume" in args:
+            frame["session_id"] = args[args.index("--resume") + 1]
+            if os.path.exists(os.path.join(os.path.dirname(evidence), "wrong-resume339")):
+                frame["session_id"] = "nouvelle-session"
         frame.update(permissionMode=mode, tools=tools, cwd=os.getcwd())
         record("init152", instance_id=os.environ.get("BRIDGET_AGENT_INSTANCE_ID"),
                frame=frame, config_dir=profile, argv=sys.argv[1:])
@@ -2661,6 +2669,43 @@ fn resume339_e2e_claude_nouvel_enfant_meme_conversation() {
             .windows(2)
             .any(|p| p[0] == "--resume" && p[1] == session.trim())
     );
+    assert!(!format!("{events:?}").contains("SECRET-339"));
+    let ready = events
+        .iter()
+        .position(|e| e["event"] == "resume_ready")
+        .unwrap();
+    let prompt = events.iter().rposition(|e| e["event"] == "prompt").unwrap();
+    let init = events
+        .iter()
+        .rposition(|e| e["event"] == "init152")
+        .unwrap();
+    assert!(ready < prompt && prompt < init);
+    wait_closed339(&f, new_id);
+    // Le premier tour a déjà été envoyé. Même avec un repli explicite,
+    // une identité contradictoire ne doit lancer ni repli ni second tour.
+    fs::write(f.root.join("wrong-resume339"), "1").unwrap();
+    let mut invalid = delegate(&f.root, "wrong339", "RONDE_153_3");
+    if let NativeDelegationRequest::Delegate {
+        resume_task_id,
+        resume_fallback_context,
+        ..
+    } = &mut invalid
+    {
+        *resume_task_id = Some(new_id.into());
+        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
+            "SECRET-339".into(),
+        ));
+    }
+    let receipt = f.request(&mut parent, invalid);
+    assert!(receipt["session_resumed"].is_null());
+    let bad_id = receipt["task_id"].as_str().unwrap();
+    let failed = f.status_until(&mut parent, bad_id, "failed");
+    assert_eq!(failed["session_resumed"], false, "{failed}");
+    assert_eq!(failed["error"], "resume_session_missing", "{failed}");
+    wait_closed339(&f, bad_id);
+    let events = f.evidence();
+    assert_eq!(events.iter().filter(|e| e["event"] == "started").count(), 3);
+    assert_eq!(events.iter().filter(|e| e["event"] == "prompt").count(), 3);
     assert!(!format!("{events:?}").contains("SECRET-339"));
 }
 

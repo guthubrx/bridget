@@ -7048,6 +7048,9 @@ pub enum WrapperToDaemon {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         receipt_probe: bool,
     },
+    /// L'enfant authentifié a reçu une session différente de celle demandée
+    /// ou a perdu le moteur avant la confirmation du premier tour.
+    SessionResumeRejected,
     /// La session native a démarré dans un terminal qui possède son cycle de
     /// vie. Fait lié à la connexion, à réannoncer après chaque reconnexion.
     /// Ne se déduit ni du protocole fournisseur ni de la présence d'un journal.

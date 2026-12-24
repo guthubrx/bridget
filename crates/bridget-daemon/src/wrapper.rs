@@ -4917,9 +4917,10 @@ fn spawn_managed_session_transport(
     socket: &Path,
     repair: Option<(&serde_json::Value, &str)>,
     session_root: &Path,
-    resume_id: Option<&str>,
+    resume: Option<(&str, &crate::native_session::Launch)>,
     neutral: Option<&NeutralReader>,
 ) -> Result<Box<dyn ManagedSession>, Box<dyn std::error::Error>> {
+    let resume_id = resume.map(|(id, _)| id);
     let child_policy = repair
         .map(|v| Ok(Some(v.0.clone())))
         .unwrap_or_else(|| {
@@ -5090,13 +5091,16 @@ fn spawn_managed_session_transport(
                 neutral: neutral.cloned(),
             };
             let environment = string_environment(mcp_environment);
-            if let Some(id) = resume_id {
-                return Ok(Box::new(ClaudeStreamJsonTransport::spawn_resuming(
-                    options,
-                    &environment,
-                    inherit_stderr,
-                    id,
-                )?));
+            if let Some((id, launch)) = resume {
+                return Ok(Box::new(
+                    ClaudeStreamJsonTransport::spawn_resuming_with_budget(
+                        options,
+                        &environment,
+                        inherit_stderr,
+                        id,
+                        launch.remaining(),
+                    )?,
+                ));
             }
             if inherit_stderr {
                 Ok(Box::new(
@@ -5721,7 +5725,7 @@ fn spawn_initial_managed_transport(
                 socket,
                 None,
                 session_root,
-                id,
+                id.zip(native.and_then(|bootstrap| bootstrap.resume.as_ref())),
                 neutral,
             )
         };
@@ -5738,6 +5742,34 @@ fn spawn_initial_managed_transport(
         } else {
             Ok((spawn(None)?, None, None))
         }
+    }
+}
+
+/// Publier avant tout résultat du premier tour, y compris si EOF arrive
+/// entre deux passages dans la boucle. Un rejet interdit toute relance.
+fn publish_resume_confirmation(
+    writer: &Arc<Mutex<Option<BufWriter<UnixStream>>>>,
+    transport: &dyn ManagedSession,
+    resumed: &mut Option<bool>,
+) -> bool {
+    use bridget_transport::managed_session::ResumeConfirmation;
+    match transport.resume_confirmation() {
+        Some(ResumeConfirmation::Rejected) => {
+            send_wrapper_message(writer, WrapperToDaemon::SessionResumeRejected);
+            false
+        }
+        Some(ResumeConfirmation::Confirmed) if resumed.is_none() => {
+            *resumed = Some(true);
+            send_wrapper_message(
+                writer,
+                WrapperToDaemon::JournalReady {
+                    session_resumed: *resumed,
+                    receipt_probe: false,
+                },
+            );
+            true
+        }
+        _ => true,
     }
 }
 
@@ -6368,7 +6400,7 @@ fn launch_session_with_status(
         .and_then(|context| context.store_root.parent())
         .unwrap_or(&state_root)
         .join("sessions");
-    let (mut transport, session_resumed, tui_binding) = spawn_initial_managed_transport(
+    let (mut transport, mut session_resumed, tui_binding) = spawn_initial_managed_transport(
         &mut interactive,
         agent_type,
         definition,
@@ -6720,6 +6752,9 @@ fn launch_session_with_status(
             consecutive_fast_failures = 0;
         }
         let events = transport.drain_events();
+        if !publish_resume_confirmation(&writer, transport.as_ref(), &mut session_resumed) {
+            break;
+        }
         if let Err(error) = idempotent_deliveries.retry_reply(&writer) {
             error!("réponse conservée, reprise non confirmée : {error}");
             break;
@@ -7109,6 +7144,9 @@ fn launch_session_with_status(
             }
         }
         if !transport.is_alive() && workspace_repair_barrier.is_none() {
+            if !publish_resume_confirmation(&writer, transport.as_ref(), &mut session_resumed) {
+                break;
+            }
             if !handle_provider_dead_relaunch(
                 &writer,
                 &mut reader,

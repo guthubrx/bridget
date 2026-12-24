@@ -315,6 +315,14 @@ impl PrivateInstructions {
     }
 }
 
+/// Certains moteurs n'identifient la session chargée qu'au premier tour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResumeConfirmation {
+    Pending,
+    Confirmed,
+    Rejected,
+}
+
 /// Contrat commun d'une session enfant gérée.
 ///
 /// `Transport` porte la livraison et l'état de vie ; ce trait ajoute
@@ -424,6 +432,11 @@ pub trait ManagedSession: Transport {
     /// Une implémentation qui ne peut pas attester son identité la laisse
     /// absente : le consommateur doit refuser les opérations qui la requièrent.
     fn provider_identity(&self) -> Option<ManagedProviderIdentity> {
+        None
+    }
+
+    /// None pour les pilotes dont le démarrage vérifie déjà le fil.
+    fn resume_confirmation(&self) -> Option<ResumeConfirmation> {
         None
     }
 

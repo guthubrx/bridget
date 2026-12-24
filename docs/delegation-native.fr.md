@@ -10,6 +10,8 @@ Seul le propriétaire peut reprendre la conversation. La machine, la connexion, 
 
 Consultez `session_resumed` dans le reçu puis dans `bridget_task_status`. La valeur `null` signifie que la preuve manque encore, `true` confirme la reprise et `false` indique l’absence de reprise. Si le moteur ne peut reprendre la session, Bridget refuse ou échoue avant la consigne avec `resume_session_missing`. Pour autoriser une session neuve, fournissez dès la demande `resume_fallback_context` (65 536 octets UTF-8 au total avec `task`). Bridget le place avant la consigne uniquement dans ce cas. Le moteur reçoit alors ce texte. Évitez les secrets.
 
+Claude peut confirmer l’identité de la conversation après la première consigne. Pendant cette attente, `session_resumed` reste à `null`. Un identifiant différent fait échouer la mission avec `resume_session_missing`. Si la consigne a déjà été envoyée, aucun repli automatique ne la répète. Voir la [décision 288](decisions/288-reprise-conversation.md).
+
 En cas de refus, vérifiez la tâche et son propriétaire (`resume_task_unavailable`), la fin de la garde ou de l’autre mission (`resume_task_active`), la disponibilité du même compte et du modèle (`resume_route_unavailable`) ou le dossier conservé (`resume_workspace_missing`). Pour retrouver un reçu après une coupure, rejouez les arguments à l’identique, contexte compris.
 
 ## Continuer le travail confié — version 0.8.8

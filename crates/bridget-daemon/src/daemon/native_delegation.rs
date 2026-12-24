@@ -17224,6 +17224,7 @@ pub(super) fn native_child_env(
                             .join("sessions"),
                         &task.child,
                         &source.child_id,
+                        prepared.lease.deadline_at,
                         task.resume_fallback(),
                     )
                 })

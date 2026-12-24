@@ -19,7 +19,27 @@ const USED_FALLBACK: &str = "resume_used_fallback";
 #[serde(deny_unknown_fields)]
 pub(crate) struct Launch {
     pub source_child: String,
+    #[serde(default)]
+    deadline_at: Option<i64>,
     fallback: bool,
+}
+
+impl Launch {
+    // Réserver deux secondes à l'enregistrement de l'enfant avant
+    // l'échéance absolue de son bail, y compris après un lancement retardé.
+    pub(crate) fn remaining(&self) -> std::time::Duration {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let Some(deadline) = self.deadline_at else {
+            return Duration::MAX;
+        };
+        Duration::from_secs(deadline.max(0) as u64)
+            .saturating_sub(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or(Duration::MAX),
+            )
+            .saturating_sub(Duration::from_secs(2))
+    }
 }
 
 fn filename(protocol: &str) -> Option<&'static str> {
@@ -61,6 +81,7 @@ pub(crate) fn stage(
     root: &Path,
     child: &str,
     source_child: &str,
+    deadline_at: i64,
     fallback: Option<&ResumeFallbackContext>,
 ) -> Result<Launch, &'static str> {
     directory(root, source_child)?;
@@ -76,6 +97,7 @@ pub(crate) fn stage(
     }
     Ok(Launch {
         source_child: source_child.into(),
+        deadline_at: Some(deadline_at),
         fallback: fallback.is_some(),
     })
 }
@@ -118,6 +140,9 @@ pub(crate) fn start(
         } else {
             None
         };
+        if launch.remaining().is_zero() {
+            return Err(MISSING.into());
+        }
         let existing = load(root, child, protocol);
         // Une reprise technique du même enfant conserve le choix de repli,
         // même si le premier processus est mort avant JournalReady.
@@ -132,14 +157,22 @@ pub(crate) fn start(
         let attempt = requested.as_deref().map(|id| spawn(Some(id)));
         match attempt {
             Some(Ok(mut transport)) => {
-                if transport.durable_session_id() != requested {
+                use bridget_transport::managed_session::ResumeConfirmation;
+                let confirmation = transport.resume_confirmation();
+                let pending = confirmation == Some(ResumeConfirmation::Pending);
+                if confirmation == Some(ResumeConfirmation::Rejected)
+                    || (!pending && transport.durable_session_id() != requested)
+                {
                     transport.stop();
                     return Err(MISSING.into());
                 }
                 if used_fallback && let Some(context) = fallback {
                     transport.set_resume_fallback(mission, context)?;
                 }
-                (transport, Some(!used_fallback))
+                (
+                    transport,
+                    (!pending || used_fallback).then_some(!used_fallback),
+                )
             }
             Some(Err(error))
                 if matches!(
@@ -151,7 +184,7 @@ pub(crate) fn start(
             }
             _ => {
                 let context = fallback.ok_or(MISSING)?;
-                if existing.is_some() {
+                if existing.is_some() || launch.remaining().is_zero() {
                     // Un redémarrage du même enfant ne doit pas revenir
                     // silencieusement au fil d'origine après un repli.
                     return Err(MISSING.into());
@@ -243,6 +276,26 @@ mod tests {
     }
 
     #[test]
+    fn resume339_bail_expire_interdit_la_reprise_et_le_repli() {
+        let root = std::env::temp_dir().join(format!("bridget-bail-{}", uuid::Uuid::new_v4()));
+        let child = uuid::Uuid::new_v4().to_string();
+        let source = uuid::Uuid::new_v4().to_string();
+        let context = ResumeFallbackContext("privé".into());
+        let launch = stage(&root, &child, &source, 0, Some(&context)).unwrap();
+        assert!(launch.remaining().is_zero());
+        let result = start(
+            &root,
+            &child,
+            "test",
+            "claude_stream_json",
+            Some(&launch),
+            |_| panic!("bail expiré"),
+        );
+        assert_eq!(result.err().unwrap().to_string(), MISSING);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn resume339_repli_uniquement_avant_la_mission_et_hors_journal() {
         let root = std::env::temp_dir().join(child());
         let source = child();
@@ -278,7 +331,7 @@ done
             let trace = root.join(format!("{new}.input"));
             let secret = "SENTINELLE-339";
             let context = ResumeFallbackContext(secret.into());
-            let launch = stage(&root, &new, &source, allow.then_some(&context)).unwrap();
+            let launch = stage(&root, &new, &source, i64::MAX, allow.then_some(&context)).unwrap();
             assert!(!serde_json::to_string(&launch).unwrap().contains(secret));
             let mut attempts = Vec::new();
             let result = start(

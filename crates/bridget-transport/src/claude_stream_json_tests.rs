@@ -2963,7 +2963,6 @@ fn resume339_claude_identifiant_confirme_ou_refus_sans_tour() {
         &fake,
         r#"#!/bin/sh
 [ "$1" = "--resume" ] && [ "$2" = "ancien" ] || exit 11
-echo '{"type":"control_response","session_id":"ancien","response":{"request_id":"bridget-resume","subtype":"success"}}'
 printf '%s\n' "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$3\"}"
 while IFS= read -r line; do echo "$line" >> "$4"; done
 "#,
@@ -2999,4 +2998,122 @@ fn resume339_arguments_prives_non_journalises_par_le_parent() {
     let input =
         serde_json::json!({"arguments":{"resume_fallback_context":"secret339","task":"travail"}});
     assert!(!compact_tool_input(&input).contains("secret339"));
+}
+
+#[test]
+fn resume339_claude_initialize_avant_consigne_et_preuve_tardive() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("bridget-init-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let fake = root.join("claude");
+    fs::write(&fake,r#"#!/usr/bin/python3
+import sys,json,time
+assert sys.argv[1:3]==["--resume","ancien"]
+case=sys.argv[3]
+def emit(**data): print(json.dumps(data),flush=True)
+def missing():
+    emit(type="result",subtype="error_during_execution",is_error=True,errors=["No conversation found with session ID: ancien"])
+    sys.exit(1)
+if case=="missing-early": missing()
+if case=="slow":
+    emit(type="system",subtype="hook_started")
+    time.sleep(8.5)
+    emit(type="system",subtype="hook_response")
+request=json.loads(input())
+assert request==dict(type="control_request",request_id="bridget-resume",request={"subtype":"initialize"})
+if case=="missing": missing()
+if case=="exit": sys.exit(1)
+emit(type="control_response",response=dict(request_id="autre",subtype="success"))
+if case=="timeout": input(); sys.exit(2)
+emit(type="control_response",response=dict(request_id="bridget-resume",subtype="error" if case=="error" else "success"))
+frame=json.loads(input())
+assert frame["type"]=="user"
+if case=="exit-late": sys.exit(1)
+if case=="missing-late": missing()
+emit(type="system",subtype="init",session_id="neuf" if case=="different" else "ancien")
+emit(type="result",is_error=False,result="réponse du tour")
+for line in sys.stdin: pass
+"#).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    for case in [
+        "missing-early",
+        "missing",
+        "exit",
+        "error",
+        "slow",
+        "known",
+        "different",
+        "exit-late",
+        "missing-late",
+        "timeout",
+    ] {
+        let mut opts = options();
+        opts.command = fake.to_string_lossy().into_owned();
+        opts.args = vec![case.into()];
+        opts.agent_name = Some(case.into());
+        opts.session_store_root = Some(root.clone());
+        let started = Instant::now();
+        let remaining = if case == "timeout" {
+            Duration::from_millis(650)
+        } else {
+            Duration::from_secs(60)
+        };
+        let launch = ClaudeStreamJsonTransport::spawn_resuming_with_budget(
+            opts,
+            &[],
+            false,
+            "ancien",
+            remaining,
+        );
+        let store = ProviderSessionStore::new(&root, case);
+        assert!(store.load().is_none());
+        if matches!(
+            case,
+            "missing-early" | "missing" | "exit" | "error" | "timeout"
+        ) {
+            assert!(
+                matches!(launch,Err(TransportError::DeliveryFailed(reason)) if reason=="resume_session_missing"),
+                "{case}"
+            );
+            if case == "timeout" {
+                assert!(started.elapsed() >= remaining);
+                assert!(started.elapsed() < Duration::from_secs(4));
+            }
+            continue;
+        }
+        let mut transport = launch.unwrap();
+        assert_eq!(
+            transport.resume_confirmation(),
+            Some(ResumeConfirmation::Pending)
+        );
+        transport.deliver(&message("mission")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while transport.resume_confirmation() == Some(ResumeConfirmation::Pending)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if matches!(case, "slow" | "known") {
+            assert_eq!(
+                transport.resume_confirmation(),
+                Some(ResumeConfirmation::Confirmed)
+            );
+            assert_eq!(store.load().as_deref(), Some("ancien"));
+        } else {
+            assert_eq!(
+                transport.resume_confirmation(),
+                Some(ResumeConfirmation::Rejected)
+            );
+            assert!(store.load().is_none());
+            assert!(!transport.drain_events().iter().any(|e| matches!(
+                e.kind,
+                ManagedEventKind::TurnFinished {
+                    terminal: crate::ManagedTerminal::Completed,
+                    ..
+                }
+            )));
+        }
+        transport.stop();
+    }
+    fs::remove_dir_all(root).unwrap();
 }

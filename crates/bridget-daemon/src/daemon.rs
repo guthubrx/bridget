@@ -19118,6 +19118,9 @@ fn handle_wrapper_message_with_peer(
             wrapper_dispatch::on_disk_space(fact, conn_id, state)
         }
 
+        WrapperToDaemon::SessionResumeRejected => {
+            wrapper_dispatch::on_session_resume_rejected(conn_id, state)
+        }
         WrapperToDaemon::JournalReady {
             receipt_probe,
             session_resumed,

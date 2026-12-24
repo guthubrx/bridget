@@ -12,7 +12,7 @@ use crate::journal::{JournalFailureSink, JournalLiveFeed, JournalWriter, with_tu
 use crate::managed_session::{
     ManagedEvent, ManagedEventKind, ManagedEventOrigin, ManagedEventSource,
     ManagedProviderIdentity, ManagedSession, ManagedSessionDescriptor, ManagedTerminal,
-    stop_owned_child,
+    ResumeConfirmation, stop_owned_child,
 };
 use crate::poison::RecoverPoison;
 use crate::protocol::{
@@ -253,7 +253,33 @@ struct QueueState {
     pending_interrupt: Option<String>,
 }
 
+// Les missions natives disposent d'un bail de 300 s, distinct du délai
+// CLI de 10 s. Le maître attend 30 s pour la confirmation distante.
+// Laisser 10 s à la préparation et au transport, puis borner par le bail.
+const RESUME_HANDSHAKE: Duration = Duration::from_secs(20);
+
+struct StrictResume {
+    expected: String,
+    ready: Option<mpsc::Sender<()>>,
+    state: Arc<Mutex<ResumeConfirmation>>,
+    initialize_sent: Arc<AtomicBool>,
+}
+
+impl StrictResume {
+    fn allow_prompt(&mut self) {
+        if let Some(tx) = self.ready.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    fn reject(&mut self) {
+        *self.state.lock().recover_poison() = ResumeConfirmation::Rejected;
+        self.ready.take();
+    }
+}
+
 pub struct ClaudeStreamJsonTransport {
+    resume_confirmation: Option<Arc<Mutex<ResumeConfirmation>>>,
     permission_observation: Arc<Mutex<Option<(String, Value, u64, Option<String>)>>>,
     user_inputs: Arc<Mutex<Vec<(ChildProviderRequest, bool)>>>,
     connection_id: String,
@@ -311,12 +337,28 @@ impl ClaudeStreamJsonTransport {
         inherit_stderr: bool,
         session_id: &str,
     ) -> Result<Self, TransportError> {
+        Self::spawn_resuming_with_budget(
+            options,
+            environment,
+            inherit_stderr,
+            session_id,
+            RESUME_HANDSHAKE,
+        )
+    }
+
+    pub fn spawn_resuming_with_budget(
+        options: ClaudeStreamJsonOptions,
+        environment: &[(String, String)],
+        inherit_stderr: bool,
+        session_id: &str,
+        remaining: Duration,
+    ) -> Result<Self, TransportError> {
         Self::spawn_with_environment_and_policy(
             options,
             environment,
             inherit_stderr,
             BackgroundWaitPolicy::default(),
-            Some(session_id),
+            Some((session_id, remaining.min(RESUME_HANDSHAKE))),
         )
     }
 
@@ -333,7 +375,7 @@ impl ClaudeStreamJsonTransport {
         environment: &[(String, String)],
         inherit_stderr: bool,
         background_policy: BackgroundWaitPolicy,
-        strict_resume: Option<&str>,
+        strict_resume: Option<(&str, Duration)>,
     ) -> Result<Self, TransportError> {
         if options.queue_capacity == 0 {
             return Err(TransportError::DeliveryFailed(
@@ -346,9 +388,15 @@ impl ClaudeStreamJsonTransport {
             }
             _ => None,
         };
+        let started = Instant::now();
+        let budget = strict_resume.map_or(Duration::ZERO, |(_, budget)| budget);
+        let strict_resume = strict_resume.map(|(id, _)| id);
+        let resume_confirmation =
+            strict_resume.map(|_| Arc::new(Mutex::new(ResumeConfirmation::Pending)));
+        let initialize_sent = Arc::new(AtomicBool::new(false));
         let mut confirmation = None;
         let attempted_resume = if let Some(id) = strict_resume {
-            if id.is_empty() || options.neutral.is_some() {
+            if budget.is_zero() || id.is_empty() || options.neutral.is_some() {
                 return Err(TransportError::DeliveryFailed(
                     "resume_session_missing".into(),
                 ));
@@ -362,9 +410,8 @@ impl ClaudeStreamJsonTransport {
         };
         ensure_stream_arguments(&mut options.args)?;
 
-        // Ne pas attendre la première trame ici : le daemon accorde 10 s avant
-        // Connected et une reprise réelle peut dépasser ce plafond (~10,5 s).
-        // La validation `--resume` vit dans le reader, après le spawn.
+        // La reprise ordinaire reste asynchrone sous le délai CLI.
+        // Seule la nouvelle mission attend un accord avant son premier envoi.
         let spawned = spawn_claude_child(&options, environment, inherit_stderr)?
             .ok_or_else(|| TransportError::Io("impossible de lancer Claude".to_string()))?;
 
@@ -413,7 +460,13 @@ impl ClaudeStreamJsonTransport {
             confirmation
                 .as_ref()
                 .zip(strict_resume)
-                .map(|((tx, _), id)| (tx.clone(), id.to_owned())),
+                .zip(resume_confirmation.as_ref())
+                .map(|(((tx, _), id), state)| StrictResume {
+                    expected: id.to_owned(),
+                    ready: Some(tx.clone()),
+                    state: state.clone(),
+                    initialize_sent: initialize_sent.clone(),
+                }),
             writer.clone(),
             permission_observation.clone(),
             options.args.clone(),
@@ -450,6 +503,7 @@ impl ClaudeStreamJsonTransport {
             },
         );
         let transport = Self {
+            resume_confirmation,
             permission_observation,
             user_inputs,
             connection_id: format!("claude-stream-json-{pid}"),
@@ -471,18 +525,29 @@ impl ClaudeStreamJsonTransport {
             reader_handle: Mutex::new(Some(reader_handle)),
             worker_handle: Mutex::new(Some(worker_handle)),
         };
-        if let (Some(expected), Some((tx, rx))) = (strict_resume, confirmation) {
+        if let Some((tx, rx)) = confirmation {
             drop(tx);
             // Déclencher l'initialisation si le moteur attend une requête.
             // Le canal de contrôle ne contient aucune consigne.
-            let proof = match rx.recv_timeout(Duration::from_millis(250)) {
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    write_control(&transport.writer, "bridget-resume", "initialize")?;
-                    rx.recv_timeout(Duration::from_secs(8))
+            let proof = match rx.recv_timeout(
+                Duration::from_millis(250)
+                    .min(budget)
+                    .saturating_sub(started.elapsed()),
+            ) {
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < budget => {
+                    initialize_sent.store(true, Ordering::Release);
+                    write_control(&transport.writer, "bridget-resume", "initialize").map_err(
+                        |_| TransportError::DeliveryFailed("resume_session_missing".into()),
+                    )?;
+                    rx.recv_timeout(budget.saturating_sub(started.elapsed()))
                 }
                 other => other,
             };
-            if proof.ok().flatten().as_deref() != Some(expected) {
+            if proof.is_err()
+                || started.elapsed() >= budget
+                || !transport.is_alive()
+                || transport.resume_confirmation() == Some(ResumeConfirmation::Rejected)
+            {
                 return Err(TransportError::DeliveryFailed(
                     "resume_session_missing".into(),
                 ));
@@ -759,6 +824,12 @@ impl ManagedSession for ClaudeStreamJsonTransport {
             mode: PresenceMode::Cli,
             location: None,
         }
+    }
+
+    fn resume_confirmation(&self) -> Option<ResumeConfirmation> {
+        self.resume_confirmation
+            .as_ref()
+            .map(|state| *state.lock().recover_poison())
     }
 
     fn durable_session_id(&self) -> Option<String> {
@@ -2160,7 +2231,7 @@ fn spawn_reader(
     provider_kind: String,
     pinned_model: Option<String>,
     resume_bootstrap: Option<ResumeBootstrap>,
-    mut confirmation: Option<(mpsc::Sender<Option<String>>, String)>,
+    mut confirmation: Option<StrictResume>,
     writer: Writer,
     permission_observation: Arc<Mutex<Option<(String, Value, u64, Option<String>)>>>,
     launch_args: Vec<String>,
@@ -2219,6 +2290,37 @@ fn spawn_reader(
                             detail: closing.to_string(),
                         },
                     );
+                    break;
+                }
+            }
+            // Le succès de initialize autorise la première consigne sur Claude
+            // 2.1.358. Seul system/init permet de publier le fil et son statut.
+            if let Some(pending) = confirmation.as_mut() {
+                let control = value["type"] == "control_response"
+                    && value["response"]["request_id"] == "bridget-resume"
+                    && pending.initialize_sent.load(Ordering::Acquire);
+                let init = value["type"] == "system" && value["subtype"] == "init";
+                if init {
+                    if session_id_from_system_init(&value).as_deref() != Some(&pending.expected)
+                        || session_store
+                            .lock()
+                            .recover_poison()
+                            .as_ref()
+                            .is_some_and(|store| store.store(&pending.expected).is_err())
+                    {
+                        closing = "resume_session_missing";
+                        pending.reject();
+                        break;
+                    }
+                    *pending.state.lock().recover_poison() = ResumeConfirmation::Confirmed;
+                    pending.allow_prompt();
+                    confirmation = None;
+                } else if control && value["response"]["subtype"] == "success" {
+                    pending.allow_prompt();
+                } else if control || matches!(value["type"].as_str(), Some("result" | "assistant"))
+                {
+                    closing = "resume_session_missing";
+                    pending.reject();
                     break;
                 }
             }
@@ -2298,29 +2400,6 @@ fn spawn_reader(
                     } else {
                         *observed = None;
                     }
-                }
-            }
-            if confirmation.is_some() {
-                // Un accusé de contrôle seul ne prouve pas quelle conversation
-                // a été chargée. Seule l'initialisation du moteur fait foi.
-                let proof = session_id_from_system_init(&value);
-                let refused = value["type"] == "control_response"
-                    && value["response"]["request_id"] == "bridget-resume"
-                    && value["response"]["subtype"] != "success";
-                if (proof.is_some() || refused || value["type"] == "result")
-                    && let Some((sender, expected)) = confirmation.take()
-                {
-                    if proof.as_deref() != Some(&expected) {
-                        let _ = sender.send(None);
-                        break;
-                    }
-                    if let Some(store) = session_store.lock().recover_poison().as_ref()
-                        && store.store(&expected).is_err()
-                    {
-                        let _ = sender.send(None);
-                        break;
-                    }
-                    let _ = sender.send(proof);
                 }
             }
             if let Some(session_id) = session_id_from_system_init(&value) {
@@ -2834,6 +2913,10 @@ fn spawn_reader(
                 }
             };
             push_source(&events, raw, managed_event);
+        }
+        if let Some(mut pending) = confirmation {
+            closing = "resume_session_missing";
+            pending.reject();
         }
         alive.store(false, Ordering::SeqCst);
         let mut state = queue.0.lock().recover_poison();
