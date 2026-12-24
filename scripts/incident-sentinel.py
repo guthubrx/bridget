@@ -83,6 +83,8 @@ _SILENT_INCIDENT_MARKER_RE = re.compile(
     r"absent|impossible|echoue|échoue|failed|error|refused|unavailable|stuck"
     r")\b"
 )
+# Réponse à un avis du mainteneur : le signalement cité est le sien (inc-20261224-d0962b2c).
+_THANKS_FOR_REPORT_RE = re.compile(r"(?i)\bmerci (?:beaucoup )?(?:pour|de) (?:le|ce|ton|votre) signalement\b")
 _BENIGN_INFO_HEADER_RE = re.compile(r"(?i)^(?:info|avis|pour info|fyi)\b")
 
 
@@ -848,7 +850,7 @@ def detect_silent_maintainer_reports(
         # 3) Un avis purement informatif (ex. "Info Kairn : deploye en prod" ou
         #    reponse normale a un echange recent initie par le mainteneur) sans aucun
         #    marqueur d'incident/erreur respecte le contrat intent=information (0 reveil).
-        elif not _SILENT_INCIDENT_MARKER_RE.search(body) and (
+        elif not _SILENT_INCIDENT_MARKER_RE.search(_THANKS_FOR_REPORT_RE.sub("", body)) and (
             bool(row["recent_maint_contact"]) or _BENIGN_INFO_HEADER_RE.match(body)
         ):
             continue

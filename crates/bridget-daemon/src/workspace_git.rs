@@ -781,6 +781,34 @@ pub(crate) fn resolve_source_commit(
     Ok(base_commit)
 }
 
+// L'identité d'un dépôt est son adresse distante. Un dépôt qui n'en a pas ne
+// quitte pas son poste : son propre chemin le désigne, sans lien symbolique,
+// comme no_links dans prepare-project.py. Un chemin résolu par le système peut
+// changer l'écriture des accents sur macOS : ne pas le comparer. Git rend 1
+// quand l'adresse est absente ; tout autre échec ne prouve pas un dépôt lisible.
+pub(crate) fn identity_matches(origin: &GitOutput, root: &Path, expected: &str) -> bool {
+    if origin.truncated || !matches!(origin.code, Some(0 | 1)) {
+        return false;
+    }
+    origin.success() && origin.stdout.trim_end_matches(['\r', '\n']) == expected
+        || root.is_absolute() && root == Path::new(expected) && without_symlink(root)
+}
+
+// Chaque dossier est examiné sans barre finale ni « /. », qui feraient suivre
+// le lien par le système. Un dossier illisible ne prouve rien : refuser.
+fn without_symlink(root: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    root.components().all(|part| {
+        prefix.push(part);
+        match part {
+            std::path::Component::RootDir => true,
+            std::path::Component::Normal(_) => std::fs::symlink_metadata(&prefix)
+                .is_ok_and(|entry| !entry.file_type().is_symlink()),
+            _ => false,
+        }
+    })
+}
+
 // Le miroir configuré est lu sans modifier le checkout pendant Probe.
 // Un origin réseau reste un prérequis explicite : aucune connexion cachée.
 fn local_origin(cwd: &Path) -> Result<PathBuf, String> {

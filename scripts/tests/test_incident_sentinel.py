@@ -1154,6 +1154,10 @@ class IncidentSentinelTests(unittest.TestCase):
             ("Lot livré et activé, mais la commande reste indisponible.", True, 1),
             ("Lot livré et activé : status unavailable.", False, 1),
             ("Le lien est refusé par le daemon.", True, 1),
+            ("[Pilote DOT] Merci pour le signalement disque Cartae : ce dossier est à conserver.", True, 0),
+            ("[Pilote DOT] Merci pour le signalement disque Cartae : ce dossier est à conserver.", False, 1),
+            ("Merci pour le signalement. La livraison est en échec depuis.", True, 1),
+            ("Signalement : le lien ne revient pas.", True, 1),
         ):
             con = sqlite3.connect(":memory:")
             con.row_factory = sqlite3.Row

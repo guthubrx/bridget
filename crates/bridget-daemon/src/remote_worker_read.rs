@@ -362,10 +362,7 @@ impl WorkerReadView<'_> {
                 return Err(WorkerRefusal::PlacementMismatch);
             }
         };
-        if !origin.success()
-            || origin.truncated
-            || origin.stdout.trim_end_matches(['\r', '\n']) != mapping.expected_git_identity
-        {
+        if !crate::workspace_git::identity_matches(&origin, &root, &mapping.expected_git_identity) {
             let code = if !origin.success() {
                 "git_origin_unreadable"
             } else if origin.truncated {

@@ -473,7 +473,10 @@ def remote_inspect(request, registry_path):
         if request.get("commit"):
             origin = git(root, "config", "--local", "--no-includes",
                          "--get", "remote.origin.url", check=False)
-            require(origin.returncode == 0
+            # Un dépôt sans adresse distante est reconnu par son propre chemin.
+            # Un autre code que 0 ou 1 ne prouve pas un dépôt lisible.
+            require(origin.returncode in (0, 1) and Path(mapping["expected_git_identity"]) == root
+                    or origin.returncode == 0
                     and origin.stdout.decode().strip() == mapping["expected_git_identity"],
                     "project_preparation_destination_occupied")
         missing = bool(request.get("commit") and not commit_present(root, request["commit"]))
@@ -861,20 +864,30 @@ def prepare(request):
                 native_machine = machine(native, request)
                 key, mapping = select_mapping(native_machine, request, native)
                 if key not in native_machine.get("mappings", {}):
-                    physical = source.resolve()
+                    # Depuis un dossier de travail secondaire, rattacher le dépôt
+                    # principal : le dossier secondaire sera supprimé un jour.
+                    project = absolute(mapping["source_root"])
+                    physical = project.resolve()
                     home = Path.home().resolve()
                     protected = [target_registry.parent.resolve(), registry_path.parent.resolve(),
                                  home / ".cache/bridget-core", home / ".local/share/bridget-federation"]
                     require(physical != Path("/") and physical != home and not any(
                         contained(physical, root) or contained(root, physical) for root in protected),
                         "project_preparation_path_protected")
-                    origin = git(source, "config", "--local", "--no-includes",
+                    origin = git(project, "config", "--local", "--no-includes",
                                  "--get", "remote.origin.url", check=False)
-                    origin_url = origin.stdout.decode().strip() if origin.returncode == 0 else ""
+                    # git rend 1 quand la clé est absente : le dépôt reste sur ce poste
+                    # et son chemin suffit à le reconnaître.
+                    require(origin.returncode in (0, 1), "project_preparation_git_failed")
+                    origin_url = (origin.stdout.decode().strip() if origin.returncode == 0
+                                  else str(project))
+                    # Le worker borne une identité à 256 octets.
+                    require(origin.returncode == 0 or len(os.fsencode(origin_url)) <= 256,
+                            "project_preparation_git_remote_missing")
                     require(bool(origin_url) and len(origin_url) <= 2048
                             and not any(ord(c) < 32 for c in origin_url),
                             "project_preparation_git_remote_missing")
-                    mapping = dict(mapping, remote_root=str(source),
+                    mapping = dict(mapping, remote_root=str(project),
                                    expected_git_identity=origin_url)
                     publish_mapping(target_registry, request, key, mapping)
                 result = remote_inspect(dict(request, project_id=key), target_registry)
