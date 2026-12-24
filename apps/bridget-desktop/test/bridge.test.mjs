@@ -970,3 +970,23 @@ test('un relevé ouvert avant un renouvellement ne promet plus le compte après 
   assert.equal(expired.row.stale,true)
   assert.equal(rows[0].stale,false)
 })
+
+test('un poste chargé : la vérification des droits est relue seule, puis expliquée',async t=>{
+  const s=new Store(':memory:')
+  t.after(()=>s.close())
+  const p=s.project('/projet')
+  s.editProject(p.id,{settings:{bridget:true}})
+  const bridge=new Bridge({store:s,emit:()=>{}})
+  bridge.pause=1
+  let calls=0,failures=2,refusal='origin_proof_unavailable'
+  bridge.call=async()=>{calls++;if(calls<=failures)throw Object.assign(Error('refus'),{refusal});return {cwd_scope:'project',cwd_root:p.root,operator_grant:'full',features:{}}}
+  assert.equal((await bridge.authorize(p,{})).full,true)
+  assert.equal(calls,3)
+  calls=0;failures=99
+  await assert.rejects(bridge.authorize(p,{}))
+  assert.equal(calls,4,'essais bornés')
+  calls=0;refusal='delegation_grant_required'
+  await assert.rejects(bridge.authorize(p,{}))
+  assert.equal(calls,1,'un vrai refus de droits n’est jamais retenté')
+  assert.match(bridgeProblem('origin_proof_unavailable: x'),/très chargé/)
+})

@@ -11,6 +11,8 @@ const list=v=>Array.isArray(v)?v:[]
 const cut=(v,n=6000)=>typeof v==='string'?v.slice(0,n):''
 // Les diagnostics techniques restent consultables dans les références du reçu.
 // Le message affiché ne doit contenir ni trame brute ni identifiant de session.
+const busyStation='Ce poste n’a pas répondu à temps à Bridget. Il est sans doute très chargé, ou Bridget y redémarre. Votre texte est conservé : réessayez dans un instant.'
+const passing=new Set(['permission_attestation_unavailable','origin_worker_unavailable','origin_proof_unavailable','catalogue_changed'])
 export function bridgeProblem(message,code='') {
   const text=cut(message,2100).trim()
   const status=text.split(/[ :{]/,1)[0]
@@ -21,7 +23,7 @@ export function bridgeProblem(message,code='') {
     delegation_grant_required:'Autorisation de déléguer absente. Ouvrez Répertoire Bridget puis Autorisations du bureau pour vérifier le dossier.',
     development_grant_required:'Autorisation de modifier absente. Choisissez Lecture ou ouvrez Répertoire Bridget puis Autorisations du bureau.',
     permission_not_inherited:'Cette mission dépasse les droits transmis. Vérifiez le dossier et les autorisations du bureau dans Répertoire Bridget.',
-    permission_attestation_unavailable:'La vérification des droits a été interrompue. Vérifiez le reçu sans renvoyer la demande.',
+    permission_attestation_unavailable:busyStation,origin_worker_unavailable:busyStation,origin_proof_unavailable:busyStation,catalogue_changed:busyStation,
     cwd_outside_parent_grant:'Ce dossier est hors du périmètre autorisé. Vérifiez la racine dans Répertoire Bridget puis Autorisations du bureau.',
     cwd_outside_parent_project:'Le dossier ne correspond pas au projet reconnu par Bridget. Vérifiez le projet avant tout envoi.',
     routing_candidate_unavailable:'Aucune combinaison compatible dans le catalogue. Actualisez le sélecteur avant de choisir une autre exécution.',
@@ -490,8 +492,18 @@ export class Bridge {
     return Object.fromEntries(this.store.all('SELECT id,address FROM agents')
       .map(a=>[a.id,scopes.get(this.addressOf(a))]).filter(([,scope])=>scope))
   }
+  // Lecture seule : un poste chargé répond souvent au deuxième essai.
+  async patientRights(p){
+    for(let tries=0;;tries++){
+      try{return await this.rights(p)}
+      catch(error){
+        if(tries>=3||!passing.has(error.refusal))throw error
+        await new Promise(done=>setTimeout(done,this.pause??1500*(tries+1)))
+      }
+    }
+  }
   async authorize(p,options){
-    const rights=await this.rights(p)
+    const rights=await this.patientRights(p)
     if(rights.full)return rights
     requireThat(!rights.pending,'Une autorisation reste à vérifier. Consultez le reçu. Le brouillon est conservé.')
     requireThat(rights.scope!=='none','Bridget Desktop n’a pas encore le droit de lancer des agents sur ce poste. Donnez-lui l’accès complet une seule fois, dans l’application de ce poste. Votre texte est conservé.')
