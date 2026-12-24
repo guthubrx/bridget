@@ -5232,6 +5232,23 @@ fn drain_managed_events(
                         .relaunch_requesters
                         .remove(&lease.command_id)
                         .unwrap_or_default();
+                    if kind == "resume_session_missing"
+                        && let Ok(Some(mut task)) = st.delegation_store.for_child(&lease.name)
+                        && task.child_instance.as_deref() == Some(&lease.instance_id)
+                        && task.session_resume.is_some()
+                        && !task.terminal()
+                        && task.mission_issued_at.is_none()
+                    {
+                        task.state = "failed".into();
+                        task.session_resumed = Some(false);
+                        task.error = Some(kind.clone());
+                        if let Err(error) = st.delegation_store.save(&task) {
+                            warn!(
+                                "Échec d'enregistrement du refus de reprise pour {} : {error}",
+                                task.task_id
+                            );
+                        }
+                    }
                     let refusal = match kind.as_str() {
                         "command_missing" => SpawnRefusal::CommandMissing {
                             command: reason.clone(),
@@ -6703,7 +6720,7 @@ fn reserve_managed_recoveries(
             // cette mission en échec. Les gardes de définition, droits et
             // identité restent appliquées ; l'admission neuve vérifie le nonce.
             let authorized = native_delegation::native_launch_registry(state, &task)
-                .and_then(|_| native_delegation::native_child_env(&task, &mut recovery));
+                .and_then(|_| native_delegation::native_child_env(state, &task, &mut recovery));
             if let Err(reason) = authorized {
                 native_delegation::fail_restart(state, &mut task, &reason)?;
                 let _ = state
@@ -17116,6 +17133,7 @@ fn handle_worker_message(
                             | WorkerCapability::ProviderAccountsV1
                             | WorkerCapability::WorkspaceViewV1
                             | WorkerCapability::ExecutionStatusV1
+                            | WorkerCapability::SessionResumeV1
                             | WorkerCapability::NeutralContextV1
                             | WorkerCapability::ProgramCompatibilityV1
                     ) || (crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED
@@ -17385,6 +17403,12 @@ fn handle_worker_message(
                         observation.exit_code,
                         &task.definition.protocol,
                     );
+                    if failure
+                        == bridget_transport::protocol::WorkerStartupFailure::ResumeSessionMissing
+                    {
+                        task.state = "failed".into();
+                        task.session_resumed = Some(false);
+                    }
                     task.error = Some(detail);
                     if st.delegation_store.save(&task).is_err() {
                         return refused(WorkerRefusal::StoreUnavailable);
@@ -19094,9 +19118,10 @@ fn handle_wrapper_message_with_peer(
             wrapper_dispatch::on_disk_space(fact, conn_id, state)
         }
 
-        WrapperToDaemon::JournalReady { receipt_probe } => {
-            wrapper_dispatch::on_journal_ready(receipt_probe, conn_id, state)
-        }
+        WrapperToDaemon::JournalReady {
+            receipt_probe,
+            session_resumed,
+        } => wrapper_dispatch::on_journal_ready(receipt_probe, session_resumed, conn_id, state),
 
         WrapperToDaemon::TerminalSessionReady => {
             wrapper_dispatch::on_terminal_session_ready(conn_id, state)

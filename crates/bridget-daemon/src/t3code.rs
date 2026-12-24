@@ -2354,6 +2354,7 @@ impl LinkWorker {
         send_wrapper_message(
             &writer,
             WrapperToDaemon::JournalReady {
+                session_resumed: None,
                 receipt_probe: true,
             },
         );

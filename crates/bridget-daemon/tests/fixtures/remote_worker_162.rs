@@ -64,10 +64,13 @@ for line in sys.stdin:
     method = frame.get("method")
     if method == "initialize":
         emit(dict(id=frame["id"], result=dict(userAgent="fixture162", codexHome=os.environ["HOME"], platformFamily="unix", platformOs=sys.platform)))
-    elif method == "thread/start":
+    elif method == "config/read":
+        emit(dict(id=frame["id"], result=dict(config=dict(approval_policy="never",sandbox_mode="read-only"))))
+    elif method in ("thread/start","thread/resume"):
         params = frame["params"]
         selected_model = params.get("model")
-        emit(dict(id=frame["id"], result=dict(thread=dict(id="thread162-" + instance), model="gpt-5.6-terra", reasoningEffort="high",
+        thread_id = params["threadId"] if method == "thread/resume" else "thread162-" + instance
+        emit(dict(id=frame["id"], result=dict(thread=dict(id=thread_id), model="gpt-5.6-terra", reasoningEffort="high",
             approvalPolicy=params.get("approvalPolicy", "never"), approvalsReviewer="user", sandboxPolicy=params.get("sandboxPolicy", dict(type="readOnly", networkAccess=False)))))
     elif method == "account/rateLimits/read":
         emit(dict(id=frame["id"], result=dict(rateLimits={})))
@@ -969,6 +972,7 @@ impl RemoteFixture {
             generation: 0,
         };
         let prepare = WorkerPrepare {
+            resume: None,
             service_tier: None,
             machine_id: identity().machine_id,
             project_id: "project162".into(),
@@ -1013,6 +1017,7 @@ impl RemoteFixture {
         command.instance_id = format!("instance162-{label}");
         command.generation = if label == "restart" { 2 } else { 1 };
         let start = WorkerStart {
+            resume_fallback_context: None,
             neutral_context: false,
             prepared_token: prepared.token,
             child_id: uuid::Uuid::new_v4().to_string(),
@@ -1397,6 +1402,7 @@ fn worker163_probe_groupe_huit_profils_sans_prepare_ni_lancement() {
         generation: 0,
     };
     let prepare = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: identity().machine_id,
         project_id: "project162".into(),
@@ -1447,6 +1453,7 @@ fn worker163_probe_groupe_huit_profils_sans_prepare_ni_lancement() {
         generation: 0,
     };
     let pinned_prepare = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: identity().machine_id,
         project_id: pinned_candidate.project_id.clone(),
@@ -1950,6 +1957,11 @@ fn spec201_upgrade183_preserves_remote_worker_and_results() {
     }
 }
 
+#[test]
+fn resume339_e2e_worker_codex_worktree_conserve() {
+    real_master_case("resume339");
+}
+
 fn real_master_case(case: &str) {
     let mut f = RemoteFixture::new();
     let socket = support::socket(&f.fixture.root);
@@ -1973,7 +1985,10 @@ fn real_master_case(case: &str) {
     f.relay.take();
     fs::remove_file(&f.front).unwrap();
     f.front = socket.clone();
-    let worktree_base = if matches!(case, "worktree168" | "worktree172" | "late-ready172") {
+    let worktree_base = if matches!(
+        case,
+        "worktree168" | "worktree172" | "late-ready172" | "resume339"
+    ) {
         Some(fixture168_routes(&f))
     } else {
         None
@@ -2015,6 +2030,16 @@ fn real_master_case(case: &str) {
     }
     let path = f.fixture.root.join("state/agents.json");
     let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    if case == "resume339" {
+        let command = registry["agents"]["fake-codex"]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let digest = format!("{:x}", Sha256::digest(fs::read(&command).unwrap()));
+        registry["agents"]["fake-codex"]["capabilities"]["observed"] = json!({"binary_path":command,
+            "binary_version":"fixture339","binary_digest":digest,"contract_version":"codex-app-server-fixture-v1",
+            "operations":["resume"]});
+    }
     registry["machines"]["cartae162"]["mappings"]["project162"]["source_host"] = json!(host);
     registry["machines"]["cartae162"]["mappings"]["project162"]["source_root"] = json!(origin);
     if worktree_base.is_some() {
@@ -2374,7 +2399,7 @@ fn real_master_case(case: &str) {
         assert_eq!(f.starts(&command.instance_id), 1);
     }
     // Un rejeu de la vraie admission garde la même mission et ne redélivre pas.
-    let replay = f.fixture.request(&mut parent, request);
+    let replay = f.fixture.request(&mut parent, request.clone());
     assert_eq!(replay["task_id"], task_id);
     assert_eq!(replay["message_id"], mission);
     support::private_write(&execution_cwd.join("release162"), b"go").unwrap();
@@ -2459,6 +2484,43 @@ fn real_master_case(case: &str) {
             usize::from(case == "startup-failed"),
             "le démarrage échoué ne doit jamais être rejoué"
         );
+    }
+    if case == "resume339" {
+        wait_closed339(&f.fixture, &task_id);
+        let source = saved["child"].as_str().unwrap();
+        let file = Path::new(source).join("codex_provider_thread");
+        let thread_id = fs::read_to_string(f.worker_state.join("sessions").join(&file)).unwrap();
+        assert_eq!(thread_id, format!("thread162-{}", command.instance_id));
+        assert!(!f.fixture.root.join("state/sessions").join(file).exists());
+        let NativeDelegationRequest::AutoDelegateV2(auto) = &mut request else {
+            unreachable!()
+        };
+        auto.request_id = "suite339".into();
+        if let Some(WorkspaceRequest::Worktree { branch, .. }) = &mut auto.workspace {
+            *branch = Some(saved["workspace"]["branch"].as_str().unwrap().into());
+        }
+        auto.resume_task_id = Some(task_id.clone());
+        let receipt = f.fixture.request(&mut parent, request);
+        let next = receipt["task_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{receipt}"));
+        assert_ne!(next, task_id);
+        let status = f
+            .fixture
+            .status_until(&mut parent, next, "result_available");
+        assert_eq!(status["session_resumed"], true);
+        assert_eq!(status["cwd"], json!(execution_cwd));
+        wait_closed339(&f.fixture, next);
+        let turns = f
+            .fixture
+            .evidence()
+            .into_iter()
+            .filter(|e| e["event"] == "turn162")
+            .collect::<Vec<_>>();
+        assert_eq!(turns.len(), 2);
+        assert_ne!(turns[0]["instance_id"], turns[1]["instance_id"]);
+        assert_eq!(turns[1]["params"]["threadId"], thread_id);
+        assert_eq!(turns[0]["cwd"], turns[1]["cwd"]);
     }
     parent.send(WrapperToDaemon::Unregister);
 }
@@ -2641,6 +2703,7 @@ fn prepare168(
     WorkerRequestOperation::PrepareV2 {
         inspect_only: false,
         prepare: WorkerPrepare {
+            resume: None,
             service_tier: None,
             machine_id: identity().machine_id,
             project_id: candidate.project_id.clone(),
@@ -2832,6 +2895,7 @@ fn worker168_probe128_connexion_revoquee_prepare_et_base_epinglee() {
     inspection_start_command.instance_id = uuid::Uuid::new_v4().to_string();
     inspection_start_command.generation = 1;
     let inspection_start = WorkerStart {
+        resume_fallback_context: None,
         neutral_context: false,
         prepared_token: inspected.token.clone(),
         child_id: uuid::Uuid::new_v4().to_string(),
@@ -3026,6 +3090,7 @@ fn worker168_probe128_connexion_revoquee_prepare_et_base_epinglee() {
     start_command.instance_id = uuid::Uuid::new_v4().to_string();
     start_command.generation = 1;
     let start = WorkerStart {
+        resume_fallback_context: None,
         neutral_context: false,
         prepared_token: prepared.token,
         child_id: uuid::Uuid::new_v4().to_string(),

@@ -681,6 +681,7 @@ fn remote162_prepare_posture_omise_conserve_heritage_et_refuse_null() {
     let task = &fixture.task;
     let placement = task.remote_placement.as_ref().unwrap();
     let prepare = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: placement.machine_id.clone(),
         project_id: placement.project_id.clone(),

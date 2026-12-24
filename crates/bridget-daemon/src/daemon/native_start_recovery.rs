@@ -708,6 +708,9 @@ fn rebuild_prepare(
         offset.to_string_lossy().into_owned()
     };
     Ok(WorkerPrepare {
+        resume: task.session_resume.as_ref().map(|source| {
+            session_resume::worker_request(&source.child_id, task, task.resume_fallback().is_some())
+        }),
         service_tier: task.service_tier.clone(),
         machine_id: machine.clone(),
         project_id: project_id.clone(),

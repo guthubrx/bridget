@@ -156,6 +156,21 @@ impl Fixture {
         codex155: Option<&str>,
         complete152: bool,
     ) -> Self {
+        Self::new_with_observation(
+            notify_timeout_secs,
+            native_recovery152,
+            codex155,
+            complete152,
+            false,
+        )
+    }
+    fn new_with_observation(
+        notify_timeout_secs: u64,
+        native_recovery152: bool,
+        codex155: Option<&str>,
+        complete152: bool,
+        attest_resume: bool,
+    ) -> Self {
         let root = fs::canonicalize("/tmp").unwrap().join(format!(
             "n148-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..10]
@@ -226,6 +241,12 @@ impl Fixture {
                 "execution_paths":["codex_app_server"],
                 "models":{"gpt-5.6-terra":{"efforts":["high"]}}
             });
+            if attest_resume {
+                use sha2::Digest;
+                let digest = format!("{:x}", sha2::Sha256::digest(fs::read(&command).unwrap()));
+                definition["capabilities"]["observed"] = json!({"binary_path":command,"binary_version":"fixture339",
+                    "binary_digest":digest,"contract_version":"codex-app-server-fixture-v1","operations":["resume"]});
+            }
             registry["agents"] = json!({"fake-codex":definition});
         }
         support::private_write(
@@ -490,6 +511,8 @@ fn delegate(root: &Path, key: &str, task: &str) -> NativeDelegationRequest {
         reply_timeout: None,
         child_requests: None,
         workspace: None,
+        resume_task_id: None,
+        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
     }
@@ -1118,9 +1141,65 @@ fn native152_rouge_identite_frontieres_marqueur_deja_reconcilie() {
     native_identity_boundary152(NativeBoundary152::MarkerReconciled);
 }
 
+fn codex_parent155(f: &mut Fixture, case: &str, sandbox: Value) -> (support::Client, Value) {
+    use bridget_transport::protocol::{PresenceMode, ProviderPermissions};
+    let mut parent = support::Client::connect(&support::socket(&f.root));
+    parent.send(WrapperToDaemon::Register {
+        agent_type: "fake-codex".into(),
+        identity_version: 2,
+        agent_id: PARENT.into(),
+        host: Some("t1209".into()),
+        transport: Some("codex_app_server".into()),
+        channel: None.into(),
+        mode: Some(PresenceMode::Acp),
+        location: None,
+        os: Some("test".into()),
+        instance_id: Some(INSTANCE.into()),
+        domain: None,
+        journal_available: None,
+        turn_in_progress: false,
+        turn_attest: false,
+        queue_fallback: false,
+    });
+    let DaemonToWrapper::Registered {
+        agent_id,
+        credential: Some(credential),
+    } = parent.receive()
+    else {
+        panic!("identité primaire du parent155 absente");
+    };
+    assert_eq!(agent_id, PARENT);
+    support::save_fixture_credential(&support::socket(&f.root), PARENT, INSTANCE, credential);
+    let policy = json!({"kind":"codex","approval_policy":"on-request", "approvals_reviewer":"user", "sandbox_policy":sandbox});
+    let observation = uuid::Uuid::new_v4().to_string();
+    parent.send(WrapperToDaemon::NativePermissionFact {
+        fact: Some(ProviderPermissions {
+            version: 1,
+            source: "native_wrapper".into(),
+            run_id: "parent-turn155".into(),
+            provider_session_id: "parent-session155".into(),
+            provider_instance_id: INSTANCE.into(),
+            revision: 1,
+            driver: "codex_app_server".into(),
+            cwd: f.root.to_string_lossy().into_owned(),
+            runtime_mode: "approval-required".into(),
+            interaction_mode: "default".into(),
+            provider_policy: policy.clone(),
+        }),
+        request_id: None,
+        observation_id: Some(observation.clone()),
+        unavailable_code: None,
+    });
+    assert!(
+        matches!(f.receive(&mut parent), DaemonToWrapper::NativePermissionAcknowledged { observation_id, accepted: true } if observation_id == observation),
+        "politique parent155 non attestée : {case}"
+    );
+    (parent, policy)
+}
+
 #[test]
 fn native155_e2e() {
-    use bridget_transport::protocol::{ChildRequestDecision, PresenceMode, ProviderPermissions};
+    use bridget_transport::protocol::ChildRequestDecision;
     use rusqlite::OptionalExtension;
 
     // Même daemon, wrapper, exécutable capturé et base privée que152. Le faux
@@ -1196,57 +1275,7 @@ for line in sys.stdin:
         };
         let script = provider.replace("FIXTURE_SANDBOX155", &sandbox.to_string());
         let mut f = Fixture::new_with_provider(15, false, Some(&script), false);
-        let mut parent = support::Client::connect(&support::socket(&f.root));
-        parent.send(WrapperToDaemon::Register {
-            agent_type: "fake-codex".into(),
-            identity_version: 2,
-            agent_id: PARENT.into(),
-            host: Some("t1209".into()),
-            transport: Some("codex_app_server".into()),
-            channel: None.into(),
-            mode: Some(PresenceMode::Acp),
-            location: None,
-            os: Some("test".into()),
-            instance_id: Some(INSTANCE.into()),
-            domain: None,
-            journal_available: None,
-            turn_in_progress: false,
-            turn_attest: false,
-            queue_fallback: false,
-        });
-        let DaemonToWrapper::Registered {
-            agent_id,
-            credential: Some(credential),
-        } = parent.receive()
-        else {
-            panic!("identité primaire du parent155 absente");
-        };
-        assert_eq!(agent_id, PARENT);
-        support::save_fixture_credential(&support::socket(&f.root), PARENT, INSTANCE, credential);
-        let policy = json!({"kind":"codex","approval_policy":"on-request", "approvals_reviewer":"user", "sandbox_policy":sandbox});
-        let observation = uuid::Uuid::new_v4().to_string();
-        parent.send(WrapperToDaemon::NativePermissionFact {
-            fact: Some(ProviderPermissions {
-                version: 1,
-                source: "native_wrapper".into(),
-                run_id: "parent-turn155".into(),
-                provider_session_id: "parent-session155".into(),
-                provider_instance_id: INSTANCE.into(),
-                revision: 1,
-                driver: "codex_app_server".into(),
-                cwd: f.root.to_string_lossy().into_owned(),
-                runtime_mode: "approval-required".into(),
-                interaction_mode: "default".into(),
-                provider_policy: policy.clone(),
-            }),
-            request_id: None,
-            observation_id: Some(observation.clone()),
-            unavailable_code: None,
-        });
-        assert!(
-            matches!(f.receive(&mut parent), DaemonToWrapper::NativePermissionAcknowledged { observation_id, accepted: true } if observation_id == observation),
-            "politique parent155 non attestée : {case}"
-        );
+        let (mut parent, policy) = codex_parent155(&mut f, case, sandbox);
         let mut request = delegate(
             &f.root,
             &format!("e2e155-{case}"),
@@ -2565,4 +2594,179 @@ fn spec168_catalogue_daemon_reel_12_128_sans_agent_t3_task_ni_modele() {
         drop(database);
     }
     fixture.stop();
+}
+
+fn wait_closed339(f: &Fixture, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let task = native_task152(f, id);
+        if task["cleanup_done"] == true {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fermeture non confirmée pour {id}"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn resume339_e2e_claude_nouvel_enfant_meme_conversation() {
+    let mut f = Fixture::new_with_provider(15, true, None, false);
+    let mut parent = support::register_agent_as(&support::socket(&f.root), PARENT, INSTANCE);
+    f.human_grant();
+    let first = f.request(&mut parent, delegate(&f.root, "source339", "RONDE_153_1"));
+    let id = first["task_id"].as_str().unwrap();
+    f.status_until(&mut parent, id, "result_available");
+    wait_closed339(&f, id);
+    let source = native_task152(&f, id);
+    let saved = f
+        .root
+        .join("state/sessions")
+        .join(source["child"].as_str().unwrap())
+        .join("claude_provider_session");
+    let session = fs::read_to_string(&saved).unwrap();
+    let mut req = delegate(&f.root, "suite339", "RONDE_153_2");
+    if let NativeDelegationRequest::Delegate {
+        resume_task_id,
+        resume_fallback_context,
+        ..
+    } = &mut req
+    {
+        *resume_task_id = Some(id.into());
+        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
+            "SECRET-339".into(),
+        ));
+    }
+    let next = f.request(&mut parent, req);
+    let new_id = next["task_id"].as_str().unwrap_or_else(|| panic!("{next}"));
+    assert_ne!(id, new_id);
+    let status = f.status_until(&mut parent, new_id, "result_available");
+    assert_eq!(status["session_resumed"], true);
+    assert_eq!(status["round"], 1);
+    assert_eq!(status["result"], "fixture-153-result-2");
+    assert_ne!(source["child"], status["child_agent_id"]);
+    assert_eq!(native_task152(&f, id), source);
+    let events = f.evidence();
+    let starts = events
+        .iter()
+        .filter(|e| e["event"] == "started")
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 2);
+    assert!(
+        starts[1]["argv"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|p| p[0] == "--resume" && p[1] == session.trim())
+    );
+    assert!(!format!("{events:?}").contains("SECRET-339"));
+}
+
+#[test]
+fn resume339_e2e_codex_reprise_et_refus_sans_envoi() {
+    let script = r#"import json,sys,os
+root=os.path.dirname(__file__)
+def emit(**frame):
+ print(json.dumps(frame),flush=True)
+for line in sys.stdin:
+ q=json.loads(line)
+ if "id" not in q: continue
+ m=q["method"];tid="fil-339";r={}
+ fallback=os.path.exists(os.path.join(root,"refus"))
+ assert not any("SECRET"+"339" in item for item in sys.argv+list(os.environ.values()))
+ with open(os.path.join(root,"evidence.jsonl"),"a") as log:
+  log.write(json.dumps(dict(event=m))+"\n")
+ if m=="initialize": r=dict(userAgent="fixture",codexHome=os.environ["HOME"],platformFamily="unix",platformOs="linux")
+ if m=="config/read": r=dict(config=dict(approval_policy="on-request",sandbox_mode="danger-full-access"))
+ if m in ("thread/resume","thread/start"):
+  if m=="thread/resume":
+   assert q["params"]["threadId"]==tid
+   if fallback: tid="autre-fil"
+  elif fallback: tid="fil-neuf"
+  r=dict(thread=dict(id=tid),model="gpt-5.6-terra",reasoningEffort="high",approvalPolicy="on-request",approvalsReviewer="user",sandboxPolicy=dict(type="dangerFullAccess"))
+ if m=="turn/start":
+  assert q["params"]["threadId"]==("fil-neuf" if fallback else tid)
+  prompt=json.dumps(q["params"]["input"])
+  assert ("SECRET"+"339" in prompt)==fallback
+  if fallback: assert prompt.index("SECRET"+"339")<prompt.index("Mission339")
+  tid=q["params"]["threadId"]
+  emit(id=q["id"],result=dict(turn=dict(id="turn339")))
+  emit(method="item/agentMessage/delta",params=dict(threadId=tid,turnId="turn339",itemId="answer",delta="ok339"))
+  emit(method="turn/completed",params=dict(threadId=tid,turn=dict(id="turn339",status="completed",items=[])))
+ else: emit(id=q["id"],result=r)
+"#;
+    let mut f = Fixture::new_with_observation(15, false, Some(script), false, true);
+    let (mut parent, _) = codex_parent155(&mut f, "reprise339", json!({"type":"dangerFullAccess"}));
+    let mut source = None;
+    for key in ["initial339", "suite339", "refus339", "repli339"] {
+        if key == "refus339" {
+            fs::write(f.root.join("refus"), "1").unwrap();
+        }
+        let mut req = delegate(&f.root, key, "Mission339");
+        if let NativeDelegationRequest::Delegate {
+            agent_type,
+            model,
+            posture,
+            resume_task_id,
+            resume_fallback_context,
+            ..
+        } = &mut req
+        {
+            *agent_type = "fake-codex".into();
+            *model = "gpt-5.6-terra".into();
+            *posture = Some(SpawnPosture::Development);
+            *resume_task_id = source.clone();
+            if key == "repli339" {
+                *resume_fallback_context = Some(
+                    bridget_transport::protocol::ResumeFallbackContext("SECRET339".into()),
+                );
+            }
+        }
+        let receipt = f.request(&mut parent, req);
+        let id = receipt["task_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{receipt}"));
+        let status = f.status_until(
+            &mut parent,
+            id,
+            if key == "refus339" {
+                "failed"
+            } else {
+                "result_available"
+            },
+        );
+        assert_eq!(status["session_resumed"], key == "suite339", "{status}");
+        if key == "refus339" {
+            assert_eq!(status["error"], "resume_session_missing");
+        }
+        wait_closed339(&f, id);
+        if key != "refus339" {
+            source = Some(id.to_owned());
+        }
+        if key == "repli339" {
+            let dir = f
+                .root
+                .join("state/sessions")
+                .join(status["child_agent_id"].as_str().unwrap());
+            assert_eq!(
+                fs::read_to_string(dir.join("codex_provider_thread")).unwrap(),
+                "fil-neuf"
+            );
+            for file in fs::read_dir(dir).unwrap().flatten() {
+                if file.path().is_file() {
+                    assert!(
+                        !String::from_utf8_lossy(&fs::read(file.path()).unwrap())
+                            .contains("SECRET339")
+                    );
+                }
+            }
+        }
+    }
+    let calls = f.evidence();
+    let count = |method: &str| calls.iter().filter(|e| e["event"] == method).count();
+    assert_eq!(count("thread/start"), 2);
+    assert_eq!(count("thread/resume"), 3);
+    assert_eq!(count("turn/start"), 3);
 }

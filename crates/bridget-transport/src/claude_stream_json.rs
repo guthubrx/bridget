@@ -260,7 +260,7 @@ pub struct ClaudeStreamJsonTransport {
     alive: Arc<AtomicBool>,
     shutdown_started: AtomicBool,
     busy: Arc<AtomicBool>,
-    private_profile_instructions: Arc<Mutex<Option<String>>>,
+    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
     neutral: Option<NeutralReader>,
     /// Expéditeur de la mission neutre, connu à sa première consigne.
     neutral_owner: Option<String>,
@@ -299,6 +299,24 @@ impl ClaudeStreamJsonTransport {
             environment,
             inherit_stderr,
             BackgroundWaitPolicy::default(),
+            None,
+        )
+    }
+
+    /// Reprise inter-missions. Ne jamais emprunter le repli implicite du
+    /// redémarrage ordinaire ni rendre la main avant preuve du fournisseur.
+    pub fn spawn_resuming(
+        options: ClaudeStreamJsonOptions,
+        environment: &[(String, String)],
+        inherit_stderr: bool,
+        session_id: &str,
+    ) -> Result<Self, TransportError> {
+        Self::spawn_with_environment_and_policy(
+            options,
+            environment,
+            inherit_stderr,
+            BackgroundWaitPolicy::default(),
+            Some(session_id),
         )
     }
 
@@ -307,7 +325,7 @@ impl ClaudeStreamJsonTransport {
         options: ClaudeStreamJsonOptions,
         policy: BackgroundWaitPolicy,
     ) -> Result<Self, TransportError> {
-        Self::spawn_with_environment_and_policy(options, &[], false, policy)
+        Self::spawn_with_environment_and_policy(options, &[], false, policy, None)
     }
 
     fn spawn_with_environment_and_policy(
@@ -315,6 +333,7 @@ impl ClaudeStreamJsonTransport {
         environment: &[(String, String)],
         inherit_stderr: bool,
         background_policy: BackgroundWaitPolicy,
+        strict_resume: Option<&str>,
     ) -> Result<Self, TransportError> {
         if options.queue_capacity == 0 {
             return Err(TransportError::DeliveryFailed(
@@ -327,7 +346,20 @@ impl ClaudeStreamJsonTransport {
             }
             _ => None,
         };
-        let attempted_resume = prepare_launch_args(&mut options.args, session_store.as_ref());
+        let mut confirmation = None;
+        let attempted_resume = if let Some(id) = strict_resume {
+            if id.is_empty() || options.neutral.is_some() {
+                return Err(TransportError::DeliveryFailed(
+                    "resume_session_missing".into(),
+                ));
+            }
+            strip_resume_arg(&mut options.args);
+            crate::claude_provider_session::inject_resume_arg(&mut options.args, id);
+            confirmation = Some(mpsc::channel());
+            None
+        } else {
+            prepare_launch_args(&mut options.args, session_store.as_ref())
+        };
         ensure_stream_arguments(&mut options.args)?;
 
         // Ne pas attendre la première trame ici : le daemon accorde 10 s avant
@@ -350,7 +382,7 @@ impl ClaudeStreamJsonTransport {
         ));
         let alive = Arc::new(AtomicBool::new(true));
         let busy = Arc::new(AtomicBool::new(false));
-        let private_profile_instructions = Arc::new(Mutex::new(None));
+        let private_instructions = Arc::new(Mutex::new(Default::default()));
         let events = Arc::new(Mutex::new(VecDeque::new()));
         let journal = Arc::new(Mutex::new(None));
         let session_store_handle = Arc::new(Mutex::new(session_store));
@@ -378,6 +410,10 @@ impl ClaudeStreamJsonTransport {
             provider_kind.clone(),
             pinned_model,
             resume_bootstrap,
+            confirmation
+                .as_ref()
+                .zip(strict_resume)
+                .map(|((tx, _), id)| (tx.clone(), id.to_owned())),
             writer.clone(),
             permission_observation.clone(),
             options.args.clone(),
@@ -391,7 +427,7 @@ impl ClaudeStreamJsonTransport {
             journal.clone(),
             alive.clone(),
             busy.clone(),
-            private_profile_instructions.clone(),
+            private_instructions.clone(),
             options.neutral.is_some(),
             Duration::from_secs(options.notify_timeout_secs),
             background_policy,
@@ -413,14 +449,14 @@ impl ClaudeStreamJsonTransport {
                 },
             },
         );
-        Ok(Self {
+        let transport = Self {
             permission_observation,
             user_inputs,
             connection_id: format!("claude-stream-json-{pid}"),
             alive,
             shutdown_started: AtomicBool::new(false),
             busy,
-            private_profile_instructions,
+            private_instructions,
             neutral_owner: None,
             neutral: options.neutral.clone(),
             queue,
@@ -434,7 +470,25 @@ impl ClaudeStreamJsonTransport {
             session_store: session_store_handle,
             reader_handle: Mutex::new(Some(reader_handle)),
             worker_handle: Mutex::new(Some(worker_handle)),
-        })
+        };
+        if let (Some(expected), Some((tx, rx))) = (strict_resume, confirmation) {
+            drop(tx);
+            // Déclencher l'initialisation si le moteur attend une requête.
+            // Le canal de contrôle ne contient aucune consigne.
+            let proof = match rx.recv_timeout(Duration::from_millis(250)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    write_control(&transport.writer, "bridget-resume", "initialize")?;
+                    rx.recv_timeout(Duration::from_secs(8))
+                }
+                other => other,
+            };
+            if proof.ok().flatten().as_deref() != Some(expected) {
+                return Err(TransportError::DeliveryFailed(
+                    "resume_session_missing".into(),
+                ));
+            }
+        }
+        Ok(transport)
     }
 
     /// Retire de la file sous le verrou déjà tenu par l'appelant.
@@ -685,7 +739,17 @@ impl ManagedSession for ClaudeStreamJsonTransport {
         &mut self,
         instructions: &str,
     ) -> Result<(), TransportError> {
-        *self.private_profile_instructions.lock().recover_poison() = Some(instructions.to_string());
+        self.private_instructions.lock().recover_poison().profile = Some(instructions.to_string());
+        Ok(())
+    }
+
+    fn set_resume_fallback(
+        &mut self,
+        mission: &str,
+        context: String,
+    ) -> Result<(), TransportError> {
+        self.private_instructions.lock().recover_poison().fallback =
+            Some((mission.into(), context));
         Ok(())
     }
 
@@ -695,6 +759,10 @@ impl ManagedSession for ClaudeStreamJsonTransport {
             mode: PresenceMode::Cli,
             location: None,
         }
+    }
+
+    fn durable_session_id(&self) -> Option<String> {
+        self.provider_identity()?.provider_session_id
     }
 
     fn provider_identity(&self) -> Option<ManagedProviderIdentity> {
@@ -740,9 +808,14 @@ impl ManagedSession for ClaudeStreamJsonTransport {
                 failure,
                 live_feed,
             )?);
-        // Même racine que le journal : le session_id fournisseur survit ainsi
-        // à la mort du wrapper et au redémarrage du daemon.
-        *self.session_store.lock().recover_poison() = Some(ProviderSessionStore::new(root, agent));
+        // Le journal distant est lié à une génération. La racine de session
+        // fixée au lancement est commune aux générations du worker.
+        if self.neutral.is_none() {
+            self.session_store
+                .lock()
+                .recover_poison()
+                .get_or_insert_with(|| ProviderSessionStore::new(root, agent));
+        }
         Ok(())
     }
 
@@ -1366,7 +1439,7 @@ fn spawn_worker(
     journal: Journal,
     alive: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
-    private_profile_instructions: Arc<Mutex<Option<String>>>,
+    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
     neutral: bool,
     notify_timeout: Duration,
     background_policy: BackgroundWaitPolicy,
@@ -1432,7 +1505,10 @@ fn spawn_worker(
                     "body": message.body,
                 }),
             );
-            let instructions = private_profile_instructions.lock().recover_poison().clone();
+            let instructions = private_instructions
+                .lock()
+                .recover_poison()
+                .for_message(&message.id);
             let terminal = match write_input(&writer, &message, instructions.as_deref(), neutral) {
                 Ok(()) => {
                     push_internal(
@@ -1791,10 +1867,14 @@ fn write_user_text(writer: &Writer, prompt: &str) -> Result<(), TransportError> 
 /// terminal `aborted_tools` ou `aborted_streaming` en 25 ms, sous-processus
 /// réellement arrêté, sans aucun signal POSIX. Le tour suivant repart.
 fn write_control_interrupt(writer: &Writer, request_id: &str) -> Result<(), TransportError> {
+    write_control(writer, request_id, "interrupt")
+}
+
+fn write_control(writer: &Writer, request_id: &str, subtype: &str) -> Result<(), TransportError> {
     let frame = json!({
         "type": "control_request",
         "request_id": request_id,
-        "request": { "subtype": "interrupt" },
+        "request": { "subtype": subtype },
     });
     let mut writer = writer
         .lock()
@@ -2080,6 +2160,7 @@ fn spawn_reader(
     provider_kind: String,
     pinned_model: Option<String>,
     resume_bootstrap: Option<ResumeBootstrap>,
+    mut confirmation: Option<(mpsc::Sender<Option<String>>, String)>,
     writer: Writer,
     permission_observation: Arc<Mutex<Option<(String, Value, u64, Option<String>)>>>,
     launch_args: Vec<String>,
@@ -2217,6 +2298,29 @@ fn spawn_reader(
                     } else {
                         *observed = None;
                     }
+                }
+            }
+            if confirmation.is_some() {
+                // Un accusé de contrôle seul ne prouve pas quelle conversation
+                // a été chargée. Seule l'initialisation du moteur fait foi.
+                let proof = session_id_from_system_init(&value);
+                let refused = value["type"] == "control_response"
+                    && value["response"]["request_id"] == "bridget-resume"
+                    && value["response"]["subtype"] != "success";
+                if (proof.is_some() || refused || value["type"] == "result")
+                    && let Some((sender, expected)) = confirmation.take()
+                {
+                    if proof.as_deref() != Some(&expected) {
+                        let _ = sender.send(None);
+                        break;
+                    }
+                    if let Some(store) = session_store.lock().recover_poison().as_ref()
+                        && store.store(&expected).is_err()
+                    {
+                        let _ = sender.send(None);
+                        break;
+                    }
+                    let _ = sender.send(proof);
                 }
             }
             if let Some(session_id) = session_id_from_system_init(&value) {
@@ -2984,7 +3088,7 @@ fn record_tool_uses_from_assistant(
 fn compact_tool_input(input: &Value) -> String {
     let raw = match input {
         Value::Null => String::new(),
-        other => other.to_string(),
+        other => crate::managed_session::journal_tool_input(other),
     };
     if raw.chars().count() <= TOOL_INPUT_DETAIL_MAX {
         return raw;

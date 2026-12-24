@@ -229,6 +229,8 @@ pub(super) fn delegate_request(
         cwd: cwd.into(),
         posture,
         reply_timeout: None,
+        resume_task_id: None,
+        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
         child_requests: None,
@@ -597,7 +599,7 @@ fn native155_denyenv_absent_et_heritage_forward_retire() {
             crate::wrapper::NATIVE_CHILD_REQUESTS_ENV.into(),
             "forward".into(),
         );
-        native_child_env(&task, &mut prepared).unwrap();
+        native_child_env(&st, &task, &mut prepared).unwrap();
         assert!(
             !prepared
                 .env
@@ -1150,6 +1152,8 @@ fn tache_enregistree(
         result: None,
         error: None,
         result_sent: false,
+        session_resume: None,
+        session_resumed: None,
         cleanup_done: false,
         failure_sent: false,
         reply_timeout: None,
@@ -6278,4 +6282,270 @@ fn native157_fallback_projection_lineage_cible_effective() {
     assert_eq!(page["tasks"][0]["agent_type"], "fallback157-first");
     assert_eq!(page["tasks"][0]["model"], "selected/model");
     assert_eq!(page["tasks"][0]["effort"], "high");
+}
+
+fn resume339_source(st: &mut DaemonState) -> Task {
+    let root = &st.fixture_root.as_ref().unwrap().0;
+    st.db_path = root.join("resume339.db");
+    let cwd = root.join("project-149").canonicalize().unwrap();
+    let cwd = cwd.to_str().unwrap();
+    insert_fact(
+        st,
+        codex_fact(cwd, json!({"type":"dangerFullAccess"}), "never"),
+        None,
+    );
+    let request = delegate_request(
+        "native-test",
+        "initial339",
+        cwd,
+        Some(SpawnPosture::Development),
+    );
+    let receipt = handle_locked("conn-1", request, st).unwrap();
+    assert_eq!(receipt["session_resumed"], false);
+    st.delegation_store
+        .get(receipt["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap()
+}
+
+fn resume339_request(source: &Task, key: &str) -> NativeDelegationRequest {
+    let mut request = delegate_request(
+        "native-test",
+        key,
+        &source.cwd,
+        Some(SpawnPosture::Development),
+    );
+    if let NativeDelegationRequest::Delegate { resume_task_id, .. } = &mut request {
+        *resume_task_id = Some(source.task_id.clone());
+    }
+    request
+}
+
+fn resume339_close(st: &mut DaemonState, task: &mut Task) {
+    task.state = "result_available".into();
+    task.child_instance = Some(Uuid::new_v4().to_string());
+    task.result = Some("premier résultat".into());
+    task.result_sent = true;
+    task.cleanup_done = true;
+    st.delegation_store.save(task).unwrap();
+}
+
+fn resume339_session(st: &DaemonState, task: &Task) {
+    let dir = st
+        .db_path
+        .parent()
+        .unwrap()
+        .join("sessions")
+        .join(&task.child);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
+}
+
+#[test]
+fn resume339_refus_avant_creation_et_repli_prive() {
+    let (mut st, config, rx, _reader) = fixture_with_reader("resume339");
+    let mut source = resume339_source(&mut st);
+    let request = resume339_request(&source, "suite339");
+    let refuse = |st: &mut DaemonState, request: NativeDelegationRequest, code: &str| {
+        assert_eq!(handle_locked("conn-1", request, st).unwrap_err(), code);
+        assert_eq!(st.delegation_store.tasks().unwrap().len(), 1);
+    };
+    refuse(&mut st, request.clone(), "resume_task_active");
+    source.state = "failed".into();
+    st.delegation_store.save(&source).unwrap();
+    refuse(&mut st, request.clone(), "resume_task_active");
+    resume339_close(&mut st, &mut source);
+    refuse(&mut st, request.clone(), "resume_session_missing");
+    assert_eq!(
+        session_resume::check(&st, "intrus", &source.owner_instance, &request).unwrap_err(),
+        "resume_task_unavailable"
+    );
+    for (field, value, code) in [
+        (
+            "resume_task_id",
+            json!(Uuid::new_v4().to_string()),
+            "resume_task_unavailable",
+        ),
+        ("model", json!("autre"), "resume_route_unavailable"),
+        ("agent_type", json!("autre"), "resume_route_unavailable"),
+        ("cwd", json!("/absent"), "resume_workspace_missing"),
+        ("context", json!("neutral"), "resume_task_unavailable"),
+    ] {
+        let mut changed = serde_json::to_value(&request).unwrap();
+        changed[field] = value;
+        refuse(&mut st, serde_json::from_value(changed).unwrap(), code);
+    }
+    let mut request = request;
+    if let NativeDelegationRequest::Delegate {
+        resume_fallback_context,
+        ..
+    } = &mut request
+    {
+        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
+            "secret-339".into(),
+        ));
+    }
+    let receipt = handle_locked("conn-1", request.clone(), &mut st).unwrap();
+    assert!(!receipt.to_string().contains("secret-339"));
+    assert!(receipt["session_resumed"].is_null());
+    let id = receipt["task_id"].as_str().unwrap();
+    assert_ne!(id, source.task_id);
+    assert_eq!(
+        handle_locked("conn-1", request, &mut st).unwrap()["task_id"],
+        id
+    );
+    let mut task = st.delegation_store.get(id).unwrap().unwrap();
+    assert_ne!(task.child, source.child);
+    assert_eq!(task.round_no(), 1);
+    assert!(
+        st.delegation_store
+            .get(&source.task_id)
+            .unwrap()
+            .unwrap()
+            .cleanup_done
+    );
+    spawn_task(&mut st, &mut task).unwrap();
+    let ManagedSupervisorCommand::Start { prepared, .. } = rx.try_recv().unwrap() else {
+        panic!("lancement attendu")
+    };
+    assert!(!format!("{:?}", prepared.env).contains("secret-339"));
+    let _ = fs::remove_file(config.db_path);
+}
+
+#[test]
+fn resume339_concurrence_et_verrou_sur_toute_la_conversation() {
+    let (mut st, config, _rx, _reader) = fixture_with_reader("simultane339");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    resume339_session(&st, &source);
+    let state = Arc::new(Mutex::new(st));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let contenders = ["a339", "b339"].map(|key| {
+        let state = Arc::clone(&state);
+        let barrier = Arc::clone(&barrier);
+        let request = resume339_request(&source, key);
+        std::thread::spawn(move || {
+            barrier.wait();
+            handle_locked("conn-1", request, &mut state.lock().unwrap())
+        })
+    });
+    let results = contenders.map(|join| join.join().unwrap());
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| r.as_ref().err().map(String::as_str) == Some("resume_task_active"))
+            .count(),
+        1
+    );
+    let receipt = results.into_iter().find_map(Result::ok).unwrap();
+    let id = receipt["task_id"].as_str().unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        let mut task = st.delegation_store.get(id).unwrap().unwrap();
+        task.child_instance = Some("instance339".into());
+        st.delegation_store.save(&task).unwrap();
+        let mut child = st.presences.get(&task.owner_instance).unwrap().clone();
+        child.name = task.child.clone();
+        st.presences.insert("instance339".into(), child);
+        st.conn_instances
+            .insert("child339".into(), "instance339".into());
+    }
+    super::super::wrapper_dispatch::on_journal_ready(false, Some(false), "conn-1", &state);
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .delegation_store
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .session_resumed,
+        None
+    );
+    for value in [true, false] {
+        super::super::wrapper_dispatch::on_journal_ready(false, Some(value), "child339", &state);
+    }
+    let mut st = state.lock().unwrap();
+    st.presences.remove("instance339");
+    st.conn_instances.remove("child339");
+    let mut second = st.delegation_store.get(id).unwrap().unwrap();
+    assert_eq!(task_view(&second, None, true)["session_resumed"], true);
+    resume339_close(&mut st, &mut second);
+    resume339_session(&st, &second);
+    handle_locked("conn-1", resume339_request(&second, "c339"), &mut st).unwrap();
+    assert_eq!(
+        handle_locked("conn-1", resume339_request(&source, "d339"), &mut st).unwrap_err(),
+        "resume_task_active"
+    );
+    let _ = fs::remove_file(config.db_path);
+}
+
+#[test]
+fn resume339_source_neutre_vue_commit_et_changement_de_compte_exclus() {
+    let (mut st, config, _rx, _reader) = fixture_with_reader("exclusions339");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    resume339_session(&st, &source);
+    let request = resume339_request(&source, "suite339");
+    let verify = |candidate: &Task, code: &str| {
+        st.delegation_store.save(candidate).unwrap();
+        assert_eq!(
+            session_resume::check(&st, &source.owner, &source.owner_instance, &request)
+                .unwrap_err(),
+            code
+        );
+    };
+    let mut neutral = source.clone();
+    if let NativeDelegationRequest::Delegate { context, .. } = &mut neutral.request {
+        *context = Some(MissionContext::Neutral);
+    }
+    verify(&neutral, "resume_task_unavailable");
+    let mut view = source.clone();
+    if let NativeDelegationRequest::Delegate { workspace, .. } = &mut view.request {
+        *workspace = Some(WorkspaceRequest::CommitView {});
+    }
+    verify(&view, "resume_task_unavailable");
+    let mut other = source.clone();
+    other.definition.codex_home = Some("/profil/precedent".into());
+    verify(&other, "resume_route_unavailable");
+    other = source.clone();
+    other.definition.protocol = "claude_stream_json".into();
+    verify(&other, "resume_route_unavailable");
+    let mut changed = request.clone();
+    if let NativeDelegationRequest::Delegate {
+        machine_id,
+        project_id,
+        ..
+    } = &mut changed
+    {
+        *machine_id = Some("ailleurs".into());
+        *project_id = Some("projet".into());
+    }
+    st.delegation_store.save(&source).unwrap();
+    assert_eq!(
+        session_resume::check(&st, &source.owner, &source.owner_instance, &changed).unwrap_err(),
+        "resume_route_unavailable"
+    );
+    assert_eq!(st.delegation_store.tasks().unwrap().len(), 1);
+    let _ = fs::remove_file(config.db_path);
+}
+
+#[test]
+fn resume339_source_referencable_plusieurs_semaines_apres_nettoyage() {
+    let (mut st, config, _rx, _reader) = fixture_with_reader("retention339");
+    let mut source = resume339_source(&mut st);
+    source.delivery_acked = true;
+    resume339_close(&mut st, &mut source);
+    resume339_session(&st, &source);
+    let now = unix_timestamp();
+    let day = 86400;
+    assert_eq!(purge_retained(&st, now + 30 * day, None, usize::MAX), 0);
+    let request = resume339_request(&source, "reprise-tardive339");
+    assert!(
+        session_resume::check(&st, &source.owner, &source.owner_instance, &request)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(purge_retained(&st, now + 91 * day, None, usize::MAX), 1);
+    let _ = fs::remove_file(config.db_path);
 }

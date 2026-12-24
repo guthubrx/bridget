@@ -10,6 +10,7 @@ use std::process::Command;
 fn native148_mission_context_requires_its_exact_managed_instance() {
     use super::{DeferredNativeMissionContext, NativeMissionBootstrap};
     let raw = serde_json::to_string(&NativeMissionBootstrap {
+        resume: None,
         instance_id: "instance-child".into(),
         mission_id: uuid::Uuid::new_v4().to_string(),
     })

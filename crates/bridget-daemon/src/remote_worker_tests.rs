@@ -785,6 +785,7 @@ while not stop.exists(): time.sleep(.01)
         provider_policy: serde_json::json!({"kind":"codex","approval_policy":"never","sandbox_policy":{"type":"readOnly","networkAccess":false}}),
     };
     let request = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: "cartae".into(),
         project_id: "project".into(),
@@ -2069,6 +2070,7 @@ fn spec221_c19_worker_reader_reopens_receipt_but_rejects_new_prepare_without_eff
     let mut runtime = runtime_fixture(&fixture);
     let before = runtime.store.inventory().unwrap();
     let request = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: "cartae".into(),
         project_id: "c19".into(),
@@ -2172,6 +2174,7 @@ fn c19_store_fixture(
     command.instance_id.clear();
     command.generation = 0;
     let request = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: "cartae".into(),
         project_id: "c19".into(),
@@ -4105,6 +4108,7 @@ fn c19_control_request(runtime: &WorkerRuntime, prepared: &PreparedRuntime) -> W
         command,
         request: WorkerRequestOperation::StartDetailed {
             start: WorkerStart {
+                resume_fallback_context: None,
                 neutral_context: false,
                 prepared_token: prepared.prepared.token.clone(),
                 child_id: "view-child".into(),
@@ -8631,6 +8635,7 @@ fn worker162_runtime_rejeu_reserved_reste_unknown_sans_bootstrap() {
     let mut placement = placement();
     placement.definition_digest = definition.digest.clone();
     let mut start = WorkerStart {
+        resume_fallback_context: None,
         neutral_context: false,
         prepared_token: "token-perdu".into(),
         child_id: "child162".into(),
@@ -8730,6 +8735,7 @@ fn worker162_reprise_frontieres_durables_ne_reemet_ni_bootstrap_ni_release() {
         let mut placement = placement();
         placement.definition_digest = definition.digest.clone();
         let start = WorkerStart {
+            resume_fallback_context: None,
             neutral_context: false,
             prepared_token: "token-avant-crash".into(),
             child_id: "child162".into(),
@@ -9254,6 +9260,7 @@ fn spec172_linked_checkout_prepare_preserves_main() {
         identity.instance_id.clear();
         identity.generation = 0;
         let request = WorkerPrepare {
+            resume: None,
             service_tier: None,
             machine_id: "cartae".into(),
             project_id: "linked172".into(),
@@ -9417,6 +9424,7 @@ fn spec221_mapping_change_keeps_report_but_denies_old_authority() {
     prepare_identity.instance_id.clear();
     prepare_identity.generation = 0;
     let request = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: "cartae".into(),
         project_id: "placement221".into(),
@@ -9776,6 +9784,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     identity.instance_id.clear();
     identity.generation = 0;
     let mut request = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: "cartae".into(),
         project_id: "project162".into(),
@@ -9902,6 +9911,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     quota_command.instance_id = "instance-quota198".into();
     quota_command.generation = 1;
     let quota_start = WorkerStart {
+        resume_fallback_context: None,
         neutral_context: false,
         prepared_token: root_prepared.token.clone(),
         child_id: "child-quota198".into(),
@@ -10287,6 +10297,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     launched.instance_id = "new-instance-198".into();
     launched.generation = 2;
     let start = WorkerStart {
+        resume_fallback_context: None,
         neutral_context: false,
         prepared_token: fresh.token.clone(),
         child_id: "child-198".into(),
@@ -10430,6 +10441,7 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     refused_command.instance_id = "i".repeat(201);
     refused_command.generation = 1;
     let start = WorkerStart {
+        resume_fallback_context: None,
         neutral_context: false,
         prepared_token: ready.token,
         child_id: "child162".into(),
@@ -10466,6 +10478,66 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
             }
         }
     ));
+    // Une nouvelle mission relit le fil du worker et reprend le HEAD avancé.
+    let mut successor = identity.clone();
+    successor.task_id = uuid::Uuid::new_v4().to_string();
+    successor.command_id = successor.task_id.clone();
+    let mut resume = request.clone();
+    let child = uuid::Uuid::new_v4().to_string();
+    resume.resume = Some(bridget_transport::protocol::WorkerSessionResume {
+        child_id: child.clone(),
+        fallback_allowed: false,
+        execution_cwd: record.path.clone(),
+        worktree: prepared.workspace.clone(),
+    });
+    assert_eq!(
+        runtime.prepare(&successor, &resume).unwrap_err(),
+        WorkerRefusal::ResumeSessionMissing
+    );
+    assert!(!runtime.store.workspace_path(&successor).exists());
+    let sessions = runtime.config.state_root.join("sessions");
+    fs::create_dir_all(sessions.join(&child)).unwrap();
+    fs::write(
+        sessions.join(&child).join("codex_provider_thread"),
+        "thread-339",
+    )
+    .unwrap();
+    runtime.store.collect(worker_now()).unwrap();
+    let mut wrong = resume.clone();
+    wrong
+        .resume
+        .as_mut()
+        .unwrap()
+        .execution_cwd
+        .push_str("/intrus");
+    assert_eq!(
+        runtime.prepare(&successor, &wrong).unwrap_err(),
+        WorkerRefusal::ResumeWorkspaceMissing
+    );
+    let resumed = runtime.prepare(&successor, &resume).unwrap();
+    assert_eq!(resumed.placement.execution_cwd, record.path);
+    runtime
+        .recheck(&runtime.prepared[&successor.command_id])
+        .unwrap();
+    assert_eq!(
+        git(&project, &["worktree", "list", "--porcelain"]),
+        after_work
+    );
+    assert_eq!(
+        fs::read(Path::new(&record.path).join("travail.txt")).unwrap(),
+        b"travail a conserver\n"
+    );
+    fs::write(
+        sessions.join(&child).join("native_session"),
+        "codex_provider_thread",
+    )
+    .unwrap();
+    let later = worker_now() + crate::native_session::RETENTION_SECS + 60;
+    runtime.collect_native_sessions(later).unwrap();
+    assert!(sessions.join(&child).join("codex_provider_thread").exists());
+    runtime.prepared.remove(&successor.command_id);
+    runtime.collect_native_sessions(later).unwrap();
+    assert!(!sessions.join(&child).join("codex_provider_thread").exists());
     let mut registry: serde_json::Value =
         serde_json::from_slice(&fs::read(&runtime.config.registry_path).unwrap()).unwrap();
     registry["machines"]["cartae"]["enabled"] = false.into();
@@ -10882,6 +10954,7 @@ fn spec185_spec193_worker_repair_publishes_overlay_and_keeps_original_command_an
     prepare_identity.instance_id.clear();
     prepare_identity.generation = 0;
     let prepare = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: "cartae".into(),
         project_id: "repair185".into(),
@@ -11400,6 +11473,7 @@ fn spec185_capabilities_remain_independent_and_reject_unoffered_origin_proof() {
 
 fn start198(deadline_at: i64) -> WorkerStart {
     WorkerStart {
+        resume_fallback_context: None,
         neutral_context: false,
         prepared_token: "token-198".into(),
         child_id: "child-198".into(),
@@ -11523,6 +11597,7 @@ fn spec198_canon_fence_ne_normalise_que_le_renouvellement_provider_turn() {
         provider_policy: serde_json::json!({"kind":"codex","approval_policy":"never"}),
     };
     let a = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: "cartae".into(),
         project_id: "project".into(),

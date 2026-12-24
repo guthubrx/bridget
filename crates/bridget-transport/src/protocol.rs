@@ -1903,6 +1903,36 @@ pub struct FallbackTarget {
     pub effort: Option<String>,
 }
 
+/// Le canon privé doit distinguer deux replis. Le formatage de diagnostic
+/// ne doit jamais recopier le texte dans un journal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ResumeFallbackContext(pub String);
+
+impl std::fmt::Debug for ResumeFallbackContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<contexte privé>")
+    }
+}
+
+pub fn validate_session_resume(
+    source: Option<&str>,
+    fallback: Option<&ResumeFallbackContext>,
+    task: &str,
+) -> Result<(), &'static str> {
+    if source.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
+        return Err("resume_task_unavailable");
+    }
+    if fallback.is_some_and(|context| {
+        source.is_none()
+            || context.0.trim().is_empty()
+            || context.0.len().saturating_add(task.len()) > 65536
+    }) {
+        return Err("invalid_request");
+    }
+    Ok(())
+}
+
 /// Aucun champ d'identité parent n'est accepté dans une demande de mission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -1967,6 +1997,18 @@ pub enum NativeDelegationRequest {
             deserialize_with = "deserialize_present_optional"
         )]
         workspace: Option<WorkspaceRequest>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present_optional"
+        )]
+        resume_task_id: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present_optional"
+        )]
+        resume_fallback_context: Option<ResumeFallbackContext>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_alive_secs: Option<u64>,
         // Un null explicite reste présent pour le refus métier ; l'absence
@@ -2879,6 +2921,18 @@ pub struct AutoDelegateV2 {
     pub reply_timeout: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceRequest>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_optional"
+    )]
+    pub resume_task_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_optional"
+    )]
+    pub resume_fallback_context: Option<ResumeFallbackContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3385,6 +3439,8 @@ pub fn is_auto_admission_reason(value: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerRefusal {
+    ResumeWorkspaceMissing,
+    ResumeSessionMissing,
     UnsupportedVersion,
     InvalidEnvelope,
     CapabilityRequired,
@@ -3462,6 +3518,7 @@ pub enum WorkerCapability {
     WorkspaceViewCreateV1,
     ExecutionStatusV1,
     NeutralContextV1,
+    SessionResumeV1,
 }
 
 /// Cause C19 fermée partagée avec le reçu/helper ; jamais de texte fournisseur.
@@ -4311,10 +4368,28 @@ pub struct WorkerResultIdentity {
     pub execution_generation: u64,
 }
 
+/// Identité de l'ancien enfant donnée par le maître après contrôle de propriété.
+/// L'identifiant fournisseur reste sur la machine d'exécution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSessionResume {
+    pub child_id: String,
+    pub execution_cwd: String,
+    pub fallback_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<serde_json::Value>,
+}
+
 /// Préparation avant réservation Fleet : aucune empreinte enfant inventée.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerPrepare {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_optional"
+    )]
+    pub resume: Option<WorkerSessionResume>,
     pub machine_id: String,
     pub project_id: String,
     pub provisioning_revision: u64,
@@ -4367,6 +4442,12 @@ pub struct WorkerPrepared {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerStart {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_optional"
+    )]
+    pub resume_fallback_context: Option<ResumeFallbackContext>,
     pub prepared_token: String,
     pub child_id: String,
     pub mission_id: String,
@@ -4473,6 +4554,7 @@ pub enum WorkerCommandPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerStartupFailure {
+    ResumeSessionMissing,
     CommandMissing,
     NegotiationFailed,
     InvalidStatus,
@@ -4484,6 +4566,7 @@ impl WorkerStartupFailure {
     pub fn code(self) -> &'static str {
         match self {
             Self::ModelNotAccepted => "model_not_accepted",
+            Self::ResumeSessionMissing => "resume_session_missing",
             Self::CommandMissing => "command_missing",
             Self::NegotiationFailed => "negotiation_failed",
             Self::InvalidStatus => "invalid_status",
@@ -5055,6 +5138,15 @@ impl WorkerResultDisposition {
 
 impl WorkerPrepare {
     pub fn validate(&self) -> Result<(), WorkerRefusal> {
+        if let Some(resume) = &self.resume {
+            worker_require(
+                uuid::Uuid::parse_str(&resume.child_id).is_ok()
+                    && worker_absolute_path(&resume.execution_cwd)
+                    && !matches!(self.workspace, Some(WorkspaceRequest::CommitView {}))
+                    && matches!(self.workspace, Some(WorkspaceRequest::Worktree { .. }))
+                        == resume.worktree.is_some(),
+            )?;
+        }
         worker_require(
             self.service_tier
                 .as_deref()
@@ -5105,6 +5197,9 @@ impl WorkerPrepare {
 
 impl WorkerStart {
     pub fn validate(&self) -> Result<(), WorkerRefusal> {
+        worker_require(self.resume_fallback_context.as_ref().is_none_or(|context| {
+            !self.neutral_context && !context.0.trim().is_empty() && context.0.len() <= 65536
+        }))?;
         self.placement.validate()?;
         worker_require(
             worker_atom(&self.prepared_token, MAX_WORKER_ATOM_BYTES)
@@ -6943,6 +7038,12 @@ pub enum WrapperToDaemon {
     /// à chaud sans redémarrer `bridget-core` ni interrompre les workers actifs.
     RegistryReload,
     JournalReady {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present_optional"
+        )]
+        session_resumed: Option<bool>,
         /// Lecture de reçu seulement ; un ancien daemon ignore ce champ.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         receipt_probe: bool,
@@ -9416,6 +9517,7 @@ mod commit_view_reader221_tests {
     #[test]
     fn spec221_c19_origin_root_is_a_narrow_view_only_envelope_not_a_parent_permission() {
         let request = WorkerPrepare {
+            resume: None,
             service_tier: None,
             machine_id: "cartae".into(),
             project_id: "project".into(),

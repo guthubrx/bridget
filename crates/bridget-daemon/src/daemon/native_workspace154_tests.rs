@@ -2709,3 +2709,65 @@ fn native175_conservation_expliquee_sans_mutation_ni_autorisation_de_retrait() {
         assert!(Path::new(&task.cwd).is_dir());
     }
 }
+
+#[test]
+fn resume339_worktree_conserve_repris_sans_creation_et_absence_refusee() {
+    let fixture = fixture154("resume339");
+    let request = |key| request154(&fixture.root, key, Some(json!({"strategy":"worktree"})));
+    let mut source = task154(&fixture, &call154(&fixture, request("source339")));
+    {
+        let mut st = fixture.state.lock().unwrap();
+        st.db_path = fixture.root.parent().unwrap().join("resume339.db");
+        let lease = st.managed_spawns.remove(&source.task_id).unwrap().lease;
+        st.fleet
+            .register_connected(&lease, &lease.instance_id, unix_timestamp())
+            .unwrap();
+        st.fleet.mark_stopped(&source.child).unwrap();
+        source.state = "result_available".into();
+        source.cleanup_done = true;
+        source.result_sent = true;
+        source.result = Some("travail".into());
+        source.child_instance = Some(lease.instance_id);
+        source.workspace.as_mut().unwrap().state = crate::delegation::WorkspaceState::Kept;
+        st.delegation_store.save(&source).unwrap();
+    }
+    let mut next = request("reprise339");
+    if let NativeDelegationRequest::Delegate {
+        resume_task_id,
+        resume_fallback_context,
+        ..
+    } = &mut next
+    {
+        *resume_task_id = Some(source.task_id.clone());
+        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
+            "contexte privé".into(),
+        ));
+    }
+    let original = Path::new(&source.cwd);
+    let absent = original.with_extension("absent");
+    fs::rename(original, &absent).unwrap();
+    assert_eq!(
+        delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap_err(),
+        "resume_workspace_missing"
+    );
+    fs::rename(&absent, original).unwrap();
+    fs::write(original.join("modification"), "locale").unwrap();
+    let before = git154(&fixture.root, &["worktree", "list", "--porcelain"]);
+    let receipt =
+        delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap();
+    let resumed = task154(&fixture, &receipt);
+    assert_eq!(resumed.cwd, source.cwd);
+    assert_ne!(resumed.task_id, source.task_id);
+    assert_eq!(
+        resumed.workspace.unwrap().branch,
+        source.workspace.unwrap().branch
+    );
+    assert_eq!(
+        git154(&fixture.root, &["worktree", "list", "--porcelain"]),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(original.join("modification")).unwrap(),
+        "locale"
+    );
+}

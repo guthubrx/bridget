@@ -344,6 +344,8 @@ fn delegate(root: &Path, key: &str, task: &str) -> NativeDelegationRequest {
         reply_timeout: None,
         child_requests: None,
         workspace: None,
+        resume_task_id: None,
+        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
     }

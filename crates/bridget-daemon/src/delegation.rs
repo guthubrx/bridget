@@ -1152,7 +1152,17 @@ impl StartRecovery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SessionResume {
+    pub root_task_id: String,
+    pub child_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_resume: Option<SessionResume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_resumed: Option<bool>,
     pub task_id: String,
     #[serde(default)]
     pub root_owner_agent_id: String,
@@ -1298,6 +1308,21 @@ pub(crate) fn format_pre_timeout_warning(task_id: &str, remaining_secs: i64) -> 
 }
 
 impl Task {
+    pub(crate) fn resume_fallback(
+        &self,
+    ) -> Option<&bridget_transport::protocol::ResumeFallbackContext> {
+        if self.round_no() != 1 || self.mission_issued_at.is_some() {
+            return None;
+        }
+        match &self.request {
+            NativeDelegationRequest::Delegate {
+                resume_fallback_context,
+                ..
+            } => resume_fallback_context.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn admitted_parent(
         &self,
     ) -> Result<Option<&bridget_transport::protocol::ProviderPermissions>, String> {
@@ -1542,6 +1567,10 @@ impl DelegationStore {
             task_id TEXT PRIMARY KEY, owner_instance TEXT NOT NULL,
             request_id TEXT NOT NULL, canonical BLOB NOT NULL, payload TEXT NOT NULL,
             UNIQUE(owner_instance, request_id));
+            CREATE UNIQUE INDEX IF NOT EXISTS native_live_conversation
+            ON native_delegations(json_extract(payload,'$.session_resume.root_task_id'))
+            WHERE json_extract(payload,'$.session_resume.root_task_id') IS NOT NULL AND
+                (coalesce(json_extract(payload,'$.cleanup_done'),0)=0 OR json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available'));
             CREATE UNIQUE INDEX IF NOT EXISTS native_delegations_mission ON native_delegations(json_extract(payload,'$.mission'));
             CREATE UNIQUE INDEX IF NOT EXISTS native_delegations_owner_request ON native_delegations(json_extract(payload,'$.owner'),request_id);
             CREATE INDEX IF NOT EXISTS native_delegations_failed_agent ON native_delegations(json_extract(payload,'$.owner'),json_extract(payload,'$.state'));
@@ -3173,6 +3202,14 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             }
         }
         Ok(out)
+    }
+
+    /// O(log n) via l'index unique, commun aux demandes automatiques et explicites.
+    pub fn live_conversation(&self, root: &str) -> Result<bool, String> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM native_delegations
+            WHERE json_extract(payload,'$.session_resume.root_task_id')=?1 AND
+            (coalesce(json_extract(payload,'$.cleanup_done'),0)=0 OR json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available')))",
+            [root], |row| row.get(0)).map_err(|error| error.to_string())
     }
 
     pub fn get(&self, task_id: &str) -> Result<Option<Task>, String> {

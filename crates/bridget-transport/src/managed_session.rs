@@ -279,6 +279,42 @@ fn continuation_fallback(
     }
 }
 
+/// Le demandeur peut lui-même être un agent géré. Masquer ses arguments
+/// privés avant de tronquer un détail d'outil, y compris si un adaptateur
+/// encapsule les paramètres dans une chaîne ou un objet intermédiaire.
+pub(crate) fn journal_tool_input(input: &serde_json::Value) -> String {
+    let serialized = input.to_string();
+    if serialized.contains("resume_fallback_context") {
+        return "[arguments privés]".into();
+    }
+    serialized
+}
+
+/// Contexte privé, appliqué après journalisation. Seule la consigne de la
+/// mission désignée consomme le repli, même si une autre livraison la précède.
+#[derive(Default)]
+pub(crate) struct PrivateInstructions {
+    pub profile: Option<String>,
+    pub fallback: Option<(String, String)>,
+}
+
+impl PrivateInstructions {
+    pub fn for_message(&mut self, id: &str) -> Option<String> {
+        if self
+            .fallback
+            .as_ref()
+            .is_some_and(|(mission, _)| mission == id)
+        {
+            let (_, context) = self.fallback.take()?;
+            return Some(match &self.profile {
+                Some(profile) => format!("{profile}\n\n{context}"),
+                None => context,
+            });
+        }
+        self.profile.clone()
+    }
+}
+
 /// Contrat commun d'une session enfant gérée.
 ///
 /// `Transport` porte la livraison et l'état de vie ; ce trait ajoute
@@ -341,6 +377,16 @@ pub trait ManagedSession: Transport {
         ))
     }
 
+    fn set_resume_fallback(
+        &mut self,
+        _mission: &str,
+        _context: String,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::DeliveryFailed(
+            "resume_session_missing".into(),
+        ))
+    }
+
     /// Reprise neutre: sans contrat attesté, le seul repli est explicitement
     /// reconstruit et l'implémentation ne peut pas appeler le fournisseur.
     fn resume_thread(&self, _provider_thread_id: &str) -> ManagedContinuation {
@@ -379,6 +425,12 @@ pub trait ManagedSession: Transport {
     /// absente : le consommateur doit refuser les opérations qui la requièrent.
     fn provider_identity(&self) -> Option<ManagedProviderIdentity> {
         None
+    }
+
+    /// Identifiant durable réutilisable par un nouvel enfant, distinct de
+    /// l'identifiant de connexion du processus courant.
+    fn durable_session_id(&self) -> Option<String> {
+        self.provider_identity()?.provider_thread_id
     }
 
     /// La capacité se lit uniquement depuis la baseline associée à cette
@@ -546,5 +598,19 @@ mod tests {
             continuation_fallback(Some(observed), ProviderOperation::Resume),
             ManagedContinuation::Refused { reason } if reason == "continuation_not_implemented"
         ));
+    }
+
+    #[test]
+    fn resume339_repli_lie_uniquement_a_la_premiere_consigne() {
+        let mut private = PrivateInstructions {
+            profile: Some("profil".into()),
+            fallback: Some(("mission".into(), "repli".into())),
+        };
+        assert_eq!(private.for_message("message").as_deref(), Some("profil"));
+        assert_eq!(
+            private.for_message("mission").as_deref(),
+            Some("profil\n\nrepli")
+        );
+        assert_eq!(private.for_message("mission").as_deref(), Some("profil"));
     }
 }

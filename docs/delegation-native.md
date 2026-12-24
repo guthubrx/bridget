@@ -2,6 +2,16 @@
 
 [English](delegation-native.md) · [Français](delegation-native.fr.md) · [Documentation](README.md)
 
+## Resume a closed mission’s conversation
+
+Check `features.resume_task_id` in `bridget_capabilities`. Once the child has stopped, call `bridget_delegate` or `bridget_auto_delegate` with a new `request_id`, the next instruction and the previous `task_id` in `resume_task_id`. Use the same `cwd`, Git requirements and workspace strategy, either `shared` or a retained `worktree`. The closed task keeps its result. The new task starts at round 1.
+
+Only the owner can resume the conversation. The machine, connection, engine and model stay fixed. Only one mission can use the conversation at a time. Neutral readers and commit views are excluded. Local session identifiers are retained for up to 90 days and longer while in use. The engine may discard its history sooner.
+
+Check `session_resumed` in the receipt and then in `bridget_task_status`. A value of `null` means pending, `true` confirms a resume and `false` means no resume. If the engine cannot resume, Bridget refuses or fails with `resume_session_missing` before sending the instruction. To allow a fresh session, include `resume_fallback_context` in the request (65,536 UTF-8 bytes combined with `task`). Only then does Bridget prepend that context to the instruction for a fresh session. The engine receives this text. Avoid secrets.
+
+For other refusals, check ownership and eligibility (`resume_task_unavailable`), shutdown and other active missions (`resume_task_active`), the original account and model (`resume_route_unavailable`) or the retained directory (`resume_workspace_missing`). To retrieve a receipt after disconnection, replay the exact arguments including the context.
+
 ## Continue admitted work — version 0.8.8
 
 A newly admitted mission keeps its authority after its originating conversation

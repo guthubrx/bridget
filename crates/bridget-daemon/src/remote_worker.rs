@@ -2073,6 +2073,7 @@ impl WorkerStore {
             Ok(cmds) => cmds,
             Err(_) => return report,
         };
+        let mut protected_paths = protected_paths.clone();
         let mut active_command_ids: HashSet<String> = protected_command_ids.clone();
         let mut active_task_ids: HashSet<String> = protected_task_ids.clone();
         let mut command_updated_at: BTreeMap<String, i64> = BTreeMap::new();
@@ -2085,6 +2086,16 @@ impl WorkerStore {
             ) {
                 active_command_ids.insert(cmd.identity.command_id.clone());
                 active_task_ids.insert(cmd.identity.task_id.clone());
+                // La mission en cours peut réutiliser le dossier que le reçu
+                // d'une ancienne commande terminale rendrait éligible.
+                if let Some((_, prepared)) = &cmd.preparation
+                    && let Some(path) = prepared
+                        .workspace
+                        .as_ref()
+                        .and_then(|workspace| workspace["path"].as_str())
+                {
+                    protected_paths.insert(PathBuf::from(path));
+                }
             }
         }
 
@@ -4699,6 +4710,7 @@ impl WorkerStore {
         command: &WorkerCommandIdentity,
         request: &WorkerPrepare,
         root: &Path,
+        retained: Option<crate::delegation::WorkspaceRecord>,
     ) -> Result<crate::delegation::WorkspaceRecord, WorkerStoreError> {
         self.health()?;
         let digest = json_digest(&(command, request))?;
@@ -4726,6 +4738,29 @@ impl WorkerStore {
         else {
             return Err(WorkerRefusal::InvalidEnvelope.into());
         };
+        let mut receipt = WorkspacePreparationReceipt {
+            version: STORE_VERSION,
+            worker: self.worker.clone(),
+            command: command.clone(),
+            prepare_digest: digest,
+            fenced_previous: None,
+            record: None,
+            commit_view: None,
+        };
+        if let Some(record) = retained {
+            let _guard = self
+                .transition
+                .lock()
+                .map_err(|_| WorkerStoreError::Quarantined)?;
+            if proof::read_bind(&self.root, &self.worker, command)?.is_some() {
+                return Err(WorkerStoreError::Conflict);
+            }
+            self.admit(MAX_METADATA_BYTES as u64, 1)?;
+            private_dir(&self.root.join("workspaces"))?;
+            receipt.record = Some(record.clone());
+            self.persist(&path, &receipt)?;
+            return Ok(record);
+        }
         if let Some(commit) = request.base_commit.as_deref() {
             crate::workspace_failure::stage(
                 bridget_transport::protocol::WorkspacePrepareStage::Import,
@@ -4745,15 +4780,6 @@ impl WorkerStore {
         {
             return Err(WorkerStoreError::Conflict);
         }
-        let mut receipt = WorkspacePreparationReceipt {
-            version: STORE_VERSION,
-            worker: self.worker.clone(),
-            command: command.clone(),
-            prepare_digest: digest,
-            fenced_previous: None,
-            record: None,
-            commit_view: None,
-        };
         {
             let _guard = self
                 .transition
@@ -5998,6 +6024,7 @@ struct WorkerRuntime {
     deterministic_gates: BTreeMap<String, PendingDeterministicGate>,
     last_maintenance: Instant,
     last_collection: Instant,
+    last_session_collection: Option<Instant>,
     last_disk_sweep: Instant,
     skipped_dirty_worktrees: BTreeMap<PathBuf, Instant>,
     idle_reconciled_seq: Option<u64>,
@@ -8512,6 +8539,7 @@ impl WorkerRuntime {
             view_file_audits: BTreeMap::new(),
             deterministic_gates: BTreeMap::new(),
             last_maintenance: Instant::now() - Duration::from_secs(1),
+            last_session_collection: None,
             last_collection: Instant::now() - Duration::from_secs(10),
             last_disk_sweep: Instant::now() - Duration::from_secs(60),
             skipped_dirty_worktrees: BTreeMap::new(),
@@ -8785,6 +8813,40 @@ impl WorkerRuntime {
     ) -> Result<WorkerPrepared, WorkerRefusal> {
         self.prepare_for(command, request, None, false)
     }
+    /// Entretien horaire hors du verrou de transition. Inclure les
+    /// préparations en attente de Start, y compris sans reçu de commande.
+    fn collect_native_sessions(&self, now: i64) -> Result<(), WorkerRefusal> {
+        let commands = self.store.commands().map_err(refuse)?;
+        let mut live = HashSet::new();
+        for command in &commands {
+            if matches!(
+                command.phase,
+                WorkerCommandPhase::Terminal | WorkerCommandPhase::Refused
+            ) {
+                continue;
+            }
+            if let Some(child) = &command.child_id {
+                live.insert(child.as_str());
+            }
+            if let Some((request, _)) = &command.preparation
+                && let Some(source) = &request.resume
+            {
+                live.insert(source.child_id.as_str());
+            }
+        }
+        for prepared in self
+            .prepared
+            .values()
+            .chain(self.held.values().map(|h| &h.prepared))
+        {
+            if let Some(source) = &prepared.request.resume {
+                live.insert(source.child_id.as_str());
+            }
+        }
+        crate::native_session::collect(&self.config.state_root.join("sessions"), now, &live);
+        Ok(())
+    }
+
     fn prepare_for(
         &mut self,
         command: &WorkerCommandIdentity,
@@ -8842,17 +8904,71 @@ impl WorkerRuntime {
         if let Some((selection, _, _)) = &routing {
             self.check_routing_connection(&registry, request, selection)?;
         }
-        let (mut mapping, mut cwd) = self.mapping_for(
-            request,
-            &registry,
-            routing.as_ref().map(|(selection, _, _)| selection.workload),
-        )?;
+        let (mut mapping, mut cwd) = self
+            .mapping_for(
+                request,
+                &registry,
+                routing.as_ref().map(|(selection, _, _)| selection.workload),
+            )
+            .map_err(|reason| match reason {
+                WorkerRefusal::PlacementMismatch if request.resume.is_some() => {
+                    WorkerRefusal::ResumeWorkspaceMissing
+                }
+                _ => reason,
+            })?;
         let mut inspected_base = None;
         // Les droits et la définition sont revalidés avant toute création de
         // worktree. Une révocation entre Probe et Prepare reste donc sans
         // slot, répertoire ni lancement fournisseur.
-        if let Some(bridget_transport::protocol::WorkspaceRequest::Worktree { base_ref, branch }) =
-            &request.workspace
+        let mut retained = None;
+        let mut execution_cwd = cwd.clone();
+        if let Some(resume) = &request.resume {
+            let missing = WorkerRefusal::ResumeWorkspaceMissing;
+            if let Some(anchor) = &resume.worktree {
+                let root = self.checkout_root(&mapping, &cwd).map_err(|_| missing)?;
+                let record: crate::delegation::WorkspaceRecord =
+                    serde_json::from_value(anchor.clone()).map_err(|_| missing)?;
+                if !matches!(
+                    record.strategy,
+                    crate::delegation::WorkspaceStrategy::Worktree
+                ) || record.commit_view.is_some()
+                    || matches!(
+                        &request.workspace,
+                        Some(bridget_transport::protocol::WorkspaceRequest::Worktree {
+                            branch: Some(name), ..
+                        }) if name != &record.branch
+                    )
+                    || Path::new(&record.toplevel) != root
+                    || !Path::new(&record.path).starts_with(root.join(".worktrees"))
+                    || request
+                        .base_commit
+                        .as_ref()
+                        .is_some_and(|base| base != &record.base_commit)
+                {
+                    return Err(missing);
+                }
+                let mut report = crate::workspace_git::report(&record).map_err(|_| missing)?;
+                if report.head_on_branch != Some(true) {
+                    return Err(missing);
+                }
+                execution_cwd = self
+                    .remap_prepared_worktree(&mut mapping.clone(), &cwd, &report)
+                    .map_err(|_| missing)?;
+                inspected_base = Some(record.base_commit);
+                report.state = crate::delegation::WorkspaceState::Active;
+                report.commits.clear();
+                retained = Some(report);
+            } else {
+                Self::verify_base_commit(&cwd, request.base_commit.as_deref())
+                    .map_err(|_| missing)?;
+            }
+            if execution_cwd != Path::new(&resume.execution_cwd) {
+                return Err(missing);
+            }
+        } else if let Some(bridget_transport::protocol::WorkspaceRequest::Worktree {
+            base_ref,
+            branch,
+        }) = &request.workspace
         {
             // Pour un worktree, `base_commit` qualifie la base future choisie
             // par `base_ref`, pas le HEAD courant du dépôt source. Ce même
@@ -8884,6 +9000,17 @@ impl WorkerRuntime {
         }
         let initial =
             self.inspect_candidate(&registry, request, &mapping, &cwd, &mut operation, None)?;
+        if let Some(resume) = &request.resume
+            && !resume.fallback_allowed
+            && crate::native_session::load(
+                &self.config.state_root.join("sessions"),
+                &resume.child_id,
+                &initial.definition.protocol,
+            )
+            .is_none()
+        {
+            return Err(WorkerRefusal::ResumeSessionMissing);
+        }
         if let Some((_, expected_definition, expected_permission)) = &routing {
             if initial.definition.digest != *expected_definition {
                 return Err(WorkerRefusal::DefinitionChanged);
@@ -8913,7 +9040,7 @@ impl WorkerRuntime {
                     origin_cwd: request.origin_cwd.clone(),
                     source_root_identity: request.source_root_identity.clone(),
                     relative_cwd: request.relative_cwd.clone(),
-                    execution_cwd: cwd.to_string_lossy().into_owned(),
+                    execution_cwd: execution_cwd.to_string_lossy().into_owned(),
                     base_commit: inspected_base,
                     definition_digest: initial.definition.digest.clone(),
                     permission_digest: json_digest(&initial.child_policy).map_err(refuse)?,
@@ -8934,21 +9061,25 @@ impl WorkerRuntime {
             let root = self.checkout_root(&mapping, &cwd)?;
             let record = self
                 .store
-                .prepare_workspace(command, request, &root)
+                .prepare_workspace(command, request, &root, retained)
                 .map_err(refuse)?;
             worktree_base = Some(record.base_commit.clone());
             workspace = Some(serde_json::to_value(&record).map_err(unavailable)?);
             cwd = self.remap_prepared_worktree(&mut mapping, &cwd, &record)?;
         }
-        if !matches!(
-            request.workspace,
-            Some(bridget_transport::protocol::WorkspaceRequest::Worktree { .. })
-        ) && let Some(base) = request.base_commit.as_deref()
+        if request.resume.is_none()
+            && !matches!(
+                request.workspace,
+                Some(bridget_transport::protocol::WorkspaceRequest::Worktree { .. })
+            )
+            && let Some(base) = request.base_commit.as_deref()
         {
             let root = self.checkout_root(&mapping, &cwd)?;
             self.refresh_shared_workspace(&root, base)?;
         }
-        Self::verify_base_commit(&cwd, request.base_commit.as_deref())?;
+        if request.resume.is_none() {
+            Self::verify_base_commit(&cwd, request.base_commit.as_deref())?;
+        }
         // Le second contrôle conserve le verdict exact du cwd de worktree
         // choisi, après que le premier a fermé toute création sur révocation.
         let readiness =
@@ -9419,6 +9550,13 @@ impl WorkerRuntime {
             || prepared.prepared.definition != start.definition
             || prepared.prepared.child_policy != start.child_policy
             || prepared.prepared.effective_posture != start.effective_posture
+            || prepared
+                .request
+                .resume
+                .as_ref()
+                .is_some_and(|r| r.fallback_allowed)
+                != start.resume_fallback_context.is_some()
+            || (prepared.request.resume.is_some() && start.neutral_context)
             || !safe_component(&start.child_id)
             || !safe_component(&command.instance_id)
         {
@@ -9518,6 +9656,20 @@ impl WorkerRuntime {
                 crate::wrapper::NATIVE_MISSION_BOOTSTRAP_ENV.into(),
                 OsString::from(
                     serde_json::to_string(&crate::wrapper::NativeMissionBootstrap {
+                        resume: prepared
+                            .request
+                            .resume
+                            .as_ref()
+                            .map(|source| {
+                                crate::native_session::stage(
+                                    &self.config.state_root.join("sessions"),
+                                    &start.child_id,
+                                    &source.child_id,
+                                    start.resume_fallback_context.as_ref(),
+                                )
+                            })
+                            .transpose()
+                            .map_err(|_| WorkerRefusal::ResumeSessionMissing)?,
                         instance_id: command.instance_id.clone(),
                         mission_id: start.mission_id.clone(),
                     })
@@ -9944,6 +10096,7 @@ impl WorkerRuntime {
                     Some(match kind.as_str() {
                         "command_missing" => Failure::CommandMissing,
                         "model_not_accepted" => Failure::ModelNotAccepted,
+                        "resume_session_missing" => Failure::ResumeSessionMissing,
                         _ => Failure::NegotiationFailed,
                     })
                 }
@@ -10375,6 +10528,13 @@ impl WorkerRuntime {
         } else {
             Duration::from_secs(10)
         };
+        if self
+            .last_session_collection
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
+        {
+            self.collect_native_sessions(worker_now())?;
+            self.last_session_collection = Some(Instant::now());
+        }
         if self.last_collection.elapsed() >= collect_interval {
             let removed = self.store.collect(worker_now()).map_err(refuse)?;
             if !self.cancel_signal_issued.is_empty() {
@@ -11162,6 +11322,7 @@ struct MasterWorkerFeatures {
     workspace_view_create: bool,
     execution_status: bool,
     neutral_context: bool,
+    session_resume: bool,
     program_compatibility: bool,
 }
 impl MasterWorkerFeatures {
@@ -11190,6 +11351,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::WorkspaceViewCreateV1 => self.workspace_view_create,
             WorkerCapability::ExecutionStatusV1 => self.execution_status,
             WorkerCapability::NeutralContextV1 => self.neutral_context,
+            WorkerCapability::SessionResumeV1 => self.session_resume,
             WorkerCapability::ProgramCompatibilityV1 => self.program_compatibility,
         }
     }
@@ -11214,6 +11376,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::WorkspaceViewCreateV1,
             WorkerCapability::ExecutionStatusV1,
             WorkerCapability::NeutralContextV1,
+            WorkerCapability::SessionResumeV1,
             WorkerCapability::ProgramCompatibilityV1,
         ]
         .into_iter()
@@ -11324,6 +11487,7 @@ fn probe_worker_capability(
                 workspace_view_create: has("worker_workspace_view_create_v1"),
                 execution_status: has("worker_execution_status_v1"),
                 neutral_context: has("worker_neutral_context_v1"),
+                session_resume: has("worker_session_resume_v1"),
                 program_compatibility: has("worker_program_compatibility_v1"),
             })
         }

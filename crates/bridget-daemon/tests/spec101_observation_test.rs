@@ -292,6 +292,7 @@ fn spec101_real_daemon_journal_share_collision_and_restart() {
         peer.barrier();
     }
     source.send(WrapperToDaemon::JournalReady {
+        session_resumed: None,
         receipt_probe: false,
     });
     source.barrier();

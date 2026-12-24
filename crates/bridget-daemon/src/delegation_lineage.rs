@@ -124,6 +124,7 @@ pub(crate) fn task_entry(task: &Task, journal_available: bool) -> Result<Value, 
 
 fn visible_changed(old: &Task, new: &Task) -> bool {
     old.state != new.state
+        || old.session_resumed != new.session_resumed
         || old.child_instance != new.child_instance
         || old.cwd != new.cwd
         || old.remote_placement != new.remote_placement
@@ -607,7 +608,14 @@ impl DelegationStore {
                 crate::build_info::BUILD_ID
             ],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| {
+            let detail = error.to_string();
+            if detail.contains("native_live_conversation") {
+                "resume_task_active".into()
+            } else {
+                detail
+            }
+        })?;
         let mutation = increment(tx).map_err(|e| e.to_string())?;
         Ok((task, mutation))
     }
@@ -620,6 +628,8 @@ impl DelegationStore {
     pub(super) fn save_projected(&self, task: &Task) -> Result<(), String> {
         let old = self.get(&task.task_id)?.ok_or("task_unavailable")?;
         let mut task = stamp(task.clone(), Some(&old));
+        task.session_resumed = old.session_resumed.or(task.session_resumed);
+        task.session_resume.clone_from(&old.session_resume);
         // Ces références ne suivent jamais une instance runtime ou un retry.
         task.root_owner_agent_id = old.root_owner_agent_id.clone();
         task.parent_task_id = old.parent_task_id.clone();

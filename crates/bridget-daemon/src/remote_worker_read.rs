@@ -719,8 +719,15 @@ impl WorkerReadView<'_> {
                 && if is_view {
                     report.dirty != Some(false)
                 } else {
-                    report.head_commit.as_ref() != Some(&record.base_commit)
-                        || report.head_on_branch != Some(true)
+                    let head = if prepared.request.resume.is_some() {
+                        record
+                            .head_commit
+                            .as_ref()
+                            .ok_or(WorkerRefusal::ResumeWorkspaceMissing)?
+                    } else {
+                        &record.base_commit
+                    };
+                    report.head_commit.as_ref() != Some(head) || report.head_on_branch != Some(true)
                 }
             {
                 return Err(WorkerRefusal::PlacementMismatch);
@@ -1771,6 +1778,7 @@ impl ProbeReadContext {
         mapping_revision: u64,
     ) -> WorkerPrepare {
         WorkerPrepare {
+            resume: None,
             service_tier: None,
             machine_id: self.identity.machine_id.clone(),
             project_id: candidate.project_id.clone(),

@@ -2952,3 +2952,51 @@ fn neutral_reader_reports_a_result_without_opening() {
     );
     transport.stop();
 }
+
+#[test]
+fn resume339_claude_identifiant_confirme_ou_refus_sans_tour() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("bridget-resume339-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let fake = root.join("claude");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+[ "$1" = "--resume" ] && [ "$2" = "ancien" ] || exit 11
+echo '{"type":"control_response","session_id":"ancien","response":{"request_id":"bridget-resume","subtype":"success"}}'
+printf '%s\n' "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$3\"}"
+while IFS= read -r line; do echo "$line" >> "$4"; done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    for received in ["ancien", "neuf"] {
+        let mut opts = options();
+        opts.command = fake.to_string_lossy().into_owned();
+        opts.args = vec![
+            received.into(),
+            root.join("turns").to_string_lossy().into_owned(),
+        ];
+        opts.agent_name = Some(received.into());
+        opts.session_store_root = Some(root.clone());
+        let result = ClaudeStreamJsonTransport::spawn_resuming(opts, &[], false, "ancien");
+        let store = ProviderSessionStore::new(&root, received);
+        if received == "ancien" {
+            let transport = result.unwrap();
+            assert_eq!(store.load().as_deref(), Some("ancien"));
+            transport.stop();
+        } else {
+            assert!(result.is_err());
+            assert_eq!(store.load(), None);
+        }
+        assert!(!root.join("turns").exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resume339_arguments_prives_non_journalises_par_le_parent() {
+    let input =
+        serde_json::json!({"arguments":{"resume_fallback_context":"secret339","task":"travail"}});
+    assert!(!compact_tool_input(&input).contains("secret339"));
+}

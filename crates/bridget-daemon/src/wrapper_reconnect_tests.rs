@@ -1630,6 +1630,8 @@ fn transport_claude_managed_publie_le_type_fourni_au_wrapper() {
         "test-instance",
         &root.join("bridget.sock"),
         None,
+        &root.join("sessions"),
+        None,
         None,
     )
     .unwrap();

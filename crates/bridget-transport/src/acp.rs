@@ -113,6 +113,7 @@ pub struct AcpOptions {
 /// mode, modèle et niveau de réflexion), rétrocompatibles via `Default`.
 #[derive(Debug, Clone, Default)]
 pub struct AcpSessionConfig {
+    pub resume_session_id: Option<String>,
     pub client_info: Option<(String, String)>,
     pub auth_method_id: Option<String>,
     pub session_mode: Option<String>,
@@ -278,12 +279,13 @@ struct TurnWorker {
     poll_interval: Duration,
     child: Arc<Mutex<Child>>,
     journal: Journal,
-    private_profile_instructions: Arc<Mutex<Option<String>>>,
+    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
     clock: Clock,
     test_observer: Option<mpsc::Sender<AcpEvent>>,
 }
 
 pub struct AcpTransport {
+    load_session: bool,
     connection_id: String,
     alive: Arc<AtomicBool>,
     shutdown_started: Arc<AtomicBool>,
@@ -298,7 +300,7 @@ pub struct AcpTransport {
     reader_handle: Mutex<Option<thread::JoinHandle<()>>>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     journal: Journal,
-    private_profile_instructions: Arc<Mutex<Option<String>>>,
+    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
     clock: Clock,
     context_published: AtomicBool,
 }
@@ -502,7 +504,7 @@ impl AcpTransport {
             test_observer.clone(),
         );
 
-        let setup = (|| -> Result<String, TransportError> {
+        let setup = (|| -> Result<(String, bool), TransportError> {
             let (client_name, client_version) = match &context.session_config.client_info {
                 Some((name, version)) => (name.as_str(), version.as_str()),
                 None => ("bridget", env!("CARGO_PKG_VERSION")),
@@ -528,26 +530,51 @@ impl AcpTransport {
                     json!({ "methodId": method_id }),
                 )?;
             }
-            let session = request(
-                &writer,
-                &waiters,
-                &next_id,
-                "session/new",
-                json!({
-                    "cwd": std::env::current_dir().map_err(|err| TransportError::Io(err.to_string()))?,
-                    "mcpServers": context.mcp_servers
-                }),
-            )
-            .map_err(classify_session_open_error)?;
-            let session_id = session
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    TransportError::DeliveryFailed(
-                        "session/new ne retourne pas sessionId".to_string(),
-                    )
-                })?
-                .to_string();
+            let load_session =
+                initialize.pointer("/agentCapabilities/loadSession") == Some(&Value::Bool(true));
+            let requested = context.session_config.resume_session_id.as_deref();
+            let mut params = json!({
+                "cwd": std::env::current_dir().map_err(|err| TransportError::Io(err.to_string()))?,
+                "mcpServers": context.mcp_servers
+            });
+            let method = if let Some(id) = requested {
+                if !load_session || id.trim().is_empty() {
+                    return Err(TransportError::DeliveryFailed(
+                        "resume_session_missing".into(),
+                    ));
+                }
+                params["sessionId"] = json!(id);
+                "session/load"
+            } else {
+                "session/new"
+            };
+            let session = request(&writer, &waiters, &next_id, method, params)
+                .map_err(classify_session_open_error)?;
+            // La réponse de load peut être vide. Toute identité retournée
+            // doit correspondre à la requête acquittée.
+            let session_id = if let Some(id) = requested {
+                if !session.is_object()
+                    || session
+                        .get("sessionId")
+                        .is_some_and(|actual| actual.as_str() != Some(id))
+                {
+                    return Err(TransportError::DeliveryFailed(
+                        "resume_session_missing".into(),
+                    ));
+                }
+                id.to_owned()
+            } else {
+                session
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        TransportError::DeliveryFailed(
+                            "session/new ne retourne pas sessionId".into(),
+                        )
+                    })?
+                    .to_owned()
+            };
             if let Some(requested_mode) = context.session_config.session_mode.as_deref() {
                 let available_modes: Vec<&str> = session
                     .pointer("/modes/availableModes")
@@ -642,9 +669,9 @@ impl AcpTransport {
                     }),
                 );
             }
-            Ok(session_id)
+            Ok((session_id, load_session))
         })();
-        let session_id = match setup {
+        let (session_id, load_session) = match setup {
             Ok(session_id) => session_id,
             Err(error) => {
                 writer.lock().recover_poison().take();
@@ -659,7 +686,7 @@ impl AcpTransport {
         *active_session.lock().recover_poison() = Some(session_id.clone());
 
         let state = Arc::new(Mutex::new(TurnState::Idle));
-        let private_profile_instructions = Arc::new(Mutex::new(None));
+        let private_instructions = Arc::new(Mutex::new(Default::default()));
         let worker_handle = spawn_worker(TurnWorker {
             queue: queue.clone(),
             writer: writer.clone(),
@@ -679,11 +706,12 @@ impl AcpTransport {
             poll_interval,
             child: child.clone(),
             journal: journal.clone(),
-            private_profile_instructions: private_profile_instructions.clone(),
+            private_instructions: private_instructions.clone(),
             clock: clock.clone(),
             test_observer,
         });
         Ok(Self {
+            load_session,
             connection_id: format!("acp-{pid}"),
             alive,
             provider_observation: options.provider_observation,
@@ -698,7 +726,7 @@ impl AcpTransport {
             reader_handle: Mutex::new(Some(reader_handle)),
             worker_handle: Mutex::new(Some(worker_handle)),
             journal,
-            private_profile_instructions,
+            private_instructions,
             clock,
             context_published: AtomicBool::new(false),
         })
@@ -891,7 +919,17 @@ impl ManagedSession for AcpTransport {
         &mut self,
         instructions: &str,
     ) -> Result<(), TransportError> {
-        *self.private_profile_instructions.lock().recover_poison() = Some(instructions.to_string());
+        self.private_instructions.lock().recover_poison().profile = Some(instructions.to_string());
+        Ok(())
+    }
+
+    fn set_resume_fallback(
+        &mut self,
+        mission: &str,
+        context: String,
+    ) -> Result<(), TransportError> {
+        self.private_instructions.lock().recover_poison().fallback =
+            Some((mission.into(), context));
         Ok(())
     }
 
@@ -901,6 +939,10 @@ impl ManagedSession for AcpTransport {
             mode: PresenceMode::Acp,
             location: None,
         }
+    }
+
+    fn durable_session_id(&self) -> Option<String> {
+        self.load_session.then(|| self.session_id.clone())
     }
 
     fn provider_identity(&self) -> Option<ManagedProviderIdentity> {
@@ -1179,10 +1221,10 @@ fn spawn_worker(worker: TurnWorker) -> thread::JoinHandle<()> {
             worker.response.lock().recover_poison().clear();
             worker.denied_permissions.lock().recover_poison().clear();
             let instructions = worker
-                .private_profile_instructions
+                .private_instructions
                 .lock()
                 .recover_poison()
-                .clone();
+                .for_message(&message.id);
             let result = prompt_request(PromptRequestArgs {
 writer: &worker.writer,
 waiters: &worker.waiters,
@@ -1649,6 +1691,11 @@ fn spawn_reader(
             match value.get("method").and_then(Value::as_str) {
                 Some("session/update") => {
                     let session_id = active_session.lock().recover_poison().clone();
+                    // session/load rejoue l'historique avant sa réponse. Ces
+                    // fragments ne sont ni un nouveau tour ni une réponse.
+                    if session_id.is_none() {
+                        continue;
+                    }
                     if let (Some(observer), Some(text)) =
                         (&test_observer, update_text(&value, session_id.as_deref()))
                     {
@@ -2309,7 +2356,7 @@ fn compact_acp_raw_input(input: &Value) -> String {
     let raw = match input {
         Value::Null => return String::new(),
         Value::Object(map) if map.is_empty() => return String::new(),
-        other => other.to_string(),
+        other => crate::managed_session::journal_tool_input(other),
     };
     if raw.chars().count() <= ACP_TOOL_INPUT_DETAIL_MAX {
         return raw;

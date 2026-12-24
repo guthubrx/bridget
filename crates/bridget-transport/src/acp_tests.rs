@@ -2208,6 +2208,7 @@ while read remaining; do :; done
         &[],
         Vec::new(),
         AcpSessionConfig {
+            resume_session_id: None,
             client_info: Some(("zed".into(), "0.0.0".into())),
             auth_method_id: Some("oauth-personal".into()),
             session_mode: Some("yolo".into()),
@@ -3387,4 +3388,66 @@ while read remaining; do :; done
     assert!(
         matches!(err, TransportError::DeliveryFailed(ref reason) if reason == "workspace_trust_required")
     );
+}
+
+#[test]
+fn resume339_acp_charge_seulement_si_annonce_et_identite_compatible() {
+    for (capable, result, ok) in [
+        (true, "{}", true),
+        (true, r#"{"sessionId":"autre"}"#, false),
+        (false, "{}", false),
+    ] {
+        let trace = std::env::temp_dir().join(format!("bridget-acp339-{}", uuid::Uuid::new_v4()));
+        let script=r#"
+read initialize
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":CAPABLE}}}'
+if read session; then
+ printf '%s' "$session" > "$1"
+ echo '{"jsonrpc":"2.0","id":2,"result":RESPONSE}'
+fi
+while read remaining; do :; done
+"#.replace("CAPABLE",&capable.to_string()).replace("RESPONSE",result);
+        let transport = AcpTransport::spawn_with_session_config(
+            AcpOptions {
+                command: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    script,
+                    "fake".into(),
+                    trace.to_string_lossy().into_owned(),
+                ],
+                queue_capacity: 2,
+                permissions: "allow".into(),
+                notify_timeout_secs: 2,
+                provider_observation: None,
+            },
+            false,
+            &[],
+            Vec::new(),
+            AcpSessionConfig {
+                resume_session_id: Some("ancien".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(transport.is_ok(), ok);
+        if let Ok(transport) = transport {
+            assert_eq!(transport.durable_session_id().as_deref(), Some("ancien"));
+            transport.shutdown();
+        }
+        if capable {
+            let frame: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+            assert_eq!(frame["method"], "session/load");
+            assert_eq!(frame["params"]["sessionId"], "ancien");
+            std::fs::remove_file(trace).unwrap();
+        } else {
+            assert!(!trace.exists());
+        }
+    }
+}
+
+#[test]
+fn resume339_arguments_prives_non_journalises_par_le_parent() {
+    let input =
+        serde_json::json!({"arguments":{"resume_fallback_context":"secret339","task":"travail"}});
+    assert!(!compact_acp_raw_input(&input).contains("secret339"));
 }

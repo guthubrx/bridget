@@ -348,6 +348,7 @@ fn spec168_prepare_v2_contrat_ferme_et_prepare_v1_inchange() {
     command.instance_id.clear();
     command.generation = 0;
     let prepare = WorkerPrepare {
+        resume: None,
         service_tier: None,
         machine_id: worker.machine_id.clone(),
         project_id: "project168".into(),
@@ -2456,6 +2457,7 @@ fn attach_rejected_historique_omet_les_details_de_presence() {
 #[test]
 fn journal_ready_est_un_signal_wrapper_hors_du_role_attach() {
     let signal = WrapperToDaemon::JournalReady {
+        session_resumed: None,
         receipt_probe: false,
     };
     let json = encode(&signal).unwrap();
@@ -2478,6 +2480,7 @@ fn spec244_sonde_recu_est_annoncee_sans_casser_journal_ready_historique() {
         JournalReady,
     }
     let wire = encode(&WrapperToDaemon::JournalReady {
+        session_resumed: None,
         receipt_probe: true,
     })
     .unwrap();
@@ -2488,6 +2491,7 @@ fn spec244_sonde_recu_est_annoncee_sans_casser_journal_ready_historique() {
     assert!(matches!(
         decode(r#"{"type":"JournalReady"}"#).unwrap(),
         WrapperToDaemon::JournalReady {
+            session_resumed: None,
             receipt_probe: false
         }
     ));
@@ -3194,4 +3198,27 @@ fn spec_086_contrat_systeme_est_separe_du_registre_standard() {
             r#"{"contract_version":1,"command_id":"x","issued_at":1,"deadline_at":2,"operation":"declare","project_id":"project","expected_binding_generation":1,"root":"/tmp"}"#,
         )
         .is_err());
+}
+
+#[test]
+fn resume339_canon_historique_et_limite_en_octets() {
+    for old in [
+        r#"{"operation":"delegate","request_id":"r","agent_type":"a","model":"m","effort":null,"task":"t","cwd":"/src","posture":null}"#,
+        r#"{"operation":"auto_delegate_v2","request_id":"r","workload":"general","task":"t","cwd":"/src"}"#,
+    ] {
+        let request: NativeDelegationRequest = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&request).unwrap(), old);
+        for key in ["resume_task_id", "resume_fallback_context"] {
+            let mut invalid = serde_json::to_value(&request).unwrap();
+            invalid[key] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<NativeDelegationRequest>(invalid).is_err());
+        }
+    }
+    let source = uuid::Uuid::new_v4().to_string();
+    let fallback = ResumeFallbackContext("é".repeat(32767));
+    assert!(validate_session_resume(Some(&source), Some(&fallback), "é").is_ok());
+    assert!(validate_session_resume(Some(&source), Some(&fallback), "é!").is_err());
+    assert!(validate_session_resume(None, Some(&fallback), "a").is_err());
+    assert!(validate_session_resume(Some("invalid"), None, "a").is_err());
+    assert!(!format!("{fallback:?}").contains("éé"));
 }

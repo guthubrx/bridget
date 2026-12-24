@@ -17356,6 +17356,7 @@ fn spec240_late_prepare_expiry_preserves_worker_without_creating_a_task() {
         bridget_transport::protocol::validate_permissions(&parent, true)
             .expect("preuve complète de la fixture, sans contourner le validateur réel");
         let prepare = WorkerPrepare {
+            resume: None,
             machine_id: "cartae".into(),
             project_id: "project".into(),
             provisioning_revision: 1,
@@ -19021,6 +19022,7 @@ fn journal_ready_atteste_le_gate_attach_apres_register() {
         handle_wrapper_message(
             "conn-1",
             WrapperToDaemon::JournalReady {
+                session_resumed: None,
                 receipt_probe: false
             },
             &shared
@@ -19547,6 +19549,7 @@ fn inscription_claude_geree_expose_acp_domaine_et_accepte_attach() {
         handle_wrapper_message(
             "89000000-0000-4000-8000-000000000112",
             WrapperToDaemon::JournalReady {
+                session_resumed: None,
                 receipt_probe: false
             },
             &shared,

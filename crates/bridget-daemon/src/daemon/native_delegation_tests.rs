@@ -15861,6 +15861,8 @@ pub(super) fn request(key: &str) -> NativeDelegationRequest {
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         posture: Some(SpawnPosture::Discovery),
         reply_timeout: None,
+        resume_task_id: None,
+        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
         child_requests: None,
@@ -20881,6 +20883,8 @@ fn native148_glm_catalogue_uses_native_registry_and_discovery_permissions() {
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         posture: Some(SpawnPosture::Discovery),
         reply_timeout: None,
+        resume_task_id: None,
+        resume_fallback_context: None,
         keep_alive_secs: None,
         brief: None,
         child_requests: None,
@@ -32254,5 +32258,45 @@ fn stopped_task_preserved_journal_readable_by_owner_only() {
     assert_eq!(bad["status"], "refused", "{bad}");
     assert_eq!(bad["code"], "invalid_request", "{bad}");
 
+    cleanup(&config);
+}
+
+#[test]
+fn resume339_auto_retrouve_le_compte_et_le_modele_du_recu() {
+    let (state, config, _rx, _reader, mut request, root) = routing168_fixture(3);
+    request.model = Some("m002".into());
+    let admit =
+        |req: &AutoDelegateV2| admit_auto_routing("conn-1", req, None, None, None, None, &state);
+    let first = admit(&request).unwrap();
+    let source = first["task_id"].as_str().unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.db_path = root.join("resume339.db");
+        let mut task = st.delegation_store.get(source).unwrap().unwrap();
+        task.state = "result_available".into();
+        task.child_instance = Some(Uuid::new_v4().to_string());
+        task.cleanup_done = true;
+        task.result = Some("terminé".into());
+        task.result_sent = true;
+        st.delegation_store.save(&task).unwrap();
+        let dir = root.join("sessions").join(&task.child);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
+    }
+    request.resume_task_id = Some(source.into());
+    request.request_id = "nouvelle339".into();
+    request.model = None;
+    let mut wrong = request.clone();
+    wrong.connection_id = Some("autre".into());
+    assert_eq!(admit(&wrong).unwrap_err(), "resume_route_unavailable");
+    let next = admit(&request).unwrap();
+    assert_ne!(next["task_id"], source);
+    assert!(next["session_resumed"].is_null());
+    let receipt = routing168_receipt(&state, &request);
+    let metadata: Value = serde_json::from_slice(&receipt.metadata).unwrap();
+    assert_eq!(metadata["decision"]["model"], "m002");
+    assert_eq!(metadata["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(admit(&request).unwrap(), next);
+    drop(state);
     cleanup(&config);
 }

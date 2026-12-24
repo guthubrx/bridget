@@ -2,6 +2,16 @@
 
 [English](delegation-native.md) · [Français](delegation-native.fr.md)
 
+## Retrouver la conversation d’une mission close
+
+Vérifiez `features.resume_task_id` dans `bridget_capabilities`. Après confirmation de l’arrêt de l’enfant, donnez à `bridget_delegate` ou `bridget_auto_delegate` une nouvelle clé `request_id`, la nouvelle consigne et le `task_id` précédent dans `resume_task_id`. Reprenez le même `cwd` et la même stratégie, `shared` ou `worktree` encore présent. Conservez les paramètres Git requis. La tâche close garde son résultat. La nouvelle commence à la ronde 1.
+
+Seul le propriétaire peut reprendre la conversation. La machine, la connexion, le moteur et le modèle restent fixes. Une seule mission peut utiliser la conversation à la fois. Les lecteurs neutres et les vues de commit sont exclus. Les identifiants locaux sont conservés jusqu’à 90 jours, plus longtemps si une mission vivante les utilise. Le moteur peut perdre son historique plus tôt.
+
+Consultez `session_resumed` dans le reçu puis dans `bridget_task_status`. La valeur `null` signifie que la preuve manque encore, `true` confirme la reprise et `false` indique l’absence de reprise. Si le moteur ne peut reprendre la session, Bridget refuse ou échoue avant la consigne avec `resume_session_missing`. Pour autoriser une session neuve, fournissez dès la demande `resume_fallback_context` (65 536 octets UTF-8 au total avec `task`). Bridget le place avant la consigne uniquement dans ce cas. Le moteur reçoit alors ce texte. Évitez les secrets.
+
+En cas de refus, vérifiez la tâche et son propriétaire (`resume_task_unavailable`), la fin de la garde ou de l’autre mission (`resume_task_active`), la disponibilité du même compte et du modèle (`resume_route_unavailable`) ou le dossier conservé (`resume_workspace_missing`). Pour retrouver un reçu après une coupure, rejouez les arguments à l’identique, contexte compris.
+
 ## Continuer le travail confié — version 0.8.8
 
 Une nouvelle mission admise conserve son autorité après la fin du tour de

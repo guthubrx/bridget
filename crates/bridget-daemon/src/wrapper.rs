@@ -491,6 +491,8 @@ impl Drop for NeutralWorkspace {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeMissionBootstrap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<crate::native_session::Launch>,
     pub instance_id: String,
     pub mission_id: String,
 }
@@ -3212,6 +3214,7 @@ pub fn launch(
     send_wrapper_message(
         &writer,
         WrapperToDaemon::JournalReady {
+            session_resumed: None,
             receipt_probe: true,
         },
     );
@@ -3610,6 +3613,7 @@ pub fn launch(
                             send_wrapper_message(
                                 &writer_for_listener,
                                 WrapperToDaemon::JournalReady {
+                                    session_resumed: None,
                                     receipt_probe: true,
                                 },
                             );
@@ -3821,6 +3825,7 @@ pub fn launch(
                                 send_wrapper_message(
                                     &writer_for_listener,
                                     WrapperToDaemon::JournalReady {
+                                        session_resumed: None,
                                         receipt_probe: true,
                                     },
                                 );
@@ -4911,6 +4916,8 @@ fn spawn_managed_session_transport(
     instance_id: &str,
     socket: &Path,
     repair: Option<(&serde_json::Value, &str)>,
+    session_root: &Path,
+    resume_id: Option<&str>,
     neutral: Option<&NeutralReader>,
 ) -> Result<Box<dyn ManagedSession>, Box<dyn std::error::Error>> {
     let child_policy = repair
@@ -4941,7 +4948,10 @@ fn spawn_managed_session_transport(
             let is_antigravity = basename == Some("agy");
             let is_cursor = matches!(basename, Some("cursor-agent" | "agent"));
             let mut acp_args = Vec::with_capacity(native_args.len() + 4);
-            let mut session_config = bridget_transport::acp::AcpSessionConfig::default();
+            let mut session_config = bridget_transport::acp::AcpSessionConfig {
+                resume_session_id: resume_id.map(str::to_owned),
+                ..Default::default()
+            };
             let mut acp_mcp_servers = mcp_servers.to_vec();
             let (acp_permissions, antigravity_mode) = resolve_acp_runtime_permissions_and_mode(
                 is_antigravity,
@@ -5074,17 +5084,20 @@ fn spawn_managed_session_transport(
                 session_store_root: if neutral.is_some() {
                     None
                 } else {
-                    Some(
-                        socket
-                            .parent()
-                            .ok_or("socket sans racine")?
-                            .join("sessions"),
-                    )
+                    Some(session_root.to_owned())
                 },
                 agent_name,
                 neutral: neutral.cloned(),
             };
             let environment = string_environment(mcp_environment);
+            if let Some(id) = resume_id {
+                return Ok(Box::new(ClaudeStreamJsonTransport::spawn_resuming(
+                    options,
+                    &environment,
+                    inherit_stderr,
+                    id,
+                )?));
+            }
             if inherit_stderr {
                 Ok(Box::new(
                     ClaudeStreamJsonTransport::spawn_inheriting_stderr_with_environment(
@@ -5127,15 +5140,16 @@ fn spawn_managed_session_transport(
                     definition,
                     &crate::lifecycle::source_environment(),
                 )?,
-                thread_bootstrap: repair.map_or(Default::default(), |v| {
-                    bridget_transport::codex_app_server::CodexThreadBootstrap::Resume {
-                        thread_id: v.1.into(),
-                    }
-                }),
+                thread_bootstrap: repair.map(|pair| pair.1).or(resume_id).map_or(
+                    Default::default(),
+                    |id| bridget_transport::codex_app_server::CodexThreadBootstrap::Resume {
+                        thread_id: id.into(),
+                    },
+                ),
                 dynamic_tool_handler,
             };
             let environment = string_environment(mcp_environment);
-            if repair.is_some() {
+            if repair.is_some() || resume_id.is_some() {
                 return Ok(Box::new(
                     CodexAppServerTransport::spawn_repair_with_environment(
                         options,
@@ -5204,7 +5218,9 @@ pub fn launch_managed_acp(
     })();
     if let Err(error) = &result {
         let detail = error.to_string();
-        let kind = if detail.contains("impossible de lancer l'adaptateur ACP")
+        let kind = if detail == "resume_session_missing" {
+            "resume_session_missing"
+        } else if detail.contains("impossible de lancer l'adaptateur ACP")
             && (detail.contains("os error 2") || detail.contains("No such file"))
         {
             "command_missing"
@@ -5641,10 +5657,13 @@ fn spawn_initial_managed_transport(
     instance_id: &str,
     socket: &Path,
     codex_socket: &Path,
+    session_root: &Path,
+    native: Option<&NativeMissionBootstrap>,
     neutral: Option<&NeutralReader>,
 ) -> Result<
     (
         Box<dyn ManagedSession>,
+        Option<bool>,
         Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
     ),
     Box<dyn std::error::Error>,
@@ -5686,23 +5705,39 @@ fn spawn_initial_managed_transport(
             native.thread_id().to_string(),
             native.interactive_lifetime(),
         );
-        Ok((Box::new(native), Some(binding)))
+        Ok((Box::new(native), None, Some(binding)))
     } else {
-        let transport = spawn_managed_session_transport(
-            agent_type,
-            definition,
-            native_args,
-            mcp_environment,
-            mcp_servers,
-            inherit_stderr,
-            home,
-            effective_name.clone(),
-            instance_id,
-            socket,
-            None,
-            neutral,
-        )?;
-        Ok((transport, None))
+        let spawn = |id: Option<&str>| {
+            spawn_managed_session_transport(
+                agent_type,
+                definition,
+                native_args,
+                mcp_environment,
+                mcp_servers.clone(),
+                inherit_stderr,
+                home,
+                effective_name.clone(),
+                instance_id,
+                socket,
+                None,
+                session_root,
+                id,
+                neutral,
+            )
+        };
+        if let Some(bootstrap) = native.filter(|_| neutral.is_none()) {
+            let (transport, resumed) = crate::native_session::start(
+                session_root,
+                effective_name.as_deref().ok_or("identity_unavailable")?,
+                &bootstrap.mission_id,
+                &definition.protocol,
+                bootstrap.resume.as_ref(),
+                spawn,
+            )?;
+            Ok((transport, resumed, None))
+        } else {
+            Ok((spawn(None)?, None, None))
+        }
     }
 }
 
@@ -5720,6 +5755,7 @@ struct ReconnectDisconnectCtx<'a> {
     instance_id: &'a str,
     terminal_session: bool,
     native_bootstrap: Option<&'a NativeMissionBootstrap>,
+    session_resumed: Option<bool>,
     forward_child_requests: bool,
     remote_result_context: Option<&'a WorkerResultContext>,
     native_termination: Option<&'a NativeTerminationSignal>,
@@ -5766,6 +5802,7 @@ fn handle_daemon_stream_disconnect(
             instance_id: ctx.instance_id,
             fallback_name: my_name,
             terminal_session: ctx.terminal_session,
+            session_resumed: ctx.session_resumed,
             termination: ctx.native_termination,
             deadline: ctx
                 .remote_result_context
@@ -5977,6 +6014,8 @@ fn handle_provider_dead_relaunch(
         instance_id,
         socket,
         None,
+        &socket.parent().unwrap_or(socket).join("sessions"),
+        None,
         // Une mission native, donc un lecteur neutre, n'est jamais relancée ici.
         None,
     ) {
@@ -6174,13 +6213,20 @@ fn launch_session_with_status(
         .map(|reporter| reporter.instance_id().to_string())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let native_bootstrap = if managed_reporter.is_some() && interactive.is_none() {
-        std::env::var(NATIVE_MISSION_BOOTSTRAP_ENV)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<NativeMissionBootstrap>(&raw).ok())
-            .filter(|bootstrap| {
-                bootstrap.instance_id == instance_id
-                    && uuid::Uuid::parse_str(&bootstrap.mission_id).is_ok()
-            })
+        match std::env::var(NATIVE_MISSION_BOOTSTRAP_ENV) {
+            Err(std::env::VarError::NotPresent) => None,
+            Ok(raw) => {
+                let bootstrap: NativeMissionBootstrap =
+                    serde_json::from_str(&raw).map_err(|_| "native_bootstrap_invalid")?;
+                if bootstrap.instance_id != instance_id
+                    || uuid::Uuid::parse_str(&bootstrap.mission_id).is_err()
+                {
+                    return Err("native_bootstrap_invalid".into());
+                }
+                Some(bootstrap)
+            }
+            Err(_) => return Err("native_bootstrap_invalid".into()),
+        }
     } else {
         None
     };
@@ -6317,7 +6363,12 @@ fn launch_session_with_status(
         // Jamais de repli vers une session ordinaire : le demandeur la croirait neutre.
         _ => return Err("neutral_context_unavailable".into()),
     };
-    let (mut transport, tui_binding) = spawn_initial_managed_transport(
+    let session_root = remote_result_context
+        .as_ref()
+        .and_then(|context| context.store_root.parent())
+        .unwrap_or(&state_root)
+        .join("sessions");
+    let (mut transport, session_resumed, tui_binding) = spawn_initial_managed_transport(
         &mut interactive,
         agent_type,
         definition,
@@ -6331,6 +6382,8 @@ fn launch_session_with_status(
         &instance_id,
         socket,
         &codex_socket,
+        &session_root,
+        native_bootstrap.as_ref(),
         neutral_workspace.as_ref().map(|workspace| &workspace.0),
     )?;
     #[cfg(target_os = "linux")]
@@ -6442,6 +6495,7 @@ fn launch_session_with_status(
     send_wrapper_message(
         &writer,
         WrapperToDaemon::JournalReady {
+            session_resumed,
             receipt_probe: true,
         },
     );
@@ -6731,6 +6785,7 @@ fn launch_session_with_status(
                         instance_id: &instance_id,
                         terminal_session: interactive.is_some(),
                         native_bootstrap: native_bootstrap.as_ref(),
+                        session_resumed,
                         forward_child_requests,
                         remote_result_context: remote_result_context.as_ref(),
                         native_termination: native_termination.as_ref(),
@@ -7035,6 +7090,7 @@ fn launch_session_with_status(
                         instance_id: &instance_id,
                         terminal_session: interactive.is_some(),
                         native_bootstrap: native_bootstrap.as_ref(),
+                        session_resumed,
                         forward_child_requests,
                         remote_result_context: remote_result_context.as_ref(),
                         native_termination: native_termination.as_ref(),
@@ -7759,6 +7815,7 @@ struct ReconnectManagedSessionArgs<'a> {
     pub instance_id: &'a str,
     pub fallback_name: &'a str,
     pub terminal_session: bool,
+    pub session_resumed: Option<bool>,
     pub termination: Option<&'a NativeTerminationSignal>,
     pub deadline: Option<Instant>,
 }
@@ -7780,6 +7837,7 @@ fn reconnect_managed_session(
         instance_id,
         fallback_name,
         terminal_session,
+        session_resumed,
         termination,
         deadline,
     } = args;
@@ -7840,6 +7898,7 @@ fn reconnect_managed_session(
                 send_wrapper_message(
                     writer,
                     WrapperToDaemon::JournalReady {
+                        session_resumed,
                         receipt_probe: true,
                     },
                 );

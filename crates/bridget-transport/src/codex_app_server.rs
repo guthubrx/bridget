@@ -330,7 +330,7 @@ pub struct CodexAppServerTransport {
     alive: Arc<AtomicBool>,
     shutdown_started: AtomicBool,
     busy: Arc<AtomicBool>,
-    private_profile_instructions: Arc<Mutex<Option<String>>>,
+    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     queue_capacity: usize,
     writer: Writer,
@@ -578,7 +578,7 @@ impl CodexAppServerTransport {
         let alive = Arc::new(AtomicBool::new(true));
         let next_id = Arc::new(AtomicU64::new(1));
         let journal = Arc::new(Mutex::new(None));
-        let private_profile_instructions = Arc::new(Mutex::new(None));
+        let private_instructions = Arc::new(Mutex::new(Default::default()));
         let queue = Arc::new((
             Mutex::new(QueueState {
                 messages: VecDeque::new(),
@@ -817,7 +817,7 @@ impl CodexAppServerTransport {
             busy: busy.clone(),
             thread_id: thread_id.clone(),
             journal: journal.clone(),
-            private_profile_instructions: private_profile_instructions.clone(),
+            private_instructions: private_instructions.clone(),
             active_detail: active_detail.clone(),
             pending_request: pending_request.clone(),
             child_requests: child_requests.clone(),
@@ -848,7 +848,7 @@ impl CodexAppServerTransport {
             alive,
             shutdown_started: AtomicBool::new(false),
             busy,
-            private_profile_instructions,
+            private_instructions,
             queue,
             queue_capacity: options.queue_capacity,
             writer,
@@ -1415,7 +1415,17 @@ impl ManagedSession for CodexAppServerTransport {
         &mut self,
         instructions: &str,
     ) -> Result<(), TransportError> {
-        *self.private_profile_instructions.lock().recover_poison() = Some(instructions.to_string());
+        self.private_instructions.lock().recover_poison().profile = Some(instructions.to_string());
+        Ok(())
+    }
+
+    fn set_resume_fallback(
+        &mut self,
+        mission: &str,
+        context: String,
+    ) -> Result<(), TransportError> {
+        self.private_instructions.lock().recover_poison().fallback =
+            Some((mission.into(), context));
         Ok(())
     }
 
@@ -1558,7 +1568,7 @@ struct Worker {
     busy: Arc<AtomicBool>,
     thread_id: String,
     journal: Journal,
-    private_profile_instructions: Arc<Mutex<Option<String>>>,
+    private_instructions: Arc<Mutex<crate::managed_session::PrivateInstructions>>,
     active_detail: ActiveTurnDetail,
     pending_request: PendingRequest,
     child_requests: ChildRequests,
@@ -1812,10 +1822,10 @@ pub fn program_contract_requests() -> Vec<(&'static str, Value)> {
 
 fn start_turn_with_retry(worker: &Worker, message: &BridgetMessage) -> Result<String, String> {
     let instructions = worker
-        .private_profile_instructions
+        .private_instructions
         .lock()
         .recover_poison()
-        .clone();
+        .for_message(&message.id);
     // Les outils exposent leurs capacités ; le pilote ne promet ni interface
     // de rendu ni disponibilité du sandbox et ne transforme pas un document
     // HTML en ordre de publication ou d'exécution.
