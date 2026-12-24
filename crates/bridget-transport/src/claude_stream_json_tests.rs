@@ -2988,7 +2988,13 @@ while IFS= read -r line; do echo "$line" >> "$4"; done
             assert!(result.is_err());
             assert_eq!(store.load(), None);
         }
-        assert!(!root.join("turns").exists());
+        // Une demande d'initialisation peut partir avant la réponse ; aucune consigne.
+        let sent = fs::read_to_string(root.join("turns")).unwrap_or_default();
+        assert!(
+            sent.lines()
+                .all(|line| line.contains("\"control_request\"") && line.contains("initialize")),
+            "{sent}"
+        );
     }
     fs::remove_dir_all(root).unwrap();
 }

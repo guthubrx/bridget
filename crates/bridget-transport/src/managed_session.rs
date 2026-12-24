@@ -176,10 +176,14 @@ fn stop_sequence(
             return Ok(());
         }
         // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
-        if unsafe { libc::kill(target, signal) } < 0
-            && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        {
-            return Err(std::io::Error::last_os_error());
+        if unsafe { libc::kill(target, signal) } < 0 {
+            let error = std::io::Error::last_os_error();
+            // macOS répond EPERM pour un groupe dont le chef vient de finir sans être
+            // encore récolté. Rien n'est conclu ici : la boucle constate la disparition,
+            // sinon le signal suivant part et l'échec final reste annoncé.
+            if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+                return Err(error);
+            }
         }
         let deadline = started + budget.mul_f64((index + 1) as f64 / signals.len() as f64);
         while std::time::Instant::now() < deadline {
@@ -705,6 +709,23 @@ mod tests {
         // wait() sans borne immobiliserait ce test au lieu de confirmer INT.
         // SAFETY: kill(pid, 0) est l'idiome POSIX de sonde d'existence ; aucun signal n'est envoyé.
         assert!(unsafe { libc::kill(-(child.id() as i32), 0) } < 0);
+    }
+
+    /// Un enfant qui finit pendant l'arrêt est un arrêt réussi. Sur macOS, l'instant
+    /// entre sa fin et sa récolte répond EPERM : répéter pour passer par cette fenêtre.
+    #[test]
+    fn enfant_qui_finit_pendant_l_arret_est_confirme() {
+        use std::os::unix::process::CommandExt;
+        for attempt in 0..150u64 {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", ":"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(attempt * 40));
+            stop_owned_child(&mut child, true, std::time::Duration::from_secs(2))
+                .unwrap_or_else(|error| panic!("essai {attempt} : {error}"));
+        }
     }
 
     #[test]
