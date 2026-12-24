@@ -206,6 +206,7 @@ const FAMILIES: &[&str] = &[
     "rename",
     "discover",
     "delegate-grant",
+    "advisor",
 ];
 const BOOLEANS: &[&str] = &[
     "--dormant",

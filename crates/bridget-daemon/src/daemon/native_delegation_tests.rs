@@ -32256,3 +32256,164 @@ fn stopped_task_preserved_journal_readable_by_owner_only() {
 
     cleanup(&config);
 }
+
+const CONSEILLER: &str = "89000000-0000-4000-8000-0000000c0001";
+
+/// Un deuxième agent ordinaire, connecté, dans un projet choisi.
+fn brancher_conseiller(st: &mut DaemonState, project: &str) {
+    let mut presence = st.presences["instance-1"].clone();
+    presence.name = CONSEILLER.into();
+    presence.agent_type = "claude".into();
+    presence.transport = "acp".into();
+    presence.state = "connected".into();
+    st.presences.insert("instance-conseil".into(), presence);
+    let (writer, _peer) = super::super::presence_tests::control_socket("conseil");
+    st.connections.insert("conn-conseil".into(), writer);
+    st.conn_names
+        .insert("conn-conseil".into(), CONSEILLER.into());
+    st.conn_instances
+        .insert("conn-conseil".into(), "instance-conseil".into());
+    st.router
+        .register(CONSEILLER, &bridget_core::AgentType::Claude, "conn-conseil")
+        .unwrap();
+    projet_conseil(st, "conn-conseil", project);
+}
+
+fn projet_conseil(st: &mut DaemonState, conn: &str, root: &str) {
+    let project = Some(bridget_transport::protocol::CommunicationProject {
+        host: "essai".into(),
+        root: root.into(),
+    });
+    st.communication_projects
+        .insert(conn.into(), (project.clone(), project, false));
+}
+
+#[test]
+fn seul_l_utilisateur_nomme_un_conseiller_et_le_role_reste_dans_sa_portee() {
+    use crate::guidance::{GuidanceAction, GuidancePath, authorize};
+    use bridget_transport::protocol::AdvisorScope;
+    let (shared, config, task, _parent, _child) = mission_152(false);
+    {
+        let mut st = shared.lock().unwrap();
+        negotiate_operator_control(&mut st);
+        brancher_conseiller(&mut st, "/projet-a");
+        projet_conseil(&mut st, "child-conn", "/projet-a");
+    }
+    let ask = |conn: &str, agent: Option<&str>, scope| {
+        let request = NativeDelegationRequest::Advisor {
+            agent_id: agent.map(str::to_owned),
+            scope,
+        };
+        let DaemonToWrapper::NativeDelegationResult { result } = handle(conn, request, &shared)
+        else {
+            panic!("réponse native attendue")
+        };
+        result
+    };
+    let may = |action, child_proof| {
+        let st = shared.lock().unwrap();
+        let facts = super::super::guidance_facts(
+            &st,
+            Some("conn-conseil"),
+            &task.child,
+            action,
+            GuidancePath::Send,
+            None,
+            child_proof,
+            unix_timestamp(),
+        )
+        .unwrap();
+        authorize(&facts).is_ok()
+    };
+    // Ni un agent ni un conseiller ne peuvent donner ce rôle.
+    for conn in ["conn-1", "conn-conseil"] {
+        let refused = ask(conn, Some(CONSEILLER), Some(AdvisorScope::All));
+        assert_eq!(refused["status"], "refused", "{refused}");
+    }
+    assert!(!may(GuidanceAction::Steer, false));
+    // Le sous-agent d'un autre agent ne devient pas conseiller.
+    let child = ask("human", Some(&task.child), Some(AdvisorScope::Project));
+    assert_eq!(child["code"], "advisor_not_eligible", "{child}");
+
+    let granted = ask("human", Some(CONSEILLER), Some(AdvisorScope::Project));
+    assert_eq!(granted["status"], "granted", "{granted}");
+    let again = ask("conn-conseil", Some(&task.owner), Some(AdvisorScope::All));
+    assert_eq!(
+        again["status"], "refused",
+        "un conseiller n'en nomme pas un autre"
+    );
+    assert!(may(GuidanceAction::Steer, false));
+    assert!(may(GuidanceAction::QueuePromote, false));
+    assert!(
+        !may(GuidanceAction::Steer, true),
+        "son sous-agent n'hérite pas"
+    );
+    // Autre projet, puis projet inconnu : hors de portée.
+    projet_conseil(&mut shared.lock().unwrap(), "conn-conseil", "/projet-b");
+    assert!(!may(GuidanceAction::Steer, false));
+    shared
+        .lock()
+        .unwrap()
+        .communication_projects
+        .remove("conn-conseil");
+    assert!(!may(GuidanceAction::Steer, false));
+    projet_conseil(&mut shared.lock().unwrap(), "conn-conseil", "/projet-b");
+    ask("human", Some(CONSEILLER), Some(AdvisorScope::All));
+    assert!(may(GuidanceAction::Steer, false));
+    let list = ask("human", None, None);
+    assert_eq!(list["advisors"][0]["scope"], "all", "{list}");
+    assert_eq!(list["advisors"].as_array().unwrap().len(), 1);
+
+    let revoked = ask("human", Some(CONSEILLER), None);
+    assert_eq!(revoked["status"], "revoked", "{revoked}");
+    assert!(!may(GuidanceAction::Steer, false), "retrait immédiat");
+    cleanup(&config);
+}
+
+#[test]
+fn un_conseiller_arrete_une_mission_de_sa_portee_sans_en_devenir_le_parent() {
+    use bridget_transport::protocol::AdvisorScope;
+    let (shared, config, task, _parent, _child) = mission_152(false);
+    let mut st = shared.lock().unwrap();
+    brancher_conseiller(&mut st, "/projet-a");
+    projet_conseil(&mut st, "child-conn", "/projet-a");
+    let cancel = |st: &mut DaemonState, id: &str| {
+        handle_locked(
+            "conn-conseil",
+            NativeDelegationRequest::Cancel { task_id: id.into() },
+            st,
+        )
+    };
+    for id in [&task.task_id, &task.child] {
+        assert_eq!(cancel(&mut st, id).unwrap_err(), "task_unavailable");
+    }
+    let role = |st: &DaemonState, scope| {
+        crate::advisors::set(st.store.connection(), CONSEILLER, scope, unix_timestamp()).unwrap()
+    };
+    role(&st, Some(AdvisorScope::Project));
+    projet_conseil(&mut st, "conn-conseil", "/projet-b");
+    assert_eq!(
+        cancel(&mut st, &task.task_id).unwrap_err(),
+        "task_unavailable"
+    );
+    projet_conseil(&mut st, "conn-conseil", "/projet-a");
+    // Il désigne l'agent, sans connaître l'identifiant de sa mission.
+    let view = cancel(&mut st, &task.child).unwrap();
+    assert_eq!(view["task_id"], task.task_id);
+    let saved = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert_eq!(saved.state, "cancelling");
+    assert_eq!(saved.owner, task.owner);
+    assert_eq!(saved.owner_instance, task.owner_instance);
+    let trace: (String, String) = st
+        .store
+        .connection()
+        .query_row(
+            "SELECT actor,message_id FROM guidance_events WHERE target=?1 AND path='cancel'",
+            [&task.child],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(trace, (CONSEILLER.to_string(), task.task_id.clone()));
+    drop(st);
+    cleanup(&config);
+}

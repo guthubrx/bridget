@@ -143,6 +143,14 @@ Legacy unproved discovery may require `bridget delegate-grant` from a human
 terminal. Attested inherited delegation does not require an additional grant.
 MCP never creates human grants, and revocation remains authoritative.
 
+The user can appoint an agent they launched themselves as an advisor with
+`bridget advisor grant "$AGENT" [--scope project|all]`, from a human terminal. An
+advisor may steer, interrupt and reorder the queue of agents in scope, and stop their
+missions by passing the agent ID to `bridget_task_cancel`. It cannot appoint others,
+widen permissions, own missions or bypass the general pause, and its sub-agents do
+not inherit the role. Use `bridget advisor revoke "$AGENT"` to remove it at once.
+The catalogue reports `advisor_scope`.
+
 A registered operator client needs an explicit project mandate on its own host.
 Verify its identity and the canonical repository path in a human terminal.
 Run `bridget delegate-grant "$CLIENT" --cwd "$REPO" --posture discovery --operator`

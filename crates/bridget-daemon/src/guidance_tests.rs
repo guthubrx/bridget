@@ -14,6 +14,7 @@ fn facts(action: GuidanceAction) -> GuidanceFacts {
         actor_is_target: false,
         actor_is_parent: true,
         actor_is_child: false,
+        actor_is_advisor: false,
         actor_is_author: false,
         message_editable: true,
         recipient_turn_active: true,
@@ -507,4 +508,51 @@ fn urgent_peer_enters_the_turn_without_any_control_right() {
     peer.target_has_active_native_task = false;
     peer.identity_attested = false;
     assert!(authorize(&peer).is_err(), "expéditeur non attesté");
+}
+
+#[test]
+fn un_conseiller_guide_dans_sa_portee_sans_lever_les_autres_gardes() {
+    let advisor = |action| {
+        let mut f = facts(action);
+        f.actor_is_parent = false;
+        f.actor_is_advisor = true;
+        f.cross_project = true;
+        f
+    };
+    for action in [
+        GuidanceAction::Steer,
+        GuidanceAction::Interrupt,
+        GuidanceAction::QueueCancel,
+        GuidanceAction::QueueReorder,
+        GuidanceAction::QueuePromote,
+    ] {
+        assert_eq!(authorize(&advisor(action)), Ok(()), "{action:?}");
+        let mut outside = advisor(action);
+        outside.actor_is_advisor = false;
+        assert!(authorize(&outside).is_err(), "{action:?}");
+    }
+    let mut child = advisor(GuidanceAction::Steer);
+    child.child_proof = true;
+    assert!(authorize(&child).is_err());
+    let mut itself = advisor(GuidanceAction::Steer);
+    itself.actor_is_target = true;
+    assert!(authorize(&itself).is_err());
+    let mut unattested = advisor(GuidanceAction::Steer);
+    unattested.identity_attested = false;
+    assert!(authorize(&unattested).is_err());
+    let mut paused = advisor(GuidanceAction::Steer);
+    paused.paused = true;
+    assert_eq!(authorize(&paused), Err(GuidanceRefusal::ReferentPaused));
+    let mut mission = advisor(GuidanceAction::Interrupt);
+    mission.target_has_active_native_task = true;
+    assert_eq!(authorize(&mission), Err(GuidanceRefusal::MissionActive));
+    let mut quick = advisor(GuidanceAction::Interrupt);
+    quick.recent_interrupts_pair = 1;
+    quick.last_interrupt_pair_at = Some(quick.now - 5);
+    assert_eq!(
+        authorize(&quick),
+        Err(GuidanceRefusal::InterruptRateLimited {
+            retry_after_secs: 25
+        })
+    );
 }

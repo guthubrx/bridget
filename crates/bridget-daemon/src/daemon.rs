@@ -6790,6 +6790,16 @@ fn defer_idempotent_delivery(
     if message.origin.is_none() && sent_by_desktop_operator(state, &message) {
         message.origin = Some(bridget_core::MessageOrigin::Human);
         message.from_display_name = Some("l’utilisateur".to_string());
+    } else if message.origin.is_none()
+        && message.delegated_origin.is_none()
+        && advises(state, &message.from, &message.to).unwrap_or(false)
+    {
+        let name = message.from_display_name.take().unwrap_or_default();
+        message.from_display_name = Some(if name.trim().is_empty() {
+            "un conseiller de l’utilisateur".to_string()
+        } else {
+            format!("{name}, conseiller de l’utilisateur")
+        });
     }
     // Même autorité que Deliver classique : relire à la poussée. Les octets
     // persistés (souvent sans deadline pour reply=false) ne doivent pas
@@ -12543,6 +12553,21 @@ fn artifact_read_response(
 
 // T015–T025 : mêmes faits sur les cinq puits ; aucun from/origin client ne prouve un droit.
 // O(log p+log routes), identité primaire ou auxiliaire attestée149 réutilisée.
+/// L'agent est-il conseiller pour cette cible ? La portée « projet » exige deux
+/// projets connus et identiques : un projet inconnu ne vaut jamais accord.
+fn advises(st: &DaemonState, agent: &str, target: &str) -> Result<bool, String> {
+    use bridget_transport::protocol::AdvisorScope;
+    Ok(
+        match crate::advisors::scope_of(st.store.connection(), agent).map_err(|e| e.to_string())? {
+            None => false,
+            Some(AdvisorScope::All) => true,
+            Some(AdvisorScope::Project) => agent_communication_project(st, agent)
+                .zip(agent_communication_project(st, target))
+                .is_some_and(|(from, to)| from == to),
+        },
+    )
+}
+
 /// Présence de Bridget Desktop, où seule une personne écrit. O(log p).
 /// Le type vient de la route vivante, jamais du message : un agent géré, un
 /// enfant de mission ou une présence d'un autre type n'obtient rien ici.
@@ -12697,6 +12722,10 @@ fn guidance_facts(
         && !conn.is_some_and(|conn| {
             native_delegation::admitted_task_communication248(st, conn, target, None, false)
         });
+    let advisor = match &identity {
+        Some((agent, _)) => advises(st, agent, target)?,
+        None => false,
+    };
     let control =
         crate::referent_control::read(st.store.connection()).map_err(|e| e.to_string())?;
     let paused = matches!(
@@ -12730,6 +12759,7 @@ fn guidance_facts(
         actor_is_target: identity.as_ref().is_some_and(|(agent, _)| agent == target),
         actor_is_parent: parent,
         actor_is_child: child,
+        actor_is_advisor: advisor,
         actor_is_author: false,
         message_editable: false,
         recipient_turn_active: false,
@@ -12953,6 +12983,15 @@ fn guidance_mid_turn_ok(
         unix_timestamp(),
     )
     .is_ok_and(|mut facts| {
+        // Un conseiller entre dans un tour quand il le demande, pas par un
+        // message ordinaire.
+        facts.actor_is_advisor &= matches!(
+            message.intent,
+            Some(
+                bridget_core::MessageIntent::SteerCurrent
+                    | bridget_core::MessageIntent::InterruptAndStart
+            )
+        );
         let actor = match &facts.actor {
             crate::guidance::GuidanceActor::Agent { id } => Some(id.clone()),
             _ => None,
@@ -13136,7 +13175,7 @@ fn guidance_refusal_fields(refusal: crate::guidance::GuidanceRefusal) -> (&'stat
     match refusal {
         GuidanceRefusal::IntentNotPermitted { reason } => ("intent_not_permitted", reason.to_string()),
         GuidanceRefusal::ReferentPaused => ("referent_paused", "referent_paused".into()),
-        GuidanceRefusal::MissionActive => ("mission_active", "Cet enfant exécute une mission native : intent=interrupt n’y est pas permis et n’a pas interrompu son travail. Pour corriger sa trajectoire sans perdre son contexte, renvoyez la consigne avec intent=steer : Codex la reçoit aussitôt, Claude à la fin de l’outil en cours, dans le même tour. Pour une consigne différée, intent=queue attend le prochain tour ; après résultat, task_continue ouvre une nouvelle ronde si l’enfant est encore gardé. Si le travail courant est devenu périmé, seul son propriétaire peut demander bridget_task_cancel, puis vérifier la clôture et conserver les fichiers avant toute suite autorisée. Ne pas recréer une mission d’issue inconnue ni employer un autre canal pour contourner ce refus. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.".into()),
+        GuidanceRefusal::MissionActive => ("mission_active", "Cet enfant exécute une mission native : intent=interrupt n’y est pas permis et n’a pas interrompu son travail. Pour corriger sa trajectoire sans perdre son contexte, renvoyez la consigne avec intent=steer : Codex la reçoit aussitôt, Claude à la fin de l’outil en cours, dans le même tour. Pour une consigne différée, intent=queue attend le prochain tour ; après résultat, task_continue ouvre une nouvelle ronde si l’enfant est encore gardé. Si le travail courant est devenu périmé, seul son propriétaire peut demander bridget_task_cancel (ou un conseiller nommé par l’utilisateur, avec l’identifiant de cet agent comme task_id), puis vérifier la clôture et conserver les fichiers avant toute suite autorisée. Ne pas recréer une mission d’issue inconnue ni employer un autre canal pour contourner ce refus. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.".into()),
         GuidanceRefusal::NotEditable => ("not_held", "not_held".into()),
         GuidanceRefusal::NoActiveTurn => ("no_active_turn", "no_active_turn".into()),
         GuidanceRefusal::SteerUnavailable => ("steer_unavailable", "steer_unavailable".into()),

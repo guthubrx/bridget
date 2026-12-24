@@ -44,6 +44,8 @@ pub(crate) struct GuidanceFacts {
     pub actor_is_target: bool,
     pub actor_is_parent: bool,
     pub actor_is_child: bool,
+    /// Conseiller nommé par l'utilisateur, et cible comprise dans sa portée.
+    pub actor_is_advisor: bool,
     pub actor_is_author: bool,
     pub message_editable: bool,
     pub recipient_turn_active: bool,
@@ -150,7 +152,10 @@ pub(crate) fn authorize(facts: &GuidanceFacts) -> Result<(), GuidanceRefusal> {
             Ok(())
         };
     }
-    if facts.cross_project {
+    // Après les refus d'identité et d'auto-guidage : un sous-agent du conseiller
+    // n'hérite de rien. La pause et les limites d'interruption restent plus bas.
+    let advisor = facts.actor_is_advisor && matches!(facts.actor, GuidanceActor::Agent { .. });
+    if facts.cross_project && !advisor {
         return Err(IntentNotPermitted {
             reason: "cross_project",
         });
@@ -160,6 +165,7 @@ pub(crate) fn authorize(facts: &GuidanceFacts) -> Result<(), GuidanceRefusal> {
         GuidanceAction::QueueCancel | GuidanceAction::QueueReorder
     ) {
         return if facts.actor_is_parent
+            || advisor
             || (facts.action == GuidanceAction::QueueCancel && facts.actor_is_author)
         {
             Ok(())
@@ -170,6 +176,7 @@ pub(crate) fn authorize(facts: &GuidanceFacts) -> Result<(), GuidanceRefusal> {
         };
     }
     if !(facts.actor_is_parent
+        || advisor
         || facts.action == MidTurnDelivery && facts.actor_is_child
         || matches!(facts.actor, GuidanceActor::Loop { .. })
             && facts.path == GuidancePath::SendIdempotent

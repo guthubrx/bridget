@@ -7672,6 +7672,14 @@ fn failure(code: &str) -> Value {
         };
         return json!({"version":1,"status":"refused","code":code,"message":message,"detail":{"scope":"this_request","stage":"operator_grant"}});
     }
+    if matches!(code, "advisor_not_eligible" | "advisor_storage_unavailable") {
+        let message = if code == "advisor_not_eligible" {
+            "Choisissez un agent que l’utilisateur a lancé lui-même. Le sous-agent d’un autre agent et la liaison du Bureau ne peuvent pas devenir conseillers. Aucun rôle n’a changé."
+        } else {
+            "Le registre des conseillers n’a pas pu être lu ou modifié. Relisez la liste avant de recommencer. Les autres droits ne sont pas concernés."
+        };
+        return json!({"version":1,"status":"refused","code":code,"message":message,"detail":{"scope":"this_request","stage":"advisor"}});
+    }
     if code == "tier_confirmation_required" {
         return json!({"version":1,"status":"refused","code":code,
             "message":GEMINI_CLASS_S_REASON,"detail":{"scope":"this_request","stage":"catalogue_selection"}});
@@ -11964,6 +11972,64 @@ pub(super) fn parent_fact_pub(
     parent_fact(st, owner, instance, request_id, attested)
 }
 
+/// Un conseiller peut arrêter une mission de sa portée. Mêmes gardes que pour
+/// guider : identité attestée, jamais soi-même, pause générale respectée.
+fn advisor_may_stop(st: &DaemonState, conn: &str, task: &Task) -> Result<bool, String> {
+    let facts = super::guidance_facts(
+        st,
+        Some(conn),
+        &task.child,
+        crate::guidance::GuidanceAction::Steer,
+        crate::guidance::GuidancePath::Cancel,
+        None,
+        false,
+        unix_timestamp(),
+    )?;
+    Ok(facts.actor_is_advisor
+        && matches!(facts.actor, crate::guidance::GuidanceActor::Agent { .. })
+        && crate::guidance::authorize(&facts).is_ok())
+}
+
+/// Nommer, retirer ou lister les conseillers. Même preuve humaine que les mandats.
+fn advisor(
+    state: &Arc<Mutex<DaemonState>>,
+    conn: &str,
+    agent: Option<&str>,
+    scope: Option<bridget_transport::protocol::AdvisorScope>,
+) -> Result<Value, String> {
+    let st = state.lock().recover_poison();
+    operator_grant::require_human(&st, conn)?;
+    let store = st.store.connection();
+    let Some(agent) = agent else {
+        let advisors = crate::advisors::list(store).map_err(|_| "advisor_storage_unavailable")?;
+        return Ok(json!({"version":1,"status":"listed","advisors":advisors}));
+    };
+    bridget_core::router::validate_agent_id(agent).map_err(|_| "agent_unavailable")?;
+    if scope.is_some() {
+        // Un agent lancé par l'utilisateur depuis le Bureau est une mission dont le
+        // parent est la liaison du Bureau. Le sous-agent d'un autre agent reste exclu.
+        let route = st.router.get_agent(agent).ok_or("agent_unavailable")?;
+        let (_, instance) =
+            live_connection_identity(&st, &route.connection_id).ok_or("agent_unavailable")?;
+        if st
+            .delegation_store
+            .for_child(agent)?
+            .is_some_and(|task| !super::desktop_operator(&st, &task.owner, &task.owner_instance))
+            || st
+                .presences
+                .get(&instance)
+                .is_none_or(|p| p.transport == "operator")
+        {
+            return Err("advisor_not_eligible".into());
+        }
+    }
+    crate::advisors::set(store, agent, scope, unix_timestamp())
+        .map_err(|_| "advisor_storage_unavailable")?;
+    Ok(
+        json!({"version":1,"status":if scope.is_some() {"granted"} else {"revoked"},"agent_id":agent,"scope":scope}),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_with_fact_inner(
     conn: &str,
@@ -11989,6 +12055,11 @@ fn handle_with_fact_inner(
                 operator_grant::grant(state, conn, &agent_id, &host, &cwd, posture)
                     .unwrap_or_else(|code| failure(&code))
             };
+            DaemonToWrapper::NativeDelegationResult { result }
+        }
+        NativeDelegationRequest::Advisor { agent_id, scope } => {
+            let result = advisor(state, conn, agent_id.as_deref(), scope)
+                .unwrap_or_else(|code| failure(&code));
             DaemonToWrapper::NativeDelegationResult { result }
         }
         NativeDelegationRequest::DelegateGraph(graph_req) => {
@@ -16360,6 +16431,11 @@ fn handle_locked_with_remote_proof(
                 &mut result,
                 &crate::build_info::local_host(),
             );
+            if let Some(scope) = crate::advisors::scope_of(st.store.connection(), &owner)
+                .map_err(|_| "advisor_storage_unavailable")?
+            {
+                result["advisor_scope"] = json!(scope);
+            }
             Ok(result)
         }
         NativeDelegationRequest::Delegate { .. } => {
@@ -16396,11 +16472,33 @@ fn handle_locked_with_remote_proof(
         }
         NativeDelegationRequest::TaskJournal { .. } => Err("invalid_request".into()),
         NativeDelegationRequest::Cancel { task_id } => {
-            let mut task = st
-                .delegation_store
-                .get(task_id)?
-                .ok_or("task_unavailable")?;
-            recover_owner(st, &mut task, &owner, &instance)?;
+            // Un conseiller connaît l'agent, pas forcément sa mission.
+            let mut task = match st.delegation_store.get(task_id)? {
+                Some(task) => task,
+                None => st
+                    .delegation_store
+                    .for_child(task_id)?
+                    .filter(|task| advisor_may_stop(st, conn, task).unwrap_or(false))
+                    .ok_or("task_unavailable")?,
+            };
+            // La propriété reste au parent : arrêter ne donne pas la mission.
+            let advisor =
+                !can_own_task(st, &task, &owner, &instance)? && advisor_may_stop(st, conn, &task)?;
+            if !advisor {
+                recover_owner(st, &mut task, &owner, &instance)?;
+            } else if !task.terminal() && task.state != "cancelling" {
+                st.idempotency
+                    .record_guidance_event(
+                        unix_timestamp(),
+                        &owner,
+                        &task.child,
+                        "interrupt",
+                        "cancel",
+                        Some(&task.task_id),
+                        "admitted",
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
             if task.guarded && task.state == "result_available" {
                 task.guard_released = true;
                 task.idle_deadline_at = None;
@@ -16875,6 +16973,7 @@ fn handle_locked_with_remote_proof(
         }
         NativeDelegationRequest::Grant { .. }
         | NativeDelegationRequest::OperatorGrant { .. }
+        | NativeDelegationRequest::Advisor { .. }
         | NativeDelegationRequest::Specialists { .. }
         | NativeDelegationRequest::DelegateGraph(_)
         | NativeDelegationRequest::GraphStatus { .. }
