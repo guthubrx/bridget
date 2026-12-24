@@ -63,7 +63,7 @@ function confirmed(e){
   const message=prompt.request.kind==='rights'?'Changement confirmé par Bridget. Aucune mission lancée.':'Réponse transmise. La fin du travail sera confirmée séparément.'
   prompt.info.innerHTML=e.exitCode===0?note(message)+
     button('finishConfirmation','Check','Fermer','Relire le reçu sans demander de nouvelle action.','primary'):
-    errorHtml('Remise non confirmée. Ouvrez le reçu dans Bridget avant toute autre action.')
+    errorHtml(e.message||(prompt.request.kind==='advisor'?'Le rôle n’a pas pu être changé. Vérifiez que Bridget est à jour, puis recommencez.':'Remise non confirmée. Ouvrez le reçu dans Bridget avant toute autre action.'))
   if(prompt.request.key)api.inspect({key:prompt.request.key}).catch(fail)
 }
 function facts(h){
