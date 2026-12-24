@@ -855,6 +855,7 @@ test('avec l’accès complet, l’agent travaille dans le dossier du projet, su
   assert.equal(args.machine_id,here)
   assert.deepEqual([args.pin.machine_id,args.pin.model,args.pin.strict],[here,'m',true])
   assert.ok(args.pin.reason.length>=12)
+  assert.equal(args.child_requests,undefined,'Bridget refuse cette option à Bridget Desktop')
   // Lecture seule : Bridget garde le choix du poste.
   assert.equal(missionArgs(base,{model:'m'},all).machine_id,undefined)
   // Modèle absent d'ici : un dossier isolé sur un autre poste.
@@ -873,6 +874,52 @@ test('avec l’accès complet, l’agent travaille dans le dossier du projet, su
   answer={cwd_scope:'same_project',providers:[]}
   await assert.rejects(b.authorize(p,{access:'edit'}))
   assert.deepEqual(seen,[true,false],'une lecture incomplète ne retire pas l’accord connu')
+})
+
+test('un droit qui arrive juste après l’ouverture du projet ne fait pas échouer le premier envoi',async t=>{
+  const s=new Store(':memory:'),p=s.project('/projet')
+  t.after(()=>s.close())
+  s.editProject(p.id,{settings:{bridget:true}})
+  const f=s.newThread(s.agent(p.id,{kind:'auto',name:'Études'}).id),b=new Bridge({store:s,emit:()=>{}}),seen=[],sent=[]
+  s.draft(f.id,0,{text:'Bonjour',files:[]})
+  b.onAccess=full=>{
+    seen.push(full)
+    s.setPref('launch',full?{time:1}:null)
+    s.setPref('prefs',{...s.pref('prefs'),runtime:{access:full?'edit':'read'}})
+  }
+  b.links.set(p.identity,{opened:Date.now(),project:p,close(){}})
+  b.session=async()=>({})
+  b.catalogue=async()=>catalogue({options:[{...row,machine_id:hostname().split('.')[0]}]},{})
+  let reads=0
+  b.call=async(_p,name,args)=>{
+    if(name==='bridget_capabilities')return ++reads<3?{cwd_scope:'none',operator_grant:'none',providers:[]}:{cwd_scope:'project',cwd_root:p.root,operator_grant:'full',providers:[]}
+    sent.push(args)
+    return {status:'running',task_id:randomUUID()}
+  }
+  const act=new Actions({store:s,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  await act.send({text:'Bonjour',thread:f.id,version:1,target:f.target,key:randomUUID()})
+  assert.equal(seen.includes(false),false,'le droit n’est jamais donné pour absent')
+  assert.equal(sent.length,1)
+  assert.equal(sent[0].posture,'development')
+})
+
+test('un refus certain de Bridget est annoncé comme un refus',async t=>{
+  const s=new Store(':memory:'),p=s.project('/projet')
+  t.after(()=>s.close())
+  s.editProject(p.id,{settings:{bridget:true}})
+  const f=s.newThread(s.agent(p.id,{kind:'auto',name:'Études'}).id),b=new Bridge({store:s,emit:()=>{}}),key=randomUUID()
+  s.draft(f.id,0,{text:'Bonjour',files:[]})
+  b.session=async()=>({})
+  b.catalogue=async()=>[]
+  b.authorize=async()=>{}
+  b.call=async()=>{throw Object.assign(Error('non'),{code:'native_delegation_refused',refusal:'child_requests_reviewer_unsupported'})}
+  const act=new Actions({store:s,bridge:b,workspace:{head:async()=>base.head,content:async()=>[]},emit:()=>{}})
+  await act.send({text:'Bonjour',thread:f.id,version:1,target:f.target,key})
+  assert.equal(s.job(key).phase,'refused')
+  // Une demande laissée en « issue inconnue » par une version précédente se dénoue à la vérification.
+  s.run("UPDATE jobs SET phase='unknown' WHERE key=?",key)
+  b.call=async()=>null
+  assert.equal((await act.inspect(key)).phase,'refused')
 })
 
 test('un compte pressenti requiert la recommandation du bon groupe avec connexion, machine et relevé valides',()=>{

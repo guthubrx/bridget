@@ -79,8 +79,7 @@ async function project(host,ctx){
     check('spokenBriefDisabled','Désactiver le résumé vocal pour ce projet',Boolean(p.settings.spokenBriefDisabled),'Les réponses de ce projet seront toujours lues en texte complet, sans envoi au fournisseur du modèle de résumé.')+
     footer('Enregistrer le projet')+'</form>'+
     button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier et partager Kairn.','outlined')+
-    (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')+
-    (s.launch?button('launchAccess','ShieldOff','Retirer l’accès complet de ce poste','Bridget Desktop ne pourra plus lancer d’agent sur ce poste.','outlined','off'):launchNote())
+    (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')
   const form=$('form',host)
   const more=()=>{$('#kairnPrefs',host).hidden=!(form.elements.kairn.value==='on'||!form.elements.kairn.value&&s.prefs.kairn)}
   form.elements.kairn.onchange=more
@@ -319,7 +318,11 @@ function notices(){
 
 async function execution(host){
   const p=s.p
-  host.innerHTML=select('scope','Appliquer aux nouvelles missions',[['all','Tous les projets'],...(p?[['project',p.name]]:[])],p?'project':'all')+
+  host.innerHTML='<div class="linkSetting launchSetting"><div><strong>Lancer des agents depuis Bridget Desktop</strong><small>'+
+    (s.launch?'Accès complet autorisé sur ce poste, pour tous les projets. Les agents travaillent sans demander d’autorisation.':
+      'Aucun agent ne peut démarrer tant que l’accès complet n’est pas autorisé. Un seul accord vaut pour tous les projets de ce poste.')+'</small></div>'+
+    (!s.launch?launchNote():remote()?'':button('launchAccess','ShieldOff','Retirer l’accès','Bridget Desktop ne pourra plus lancer d’agent sur ce poste.','outlined small','off'))+'</div>'+
+    select('scope','Appliquer aux nouvelles missions',[['all','Tous les projets'],...(p?[['project',p.name]]:[])],p?'project':'all')+
     note('Un agent peut avoir ses propres valeurs dans sa fiche. Le choix au-dessus de la saisie ne s’applique qu’au prochain envoi.')+
     '<div class="stack defaults"></div>'
   async function draw(){
@@ -501,7 +504,7 @@ function settings(id=''){
     section('responses',remote()?'Lecture vocale':'Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
-    section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation'],execution),
+    section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser'],execution),
     section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
     section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
     ...(stations?.tools||stations?.toolsOrigin?[section('service','Gestion du service','Bridget','sliders',22,

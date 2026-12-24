@@ -230,6 +230,6 @@ details:not([open])>:not(summary){display:none!important}
 .aRow.on .forkIcon{color:var(--accent)}
 .aRow.ended .person{color:var(--muted);opacity:.72}
 .aRow.ended:hover .person{opacity:1}
-.navStart{padding:2px 0 8px}
+.navStart{position:sticky;top:0;z-index:4;padding:2px 0 8px;background:var(--rail)}
 .navStart .bt{height:34px;justify-content:center;gap:8px;font-size:13px;font-weight:560}
 .menu.startMenu{max-height:min(460px,70dvh);overflow:auto;min-width:230px}

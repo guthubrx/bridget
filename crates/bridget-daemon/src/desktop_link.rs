@@ -159,7 +159,6 @@ fn allowed_delegation(a: &Value) -> bool {
             "quota_fallback_authorized",
             "resume_on_limit",
             "reply_timeout",
-            "child_requests",
             "keep_alive_secs",
             "machine_id",
             "connection_id",
@@ -179,7 +178,6 @@ fn allowed_delegation(a: &Value) -> bool {
         && fields(&a["workspace"], &["strategy"])
         && (a["workspace"]["strategy"] == "shared"
             || a["workspace"]["strategy"] == "worktree" && a["expected_base_commit"].is_string())
-        && a["child_requests"] == "forward"
         && a["quota_fallback_authorized"] == false
         && a["resume_on_limit"].is_boolean()
         && a["reply_timeout"] == 3600

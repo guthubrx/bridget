@@ -5,6 +5,10 @@ import { branchContext, referenceText } from './branches.mjs'
 
 const closed=new Set(['failed','refused','finished','cancelled'])
 const busy=new Set(['prepared','emitted','accepted','working','decision','paused'])
+// Refus décidés avant toute création de mission : aucun agent n'a démarré.
+const sureRefusals=new Set(['delegation_grant_required','development_grant_required','permission_not_inherited',
+  'cwd_outside_parent_grant','cwd_outside_parent_project','cwd_unavailable','routing_candidate_unavailable','provider_quota_exhausted',
+  'child_requests_reviewer_unsupported','project_preparation_git_remote_missing','delegations_halted','referent_paused','effort_unavailable','model_unavailable','task_limit'])
 const clean=text=>String(text||'').trim()
 const now=()=>Math.floor(Date.now()/1000)
 
@@ -83,7 +87,7 @@ export class Actions {
     if(closed.has(job.phase)&&job.kind!=='delegate'&&job.kind!=='message')setImmediate(()=>this.release(job.thread))
     return job
   }
-  async send(q,wait=true){
+  async send(q,wait=true,again=false){
     const {store}=this
     // Un message mis en attente suit les réglages de la conversation. Un extrait
     // en préparation dans la saisie reste réservé au message suivant.
@@ -153,7 +157,10 @@ export class Actions {
         // Ces trois lectures sont indépendantes. Un refus de droits passe d'abord.
         const reads=Promise.all([this.bridge.catalogue(project),this.workspace.head(project)])
         reads.catch(()=>{})
+        const known=Boolean(store.pref('launch',null))
         await checks
+        // L'accès du poste vient d'être appris : repartir des réglages à jour, une fois.
+        if(!again&&Boolean(store.pref('launch',null))!==known)return this.send(q,wait,true)
         const linked=f.kairn?.share&&enabled(store,project,'kairn')
         const share=delegating?Boolean(q.reference):linked
         if(share){
@@ -329,9 +336,7 @@ export class Actions {
       // Un refus d'attestation peut masquer une admission. Seuls les contrôles
       // préalables dont le rejet est établi autorisent une autre demande.
       const known=['invalid_arguments','invalid_params','invalid_intent','communication_projects_unsupported'].includes(error.code)
-        || error.code==='native_delegation_refused'&&['delegation_grant_required','development_grant_required',
-          'permission_not_inherited','cwd_outside_parent_grant','cwd_outside_parent_project',
-          'routing_candidate_unavailable','provider_quota_exhausted'].includes(error.refusal)
+        || error.code==='native_delegation_refused'&&sureRefusals.has(error.refusal)
       const phase=kind==='local'?(error.name==='AbortError'?'cancelled':'failed'):known||error.notWritten?'refused':'unknown'
       const reason=error.notWritten?'Interruption avant transmission. '+error.message:error.message
       return this.update(key,phase,{details:{reason,notWritten:error.notWritten===true,code:error.refusal||error.code}})
@@ -404,7 +409,8 @@ export class Actions {
       // La clé de la demande est connue avant l'envoi. Seule la liaison peut
       // avoir conservé l'admission si la fenêtre n'a pas reçu la réponse.
       const proof=await bridge.call(p,'admission_receipt',{request_id:j.key})
-      if(!uuid(proof?.task_id) || !Number.isSafeInteger(proof.round) || proof.round<1)return j
+      if(!uuid(proof?.task_id) || !Number.isSafeInteger(proof.round) || proof.round<1)
+        return !proof&&sureRefusals.has(j.details.code)?this.update(key,'refused',{details:{reason:'Bridget a refusé cette demande. Aucun agent n’a démarré : vous pouvez la renvoyer.'}}):j
       requireThat(!j.payload.args?.task_id||j.payload.args.task_id===proof.task_id,'Le reçu indique une autre mission. Aucun renvoi.')
       j=this.update(key,'accepted',{task:proof.task_id,details:{round:proof.round,reason:''}})
     }

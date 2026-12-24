@@ -92,3 +92,5 @@
   .sayText{gap:2px}
   .sayRow{grid-template-columns:minmax(0,1fr) 98px auto;gap:6px}
 }
+.launchSetting .bt{flex:none}
+.launchSetting+*{margin-top:4px}

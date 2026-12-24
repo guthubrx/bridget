@@ -28,7 +28,7 @@ fn permissions_and_routing_are_closed() {
     }
     let mission = json!({"cwd":std::env::current_dir().unwrap(),"request_id":id,"task":"Vérifier",
         "workspace":{"strategy":"shared"},"resume_on_limit":false,"reply_timeout":3600,
-        "quota_fallback_authorized":false,"posture":"discovery","child_requests":"forward"});
+        "quota_fallback_authorized":false,"posture":"discovery"});
     assert!(allowed("bridget_auto_delegate", &mission));
     let mut pinned = mission.clone();
     pinned["model"] = json!("modele");
@@ -39,6 +39,8 @@ fn permissions_and_routing_are_closed() {
         ("quota_fallback_authorized", json!(true)),
         ("project_id", json!("autre")),
         ("posture", json!("autre")),
+        // Réservé aux sessions Codex : Bridget le refuse à Bridget Desktop.
+        ("child_requests", json!("forward")),
         ("workspace", json!({"strategy":"shared","base_ref":"autre"})),
         (
             "pin",

@@ -25,6 +25,8 @@ export function bridgeProblem(message,code='') {
     cwd_outside_parent_grant:'Ce dossier est hors du périmètre autorisé. Vérifiez la racine dans Répertoire Bridget puis Autorisations du bureau.',
     cwd_outside_parent_project:'Le dossier ne correspond pas au projet reconnu par Bridget. Vérifiez le projet avant tout envoi.',
     routing_candidate_unavailable:'Aucune combinaison compatible dans le catalogue. Actualisez le sélecteur avant de choisir une autre exécution.',
+    project_preparation_git_remote_missing:'Ce projet utilise Git sans adresse distante (origin). Bridget en a besoin pour reconnaître le projet. Aucun agent n’a démarré.',
+    child_requests_reviewer_unsupported:'Bridget a refusé cette demande. Aucun agent n’a démarré.',
     stale_request:'La demande a changé. Actualisez le reçu avant de décider.',
     binding_transport_unavailable:'La liaison avec Bridget est interrompue. Vérifiez le reçu sans renvoyer le message.'
   }
@@ -216,7 +218,7 @@ export function missionArgs({root,text,head,key,lifetime},options,models,policy=
   const strategy=options.workspace||(head&&access==='edit'&&!here?'worktree':'shared')
   requireThat(['shared','worktree'].includes(strategy) && (strategy==='shared'||head),'Un dossier de travail isolé exige un dépôt Git avec un commit.')
   const args={request_id:key,task:text,cwd:root,posture:access==='edit'?'development':'discovery',
-    workspace:{strategy},child_requests:'forward',quota_fallback_authorized:false,
+    workspace:{strategy},quota_fallback_authorized:false,
     resume_on_limit:options.resume===true,reply_timeout:3600}
   if(head)args.expected_base_commit=head
   if(lifetime==='persistent')args.keep_alive_secs=1800
@@ -450,8 +452,16 @@ export class Bridge {
   }
   async rights(p){
     this.assert(p)
-    const v=await this.call(p,'bridget_capabilities',{compact:false})
+    let v=await this.call(p,'bridget_capabilities',{compact:false})
     this.assert(p)
+    // L'accès complet suit l'annonce du projet d'environ une seconde. Une liaison
+    // toute neuve ne prouve donc pas encore son absence.
+    const opened=this.links.get(p.identity)?.opened
+    while(opened&&v?.operator_grant==='none'&&Date.now()-opened<(this.store.pref('launch',null)?8000:3000)){
+      await new Promise(done=>setTimeout(done,400))
+      v=await this.call(p,'bridget_capabilities',{compact:false})
+      this.assert(p)
+    }
     const last=this.store.pref('rights:'+p.identity,null)
     const scope=['same_project','project','root'].includes(v?.cwd_scope)?v.cwd_scope:'none'
     const full=v?.operator_grant==='full'
@@ -624,6 +634,7 @@ export class Bridge {
       this.links.set(p.identity,link)
     }
     await link.ready
+    link.opened??=Date.now()
     this.assert(p)
     return link
   }
