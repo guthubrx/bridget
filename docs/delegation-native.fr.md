@@ -1215,6 +1215,25 @@ une racine absolue et une posture maximale. Le MCP ne crée jamais ce grant.
 La voie historique peut demander cette autorisation pour une lecture sans preuve
 de droits du parent. Une délégation héritée d'un parent attesté n'en demande aucune.
 
+### Nommer un conseiller
+
+L'utilisateur peut nommer conseiller un agent qu'il a lancé lui-même. Ce conseiller
+peut écrire à un autre agent en plein travail, modifier sa file, l'interrompre et
+arrêter sa mission. L'agent concerné lit « Untel, conseiller de l'utilisateur ».
+
+```sh
+bridget advisor grant "$AGENT"               # les agents de son projet
+bridget advisor grant "$AGENT" --scope all   # tous les agents
+bridget advisor revoke "$AGENT"
+bridget advisor list
+```
+
+Nommer et retirer se fait dans un terminal humain. Un conseiller ne peut ni nommer
+quelqu'un ni élargir des droits, et ses sous-agents n'héritent pas du rôle. Il ne
+devient pas propriétaire des missions. La pause générale le concerne aussi. Pour
+arrêter une mission, il donne à `bridget_task_cancel` l'identifiant de l'agent. Le
+catalogue lui indique son rôle dans `advisor_scope`. Le retrait est immédiat.
+
 ### Autoriser un client de commande
 
 Dans un terminal sur le poste du client, vérifiez son identité et le chemin réel du

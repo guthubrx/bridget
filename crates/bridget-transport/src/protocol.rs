@@ -1758,6 +1758,14 @@ mod base64_bytes {
     }
 }
 
+/// Portée d'un conseiller : les agents de son projet, ou tous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorScope {
+    Project,
+    All,
+}
+
 /// Choix local à un ordre, distinct de la posture globale du référent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2060,6 +2068,14 @@ pub enum NativeDelegationRequest {
         host: String,
         cwd: String,
         posture: SpawnPosture,
+    },
+    /// Rôle de conseiller, réservé à une personne. Sans agent : lire la liste.
+    /// Un agent sans portée perd le rôle. Jamais exposé comme outil d'agent.
+    Advisor {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<AdvisorScope>,
     },
     /// Accès complet donné une fois par une personne à tous les projets que
     /// Bridget Desktop ouvre sur un poste, présents et à venir. Réservé au

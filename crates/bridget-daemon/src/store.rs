@@ -167,6 +167,7 @@ impl Store {
         crate::daemon::loop_control::ensure_schema(conn).map_err(StoreError::Sqlite)?;
         observation_missed::ensure_schema(conn)?;
         crate::referent_control::ensure_schema(conn).map_err(StoreError::Sqlite)?;
+        crate::advisors::ensure_schema(conn).map_err(StoreError::Sqlite)?;
         crate::human_inbox::ensure_schema(conn).map_err(StoreError::Sqlite)?;
         crate::user_input::ensure_schema(conn).map_err(StoreError::Sqlite)?;
         // `result_bytes` a été retirée du schéma canonique : `reply_bytes`

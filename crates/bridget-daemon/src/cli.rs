@@ -597,6 +597,7 @@ fn run_with_args(args: Vec<String>) {
         "artifact" => cmd_artifact(&args[2..]),
         "spawn" => cmd_spawn(&args[2..]),
         "delegate-grant" => cmd_delegate_grant(&args[2..]),
+        "advisor" => cmd_advisor(&args[2..]),
         "desktop-access" => cmd_desktop_access(&args[2..]),
         "auto-delegate" => cmd_auto_delegate(&args[2..]),
         "delegate" => cmd_delegate(&args[2..]),
@@ -1206,6 +1207,7 @@ fn print_usage() {
            handoff <OP>           Dossier de passation : preview | send, objet JSON sur stdin (--json-stdin [--json])\n  \
            spawn <TYPE>           Lance un équipier géré (--persistent | --no-persistent) [--agent-id UUID] [--posture discovery|development]\n  \
            delegate-grant <N>     Autorise la délégation dans une racine (--cwd CHEMIN --posture discovery|development) [--revoke | --operator]\n  \
+           advisor <OP>           Conseillers de l’utilisateur : list | grant <N> [--scope project|all] | revoke <N>\n  \
            desktop-access <ETAT>  Accès complet des agents lancés depuis Bridget Desktop sur ce poste : full | off\n  \
            auto-delegate <OPTS>   Admission configurée native (auto-delegate --help)\n  \
            delegate <MISSION>     Choisit un profil, crée un agent et confie la mission (delegate --help)\n  \
@@ -3143,6 +3145,81 @@ fn cmd_graphs(args: &[String]) {
         }
         Err(error) => {
             eprintln!("bridget graphs : daemon indisponible : {error}");
+            crate::cli_table::exit(1);
+        }
+    }
+}
+
+const ADVISOR_USAGE: &str =
+    "usage: bridget advisor list | grant AGENT [--scope project|all] | revoke AGENT";
+
+type AdvisorChoice = Option<(String, Option<bridget_transport::protocol::AdvisorScope>)>;
+
+fn parse_advisor(args: &[String]) -> Result<AdvisorChoice, String> {
+    use bridget_transport::protocol::AdvisorScope;
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["list"] | ["list", "--json"] => Ok(None),
+        ["revoke", agent] if !agent.starts_with('-') => Ok(Some(((*agent).into(), None))),
+        ["grant", agent] | ["grant", agent, "--scope", "project"] if !agent.starts_with('-') => {
+            Ok(Some(((*agent).into(), Some(AdvisorScope::Project))))
+        }
+        ["grant", agent, "--scope", "all"] if !agent.starts_with('-') => {
+            Ok(Some(((*agent).into(), Some(AdvisorScope::All))))
+        }
+        _ => Err(ADVISOR_USAGE.into()),
+    }
+}
+
+/// Nommer ou retirer un conseiller exige une personne au terminal. La liste se lit librement.
+fn cmd_advisor(args: &[String]) {
+    let choice = parse_advisor(args).unwrap_or_else(|error| exit_argument_error(&error));
+    if choice.is_some() && !require_interactive_terminal("advisor") {
+        crate::cli_table::exit(1);
+    }
+    let (agent_id, scope) = match choice {
+        None => (None, None),
+        Some((target, scope)) => {
+            let agent = if validate_agent_id(&target).is_ok() {
+                target
+            } else {
+                resolve_thread_name(&target).unwrap_or_else(|error| exit_argument_error(&error))
+            };
+            (Some(agent), scope)
+        }
+    };
+    match crate::communication::client::daemon_supports(&socket_path(), "advisor_v1") {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!(
+                "bridget advisor : le service actif ne connaît pas encore ce rôle. Mettez-le à jour. Aucun changement."
+            );
+            crate::cli_table::exit(1);
+        }
+        Err(error) => {
+            eprintln!("bridget advisor : service injoignable, aucun changement : {error}");
+            crate::cli_table::exit(1);
+        }
+    }
+    let request = WrapperToDaemon::NativeDelegation {
+        request: bridget_transport::protocol::NativeDelegationRequest::Advisor { agent_id, scope },
+    };
+    match send_control_request(request) {
+        Ok(DaemonToWrapper::NativeDelegationResult { result }) => {
+            println!("{result}");
+            if !matches!(
+                result.get("status").and_then(serde_json::Value::as_str),
+                Some("granted" | "revoked" | "listed")
+            ) {
+                crate::cli_table::exit(1);
+            }
+        }
+        Ok(other) => {
+            eprintln!("bridget advisor : réponse inattendue : {other:?}");
+            crate::cli_table::exit(1);
+        }
+        Err(error) => {
+            eprintln!("bridget advisor : résultat non confirmé : {error}");
             crate::cli_table::exit(1);
         }
     }

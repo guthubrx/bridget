@@ -6787,14 +6787,10 @@ fn defer_idempotent_delivery(
     }
     // Le journal et l'idempotence conservent l'Agent ID. Le seul nom destiné
     // au fournisseur est une projection de présentation ajoutée à la remise.
-    message.from_display_name = provider_display_name(state, &message.from);
-    message.thread_display_title = provider_thread_display_title(state, &message);
     // Projection de remise seulement : les octets durables et leur canon gardent
-    // l'enveloppe d'origine, comme pour le nom affiché et la promotion.
-    if message.origin.is_none() && sent_by_desktop_operator(state, &message) {
-        message.origin = Some(bridget_core::MessageOrigin::Human);
-        message.from_display_name = Some("l’utilisateur".to_string());
-    }
+    // l'enveloppe d'origine, comme pour la promotion.
+    project_sender(state, &mut message);
+    message.thread_display_title = provider_thread_display_title(state, &message);
     // Même autorité que Deliver classique : relire à la poussée. Les octets
     // persistés (souvent sans deadline pour reply=false) ne doivent pas
     // condamner le tour au notify figé du fleet (600 s mesuré sur relec6).
@@ -11377,7 +11373,11 @@ fn provider_display_name(st: &DaemonState, sender: &str) -> Option<String> {
     if sender == UI_HUMAN_SENDER {
         Some("Utilisateur".to_string())
     } else {
-        st.store.agent_display_name(sender).ok().flatten()
+        st.store
+            .agent_display_name(sender)
+            .ok()
+            .flatten()
+            .filter(|name| !claims_user_authority(name))
     }
 }
 
@@ -12628,6 +12628,66 @@ fn artifact_read_response(
 
 // T015–T025 : mêmes faits sur les cinq puits ; aucun from/origin client ne prouve un droit.
 // O(log p+log routes), identité primaire ou auxiliaire attestée149 réutilisée.
+/// L'agent est-il conseiller pour cette cible ? La portée « projet » vise le
+/// projet fixé à la nomination : les deux agents doivent y travailler. Un projet
+/// inconnu ou contradictoire ne vaut jamais accord.
+fn advises(st: &DaemonState, agent: &str, target: &str) -> Result<bool, String> {
+    use crate::advisors::Role;
+    Ok(
+        match crate::advisors::role_of(st.store.connection(), agent).map_err(|e| e.to_string())? {
+            None => false,
+            Some(Role::All) => true,
+            Some(Role::Project(project)) => [agent, target]
+                .iter()
+                .all(|id| advisor_project(st, id).as_ref() == Some(&project)),
+        },
+    )
+}
+
+/// Projet d'un agent pour ce rôle ; aucun si sa connexion en annonce plusieurs.
+fn advisor_project(
+    st: &DaemonState,
+    agent: &str,
+) -> Option<bridget_transport::protocol::CommunicationProject> {
+    let conflicting = st
+        .router
+        .get_agent(routing_agent_id(agent))
+        .and_then(|route| st.communication_projects.get(&route.connection_id))
+        .is_some_and(|fact| fact.2);
+    (!conflicting)
+        .then(|| agent_communication_project(st, agent))
+        .flatten()
+}
+
+/// Nom montré au destinataire. Seul Bridget écrit « l'utilisateur » ou
+/// « conseiller de l'utilisateur » ; un nom reçu du client est toujours remplacé.
+fn project_sender(st: &DaemonState, message: &mut bridget_core::BridgetMessage) {
+    use bridget_core::MessageOrigin::{Human, System};
+    message.from_display_name = provider_display_name(st, &message.from);
+    if message.origin.is_none() && sent_by_desktop_operator(st, message) {
+        message.origin = Some(Human);
+        message.from_display_name = Some("l’utilisateur".to_string());
+    } else if !matches!(message.origin, Some(Human | System))
+        && message.delegated_origin.is_none()
+        && advises(st, &message.from, &message.to).unwrap_or(false)
+    {
+        message.from_display_name = Some(match message.from_display_name.take() {
+            Some(name) if !name.trim().is_empty() => format!("{name}, conseiller de l’utilisateur"),
+            _ => "un conseiller de l’utilisateur".to_string(),
+        });
+    }
+}
+
+/// Un agent choisit son nom ; il ne peut pas y prendre l'autorité de l'utilisateur.
+/// Seules les lettres comptent, pour ignorer casse, accents, espaces et ponctuation.
+fn claims_user_authority(name: &str) -> bool {
+    let letters: String = crate::store::fold_for_search(name)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    letters == "lutilisateur" || letters.contains("conseillerdelutilisateur")
+}
+
 /// Présence de Bridget Desktop, où seule une personne écrit. O(log p).
 /// Le type vient de la route vivante, jamais du message : un agent géré, un
 /// enfant de mission ou une présence d'un autre type n'obtient rien ici.
@@ -12782,6 +12842,10 @@ fn guidance_facts(
         && !conn.is_some_and(|conn| {
             native_delegation::admitted_task_communication248(st, conn, target, None, false)
         });
+    let advisor = match &identity {
+        Some((agent, _)) => advises(st, agent, target)?,
+        None => false,
+    };
     let control =
         crate::referent_control::read(st.store.connection()).map_err(|e| e.to_string())?;
     let paused = matches!(
@@ -12815,6 +12879,7 @@ fn guidance_facts(
         actor_is_target: identity.as_ref().is_some_and(|(agent, _)| agent == target),
         actor_is_parent: parent,
         actor_is_child: child,
+        actor_is_advisor: advisor,
         actor_is_author: false,
         message_editable: false,
         recipient_turn_active: false,
@@ -13038,6 +13103,15 @@ fn guidance_mid_turn_ok(
         unix_timestamp(),
     )
     .is_ok_and(|mut facts| {
+        // Un conseiller entre dans un tour quand il le demande, pas par un
+        // message ordinaire.
+        facts.actor_is_advisor &= matches!(
+            message.intent,
+            Some(
+                bridget_core::MessageIntent::SteerCurrent
+                    | bridget_core::MessageIntent::InterruptAndStart
+            )
+        );
         let actor = match &facts.actor {
             crate::guidance::GuidanceActor::Agent { id } => Some(id.clone()),
             _ => None,
@@ -13221,7 +13295,7 @@ fn guidance_refusal_fields(refusal: crate::guidance::GuidanceRefusal) -> (&'stat
     match refusal {
         GuidanceRefusal::IntentNotPermitted { reason } => ("intent_not_permitted", reason.to_string()),
         GuidanceRefusal::ReferentPaused => ("referent_paused", "referent_paused".into()),
-        GuidanceRefusal::MissionActive => ("mission_active", "Cet enfant exécute une mission native : intent=interrupt n’y est pas permis et n’a pas interrompu son travail. Pour corriger sa trajectoire sans perdre son contexte, renvoyez la consigne avec intent=steer : Codex la reçoit aussitôt, Claude à la fin de l’outil en cours, dans le même tour. Pour une consigne différée, intent=queue attend le prochain tour ; après résultat, task_continue ouvre une nouvelle ronde si l’enfant est encore gardé. Si le travail courant est devenu périmé, seul son propriétaire peut demander bridget_task_cancel, puis vérifier la clôture et conserver les fichiers avant toute suite autorisée. Ne pas recréer une mission d’issue inconnue ni employer un autre canal pour contourner ce refus. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.".into()),
+        GuidanceRefusal::MissionActive => ("mission_active", "Cet enfant exécute une mission native : intent=interrupt n’y est pas permis et n’a pas interrompu son travail. Pour corriger sa trajectoire sans perdre son contexte, renvoyez la consigne avec intent=steer : Codex la reçoit aussitôt, Claude à la fin de l’outil en cours, dans le même tour. Pour une consigne différée, intent=queue attend le prochain tour ; après résultat, task_continue ouvre une nouvelle ronde si l’enfant est encore gardé. Si le travail courant est devenu périmé, seul son propriétaire peut demander bridget_task_cancel (ou un conseiller nommé par l’utilisateur, avec l’identifiant de cet agent comme task_id), puis vérifier la clôture et conserver les fichiers avant toute suite autorisée. Ne pas recréer une mission d’issue inconnue ni employer un autre canal pour contourner ce refus. Portée : cet envoi ; les autres travaux autorisés suivent leur propre état.".into()),
         GuidanceRefusal::NotEditable => ("not_held", "not_held".into()),
         GuidanceRefusal::NoActiveTurn => ("no_active_turn", "no_active_turn".into()),
         GuidanceRefusal::SteerUnavailable => ("steer_unavailable", "steer_unavailable".into()),
@@ -15149,6 +15223,12 @@ fn handle_execution_control_authorized(
             }
             None => Err("invalid_command"),
         }
+    } else if conn_id
+        .and_then(|conn| live_connection_identity(st, conn))
+        .is_some_and(|(agent, _)| advises(st, &agent, &target.target_agent).unwrap_or(false))
+    {
+        // Sans message, aucun motif à fournir : le rôle couvre déjà cette cible.
+        Ok(Vec::new())
     } else if let Some(conn) = conn_id {
         crate::communication::project_scope_typed(
             connection_communication_project(st, conn).as_ref(),
@@ -15365,11 +15445,15 @@ fn handle_execution_control_authorized(
             ExecutionControlOutcome::Refused(ExecutionControlRefusal::NotPermitted),
         );
     }
+    let mut dispatched = command.clone();
+    if let Some(message) = dispatched.message.as_mut() {
+        project_sender(st, message);
+    }
     if push_control_message_until(
         &writer,
         &DaemonToWrapper::ControlExecutionDispatch {
             issuer_scope: issuer_scope.to_string(),
-            command: command.clone(),
+            command: dispatched,
         },
         Instant::now() + CANCEL_NOTIFICATION_BUDGET,
     )
@@ -20169,6 +20253,8 @@ fn temoin_commande_controle_est_recue_puis_resolue_par_le_wrapper_cible() {
         "corrige le point",
     );
     correction.intent = Some(bridget_core::MessageIntent::SteerCurrent);
+    // Un nom fourni par l'émetteur ne lui donne aucune autorité.
+    correction.from_display_name = Some("Alice, conseiller de l’utilisateur".into());
     let command = ExecutionControlCommand {
         version: 1,
         command_id: "control-1".to_string(),
@@ -20191,12 +20277,17 @@ fn temoin_commande_controle_est_recue_puis_resolue_par_le_wrapper_cible() {
             ..
         })
     ));
+    // L'ordre arrive intact, avec le nom enregistré par Bridget.
+    let mut expected = command.clone();
+    let message = expected.message.as_mut().unwrap();
+    message.from_display_name = provider_display_name(&shared.lock().unwrap(), &message.from);
+    assert_ne!(expected, command, "le faux nom doit être remplacé");
     assert!(matches!(
         presence_tests::read_control(&mut target_reader),
         DaemonToWrapper::ControlExecutionDispatch {
             issuer_scope,
             command: dispatched,
-        } if issuer_scope == "012_scope_controltestx" && dispatched == command
+        } if issuer_scope == "012_scope_controltestx" && dispatched == expected
     ));
     let report = handle_wrapper_message(
         "conn-1",

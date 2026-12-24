@@ -77,3 +77,4 @@ Dated design decisions, mainly in French. They record context and trade-offs, no
 - [170-minreq-3-et-serde-saphyr.md](170-minreq-3-et-serde-saphyr.md)
 
 - [179-mises-a-jour-automatiques.md](179-mises-a-jour-automatiques.md)
+- [287-conseillers-de-l-utilisateur.md](287-conseillers-de-l-utilisateur.md)

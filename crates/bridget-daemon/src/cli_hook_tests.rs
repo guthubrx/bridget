@@ -1874,3 +1874,29 @@ fn spec262_delegate_cli_reports_ancestor_head_with_guidance_and_request_id() {
     assert!(!error.contains("source_head:{"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn la_commande_conseiller_propose_le_projet_et_refuse_les_formes_ambigues() {
+    use bridget_transport::protocol::AdvisorScope::{All, Project};
+    let parse = |values: &[&str]| parse_advisor(&argv(values));
+    assert_eq!(parse(&["list", "--json"]).unwrap(), None);
+    for (args, scope) in [
+        (vec!["grant", "x"], Some(Project)),
+        (vec!["grant", "x", "--scope", "project"], Some(Project)),
+        (vec!["grant", "x", "--scope", "all"], Some(All)),
+        (vec!["revoke", "x"], None),
+    ] {
+        assert_eq!(parse(&args).unwrap(), Some(("x".to_string(), scope)));
+    }
+    for args in [
+        vec![],
+        vec!["grant"],
+        vec!["grant", "--scope"],
+        vec!["grant", "x", "--scope"],
+        vec!["grant", "x", "--scope", "tout"],
+        vec!["revoke", "x", "--scope", "all"],
+        vec!["revoke", "--json"],
+    ] {
+        assert!(parse(&args).is_err(), "{args:?}");
+    }
+}
