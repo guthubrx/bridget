@@ -308,7 +308,7 @@ fn historical_mapping_is_the_existing_identity_without_registration() {
 fn waking_an_agent_and_naming_an_advisor_reach_the_service() {
     let id = Uuid::new_v4().to_string();
     let mission = json!({"cwd":std::env::current_dir().unwrap(),"request_id":id,"task":"Et ensuite ?",
-        "resume_task_id":Uuid::new_v4().to_string(),"resume_fallback_context":"Résumé",
+        "resume_task_id":Uuid::new_v4().to_string(),
         "expected_base_commit":"a".repeat(40),"posture":"development","workspace":{"strategy":"worktree"},
         "quota_fallback_authorized":false,"resume_on_limit":true,"reply_timeout":3600,
         "keep_alive_secs":1800});
@@ -322,29 +322,11 @@ fn waking_an_agent_and_naming_an_advisor_reach_the_service() {
     for field in mission.as_object().unwrap().keys() {
         assert!(known.get(field).is_some(), "{field}");
     }
-    let limit = 65536 - "Et ensuite ?".len();
-    for (field, value, accepted) in [
-        ("resume_task_id", json!("ancienne"), false),
-        ("resume_task_id", Value::Null, false),
-        ("resume_fallback_context", json!(" "), false),
-        ("resume_fallback_context", json!("x".repeat(limit)), true),
-        (
-            "resume_fallback_context",
-            json!("x".repeat(limit + 1)),
-            false,
-        ),
-    ] {
+    for value in [json!("ancienne"), Value::Null] {
         let mut other = mission.clone();
-        other[field] = value;
-        assert_eq!(
-            allowed("bridget_auto_delegate", &other),
-            accepted,
-            "{field}"
-        );
+        other["resume_task_id"] = value;
+        assert!(!allowed("bridget_auto_delegate", &other));
     }
-    let mut orphan = mission.clone();
-    orphan.as_object_mut().unwrap().remove("resume_task_id");
-    assert!(!allowed("bridget_auto_delegate", &orphan));
 
     let notice = json!({"to":Uuid::new_v4().to_string(),"body":"Je te nomme conseiller.","reply":false,
         "id":id,"issued_at":1798112000});

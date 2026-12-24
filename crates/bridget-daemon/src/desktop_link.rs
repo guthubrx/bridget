@@ -154,7 +154,6 @@ fn allowed_delegation(a: &Value) -> bool {
             "request_id",
             "task",
             "resume_task_id",
-            "resume_fallback_context",
             "expected_base_commit",
             "posture",
             "workspace",
@@ -174,15 +173,6 @@ fn allowed_delegation(a: &Value) -> bool {
     ) && reference(&a["request_id"])
         && text_input(&a["task"])
         && a.get("resume_task_id").is_none_or(reference)
-        && a.get("resume_fallback_context").is_none_or(|v| {
-            a.get("resume_task_id").is_some()
-                && text_input(v)
-                && v.as_str()
-                    .zip(a["task"].as_str())
-                    .is_some_and(|(context, task)| {
-                        context.len().saturating_add(task.len()) <= 65536
-                    })
-        })
         && a["cwd"]
             .as_str()
             .is_some_and(|s| std::env::current_dir().is_ok_and(|p| p == Path::new(s)))
