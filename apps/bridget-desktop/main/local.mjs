@@ -5,7 +5,7 @@ import { run } from './system.mjs'
 import { requireThat } from './store.mjs'
 import { spokenFrench } from './spoken-french.mjs'
 import { SpokenBriefService } from './spoken-brief.mjs'
-import { AudioCache, trimWavSilence, concatWavs } from './audio-cache.mjs'
+import { AudioCache, trimWavSilence, concatWavs, normalizeTempoRate, applyWavTempo } from './audio-cache.mjs'
 
 const api='http://127.0.0.1:11434/api/'
 const ttsApi=()=>process.env.BRIDGET_TTS_URL||'http://127.0.0.1:9472'
@@ -286,7 +286,7 @@ export class Local {
       voices
     }
   }
-  async speakWithKyutai(text,voice){
+  async speakWithKyutai(text,voice,tempoRate=1){
     const res=await fetchKyutai('/synthesize',{text,voice:voice||'kyutai:estelle'},25000)
     if(!res.ok){
       let detail=''
@@ -296,10 +296,11 @@ export class Local {
     }
     const rawBytes=Buffer.from(await res.arrayBuffer())
     requireThat(rawBytes.length>44,'Son vide reçu du service vocal Kyutai.')
-    const bytes=trimWavSilence(rawBytes)
+    const tempo=await applyWavTempo(rawBytes,tempoRate)
+    const bytes=trimWavSilence(tempo.buffer)
     const usedVoice=res.headers.get('x-tts-voice')||voice||'kyutai:estelle'
     const durationMs=Number(res.headers.get('x-tts-duration-ms'))||0
-    return {audio:bytes.toString('base64'),voice:usedVoice,engine:'kyutai',durationMs}
+    return {audio:bytes.toString('base64'),voice:usedVoice,engine:'kyutai',durationMs,speedApplied:tempo.applied}
   }
   async speakWithMac(text,requestedVoice,speed){
     const voices=await this.macVoices()
@@ -312,7 +313,7 @@ export class Local {
         {input:text.replaceAll('[[','(').replaceAll(']]',')'),timeout:30000})
       await run('/usr/bin/afconvert',['-f','WAVE','-d','LEI16',aiff,wave])
       const trimmed=trimWavSilence(await readFile(wave))
-      return {audio:trimmed.toString('base64'),voice,engine:'macos',durationMs:0}
+      return {audio:trimmed.toString('base64'),voice,engine:'macos',durationMs:0,speedApplied:true}
     }catch(error){
       throw Error('Le Mac n’a pas pu préparer le son. Vérifiez la voix dans Réponses et écoute. Le texte reste disponible.',{cause:error})
     }finally{await rm(dir,{recursive:true,force:true})}
@@ -363,7 +364,8 @@ export class Local {
     const wantKyutai=!requested||requested.startsWith('kyutai:')
     const expectedEngine=wantKyutai?'kyutai':'macos'
     const expectedVoice=wantKyutai?(requested||'kyutai:estelle'):requested
-    const speedKey=expectedEngine==='macos'?(Number(prefs.speed)||175):0
+    const tempoRate=normalizeTempoRate(prefs.speed)
+    const speedKey=expectedEngine==='macos'?(Number(prefs.speed)||175):Math.round(tempoRate*100)
     const meta={
       text:m.body,
       segment:index,
@@ -387,19 +389,19 @@ export class Local {
         if(allBase64.every(Boolean)){
           const merged=concatWavs(allBase64.map(b=>Buffer.from(b,'base64')))
           if(merged){
-            return {audio:merged.toString('base64'),voice:expectedVoice,engine:expectedEngine,durationMs:0,audioCached:true,...meta,segment:0,total:1}
+            return {audio:merged.toString('base64'),voice:expectedVoice,engine:expectedEngine,durationMs:0,audioCached:true,speedApplied:true,...meta,segment:0,total:1}
           }
         }
       }
       const cachedAudio=await this.audioCache.read(ownerId,expectedKey)
       if(cachedAudio){
-        return {audio:cachedAudio,voice:expectedVoice,engine:expectedEngine,durationMs:0,audioCached:true,...meta}
+        return {audio:cachedAudio,voice:expectedVoice,engine:expectedEngine,durationMs:0,audioCached:true,speedApplied:true,...meta}
       }
     }
     if(wantKyutai){
       try{
-        const out=await this.speakWithKyutai(chunk,requested||'kyutai:estelle')
-        if(this.audioCache&&expectedKey)await this.audioCache.write(ownerId,expectedKey,out.audio)
+        const out=await this.speakWithKyutai(chunk,requested||'kyutai:estelle',tempoRate)
+        if(this.audioCache&&expectedKey&&out.speedApplied)await this.audioCache.write(ownerId,expectedKey,out.audio)
         return {...out,audioCached:false,...meta}
       }catch(error){
         if(error?.fatal)throw error

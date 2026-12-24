@@ -353,7 +353,7 @@ function buildHtmlAudio(voice){
   const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))
   const audio=new Audio(url)
   audio.preload='auto'
-  audio.playbackRate=speedRate()
+  audio.playbackRate=voice.speedApplied===true?1:speedRate()
   audio.preservesPitch=true
   audio.load()
   return {audio,url}
@@ -674,7 +674,7 @@ async function speakMessage(id,{full=false,auto=false}={}){
   const total=Math.max(1,Number(voice.total)||1)
   const segment=Math.max(0,Number(voice.segment)||0)
   const AudioCtx=window.AudioContext||window.webkitAudioContext
-  const wantGapless=total>1&&Boolean(AudioCtx)&&Math.abs(speedRate()-1)<0.02
+  const wantGapless=total>1&&Boolean(AudioCtx)&&(voice.speedApplied===true||Math.abs(speedRate()-1)<0.02)
   if(wantGapless){
     let ctx=null
     try{

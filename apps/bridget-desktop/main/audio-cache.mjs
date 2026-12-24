@@ -2,11 +2,64 @@
 // Permet une réécoute immédiate sans relancer le résumé ni la synthèse vocale.
 // Effacé par agent lors d'un changement de voix, sans aucune régénération.
 import { createHash, randomBytes } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const DEFAULT_MAX_BYTES=300*1024*1024
 const PRUNE_EVERY=20
+const FFMPEG_PATHS=['/opt/homebrew/bin/ffmpeg','/usr/local/bin/ffmpeg','/usr/bin/ffmpeg']
+
+function findFfmpeg(){
+  for(const candidate of FFMPEG_PATHS)if(existsSync(candidate))return candidate
+  return 'ffmpeg'
+}
+
+export function normalizeTempoRate(speed){
+  const raw=(Number(speed)||175)/175
+  const clamped=Math.max(0.7,Math.min(1.5,raw))
+  const rounded=Math.round(clamped*100)/100
+  return Math.abs(rounded-1)<0.02?1:rounded
+}
+
+export function applyWavTempo(buf,rate,{ffmpegBin}={}){
+  const tempo=Math.round(Math.max(0.7,Math.min(1.5,Number(rate)||1))*100)/100
+  if(Math.abs(tempo-1)<0.02)return Promise.resolve({buffer:buf,applied:true})
+  if(!parseWavPcm(buf))return Promise.resolve({buffer:buf,applied:false})
+  const bin=ffmpegBin||findFfmpeg()
+  return new Promise(resolve=>{
+    let settled=false
+    const done=res=>{if(!settled){settled=true;clearTimeout(timer);resolve(res)}}
+    let child
+    try{
+      child=spawn(bin,['-hide_banner','-loglevel','error','-f','wav','-i','pipe:0','-filter:a','atempo='+tempo.toFixed(2),'-f','wav','-acodec','pcm_s16le','pipe:1'],{
+        stdio:['pipe','pipe','ignore'],windowsHide:true
+      })
+    }catch{
+      return done({buffer:buf,applied:false})
+    }
+    const chunks=[]
+    let total=0
+    const timer=setTimeout(()=>{
+      try{child.kill('SIGTERM')}catch{ /* Déjà arrêté. */ }
+      done({buffer:buf,applied:false})
+    },6000)
+    child.stdout.on('data',part=>{
+      total+=part.length
+      if(total<=32*1024*1024)chunks.push(part)
+    })
+    child.on('error',()=>done({buffer:buf,applied:false}))
+    child.on('close',code=>{
+      if(code!==0||!chunks.length)return done({buffer:buf,applied:false})
+      const out=Buffer.concat(chunks)
+      if(!parseWavPcm(out))return done({buffer:buf,applied:false})
+      done({buffer:out,applied:true})
+    })
+    child.stdin.on('error',()=>{})
+    child.stdin.end(buf)
+  })
+}
 
 export function parseWavPcm(buf){
   if(!Buffer.isBuffer(buf)||buf.length<44)return null

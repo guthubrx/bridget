@@ -9,7 +9,7 @@ import { once } from 'node:events'
 import { Store } from '../main/store.mjs'
 import { Local } from '../main/local.mjs'
 import { SpokenBriefService, spokenWordCount } from '../main/spoken-brief.mjs'
-import { AudioCache, trimWavSilence, concatWavs, parseWavPcm } from '../main/audio-cache.mjs'
+import { AudioCache, trimWavSilence, concatWavs, parseWavPcm, applyWavTempo, normalizeTempoRate } from '../main/audio-cache.mjs'
 import { desktopService } from '../main/service.mjs'
 import { allowedRemote } from '../main/network.mjs'
 
@@ -552,6 +552,28 @@ test('rognage des silences WAV et fusion continue en réécoute depuis le cache'
   const replayParsed=parseWavPcm(Buffer.from(replay.audio,'base64'))
   const singleParsed=parseWavPcm(Buffer.from(s0.audio,'base64'))
   assert.equal(replayParsed.pcm.length,singleParsed.pcm.length*s0.total)
+})
+
+test('réglage de vitesse côté serveur (atempo sans changer la hauteur) et repli si ffmpeg absent',async()=>{
+  assert.equal(normalizeTempoRate(175),1)
+  assert.equal(normalizeTempoRate(150),0.86)
+  assert.equal(normalizeTempoRate(220),1.26)
+  const wav=makeToneWav({leadMs:20,toneMs:1000,trailMs:20})
+  const baseDur=parseWavPcm(wav).pcm.length/2/24000
+  // À 1,00× : aucun appel ffmpeg, buffer intact.
+  const same=await applyWavTempo(wav,1,{ffmpegBin:'/chemin/inexistant/ffmpeg'})
+  assert.equal(same.applied,true)
+  assert.equal(same.buffer,wav)
+  // Si ffmpeg absent à vitesse modifiée : repli propre (applied=false, son conservé).
+  const fallback=await applyWavTempo(wav,0.85,{ffmpegBin:'/chemin/inexistant/ffmpeg'})
+  assert.equal(fallback.applied,false)
+  assert.equal(fallback.buffer,wav)
+  // Avec le vrai ffmpeg installé sur Mac : ralentir à 0,85× allonge la durée d'environ 1 / 0,85 (~1,18×).
+  const slowed=await applyWavTempo(wav,0.85)
+  if(slowed.applied){
+    const slowedDur=parseWavPcm(slowed.buffer).pcm.length/2/24000
+    assert.ok(slowedDur>baseDur*1.10&&slowedDur<baseDur*1.26,'Durée attendue ~1,18× ('+(baseDur/0.85).toFixed(2)+'s), obtenu '+slowedDur.toFixed(2)+'s')
+  }
 })
 
 test('commandes distantes autorisées pour Web sans exposer settings',()=>{
