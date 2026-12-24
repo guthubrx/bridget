@@ -196,7 +196,7 @@ function playerControls(m){
     const modeTag=modeLabel?'<span class="audioMode">'+esc(modeLabel)+'</span>':''
     const next=player.total>1&&player.segment+1<player.total?button('nextSegment','SkipForward','','Passer au passage suivant.','small',m.id):''
     const fullBtn=briefActive&&player.mode==='brief'?button('listenFull','BookOpen','Tout lire','Lire la réponse complète à voix haute, sans résumé.','small',m.id):''
-    return '<div class="audioPlayer">'+button('play',player.audio.paused?'Play':'Pause','','Lire ou suspendre la lecture vocale.','small',m.id)+
+    return '<div class="audioPlayer">'+button('play',isPlayerPaused(player)?'Play':'Pause','','Lire ou suspendre la lecture vocale.','small',m.id)+
       '<input type="range" min="0" max="1000" value="0" aria-label="Position de lecture" data-tip="Se déplacer dans le passage en cours.">'+
       modeTag+part+'<time></time>'+next+button('stop','X','','Arrêter la lecture et libérer le son temporaire.','small')+'</div>'+fullBtn
   }
@@ -338,30 +338,55 @@ export function chunk(e){
 function speedRate(){
   return clamp((Number(s.prefs.speed)||175)/175,0.7,1.5)
 }
-function buildAudio(voice){
+function isPlayerPaused(p){
+  if(!p)return true
+  if(p.kind==='webaudio')return p.ended||p.paused||p.ctx.state!=='running'
+  return p.audio.paused
+}
+function decodeVoiceBytes(voice){
   // Une autre machine peut encore transmettre l'ancien Buffer sérialisé.
-  const bytes=typeof voice.audio==='string'?Uint8Array.from(atob(voice.audio),c=>c.charCodeAt(0)):
+  return typeof voice.audio==='string'?Uint8Array.from(atob(voice.audio),c=>c.charCodeAt(0)):
     new Uint8Array(voice.audio?.data??voice.audio)
+}
+function buildHtmlAudio(voice){
+  const bytes=decodeVoiceBytes(voice)
   const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))
   const audio=new Audio(url)
+  audio.preload='auto'
   audio.playbackRate=speedRate()
   audio.preservesPitch=true
+  audio.load()
   return {audio,url}
 }
-function prefetchSegment(current,index){
+function updatePlayerChrome(current){
+  const rail=$('.audioPlayer')
+  if(!rail||player!==current)return
+  const part=$('.audioPart',rail)
+  if(part)part.textContent=(current.segment+1)+'/'+current.total
+  const nextBtn=$('[data-act="nextSegment"]',rail)
+  if(nextBtn)nextBtn.hidden=current.segment+1>=current.total
+}
+function prefetchAhead(current,fromIndex){
+  if(!current||player!==current)return
+  for(let i=fromIndex;i<Math.min(current.total,fromIndex+2);i++){
+    if(current.kind==='webaudio')prefetchGapless(current,i)
+    else prefetchHtmlSegment(current,i)
+  }
+}
+function prefetchHtmlSegment(current,index){
   if(!current||player!==current||index>=current.total||current.cache.has(index))return
   const promise=api.speak({id:current.id,segment:index,source:current.source}).then(voice=>{
     if(player!==current)return null
-    return buildAudio(voice)
+    return buildHtmlAudio(voice)
   })
   promise.catch(()=>{})
   current.cache.set(index,promise)
 }
-async function advanceSegment(current){
+async function advanceHtmlSegment(current){
   if(!current||player!==current||current.advancing||current.segment+1>=current.total)return
   current.advancing=true
   const nextIndex=current.segment+1
-  if(!current.cache.has(nextIndex))prefetchSegment(current,nextIndex)
+  if(!current.cache.has(nextIndex))prefetchHtmlSegment(current,nextIndex)
   const pending=current.cache.get(nextIndex)
   current.cache.delete(nextIndex)
   try{
@@ -380,8 +405,9 @@ async function advanceSegment(current){
     current.segment=nextIndex
     current.advancing=false
     if(s.f?.id!==current.thread){stopVoice();return}
-    renderConversation()
-    prefetchSegment(current,nextIndex+1)
+    updatePlayerChrome(current)
+    wirePlayer()
+    prefetchAhead(current,nextIndex+1)
     await playVoice(current)
   }catch(error){
     if(player===current){
@@ -391,15 +417,132 @@ async function advanceSegment(current){
     }
   }
 }
+function prefetchGapless(current,index){
+  if(!current||player!==current||index>=current.total||current.buffers.has(index)||current.loading.has(index))return
+  const promise=api.speak({id:current.id,segment:index,source:current.source}).then(async voice=>{
+    if(player!==current)return null
+    const bytes=decodeVoiceBytes(voice)
+    const buf=await current.ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
+    if(player!==current)return null
+    current.buffers.set(index,buf)
+    return buf
+  }).finally(()=>{
+    current.loading.delete(index)
+  })
+  current.loading.set(index,promise)
+  promise.then(()=>{
+    if(player===current&&!current.ended)scheduleGapless(current)
+  }).catch(error=>{
+    if(player===current&&index===current.nextToSchedule){
+      stopVoice()
+      renderConversation()
+      toast(error?.message||'La suite de la lecture audio a été interrompue.',true)
+    }
+  })
+}
+function stopGaplessSources(current){
+  for(const item of current.scheduled.values()){
+    try{item.source.onended=null;item.source.stop();item.source.disconnect()}catch{ /* Déjà arrêté. */ }
+  }
+  current.scheduled.clear()
+}
+function scheduleGapless(current){
+  if(!current||player!==current||current.kind!=='webaudio'||current.ended)return
+  while(current.nextToSchedule<current.total){
+    const idx=current.nextToSchedule
+    const buf=current.buffers.get(idx)
+    if(!buf){
+      prefetchAhead(current,idx)
+      return
+    }
+    const startAt=Math.max(current.ctx.currentTime+0.004,current.cursorTime)
+    const src=current.ctx.createBufferSource()
+    src.buffer=buf
+    src.connect(current.ctx.destination)
+    const offset=idx===current.seekSegment?clamp(current.seekOffset,0,Math.max(0,buf.duration-0.01)):0
+    if(idx===current.seekSegment){current.seekSegment=-1;current.seekOffset=0}
+    const playDuration=Math.max(0,buf.duration-offset)
+    src.start(startAt,offset)
+    current.scheduled.set(idx,{source:src,startAt,offset,duration:buf.duration,endAt:startAt+playDuration})
+    current.cursorTime=startAt+playDuration
+    current.nextToSchedule++
+    src.onended=()=>{
+      if(player!==current||current.scheduled.get(idx)?.source!==src)return
+      if(idx===current.total-1){
+        current.ended=true
+        current.paused=true
+        updateGaplessRail(current)
+      }else{
+        prefetchAhead(current,idx+1)
+        scheduleGapless(current)
+      }
+    }
+    prefetchAhead(current,current.nextToSchedule)
+  }
+}
+function restartGaplessFrom(current,index,offsetSec=0){
+  if(!current||player!==current||current.kind!=='webaudio')return
+  stopGaplessSources(current)
+  current.ended=false
+  current.paused=false
+  current.segment=clamp(index,0,current.total-1)
+  current.nextToSchedule=current.segment
+  current.seekSegment=current.segment
+  current.seekOffset=Math.max(0,offsetSec)
+  current.cursorTime=current.ctx.currentTime+0.008
+  updatePlayerChrome(current)
+  if(current.ctx.state==='suspended')current.ctx.resume().catch(()=>{})
+  prefetchAhead(current,current.segment)
+  scheduleGapless(current)
+  updateGaplessRail(current)
+}
+function updateGaplessRail(current){
+  const rail=$('.audioPlayer')
+  if(!rail||player!==current||current.kind!=='webaudio')return
+  const now=current.ctx.currentTime
+  let activeIdx=current.segment
+  let activeItem=current.scheduled.get(activeIdx)
+  for(const [idx,item] of current.scheduled.entries()){
+    if(now>=item.startAt-0.01&&now<=item.endAt+0.05){activeIdx=idx;activeItem=item;break}
+    if(now>item.endAt&&idx>=activeIdx){activeIdx=idx;activeItem=item}
+  }
+  if(activeIdx!==current.segment){
+    current.segment=activeIdx
+    updatePlayerChrome(current)
+  }
+  const dur=activeItem?.duration||current.buffers.get(activeIdx)?.duration||0
+  const elapsed=current.ended?dur:activeItem?clamp(activeItem.offset+Math.max(0,now-activeItem.startAt),0,dur):0
+  const remaining=Math.max(0,Math.round(dur-elapsed))
+  $('time',rail).textContent=Math.floor(remaining/60)+':'+String(remaining%60).padStart(2,'0')
+  const slider=$('input',rail)
+  if(document.activeElement!==slider)slider.value=dur?clamp(elapsed/dur*1000,0,1000):0
+  const b=$('button',rail)
+  const paused=isPlayerPaused(current)
+  const sym=paused?'Play':'Pause'
+  if(b.dataset.state!==sym){
+    b.dataset.state=sym
+    b.innerHTML=icon(sym,14)
+    b.setAttribute('aria-label',paused?'Reprendre la lecture':'Mettre en pause')
+  }
+}
 function wirePlayer(){
   const rail=$('.audioPlayer')
   if(!rail||!player)return
   const current=player
-  const {audio}=current
   const slider=$('input',rail)
+  if(current.kind==='webaudio'){
+    slider.oninput=()=>{
+      const buf=current.buffers.get(current.segment)
+      if(buf?.duration)restartGaplessFrom(current,current.segment,buf.duration*Number(slider.value)/1000)
+    }
+    if(!current.timer)current.timer=setInterval(()=>{if(player===current)updateGaplessRail(current)},120)
+    updateGaplessRail(current)
+    return
+  }
+  const {audio}=current
   slider.oninput=()=>{if(audio.duration)audio.currentTime=audio.duration*Number(slider.value)/1000}
   const tick=()=>{
-    if(!rail.isConnected)return
+    if(!rail.isConnected||player!==current||current.audio!==audio)return
     const elapsed=audio.currentTime||0
     const n=Math.max(0,Math.round((audio.duration||0)-elapsed))
     $('time',rail).textContent=Math.floor(n/60)+':'+String(n%60).padStart(2,'0')
@@ -415,13 +558,35 @@ function wirePlayer(){
   audio.ontimeupdate=audio.onloadedmetadata=audio.onpause=audio.onplay=tick
   audio.onended=()=>{
     tick()
-    if(player===current&&current.segment+1<current.total)advanceSegment(current)
+    if(player===current&&current.segment+1<current.total)advanceHtmlSegment(current)
   }
   tick()
 }
 // play() peut rester en attente pendant que la personne suspend déjà le son.
 // Seul le démarrage encore demandé peut annoncer un échec au fil.
 async function playVoice(current,{auto=false}={}){
+  if(current.kind==='webaudio'){
+    const attempt=Symbol()
+    current.attempt=attempt
+    try{
+      if(current.ctx.state==='suspended')await current.ctx.resume()
+      if(player!==current||current.attempt!==attempt)return
+      current.paused=false
+      if(current.ended){
+        restartGaplessFrom(current,0,0)
+      }else{
+        scheduleGapless(current)
+        updateGaplessRail(current)
+      }
+    }catch(cause){
+      if(player!==current||current.attempt!==attempt)return
+      stopVoice()
+      renderConversation()
+      if(auto&&cause?.name==='NotAllowedError')throw Error('Lecture automatique bloquée sans autorisation du navigateur.',{cause})
+      throw Error('Le Mac ne peut pas lire ce son. Vérifiez la sortie audio ou choisissez une autre voix. Le texte reste disponible.',{cause})
+    }
+    return
+  }
   const attempt=Symbol()
   current.attempt=attempt
   try{await current.audio.play()}
@@ -435,6 +600,15 @@ async function playVoice(current,{auto=false}={}){
 }
 function toggleVoice(){
   if(!player)return
+  if(player.kind==='webaudio'){
+    if(player.ended){restartGaplessFrom(player,0,0);return}
+    if(player.paused||player.ctx.state!=='running')return playVoice(player)
+    player.attempt=null
+    player.paused=true
+    player.ctx.suspend().then(()=>updateGaplessRail(player)).catch(()=>{})
+    updateGaplessRail(player)
+    return
+  }
   if(player.audio.paused)return playVoice(player)
   player.attempt=null
   player.audio.pause()
@@ -445,6 +619,14 @@ export function stopVoice(){
   const current=player
   player=null
   current.attempt=null
+  if(current.kind==='webaudio'){
+    if(current.timer)clearInterval(current.timer)
+    stopGaplessSources(current)
+    current.buffers.clear()
+    current.loading.clear()
+    current.ctx.close().catch(()=>{})
+    return
+  }
   current.audio.onended=current.audio.ontimeupdate=current.audio.onloadedmetadata=current.audio.onpause=current.audio.onplay=null
   current.audio.pause()
   current.audio.removeAttribute('src')
@@ -489,12 +671,36 @@ async function speakMessage(id,{full=false,auto=false}={}){
     audioNotices.set(m.id,notice)
     toast(notice)
   }
-  const {audio,url}=buildAudio(voice)
   const total=Math.max(1,Number(voice.total)||1)
   const segment=Math.max(0,Number(voice.segment)||0)
-  player={id:m.id,thread:m.thread,source:actualSource,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
+  const AudioCtx=window.AudioContext||window.webkitAudioContext
+  const wantGapless=total>1&&Boolean(AudioCtx)&&Math.abs(speedRate()-1)<0.02
+  if(wantGapless){
+    let ctx=null
+    try{
+      ctx=new AudioCtx()
+      const bytes=decodeVoiceBytes(voice)
+      const firstBuf=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
+      if(s.f?.id!==m.thread){ctx.close().catch(()=>{});return}
+      const current={
+        kind:'webaudio',id:m.id,thread:m.thread,source:actualSource,mode,briefLevel:voice.briefLevel||'',
+        segment,total,ctx,buffers:new Map([[segment,firstBuf]]),loading:new Map(),scheduled:new Map(),
+        nextToSchedule:segment,cursorTime:ctx.currentTime+0.01,seekSegment:-1,seekOffset:0,
+        paused:false,ended:false,timer:null,attempt:null
+      }
+      player=current
+      renderConversation()
+      prefetchAhead(current,segment+1)
+      if(player===current)await playVoice(current,{auto})
+      return
+    }catch{
+      ctx?.close().catch(()=>{})
+    }
+  }
+  const {audio,url}=buildHtmlAudio(voice)
+  player={kind:'html',id:m.id,thread:m.thread,source:actualSource,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
   renderConversation()
-  if(segment+1<total)prefetchSegment(player,segment+1)
+  if(segment+1<total)prefetchAhead(player,segment+1)
   if(player?.audio===audio)await playVoice(player,{auto})
 }
 async function withWriter(id,b,listen,{full=false}={}){
@@ -557,7 +763,11 @@ export function startConversation(){
     listen:(id,b)=>withWriter(id,b,true),
     listenFull:(id,b)=>withWriter(id,b,true,{full:true}),
     play:toggleVoice,
-    nextSegment(){if(player)advanceSegment(player)},
+    nextSegment(){
+      if(!player||player.segment+1>=player.total)return
+      if(player.kind==='webaudio')restartGaplessFrom(player,player.segment+1,0)
+      else advanceHtmlSegment(player)
+    },
     stop(){stopVoice();renderConversation()},
     receipt:key=>go('panel',{type:'receipts',id:key,label:'Reçu'}),
     async job(key){

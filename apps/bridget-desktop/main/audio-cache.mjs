@@ -8,6 +8,103 @@ import { join } from 'node:path'
 const DEFAULT_MAX_BYTES=300*1024*1024
 const PRUNE_EVERY=20
 
+export function parseWavPcm(buf){
+  if(!Buffer.isBuffer(buf)||buf.length<44)return null
+  if(buf.toString('ascii',0,4)!=='RIFF'||buf.toString('ascii',8,12)!=='WAVE')return null
+  let fmt=null,dataOffset=-1,dataSize=0
+  for(let off=12;off+8<=buf.length;){
+    const id=buf.toString('ascii',off,off+4)
+    const size=buf.readUInt32LE(off+4)
+    const body=off+8
+    if(body+size>buf.length)break
+    if(id==='fmt '&&size>=16){
+      const audioFormat=buf.readUInt16LE(body)
+      const channels=buf.readUInt16LE(body+2)
+      const sampleRate=buf.readUInt32LE(body+4)
+      const bitsPerSample=buf.readUInt16LE(body+14)
+      if(audioFormat===1&&bitsPerSample===16&&channels>=1&&sampleRate>=8000){
+        fmt={channels,sampleRate,bitsPerSample}
+      }
+    }else if(id==='data'){
+      dataOffset=body
+      dataSize=size
+      break
+    }
+    off=body+size+(size&1)
+  }
+  if(!fmt||dataOffset<0||dataSize<fmt.channels*2)return null
+  return {...fmt,pcm:buf.subarray(dataOffset,dataOffset+dataSize)}
+}
+
+function buildWavPcm({channels,sampleRate,bitsPerSample},pcm){
+  const header=Buffer.alloc(44)
+  header.write('RIFF',0)
+  header.writeUInt32LE(36+pcm.length,4)
+  header.write('WAVEfmt ',8)
+  header.writeUInt32LE(16,16)
+  header.writeUInt16LE(1,20)
+  header.writeUInt16LE(channels,22)
+  header.writeUInt32LE(sampleRate,24)
+  header.writeUInt32LE(sampleRate*channels*(bitsPerSample/8),28)
+  header.writeUInt16LE(channels*(bitsPerSample/8),32)
+  header.writeUInt16LE(bitsPerSample,34)
+  header.write('data',36)
+  header.writeUInt32LE(pcm.length,40)
+  return Buffer.concat([header,pcm])
+}
+
+export function trimWavSilence(buf,{threshold=180,leadPadMs=15,trailPadMs=55,fadeMs=4}={}){
+  const parsed=parseWavPcm(buf)
+  if(!parsed)return buf
+  const {channels,sampleRate,pcm}=parsed
+  const frameBytes=channels*2
+  const totalFrames=Math.floor(pcm.length/frameBytes)
+  if(totalFrames<Math.floor(sampleRate*0.08))return buf
+  const framePeak=frame=>{
+    let peak=0
+    const base=frame*frameBytes
+    for(let ch=0;ch<channels;ch++){
+      const v=Math.abs(pcm.readInt16LE(base+ch*2))
+      if(v>peak)peak=v
+    }
+    return peak
+  }
+  let first=0
+  while(first<totalFrames&&framePeak(first)<threshold)first++
+  if(first>=totalFrames)return buf
+  let last=totalFrames-1
+  while(last>first&&framePeak(last)<threshold)last--
+  const leadFrames=Math.round(sampleRate*leadPadMs/1000)
+  const trailFrames=Math.round(sampleRate*trailPadMs/1000)
+  const start=Math.max(0,first-leadFrames)
+  const end=Math.min(totalFrames,last+1+trailFrames)
+  if(start===0&&end===totalFrames)return buf
+  const outPcm=Buffer.from(pcm.subarray(start*frameBytes,end*frameBytes))
+  const outFrames=end-start
+  const fadeFrames=Math.min(Math.round(sampleRate*fadeMs/1000),Math.floor(outFrames/4))
+  if(fadeFrames>1){
+    for(let i=0;i<fadeFrames;i++){
+      const gain=i/fadeFrames
+      for(let ch=0;ch<channels;ch++){
+        const headOff=i*frameBytes+ch*2
+        outPcm.writeInt16LE(Math.round(outPcm.readInt16LE(headOff)*gain),headOff)
+        const tailOff=(outFrames-1-i)*frameBytes+ch*2
+        outPcm.writeInt16LE(Math.round(outPcm.readInt16LE(tailOff)*gain),tailOff)
+      }
+    }
+  }
+  return buildWavPcm(parsed,outPcm)
+}
+
+export function concatWavs(buffers){
+  if(!Array.isArray(buffers)||buffers.length===0)return null
+  const parsed=buffers.map(parseWavPcm)
+  if(parsed.some(p=>!p))return null
+  const first=parsed[0]
+  if(parsed.some(p=>p.sampleRate!==first.sampleRate||p.channels!==first.channels||p.bitsPerSample!==first.bitsPerSample))return null
+  return buildWavPcm(first,Buffer.concat(parsed.map(p=>p.pcm)))
+}
+
 function safeScope(agentId){
   const clean=String(agentId||'').trim()
   return /^[a-zA-Z0-9_-]{1,80}$/.test(clean)?clean:'_default'

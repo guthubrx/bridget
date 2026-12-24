@@ -5,7 +5,7 @@ import { run } from './system.mjs'
 import { requireThat } from './store.mjs'
 import { spokenFrench } from './spoken-french.mjs'
 import { SpokenBriefService } from './spoken-brief.mjs'
-import { AudioCache } from './audio-cache.mjs'
+import { AudioCache, trimWavSilence, concatWavs } from './audio-cache.mjs'
 
 const api='http://127.0.0.1:11434/api/'
 const ttsApi=()=>process.env.BRIDGET_TTS_URL||'http://127.0.0.1:9472'
@@ -65,11 +65,11 @@ export function speechSegments(raw,lang='fr'){
   for(const p of paragraphs){
     for(const s of p.split(/(?<=[.!?…])\s+/)){
       const trimmed=s.trim()
-      if(trimmed)sentences.push(...splitLong(trimmed,160))
+      if(trimmed)sentences.push(...splitLong(trimmed,300))
     }
   }
   if(!sentences.length)return [clean]
-  // Premier passage court (~90 car.) pour démarrer sous 0,6 s, suivants <= 160 car. (< 50 jetons Kyutai).
+  // Premier passage court (~90 car.) pour démarrer sous 0,8 s ; suivants longs (<= 300 car.) pour éviter les coupures.
   if(sentences[0].length>95){
     const firstParts=splitLong(sentences[0],90)
     sentences.splice(0,1,...firstParts)
@@ -77,7 +77,7 @@ export function speechSegments(raw,lang='fr'){
   const segments=[]
   let current=''
   for(const s of sentences){
-    const limit=segments.length===0?90:155
+    const limit=segments.length===0?90:300
     if(!current){
       current=s
     }else if(current.length+1+s.length<=limit){
@@ -294,8 +294,9 @@ export class Local {
       if(res.status===403||res.status===400)throw Object.assign(Error(detail||'Voix Kyutai indisponible.'),{fatal:true})
       throw Error(detail||'Le service vocal Kyutai a refusé la synthèse.')
     }
-    const bytes=Buffer.from(await res.arrayBuffer())
-    requireThat(bytes.length>44,'Son vide reçu du service vocal Kyutai.')
+    const rawBytes=Buffer.from(await res.arrayBuffer())
+    requireThat(rawBytes.length>44,'Son vide reçu du service vocal Kyutai.')
+    const bytes=trimWavSilence(rawBytes)
     const usedVoice=res.headers.get('x-tts-voice')||voice||'kyutai:estelle'
     const durationMs=Number(res.headers.get('x-tts-duration-ms'))||0
     return {audio:bytes.toString('base64'),voice:usedVoice,engine:'kyutai',durationMs}
@@ -310,7 +311,8 @@ export class Local {
       await run('/usr/bin/say',['-v',voice,'-r',String(Math.min(260,Math.max(100,Number(speed)||175))),'-o',aiff,'-f','-'],
         {input:text.replaceAll('[[','(').replaceAll(']]',')'),timeout:30000})
       await run('/usr/bin/afconvert',['-f','WAVE','-d','LEI16',aiff,wave])
-      return {audio:await readFile(wave,'base64'),voice,engine:'macos',durationMs:0}
+      const trimmed=trimWavSilence(await readFile(wave))
+      return {audio:trimmed.toString('base64'),voice,engine:'macos',durationMs:0}
     }catch(error){
       throw Error('Le Mac n’a pas pu préparer le son. Vérifiez la voix dans Réponses et écoute. Le texte reste disponible.',{cause:error})
     }finally{await rm(dir,{recursive:true,force:true})}
@@ -377,6 +379,18 @@ export class Local {
       msg:m.id,voice:expectedVoice,engine:expectedEngine,speed:speedKey,seg:index,total:segments.length,text:chunk
     }):null
     if(this.audioCache&&expectedKey){
+      // En réécoute : si tous les passages sont en cache, fusionner en un seul flux WAV continu sans coupure.
+      if(index===0&&segments.length>1&&segments.length<=25){
+        const allBase64=await Promise.all(segments.map((segText,segIdx)=>this.audioCache.read(ownerId,AudioCache.key({
+          msg:m.id,voice:expectedVoice,engine:expectedEngine,speed:speedKey,seg:segIdx,total:segments.length,text:segText
+        }))))
+        if(allBase64.every(Boolean)){
+          const merged=concatWavs(allBase64.map(b=>Buffer.from(b,'base64')))
+          if(merged){
+            return {audio:merged.toString('base64'),voice:expectedVoice,engine:expectedEngine,durationMs:0,audioCached:true,...meta,segment:0,total:1}
+          }
+        }
+      }
       const cachedAudio=await this.audioCache.read(ownerId,expectedKey)
       if(cachedAudio){
         return {audio:cachedAudio,voice:expectedVoice,engine:expectedEngine,durationMs:0,audioCached:true,...meta}

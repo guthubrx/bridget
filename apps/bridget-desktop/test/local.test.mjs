@@ -30,11 +30,11 @@ test('speechText nettoie le code, les liens bruts et les chemins longs',()=>{
 
 test('speechSegments découpe une longue réponse avec un premier passage court',()=>{
   const long='Première phrase claire sur le déploiement complet des trois postes et du service vocal local. '+
-    'Deuxième paragraphe plus long qui détaille les six machines, le contrôle de version et la vérification finale. '.repeat(4)
+    'Deuxième paragraphe plus long qui détaille les six machines, le contrôle de version et la vérification finale. '.repeat(6)
   const segments=speechSegments(long)
-  assert.ok(segments.length>=4)
+  assert.ok(segments.length>=3)
   assert.ok(segments[0].length<=95)
-  assert.ok(segments.every(s=>s.length<=170))
+  assert.ok(segments.every(s=>s.length<=320))
 })
 
 test('voicePrefs reste autorisé à distance sans ouvrir settings',()=>{

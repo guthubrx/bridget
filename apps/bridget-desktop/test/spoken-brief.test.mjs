@@ -9,7 +9,7 @@ import { once } from 'node:events'
 import { Store } from '../main/store.mjs'
 import { Local } from '../main/local.mjs'
 import { SpokenBriefService, spokenWordCount } from '../main/spoken-brief.mjs'
-import { AudioCache } from '../main/audio-cache.mjs'
+import { AudioCache, trimWavSilence, concatWavs, parseWavPcm } from '../main/audio-cache.mjs'
 import { desktopService } from '../main/service.mjs'
 import { allowedRemote } from '../main/network.mjs'
 
@@ -467,6 +467,91 @@ test('cache audio : réécoute sans résumé ni synthèse, effacé sans régén�
   await tiny.prune()
   const remaining=readdirSync(join(dir,'lru','a')).filter(f=>f.endsWith('.wav'))
   assert.ok(remaining.length<3,'Le ménage LRU doit ramener sous le plafond')
+})
+
+function makeToneWav({sampleRate=24000,leadMs=300,toneMs=400,trailMs=350,amplitude=6000}={}){
+  const lead=Math.round(sampleRate*leadMs/1000)
+  const tone=Math.round(sampleRate*toneMs/1000)
+  const trail=Math.round(sampleRate*trailMs/1000)
+  const total=lead+tone+trail
+  const pcm=Buffer.alloc(total*2)
+  for(let i=0;i<tone;i++){
+    const v=Math.round(Math.sin(2*Math.PI*440*i/sampleRate)*amplitude)
+    pcm.writeInt16LE(v,(lead+i)*2)
+  }
+  const hdr=Buffer.alloc(44)
+  hdr.write('RIFF',0); hdr.writeUInt32LE(36+pcm.length,4); hdr.write('WAVEfmt ',8)
+  hdr.writeUInt32LE(16,16); hdr.writeUInt16LE(1,20); hdr.writeUInt16LE(1,22)
+  hdr.writeUInt32LE(sampleRate,24); hdr.writeUInt32LE(sampleRate*2,28); hdr.writeUInt16LE(2,32); hdr.writeUInt16LE(16,34)
+  hdr.write('data',36); hdr.writeUInt32LE(pcm.length,40)
+  return Buffer.concat([hdr,pcm])
+}
+
+test('rognage des silences WAV et fusion continue en réécoute depuis le cache',async t=>{
+  // 1. trimWavSilence supprime les silences de tête et de queue sans perdre le signal.
+  const raw=makeToneWav({leadMs:300,toneMs:400,trailMs:350})
+  const trimmed=trimWavSilence(raw)
+  const parsed=parseWavPcm(trimmed)
+  assert.ok(parsed)
+  const ms=Math.round(parsed.pcm.length/2/parsed.sampleRate*1000)
+  assert.ok(ms>=440&&ms<=500,'Durée rognée attendue ~470 ms (400 + 15 + 55), obtenu '+ms)
+
+  // 2. concatWavs fusionne plusieurs WAV en un seul flux continu.
+  const merged=concatWavs([trimmed,trimmed,trimmed])
+  const parsedMerged=parseWavPcm(merged)
+  assert.equal(parsedMerged.pcm.length,parsed.pcm.length*3)
+
+  // 3. En réécoute quand tous les segments sont en cache : le serveur renvoie un seul WAV continu (total=1).
+  const dir=mkdtempSync(join(tmpdir(),'bridget-merge-replay-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const realWav=makeToneWav({leadMs:100,toneMs:300,trailMs:200})
+  let synthCount=0
+  const server=createServer((req,res)=>{
+    if(req.url==='/synthesize'){
+      req.resume()
+      req.on('end',()=>{
+        synthCount++
+        res.writeHead(200,{'Content-Type':'audio/wav','X-TTS-Voice':'kyutai:custom:sophie','X-TTS-Duration-Ms':'300'})
+        res.end(realWav)
+      })
+      return
+    }
+    res.writeHead(404); res.end()
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>server.close())
+  const prevUrl=process.env.BRIDGET_TTS_URL
+  process.env.BRIDGET_TTS_URL='http://127.0.0.1:'+server.address().port
+  t.after(()=>{if(prevUrl===undefined)delete process.env.BRIDGET_TTS_URL;else process.env.BRIDGET_TTS_URL=prevUrl})
+
+  const svc=desktopService({dir,binary:'/bin/true',emit:()=>{},pick:async()=>[],confirm:async()=>false})
+  t.after(()=>svc.close())
+  const s=svc.store
+  const p=s.project('/tmp/projet-replay')
+  const a=s.agent(p.id,{name:'Agent Replay',kind:'local'})
+  const f=s.newThread(a.id)
+  const msg=addAssistantMessage(s,f,a,makeLongText(110))
+  await svc.commands.voicePrefs({voice:'kyutai:custom:sophie',briefLevel:'complet'})
+
+  // Première lecture : plusieurs segments synthétisés un par un.
+  const s0=await svc.commands.speak({id:msg,segment:0,source:'body'})
+  assert.ok(s0.total>=2,'Doit avoir au moins 2 segments à la première lecture')
+  assert.equal(s0.audioCached,false)
+  for(let i=1;i<s0.total;i++){
+    await svc.commands.speak({id:msg,segment:i,source:'body'})
+  }
+  const synthAfterFirst=synthCount
+  assert.equal(synthAfterFirst,s0.total)
+
+  // Réécoute : tous les segments sont en cache -> 1 seul WAV fusionné (total=1), 0 synthèse !
+  const replay=await svc.commands.speak({id:msg,segment:0,source:'body'})
+  assert.equal(replay.total,1,'La réécoute en cache doit renvoyer un seul flux continu')
+  assert.equal(replay.audioCached,true)
+  assert.equal(synthCount,synthAfterFirst,'Zéro appel synthèse en réécoute')
+  const replayParsed=parseWavPcm(Buffer.from(replay.audio,'base64'))
+  const singleParsed=parseWavPcm(Buffer.from(s0.audio,'base64'))
+  assert.equal(replayParsed.pcm.length,singleParsed.pcm.length*s0.total)
 })
 
 test('commandes distantes autorisées pour Web sans exposer settings',()=>{
