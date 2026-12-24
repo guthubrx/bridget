@@ -277,13 +277,16 @@ def report_incident(
         # encore valide) sur un build anterieur, le deploiement d'un nouveau build sans
         # lien (ex. pression disque toujours en attente d'arbitrage humain) ne doit pas
         # ouvrir un second incident ni reveiller a nouveau le mainteneur.
+        # Un seuil disque attend souvent un arbitrage pendant des jours : son suivi reste
+        # valable une semaine, même après la fin du bail de deux heures.
+        disk_followup_since = ts - 7 * 24 * 3600 if sig.startswith("disk:") else ts + 1
         if row is None:
             active_prior = con.execute(
                 "SELECT * FROM incidents "
                 "WHERE signature = ? AND build_id != ? AND status = 'in_progress' "
-                "AND (lease_expires_at IS NULL OR lease_expires_at > ?) "
+                "AND (lease_expires_at IS NULL OR lease_expires_at > ? OR created_at >= ?) "
                 "ORDER BY updated_at DESC LIMIT 1",
-                (sig, bid, ts),
+                (sig, bid, ts, disk_followup_since),
             ).fetchone()
             if active_prior is not None:
                 prior_id = str(active_prior["incident_id"])
