@@ -3186,6 +3186,19 @@ fn cmd_advisor(args: &[String]) {
             (Some(agent), scope)
         }
     };
+    match crate::communication::client::daemon_supports(&socket_path(), "advisor_v1") {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!(
+                "bridget advisor : le service actif ne connaît pas encore ce rôle. Mettez-le à jour. Aucun changement."
+            );
+            crate::cli_table::exit(1);
+        }
+        Err(error) => {
+            eprintln!("bridget advisor : service injoignable, aucun changement : {error}");
+            crate::cli_table::exit(1);
+        }
+    }
     let request = WrapperToDaemon::NativeDelegation {
         request: bridget_transport::protocol::NativeDelegationRequest::Advisor { agent_id, scope },
     };

@@ -94,10 +94,15 @@ pub(crate) fn routing_catalogue_observed(
 /// Sonde sans identité auxiliaire : budget client commun, avant toute trame151.
 /// Le premier octet du relais SSH observé arrive parfois après3secondes.
 pub(crate) fn daemon_supports_wait(socket: &Path) -> Result<bool, ClientError> {
+    daemon_supports(socket, "wait_v1")
+}
+
+/// Le service annonce ses fonctions : un ancien ignorerait la trame sans répondre.
+pub(crate) fn daemon_supports(socket: &Path, name: &str) -> Result<bool, ClientError> {
     let mut connection = DaemonConnection::connect_until(socket, Instant::now() + DAEMON_BUDGET)?;
     match connection.exchange(&WrapperToDaemon::DaemonIdentityRequest)? {
         DaemonToWrapper::DaemonIdentityReport { features, .. } => {
-            Ok(features.iter().any(|feature| feature == "wait_v1"))
+            Ok(features.iter().any(|feature| feature == name))
         }
         other => unexpected_response(other),
     }

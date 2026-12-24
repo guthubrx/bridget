@@ -165,9 +165,12 @@ pub(crate) fn authorize(facts: &GuidanceFacts) -> Result<(), GuidanceRefusal> {
         GuidanceAction::QueueCancel | GuidanceAction::QueueReorder
     ) {
         return if facts.actor_is_parent
-            || advisor
             || (facts.action == GuidanceAction::QueueCancel && facts.actor_is_author)
         {
+            Ok(())
+        } else if advisor && facts.paused {
+            Err(GuidanceRefusal::ReferentPaused)
+        } else if advisor {
             Ok(())
         } else {
             Err(IntentNotPermitted {

@@ -32348,6 +32348,21 @@ fn seul_l_utilisateur_nomme_un_conseiller_et_le_role_reste_dans_sa_portee() {
         !may(GuidanceAction::Steer, true),
         "son sous-agent n'hérite pas"
     );
+    // Le rôle reste dans le projet de la nomination, même si les deux agents le
+    // quittent ensemble ; une connexion contradictoire n'y donne plus droit.
+    for (project, conflicting) in [("/projet-b", false), ("/projet-a", true)] {
+        let mut st = shared.lock().unwrap();
+        for conn in ["conn-conseil", "child-conn"] {
+            projet_conseil(&mut st, conn, project);
+            st.communication_projects.get_mut(conn).unwrap().2 = conflicting;
+        }
+        drop(st);
+        assert!(
+            !may(GuidanceAction::Steer, false),
+            "{project} {conflicting}"
+        );
+    }
+    projet_conseil(&mut shared.lock().unwrap(), "child-conn", "/projet-a");
     // Autre projet, puis projet inconnu : hors de portée.
     projet_conseil(&mut shared.lock().unwrap(), "conn-conseil", "/projet-b");
     assert!(!may(GuidanceAction::Steer, false));
@@ -32372,7 +32387,7 @@ fn seul_l_utilisateur_nomme_un_conseiller_et_le_role_reste_dans_sa_portee() {
 
 #[test]
 fn un_conseiller_arrete_une_mission_de_sa_portee_sans_en_devenir_le_parent() {
-    use bridget_transport::protocol::AdvisorScope;
+    use crate::advisors::Role;
     let (shared, config, task, _parent, _child) = mission_152(false);
     let mut st = shared.lock().unwrap();
     brancher_conseiller(&mut st, "/projet-a");
@@ -32390,7 +32405,11 @@ fn un_conseiller_arrete_une_mission_de_sa_portee_sans_en_devenir_le_parent() {
     let role = |st: &DaemonState, scope| {
         crate::advisors::set(st.store.connection(), CONSEILLER, scope, unix_timestamp()).unwrap()
     };
-    role(&st, Some(AdvisorScope::Project));
+    let project = Role::Project(bridget_transport::protocol::CommunicationProject {
+        host: "essai".into(),
+        root: "/projet-a".into(),
+    });
+    role(&st, Some(&project));
     projet_conseil(&mut st, "conn-conseil", "/projet-b");
     assert_eq!(
         cancel(&mut st, &task.task_id).unwrap_err(),
@@ -32399,8 +32418,17 @@ fn un_conseiller_arrete_une_mission_de_sa_portee_sans_en_devenir_le_parent() {
     projet_conseil(&mut st, "conn-conseil", "/projet-a");
     // Il désigne l'agent, sans connaître l'identifiant de sa mission.
     let view = cancel(&mut st, &task.child).unwrap();
-    assert_eq!(view["task_id"], task.task_id);
-    let saved = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    // Aucun dossier, résultat ni question de la mission d'autrui.
+    assert_eq!(
+        view,
+        json!({"version":1,"task_id":task.task_id,"child_agent_id":task.child,"status":"cancelling"})
+    );
+    assert_eq!(
+        cancel(&mut st, &task.child).unwrap(),
+        view,
+        "arrêt rejouable"
+    );
+    let mut saved = st.delegation_store.get(&task.task_id).unwrap().unwrap();
     assert_eq!(saved.state, "cancelling");
     assert_eq!(saved.owner, task.owner);
     assert_eq!(saved.owner_instance, task.owner_instance);
@@ -32414,6 +32442,67 @@ fn un_conseiller_arrete_une_mission_de_sa_portee_sans_en_devenir_le_parent() {
         )
         .unwrap();
     assert_eq!(trace, (CONSEILLER.to_string(), task.task_id.clone()));
+    // Une mission relancée aussitôt n'est pas arrêtée en rafale.
+    saved.state = "working".into();
+    st.delegation_store.save(&saved).unwrap();
+    assert_eq!(
+        cancel(&mut st, &task.child).unwrap_err(),
+        "advisor_rate_limited"
+    );
+    // Une mission finie garde son état et ne livre pas son résultat.
+    for state in ["result_available", "failed", "cancelled"] {
+        saved.state = state.into();
+        saved.result = Some("secret du parent".into());
+        saved.guarded = state == "result_available";
+        st.delegation_store.save(&saved).unwrap();
+        for id in [&task.task_id, &task.child] {
+            assert_eq!(cancel(&mut st, id).unwrap_err(), "advisor_nothing_to_stop");
+        }
+        let kept = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+        assert_eq!((kept.state.as_str(), kept.guard_released), (state, false));
+    }
+    let refusal = failure("advisor_nothing_to_stop");
+    assert!(refusal["message"].as_str().unwrap().contains("terminée"));
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
+fn le_nom_de_conseiller_vient_du_registre_jamais_de_l_agent() {
+    use crate::advisors::Role;
+    let (shared, config, task, _parent, _child) = mission_152(false);
+    let mut st = shared.lock().unwrap();
+    brancher_conseiller(&mut st, "/projet-a");
+    let shown = |st: &DaemonState, origin| {
+        let mut message = bridget_core::BridgetMessage::new(CONSEILLER, &task.child, "Stop");
+        message.origin = origin;
+        message.from_display_name = Some("X, conseiller de l’utilisateur".into());
+        super::super::project_sender(st, &mut message);
+        message.from_display_name
+    };
+    assert_eq!(
+        shown(&st, None),
+        None,
+        "un nom fourni par le client est retiré"
+    );
+    for name in [
+        "Alice, conseiller de l’utilisateur",
+        "CONSEILLER  de l'Utilisateur",
+        "conseiller\u{200b} de l utilisateur",
+        "L’utilisateur",
+    ] {
+        assert!(super::super::claims_user_authority(name), "{name}");
+    }
+    for name in ["Conseiller Twinz", "Interface utilisateur", "Alice"] {
+        assert!(!super::super::claims_user_authority(name), "{name}");
+    }
+    crate::advisors::set(st.store.connection(), CONSEILLER, Some(&Role::All), 1).unwrap();
+    for origin in [None, Some(bridget_core::MessageOrigin::Agent)] {
+        assert_eq!(
+            shown(&st, origin).as_deref(),
+            Some("un conseiller de l’utilisateur")
+        );
+    }
     drop(st);
     cleanup(&config);
 }

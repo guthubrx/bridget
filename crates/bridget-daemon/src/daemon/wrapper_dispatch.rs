@@ -1446,6 +1446,7 @@ pub(super) fn on_daemon_identity_request(
                 "worker_candidate_probe_v1".to_string(),
                 "auto_delegate_v1".to_string(),
                 "auto_delegate_v2".to_string(),
+                "advisor_v1".to_string(),
                 "admission_cancel_v1".to_string(),
                 "information_notices_v1".to_string(),
                 "worker_candidate_probe_v2".to_string(),
@@ -2177,7 +2178,7 @@ pub(super) fn on_send(
     // Ne jamais remplacer l'Agent ID dans le message routé : le
     // wrapper a encore besoin de `from` pour reply. Le display name
     // est une projection d'injection sans sémantique de routage.
-    delivered_message.from_display_name = provider_display_name(&st, &bridge_msg.from);
+    project_sender(&st, &mut delivered_message);
     delivered_message.thread_display_title = provider_thread_display_title(&st, &delivered_message);
     let agent_type = st
         .conn_instances

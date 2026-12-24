@@ -542,7 +542,14 @@ fn un_conseiller_guide_dans_sa_portee_sans_lever_les_autres_gardes() {
     assert!(authorize(&unattested).is_err());
     let mut paused = advisor(GuidanceAction::Steer);
     paused.paused = true;
-    assert_eq!(authorize(&paused), Err(GuidanceRefusal::ReferentPaused));
+    for action in [
+        GuidanceAction::Steer,
+        GuidanceAction::QueueCancel,
+        GuidanceAction::QueueReorder,
+    ] {
+        paused.action = action;
+        assert_eq!(authorize(&paused), Err(GuidanceRefusal::ReferentPaused));
+    }
     let mut mission = advisor(GuidanceAction::Interrupt);
     mission.target_has_active_native_task = true;
     assert_eq!(authorize(&mission), Err(GuidanceRefusal::MissionActive));
