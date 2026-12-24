@@ -319,6 +319,13 @@ start().catch(e=>{
   const title=document.createElement('h1'),message=document.createElement('p'),reload=document.createElement('button')
   title.textContent='Bureau inaccessible'
   message.textContent=e.message
+  if(browser&&e.status===429){
+    title.textContent='Reprise de la lecture dans un instant'
+    message.setAttribute('role','status')
+    root.replaceChildren(title,message)
+    setTimeout(()=>location.reload(),Math.max(0,limitedUntil-Date.now()))
+    return
+  }
   reload.textContent='Actualiser'
   reload.onclick=()=>location.reload()
   root.replaceChildren(title,message,reload)
