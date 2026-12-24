@@ -1,6 +1,6 @@
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
   done,note,toast,enabled,formDialog,area,clamp,dialog } from './ui.mjs'
-import { otherMessage,priorActivity,sourceNotice,wiredSteps } from './history.mjs'
+import { otherMessage,priorActivity,sourceNotice,wiredSteps,stepIcon,ensureVisibleInFeed } from './history.mjs'
 import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
 import { remote } from './client.mjs'
@@ -142,7 +142,7 @@ function publicActivity(j){
       segments+=disclosure(j.key+'-ops-'+start,icon('Terminal',15)+label,entries,'ops','Commandes et fichiers extraits du journal public de ce travail.')
     }
   }
-  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Depuis '+dt
+  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Travail en cours · '+dt
   const full=j.details.steps&&(j.details.more||j.details.steps>events.length)
   const details=full?'<details class="ops" data-record="'+esc(j.key)+'"><summary data-tip="Ouvrir les opérations conservées par Bridget, par pages de cinquante.">'+
     icon('ChevronRight',14)+'Détail des opérations · '+j.details.steps+'</summary><div class="activityBody"></div></details>':''
@@ -151,8 +151,17 @@ function publicActivity(j){
     (j.details.journalUnavailable?note('Le journal de cet agent n’est pas accessible. Les éléments déjà reçus sont conservés.'):'')
   const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur le poste du fil.':'Durée entre l’envoi et le dernier état observé sur le poste du fil.')+
     ' Déplier pour lire les messages d’avancement et les outils publiés pour cette demande.'
-  const clock=!j.ended?' data-since="'+Number(j.started)+'"':''
+  const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="Travail en cours · "':''
   const summary='<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
+  if(!j.ended){
+    const recent=events.slice(-2)
+    const preview=recent.length?'<div class="liveSteps">'+recent.map(ev=>
+      '<div class="liveStep'+(ev.type==='note'?' isThinking':'')+'">'+stepIcon(ev.type==='note'?'thinking':ev.type,14)+
+      '<span class="liveStepText">'+esc((ev.failed?'Échec · ':'')+ev.text)+'</span></div>'
+    ).join('')+'</div>':''
+    return '<div class="liveActivity"><div class="liveHead">'+summary+'</div>'+preview+
+      (body?disclosure(j.key,'<span>Voir le détail</span>','<div class="activityBody">'+body+'</div>','activity liveAll',help):'')+'</div>'
+  }
   return body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>'
 }
 function files(list=[]){
@@ -205,7 +214,7 @@ function assistant(m,j){
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
   return '<article data-message="'+m.id+'"><div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b><time data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time></div>'+
-    '<div class="answer">'+publicActivity(j)+priorActivity(m)+sourceNotice(m)+scope+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
+    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&!remote()&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
@@ -237,10 +246,10 @@ function active(j){
 function display(m){
   const j=job(m.job)
   if(m.role==='assistant')return assistant(m,j)
-  if(m.role!=='user')return otherMessage(m,files(m.files))
+  if(m.role!=='user')return otherMessage(m,files(m.files),openStates)
   return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
-    (userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+'</div>'+priorActivity(m)+
+    (userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+'</div>'+priorActivity(m,openStates)+
     (j&&!j.result?active(j):'')
 }
 const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
@@ -263,8 +272,10 @@ export function renderConversation({end=false,earlier=false}={}){
   mountMinimap($('.chat'),host)
   for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
     if(!d.isConnected)return
-    if(d.open)openStates.add(d.dataset.collapse)
-    else openStates.delete(d.dataset.collapse)
+    if(d.open){
+      openStates.add(d.dataset.collapse)
+      ensureVisibleInFeed(d)
+    }else openStates.delete(d.dataset.collapse)
   })
   if(player)wirePlayer()
   host.scrollTop=earlier?host.scrollHeight-old+previous:end||near?host.scrollHeight:previous
@@ -512,7 +523,8 @@ export function startConversation(){
   // Ne pas reconstruire le fil ni replier un outil pour actualiser la durée.
   setInterval(()=>{
     if(!document.hidden)for(const el of all('.feed [data-since]')){
-      el.textContent='Depuis '+duration(Date.now()-Number(el.dataset.since))
+      const prefix=el.dataset.sincePrefix||'Depuis '
+      el.textContent=prefix+duration(Math.max(0,Date.now()-Number(el.dataset.since)))
     }
   },1000)
   register({

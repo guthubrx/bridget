@@ -729,6 +729,11 @@ export class Store {
       id,anchor.time,anchor.id,around?20:60).reverse():
       this.all('SELECT * FROM messages WHERE thread=? ORDER BY time DESC,id DESC LIMIT 60',id).reverse()
     if(around)messages.push(...this.all('SELECT * FROM messages WHERE thread=? AND (time,id)>=(?,?) ORDER BY time,id LIMIT 40',id,anchor.time,anchor.id))
+    for(const m of messages){
+      if(m.meta?.steps>0&&m.meta?.turn&&['running','queued','pending'].includes(m.meta.status)){
+        m.meta={...m.meta,recentSteps:this.history.recentSteps(id,m.meta.turn,2)}
+      }
+    }
     const keys=[...new Set(messages.map(m=>m.job).filter(Boolean))]
     const jobs=keys.length?this.all('SELECT * FROM jobs WHERE thread=? AND key IN ('+keys.map(()=>'?').join(',')+') ORDER BY started',id,...keys):[]
     const first=messages[0],last=messages.at(-1)

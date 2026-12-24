@@ -2,13 +2,37 @@ import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,cl
   duration,errorHtml,empty,waiting,fail } from './ui.mjs'
 import { stations } from './client.mjs'
 
-const overview={queued:'En attente à la copie',running:'En cours à la copie',pending:'En attente à la copie',
+const overview={queued:'En attente',running:'Travail en cours',pending:'En attente',
   cancelled:'Annulé',failed:'En échec',interrupted:'Interrompu',rolled_back:'Annulé dans la source'}
+const abnormalStatus=new Set(['cancelled','failed','interrupted','rolled_back'])
+const activeStatus=new Set(['running','queued','pending'])
 const kinds={thread_created:'Conversation créée',secret_request:'Demande de secret (contenu exclu)',command_execution:'Commande',file_change:'Fichier modifié',file_search:'Recherche de fichiers',dynamic_tool:'Outil',
-  assistant_message:'Point d’étape',notification:'Notification',approval_request:'Autorisation',user_input_request:'Question',
+  assistant_message:'Réflexion',reasoning:'Réflexion',thinking:'Réflexion',notification:'Notification',approval_request:'Autorisation',user_input_request:'Question',
   web_search:'Recherche web',handoff:'Passation',checkpoint:'État des fichiers',subagent:'Sous-agent',system_notice:'Information',
   todo_list:'Plan',error:'Erreur',compaction:'Contexte condensé',run_interrupt_request:'Demande d’arrêt',run_interrupt_result:'Arrêt',
-  note:'Point d’étape',file:'Fichier',tool:'Outil'}
+  note:'Réflexion',file:'Fichier',tool:'Outil'}
+const iconByKind={
+  reasoning:'Brain',thinking:'Brain',assistant_message:'Brain',note:'Brain',
+  command_execution:'SquareTerminal',file_change:'FilePenLine',file:'FileCode2',
+  file_search:'Search',web_search:'Globe',subagent:'Bot',todo_list:'ListTodo',
+  approval_request:'MessageCircleQuestion',user_input_request:'MessageCircleQuestion',
+  error:'CircleAlert',dynamic_tool:'Wrench',tool:'Wrench'
+}
+export function stepIcon(kind,size=14){return icon(iconByKind[kind]||'Activity',size)}
+export function ensureVisibleInFeed(el){
+  if(!el?.isConnected)return
+  const feed=el.closest('.feed')
+  if(!feed)return
+  requestAnimationFrame(()=>{
+    if(!el.isConnected||!feed.isConnected)return
+    const fr=feed.getBoundingClientRect(),er=el.getBoundingClientRect()
+    const margin=18
+    if(er.bottom>fr.bottom-margin){
+      const delta=Math.min(er.bottom-(fr.bottom-margin),Math.max(0,er.top-(fr.top+12)))
+      if(delta>0)feed.scrollTop+=delta
+    }
+  })
+}
 const captions={input:'Demande',output:'Sortie',exitCode:'Code de retour',fileName:'Fichier',diffStr:'Changements',
   changes:'Modifications',questions:'Questions',questionAnswer:'Réponse',failure:'Erreur',summary:'Synthèse',detail:'Détail',files:'Fichiers',
   prompt:'Demande',strategy:'Méthode',decision:'Décision',requestKind:'Type de demande',toolName:'Outil',results:'Résultats',plan:'Plan'}
@@ -162,23 +186,46 @@ function findMessages(){
   show()
 }
 
-export function priorActivity(m){
-  if(!m.meta.steps)return ''
-  const {started,ended,status}=m.meta
+function liveStepRow(r){
+  const kindLabel=kinds[r.kind]||'Opération'
+  const text=(r.label||'').trim()
+  const display=text?text:kindLabel
+  const thinking=['reasoning','thinking','assistant_message','note'].includes(r.kind)
+  return '<div class="liveStep'+(thinking?' isThinking':'')+'">'+stepIcon(r.kind,14)+
+    '<span class="liveStepText">'+esc(display)+'</span></div>'
+}
+export function priorActivity(m,openStates){
+  if(!m.meta.steps&&!activeStatus.has(m.meta.status))return ''
+  const {started,ended,status,steps,recentSteps}=m.meta
+  const key='journal-'+m.id
+  const openAttr=openStates?.has(key)?' open':''
+  const hint='Déplier les messages d’avancement et les opérations publiées. Les heures proviennent de l’historique conservé. Aucune commande ne sera relancée.'
+  if(activeStatus.has(status)&&!ended){
+    const running=status==='running'
+    const elapsed=running&&started?'Travail en cours · '+duration(Math.max(0,Date.now()-started)):overview[status]||'Travail en cours'
+    const clock=running&&started?' data-since="'+Number(started)+'" data-since-prefix="Travail en cours · "':''
+    const rows=Array.isArray(recentSteps)&&recentSteps.length?recentSteps.map(liveStepRow).join(''):
+      '<div class="liveStep isThinking">'+stepIcon('thinking',14)+'<span class="liveStepText">Réflexion en cours…</span></div>'
+    const allLabel=steps>1?'Voir les '+steps+' opérations':steps===1?'Voir l’opération':'Voir le détail'
+    const expander=steps?'<details class="activity liveAll" data-journal="'+m.id+'" data-collapse="'+key+'"'+openAttr+'><summary data-tip="'+hint+'">'+
+      icon('ChevronRight',13)+'<span>'+esc(allLabel)+'</span></summary><div class="activityBody"></div></details>':''
+    return '<div class="liveActivity"><div class="liveHead"><span'+clock+'>'+esc(elapsed)+'</span><i></i><time>'+esc(stamp(started))+'</time></div>'+
+      '<div class="liveSteps">'+rows+'</div>'+expander+'</div>'
+  }
   const text=ended&&started&&ended>=started?'Travail effectué en '+duration(ended-started):
     overview[status]||'Voir le travail'
-  const hint='Déplier les messages d’avancement et les opérations publiées. Les heures proviennent de l’historique conservé. Aucune commande ne sera relancée.'
-  return '<details class="activity" data-journal="'+m.id+'"><summary data-tip="'+hint+'">'+icon('ChevronRight',14)+
+  return '<details class="activity" data-journal="'+m.id+'" data-collapse="'+key+'"'+openAttr+'><summary data-tip="'+hint+'">'+icon('ChevronRight',14)+
     '<span>'+esc(text)+'</span><i></i><time>'+esc(stamp(ended||started))+'</time></summary><div class="activityBody"></div></details>'
 }
-export function otherMessage(m,files){
+export function otherMessage(m,files,openStates){
   const text=esc(m.body)
   return '<section class="autoMessage" data-message="'+m.id+'">'+(m.role==='event'?'':
     '<details><summary data-tip="Message reçu par une intégration. Déplier le contenu conservé.">'+icon('ChevronRight',14)+
     '<b>'+byline(m)+'</b><span>'+esc(m.body.slice(0,120))+'</span><time>'+esc(stamp(m.time))+'</time></summary>'+
-    '<div class="autoBody">'+text+files+'</div></details>')+priorActivity(m)+'</section>'
+    '<div class="autoBody">'+text+files+'</div></details>')+priorActivity(m,openStates)+'</section>'
 }
 export function sourceNotice(m){
+  if(!abnormalStatus.has(m.meta.status))return ''
   const label=overview[m.meta.status]
   return label?'<small class="sourceStatus">'+esc(label)+'</small>':''
 }
@@ -190,33 +237,45 @@ async function showStep(details,id,event,offset=0){
     host.innerHTML=Object.entries(part).map(([field,text])=>(captions[field]?'<strong>'+captions[field]+'</strong>':'')+
       '<pre>'+esc(text)+'</pre>').join('')+pages(offset,next,128*1024)
     paginate(host,page=>showStep(details,id,event,page))
+    ensureVisibleInFeed(details)
   }catch(error){host.innerHTML=errorHtml(error)}
 }
 async function loadSteps(box,id,turn,offset=0){
   const host=$('.activityBody',box)
   host.innerHTML=waiting('Lecture des étapes')
+  ensureVisibleInFeed(box)
   try{
     const {rows,next}=await api.steps({id,turn,offset})
     if(!box.isConnected)return
     host.innerHTML=rows.map((r,i)=>{
       const label=kinds[r.kind]||'Opération'
-      const state=overview[r.status]?' · '+overview[r.status]:''
+      const state=abnormalStatus.has(r.status)&&overview[r.status]?' · '+overview[r.status]:''
       return '<details class="archivedStep" data-index="'+i+'"><summary data-tip="Afficher le détail conservé. Cette lecture ne relance rien.">'+
-        icon('ChevronRight',13)+'<b>'+esc(label+state)+'</b><span>'+esc(r.label)+'</span><time>'+timeLabel(r.time)+'</time></summary><div class="stepText"></div></details>'
+        icon('ChevronRight',13)+stepIcon(r.kind,13)+'<b>'+esc(label+state)+'</b><span>'+esc(r.label)+'</span><time>'+timeLabel(r.time)+'</time></summary><div class="stepText"></div></details>'
     }).join('')+pages(offset,next,50)
     for(const entry of all('.archivedStep',host))entry.ontoggle=()=>{
-      if(entry.open&&!$('.stepText',entry).childElementCount)showStep(entry,id,rows[Number(entry.dataset.index)].id)
+      if(entry.open){
+        if(!$('.stepText',entry).childElementCount)showStep(entry,id,rows[Number(entry.dataset.index)].id)
+        else ensureVisibleInFeed(entry)
+      }
     }
     paginate(host,page=>loadSteps(box,id,turn,page))
+    ensureVisibleInFeed(box)
   }catch(error){host.innerHTML=errorHtml(error)}
 }
 const timeLabel=ts=>ts?new Date(ts).toLocaleTimeString('fr-FR'):''
 export function wiredSteps(host,f){
   for(const box of all('[data-journal],[data-record]',host)){
     const row=f.messages.find(m=>m.id===Number(box.dataset.journal))
+    const turn=box.dataset.record||row?.meta?.turn
+    const load=()=>{if(turn&&!$('.activityBody',box).childElementCount)loadSteps(box,f.id,turn)}
     box.ontoggle=()=>{
-      if(box.open&&!$('.activityBody',box).childElementCount)loadSteps(box,f.id,box.dataset.record||row.meta.turn)
+      if(box.open){
+        if(!$('.activityBody',box).childElementCount)load()
+        else ensureVisibleInFeed(box)
+      }
     }
+    if(box.open)load()
   }
 }
 export function startHistory(){
