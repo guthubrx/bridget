@@ -1,5 +1,6 @@
 import { $,all,api,esc,icon,errorHtml,waiting,time } from './ui.mjs'
 import { prose } from './prose.mjs'
+import { withoutRelay } from './envelope.mjs'
 
 const icons={command:'SquareTerminal',read:'Eye',edit:'FilePenLine',web:'Globe',agent:'Bot',plan:'ListTodo',compact:'FoldVertical',
   error:'CircleAlert',question:'MessageCircleQuestion',tool:'Wrench'}
@@ -32,7 +33,7 @@ export function storyHtml(blocks,{key,live=false,openStates,detail,fullProse=pro
   return '<div class="story">'+blocks.map(b=>{
     const id=key+'-'+b.id
     const enter=live?fresh(id):''
-    if(b.type==='say')return '<div class="storySay responseText gk-prose'+enter+'" data-gk-prose="true"'+(b.time?' data-tip="'+esc(time(b.time,true))+'"':'')+'>'+fullProse(b.text)+'</div>'
+    if(b.type==='say')return '<div class="storySay responseText gk-prose'+enter+'" data-gk-prose="true"'+(b.time?' data-tip="'+esc(time(b.time,true))+'"':'')+'>'+fullProse(withoutRelay(b.text))+'</div>'
     const main=order.find(k=>b.counts[k]===Math.max(...Object.values(b.counts)))||'tool'
     const running=b===lastWork
     const open=openStates?.has('work-'+id)?' open':''

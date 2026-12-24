@@ -8,6 +8,7 @@ import { prose,userProse } from './prose.mjs'
 import { mountMinimap } from './minimap.mjs'
 import { storyHtml } from './story.mjs'
 import { openLightbox } from './lightbox.mjs'
+import { readEnvelope,relayTarget,withoutRelay } from './envelope.mjs'
 import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
 import { startSelection } from './selection.mjs'
 
@@ -217,7 +218,7 @@ function assistant(m,j,receipt=j){
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
   return '<article data-message="'+m.id+'">'+header+
-    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
+    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&!remote()&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
@@ -250,8 +251,7 @@ function active(j){
 // Un message écrit ici à un agent revient par la synchronisation, avec son
 // enveloppe de transport. Rattacher ce retour à la bulle d'origine.
 const envelope=/^💬 Message Bridget de [^\n]*\(id ([^\s)]+)\)/u
-const relayed=/^↪ Réponse à [^\n]*?\(relayée par Bridget\)\s*:\s*/u
-const flat=t=>String(t||'').replace(relayed,'').replace(/\s+/g,' ').trim()
+const flat=t=>withoutRelay(t).replace(/\s+/g,' ').trim()
 function echoes(f){
   const byKey=new Map(),byTurn=new Map(),answers=new Map(),hidden=new Set()
   for(const m of f.messages)if(m.role==='integration'){
@@ -279,15 +279,25 @@ function sentState(j){
   if(!text)return active(j)
   return echo.byKey.has(j.key)?'':'<div class="sentState" data-tip="La réponse s’affichera ici.">'+icon(j.phase==='delivered'?'CheckCheck':'Check',13)+'<span>'+text+'</span></div>'
 }
+// Dire en clair à qui s'adresse une réponse, avec le nom connu dans ce fil.
+function readerName(id){
+  if(!id)return 'un autre agent'
+  for(const m of s.f.messages)if(m.role!=='assistant'&&m.body.slice(0,600).toLowerCase().includes('('+id+')')){
+    const name=readEnvelope(m.body)?.title
+    if(name&&name!=='Bridget')return name
+  }
+  return s.agents.find(a=>a.address?.toLowerCase()===id)?.name||'un autre agent'
+}
 function display(m){
   const j=job(m.job)
   if(m.role==='integration'&&echo.byKey.get(envelope.exec(m.body)?.[1])===m)return priorActivity(m,openStates)
   // La réponse synchronisée porte aussi le récit. Le reçu et l'ancre du double
   // masqué restent joignables depuis elle.
   if(echo.hidden.has(m.id))return ''
-  if(m.role==='assistant'&&relayed.test(m.body)){
-    const own=echo.answers.get(m.id)
-    return (own?'<span data-message="'+own.result+'"></span>':'')+assistant({...m,body:m.body.replace(relayed,'')},j,own)
+  const reader=m.role==='assistant'?relayTarget(m.body):null
+  if(reader!=null){
+    const own=echo.answers.get(m.id),mine=echo.byTurn.has(m.meta?.turn)
+    return (own?'<span data-message="'+own.result+'"></span>':'')+assistant({...m,body:withoutRelay(m.body),...(mine?{}:{reader:readerName(reader)})},j,own)
   }
   if(m.role==='assistant')return assistant(m,j)
   if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
@@ -695,7 +705,7 @@ function selectionControls(m){
 function textOf(id){
   const m=message(id)
   if(!m)throw Error('Message absent de la page actuelle.')
-  return activeVersion(m)?m.summary:m.body.replace(relayed,'')
+  return activeVersion(m)?m.summary:withoutRelay(m.body)
 }
 export async function speakMessage(id,{full=false,auto=false,from=null,selection=''}={}){
   const m=message(id)

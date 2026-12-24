@@ -2,6 +2,8 @@ import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,cl
   duration,errorHtml,empty,waiting,fail } from './ui.mjs'
 import { stations } from './client.mjs'
 import { loadStory,storyGroups,storyHtml } from './story.mjs'
+import { readEnvelope } from './envelope.mjs'
+import { prose } from './prose.mjs'
 
 const overview={queued:'En attente',running:'Travail en cours',pending:'En attente',
   cancelled:'Annulé',failed:'En échec',interrupted:'Interrompu',rolled_back:'Annulé dans la source'}
@@ -205,12 +207,21 @@ export function priorActivity(m,openStates){
   return '<details class="activity" data-journal="'+m.id+'" data-collapse="'+key+'"'+openAttr+'><summary data-tip="'+hint+'">'+icon('ChevronRight',14)+
     '<span>'+esc(text)+'</span><i></i><time>'+esc(stamp(ended||started))+'</time></summary><div class="activityBody"></div></details>'
 }
+const preview=text=>String(text||'').replace(/[*_`#>]+/g,'').replace(/\s+/g,' ').trim().slice(0,150)
 export function otherMessage(m,files,openStates){
-  const text=esc(m.body)
-  return '<section class="autoMessage" data-message="'+m.id+'">'+(m.role==='event'?'':
-    '<details><summary data-tip="Message reçu par une intégration. Déplier le contenu conservé.">'+icon('ChevronRight',14)+
-    '<b>'+byline(m)+'</b><span>'+esc(m.body.slice(0,120))+'</span><time>'+esc(stamp(m.time))+'</time></summary>'+
-    '<div class="autoBody">'+text+files+'</div></details>')+priorActivity(m,openStates)+'</section>'
+  const e=readEnvelope(m.body),work=priorActivity(m,openStates)
+  if(m.role==='event')return '<section class="autoMessage" data-message="'+m.id+'">'+work+'</section>'
+  const mark=e?.type==='notice'&&!e.text?icon('CircleCheck',15):e?'<img class="cardLogo" src="vendor/bridget-logo.svg" alt="">':icon('MessageSquareText',15)
+  const title=e?.title||byline(m),text=e?e.text:m.body,line=e?.type==='thread'?'':preview(text)
+  const row=mark+'<b>'+esc(title)+'</b><span>'+esc(line)+'</span>'+(e?.kind?'<em>'+esc(e.kind)+'</em>':'')
+  const when='<time>'+esc(stamp(m.time))+'</time>'
+  // Rien à déplier : une simple ligne, sans flèche trompeuse.
+  if(!text.trim()&&!files)return '<section class="autoMessage bridgeCard" data-message="'+m.id+'"><div class="cardLine">'+row+when+'</div>'+work+'</section>'
+  const key='card-'+m.id
+  const body=e?.members?e.members.map((v,i)=>'<details class="cardMember" data-collapse="'+key+'-'+i+'"'+(openStates?.has(key+'-'+i)?' open':'')+'><summary><b>'+esc(v.title)+'</b><span>'+esc(preview(v.text))+'</span>'+icon('ChevronRight',13)+
+    '</summary><div class="gk-prose" data-gk-prose="true">'+prose(v.text)+'</div></details>').join(''):'<div class="gk-prose" data-gk-prose="true">'+prose(text)+'</div>'
+  return '<section class="autoMessage bridgeCard" data-message="'+m.id+'"><details data-collapse="'+key+'"'+(openStates?.has(key)?' open':'')+'><summary class="cardLine">'+row+when+icon('ChevronRight',14)+
+    '</summary><div class="cardBody">'+body+files+'</div></details>'+work+'</section>'
 }
 export function sourceNotice(m){
   if(!abnormalStatus.has(m.meta.status))return ''
