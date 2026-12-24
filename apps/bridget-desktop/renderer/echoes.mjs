@@ -1,0 +1,68 @@
+// Un message écrit ici à un agent revient par la synchronisation, avec son
+// enveloppe de transport. Rattacher ce retour à la bulle d'origine, retirer les
+// doubles et ranger chaque message là où l'agent l'a lu.
+import { withoutRelay } from './envelope.mjs'
+
+const single=/^💬 Message Bridget de [^\n]*\(id ([^\s)]+)\)/u
+const group=/^📥 (\d+) messages Bridget group/u
+const flat=text=>withoutRelay(text).replace(/\s+/g,' ').trim()
+const pending=new Set(['prepared','emitted','accepted','delivered'])
+
+// Le relais reprend parfois les phrases écrites pendant le travail avant la
+// réponse. Un texte court doit être identique : « Oui » figure partout.
+export function sameAnswer(relay,answer){
+  const [long,short]=[flat(relay),flat(answer)]
+  if(!short)return false
+  if(long===short)return true
+  return short.length>=40&&(long.endsWith(short)||long.includes(short.slice(0,400)))
+}
+export function echoes(f){
+  const byKey=new Map(),byTurn=new Map(),answers=new Map(),hidden=new Set(),silent=new Set()
+  const sent=new Map(f.jobs.filter(j=>j.kind==='message').map(j=>[j.key,j]))
+  for(const m of f.messages)if(m.role==='integration'){
+    const one=single.exec(m.body)?.[1],many=Number(group.exec(m.body)?.[1])
+    const keys=one?[one].filter(k=>sent.has(k)):many?[...sent.keys()].filter(k=>m.body.includes('(id '+k)):[]
+    if(!keys.length)continue
+    for(const key of keys)byKey.set(key,m)
+    // Un lot peut aussi porter les messages d'autres agents : le garder visible.
+    if(one||many===keys.length)silent.add(m.id)
+    // Plusieurs messages dans un même tour : garder toutes les réponses.
+    const turn=m.meta?.turn
+    if(turn)byTurn.set(turn,byTurn.has(turn)||keys.length>1?null:keys[0])
+  }
+  const byId=new Map(f.messages.map(m=>[m.id,m]))
+  for(const m of f.messages){
+    const key=m.role==='assistant'&&byTurn.get(m.meta?.turn)
+    if(!key||m.meta.partial||!m.body.trim())continue
+    const j=sent.get(key),relay=byId.get(j.result)
+    if(relay&&relay.id!==m.id&&sameAnswer(relay.body,m.body)){
+      answers.set(m.id,j)
+      hidden.add(relay.id)
+    }
+  }
+  return {byKey,byTurn,answers,hidden,silent,...reading(f.messages,sent,byKey)}
+}
+// Un message envoyé pendant un travail est lu après lui. Le montrer juste avant
+// le travail qu'il a lancé, ou en bas tant que l'agent ne l'a pas lu.
+function reading(messages,sent,byKey){
+  const before=new Map(),last=[],moved=new Set(),readAt=new Map()
+  for(const m of messages){
+    const j=m.role==='user'&&sent.get(m.job)
+    if(!j)continue
+    const read=byKey.get(j.key)
+    if(read){
+      if(read.time-m.time>=30000)readAt.set(m.id,read.time)
+      before.set(read.id,[...(before.get(read.id)||[]),m])
+      moved.add(m.id)
+    }else if(pending.has(j.phase)&&String(j.details?.mode||'').startsWith('queued')){
+      last.push(m)
+      moved.add(m.id)
+    }
+  }
+  const order=[]
+  for(const m of messages){
+    if(before.has(m.id))order.push(...before.get(m.id))
+    if(!moved.has(m.id))order.push(m)
+  }
+  return {order:order.concat(last),readAt,waiting:new Set(last.map(m=>m.id))}
+}
