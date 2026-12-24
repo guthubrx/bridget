@@ -228,7 +228,12 @@ export function refusalText(output){
   try{
     const result=JSON.parse(output.slice(start,end+1).replace(/\r?\n/g,''))
     return result.status==='refused'&&typeof result.message==='string'?result.message.slice(0,1000):''
-  }catch{return ''}
+  }catch{
+    // Certaines commandes répondent par une phrase. Garder la dernière, hors invite.
+    const lines=output.split(/\r?\n/).map(l=>l.replace(/\p{Cc}/gu,'').trim()).filter(Boolean)
+    const last=lines.at(-1)||''
+    return /^\p{Lu}.*\.$/u.test(last)&&!last.startsWith('Entrée pour confirmer')?last.slice(0,1000):''
+  }
 }
 // Un terminal séparé affiche la commande proposée. L'utilisateur la valide lui-même.
 // Les paramètres ne sont jamais interpolés dans la ligne de commande du shell.

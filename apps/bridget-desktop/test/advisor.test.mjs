@@ -35,3 +35,10 @@ test('un refus de nomination garde l’explication de Bridget',()=>{
   assert.equal(refusalText('Entrée pour confirmer\r\n'+refusal.slice(0,40)+'\r\n'+refusal.slice(40)+'\r\n'),'Ouvrez-le dans son projet.')
   for(const other of ['','service injoignable','{"status":"granted","message":"x"}'])assert.equal(refusalText(other),'')
 })
+
+test('un refus écrit en toutes lettres est rendu tel quel, jamais l’invite',()=>{
+  const ask='Entrée pour confirmer, Échap pour annuler.\r\n'
+  assert.equal(refusalText(ask+'Mettez Bridget à jour sur ce poste, puis recommencez.\r\n'),'Mettez Bridget à jour sur ce poste, puis recommencez.')
+  assert.equal(refusalText(ask),'')
+  assert.equal(refusalText(ask+'bridget desktop-access : résultat non confirmé\r\n'),'')
+})
