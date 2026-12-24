@@ -13673,7 +13673,12 @@ pub(super) fn recheck_remote_dispatch(
     task: &Task,
     proof: &Task,
 ) -> Result<(), String> {
-    operator_grant::recheck(st, task)?;
+    if task.state == "working" {
+        // Travail déjà remis : son client peut être fermé, seul un retrait l'arrête.
+        operator_grant::still_recorded(st, task)?;
+    } else {
+        operator_grant::recheck(st, task)?;
+    }
     let NativeDelegationRequest::Delegate { agent_type, .. } = &task.request else {
         return Err("invalid_record".into());
     };
@@ -21143,7 +21148,9 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                     .last()
                     .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
             {
+                // Un accès retiré termine la relance au lieu de la laisser attendre.
                 if task.remote_placement.is_some()
+                    && operator_grant::still_recorded(&st, &task).is_ok()
                     && task
                         .quota_waits
                         .last()

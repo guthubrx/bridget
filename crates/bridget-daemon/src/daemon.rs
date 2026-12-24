@@ -12429,7 +12429,9 @@ fn announce_communication_project_inner(
             && let Some(owner) = &owner
         {
             let mut st = state.lock().recover_poison();
-            if !st.native_project_retries.contains_key(conn_id) {
+            if command_client(&st, conn_id, host)
+                && !st.native_project_retries.contains_key(conn_id)
+            {
                 st.native_project_retries.insert(
                     conn_id.to_owned(),
                     NativeProjectRetry {
@@ -12440,7 +12442,7 @@ fn announce_communication_project_inner(
                         command: None,
                         root: root.to_owned(),
                         host: host.to_owned(),
-                        worktree: None,
+                        worktree: worktree.map(str::to_owned),
                     },
                 );
             }

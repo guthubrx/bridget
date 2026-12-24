@@ -32107,7 +32107,7 @@ fn acces_complet_donne_par_une_personne_couvre_tous_les_projets_du_poste() {
     assert!(current().unwrap().is_none());
     // Redonner l'accès sert aussitôt les clients déjà ouverts.
     assert_eq!(ask("human", access(true, Some(&key)))["status"], "granted");
-    let served = (0..100).any(|_| {
+    let served = (0..250).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(20));
         current().unwrap().is_some()
     });
@@ -32282,10 +32282,27 @@ fn un_travail_lance_par_bridget_desktop_survit_au_redemarrage_du_service() {
         "agent_unavailable"
     );
     operator_grant::still_recorded(&st, &task).unwrap();
+    // Sur une autre machine aussi : le client fermé ne bloque que ce qui n'est pas remis.
+    let remote = |state: &str| {
+        let mut remote = task.clone();
+        remote.state = state.into();
+        recheck_remote_dispatch(&st, &remote, &remote)
+    };
+    assert_eq!(remote("mission_pending").unwrap_err(), "agent_unavailable");
+    assert_ne!(
+        remote("working").err().as_deref(),
+        Some("agent_unavailable")
+    );
     // Un retrait entre-temps l'arrête, avec un motif que la reprise sait classer.
     st.delegation_store.set_operator_host(&host, false).unwrap();
     assert_eq!(
         operator_grant::still_recorded(&st, &task).unwrap_err(),
+        "permission_not_inherited"
+    );
+    let mut remote = task.clone();
+    remote.state = "working".into();
+    assert_eq!(
+        recheck_remote_dispatch(&st, &remote, &remote).unwrap_err(),
         "permission_not_inherited"
     );
     drop(st);

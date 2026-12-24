@@ -209,8 +209,23 @@ pub(super) fn access(
             .name("bridget-desktop-access".into())
             .spawn(move || {
                 for client in clients {
-                    if let Err(code) = open(&state, &client) {
+                    // Un poste occupé répond d'habitude à l'essai suivant.
+                    for pause in [1, 3, 6, 0] {
+                        let Err(code) = open(&state, &client) else {
+                            break;
+                        };
                         warn!("mandat de Bridget Desktop non établi : {code}");
+                        if pause == 0
+                            || !matches!(
+                                code.as_str(),
+                                "origin_worker_unavailable"
+                                    | "origin_proof_busy"
+                                    | "origin_proof_unavailable"
+                            )
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(pause));
                     }
                 }
             });
