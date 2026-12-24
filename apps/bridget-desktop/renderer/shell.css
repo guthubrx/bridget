@@ -125,7 +125,7 @@ html[data-mode=dark] .repoBadge.tone-gray{background:#94a3b82e;color:#94a3b8;bor
 .ava{display:inline-grid;flex:none;place-items:center;border-radius:8px;width:24px;height:24px;font-size:10px;line-height:1;font-weight:680;letter-spacing:-.02em;color:#3a577e;background:#dfeafa}
 .tone0{background:#6155d5;color:#fff}.tone4{background:#f6e5d7;color:#97592b}.tone5{background:#e8e3f2;color:#765692}.tone3,.tonechild{background:#def1e9;color:#176c63}
 .ava.tonechild{font-size:15px;font-weight:550;line-height:1}
-.crown{display:flex;color:var(--accent);margin-left:auto}.pin,.hasdraft{color:var(--accent);margin-left:auto;font-size:12px}
+.crown{display:flex;color:var(--accent);margin-left:auto}.pin,.hasdraft{color:var(--accent);margin-left:auto;font-size:12px}.advisor{display:flex;flex:none;color:var(--muted);margin-left:4px}
 .sub{margin:1px 0 9px 15px}.sub>.gRow .fold{font-size:12px;font-weight:550;color:var(--muted);height:29px}
 .sub>.branch{padding-left:6px}.sub .person{padding:0 4px;gap:6px;font-size:12px}
 .as-sidebar .tonechild{display:none}
@@ -146,7 +146,7 @@ details:not([open])>:not(summary){display:none!important}
 #links:empty{display:none}.as-app .as-sidebar-bottom{padding:6px 0 0;gap:2px;flex:none}
 #btnSettings{width:100%;font-size:13px;letter-spacing:-.008em;min-height:34px;background:transparent;color:var(--text-2)}
 #btnSettings:hover{background:var(--hover)}#btnSettings .nav-count{font:11px InterLocal;background:transparent;color:var(--muted)}
-#desktop .is-navrail .find,.is-navrail .navControls,.is-navrail .multiBar,.is-navrail .quickHead,.is-navrail .ungrSection,.is-navrail .rootTailDrop,.is-navrail .folderCount,.is-navrail .multiCount,.is-navrail .fold,.is-navrail .team>.gRow,.is-navrail .sub>.gRow,.is-navrail .person .nm,.is-navrail .crown,.is-navrail .pin,.is-navrail .hasdraft,.is-navrail .ctx,.is-navrail #links span{display:none}
+#desktop .is-navrail .find,.is-navrail .navControls,.is-navrail .multiBar,.is-navrail .quickHead,.is-navrail .ungrSection,.is-navrail .rootTailDrop,.is-navrail .folderCount,.is-navrail .multiCount,.is-navrail .fold,.is-navrail .team>.gRow,.is-navrail .sub>.gRow,.is-navrail .person .nm,.is-navrail .crown,.is-navrail .advisor,.is-navrail .pin,.is-navrail .hasdraft,.is-navrail .ctx,.is-navrail #links span{display:none}
 #desktop .is-navrail .railFind{display:flex;margin:0 auto}
 .is-navrail .folder,.is-navrail .branch,.is-navrail .treeBranch{border:0;margin:0;padding:0!important}
 .is-navrail .treeBranch::before,.is-navrail .treeNode::before,.is-navrail .treeNode::after{display:none}

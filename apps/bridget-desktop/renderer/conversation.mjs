@@ -9,6 +9,7 @@ import { mountMinimap } from './minimap.mjs'
 import { storyHtml } from './story.mjs'
 import { openLightbox } from './lightbox.mjs'
 import { readEnvelope,relayTarget,withoutRelay } from './envelope.mjs'
+import { echoes } from './echoes.mjs'
 import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
 import { startSelection } from './selection.mjs'
 
@@ -248,35 +249,12 @@ function active(j){
     (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
     (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+'</div></article>'
 }
-// Un message écrit ici à un agent revient par la synchronisation, avec son
-// enveloppe de transport. Rattacher ce retour à la bulle d'origine.
-const envelope=/^💬 Message Bridget de [^\n]*\(id ([^\s)]+)\)/u
-const flat=t=>withoutRelay(t).replace(/\s+/g,' ').trim()
-function echoes(f){
-  const byKey=new Map(),byTurn=new Map(),answers=new Map(),hidden=new Set()
-  for(const m of f.messages)if(m.role==='integration'){
-    const key=envelope.exec(m.body)?.[1],turn=m.meta?.turn
-    if(!key||!f.jobs.some(j=>j.key===key&&j.kind==='message'))continue
-    byKey.set(key,m)
-    // Plusieurs messages dans un même tour : garder toutes les réponses.
-    if(turn)byTurn.set(turn,byTurn.has(turn)?null:key)
-  }
-  // Ne masquer le double que si les deux textes disent bien la même chose.
-  for(const m of f.messages){
-    const key=m.role==='assistant'&&byTurn.get(m.meta?.turn)
-    if(!key||m.meta.partial||!m.body.trim())continue
-    const j=f.jobs.find(v=>v.key===key),relay=f.messages.find(v=>v.id===j.result)
-    if(relay&&relay.id!==m.id&&flat(relay.body).slice(0,400)===flat(m.body).slice(0,400)){
-      answers.set(m.id,j)
-      hidden.add(relay.id)
-    }
-  }
-  return {byKey,byTurn,answers,hidden}
-}
-let echo={byKey:new Map(),byTurn:new Map(),answers:new Map(),hidden:new Set()}
+const hour=ts=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
+let echo=echoes({messages:[],jobs:[]})
 function sentState(j){
   const text={emitted:'Envoi…',prepared:'Envoi…',accepted:'Envoyé',delivered:'Remis à l’agent'}[j.phase]
   if(!text)return active(j)
+  if(!echo.byKey.has(j.key)&&String(j.details.mode||'').startsWith('queued')&&text!=='Envoi…')return '<div class="sentState" data-tip="L’agent termine son travail en cours, puis lira ce message.">'+icon('Clock3',13)+'<span>En attente de la fin du travail</span></div>'
   return echo.byKey.has(j.key)?'':'<div class="sentState" data-tip="La réponse s’affichera ici.">'+icon(j.phase==='delivered'?'CheckCheck':'Check',13)+'<span>'+text+'</span></div>'
 }
 // Dire en clair à qui s'adresse une réponse, avec le nom connu dans ce fil.
@@ -290,13 +268,13 @@ function readerName(id){
 }
 function display(m){
   const j=job(m.job)
-  if(m.role==='integration'&&echo.byKey.get(envelope.exec(m.body)?.[1])===m)return priorActivity(m,openStates)
+  if(echo.silent.has(m.id))return priorActivity(m,openStates)
   // La réponse synchronisée porte aussi le récit. Le reçu et l'ancre du double
   // masqué restent joignables depuis elle.
   if(echo.hidden.has(m.id))return ''
   const reader=m.role==='assistant'?relayTarget(m.body):null
   if(reader!=null){
-    const own=echo.answers.get(m.id),mine=echo.byTurn.has(m.meta?.turn)
+    const own=echo.answers.get(m.id),mine=echo.byTurn.has(m.meta?.turn)||j?.kind==='message'
     return (own?'<span data-message="'+own.result+'"></span>':'')+assistant({...m,body:withoutRelay(m.body),...(mine?{}:{reader:readerName(reader)})},j,own)
   }
   if(m.role==='assistant')return assistant(m,j)
@@ -305,7 +283,8 @@ function display(m){
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
     '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Transmis pendant le travail':'Sera lu à la prochaine pause')+'</small>':'')+
-    button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+priorActivity(m,openStates)+
+    button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
+    (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+priorActivity(m,openStates)+
     (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
@@ -326,7 +305,7 @@ export function renderConversation({end=false,earlier=false}={}){
   const leaving=outgoing(f)
   host.innerHTML=f.messages.length||leaving?'<div class="transcript">'+
     (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')+
-    f.messages.map(m=>display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')).join('')+
+    echo.order.map(m=>display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')).join('')+
     leaving+
     (f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')+'</div>':
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':

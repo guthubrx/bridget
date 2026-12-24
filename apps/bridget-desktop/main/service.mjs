@@ -47,6 +47,9 @@ function safeSettings(value={}) {
   return o
 }
 
+const advisorNotice=scope=>'Je te nomme conseiller. '+(scope==='all'?'Tu peux agir sur tous les agents.':'Tu peux agir sur les agents de ce projet.')+
+  ' Tu peux leur écrire en plein travail (bridget_send, intent=steer), changer l’ordre de leur file et arrêter leur mission (bridget_task_cancel avec l’identifiant de l’agent). Ils verront que tu parles en mon nom. N’interviens que si c’est utile, explique toujours pourquoi, et demande-moi avant un choix qui me revient. Tu ne peux nommer personne ni élargir des droits. Aucune réponse attendue.'
+
 export function sufficientFacts(facts){
   if(!facts||facts.duration!=='once'||facts.paths_cited_truncated||facts.paths_cited_changed)return false
   const filled=v=>typeof v==='string'&&v.trim().length>0
@@ -142,7 +145,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     prompt={...terminal,request:{kind:'access',choice}}
     return {id:prompt.id}
   }
-  async function decision({key,kind,id,choice,shown,answers,revision,project:projectId}){
+  async function decision({key,kind,id,choice,shown,answers,revision,project:projectId,agent}){
     requireThat(!prompt,'Une confirmation est déjà ouverte.')
     if(kind==='access')return accessDecision(choice)
     const job=key?await actions.inspect(key):null
@@ -156,6 +159,13 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       const link=await bridge.session(p)
       bridge.assert(p)
       request={kind,choice,address:link.address,root:p.root}
+    }else if(kind==='advisor'){
+      requireThat(!key&&!id&&['project','all','revoke'].includes(choice),'Rôle de conseiller inconnu.')
+      const profile=s.must('agents',agent)
+      requireThat(profile.project===p.id,'Cet agent appartient à un autre projet.')
+      const address=bridge.addressOf(profile)
+      requireThat(address,'Cet agent n’a pas encore travaillé avec Bridget. Écrivez-lui une première demande, puis nommez-le.')
+      request={kind,choice,agent,address}
     }else if(kind==='permission'){
       request=permission(job,id,choice,shown)
     }else{
@@ -164,9 +174,10 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       requireThat(question?.can_respond===true && question.revision===revision && question.state==='pending','Question absente, modifiée ou déjà traitée.')
       request={kind:'answer',id,revision,answers,command:randomUUID()}
     }
-    const saved=kind==='rights'?'rights:'+p.identity:'decision:'+id
+    const saved=kind==='rights'?'rights:'+p.identity:kind==='advisor'?'advisor:'+agent:'decision:'+id
     const previous=s.pref(saved,null)
-    requireThat(!previous||previous.stage==='dismissed'||(kind==='rights'&&previous.stage==='submitted'),
+    // Donner ou retirer un rôle deux fois a le même effet : rien à vérifier avant.
+    requireThat(!previous||kind==='advisor'||previous.stage==='dismissed'||(kind==='rights'&&previous.stage==='submitted'),
       'Une décision est déjà enregistrée. Vérifiez le reçu.')
     requireThat(!prompt,'Une confirmation est déjà ouverte.')
     s.setPref(saved,{stage:'preparing',request,record:previous?.record})
@@ -177,6 +188,9 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
           const record=kind==='rights'&&stage==='submitted'?{root:p.root,choice,time:Date.now()}:previous?.record
           if(!stopping)s.setPref(saved,{stage,request,record})
           prompt=null
+          // L'agent apprend son rôle de la bouche de l'utilisateur, une seule fois.
+          if(kind==='advisor'&&stage==='submitted'&&choice!=='revoke'&&!stopping)
+            bridge.call(p,'bridget_send',{to:request.address,body:advisorNotice(choice),reply:false}).catch(()=>safeEmit({type:'issue',message:'Le rôle est donné. L’agent n’a pas pu en être averti : dites-le-lui dans la conversation.'}))
         }
         safeEmit(data)
       })
@@ -293,6 +307,10 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     directory:({id,all})=>bridge.directory(project(id),all===true),
     subagents:({id})=>bridge.subagents(project(id)),
     rights:({id})=>bridge.rights(project(id)),
+    advisors:async()=>{
+      const p=s.tree().projects.find(row=>enabled(s,row,'bridget')&&uuid(row.identity))
+      return p?bridge.advisors(p):null
+    },
     types:({id})=>bridge.types(project(id)),
     spawn:async({id,data})=>{
       const p=project(id)
@@ -335,6 +353,8 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
           bridge.assert(latest)
           requireThat(active.request.choice!=='edit'||!latest.settings.readOnly,'Le projet est désormais limité à la lecture.')
         }
+        if(active.request.kind==='advisor')requireThat(bridge.addressOf(s.must('agents',active.request.agent))===active.request.address,
+          'Cet agent vient de changer de session. Recommencez.')
         active.answer('Enter')
       }catch(error){active.answer('Escape');throw error}
     },

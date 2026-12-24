@@ -62,7 +62,8 @@ function person(a,short=false,opts={}){
   const active=jobs.find(j=>j.phase==='decision')||jobs.find(j=>j.kind!=='delegate')
   const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':active?status(active):a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',14)+'</i>':''
   const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
-  const flags=multiDot+(a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
+  const role=advisorScope(a)
+  const flags=multiDot+(role?'<span class="advisor" role="img" aria-label="'+esc(advisorTips[role])+'" data-tip="'+esc(advisorTips[role])+'">'+icon('ShieldCheck',13)+'</span>':'')+(a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
     (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
   const dndAttrs=!s.offline&&useBadge?' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
   const rowCls='aRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
@@ -385,6 +386,24 @@ export function homeScreen(){
     button('settings','Settings','Paramètres','Modèles locaux, liaisons et préférences du bureau.','textlink'))+'</div>'
 }
 
+// Rôle donné par l'utilisateur. Rien ne s'affiche si le service ne le connaît pas.
+const advisorScope=a=>s.advisors?.[a.id]||null
+const advisorTips={project:'Conseiller : peut réorienter et arrêter les agents de ce projet, en votre nom.',
+  all:'Conseiller : peut réorienter et arrêter tous les agents, en votre nom.'}
+function advisorItems(a){
+  if(!s.advisors||!enabled('bridget',project(a.project))||a.kind==='local')return ''
+  const scope=advisorScope(a)
+  return '<hr>'+(scope?item('advisorAll','ShieldCheck',scope==='all'?'Limiter le conseiller à ce projet':'Étendre le conseiller à tous les projets','Changer la portée de ce rôle après confirmation.',a.id+':'+(scope==='all'?'project':'all'))+
+      item('advisorEnd','ShieldOff','Retirer le rôle de conseiller','Cet agent ne pourra plus réorienter ni arrêter les autres.',a.id):
+    item('advisor','ShieldCheck','Promouvoir conseiller','Lui permettre de réorienter et d’arrêter les autres agents, en votre nom.',a.id))
+}
+async function loadAdvisors(){
+  if(s.offline||remote())return
+  const roles=await api.advisors()
+  const before=JSON.stringify(s.advisors)
+  s.advisors=roles
+  if(before!==JSON.stringify(roles)&&!$('#find')?.value)navigation()
+}
 // Menu contextuel et fiche partagent les mêmes commandes.
 async function context(value,el,event){
   const parts=value.split(':')
@@ -419,7 +438,7 @@ async function context(value,el,event){
     item('new','MessageSquarePlus','Nouveau fil','Conversation vide avec cet agent. Aucun agent supplémentaire ne sera lancé.',id)+
     '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans son dossier','Garder cet agent en tête de son dossier.',id)+
     item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
-    (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))
+    (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))+advisorItems(a)
   if(type==='label'&&l&&!s.offline)html=head(l.name)+
     item('newLabel','FolderPlus','Créer un sous-dossier','Ajouter un dossier fils dans '+l.name+'.',id)+
     item('editLabel','Pencil','Renommer ou déplacer','Changer le nom ou le dossier parent.',id)+
@@ -812,7 +831,7 @@ export function startNavigation(){
         (browser?'<form action="./logout" method="post"><button type="submit" class="bt outlined">Déconnecter cet appareil</button></form>':''))
       $('[data-act="station"]',d)?.focus()
     },
-    context,project:pickProject,newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
+    loadAdvisors,context,project:pickProject,newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
     directory:id=>editScope(id,'directory'),projectSettings:id=>editScope(id,'project'),
     async profile(id){
       const a=agent(id||s.f?.target)

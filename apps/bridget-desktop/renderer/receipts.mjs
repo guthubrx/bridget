@@ -22,7 +22,7 @@ const list=v=>Array.isArray(v)?v:[]
 let confirming=null
 async function nativeConfirmation(request,description){
   if(confirming)throw Error('Une confirmation est déjà ouverte.')
-  const d=dialog(request.kind==='access'?(request.choice==='off'?'Retirer l’accès':'Autoriser l’accès complet'):'Confirmer la réponse','<div class="stack"><div class="copyable verbatim">'+esc(description)+'</div><div class="prompt">'+
+  const d=dialog(request.kind==='access'?(request.choice==='off'?'Retirer l’accès':'Autoriser l’accès complet'):request.kind==='advisor'?'Confirmer le rôle de conseiller':'Confirmer la réponse','<div class="stack"><div class="copyable verbatim">'+esc(description)+'</div><div class="prompt">'+
     waiting('Vérification de la demande')+'</div></div>','wide',()=>{
       if(confirming?.id&&!confirming.sent)api.confirm({id:confirming.id,key:'Escape'}).catch(fail)
       confirming=null
@@ -54,6 +54,11 @@ function confirmed(e){
   if(e.exitCode===125){
     closeDialog()
     return toast('Décision annulée avant envoi.')
+  }
+  if(prompt.request.kind==='advisor'&&e.exitCode===0){
+    closeDialog()
+    go('loadAdvisors').catch(fail)
+    return toast(prompt.request.choice==='revoke'?'Rôle de conseiller retiré.':'Conseiller nommé.')
   }
   const message=prompt.request.kind==='access'?(prompt.request.choice==='off'?'Accès retiré.':'Accès donné. Vous pouvez lancer vos agents.'):'Réponse transmise. La fin du travail sera confirmée séparément.'
   prompt.info.innerHTML=e.exitCode===0?note(message)+
@@ -196,6 +201,17 @@ function launchAccess(choice='full'){
     'Les agents lancés depuis Bridget Desktop pourront modifier les fichiers, lancer des commandes et utiliser le réseau sans demander.\n\nCet accord vaut pour tous vos projets sur ce poste. Vous pourrez le retirer dans Paramètres.':
     'Bridget Desktop ne pourra plus lancer d’agent sur ce poste. Les travaux déjà commencés ne sont pas arrêtés.')
 }
+// Promotion au clic droit : « ce projet » par défaut, confirmation au clavier.
+async function chooseRole(value){
+  const [id,choice='project']=value.split(':')
+  const a=s.agents.find(row=>row.id===id)
+  if(!a)throw Error('Cet agent n’est plus dans la colonne.')
+  const text=choice==='revoke'?['Retirer le rôle de conseiller à « '+a.name+' »','Il ne pourra plus réorienter ni arrêter les autres agents. Ses conversations et son travail continuent.']:
+    ['Nommer « '+a.name+' » conseiller'+(choice==='all'?' pour tous les projets':' pour ce projet'),
+      'Il pourra écrire aux autres agents en plein travail, les réorienter et les arrêter, en votre nom.',
+      'Il ne pourra nommer personne ni élargir des droits. Vous pouvez retirer ce rôle à tout moment par un clic droit.']
+  return nativeConfirmation({kind:'advisor',project:a.project,agent:id,choice},text.join('\n\n'))
+}
 function contact(p,address){
   return address&&s.agents.find(a=>a.project===p.id&&a.address===address)
 }
@@ -270,7 +286,7 @@ async function subagent({host,p,t}){
 export function startReceipts(){
   document.addEventListener('native',event=>confirmed(event.detail))
   register({
-    launchAccess,
+    launchAccess,advisor:id=>chooseRole(id),advisorAll:id=>chooseRole(id),advisorEnd:id=>chooseRole(id+':revoke'),
     readProjectQuestions:({container,project})=>questions(container,{project}),
     'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
     async openChild(id){

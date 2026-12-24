@@ -1,0 +1,30 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { Store } from '../main/store.mjs'
+import { Bridge } from '../main/bridge.mjs'
+
+test('le rôle de conseiller suit la session actuelle de chaque agent',async t=>{
+  const s=new Store(':memory:')
+  t.after(()=>s.close())
+  const p=s.project('/projet')
+  s.editProject(p.id,{settings:{bridget:true}})
+  const contact=s.agent(p.id,{name:'Voix',kind:'contact',address:randomUUID()})
+  const own=s.agent(p.id,{name:'Pilote',kind:'auto'})
+  const fresh=s.agent(p.id,{name:'Neuf',kind:'auto'})
+  const f=s.newThread(own.id,'Quai')
+  const bridge=new Bridge({store:s,emit:()=>{}})
+  assert.equal(bridge.addressOf(s.must('agents',contact.id)),contact.address)
+  assert.equal(bridge.addressOf(s.must('agents',fresh.id)),null,'rien à nommer avant un premier travail')
+  const [before,current]=[randomUUID(),randomUUID()]
+  for(const [child,started] of [[before,10],[current,20]])
+    s.run("INSERT INTO jobs(key,thread,project,kind,phase,payload,child,started,details) VALUES(?,?,?,'mission','finished','{}',?,?,'{}')",randomUUID(),f.id,p.id,child,started)
+  assert.equal(bridge.addressOf(s.must('agents',own.id)),current)
+  let answer={advisors:[{agent_id:current,scope:'all'},{agent_id:contact.address,scope:'project'},{agent_id:randomUUID(),scope:'all'},{agent_id:'x',scope:'all'}]}
+  bridge.read=async(_p,args)=>{assert.deepEqual(args,['advisor','list','--json']);if(!answer)throw Error('commande inconnue');return answer}
+  assert.deepEqual(await bridge.advisors(p),{[own.id]:'all',[contact.id]:'project'})
+  answer={advisors:[{agent_id:before,scope:'all'}]}
+  assert.deepEqual(await bridge.advisors(p),{})
+  answer=null
+  assert.equal(await bridge.advisors(p),null,'un service plus ancien ne propose pas ce rôle')
+})

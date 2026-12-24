@@ -16,7 +16,7 @@ export function duration(ms){
 }
 export const state={projects:[],businessProjects:[],agents:[],groups:[],labels:[],agentLabels:[],jobs:[],recent:[],alerts:[],prefs:{},view:{},p:null,f:null,rail:null,
   trail:[],index:-1,panel:null,tabs:[],terminal:false,termFull:false,wide:false,compact:false,settings:null,
-  children:new Map(),streams:new Map(),online:new Map()}
+  children:new Map(),advisors:null,streams:new Map(),online:new Map()}
 export const project=id=>state.projects.find(p=>p.id===id)
 export const businessProject=id=>state.businessProjects.find(b=>b.id===id)
 export const agent=id=>state.agents.find(a=>a.id===id)

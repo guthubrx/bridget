@@ -4,7 +4,7 @@ import { hostname } from 'node:os'
 import { environment, program, readService, run } from './system.mjs'
 import { requireThat, uuid } from './store.mjs'
 
-const sourceLabels={agents:'le répertoire',delegate:'les modèles',usage:'les quotas',task:'les missions',
+const sourceLabels={agents:'le répertoire',advisor:'les conseillers',delegate:'les modèles',usage:'les quotas',task:'les missions',
   questions:'les questions',journal:'le journal de l’agent'}
 const seconds=()=>Math.floor(Date.now()/1000)
 const list=v=>Array.isArray(v)?v:[]
@@ -461,6 +461,20 @@ export class Bridge {
     const mandate=({discovery:'read',development:'edit',full:'edit'})[v?.operator_grant]||null
     return {full,scope,mandate,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
       record:last?.record||null,pending:Boolean(last&&['preparing','unknown'].includes(last.stage))}
+  }
+  // Adresse Bridget d'un profil : fixe pour un contact, celle de sa dernière mission sinon.
+  addressOf(agent){
+    return agent.address||this.store.one(`SELECT j.child FROM jobs j JOIN threads t ON t.id=j.thread
+      WHERE t.agent=? AND j.kind='mission' AND j.child IS NOT NULL ORDER BY j.started DESC,j.rowid DESC LIMIT 1`,agent.id)?.child||null
+  }
+  // Rôles donnés par l'utilisateur, tous projets confondus. null : ce service ne connaît pas encore ce rôle.
+  async advisors(p){
+    let rows
+    try{rows=list((await this.read(p,['advisor','list','--json']))?.advisors)}
+    catch{return null}
+    const scopes=new Map(rows.filter(r=>uuid(r.agent_id)&&['project','all'].includes(r.scope)).map(r=>[r.agent_id,r.scope]))
+    return Object.fromEntries(this.store.all('SELECT id,address FROM agents')
+      .map(a=>[a.id,scopes.get(this.addressOf(a))]).filter(([,scope])=>scope))
   }
   async authorize(p,options){
     const rights=await this.rights(p)

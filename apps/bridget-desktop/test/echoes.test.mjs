@@ -1,0 +1,57 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { echoes,sameAnswer } from '../renderer/echoes.mjs'
+import { withoutRelay } from '../renderer/envelope.mjs'
+
+const min=n=>1798103673000+n*60000
+const head='↪ Réponse à 5c93a22b-fdb2-4806-ad29-44ed37869e5f (relayée par Bridget) :\n\n'
+const long='Les deux invitations sont parties. Tu avais bien envoyé la première, et la seconde est partie juste après.'
+function exchange(){
+  const [a,b]=[randomUUID(),randomUUID()]
+  const back=(id,key,at,turn)=>({id,role:'integration',time:min(at),body:'💬 Message Bridget de l’utilisateur (id '+key+') :\n\ntexte',meta:{turn}})
+  const messages=[{id:1,role:'user',job:a,time:min(0),body:'Ouvre l’autre'},back(2,a,0,'t1'),
+    {id:3,role:'user',job:b,time:min(2),body:'C’est envoyé'},
+    {id:4,role:'assistant',time:min(8),body:head+long,meta:{turn:'t1'}},
+    {id:5,role:'assistant',job:a,time:min(8.2),body:head+'Je vérifie laquelle est partie.\n\n'+head+long,meta:{}},
+    back(6,b,8.3,'t2'),
+    {id:7,role:'assistant',time:min(9.3),body:head+'Oui',meta:{turn:'t2'}},{id:8,role:'assistant',job:b,time:min(9.4),body:head+'Oui',meta:{}}]
+  const jobs=[{key:a,kind:'message',phase:'finished',result:5,details:{}},{key:b,kind:'message',phase:'finished',result:8,details:{mode:'queued_peer_busy'}}]
+  return {messages,jobs}
+}
+test('un message mis en attente se lit après la réponse en cours, sans réponse en double',()=>{
+  const f=exchange(),e=echoes(f)
+  const seen=e.order.filter(m=>!e.hidden.has(m.id)&&!e.silent.has(m.id)).map(m=>m.id)
+  assert.deepEqual(seen,[1,4,3,7])
+  assert.equal(e.order.length,f.messages.length,'aucun message perdu')
+  assert.equal(e.readAt.get(3),min(8.3))
+  assert.equal(e.readAt.has(1),false)
+  assert.equal(e.answers.get(4).key,f.jobs[0].key)
+})
+test('tant que l’agent ne l’a pas lu, le message en attente reste en bas',()=>{
+  const f=exchange()
+  f.messages=f.messages.filter(m=>m.id<=5)
+  Object.assign(f.jobs[1],{phase:'accepted',result:null})
+  const e=echoes(f)
+  assert.equal(e.order.at(-1).id,3)
+  assert.ok(e.waiting.has(3))
+  f.jobs[1].phase='failed'
+  assert.deepEqual(echoes(f).order.map(m=>m.id),[1,2,3,4,5],'un envoi refusé garde sa place')
+})
+test('deux réponses différentes restent visibles',()=>{
+  assert.equal(sameAnswer(head+'Oui, et voici le détail complet de la livraison.','Oui'),false)
+  assert.equal(sameAnswer(head+'Oui','Oui'),true)
+  assert.equal(sameAnswer(head+'Une autre conclusion',long),false)
+  assert.equal(withoutRelay(head+'Début\n\n'+head+'Fin'),'Début\n\nFin')
+})
+test('un lot rattache chaque message, et reste visible s’il porte ceux d’autres agents',()=>{
+  const f=exchange(),[a,b]=f.jobs.map(j=>j.key)
+  const group=n=>({id:9,role:'integration',time:min(10),meta:{turn:'t3'},body:'📥 '+n+' messages Bridget groupés :\n── 1/2 — de moi (id '+a+') ──\nun\n── 2/2 — de moi (id '+b+') ──\ndeux'})
+  f.messages=[f.messages[0],f.messages[2],group(2)]
+  let e=echoes(f)
+  assert.ok(e.silent.has(9))
+  assert.deepEqual(e.order.map(m=>m.id),[1,3,9])
+  f.messages[2]=group(3)
+  e=echoes(f)
+  assert.equal(e.silent.has(9),false)
+})

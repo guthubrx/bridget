@@ -156,7 +156,14 @@ async function selectView({id,index,home,link,keepReturn,receipt}){
 }
 
 const observed=new Map()
+let rolesAt=0
+function refreshRoles(){
+  if(s.stopping||s.offline||Date.now()-rolesAt<60000)return
+  rolesAt=Date.now()
+  go('loadAdvisors').catch(()=>{})
+}
 async function refreshChildren(){
+  refreshRoles()
   const p=s.p
   if(!enabled('bridget',p)||!p||s.stopping||s.offline)return
   const time=Date.now()

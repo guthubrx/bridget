@@ -6,7 +6,9 @@ const uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 const notices=[/^Pas d['’]accusé de réception/u,/^— Réponds dans ce tour : Bridget transmettra/u,/^Consulte ce fil avec l['’]outil bridget_thread/u,
   /^Instruction de l['’]utilisateur : réponds normalement/u,/^⚠ Tu DOIS répondre à /u]
 const relayed=/^↪ Réponse à [^\n]*?\(relayée par Bridget\)\s*:\s*/u
-export const withoutRelay=text=>String(text||'').replace(relayed,'')
+// L'en-tête revient au milieu du texte quand l'agent a écrit plusieurs fois.
+const everyRelay=new RegExp(relayed.source,'gmu')
+export const withoutRelay=text=>String(text||'').replace(everyRelay,'')
 export const relayTarget=text=>relayed.test(text)?new RegExp('^↪ Réponse à ('+uuid+')','iu').exec(text)?.[1]?.toLowerCase()||'':null
 
 // Seul le dernier paragraphe peut être une consigne de transport.
