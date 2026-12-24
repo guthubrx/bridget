@@ -196,7 +196,10 @@ export class Actions {
   }
   // Un seul message à la fois, dans l'ordre affiché. Une issue inconnue ou une
   // décision en attente retient la suite : aucun second agent ne démarre.
-  async release(thread){
+  release(thread){
+    return this.releaseNext(thread).catch(error=>{if(this.store.db.isOpen)this.emit({type:'issue',message:error.message})})
+  }
+  async releaseNext(thread){
     if(this.releasing.has(thread)||!this.store.db.isOpen||this.occupied(thread,true))return
     const row=this.store.waiting.list(thread)[0]
     if(!row||row.state!=='held'||row.note)return
@@ -223,7 +226,8 @@ export class Actions {
     if(operation==='edit')result=waiting.edit(id,text)
     else if(operation==='move')waiting.move(id,before||null)
     else if(operation==='remove')waiting.remove(id)
-    else if(operation==='now')result=await this.pushHeld(row)
+    // Le travail a pu finir pendant la tentative : ne pas laisser le message bloqué.
+    else if(operation==='now')try{result=await this.pushHeld(row)}finally{this.release(thread)}
     else throw Error('Action inconnue pour ce message.')
     if(operation!=='now')this.release(thread)
     this.emit({type:'text',thread})
@@ -234,8 +238,11 @@ export class Actions {
     store.waiting.editable(row)
     if(!this.occupied(f.id)){
       store.waiting.mark(row.id,'held')
-      store.waiting.move(row.id,store.waiting.list(f.id)[0]?.id===row.id?null:store.waiting.list(f.id)[0].id)
+      const first=store.waiting.list(f.id)[0]
+      if(first.id!==row.id)store.waiting.move(row.id,first.id)
       await this.release(f.id)
+      const left=store.waiting.list(f.id).find(w=>w.id===row.id)
+      requireThat(!left,left?.note||'Ce message attend encore. Vérifiez la demande précédente.')
       return {sent:true}
     }
     const active=store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)

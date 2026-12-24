@@ -187,3 +187,36 @@ test('lire d’ici retrouve le passage malgré la mise en forme et choisit la bo
   assert.equal(passageStart(body,{text:'absent',prefix:0}),-1)
   assert.equal(passageStart(body,{text:' … ',prefix:0}),-1)
 })
+
+test('envoyer maintenant part avec le bon message quand l’agent vient de finir',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  const {waiting:a}=await e.send(f,'A')
+  await e.send(f,'B')
+  // Retenir la file par une note, comme après un refus, puis finir le travail.
+  s.waiting.mark(a,'held','Refus précédent')
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  await tick()
+  e.state.status='running'
+  assert.deepEqual(s.waiting.list(f.id).map(w=>w.text),['A','B'])
+  await e.actions.held({id:a,operation:'now'})
+  assert.deepEqual(s.waiting.list(f.id).map(w=>w.text),['B'])
+  assert.ok(e.calls.at(-1)[1].task.endsWith('A'))
+})
+
+test('un refus reçu juste après la fin du travail ne bloque pas le message',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  const {waiting}=await e.send(f,'Suite')
+  e.state.reply=async a=>{
+    e.state.status='result_available'
+    await e.actions.inspect(first.key)
+    await tick()
+    e.state.status='running'
+    return {id:a.id,status:'refused'}
+  }
+  await assert.rejects(e.actions.held({id:waiting,operation:'now'}))
+  await until(()=>s.waiting.list(f.id).length===0)
+  assert.equal(e.calls.filter(c=>c[0]==='bridget_task_continue').length,1)
+})
