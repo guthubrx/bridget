@@ -26,16 +26,22 @@ export function normalizeTempoRate(speed){
 export function applyWavTempo(buf,rate,{ffmpegBin}={}){
   const tempo=Math.round(Math.max(0.7,Math.min(1.5,Number(rate)||1))*100)/100
   if(Math.abs(tempo-1)<0.02)return Promise.resolve({buffer:buf,applied:true})
-  if(!parseWavPcm(buf))return Promise.resolve({buffer:buf,applied:false})
+  const parsed=parseWavPcm(buf)
+  if(!parsed)return Promise.resolve({buffer:buf,applied:false})
   const bin=ffmpegBin||findFfmpeg()
+  const sr=String(parsed.sampleRate)
+  const ch=String(parsed.channels)
   return new Promise(resolve=>{
     let settled=false
     const done=res=>{if(!settled){settled=true;clearTimeout(timer);resolve(res)}}
     let child
     try{
-      child=spawn(bin,['-hide_banner','-loglevel','error','-f','wav','-i','pipe:0','-filter:a','atempo='+tempo.toFixed(2),'-f','wav','-acodec','pcm_s16le','pipe:1'],{
-        stdio:['pipe','pipe','ignore'],windowsHide:true
-      })
+      child=spawn(bin,[
+        '-hide_banner','-loglevel','error',
+        '-f','s16le','-ar',sr,'-ac',ch,'-i','pipe:0',
+        '-filter:a','atempo='+tempo.toFixed(2),
+        '-f','s16le','-ar',sr,'-ac',ch,'pipe:1'
+      ],{stdio:['pipe','pipe','ignore'],windowsHide:true})
     }catch{
       return done({buffer:buf,applied:false})
     }
@@ -52,12 +58,12 @@ export function applyWavTempo(buf,rate,{ffmpegBin}={}){
     child.on('error',()=>done({buffer:buf,applied:false}))
     child.on('close',code=>{
       if(code!==0||!chunks.length)return done({buffer:buf,applied:false})
-      const out=Buffer.concat(chunks)
-      if(!parseWavPcm(out))return done({buffer:buf,applied:false})
-      done({buffer:out,applied:true})
+      const outPcm=Buffer.concat(chunks)
+      if(outPcm.length<parsed.channels*2)return done({buffer:buf,applied:false})
+      done({buffer:buildWavPcm(parsed,outPcm),applied:true})
     })
     child.stdin.on('error',()=>{})
-    child.stdin.end(buf)
+    child.stdin.end(parsed.pcm)
   })
 }
 

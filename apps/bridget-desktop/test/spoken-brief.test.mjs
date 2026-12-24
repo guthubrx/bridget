@@ -568,9 +568,11 @@ test('réglage de vitesse côté serveur (atempo sans changer la hauteur) et rep
   const fallback=await applyWavTempo(wav,0.85,{ffmpegBin:'/chemin/inexistant/ffmpeg'})
   assert.equal(fallback.applied,false)
   assert.equal(fallback.buffer,wav)
-  // Avec le vrai ffmpeg installé sur Mac : ralentir à 0,85× allonge la durée d'environ 1 / 0,85 (~1,18×).
+  // Avec le vrai ffmpeg installé sur le poste : ralentir à 0,85× allonge la durée d'environ 1 / 0,85 (~1,18×).
+  const hasFfmpeg=existsSync('/opt/homebrew/bin/ffmpeg')||existsSync('/usr/local/bin/ffmpeg')||existsSync('/usr/bin/ffmpeg')
   const slowed=await applyWavTempo(wav,0.85)
-  if(slowed.applied){
+  if(hasFfmpeg){
+    assert.equal(slowed.applied,true,'ffmpeg doit appliquer le changement de vitesse sur flux PCM')
     const slowedDur=parseWavPcm(slowed.buffer).pcm.length/2/24000
     assert.ok(slowedDur>baseDur*1.10&&slowedDur<baseDur*1.26,'Durée attendue ~1,18× ('+(baseDur/0.85).toFixed(2)+'s), obtenu '+slowedDur.toFixed(2)+'s')
   }
