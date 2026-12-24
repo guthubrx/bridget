@@ -3925,9 +3925,7 @@ function handleTriggerBankedReset({ engine, subscriptionId, account }) {
   const url = account.reset_url || (engine === "claude" ? "https://claude.ai/settings/usage" : "https://chatgpt.com/codex/settings/usage");
   const now = Math.floor(Date.now() / 1000);
   const exps = (account.manual_reset_expirations || []).filter((t) => t > now).sort((a, b) => a - b);
-  const expText = exps.length
-    ? exps.map((t) => new Date(t * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" })).join(", ")
-    : "";
+  const expText = exps.map((t) => new Date(t * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" })).join(", ");
   const plan = [account.plan_label, account.monthly_price ? `${account.monthly_price} ${account.currency || "$"}/mois` : ""].filter(Boolean).join(" · ");
   openResetPopupWindow(url);
   const body = `<p>La page officielle du fournisseur vient de s'ouvrir dans une fenêtre dédiée. Vérifiez que vous êtes connecté sur le bon compte avant d'utiliser la recharge.</p>

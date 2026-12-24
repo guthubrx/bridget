@@ -39,6 +39,7 @@ function windowDurationSecs(w, forcedLabel) {
   return 0;
 }
 const toneForRem = (rem, status) => (status === "rejected" || rem <= 10 ? "err" : (rem <= 30 ? "warn" : "ok"));
+const quotaExhausted = (w) => w.remaining_percent === 0 || w.status === "rejected" || w.status === "rate_limit_reached";
 
 function renderPacingGauge(label, w, now, idleText, lang) {
   if (!w) {
@@ -48,7 +49,7 @@ function renderPacingGauge(label, w, now, idleText, lang) {
   const hasPct = typeof w.remaining_percent === "number";
   const rem = hasPct ? Math.max(0, Math.min(100, w.remaining_percent)) : (isReset ? 100 : null);
   const tone = isReset ? "ok" : (rem !== null ? toneForRem(rem, w.status) : "ok");
-  const blocked = !isReset && (rem === 0 || w.status === "rejected" || w.status === "rate_limit_reached");
+  const blocked = !isReset && quotaExhausted(w);
   const dur = windowDurationSecs(w, label);
 
   if (w.status === "idle" || isReset || !w.resets_at || !dur || rem === null) {
@@ -83,7 +84,6 @@ function renderPacingGauge(label, w, now, idleText, lang) {
     midTxt = lang === "en" ? "low quota" : "quota faible";
     midCls = "u-warn";
   } else if (w.delta_1h >= 20) {
-    // La hausse observée ne permet pas de déduire la cause.
     midTxt = lang === "en" ? `+${w.delta_1h} pts in 1h` : `+${w.delta_1h} pts en 1 h`;
     midCls = "u-ok";
   } else if (leftSecs > 0 && used >= 3 && timeElapsed >= 5) {
@@ -210,7 +210,7 @@ function renderVendorModeControls(engine, arbitrageData, list, lang) {
 function isAccountExhausted(s) {
   if (!s || s.logged_in === false) return false;
   const longWins = (s.windows || []).filter((w) => !isFiveHourWindow(w) && (typeof w.remaining_percent === "number" || w.status === "rejected" || w.status === "rate_limit_reached"));
-  return longWins.length > 0 && longWins.every((w) => w.status === "rejected" || w.status === "rate_limit_reached" || w.remaining_percent === 0);
+  return longWins.length > 0 && longWins.every(quotaExhausted);
 }
 
 function renderEnergyAlertsBanner(subs, trajsBySub, now, lang) {
@@ -220,25 +220,18 @@ function renderEnergyAlertsBanner(subs, trajsBySub, now, lang) {
     if (s.source_state === "inactive_cached") continue;
     const tag = `${s.provider_label || s.engine} (${s.account_label})`;
     if (s.logged_in === false) { disconnected.push(tag); continue; }
-    const short = (s.windows || []).find((w) =>
-      isFiveHourWindow(w)
-      && w.status !== "reset_elapsed"
-      && (w.status === "rejected" || w.status === "rate_limit_reached"
-        || (typeof w.remaining_percent === "number" && w.remaining_percent <= 15)));
+    const short = (s.windows || []).filter(isFiveHourWindow).find((w) =>
+      w.status !== "reset_elapsed" && (quotaExhausted(w) || (typeof w.remaining_percent === "number" && w.remaining_percent <= 15)));
     if (short) {
-      const blocked = short.status === "rejected" || short.status === "rate_limit_reached" || short.remaining_percent === 0;
+      const blocked = quotaExhausted(short);
       const status = blocked ? (en ? "exhausted" : "épuisé") : `${Math.round(short.remaining_percent)} % ${en ? "left" : "restants"}`;
       const next = blocked && short.resets_at > now ? ` (${en ? "next cycle" : "prochain cycle"} ${formatDateTime(short.resets_at, lang)})` : "";
       shortLimits.push(`${s.account_label} : ${status}${next}`);
     }
     if (isAccountExhausted(s)) { exhausted.push(tag); continue; }
     const lowWin = (s.windows || []).find((w) => !isFiveHourWindow(w) && typeof w.remaining_percent === "number" && w.remaining_percent > 0 && w.remaining_percent <= 15);
-    const riskT = (trajsBySub.get(s.id) || []).find((t) => t.wall_status === "risk" && typeof t.remaining_percent === "number" && t.remaining_percent <= 35);
-    if (lowWin) {
-      risks.push(`${tag} : ${Math.round(lowWin.remaining_percent)} %`);
-    } else if (riskT) {
-      risks.push(`${tag} : ${Math.round(riskT.remaining_percent)} %`);
-    }
+    const risk = lowWin || (trajsBySub.get(s.id) || []).find((t) => t.wall_status === "risk" && typeof t.remaining_percent === "number" && t.remaining_percent <= 35);
+    if (risk) risks.push(`${tag} : ${Math.round(risk.remaining_percent)} %`);
   }
   const parts = [];
   if (shortLimits.length) parts.push(`${en ? "5-hour quota" : "Quota de 5 h"} : ${shortLimits.join(", ")}`);
