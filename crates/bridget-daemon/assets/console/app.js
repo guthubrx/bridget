@@ -3227,6 +3227,7 @@ async function loadUsage(forceRefresh = false, silent = false, subscriptionId = 
     }
   } catch (e) {
     if (!silent) showFeedback("err", "✕", `Quotas : ${e.message}`);
+    return false;
   } finally {
     state.usageRefreshing = false;
     state.usageRefreshingId = null;
@@ -3235,6 +3236,7 @@ async function loadUsage(forceRefresh = false, silent = false, subscriptionId = 
     if (state.activeView === "energy") render();
     maybeApplyDirectedAccountAction();
   }
+  return true;
 }
 
 async function handleUpdatesGlobal(automatic) {
@@ -3836,7 +3838,7 @@ function handleEditSubscriptionProfile(engine, accountKey, current, options) {
         <label class="field"><span>Tarif mensuel</span><input id="profPrice" type="number" min="0" step="1" value="${esc(cur.monthly_price ?? "")}" placeholder="200" /></label>
         <label class="field"><span>Devise</span><select id="profCur"><option value="€" ${cur.currency === "€" ? "selected" : ""}>€</option><option value="$" ${cur.currency !== "€" ? "selected" : ""}>$</option></select></label>
       </div>
-      <label class="field"><span>Page officielle d'usage / reset (optionnel)</span><input id="profUrl" type="url" value="${esc(cur.reset_url || "")}" placeholder="https://claude.ai/settings/usage" /></label>`;
+      <label class="field"><span>Page officielle des quotas (facultatif)</span><input id="profUrl" type="url" value="${esc(cur.reset_url || "")}" placeholder="https://claude.ai/settings/usage" /></label>`;
   const renewalFields = `<label class="field"><span>Fin de la période payée (renouvellement)</span><input id="profRenewal" type="date" value="${esc(epochToDateInput(cur.renewal_at))}" /></label>
       <label class="u-label-check-start"><input id="profCancelled" type="checkbox" ${cur.subscription_cancelled || cancelFlow ? "checked" : ""} /> <span>Résilié chez le fournisseur : l'abonnement s'arrête à cette date, sans renouvellement</span></label>
       ${billingUrl ? `<div><button type="button" class="btn sm" id="profBillingBtn">Ouvrir la page de l'abonnement ${esc(vendorName)} ↗</button></div>` : ""}`;
@@ -3925,31 +3927,34 @@ function handleTriggerBankedReset({ engine, subscriptionId, account }) {
   const exps = (account.manual_reset_expirations || []).filter((t) => t > now).sort((a, b) => a - b);
   const expText = exps.length
     ? exps.map((t) => new Date(t * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" })).join(", ")
-    : "non précisée";
+    : "";
   const plan = [account.plan_label, account.monthly_price ? `${account.monthly_price} ${account.currency || "$"}/mois` : ""].filter(Boolean).join(" · ");
   openResetPopupWindow(url);
-  const body = `<p>La page officielle du fournisseur vient de s'ouvrir dans une fenêtre dédiée. Vérifiez que vous êtes connecté sur le bon compte avant d'activer le reset.</p>
+  const body = `<p>La page officielle du fournisseur vient de s'ouvrir dans une fenêtre dédiée. Vérifiez que vous êtes connecté sur le bon compte avant d'utiliser la recharge.</p>
     <dl class="kv">
       <dt>Compte cible</dt><dd><strong>${esc(account.account_label || account.account_key)}</strong></dd>
       <dt>Forfait</dt><dd>${esc(plan || engine)}</dd>
-      <dt>Resets en banque</dt><dd>${esc(String(account.manual_resets_available || 0))} (exp. ${esc(expText)})</dd>
+      <dt>Recharges en réserve</dt><dd>${esc(String(account.manual_resets_available || 0))}${expText ? ` (jusqu’au ${esc(expText)})` : " (date limite inconnue)"}</dd>
       <dt>Quota 7j actuel</dt><dd>${typeof account.remaining_7d_percent === "number" ? `${account.remaining_7d_percent} %` : "-"}</dd>
     </dl>
-    <div id="resetConfirmMsg" class="row-sub">Une fois le reset déclenché dans la fenêtre du fournisseur, cliquez sur « Actualiser et vérifier » ci-dessous.</div>`;
-  openModal("Activer un reset en banque", body, [
+    <div id="resetConfirmMsg" class="row-sub">Une fois la recharge utilisée dans la fenêtre du fournisseur, actualisez les compteurs ci-dessous.</div>`;
+  openModal("Utiliser une recharge en réserve", body, [
     { label: "Rouvrir la fenêtre", onClick: () => openResetPopupWindow(url) },
     { label: "Fermer", onClick: closeModal },
     {
-      label: "J'ai activé le reset · Actualiser",
+      label: "J'ai utilisé la recharge · Actualiser",
       primary: true,
       onClick: async () => {
         const msgEl = document.getElementById("resetConfirmMsg");
-        if (msgEl) msgEl.textContent = "Actualisation de la sonde à 0 jeton…";
+        if (msgEl) msgEl.textContent = "Actualisation des compteurs…";
         try { if (resetPopupRef && !resetPopupRef.closed) resetPopupRef.close(); } catch {}
-        await loadUsage(true, true, subscriptionId || null);
+        if (!(await loadUsage(true, true, subscriptionId || null))) {
+          if (msgEl) msgEl.textContent = "Actualisation impossible. Réessayez pour vérifier le quota.";
+          return;
+        }
         await loadArbitrage(true);
         closeModal();
-        showFeedback("ok", "✓", `Sonde actualisée pour ${account.account_label || account.account_key}.`);
+        showFeedback("ok", "✓", `Compteurs relus pour ${account.account_label || account.account_key}.`);
       },
     },
   ]);
