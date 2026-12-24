@@ -1,4 +1,4 @@
-import { limitedUntil } from './client.mjs'
+import { limitedUntil,takeSentRequest } from './client.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
   done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
@@ -22,7 +22,6 @@ const streamTimers=new Map()
 const audioNotices=new Map()
 const preparedBriefs=new Set()
 const seenLastAssistant=new Map()
-const autoSpokenIds=new Set()
 const BRIEF_LABELS={essentiel:'Essentiel',court:'Court',detaille:'Détaillé',complet:'Texte complet'}
 let player=null,preparing=null
 const openStates=new Set()
@@ -32,6 +31,17 @@ function activeBriefLevel(){
   if(s.p?.settings?.spokenBriefDisabled)return 'complet'
   const level=s.prefs?.briefLevel
   return ['essentiel','court','detaille','complet'].includes(level)?level:'court'
+}
+function takeSpokenReply(f){
+  let latest=null
+  for(let i=f.messages.length-1;i>=0;i--){
+    const m=f.messages[i]
+    if(m.role!=='assistant'||m.meta?.partial||echo.hidden.has(m.id))continue
+    // Une réponse synchronisée peut remplacer celle du reçu sans porter sa clé.
+    const key=echo.answers.get(m.id)?.key||m.job
+    if(takeSentRequest(f.id,key))latest??=m
+  }
+  return latest
 }
 function maybePrepareBrief(){
   const f=s.f
@@ -49,11 +59,9 @@ function maybePrepareBrief(){
   const arrived=prev!=null&&last.id>prev
   seenLastAssistant.set(f.id,Math.max(prev||0,last.id))
   const owner=agent(f.agent)
-  const shouldAutoSpeak=arrived&&Boolean(owner?.auto_speak)&&!s.settingsOpen&&!autoSpokenIds.has(last.id)
-  if(shouldAutoSpeak){
-    autoSpokenIds.add(last.id)
-    if(autoSpokenIds.size>200)autoSpokenIds.clear()
-    speakMessage(last.id,{auto:true}).catch(error=>{
+  const reply=takeSpokenReply(f)
+  if(reply&&owner?.auto_speak&&!s.settingsOpen){
+    speakMessage(reply.id,{auto:true}).catch(error=>{
       const msg=String(error?.message||'')
       if(/autoris|autoplay|notallowed/i.test(msg))toast('Cliquez dans la page pour autoriser la lecture automatique.')
     })
