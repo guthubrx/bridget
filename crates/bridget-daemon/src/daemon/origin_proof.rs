@@ -151,6 +151,14 @@ fn exchange(
         if view_source && !crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED {
             return Err("workspace_commit_view_not_enabled".into());
         }
+        // Un ancien worker fermerait sa liaison en recevant une demande inconnue.
+        if matches!(operation, OriginProofOperation::PrivateIdentity { .. })
+            && !worker
+                .capabilities
+                .contains(&WorkerCapability::PrivateIdentityV1)
+        {
+            return Err("operator_host_outdated".into());
+        }
         if view_source
             && (!worker
                 .capabilities

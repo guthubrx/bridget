@@ -195,19 +195,25 @@ pub(super) fn access(
         for (_, agent) in &clients {
             st.operator_grants_in_progress.remove(agent);
         }
-        let open = st
-            .conn_instances
+        st.conn_instances
             .iter()
             .filter(|(_, instance)| clients.iter().any(|(known, _)| known == *instance))
             .map(|(conn, _)| conn.clone())
-            .collect::<Vec<_>>();
-        open
+            .collect::<Vec<_>>()
     };
-    if full {
-        for client in clients {
-            // Un client pas encore prêt recevra son mandat à sa prochaine annonce.
-            let _ = open(state, &client);
-        }
+    if full && !clients.is_empty() {
+        // La décision est enregistrée : ne pas faire attendre sa réponse. Un
+        // client pas encore prêt recevra son mandat à sa prochaine annonce.
+        let state = state.clone();
+        let _ = std::thread::Builder::new()
+            .name("bridget-desktop-access".into())
+            .spawn(move || {
+                for client in clients {
+                    if let Err(code) = open(&state, &client) {
+                        warn!("mandat de Bridget Desktop non établi : {code}");
+                    }
+                }
+            });
     }
     Ok(
         json!({"version":1,"status":if full {"granted"} else {"revoked"},"host":host,"access":"full"}),
@@ -409,7 +415,10 @@ pub(super) fn prevent_delivery(
     if matches!(code, "agent_unavailable" | "operator_project_required")
         && parent_relink_pending(
             "native_sender_primary_absent",
-            task.mission_issued_at.unwrap_or(task.created_at),
+            // Après un redémarrage, le client a le même délai pour revenir.
+            task.mission_issued_at
+                .unwrap_or(task.created_at)
+                .max(st.started_at_unix),
             now,
         )
     {

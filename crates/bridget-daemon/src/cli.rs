@@ -3181,15 +3181,27 @@ fn cmd_desktop_access(args: &[String]) {
             proof,
         },
     };
-    let answer = send_control_request(request);
+    // Le service interroge ce poste, puis chaque projet déjà ouvert.
+    let answer = send_control_request_within(request, std::time::Duration::from_secs(60));
     crate::mcp_identity::forget_credential(&root, name);
     match answer {
-        Ok(DaemonToWrapper::NativeDelegationResult { result }) => {
-            println!("{result}");
-            if !matches!(result["status"].as_str(), Some("granted" | "revoked")) {
+        Ok(DaemonToWrapper::NativeDelegationResult { result }) => match result["status"].as_str() {
+            Some("granted") => println!(
+                "Accès complet donné aux agents lancés depuis Bridget Desktop sur ce poste."
+            ),
+            Some("revoked") => println!(
+                "Accès complet retiré. Bridget Desktop ne lance plus d'agent sur ce poste."
+            ),
+            _ => {
+                eprintln!(
+                    "{}",
+                    result["message"]
+                        .as_str()
+                        .unwrap_or("Bridget a refusé cette demande. Aucun droit n'a changé.")
+                );
                 crate::cli_table::exit(1);
             }
-        }
+        },
         Ok(other) => {
             eprintln!("bridget desktop-access : réponse inattendue : {other:?}");
             crate::cli_table::exit(1);

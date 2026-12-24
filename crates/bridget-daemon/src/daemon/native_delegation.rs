@@ -7661,9 +7661,12 @@ fn failure(code: &str) -> Value {
             | "operator_grant_changed"
             | "operator_recovery_read_only"
             | "operator_host_required"
+            | "operator_host_outdated"
     ) {
         let message = if code == "operator_recovery_read_only" {
             "Demandez au responsable du service de vérifier la version active avant d’accorder ce mandat. Le coordinateur utilise la version de secours. Les droits actuels restent vérifiés et révocables. Cette demande ne les a pas modifiés."
+        } else if code == "operator_host_outdated" {
+            "Mettez Bridget à jour sur ce poste, puis recommencez. Sa version ne sait pas encore confirmer cette demande. Aucun droit n'a changé."
         } else if code == "operator_host_required" {
             "Lancez cette commande sur le poste qui utilise Bridget Desktop, dans une version à jour. Bridget n'a pas pu confirmer qu'elle vient de ce poste. Aucun droit n'a changé."
         } else if code == "operator_grant_changed" {
@@ -7671,7 +7674,7 @@ fn failure(code: &str) -> Value {
         } else if code == "operator_binding_required" {
             "Vérifiez sur le poste concerné que le client de commande est connecté avec sa propre identité. Une session de modèle ne peut recevoir ce mandat. Aucun changement de droit."
         } else {
-            "Ouvrez le dépôt Git sur la machine du client et vérifiez sa liaison au projet avant de confirmer l’autorisation. Le dossier demandé n’a pas été vérifié pour ce client. Les autres projets restent inchangés."
+            "Ouvrez le dossier du projet sur la machine du client et vérifiez sa liaison avant de confirmer l’autorisation. Le dossier demandé n’a pas été vérifié pour ce client. Les autres projets restent inchangés."
         };
         return json!({"version":1,"status":"refused","code":code,"message":message,"detail":{"scope":"this_request","stage":"operator_grant"}});
     }
@@ -16975,7 +16978,10 @@ pub(super) fn native_launch_registry(
 }
 
 /// Même relecture pour un travail déjà commencé, dont le client peut être absent.
-fn resumed_launch_registry(st: &DaemonState, task: &Task) -> Result<AgentRegistry, String> {
+pub(super) fn resumed_launch_registry(
+    st: &DaemonState,
+    task: &Task,
+) -> Result<AgentRegistry, String> {
     task.admitted_parent()?;
     operator_grant::still_recorded(st, task)?;
     if st.delegation_store.revoked_agent(&task.owner)?
@@ -18721,6 +18727,10 @@ fn relaunch_quota_task(st: &mut DaemonState, task: &mut Task, now: i64) -> Resul
     {
         return Err("native_execution_changed".into());
     }
+    // Un retrait arrête la relance, avant comme après le retour du quota.
+    if let Err(code) = operator_grant::still_recorded(st, task) {
+        return fail_quota_task(st, task, &code, now);
+    }
     let control =
         crate::referent_control::read(st.store.connection()).map_err(|error| error.to_string())?;
     if !matches!(
@@ -18753,10 +18763,6 @@ fn relaunch_quota_task(st: &mut DaemonState, task: &mut Task, now: i64) -> Resul
             })
         {
             return Ok(());
-        }
-        // Un retrait pendant l'attente du quota arrête la relance.
-        if let Err(code) = operator_grant::still_recorded(st, task) {
-            return fail_quota_task(st, task, &code, now);
         }
         wait.phase = QuotaWaitPhase::Relaunching;
         *task

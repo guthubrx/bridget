@@ -3650,8 +3650,8 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Accès complet d'un poste. La dernière décision humaine l'emporte : les
-    /// mandats que Bridget Desktop avait reçus sur ce poste sont retirés.
+    /// Accès complet d'un poste. Seuls les mandats issus de cet accès sont
+    /// retirés : un droit limité, donné à un seul client, reste tel quel.
     pub(super) fn set_operator_host(&self, host: &str, full: bool) -> Result<(), String> {
         // Répéter la même décision ne retire aucun droit aux travaux en cours.
         if full && self.operator_host(host)? {
@@ -3666,7 +3666,8 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         };
         run(
             "DELETE FROM native_delegation_grants WHERE owner_instance IN (
-                 SELECT instance FROM native_operator_mandates WHERE json_extract(project,'$.host')=?1)",
+                 SELECT instance FROM native_operator_mandates WHERE json_extract(project,'$.host')=?1
+                 AND json_extract(mandate,'$.provider_policy.access')='full')",
             &[&host],
         )?;
         if full {

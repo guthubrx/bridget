@@ -1220,6 +1220,8 @@ struct DaemonState {
     native_permission_refusals: HashMap<String, String>,
     // Vérifications d'origine en cours, une seule peut valider sa décision par cible.
     operator_grants_in_progress: HashMap<String, Uuid>,
+    /// Un client absent au démarrage a droit au même délai de retour.
+    started_at_unix: i64,
     workspace_work: Arc<Mutex<native_delegation::WorkspaceWork>>,
     /// La projection projet historique ne conserve pas son origine.
     t3_project_connections: HashSet<String>,
@@ -5582,6 +5584,7 @@ impl DaemonState {
             native_permission_facts: HashMap::new(),
             native_permission_refusals: HashMap::new(),
             operator_grants_in_progress: HashMap::new(),
+            started_at_unix: unix_timestamp(),
             workspace_work: Arc::new(Mutex::new(native_delegation::WorkspaceWork::default())),
             t3_project_connections: HashSet::new(),
             observations,
@@ -6703,7 +6706,7 @@ fn reserve_managed_recoveries(
             // Un cache volatil vide après redémarrage ne doit pas transformer
             // cette mission en échec. Les gardes de définition, droits et
             // identité restent appliquées ; l'admission neuve vérifie le nonce.
-            let authorized = native_delegation::native_launch_registry(state, &task)
+            let authorized = native_delegation::resumed_launch_registry(state, &task)
                 .and_then(|_| native_delegation::native_child_env(&task, &mut recovery));
             if let Err(reason) = authorized {
                 native_delegation::fail_restart(state, &mut task, &reason)?;
@@ -12417,6 +12420,31 @@ fn announce_communication_project_inner(
     drop(st);
     if from_desktop && let Err(code) = native_delegation::operator_grant::open(state, conn_id) {
         warn!("mandat de Bridget Desktop non établi : {code}");
+        // Un poste momentanément injoignable sera relu à son prochain signal.
+        if foreign
+            && matches!(
+                code.as_str(),
+                "origin_worker_unavailable" | "origin_proof_busy" | "origin_proof_unavailable"
+            )
+            && let Some(owner) = &owner
+        {
+            let mut st = state.lock().recover_poison();
+            if !st.native_project_retries.contains_key(conn_id) {
+                st.native_project_retries.insert(
+                    conn_id.to_owned(),
+                    NativeProjectRetry {
+                        sequence: announcement_sequence,
+                        owner: owner.clone(),
+                        worker: proof_host.clone(),
+                        source,
+                        command: None,
+                        root: root.to_owned(),
+                        host: host.to_owned(),
+                        worktree: None,
+                    },
+                );
+            }
+        }
     }
     let warnings = if project.is_none() {
         if let Some(diag) = diag_to_log {
@@ -17147,6 +17175,8 @@ fn handle_worker_message(
                     || capabilities.contains(&WorkerCapability::CandidateProbeV2))
                 && (!capabilities.contains(&WorkerCapability::OriginProjectContextV1)
                     || capabilities.contains(&WorkerCapability::OriginProofV1))
+                && (!capabilities.contains(&WorkerCapability::PrivateIdentityV1)
+                    || capabilities.contains(&WorkerCapability::OriginProofV1))
                 && (!capabilities.contains(&WorkerCapability::ModelOptionsV1)
                     || capabilities.contains(&WorkerCapability::ProviderCatalogueV1))
                 && (!capabilities.contains(&WorkerCapability::WorkspaceViewCreateV1)
@@ -17173,6 +17203,7 @@ fn handle_worker_message(
                             | WorkerCapability::ExecutionStatusV1
                             | WorkerCapability::NeutralContextV1
                             | WorkerCapability::ProgramCompatibilityV1
+                            | WorkerCapability::PrivateIdentityV1
                     ) || (crate::workspace_git::COMMIT_VIEW_LAUNCH_ENABLED
                         && matches!(capability, WorkerCapability::WorkspaceViewCreateV1))
                 })

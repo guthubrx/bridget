@@ -32,4 +32,4 @@ Un dossier sans Git est reconnu par son chemin réel, pour un client de commande
 
 Conséquence assumée : tout programme du même compte, sur ce poste, qui utilise la liaison de Bridget Desktop peut lancer un agent avec cet accès. Un tel programme possède déjà les droits de ce compte. Sans cette décision humaine, rien ne change pour les autres utilisateurs.
 
-Une version antérieure ne connaît pas cette politique. Elle refuse ces mandats au lieu de les élargir. Elle ne connaît pas non plus `off` : retirer l'accès avant un retour volontaire à une version antérieure, sinon il redevient actif avec la version suivante.
+Une version antérieure ne connaît pas cette politique. Elle refuse ces mandats au lieu de les élargir. Elle ne connaît pas non plus `off` : avant un retour volontaire à une version antérieure, terminer les travaux lancés depuis Bridget Desktop, puis retirer l'accès. Sinon il redevient actif avec la version suivante, et l'ancienne version peut refuser de démarrer avec un tel travail en cours sur sa machine.

@@ -3472,6 +3472,8 @@ pub enum WorkerCapability {
     WorkspaceViewCreateV1,
     ExecutionStatusV1,
     NeutralContextV1,
+    /// Confirmer qu'une clé privée est conservée sur ce poste.
+    PrivateIdentityV1,
 }
 
 /// Cause C19 fermée partagée avec le reçu/helper ; jamais de texte fournisseur.

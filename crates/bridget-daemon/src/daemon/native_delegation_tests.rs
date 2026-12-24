@@ -32107,7 +32107,11 @@ fn acces_complet_donne_par_une_personne_couvre_tous_les_projets_du_poste() {
     assert!(current().unwrap().is_none());
     // Redonner l'accès sert aussitôt les clients déjà ouverts.
     assert_eq!(ask("human", access(true, Some(&key)))["status"], "granted");
-    assert!(current().unwrap().is_some());
+    let served = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        current().unwrap().is_some()
+    });
+    assert!(served);
     cleanup(&config);
 }
 
@@ -32178,6 +32182,40 @@ fn une_decision_propre_a_un_client_l_emporte_sur_l_acces_du_poste() {
         store.set_operator_host(&host, true).unwrap();
         assert!(store.own_decision(OWNER, "instance-1").unwrap());
         assert!(!store.own_decision("autre", "autre-instance").unwrap());
+    }
+    {
+        // Un droit limité, donné à ce seul client, survit aux décisions du poste.
+        let st = shared.lock().unwrap();
+        let store = &st.delegation_store;
+        let project = st.communication_projects["conn-1"].0.clone().unwrap();
+        let bounded = bridget_transport::protocol::ProviderPermissions {
+            version: 1,
+            source: "operator_grant".into(),
+            run_id: Uuid::new_v4().to_string(),
+            provider_session_id: OWNER.into(),
+            provider_instance_id: "instance-1".into(),
+            revision: 1,
+            driver: "operator".into(),
+            cwd: cwd.clone(),
+            runtime_mode: "approval-required".into(),
+            interaction_mode: "plan".into(),
+            provider_policy: json!({"kind":"project","write":false,"network":false}),
+        };
+        store
+            .set_mandate(&bounded, &project, SpawnPosture::Discovery)
+            .unwrap();
+        for full in [true, false, true] {
+            store.set_operator_host(&host, full).unwrap();
+            assert_eq!(
+                store
+                    .operator_mandate(OWNER, "instance-1")
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                bounded
+            );
+            assert!(store.own_decision(OWNER, "une-autre-instance").unwrap());
+        }
     }
     // Un client absent peut être retiré : il ne retrouve rien à son retour.
     shared.lock().unwrap().router.unregister_by_conn("conn-1");
