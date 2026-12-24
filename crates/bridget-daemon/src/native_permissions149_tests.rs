@@ -2533,6 +2533,145 @@ fn spec262_inherited_ancestor_of_worker_private_space_is_refused_without_changin
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Signalement du 24/12/2026 : fil ouvert sur le projet entier, copie d'un seul
+/// dossier de travail. Toutes les machines refusaient une revue en lecture seule.
+#[test]
+fn readonly_parent_covering_the_copied_worktree_is_narrowed_to_it() {
+    let (root, env, mut mapping, protected) = remote162_fixture("worktree-shared");
+    mapping.source_root = PathBuf::from("/origin162/project/.worktrees/057");
+    let copied = fs::canonicalize(&mapping.remote_root).unwrap();
+    let mut parent = claude_fact(
+        &root,
+        &mapping.remote_root,
+        &env,
+        "bypassPermissions",
+        "native_wrapper",
+        "allow",
+        false,
+    );
+    parent.cwd = "/origin162/project".into();
+    parent.provider_policy["disallowed_tools"] = json!(["WebFetch"]);
+    let project = |parent: &ProviderPermissions, posture, cwd: &Path, commit_view, same_host| {
+        project_remote_permissions_in_operation(
+            parent,
+            &claude_definition(&root, &[]),
+            &mapping,
+            cwd,
+            &env,
+            Some(posture),
+            &protected,
+            &mut PermissionReadOperation::default(),
+            commit_view,
+            same_host,
+        )
+    };
+    let readonly = |parent: &ProviderPermissions| {
+        project(
+            parent,
+            SpawnPosture::Discovery,
+            &mapping.remote_root,
+            false,
+            false,
+        )
+    };
+    parent.provider_policy["additional_directories"] =
+        json!(["/origin162/project", "/origin162/project/.worktrees/057"]);
+    let (policy, posture) = readonly(&parent).unwrap();
+    assert_eq!(posture, SpawnPosture::Discovery);
+    assert_eq!(policy["additional_directories"], json!([copied]));
+    // Les interdictions du parent survivent à la réduction.
+    assert!(
+        policy["disallowed_tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("WebFetch"))
+    );
+    // Droit venu d'un dossier ajouté, fil ouvert ailleurs : même réduction.
+    let mut elsewhere = parent.clone();
+    elsewhere.cwd = "/autre".into();
+    let (policy, _) = readonly(&elsewhere).unwrap();
+    assert_eq!(policy["additional_directories"], json!([copied]));
+    // L'écriture et une exécution hors de la copie gardent l'ancien refus.
+    assert!(
+        project(
+            &parent,
+            SpawnPosture::Development,
+            &mapping.remote_root,
+            false,
+            false
+        )
+        .is_err()
+    );
+    assert!(project(&parent, SpawnPosture::Discovery, &root, false, false).is_err());
+    // Un dossier voisin, sans rapport ou déguisé n'ouvre rien.
+    for outside in [
+        "/origin162/project/.worktrees/058",
+        "/origin162/project/.worktrees/05",
+        "/autre",
+        "/origin162/project/../project",
+    ] {
+        parent.provider_policy["additional_directories"] = json!([outside]);
+        assert!(readonly(&parent).is_err(), "{outside}");
+    }
+    // Bac à sable Codex : la racine large ne donne aucune écriture à l'enfant.
+    let codex = codex_fact(
+        "/origin162/project",
+        json!({"type":"workspaceWrite","writableRoots":["/origin162/project"]}),
+        "never",
+    );
+    let (policy, _) = project_remote_permissions(
+        &codex,
+        &codex_definition(),
+        &mapping,
+        &mapping.remote_root,
+        &env,
+        Some(SpawnPosture::Discovery),
+        &protected,
+    )
+    .unwrap();
+    assert_eq!(
+        policy["sandbox_policy"],
+        json!({"type":"readOnly","networkAccess":false})
+    );
+}
+
+/// Sur la même machine, un dossier du parent plus large que la source existe déjà :
+/// la réduction ne doit pas le retirer en silence.
+#[test]
+fn same_host_readonly_child_keeps_the_wider_parent_directory() {
+    let (root, env, mut mapping, protected) = remote162_fixture("worktree-same-host");
+    // Dossier large, distinct de l'espace privé du worker qui reste protégé.
+    let wider = root.join("large");
+    let source = wider.join("projet");
+    fs::create_dir_all(&source).unwrap();
+    mapping.source_root = source.clone();
+    mapping.remote_root = source.clone();
+    let mut parent = claude_fact(
+        &root,
+        &source,
+        &env,
+        "bypassPermissions",
+        "native_wrapper",
+        "allow",
+        false,
+    );
+    parent.provider_policy["additional_directories"] = json!([wider]);
+    let (policy, _) = project_remote_permissions_in_operation(
+        &parent,
+        &claude_definition(&root, &[]),
+        &mapping,
+        &source,
+        &env,
+        Some(SpawnPosture::Discovery),
+        &protected,
+        &mut PermissionReadOperation::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(policy["additional_directories"], json!([wider]));
+}
+
 #[test]
 fn acp_permissions_bidirectional_translation_and_arguments_preserve_ceiling() {
     let (root, env, mapping, protected) = remote162_fixture("acp-bidirectional");
