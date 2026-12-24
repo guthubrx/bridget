@@ -1856,7 +1856,6 @@ pub(super) fn on_journal_ready(
         && task.child_instance.as_deref() == Some(&instance_id)
         && task.session_resume.is_some()
         && task.session_resumed.is_none()
-        && !task.terminal()
     {
         task.session_resumed = Some(outcome);
         if let Err(error) = st.delegation_store.save(&task) {

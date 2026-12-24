@@ -446,7 +446,9 @@ impl AcpTransport {
         } else {
             Stdio::null()
         };
+        use std::os::unix::process::CommandExt;
         let mut child = Command::new(&options.command)
+            .process_group(0)
             .args(&options.args)
             .envs(context.environment.iter().cloned())
             .stdin(Stdio::piped())
@@ -486,7 +488,6 @@ impl AcpTransport {
             Condvar::new(),
         ));
         let active_session = Arc::new(Mutex::new(None));
-        let child = Arc::new(Mutex::new(child));
         let reader_handle = spawn_reader(
             stdout,
             writer.clone(),
@@ -505,6 +506,11 @@ impl AcpTransport {
         );
 
         let setup = (|| -> Result<(String, bool), TransportError> {
+            // Un adaptateur qui ne lit plus son entrée ne doit pas bloquer
+            // la négociation sur un grand inventaire MCP.
+            if crate::managed_session::StartupBudget::active() {
+                startup_pipe(&writer, true)?;
+            }
             let (client_name, client_version) = match &context.session_config.client_info {
                 Some((name, version)) => (name.as_str(), version.as_str()),
                 None => ("bridget", env!("CARGO_PKG_VERSION")),
@@ -669,20 +675,32 @@ impl AcpTransport {
                     }),
                 );
             }
+            if crate::managed_session::StartupBudget::active() {
+                startup_pipe(&writer, false)?;
+            }
+            crate::managed_session::StartupBudget::check()?;
             Ok((session_id, load_session))
         })();
         let (session_id, load_session) = match setup {
             Ok(session_id) => session_id,
             Err(error) => {
-                writer.lock().recover_poison().take();
-                let mut child = child.lock().recover_poison();
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(child);
-                let _ = reader_handle.join();
+                if let Ok(mut writer) = writer.try_lock() {
+                    writer.take();
+                }
+                let mut owner = crate::transport::RetainedStart::new(child, reader_handle);
+                if owner
+                    .stop(crate::managed_session::StartupBudget::cleanup())
+                    .is_err()
+                {
+                    return Err(TransportError::StartUnconfirmed {
+                        reason: error.to_string(),
+                        owner: Box::new(owner),
+                    });
+                }
                 return Err(error);
             }
         };
+        let child = Arc::new(Mutex::new(child));
         *active_session.lock().recover_poison() = Some(session_id.clone());
 
         let state = Arc::new(Mutex::new(TurnState::Idle));
@@ -824,8 +842,7 @@ impl AcpTransport {
         );
         self.writer.lock().recover_poison().take();
         let mut child = self.child.lock().recover_poison();
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(2));
         drop(child);
         if let Some(handle) = self.reader_handle.lock().recover_poison().take() {
             let _ = handle.join();
@@ -1918,14 +1935,19 @@ fn spawn_reader(
                 }
             }
         }
-        alive.store(false, Ordering::SeqCst);
+        let unexpected_eof = alive.swap(false, Ordering::SeqCst);
         let (queue_state, wakeup) = &*queue;
         let mut queue_state = queue_state.lock().recover_poison();
         queue_state.closed = true;
-        queue_state.provider_eof = true;
+        queue_state.provider_eof = unexpected_eof;
         drain_queue(&mut queue_state, &events, "EOF ACP");
         wakeup.notify_all();
         fail_waiters(&waiters, "EOF ACP");
+        // Après un arrêt demandé, le worker porte déjà le motif terminal
+        // du tour. La fermeture du groupe ne constitue pas un second échec.
+        if !unexpected_eof {
+            return;
+        }
         let message_id = queue_state
             .active
             .as_ref()
@@ -2174,8 +2196,7 @@ fn force_stop_transport(
     drop(queue_state);
     writer.lock().recover_poison().take();
     let mut child = child.lock().recover_poison();
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(2));
     fail_waiters(waiters, reason);
     completions.lock().recover_poison().clear();
 }
@@ -2194,6 +2215,29 @@ fn classify_session_open_error(error: TransportError) -> TransportError {
     error
 }
 
+fn startup_pipe(writer: &Writer, nonblocking: bool) -> Result<(), TransportError> {
+    use std::os::fd::AsRawFd;
+    let writer = writer.lock().recover_poison();
+    let fd = writer
+        .as_ref()
+        .ok_or(TransportError::AgentDead)?
+        .as_raw_fd();
+    // SAFETY: descripteur conservé sous verrou, arguments entiers.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let updated = if nonblocking {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    // SAFETY: même descripteur, aucun pointeur.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, updated) } < 0 {
+        return Err(TransportError::Io(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn request(
     writer: &Writer,
     waiters: &Waiters,
@@ -2201,6 +2245,7 @@ fn request(
     method: &str,
     params: Value,
 ) -> Result<Value, TransportError> {
+    crate::managed_session::StartupBudget::check()?;
     let id = next_id.fetch_add(1, Ordering::SeqCst);
     let (sender, receiver) = mpsc::channel();
     let key = id.to_string();
@@ -2212,8 +2257,7 @@ fn request(
         waiters.lock().recover_poison().remove(&key);
         return Err(error);
     }
-    let result = receiver
-        .recv_timeout(REQUEST_TIMEOUT)
+    let result = crate::managed_session::StartupBudget::recv(&receiver, REQUEST_TIMEOUT)
         .map_err(|_| TransportError::DeliveryFailed(format!("timeout ACP pour {method}")));
     if result.is_err() {
         waiters.lock().recover_poison().remove(&key);

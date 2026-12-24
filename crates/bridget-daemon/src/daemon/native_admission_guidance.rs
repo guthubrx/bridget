@@ -311,7 +311,7 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
         ),
         "resume_workspace_missing" => (
             "Retrouvez le dossier et la stratégie de la tâche close sur sa machine.",
-            "Le dossier demandé ne correspond pas au dossier figé ou son existence ne peut être confirmée. Vérifiez le chemin, le worktree et sa branche. Si le dossier a été retiré, demandez à l'utilisateur quelle nouvelle mission autoriser.",
+            "Vérifiez le cwd et la stratégie de la mission close. Bridget recrée un worktree retiré si sa branche existe encore. Si la branche est perdue, demandez à l'utilisateur quelle nouvelle mission autoriser.",
             Some("workspace"),
         ),
         "resume_route_unavailable" => (

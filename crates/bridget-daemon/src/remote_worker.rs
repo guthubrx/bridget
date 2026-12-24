@@ -709,6 +709,20 @@ fn fenced_prepare_digest(
     json_digest(&(command, fenced_prepare_canon(request)))
 }
 
+fn restore_resume_workspace(
+    record: &crate::delegation::WorkspaceRecord,
+) -> Result<crate::delegation::WorkspaceRecord, WorkerRefusal> {
+    crate::workspace_git::restore_retained(record).map_err(resume_workspace_error)
+}
+
+fn resume_workspace_error(code: String) -> WorkerRefusal {
+    if code == "resume_workspace_missing" {
+        WorkerRefusal::ResumeWorkspaceMissing
+    } else {
+        WorkerRefusal::PlacementMismatch
+    }
+}
+
 pub(crate) fn same_workspace_anchor(
     record: &crate::delegation::WorkspaceRecord,
     workspace: &serde_json::Value,
@@ -8911,7 +8925,12 @@ impl WorkerRuntime {
                 routing.as_ref().map(|(selection, _, _)| selection.workload),
             )
             .map_err(|reason| match reason {
-                WorkerRefusal::PlacementMismatch if request.resume.is_some() => {
+                WorkerRefusal::PlacementMismatch
+                    if request
+                        .resume
+                        .as_ref()
+                        .is_some_and(|r| r.worktree.is_none()) =>
+                {
                     WorkerRefusal::ResumeWorkspaceMissing
                 }
                 _ => reason,
@@ -8923,11 +8942,15 @@ impl WorkerRuntime {
         let mut retained = None;
         let mut execution_cwd = cwd.clone();
         if let Some(resume) = &request.resume {
-            let missing = WorkerRefusal::ResumeWorkspaceMissing;
+            let mismatch = if resume.worktree.is_some() {
+                WorkerRefusal::PlacementMismatch
+            } else {
+                WorkerRefusal::ResumeWorkspaceMissing
+            };
             if let Some(anchor) = &resume.worktree {
-                let root = self.checkout_root(&mapping, &cwd).map_err(|_| missing)?;
+                let root = self.checkout_root(&mapping, &cwd).map_err(|_| mismatch)?;
                 let record: crate::delegation::WorkspaceRecord =
-                    serde_json::from_value(anchor.clone()).map_err(|_| missing)?;
+                    serde_json::from_value(anchor.clone()).map_err(|_| mismatch)?;
                 if !matches!(
                     record.strategy,
                     crate::delegation::WorkspaceStrategy::Worktree
@@ -8940,31 +8963,23 @@ impl WorkerRuntime {
                     )
                     || Path::new(&record.toplevel) != root
                     || !Path::new(&record.path).starts_with(root.join(".worktrees"))
-                    || request
-                        .base_commit
-                        .as_ref()
-                        .is_some_and(|base| base != &record.base_commit)
                 {
-                    return Err(missing);
+                    return Err(mismatch);
                 }
-                let mut report = crate::workspace_git::report(&record).map_err(|_| missing)?;
-                if report.head_on_branch != Some(true) {
-                    return Err(missing);
+                execution_cwd =
+                    Path::new(&record.path).join(cwd.strip_prefix(&root).map_err(|_| mismatch)?);
+                if inspect_only {
+                    crate::workspace_git::inspect_retained(&record)
+                        .map_err(resume_workspace_error)?;
                 }
-                execution_cwd = self
-                    .remap_prepared_worktree(&mut mapping.clone(), &cwd, &report)
-                    .map_err(|_| missing)?;
-                inspected_base = Some(record.base_commit);
-                report.state = crate::delegation::WorkspaceState::Active;
-                report.commits.clear();
-                retained = Some(report);
-            } else {
-                Self::verify_base_commit(&cwd, request.base_commit.as_deref())
-                    .map_err(|_| missing)?;
+                retained = Some(record);
             }
+            inspected_base = request.base_commit.clone();
             if execution_cwd != Path::new(&resume.execution_cwd) {
-                return Err(missing);
+                return Err(mismatch);
             }
+            // join("") ajouterait un séparateur absent du chemin figé.
+            execution_cwd = PathBuf::from(&resume.execution_cwd);
         } else if let Some(bridget_transport::protocol::WorkspaceRequest::Worktree {
             base_ref,
             branch,
@@ -9000,17 +9015,8 @@ impl WorkerRuntime {
         }
         let initial =
             self.inspect_candidate(&registry, request, &mapping, &cwd, &mut operation, None)?;
-        if let Some(resume) = &request.resume
-            && !resume.fallback_allowed
-            && crate::native_session::load(
-                &self.config.state_root.join("sessions"),
-                &resume.child_id,
-                &initial.definition.protocol,
-            )
-            .is_none()
-        {
-            return Err(WorkerRefusal::ResumeSessionMissing);
-        }
+        self.read_view()
+            .check_resume_session(request, &initial.definition.protocol)?;
         if let Some((_, expected_definition, expected_permission)) = &routing {
             if initial.definition.digest != *expected_definition {
                 return Err(WorkerRefusal::DefinitionChanged);
@@ -9059,11 +9065,18 @@ impl WorkerRuntime {
             Some(bridget_transport::protocol::WorkspaceRequest::Worktree { .. })
         ) {
             let root = self.checkout_root(&mapping, &cwd)?;
+            if let Some(record) = retained.as_mut() {
+                *record = restore_resume_workspace(record)?;
+                record.state = crate::delegation::WorkspaceState::Active;
+                record.commits.clear();
+            }
             let record = self
                 .store
                 .prepare_workspace(command, request, &root, retained)
                 .map_err(refuse)?;
-            worktree_base = Some(record.base_commit.clone());
+            if request.resume.is_none() {
+                worktree_base = Some(record.base_commit.clone());
+            }
             workspace = Some(serde_json::to_value(&record).map_err(unavailable)?);
             cwd = self.remap_prepared_worktree(&mut mapping, &cwd, &record)?;
         }
@@ -9188,10 +9201,16 @@ impl WorkerRuntime {
         previous.validate()?;
         request.validate()?;
         placement.validate()?;
-        if previous.task_id != command.task_id
-            || previous.command_id == command.command_id
-            || !placement.matches_worker(&self.identity)
-            || !matches!(
+        // Sans stratégie explicite, seule une reprise attestée en dossier
+        // partagé peut être préparée sans ancre de worktree.
+        let implicit_shared = request
+            .resume
+            .as_ref()
+            .is_some_and(|r| r.worktree.is_none())
+            && request.workspace.is_none()
+            && workspace.is_none();
+        let workspace_matches = implicit_shared
+            || matches!(
                 (&request.workspace, workspace),
                 (
                     Some(
@@ -9203,7 +9222,11 @@ impl WorkerRuntime {
                     Some(bridget_transport::protocol::WorkspaceRequest::Shared {}),
                     None
                 )
-            )
+            );
+        if previous.task_id != command.task_id
+            || previous.command_id == command.command_id
+            || !placement.matches_worker(&self.identity)
+            || !workspace_matches
         {
             return Err(WorkerRefusal::InvalidEnvelope);
         }
@@ -9261,8 +9284,15 @@ impl WorkerRuntime {
             } else if !matches!(
                 original.strategy,
                 crate::delegation::WorkspaceStrategy::Worktree
-            ) || request.base_commit.as_deref() != Some(original.base_commit.as_str())
-                || placement.base_commit.as_deref() != Some(original.base_commit.as_str())
+            ) || request.base_commit != placement.base_commit
+                || (request.resume.is_none()
+                    && request.base_commit.as_deref() != Some(original.base_commit.as_str()))
+                || request.resume.as_ref().is_some_and(|resume| {
+                    resume
+                        .worktree
+                        .as_ref()
+                        .is_none_or(|anchor| !same_workspace_anchor(&original, anchor))
+                })
                 || !matches!(&request.workspace,
                     Some(bridget_transport::protocol::WorkspaceRequest::Worktree { branch, .. })
                         if branch.as_ref().is_none_or(|value| value == &original.branch))
@@ -9274,7 +9304,9 @@ impl WorkerRuntime {
             self.store
                 .fenced_placement(previous, placement)
                 .map_err(refuse_fenced_workspace)?;
-            if request.base_commit.is_none() || request.base_commit != placement.base_commit {
+            if (request.resume.is_none() && request.base_commit.is_none())
+                || request.base_commit != placement.base_commit
+            {
                 return Err(WorkerRefusal::PlacementMismatch);
             }
             None
@@ -9327,9 +9359,17 @@ impl WorkerRuntime {
             }
             cwd
         } else if let Some(original) = &original {
+            if request.resume.is_some() {
+                if self.checkout_root(&mapping, &source_cwd)? != Path::new(&original.toplevel) {
+                    return Err(WorkerRefusal::PlacementMismatch);
+                }
+                restore_resume_workspace(original)?;
+            }
             self.remap_prepared_worktree(&mut mapping, &source_cwd, original)?
         } else {
-            Self::verify_base_commit(&source_cwd, request.base_commit.as_deref())?;
+            if request.resume.is_none() {
+                Self::verify_base_commit(&source_cwd, request.base_commit.as_deref())?;
+            }
             source_cwd
         };
         if cwd != Path::new(&placement.execution_cwd) {
@@ -9340,9 +9380,12 @@ impl WorkerRuntime {
         {
             let report = crate::workspace_git::report(original)
                 .map_err(|_| WorkerRefusal::PlacementMismatch)?;
-            if report.head_commit.as_deref() != Some(original.base_commit.as_str())
-                || report.head_on_branch != Some(true)
-            {
+            let head = if request.resume.is_some() {
+                original.head_commit.as_deref()
+            } else {
+                Some(original.base_commit.as_str())
+            };
+            if report.head_commit.as_deref() != head || report.head_on_branch != Some(true) {
                 return Err(WorkerRefusal::PlacementMismatch);
             }
         }
@@ -9355,6 +9398,15 @@ impl WorkerRuntime {
         operation
             .finish()
             .map_err(|_| WorkerRefusal::PermissionsChanged)?;
+        self.read_view()
+            .check_resume_session(request, &readiness.definition.protocol)?;
+        if request
+            .resume
+            .as_ref()
+            .is_some_and(|resume| Path::new(&resume.execution_cwd) != cwd)
+        {
+            return Err(WorkerRefusal::PlacementMismatch);
+        }
         if let Some(value) = fenced_routing {
             if readiness.definition.digest != value.expected_definition_digest {
                 return Err(WorkerRefusal::DefinitionChanged);

@@ -586,7 +586,14 @@ fn provider_recovery152(complete152: bool) -> String {
        argv=sys.argv[1:],
        native_bootstrap=json.loads(os.environ.get("BRIDGET_NATIVE_MISSION_BOOTSTRAP", "null")))"#;
     let resumed_init = r#"initialized = False
-if "--resume" in args:
+def barrier339(point):
+    pause = os.path.join(os.path.dirname(evidence), "pause339")
+    if os.path.exists(pause) and open(pause).read() == point:
+        record("pause339", instance_id=os.environ.get("BRIDGET_AGENT_INSTANCE_ID"), point=point)
+        while os.path.exists(pause):
+            time.sleep(.025)
+barrier339("starting")
+if "--resume" in args and (json.loads(os.environ.get("BRIDGET_NATIVE_MISSION_BOOTSTRAP","null")) or {}).get("resume"):
     emit({"type": "system", "subtype": "hook_started"})
     init = json.loads(sys.stdin.readline())
     assert init["type"] == "control_request" and init["request"]["subtype"] == "initialize"
@@ -624,6 +631,7 @@ if "--restricted" not in args:
     };
     let observed_init = r#"def emit(frame):
     if frame.get("type") == "system" and frame.get("subtype") == "init":
+        barrier339("before-init")
         if "--resume" in args:
             frame["session_id"] = args[args.index("--resume") + 1]
             if os.path.exists(os.path.join(os.path.dirname(evidence), "wrong-resume339")):
@@ -631,7 +639,9 @@ if "--restricted" not in args:
         frame.update(permissionMode=mode, tools=tools, cwd=os.getcwd())
         record("init152", instance_id=os.environ.get("BRIDGET_AGENT_INSTANCE_ID"),
                frame=frame, config_dir=profile, argv=sys.argv[1:])
-    print(json.dumps(frame), flush=True)"#;
+    print(json.dumps(frame), flush=True)
+    if frame.get("type") == "system" and frame.get("subtype") == "init":
+        barrier339("working")"#;
     let nested = r#"    if "NESTED_152" in content and os.path.exists(os.path.join(os.path.dirname(evidence), "delegate-152")):
         import subprocess
         import select
@@ -962,7 +972,7 @@ fn native152_rouge_panne_mission_working() {
         assert_eq!(child["effective_posture"], "discovery");
         assert_eq!(
             child["permission_snapshot"]["child_policy"]["permission_mode"],
-            "plan"
+            "dontAsk"
         );
         assert_eq!(child["parent_task_id"], id);
         assert_eq!(child["root_owner_agent_id"], PARENT);
@@ -1955,11 +1965,11 @@ fn native151_e2e_boite_echec_pending_claimed_delivered() {
     use std::os::fd::AsRawFd;
 
     // Lire une fois les deux exemples concernés. Seuls les IDs seront remplacés.
-    let section = include_str!("../../../skills/bridget/SKILL.md")
+    let section = include_str!("../../../skills/bridget/references/delegation-et-flotte.md")
         .split_once("### Attendre et déclarer la lecture - contrat 151\n")
         .unwrap()
         .1
-        .split("### Privilégier le même projet — contrat 138\n")
+        .split("\n## ")
         .next()
         .unwrap();
     let mut published = section
@@ -2388,7 +2398,11 @@ fn native148_sans_t3_retry_reponse_correllee_annulation_et_reprise_durable() {
         assert_eq!(replay["child_agent_id"], first["child_agent_id"]);
         assert_eq!(replay["message_id"], first["message_id"]);
     }
+    // Le résultat précède parfois la preuve d'arrêt. Comparer les
+    // projections avant et après panne au même stade de la clôture.
+    wait_closed339(&f, &task);
     let finished = f.status_until(&mut parent, &task, "result_available");
+    assert_eq!(finished["factual_summary"]["stop_confirmed"], true);
     assert_eq!(finished["result"], ANSWER);
     let deadline = Instant::now() + Duration::from_secs(5);
     while f
@@ -2814,4 +2828,111 @@ for line in sys.stdin:
     assert_eq!(count("thread/start"), 2);
     assert_eq!(count("thread/resume"), 3);
     assert_eq!(count("turn/start"), 3);
+}
+
+fn revision339_redemarrage(point: &str, fallback: bool) {
+    let mut f = Fixture::new_with_provider(15, true, None, false);
+    let mut parent = support::register_agent_as(&support::socket(&f.root), PARENT, INSTANCE);
+    f.human_grant();
+    let first = f.request(
+        &mut parent,
+        delegate(&f.root, "source-redemarrage339", "RONDE_153_1"),
+    );
+    let id = first["task_id"].as_str().unwrap();
+    f.status_until(&mut parent, id, "result_available");
+    wait_closed339(&f, id);
+    if fallback {
+        let child = first["child_agent_id"].as_str().unwrap();
+        fs::remove_file(
+            f.root
+                .join("state/sessions")
+                .join(child)
+                .join("claude_provider_session"),
+        )
+        .unwrap();
+    }
+    let pause = f.root.join("pause339");
+    support::private_write(&pause, point).unwrap();
+    let mut follow = delegate(&f.root, "reprise-redemarrage339", "RONDE_153_2");
+    if let NativeDelegationRequest::Delegate {
+        resume_task_id,
+        resume_fallback_context,
+        ..
+    } = &mut follow
+    {
+        *resume_task_id = Some(id.into());
+        if fallback {
+            *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
+                "REPLI-UNIQUE-339".into(),
+            ));
+        }
+    }
+    let receipt = f.request(&mut parent, follow);
+    let next = receipt["task_id"].as_str().unwrap();
+    let child = receipt["child_agent_id"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if f.evidence()
+            .iter()
+            .any(|e| e["event"] == "pause339" && e["point"] == point)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "barrière absente {point} {}",
+            f.root.display()
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    f.remember_native_group(child);
+    if point != "starting" {
+        f.status_until(&mut parent, next, "working");
+    }
+    let before = native_task152(&f, next);
+    assert_eq!(
+        before["state"],
+        if point == "starting" {
+            "starting"
+        } else {
+            "working"
+        }
+    );
+    drop(parent);
+    f.crash();
+    f.start();
+    fs::remove_file(pause).unwrap();
+    let mut parent = support::register_agent_as(&support::socket(&f.root), PARENT, INSTANCE);
+    let status = f.status_until(&mut parent, next, "result_available");
+    assert_eq!(status["session_resumed"], !fallback, "{status}");
+    assert_eq!(status["message_id"], receipt["message_id"]);
+    assert_eq!(status["result"], "fixture-153-result-2");
+    wait_closed339(&f, next);
+    let after = native_task152(&f, next);
+    let evidence = f.evidence();
+    let last = evidence.iter().rfind(|e| e["event"] == "started").unwrap();
+    assert_eq!(last["instance_id"], after["child_instance"]);
+    assert_eq!(after["restart_resumes"], 1);
+    assert_eq!(
+        evidence
+            .iter()
+            .filter(|e| e["event"] == "prompt"
+                && e["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("REPLI-UNIQUE-339")))
+            .count(),
+        usize::from(fallback)
+    );
+}
+#[test]
+fn revision339_redemarrage_lancement() {
+    revision339_redemarrage("starting", false)
+}
+#[test]
+fn revision339_redemarrage_avant_init() {
+    revision339_redemarrage("before-init", false)
+}
+#[test]
+fn revision339_redemarrage_travail_repli() {
+    revision339_redemarrage("working", true)
 }

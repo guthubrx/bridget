@@ -16,7 +16,12 @@ fn conversation(task: &Task) -> &str {
     // d'issue, conserver le verrou de la conversation demandée.
     task.session_resume
         .as_ref()
-        .filter(|_| task.session_resumed != Some(false))
+        .filter(|_| {
+            task.session_resumed != Some(false)
+                || (task.state == "failed"
+                    && task.error.as_deref() == Some("resume_session_missing")
+                    && task.mission_issued_at.is_none())
+        })
         .map_or(&task.task_id, |resume| &resume.root_task_id)
 }
 
@@ -31,17 +36,14 @@ pub(super) fn link(task: &Task) -> SessionResume {
 /// l'utilisateur le suit, y compris après une reprise échouée puis recommencée.
 /// Le propriétaire de la tâche a déjà été vérifié. Un seul identifiant le garde.
 pub(super) fn keep_advisor(st: &DaemonState, old: &Task, new: &Task) -> Result<(), String> {
-    let root = |task: &Task| {
-        task.session_resume
-            .as_ref()
-            .map_or(&task.task_id, |resume| &resume.root_task_id)
-            .clone()
-    };
     let conn = st.store.connection();
     for agent in crate::advisors::agents(conn).map_err(|error| error.to_string())? {
         let holder = st.delegation_store.for_child(&agent)?;
         if agent == new.child
-            || holder.is_none_or(|task| task.owner != old.owner || root(&task) != root(old))
+            || holder.is_none_or(|task| {
+                task.owner != old.owner
+                    || (agent != old.child && conversation(&task) != conversation(old))
+            })
         {
             continue;
         }
@@ -111,8 +113,13 @@ fn source(
     else {
         return Err(UNAVAILABLE.into());
     };
+    let invalid_workspace = if old.workspace.is_some() {
+        "workspace_path_unsafe"
+    } else {
+        WORKSPACE
+    };
     if original != cwd {
-        return Err(WORKSPACE.into());
+        return Err(invalid_workspace.into());
     }
     match (strategy, workspace, &old.workspace) {
         (
@@ -126,9 +133,10 @@ fn source(
             Some(record),
         ) if branch.as_ref().is_none_or(|name| name == &record.branch)
             && Path::new(&old.cwd).starts_with(&record.path) => {}
-        _ => return Err(WORKSPACE.into()),
+        _ => return Err(invalid_workspace.into()),
     }
     if old.remote_placement.is_none()
+        && old.workspace.is_none()
         && (!Path::new(&old.cwd).is_dir()
             || std::fs::canonicalize(&old.cwd).ok().as_deref() != Some(Path::new(&old.cwd)))
     {
@@ -225,7 +233,20 @@ pub(super) fn pin(
     {
         return Err(ROUTE.into());
     }
+    if let Some(remote) = &old.remote_placement
+        && !st
+            .remote_workers
+            .get(&remote.machine_id)
+            .is_some_and(|worker| {
+                worker
+                    .capabilities
+                    .contains(&bridget_transport::protocol::WorkerCapability::SessionResumeV1)
+            })
+    {
+        return Err(ROUTE.into());
+    }
     let mut pinned = request.clone();
+    pinned.project_id = project_id.clone();
     pinned.machine_id = Some(candidate.machine_id);
     pinned.connection_id = Some(candidate.connection_id);
     pinned.engine = Some(candidate.engine);

@@ -1962,7 +1962,25 @@ fn resume339_e2e_worker_codex_worktree_conserve() {
     real_master_case("resume339");
 }
 
+#[test]
+fn revision339_worker_shared_auto_apres_avance() {
+    real_master_case("resume339-shared");
+}
+
+#[test]
+fn revision339_worker_shared_explicite_apres_avance() {
+    real_master_case("resume339-manuel-shared");
+}
+
+#[test]
+fn revision339_worker_worktree_explicite_apres_avance() {
+    real_master_case("resume339-manuel");
+}
+
 fn real_master_case(case: &str) {
+    let reprise = case.starts_with("resume339");
+    let shared = case.ends_with("-shared");
+    let manuel = case.contains("-manuel");
     let mut f = RemoteFixture::new();
     let socket = support::socket(&f.fixture.root);
     let mut probe = support::Client::connect(&socket);
@@ -1985,14 +2003,12 @@ fn real_master_case(case: &str) {
     f.relay.take();
     fs::remove_file(&f.front).unwrap();
     f.front = socket.clone();
-    let worktree_base = if matches!(
-        case,
-        "worktree168" | "worktree172" | "late-ready172" | "resume339"
-    ) {
-        Some(fixture168_routes(&f))
-    } else {
-        None
-    };
+    let worktree_base =
+        if reprise || matches!(case, "worktree168" | "worktree172" | "late-ready172") {
+            Some(fixture168_routes(&f))
+        } else {
+            None
+        };
     let origin = f.fixture.root.join("origin-project");
     support::private_dir(&origin).unwrap();
     for args in [
@@ -2027,10 +2043,17 @@ fn real_master_case(case: &str) {
         assert_eq!(git168(&origin, &["rev-parse", "HEAD^{commit}"]), *base);
         assert_eq!(git168(&project, &["rev-parse", "HEAD^{commit}"]), *head);
         assert_eq!(git168(&project, &["rev-parse", "--verify", base]), *base);
+        if shared {
+            git168(
+                &origin,
+                &["fetch", "--quiet", project.to_str().unwrap(), head],
+            );
+            git168(&origin, &["checkout", "--quiet", "--detach", head]);
+        }
     }
     let path = f.fixture.root.join("state/agents.json");
     let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    if case == "resume339" {
+    if reprise {
         let command = registry["agents"]["fake-codex"]["command"]
             .as_str()
             .unwrap()
@@ -2095,7 +2118,19 @@ fn real_master_case(case: &str) {
     *project_id = Some("project162".into());
     *agent_type = "fake-codex".into();
     *model = "gpt-5.6-terra".into();
-    if let Some((base, _)) = &worktree_base {
+    if manuel {
+        if let NativeDelegationRequest::Delegate { workspace, .. } = &mut request {
+            *workspace = Some(if shared {
+                WorkspaceRequest::Shared {}
+            } else {
+                WorkspaceRequest::Worktree {
+                    base_ref: Some(worktree_base.as_ref().unwrap().0.clone()),
+                    branch: None,
+                }
+            });
+        }
+    } else if let Some((base, head)) = &worktree_base {
+        let base = if shared { head } else { base };
         request = NativeDelegationRequest::AutoDelegateV2(
             serde_json::from_value(json!({
                 "request_id":"nominal168-worktree-unique",
@@ -2107,7 +2142,7 @@ fn real_master_case(case: &str) {
                 "effort":"high",
                 "workload":"general",
                 "expected_base_commit":base,
-                "workspace":{"strategy":"worktree","base_ref":base},
+                "workspace":if shared{json!({"strategy":"shared"})}else{json!({"strategy":"worktree","base_ref":base})},
                 "task":"NATIVE162_NOMINAL Worktree168 base épinglée",
                 "cwd":origin,
                 "posture":"discovery",
@@ -2134,7 +2169,7 @@ fn real_master_case(case: &str) {
         {
             break result;
         }
-        let waiting_for_worker = if worktree_base.is_some() {
+        let waiting_for_worker = if worktree_base.is_some() && !manuel {
             "routing_candidate_unavailable"
         } else {
             "remote_prepare:WorkerUnavailable"
@@ -2348,7 +2383,7 @@ fn real_master_case(case: &str) {
         .collect();
     assert_eq!(actual, vec![provider_pid, marker.pgid, provider_pid]);
     let execution_cwd = PathBuf::from(turn["cwd"].as_str().unwrap());
-    if let Some((base, head)) = &worktree_base {
+    if !shared && let Some((base, head)) = &worktree_base {
         let project = f.fixture.root.join("project");
         assert!(execution_cwd.starts_with(project.join(".worktrees")));
         assert_ne!(execution_cwd, project);
@@ -2427,7 +2462,7 @@ fn real_master_case(case: &str) {
         .collect();
     assert_eq!(replies.len(), 1);
     let saved = native_task152(&f.fixture, &task_id);
-    if let Some((base, _)) = &worktree_base {
+    if !shared && let Some((base, _)) = &worktree_base {
         let workspace = &saved["workspace"];
         let branch = workspace["branch"].as_str().unwrap();
         assert_eq!(workspace["path"], json!(execution_cwd));
@@ -2485,21 +2520,60 @@ fn real_master_case(case: &str) {
             "le démarrage échoué ne doit jamais être rejoué"
         );
     }
-    if case == "resume339" {
+    if reprise {
         wait_closed339(&f.fixture, &task_id);
         let source = saved["child"].as_str().unwrap();
         let file = Path::new(source).join("codex_provider_thread");
         let thread_id = fs::read_to_string(f.worker_state.join("sessions").join(&file)).unwrap();
         assert_eq!(thread_id, format!("thread162-{}", command.instance_id));
         assert!(!f.fixture.root.join("state/sessions").join(file).exists());
-        let NativeDelegationRequest::AutoDelegateV2(auto) = &mut request else {
-            unreachable!()
-        };
-        auto.request_id = "suite339".into();
-        if let Some(WorkspaceRequest::Worktree { branch, .. }) = &mut auto.workspace {
-            *branch = Some(saved["workspace"]["branch"].as_str().unwrap().into());
+        // Les deux dépôts peuvent avancer indépendamment du fil repris.
+        git168(
+            &origin,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "avance",
+            ],
+        );
+        git168(
+            &f.fixture.root.join("project"),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "avance distante",
+            ],
+        );
+        match &mut request {
+            NativeDelegationRequest::AutoDelegateV2(auto) => {
+                auto.request_id = "suite339".into();
+                auto.expected_base_commit = Some(git168(&origin, &["rev-parse", "HEAD"]));
+                auto.project_id = None;
+                if let Some(WorkspaceRequest::Worktree { branch, .. }) = &mut auto.workspace {
+                    *branch = Some(saved["workspace"]["branch"].as_str().unwrap().into());
+                }
+                auto.resume_task_id = Some(task_id.clone());
+            }
+            NativeDelegationRequest::Delegate {
+                request_id,
+                resume_task_id,
+                ..
+            } => {
+                *request_id = "suite339".into();
+                *resume_task_id = Some(task_id.clone());
+            }
+            _ => unreachable!(),
         }
-        auto.resume_task_id = Some(task_id.clone());
         let receipt = f.fixture.request(&mut parent, request);
         let next = receipt["task_id"]
             .as_str()
@@ -2618,6 +2692,7 @@ fn fixture168_routes(f: &RemoteFixture) -> (String, String) {
 
 fn probe168(f: &RemoteFixture, epoch: &str, base: &str, head: &str) -> CandidateProbeV2 {
     CandidateProbeV2 {
+        resume: false,
         requires_workspace_write: false,
         required_tools: Vec::new(),
         version: WORKER_CANDIDATE_PROBE_V2_VERSION,

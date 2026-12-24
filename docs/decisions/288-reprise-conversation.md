@@ -20,6 +20,14 @@ La négociation dispose de 20 secondes, lancement compris. Ce plafond laisse 10 
 
 Le reçu et le statut exposent `session_resumed`. La preuve de démarrage vient de l’instance de l’enfant. Sans preuve, la valeur reste inconnue. Un échec avant remise interdit un départ sans mémoire sauf si le propriétaire a fourni `resume_fallback_context`. Ce texte reste dans la demande privée pour le rejeu. Le wrapper le lit dans un fichier privé à usage unique et l’ajoute à la première consigne du repli après journalisation. Il ne fait partie ni des arguments ni des variables d’environnement.
 
+## Redémarrage et espace de travail
+
+Avant la première connexion, le bail de lancement et le lien de délégation identifient l’enfant. Une relance enregistre la nouvelle instance avant de traiter ses événements. Le refus de reprise est conservé sur la machine d’exécution et retransmis en cas de coupure. Une confirmation authentifiée peut compléter le résultat après sa réception. L’émission initiale est enregistrée avant la remise. Après cet enregistrement, ni le maître ni le worker ne fournissent de nouveau le contexte de repli.
+
+Le rôle de conseiller suit l’agent à l’admission, même en cas de repli. La révocation et l’attribution sont atomiques. Une fois la nouvelle conversation créée, réveiller un ancêtre ne déplace plus ce rôle.
+
+Le projet et le répertoire d’exécution restent ceux de la mission source. Le HEAD courant du projet sert au contrôle du parent. Il peut avoir avancé indépendamment du dossier partagé ou de la branche du worktree. Le nettoyage peut retirer une extraction propre. Un marqueur privé dans le répertoire Git commun protège la branche pendant 90 jours. La reprise rétablit l’extraction au même chemin sur la branche existante, sans forcer une branche occupée.
+
 ## Conséquences
 
 L’entretien conserve les identifiants 90 jours et protège ceux des missions vivantes ainsi que leurs sources. Les tâches référençables bénéficient de cette fenêtre sous réserve du plafond global de rétention. La disponibilité de l’historique dépend aussi du moteur. La nouvelle tâche a ses propres reçus, son budget et ses contrôles de permission. Les règles de garde, de sous-délégation et de continuation restent identiques.

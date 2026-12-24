@@ -57,10 +57,15 @@ pub(crate) fn set(
     role: Option<&Role>,
     now: i64,
 ) -> rusqlite::Result<()> {
-    if role_of(conn, agent)?.as_ref() == role {
+    let tx = conn.unchecked_transaction()?;
+    set_in(&tx, agent, role, now)?;
+    tx.commit()
+}
+
+fn set_in(tx: &Connection, agent: &str, role: Option<&Role>, now: i64) -> rusqlite::Result<()> {
+    if role_of(tx, agent)?.as_ref() == role {
         return Ok(());
     }
-    let tx = conn.unchecked_transaction()?;
     let (scope, host, root) = role.map_or((None, None, None), |role| {
         let (scope, host, root) = role.columns();
         (Some(scope), host, root)
@@ -79,7 +84,7 @@ pub(crate) fn set(
         "INSERT INTO advisor_events(at,agent_id,scope,host,root) VALUES(?1,?2,?3,?4,?5)",
         params![now, agent, scope, host, root],
     )?;
-    tx.commit()
+    Ok(())
 }
 
 /// O(log n), relu à chaque décision : un retrait prend effet immédiatement.
@@ -114,13 +119,12 @@ pub(crate) fn agents(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 
 /// Le même agent change d'identifiant : déplacer son rôle, sans jamais le copier.
 pub(crate) fn follow(conn: &Connection, from: &str, to: &str, now: i64) -> rusqlite::Result<()> {
-    let role = role_of(conn, from)?;
-    if role.is_some() {
-        // Retirer d'abord : une coupure entre les deux enlève un droit, sans en ajouter.
-        set(conn, from, None, now)?;
-        set(conn, to, role.as_ref(), now)?;
+    let tx = conn.unchecked_transaction()?;
+    if let Some(role) = role_of(&tx, from)? {
+        set_in(&tx, from, None, now)?;
+        set_in(&tx, to, Some(&role), now)?;
     }
-    Ok(())
+    tx.commit()
 }
 
 pub(crate) fn list(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
@@ -180,6 +184,23 @@ mod tests {
                 (Some("all".into()), None),
                 (None, None)
             ]
+        );
+    }
+
+    #[test]
+    fn revision339_advisor_follow_atomique_meme_sur_erreur_insert() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        set(&conn, "a", Some(&Role::All), 1).unwrap();
+        conn.execute_batch("CREATE TRIGGER refus BEFORE INSERT ON advisors WHEN NEW.agent_id='b' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        assert!(follow(&conn, "a", "b", 2).is_err());
+        assert_eq!(role_of(&conn, "a").unwrap(), Some(Role::All));
+        assert_eq!(role_of(&conn, "b").unwrap(), None);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM advisor_events", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            1
         );
     }
 }

@@ -1423,6 +1423,7 @@ fn worker172_inbound_saturation_refuses_probes_and_observes_cancel() {
         }
     ));
     let probe = CandidateProbeV2 {
+        resume: false,
         requires_workspace_write: false,
         required_tools: Vec::new(),
         version: WORKER_CANDIDATE_PROBE_V2_VERSION,
@@ -10512,8 +10513,59 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
         .push_str("/intrus");
     assert_eq!(
         runtime.prepare(&successor, &wrong).unwrap_err(),
+        WorkerRefusal::PlacementMismatch
+    );
+    resume.base_commit = Some(git(&project, &["rev-parse", "HEAD"]).trim().to_owned());
+    if resume.base_commit.as_deref() == Some(record.base_commit.as_str()) {
+        git(&project, &["commit", "--allow-empty", "-m", "avance"]);
+        resume.base_commit = Some(git(&project, &["rev-parse", "HEAD"]).trim().to_owned());
+    }
+    for (index, base) in [None, Some(record.base_commit.clone())]
+        .into_iter()
+        .enumerate()
+    {
+        let mut shared = shared_request.clone();
+        shared.base_commit = base;
+        if index == 0 {
+            shared.workspace = None;
+        }
+        shared.resume = Some(bridget_transport::protocol::WorkerSessionResume {
+            child_id: child.clone(),
+            fallback_allowed: false,
+            execution_cwd: project.to_string_lossy().into_owned(),
+            worktree: None,
+        });
+        let mut order = identity.clone();
+        order.task_id = uuid::Uuid::new_v4().to_string();
+        order.command_id = order.task_id.clone();
+        let prepared = runtime.prepare(&order, &shared).unwrap();
+        runtime
+            .recheck(&runtime.prepared[&order.command_id])
+            .unwrap();
+        runtime.prepared.remove(&order.command_id);
+        let mut previous = order.clone();
+        previous.instance_id = format!("ancien-{index}");
+        previous.generation = 1;
+        runtime
+            .fence_unstarted(&previous, &prepared.placement, worker_now() - 1)
+            .unwrap();
+        order.command_id = uuid::Uuid::new_v4().to_string();
+        runtime
+            .prepare_fenced(&order, &previous, &shared, &prepared.placement, None)
+            .unwrap();
+        runtime.prepared.remove(&order.command_id);
+    }
+    let after_work = git(&project, &["worktree", "list", "--porcelain"]);
+    git(&project, &["worktree", "remove", &record.path]);
+    let retained_head = git(&project, &["rev-parse", &record.branch]);
+    git(&project, &["branch", "-D", &record.branch]);
+    assert_eq!(
+        runtime.prepare(&successor, &resume).unwrap_err(),
         WorkerRefusal::ResumeWorkspaceMissing
     );
+    assert!(!Path::new(&record.path).exists());
+    assert!(!runtime.store.workspace_path(&successor).exists());
+    git(&project, &["branch", &record.branch, retained_head.trim()]);
     let resumed = runtime.prepare(&successor, &resume).unwrap();
     assert_eq!(resumed.placement.execution_cwd, record.path);
     runtime
@@ -10527,6 +10579,28 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
         fs::read(Path::new(&record.path).join("travail.txt")).unwrap(),
         b"travail a conserver\n"
     );
+    let mut previous = successor.clone();
+    previous.generation = 1;
+    previous.instance_id = "previous-reprise-339".into();
+    runtime
+        .fence_unstarted(&previous, &resumed.placement, worker_now() - 1)
+        .unwrap();
+    let mut fenced = successor.clone();
+    fenced.command_id = uuid::Uuid::new_v4().to_string();
+    let prepared = runtime
+        .prepare_fenced(
+            &fenced,
+            &previous,
+            &resume,
+            &resumed.placement,
+            resumed.workspace.as_ref(),
+        )
+        .unwrap();
+    assert_eq!(prepared.placement, resumed.placement);
+    runtime
+        .recheck(&runtime.prepared[&fenced.command_id])
+        .unwrap();
+    runtime.prepared.remove(&fenced.command_id);
     fs::write(
         sessions.join(&child).join("native_session"),
         "codex_provider_thread",
@@ -12552,6 +12626,7 @@ fn spec283_candidate_phases_follow_real_cache_and_early_refusal() {
             &mut operation,
             None,
             Some(&mut phases),
+            false,
         );
         assert!(
             matches!(
@@ -12602,6 +12677,7 @@ fn spec283_candidate_phases_follow_real_cache_and_early_refusal() {
         &mut operation,
         None,
         Some(&mut phases),
+        false,
     );
     assert!(matches!(
         result,

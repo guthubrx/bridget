@@ -1137,7 +1137,10 @@ fn routing168_update(state: &Arc<Mutex<DaemonState>>, change: impl FnOnce(&mut V
     let path = st.registry.source().to_owned();
     let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     change(&mut value);
-    std::fs::write(&path, value.to_string()).unwrap();
+    // Une révision de même longueur peut garder le même mtime au cours
+    // d'un tick du système de fichiers. Publier un nouvel inode comme en production.
+    bridget_transport::fsutil::write_private_file_atomic(&path, value.to_string().as_bytes())
+        .unwrap();
     st.registry = AgentRegistry::load_from_path(path).unwrap();
 }
 
@@ -31976,7 +31979,10 @@ fn desktop_client(
     st.native_permission_facts.clear();
     // La préparation commune donne un droit à cette instance ; un vrai client neuf n'en a pas.
     st.delegation_store.forget_grants();
-    let root = st.socket_path.parent().unwrap().to_path_buf();
+    // Le nom de la preuve est fixe. Isoler la socket par essai pour
+    // ne jamais réutiliser celle d'un autre client dans TMPDIR.
+    let root = st.fixture_root.as_ref().unwrap().0.clone();
+    st.socket_path = root.join("bridget.sock");
     (host, root)
 }
 

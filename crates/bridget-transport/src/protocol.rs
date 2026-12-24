@@ -4228,6 +4228,10 @@ pub struct WorkloadToolObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateProbeV2 {
+    /// Une reprise contrôle le dossier retenu au Prepare. La sonde ne
+    /// demande ni la création de branche ni la mise à jour du dépôt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume: bool,
     /// Écriture identifiée : false ne certifie pas la lecture seule d’un programme inconnu.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_workspace_write: bool,
@@ -9404,6 +9408,7 @@ mod routing168_protocol_tests {
         assert!(!is_routing_candidate_id("c01"));
         assert!(!is_routing_candidate_id("c513"));
         let probe = CandidateProbeV2 {
+            resume: false,
             requires_workspace_write: false,
             required_tools: Vec::new(),
             version: WORKER_CANDIDATE_PROBE_V2_VERSION,

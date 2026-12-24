@@ -1046,7 +1046,19 @@ fn edit159_cancel_boundary(point: &str) {
         writer.execute_batch("CREATE TRIGGER edit159_cancel_abort BEFORE INSERT ON queue_edits WHEN NEW.request_id='edit159-cancel-request' BEGIN SELECT RAISE(ABORT,'edit159 internal rollback'); END;").unwrap();
     }
     sender.send(request.clone());
-    support::watch_marker(&sync, &sync.join(format!("{point}.ready")));
+    let marker = sync.join(format!("{point}.ready"));
+    #[cfg(not(target_os = "linux"))]
+    support::watch_marker(&sync, &marker);
+    #[cfg(target_os = "linux")]
+    {
+        // La FIFO armée avant la requête bloque le démon à ce point
+        // jusqu'à la libération ou l'arrêt. Le jalon reste donc observable.
+        let until = Instant::now() + support::CHECKPOINT_TIMEOUT;
+        while !marker.try_exists().unwrap() {
+            assert!(Instant::now() < until, "jalon {point} absent");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     if internal {
         // Vrai échec SQLite après écriture livraison, avant INSERT du reçu.
         use std::io::Write;

@@ -6501,6 +6501,8 @@ fn resume339_un_conseiller_garde_son_role_au_reveil() {
     );
     // Un réveil échoué, recommencé depuis la même source, garde aussi le rôle.
     second.state = "failed".into();
+    second.error = Some("resume_session_missing".into());
+    second.session_resumed = Some(false);
     second.cleanup_done = true;
     st.delegation_store.save(&second).unwrap();
     let third = wake(&mut st, "reveil-2");
@@ -6653,5 +6655,83 @@ fn resume339_source_referencable_plusieurs_semaines_apres_nettoyage() {
             .is_some()
     );
     assert_eq!(purge_retained(&st, now + 91 * day, None, usize::MAX), 1);
+    let _ = fs::remove_file(config.db_path);
+}
+
+#[test]
+fn revision339_advisor_suit_le_repli_sans_vol_par_son_ancetre() {
+    use crate::advisors::{Role, role_of, set};
+    let (mut st, config, _rx, _reader) = fixture_with_reader("adv339");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    resume339_session(&st, &source);
+    set(st.store.connection(), &source.child, Some(&Role::All), 1).unwrap();
+    let mut next = resume339_request(&source, "repli339");
+    if let NativeDelegationRequest::Delegate {
+        resume_fallback_context,
+        ..
+    } = &mut next
+    {
+        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
+            "résumé".into(),
+        ));
+    }
+    let receipt = handle_locked("conn-1", next, &mut st).unwrap();
+    let mut second = st
+        .delegation_store
+        .get(receipt["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        role_of(st.store.connection(), &second.child).unwrap(),
+        Some(Role::All)
+    );
+    assert!(second.resume_fallback().is_some());
+    second.mission_issued_at = Some(unix_timestamp());
+    assert!(second.resume_fallback().is_none());
+    second.session_resumed = Some(false);
+    resume339_close(&mut st, &mut second);
+    let other = handle_locked("conn-1", resume339_request(&source, "ancetre339"), &mut st).unwrap();
+    assert_eq!(
+        role_of(
+            st.store.connection(),
+            other["child_agent_id"].as_str().unwrap()
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        role_of(st.store.connection(), &second.child).unwrap(),
+        Some(Role::All)
+    );
+    let _ = fs::remove_file(config.db_path);
+}
+
+#[test]
+fn revision339_confirmation_apres_resultat_identite_stricte() {
+    let (mut st, config, _rx, _reader) = fixture_with_reader("fin339");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    resume339_session(&st, &source);
+    let receipt = handle_locked("conn-1", resume339_request(&source, "fin339"), &mut st).unwrap();
+    let id = receipt["task_id"].as_str().unwrap();
+    let mut task = st.delegation_store.get(id).unwrap().unwrap();
+    resume339_close(&mut st, &mut task);
+    let instance = task.child_instance.clone().unwrap();
+    let mut presence = st.presences.values().next().unwrap().clone();
+    presence.name = task.child.clone();
+    st.presences.insert(instance.clone(), presence);
+    st.conn_instances.insert("child339".into(), instance);
+    let state = Arc::new(Mutex::new(st));
+    super::super::wrapper_dispatch::on_journal_ready(false, Some(true), "child339", &state);
+    let task = state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .get(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.session_resumed, Some(true));
+    assert_eq!(task.state, "result_available");
     let _ = fs::remove_file(config.db_path);
 }

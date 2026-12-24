@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests unitaires pour scripts/post-delivery.py (Git conservateur, rotation DB, notifications)."""
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -30,6 +31,23 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 class PostDeliveryTests(unittest.TestCase):
+    def test_retained_conversation_branch_survives_checkout_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "commit", "--allow-empty", "-m", "base")
+            branch = "bridget/abcd1234"
+            _git(repo, "branch", branch)
+            marker = repo / ".git" / "bridget-resume" / hashlib.sha256(branch.encode()).hexdigest()
+            marker.parent.mkdir()
+            marker.write_bytes(b"1")
+            report = post_delivery.check_and_clean_local_git(repo, prune_remotes=False)
+            self.assertEqual(report["removed_branches"], [])
+            self.assertEqual(report["preserved_branches"][0]["reason"], "reprise_conversation")
+            os.utime(marker, (1, 1))
+            report = post_delivery.check_and_clean_local_git(repo, prune_remotes=False)
+            self.assertEqual(report["removed_branches"], [branch])
+
     def test_git_cleanup_removes_only_merged_branches_and_preserves_unmerged_and_untracked(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"

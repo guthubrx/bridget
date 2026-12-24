@@ -15,6 +15,7 @@ Garanties strictes :
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -245,11 +246,15 @@ def check_and_clean_local_git(
         if all_res.returncode == 0
         else []
     )
+    common = run_cmd(["git", "rev-parse", "--git-common-dir"], cwd=repo_root)
     for branch in all_branches:
         if branch == main_branch:
             continue
         if branch in checked_out_branches:
             report["preserved_branches"].append({"branch": branch, "reason": "worktree_actif"})
+            continue
+        if common.returncode or retained_branch(repo_root / common.stdout.strip(), branch):
+            report["preserved_branches"].append({"branch": branch, "reason": "reprise_conversation"})
             continue
         if branch in merged_branches:
             if dry_run:
@@ -266,6 +271,20 @@ def check_and_clean_local_git(
             report["preserved_branches"].append({"branch": branch, "reason": "non_fusionnee"})
 
     return report
+
+
+def retained_branch(common: Path, branch: str) -> bool:
+    """Même clé et rétention que workspace_git et native_session."""
+    directory = common / "bridget-resume"
+    marker = directory / hashlib.sha256(branch.encode()).hexdigest()
+    try:
+        if directory.is_symlink() or marker.is_symlink():
+            return True
+        return time.time() - marker.stat().st_mtime <= 90 * 86400
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def sync_master_repo(

@@ -3966,3 +3966,23 @@ url = "https://mcp.heygen.com/mcp/v1/"
     ));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn revision339_rejet_sur_socket_rompue_reemis_avant_sortie() {
+    let (a, b) = UnixStream::pair().unwrap();
+    drop(b);
+    let writer = Arc::new(Mutex::new(Some(BufWriter::new(a))));
+    let (a, b) = UnixStream::pair().unwrap();
+    let mut next = Some(BufWriter::new(a));
+    assert!(relay_resume_rejection(&writer, || {
+        *writer.lock().unwrap() = next.take();
+        writer.lock().unwrap().is_some()
+    }));
+    b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut line = String::new();
+    BufReader::new(b).read_line(&mut line).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<WrapperToDaemon>(&line).unwrap(),
+        WrapperToDaemon::SessionResumeRejected
+    ));
+}

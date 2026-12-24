@@ -53,22 +53,34 @@ pub trait Transport: Send {
 /// Le wrapper doit les conserver et fermer les admissions, jamais relancer.
 #[derive(Debug)]
 pub struct RetainedStart {
-    child: std::process::Child,
+    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 impl RetainedStart {
     pub(crate) fn new(child: std::process::Child, reader: std::thread::JoinHandle<()>) -> Self {
-        Self {
-            child,
-            reader: Some(reader),
-        }
+        Self::shared(
+            std::sync::Arc::new(std::sync::Mutex::new(child)),
+            Some(reader),
+        )
+    }
+    pub(crate) fn shared(
+        child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
+        reader: Option<std::thread::JoinHandle<()>>,
+    ) -> Self {
+        Self { child, reader }
     }
     pub fn process_id(&self) -> u32 {
-        self.child.id()
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).id()
     }
     pub fn stop(&mut self, budget: std::time::Duration) -> std::io::Result<()> {
         let deadline = std::time::Instant::now() + budget;
-        crate::managed_session::stop_owned_child(&mut self.child, true, budget)?;
+        {
+            let mut child = self
+                .child
+                .try_lock()
+                .map_err(|_| std::io::Error::other("processus encore occupé"))?;
+            crate::managed_session::stop_owned_child(&mut child, true, budget)?;
+        }
         while self.reader.as_ref().is_some_and(|v| !v.is_finished()) {
             if std::time::Instant::now() >= deadline {
                 return Err(std::io::Error::new(

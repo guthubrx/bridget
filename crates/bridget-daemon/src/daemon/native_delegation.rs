@@ -1039,7 +1039,17 @@ fn routing_source_base(request: &AutoDelegateV2) -> bridget_transport::protocol:
     bridget_transport::protocol::WorkerSourceBase {
         cwd: request.cwd.clone(),
         expected_base_commit: request.expected_base_commit.clone(),
-        workspace: request.workspace.clone(),
+        // Le HEAD que le parent atteste aujourd'hui n'est pas la référence
+        // depuis laquelle le worktree avait été créé.
+        workspace: match &request.workspace {
+            Some(WorkspaceRequest::Worktree { branch, .. }) if request.resume_task_id.is_some() => {
+                Some(WorkspaceRequest::Worktree {
+                    base_ref: None,
+                    branch: branch.clone(),
+                })
+            }
+            workspace => workspace.clone(),
+        },
         workload: request.workload,
     }
 }
@@ -2961,6 +2971,7 @@ fn observe_routing_candidates_for_project(
             let wanted: HashSet<String> =
                 candidates.iter().map(|c| c.candidate_id.clone()).collect();
             let probe = CandidateProbeV2 {
+                resume: request.resume_task_id.is_some(),
                 requires_workspace_write,
                 required_tools: required_tools.clone(),
                 version: WORKER_CANDIDATE_PROBE_V2_VERSION,
@@ -5705,7 +5716,7 @@ fn admit_auto_routing_with_producer(
             })?;
     prepare_routing_projects_with_producer(
         conn,
-        request,
+        pinned.as_ref().unwrap_or(request),
         &mut plan,
         attested,
         thread,
@@ -5715,7 +5726,7 @@ fn admit_auto_routing_with_producer(
     let mut quota_switch_meta: Option<QuotaSwitchMeta> = None;
     if let Err(code) = observe_routing_candidates_with_producer(
         conn,
-        request,
+        pinned.as_ref().unwrap_or(request),
         &mut plan,
         attested,
         state,
@@ -13461,6 +13472,14 @@ fn delegate_remote_with_routing(
     .map_err(|e| match e {
         WorkerRefusal::ResumeSessionMissing => "resume_session_missing".into(),
         WorkerRefusal::ResumeWorkspaceMissing => session_resume::WORKSPACE.into(),
+        WorkerRefusal::PlacementMismatch
+            if prepare
+                .resume
+                .as_ref()
+                .is_some_and(|r| r.worktree.is_some()) =>
+        {
+            "workspace_path_unsafe".into()
+        }
         _ if prepare.resume.is_some() => session_resume::ROUTE.into(),
         _ => format!("remote_prepare:{e:?}"),
     })?;
@@ -13690,9 +13709,9 @@ fn delegate_remote_with_routing(
                     }
                 } else if let Some(anchor) = &resume_anchor {
                     if !crate::remote_worker::same_workspace_anchor(record, anchor)
-                        || task.cwd != prepared.placement.execution_cwd
+                        || Path::new(&task.cwd) != Path::new(&prepared.placement.execution_cwd)
                     {
-                        return Err(session_resume::WORKSPACE.into());
+                        return Err("workspace_path_unsafe".into());
                     }
                 } else {
                     let expected_branch = match workspace {
@@ -14828,9 +14847,9 @@ fn delegate_worktree(
         // Git hors du mutex. Le puits revérifie propriétaire et conversation
         // avant insertion, sans passer par la création d'un autre worktree.
         let record = old.workspace.as_ref().ok_or(session_resume::WORKSPACE)?;
-        let report = crate::workspace_git::report(record).map_err(|_| session_resume::WORKSPACE)?;
-        if report.head_on_branch != Some(true) {
-            return Err(session_resume::WORKSPACE.into());
+        crate::workspace_git::restore_retained(record)?;
+        if std::fs::canonicalize(&old.cwd).ok().as_deref() != Some(Path::new(&old.cwd)) {
+            return Err("workspace_path_unsafe".into());
         }
         let mut st = state.lock().recover_poison();
         recheck_attested_thread(&st, conn, thread)?;
@@ -16058,7 +16077,7 @@ fn admit_delegate(
             if !path.starts_with(&frozen_cwd)
                 || crate::lifecycle::source_root(parent, &path).is_err()
             {
-                return Err(session_resume::WORKSPACE.into());
+                return Err("workspace_path_unsafe".into());
             }
             path
         } else {
@@ -19307,6 +19326,46 @@ fn restart_identity(st: &DaemonState, task: &Task) -> Result<ManagedIdentity, St
     let NativeDelegationRequest::Delegate { agent_type, .. } = &task.request else {
         return Err(mismatch.into());
     };
+    // Avant register_connected, seul le bail durable atteste le lancement.
+    // Le vérifier aussi pendant une nouvelle panne de la récupération.
+    if task.session_resume.is_some()
+        && let Some(candidate) = st
+            .fleet
+            .recovery_candidates()
+            .into_iter()
+            .find(|c| c.lease.name == task.child && c.lease.remote_placement.is_none())
+    {
+        let lease = candidate.lease;
+        let owner = lease.ownership.as_ref().ok_or(mismatch)?;
+        let link = st
+            .fleet
+            .agent_link_for_child(&lease.instance_id)
+            .map_err(|e| e.to_string())?
+            .ok_or(mismatch)?;
+        if !lease.persistent
+            || candidate.runtime_execution.is_some()
+            || candidate.agent_type != *agent_type
+            || candidate.cwd != Path::new(&task.cwd)
+            || candidate.resolved_definition.as_ref() != Some(&task.definition)
+            || task.child_instance.as_ref() != Some(&lease.instance_id)
+            || lease.link_id.as_ref() != Some(&link.link_id)
+            || owner.delegation_id.as_ref() != Some(&task.task_id)
+            || owner.role != "native_delegate"
+            || link.role != owner.role
+            || owner.delegation_id != link.delegation_id
+            || owner.parent_instance_id != link.parent_instance_id
+            || owner.parent_execution_id != link.parent_execution_id
+            || (link.parent_instance_id != task.owner_instance
+                && link.parent_instance_id != task.origin_owner_instance)
+        {
+            return Err(mismatch.into());
+        }
+        return Ok(ManagedIdentity {
+            instance_id: lease.instance_id,
+            command_id: lease.command_id,
+            generation: lease.generation,
+        });
+    }
     let entry = st
         .fleet
         .desired_entry(&task.child)
@@ -19554,6 +19613,9 @@ fn close_lost_execution(st: &DaemonState, task: &Task, reason: &str) -> Result<(
 /// e exécutions, p interruptions ; L(c) est le coût SQL de latest_in_chain.
 /// La tâche est persistée avant la fermeture conditionnelle de sa feuille.
 pub(super) fn fail_restart(st: &DaemonState, task: &mut Task, reason: &str) -> Result<(), String> {
+    if reason == "resume_session_missing" && task.session_resume.is_some() {
+        task.session_resumed.get_or_insert(false);
+    }
     task.state = "failed".into();
     task.error = Some(reason.into());
     st.delegation_store.save(task)?;
@@ -19606,11 +19668,16 @@ pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, S
         ) {
             let decision: Result<ManagedIdentity, String> = (|| {
                 let identity = restart_identity(st, &task)?;
-                if st
-                    .fleet
-                    .desired_entry(&task.child)
-                    .map_err(|error| error.to_string())?
-                    .is_none_or(|entry| entry.lifecycle_state != DesiredLifecycleState::Running)
+                let launching = st.fleet.recovery_candidates().iter().any(|c| {
+                    c.lease.command_id == identity.command_id
+                        && c.lease.instance_id == identity.instance_id
+                });
+                if !launching
+                    && st
+                        .fleet
+                        .desired_entry(&task.child)
+                        .map_err(|error| error.to_string())?
+                        .is_none_or(|entry| entry.lifecycle_state != DesiredLifecycleState::Running)
                 {
                     return Err("unreachable".into());
                 }

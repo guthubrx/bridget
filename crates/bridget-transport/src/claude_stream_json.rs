@@ -76,6 +76,7 @@ pub enum ClaudeIsolatedDecisionError {
 /// Contexte de validation `--resume` déplacée hors du chemin spawn (reader).
 struct ResumeBootstrap {
     attempted_id: String,
+    alive: Arc<AtomicBool>,
     command: String,
     args: Vec<String>,
     environment: Vec<(String, String)>,
@@ -437,6 +438,7 @@ impl ClaudeStreamJsonTransport {
         let pinned_model = pinned_model_from_args(&options.args);
         let resume_bootstrap = attempted_resume.map(|attempted_id| ResumeBootstrap {
             attempted_id,
+            alive: Arc::clone(&alive),
             command: options.command.clone(),
             args: options.args.clone(),
             environment: environment.to_vec(),
@@ -529,17 +531,22 @@ impl ClaudeStreamJsonTransport {
             drop(tx);
             // Déclencher l'initialisation si le moteur attend une requête.
             // Le canal de contrôle ne contient aucune consigne.
-            let proof = match rx.recv_timeout(
+            let proof = match crate::managed_session::StartupBudget::recv(
+                &rx,
                 Duration::from_millis(250)
                     .min(budget)
                     .saturating_sub(started.elapsed()),
             ) {
                 Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < budget => {
                     initialize_sent.store(true, Ordering::Release);
-                    write_control(&transport.writer, "bridget-resume", "initialize").map_err(
-                        |_| TransportError::DeliveryFailed("resume_session_missing".into()),
-                    )?;
-                    rx.recv_timeout(budget.saturating_sub(started.elapsed()))
+                    if write_control(&transport.writer, "bridget-resume", "initialize").is_err() {
+                        Err(mpsc::RecvTimeoutError::Disconnected)
+                    } else {
+                        crate::managed_session::StartupBudget::recv(
+                            &rx,
+                            budget.saturating_sub(started.elapsed()),
+                        )
+                    }
                 }
                 other => other,
             };
@@ -548,6 +555,24 @@ impl ClaudeStreamJsonTransport {
                 || !transport.is_alive()
                 || transport.resume_confirmation() == Some(ResumeConfirmation::Rejected)
             {
+                transport.shutdown_started.store(true, Ordering::SeqCst);
+                transport.alive.store(false, Ordering::SeqCst);
+                transport.queue.0.lock().recover_poison().closed = true;
+                transport.queue.1.notify_all();
+                transport.writer.lock().recover_poison().take();
+                let mut owner = crate::transport::RetainedStart::shared(
+                    transport.child.clone(),
+                    transport.reader_handle.lock().recover_poison().take(),
+                );
+                if owner
+                    .stop(crate::managed_session::StartupBudget::cleanup())
+                    .is_err()
+                {
+                    return Err(TransportError::StartUnconfirmed {
+                        reason: "resume_session_missing".into(),
+                        owner: Box::new(owner),
+                    });
+                }
                 return Err(TransportError::DeliveryFailed(
                     "resume_session_missing".into(),
                 ));
@@ -1384,38 +1409,42 @@ fn relaunch_after_resume_failure(
     events: &Arc<Mutex<VecDeque<ManagedEvent>>>,
     session_store: &SessionStoreHandle,
     notice: String,
-) -> (ChildStdout, Vec<String>) {
+) -> Option<(ChildStdout, Vec<String>)> {
+    // shutdown ferme le même écrivain avant d'arrêter le groupe. Garder
+    // les deux verrous jusqu'à la publication d'un éventuel remplaçant.
+    let mut writer = bootstrap.writer.lock().recover_poison();
+    let mut child = bootstrap.child.lock().recover_poison();
+    if writer.is_none() || !bootstrap.alive.load(Ordering::SeqCst) {
+        return None;
+    }
+    writer.take();
+    if crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(2)).is_err() {
+        push_internal(
+            events,
+            ManagedEventKind::Error {
+                detail: "Arrêt du groupe Claude non confirmé, repli suspendu".into(),
+            },
+        );
+        return None;
+    }
+    if !bootstrap.alive.load(Ordering::SeqCst) {
+        return None;
+    }
     if let Some(store) = session_store.lock().recover_poison().as_ref() {
         let _ = store.clear();
     }
     push_internal(events, ManagedEventKind::Error { detail: notice });
-    {
-        let mut child = bootstrap.child.lock().recover_poison();
-        terminate_group(&mut child);
-    }
     strip_resume_arg(&mut bootstrap.args);
-    let Ok(Some(spawned)) = spawn_claude_command(
+    let spawned = spawn_claude_command(
         &bootstrap.command,
         &bootstrap.args,
         &bootstrap.environment,
         bootstrap.inherit_stderr,
-    ) else {
-        let fallback = Command::new("/bin/true")
-            .stdout(Stdio::piped())
-            .spawn()
-            .ok()
-            .and_then(|mut child| child.stdout.take());
-        return (fallback.expect("repli Claude indisponible"), Vec::new());
-    };
-    {
-        let mut writer = bootstrap.writer.lock().recover_poison();
-        *writer = Some(spawned.stdin);
-    }
-    {
-        let mut child = bootstrap.child.lock().recover_poison();
-        *child = spawned.child;
-    }
-    (spawned.stdout, Vec::new())
+    )
+    .ok()??;
+    *writer = Some(spawned.stdin);
+    *child = spawned.child;
+    Some((spawned.stdout, Vec::new()))
 }
 
 /// Lit la première trame `--resume` dans le reader (hors chemin spawn). En
@@ -1425,7 +1454,7 @@ fn bootstrap_resume_in_reader(
     bootstrap: ResumeBootstrap,
     events: &Arc<Mutex<VecDeque<ManagedEvent>>>,
     session_store: &SessionStoreHandle,
-) -> (ChildStdout, Vec<String>) {
+) -> Option<(ChildStdout, Vec<String>)> {
     let mut reader = BufReader::new(stdout);
     let read = crate::bounded_lines::read_bounded_line(
         &mut reader,
@@ -1458,7 +1487,7 @@ fn bootstrap_resume_in_reader(
                     let _ = store.store(&session_id);
                 }
             }
-            (reader.into_inner(), vec![trimmed])
+            Some((reader.into_inner(), vec![trimmed]))
         }
         Err(error) => relaunch_after_resume_failure(
             bootstrap,
@@ -2239,15 +2268,17 @@ fn spawn_reader(
     neutral: bool,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let (stdout, prefetch) = if let Some(bootstrap) = resume_bootstrap {
+        let source = if let Some(bootstrap) = resume_bootstrap {
             bootstrap_resume_in_reader(stdout, bootstrap, &events, &session_store)
         } else {
-            (stdout, prefetch)
+            Some((stdout, prefetch))
         };
-        let lines = prefetch
-            .into_iter()
-            .map(Ok)
-            .chain(crate::bounded_lines::BoundedLines::new(stdout));
+        let lines = source.into_iter().flat_map(|(stdout, prefetch)| {
+            prefetch
+                .into_iter()
+                .map(Ok)
+                .chain(crate::bounded_lines::BoundedLines::new(stdout))
+        });
         let mut provider_session = None;
         let mut pending_writes = std::collections::HashMap::new();
         let observation_cwd = std::env::current_dir().ok();
@@ -2309,6 +2340,7 @@ fn spawn_reader(
                             .is_some_and(|store| store.store(&pending.expected).is_err())
                     {
                         closing = "resume_session_missing";
+                        writer.lock().recover_poison().take();
                         pending.reject();
                         break;
                     }
@@ -2320,6 +2352,7 @@ fn spawn_reader(
                 } else if control || matches!(value["type"].as_str(), Some("result" | "assistant"))
                 {
                     closing = "resume_session_missing";
+                    writer.lock().recover_poison().take();
                     pending.reject();
                     break;
                 }

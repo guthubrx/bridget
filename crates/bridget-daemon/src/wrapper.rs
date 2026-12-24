@@ -5663,6 +5663,7 @@ fn spawn_initial_managed_transport(
     codex_socket: &Path,
     session_root: &Path,
     native: Option<&NativeMissionBootstrap>,
+    termination: Option<&NativeTerminationSignal>,
     neutral: Option<&NeutralReader>,
 ) -> Result<
     (
@@ -5711,23 +5712,39 @@ fn spawn_initial_managed_transport(
         );
         Ok((Box::new(native), None, Some(binding)))
     } else {
-        let spawn = |id: Option<&str>| {
-            spawn_managed_session_transport(
-                agent_type,
-                definition,
-                native_args,
-                mcp_environment,
-                mcp_servers.clone(),
-                inherit_stderr,
-                home,
-                effective_name.clone(),
-                instance_id,
-                socket,
-                None,
-                session_root,
-                id.zip(native.and_then(|bootstrap| bootstrap.resume.as_ref())),
-                neutral,
+        let budget = native.and_then(|b| b.resume.as_ref()).map(|launch| {
+            bridget_transport::managed_session::StartupBudget::new(
+                launch.remaining(),
+                termination.map(|t| t.requested.clone()),
             )
+        });
+        let spawn = |id: Option<&str>| {
+            let start = || {
+                spawn_managed_session_transport(
+                    agent_type,
+                    definition,
+                    native_args,
+                    mcp_environment,
+                    mcp_servers.clone(),
+                    inherit_stderr,
+                    home,
+                    effective_name.clone(),
+                    instance_id,
+                    socket,
+                    None,
+                    session_root,
+                    id.zip(native.and_then(|bootstrap| bootstrap.resume.as_ref())),
+                    neutral,
+                )
+            };
+            if let Some(budget) = &budget {
+                if budget.remaining().is_zero() {
+                    return Err("resume_session_missing".into());
+                }
+                budget.run(start)
+            } else {
+                start()
+            }
         };
         if let Some(bootstrap) = native.filter(|_| neutral.is_none()) {
             let (transport, resumed) = crate::native_session::start(
@@ -5754,10 +5771,9 @@ fn publish_resume_confirmation(
 ) -> bool {
     use bridget_transport::managed_session::ResumeConfirmation;
     match transport.resume_confirmation() {
-        Some(ResumeConfirmation::Rejected) => {
-            send_wrapper_message(writer, WrapperToDaemon::SessionResumeRejected);
-            false
-        }
+        // Les événements de ce fil ne doivent pas être relayés. Le refus
+        // reste à transmettre à la sortie, même après une rupture de socket.
+        Some(ResumeConfirmation::Rejected) => false,
         Some(ResumeConfirmation::Confirmed) if resumed.is_none() => {
             *resumed = Some(true);
             send_wrapper_message(
@@ -6416,6 +6432,7 @@ fn launch_session_with_status(
         &codex_socket,
         &session_root,
         native_bootstrap.as_ref(),
+        native_termination.as_ref(),
         neutral_workspace.as_ref().map(|workspace| &workspace.0),
     )?;
     #[cfg(target_os = "linux")]
@@ -7189,6 +7206,53 @@ fn launch_session_with_status(
             continue;
         }
     }
+    if transport.resume_confirmation()
+        == Some(bridget_transport::managed_session::ResumeConfirmation::Rejected)
+        && native_bootstrap
+            .as_ref()
+            .is_some_and(|b| b.resume.is_some())
+        && !native_termination
+            .as_ref()
+            .is_some_and(NativeTerminationSignal::requested)
+    {
+        if let Err(code) = crate::native_session::record_rejection(&session_root, &my_name) {
+            warn!("refus de reprise non persisté : {code}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        if !relay_resume_rejection(&writer, || {
+            if Instant::now() >= deadline
+                || native_termination
+                    .as_ref()
+                    .is_some_and(NativeTerminationSignal::requested)
+            {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(100));
+            if let Ok((fresh, output, name)) =
+                connect_and_register_with_domain_at(ConnectAndRegisterWithDomainAtArgs {
+                    socket,
+                    agent_type,
+                    agent_id: Some(&my_name),
+                    host: &host,
+                    protocol: &definition.protocol,
+                    channel: channel.as_deref(),
+                    mode: descriptor.mode,
+                    location: descriptor.location.as_deref(),
+                    os: &os,
+                    instance_id: &instance_id,
+                    turn_in_progress: false,
+                    turn_attest: true,
+                })
+                && name == my_name
+            {
+                reader = fresh;
+                *writer.lock().recover_poison() = Some(output);
+            }
+            true
+        }) {
+            warn!("Refus de reprise non remis au démon pour {my_name}");
+        }
+    }
     // Le fournisseur natif ne doit pas rester actif pendant le drain du
     // relais, ni se reconnecter à un daemon qui a déjà déclaré sa mission perdue.
     if let Some(bootstrap) = native_bootstrap.as_ref() {
@@ -7795,6 +7859,21 @@ fn validate_wrapper_args(arguments: &[String]) -> Result<(), Box<dyn std::error:
         }
     }
     Ok(())
+}
+
+fn relay_resume_rejection(
+    writer: &Arc<Mutex<Option<BufWriter<UnixStream>>>>,
+    mut reconnect: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        send_wrapper_message(writer, WrapperToDaemon::SessionResumeRejected);
+        if writer.lock().recover_poison().is_some() {
+            return true;
+        }
+        if !reconnect() {
+            return false;
+        }
+    }
 }
 
 pub(crate) fn send_wrapper_message(

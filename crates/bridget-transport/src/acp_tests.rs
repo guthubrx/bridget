@@ -3451,3 +3451,52 @@ fn resume339_arguments_prives_non_journalises_par_le_parent() {
         serde_json::json!({"arguments":{"resume_fallback_context":"secret339","task":"travail"}});
     assert!(!compact_acp_raw_input(&input).contains("secret339"));
 }
+
+#[test]
+fn revision339_acp_groupe_isole_et_echeance_commune() {
+    let path = std::env::temp_dir().join(format!("acp339-{}", uuid::Uuid::new_v4()));
+    let options = AcpOptions {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            r#"
+import os,sys,time,json
+with open(sys.argv[1],"w") as f: print(os.getpid(),os.getpgrp(),file=f)
+for line in sys.stdin:
+    q=json.loads(line)
+    time.sleep(.25)
+    result={"protocolVersion":1,"agentCapabilities":{"loadSession":True}} if q["id"]==1 else {}
+    print(json.dumps({"jsonrpc":"2.0","id":q["id"],"result":result}),flush=True)
+"#
+            .into(),
+            path.to_string_lossy().into_owned(),
+        ],
+        queue_capacity: 2,
+        permissions: "allow".into(),
+        notify_timeout_secs: 2,
+        provider_observation: None,
+    };
+    let budget = crate::managed_session::StartupBudget::new(Duration::from_millis(420), None);
+    let result = budget.run(|| {
+        AcpTransport::spawn_with_session_config(
+            options,
+            false,
+            &[],
+            vec![],
+            AcpSessionConfig {
+                resume_session_id: Some("fil".into()),
+                ..Default::default()
+            },
+        )
+    });
+    assert!(matches!(result, Err(TransportError::DeliveryFailed(_))));
+    let ids = std::fs::read_to_string(&path)
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse::<i32>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids[0], ids[1]);
+    // SAFETY: sonde sans signal du groupe créé par le test.
+    assert_eq!(unsafe { libc::kill(-ids[0], 0) }, -1);
+    std::fs::remove_file(path).unwrap();
+}

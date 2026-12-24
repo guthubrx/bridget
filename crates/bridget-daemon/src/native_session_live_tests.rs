@@ -102,7 +102,7 @@ fn resume339_moteur_reel() {
     fs::create_dir(&project).unwrap();
     std::env::set_current_dir(project).unwrap();
     let observation = (engine == "codex").then(|| codex_observation(program, &root));
-    let open = |id: Option<&str>| -> Result<Box<dyn ManagedSession>, TransportError> {
+    let launch = |id: Option<&str>| -> Result<Box<dyn ManagedSession>, TransportError> {
         let child = Uuid::new_v4().to_string();
         Ok(match engine.as_str() {
             "claude" => {
@@ -195,6 +195,14 @@ fn resume339_moteur_reel() {
                 )?)
             }
         })
+    };
+    let open = |id: Option<&str>| {
+        if id.is_some() {
+            bridget_transport::managed_session::StartupBudget::new(Duration::from_secs(20), None)
+                .run(|| launch(id))
+        } else {
+            launch(id)
+        }
     };
     let reject_unknown = || {
         let missing = Uuid::new_v4().to_string();

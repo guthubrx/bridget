@@ -24096,7 +24096,7 @@ fn stop_apres_register_envoie_disconnect_puis_attend_la_fin_du_groupe() {
                 "89000000-0000-4000-8000-000000000102".to_string(),
             )),
             connected: true,
-            failure_sent: false,
+            pending_failure: None,
             stop: Arc::clone(&stop),
             stop_attempted: false,
         },
@@ -24188,7 +24188,7 @@ fn timeout_d_arret_conserve_le_groupe_reel_et_sa_supervision_jusqu_a_disparition
                 "89000000-0000-4000-8000-000000000102".to_string(),
             )),
             connected: true,
-            failure_sent: false,
+            pending_failure: None,
             stop: Arc::clone(&stop),
             stop_attempted: false,
         },
@@ -24309,14 +24309,21 @@ fn timeout_avant_connected_termine_le_groupe_reel_sans_fantome() {
             child: SupervisedChild(child),
             registered: None,
             connected: false,
-            failure_sent: false,
+            pending_failure: None,
             stop: Arc::clone(&stop),
             stop_attempted: false,
         },
     )]);
     let shared = Arc::new(Mutex::new(state));
     let (event_tx, event_rx) = mpsc::channel();
-    poll_managed_processes(&fleet, &event_tx, &mut active);
+    // Le démon lit le canal en parallèle du superviseur. Un échec
+    // annoncé avant l'arrêt permettrait un remplacement prématuré.
+    let (event, alive) = thread::scope(|scope| {
+        scope.spawn(|| poll_managed_processes(&fleet, &event_tx, &mut active));
+        let event = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (event, crate::managed_process::group_exists(pgid).unwrap())
+    });
+    event_tx.send(event).unwrap();
     assert!(
         active.is_empty(),
         "le superviseur doit retirer le spawn expiré de active"
@@ -24326,6 +24333,7 @@ fn timeout_avant_connected_termine_le_groupe_reel_sans_fantome() {
         "fantôme: le groupe survit à une négociation expirée"
     );
     assert!(!marker_path.exists(), "marqueur résiduel après timeout");
+    assert!(!alive, "échec annoncé avant la disparition du groupe");
     drain_managed_events(&shared, &event_rx);
     assert!(matches!(
         read_control(&mut requester_reader),
@@ -24336,6 +24344,56 @@ fn timeout_avant_connected_termine_le_groupe_reel_sans_fantome() {
     ));
     assert!(shared.lock().unwrap().managed_spawns.is_empty());
     std::fs::remove_dir_all(process_root).unwrap();
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn revision339_refus_differe_tant_que_le_groupe_de_lancement_survit() {
+    let (mut state, config) = state_with_registered_agent("spawn-survivant");
+    let (lease, stop) = install_managed_test_spawn(&mut state, "spawn-survivant", false);
+    let root = state.fixture_root.as_ref().unwrap().0.clone();
+    let child = running_managed_test_group(
+        &lease,
+        &root,
+        "trap '' TERM; touch pret; n=0; while [ ! -f liberation ] && [ $n -lt 400 ]; do sleep 0.02; n=$((n+1)); done",
+    );
+    let pgid = child.marker().marker().pgid;
+    let mut prepared = managed_test_prepared(&lease, &root);
+    prepared.lease.deadline_at = unix_timestamp() - 1;
+    let mut active = HashMap::from([(
+        lease.instance_id.clone(),
+        SupervisedProcess {
+            prepared,
+            child: SupervisedChild(child),
+            registered: None,
+            connected: false,
+            pending_failure: None,
+            stop,
+            stop_attempted: false,
+        },
+    )]);
+    let (events, receiver) = mpsc::channel();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !root.join("pret").exists() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(10));
+    }
+    poll_managed_processes(&state.fleet, &events, &mut active);
+    let alive = crate::managed_process::group_exists(pgid).unwrap();
+    let premature = receiver.try_recv().is_ok();
+    std::fs::write(root.join("liberation"), []).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !active.is_empty() {
+        poll_managed_processes(&state.fleet, &events, &mut active);
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(alive && !premature);
+    assert!(!crate::managed_process::group_exists(pgid).unwrap());
+    assert!(
+        matches!(receiver.try_recv(), Ok(ManagedSupervisorEvent::Failed {kind,..}) if kind == "spawn_timeout")
+    );
+    assert!(receiver.try_recv().is_err());
     let _ = std::fs::remove_file(config.db_path);
 }
 
@@ -24353,7 +24411,7 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
     std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
     std::fs::write(
             &adapter,
-            "#!/bin/sh\nread initialize\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread session\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"fixture-session\"}}'\nwhile read line; do :; done\n",
+            "#!/bin/sh\necho $$ > \"$0.pid\"\nread initialize\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread session\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"fixture-session\"}}'\nwhile read line; do :; done\n",
         )
         .unwrap();
     std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -24386,7 +24444,7 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
     };
     let (managed_tx, managed_rx) = mpsc::channel();
     let mut state = DaemonState::new(&config, managed_tx.clone()).unwrap();
-    let (lease, _stop) = install_managed_test_spawn(&mut state, "spawn-e2e", false);
+    let (lease, stop_requested) = install_managed_test_spawn(&mut state, "spawn-e2e", false);
     let mut prepared = managed_test_prepared(&lease, &root);
     prepared.agent_type = "fixture".to_string();
     prepared.command = adapter.to_string_lossy().into_owned();
@@ -24415,7 +24473,20 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
     let connection_state = Arc::clone(&shared);
     let connection = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        handle_connection(stream, connection_state).unwrap();
+        // Une déconnexion ordonnée pendant la réponse à Register peut
+        // fermer la socket avec des données en vol, avant le prochain ACK.
+        if let Err(error) = handle_connection(stream, connection_state) {
+            assert!(
+                stop_requested.is_requested()
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                        )),
+                "déconnexion inattendue : {error}"
+            );
+        }
     });
     let (event_tx, event_rx) = mpsc::channel();
     let _supervisor = ManagedSupervisorGuard::from_existing_sender(
@@ -24462,6 +24533,13 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
         .unwrap();
     assert!(crate::managed_process::group_exists(marker.pgid).unwrap());
 
+    let adapter_pgid = std::fs::read_to_string(root.join("adapter.sh.pid"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    assert_ne!(adapter_pgid, marker.pgid);
+    assert!(crate::managed_process::group_exists(adapter_pgid).unwrap());
     let stop_state = Arc::clone(&shared);
     let (result_tx, result_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -24509,6 +24587,7 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
         })
     ));
     assert!(!crate::managed_process::group_exists(marker.pgid).unwrap());
+    assert!(!crate::managed_process::group_exists(adapter_pgid).unwrap());
     assert!(
         marker_store
             .load("89000000-0000-4000-8000-000000000102")
@@ -24760,7 +24839,7 @@ fn mort_spontanee_rejette_les_demandes_marque_stopped_et_termine_les_vues() {
                 "89000000-0000-4000-8000-000000000102".to_string(),
             )),
             connected: true,
-            failure_sent: false,
+            pending_failure: None,
             stop: Arc::new(ManagedStopControl::new()),
             stop_attempted: false,
         },

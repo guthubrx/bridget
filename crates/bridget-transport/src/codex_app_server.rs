@@ -475,6 +475,7 @@ impl CodexAppServerTransport {
                 "queue Codex de capacité nulle".to_string(),
             ));
         }
+        let bounded_failure = bounded_failure || crate::managed_session::StartupBudget::active();
         let mut command = Command::new(&options.command);
         crate::protocol::recheck_frozen_inputs(&options.command, environment)
             .map_err(TransportError::DeliveryFailed)?;
@@ -554,10 +555,17 @@ impl CodexAppServerTransport {
             if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
             {
                 let error = std::io::Error::last_os_error();
-                crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(4))
-                    .map_err(|stop| {
-                        TransportError::Io(format!("stdin Codex non bloquant: {error}; {stop}"))
-                    })?;
+                let mut owner =
+                    crate::transport::RetainedStart::shared(Arc::new(Mutex::new(child)), None);
+                if owner
+                    .stop(crate::managed_session::StartupBudget::cleanup())
+                    .is_err()
+                {
+                    return Err(TransportError::StartUnconfirmed {
+                        reason: format!("stdin Codex non bloquant: {error}"),
+                        owner: Box::new(owner),
+                    });
+                }
                 return Err(TransportError::Io(format!(
                     "stdin Codex non bloquant: {error}"
                 )));
@@ -647,12 +655,8 @@ impl CodexAppServerTransport {
             }
             let cwd =
                 std::env::current_dir().map_err(|error| TransportError::Io(error.to_string()))?;
-            let (thread_method, mut thread_params) = thread_bootstrap_request(
-                &options.thread_bootstrap,
-                &cwd,
-                options.model.as_deref(),
-                interactive_socket.is_some(),
-            );
+            let (thread_method, mut thread_params) =
+                thread_bootstrap_request(&options.thread_bootstrap, &cwd, options.model.as_deref());
             if !matches!(options.thread_bootstrap, CodexThreadBootstrap::Start) {
                 // Le serveur résout lui-même profils et -c. Sans projection
                 // de SES réglages effectifs, resume restaure l'ancien choix
@@ -762,6 +766,7 @@ impl CodexAppServerTransport {
                     }),
                 )?;
             }
+            crate::managed_session::StartupBudget::check()?;
             Ok(thread_id)
         })();
         let thread_id = match setup {
@@ -777,7 +782,10 @@ impl CodexAppServerTransport {
                         writer.take();
                     }
                     let mut owner = crate::transport::RetainedStart::new(child, reader_handle);
-                    if owner.stop(Duration::from_secs(4)).is_err() {
+                    if owner
+                        .stop(crate::managed_session::StartupBudget::cleanup())
+                        .is_err()
+                    {
                         return Err(TransportError::StartUnconfirmed {
                             reason: error.to_string(),
                             owner: Box::new(owner),
@@ -1781,19 +1789,13 @@ pub fn program_contract_requests() -> Vec<(&'static str, Value)> {
     let id = "00000000-0000-4000-8000-000000000001";
     let cwd = Path::new("/tmp");
     let policy = json!({"approval_policy":"never","approvals_reviewer":"user","sandbox_policy":{"type":"readOnly","networkAccess":false}});
-    let start = thread_bootstrap_request(
-        &CodexThreadBootstrap::Start,
-        cwd,
-        Some("gpt-6.1-sol"),
-        false,
-    );
+    let start = thread_bootstrap_request(&CodexThreadBootstrap::Start, cwd, Some("gpt-6.1-sol"));
     let resume = thread_bootstrap_request(
         &CodexThreadBootstrap::Resume {
             thread_id: id.into(),
         },
         cwd,
         Some("gpt-6.1-sol"),
-        false,
     );
     let fork = thread_bootstrap_request(
         &CodexThreadBootstrap::Fork {
@@ -1801,7 +1803,6 @@ pub fn program_contract_requests() -> Vec<(&'static str, Value)> {
         },
         cwd,
         Some("gpt-6.1-sol"),
-        false,
     );
     vec![
         ("initialize", initialization_parameters()),
@@ -3438,7 +3439,6 @@ fn thread_bootstrap_request(
     bootstrap: &CodexThreadBootstrap,
     cwd: &Path,
     model: Option<&str>,
-    interactive: bool,
 ) -> (&'static str, Value) {
     match bootstrap {
         CodexThreadBootstrap::Start => {
@@ -3450,12 +3450,9 @@ fn thread_bootstrap_request(
         }
         CodexThreadBootstrap::Resume { thread_id } => {
             let mut params = json!({ "threadId": thread_id });
-            if interactive {
-                // Le contrôleur ne consomme aucun ancien tour. Codex garde
-                // l'historique et la TUI le lit par son propre client natif.
-                // Une reprise réelle peut sinon répondre avec > 79 Mo.
-                params["excludeTurns"] = json!(true);
-            }
+            // Aucun client Bridget ne consomme les anciens tours. Leur retour
+            // peut dépasser la limite de trame avant même la première consigne.
+            params["excludeTurns"] = json!(true);
             if let Some(model) = model {
                 params["model"] = json!(model);
             }
@@ -3485,6 +3482,7 @@ fn request_with_timeout(
     params: Value,
     timeout: Duration,
 ) -> Result<ServerResponse, TransportError> {
+    crate::managed_session::StartupBudget::check()?;
     let id = next_id.fetch_add(1, Ordering::SeqCst);
     let (sender, receiver) = mpsc::channel();
     waiters.lock().recover_poison().insert(id, sender);
@@ -3495,7 +3493,7 @@ fn request_with_timeout(
         waiters.lock().recover_poison().remove(&id);
         return Err(error);
     }
-    let result = receiver.recv_timeout(timeout);
+    let result = crate::managed_session::StartupBudget::recv(&receiver, timeout);
     // Un fournisseur muet ne doit pas accumuler un waiter à chaque contrôle.
     // La réponse tardive reste ignorée, jamais réattribuée au contrôle suivant.
     if result.is_err() {

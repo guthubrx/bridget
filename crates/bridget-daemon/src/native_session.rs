@@ -14,6 +14,11 @@ const MISSING: &str = "resume_session_missing";
 const MARKER: &str = "native_session";
 const FALLBACK: &str = "resume_input";
 const USED_FALLBACK: &str = "resume_used_fallback";
+const REJECTED: &str = "resume_rejected";
+
+pub(crate) fn record_rejection(root: &Path, child: &str) -> Result<(), &'static str> {
+    write_private_file_atomic(&directory(root, child)?.join(REJECTED), b"1").map_err(|_| MISSING)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,11 +71,7 @@ fn valid_id(id: &str) -> bool {
 
 pub(crate) fn load(root: &Path, child: &str, protocol: &str) -> Option<String> {
     let path = directory(root, child).ok()?.join(filename(protocol)?);
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > 1024 {
-        return None;
-    }
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = bridget_transport::fsutil::read_bounded_regular(&path, 1024).ok()?;
     let id = raw.trim();
     valid_id(id).then(|| id.to_owned())
 }
@@ -86,6 +87,10 @@ pub(crate) fn stage(
 ) -> Result<Launch, &'static str> {
     directory(root, source_child)?;
     let dir = directory(root, child)?;
+    let rejection = fs::symlink_metadata(dir.join(REJECTED));
+    if !matches!(rejection, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Err(MISSING);
+    }
     if let Some(context) = fallback {
         create_private_dir(&dir).map_err(|_| MISSING)?;
         if !dir.join(MARKER).exists() {
@@ -127,11 +132,8 @@ pub(crate) fn start(
     let (transport, resumed) = if let Some(launch) = launch {
         let input = dir.join(FALLBACK);
         let fallback = if launch.fallback {
-            let metadata = fs::symlink_metadata(&input).map_err(|_| MISSING)?;
-            if !metadata.is_file() || metadata.len() > 65536 {
-                return Err(MISSING.into());
-            }
-            let context = fs::read_to_string(&input).map_err(|_| MISSING)?;
+            let context = bridget_transport::fsutil::read_bounded_regular(&input, 65536)
+                .map_err(|_| MISSING)?;
             fs::remove_file(input)?;
             if context.trim().is_empty() {
                 return Err(MISSING.into());
@@ -146,7 +148,12 @@ pub(crate) fn start(
         let existing = load(root, child, protocol);
         // Une reprise technique du même enfant conserve le choix de repli,
         // même si le premier processus est mort avant JournalReady.
-        let used_fallback = dir.join(USED_FALLBACK).try_exists()?;
+        let used_fallback =
+            match bridget_transport::fsutil::read_bounded_regular(&dir.join(USED_FALLBACK), 1) {
+                Ok(value) if value == "1" => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                _ => return Err(MISSING.into()),
+            };
         let requested = if used_fallback {
             existing.clone()
         } else {
@@ -166,6 +173,10 @@ pub(crate) fn start(
                     transport.stop();
                     return Err(MISSING.into());
                 }
+                // Le démon et le worker ne fournissent le résumé que
+                // tant que l'émission initiale n'a pas été enregistrée.
+                // Un fil peut déjà exister si le démarrage a été interrompu
+                // entre sa création et la première remise.
                 if used_fallback && let Some(context) = fallback {
                     transport.set_resume_fallback(mission, context)?;
                 }
@@ -243,7 +254,7 @@ pub(crate) fn collect(root: &Path, now: i64, live: &HashSet<&str>) {
         if now.saturating_sub(timestamp.as_secs() as i64) <= RETENTION_SECS {
             continue;
         }
-        let Ok(file) = fs::read_to_string(&marker) else {
+        let Ok(file) = bridget_transport::fsutil::read_bounded_regular(&marker, 64) else {
             continue;
         };
         if !matches!(
@@ -252,13 +263,17 @@ pub(crate) fn collect(root: &Path, now: i64, live: &HashSet<&str>) {
         ) {
             continue;
         }
-        if [dir.join(file), dir.join(FALLBACK), dir.join(USED_FALLBACK)]
-            .iter()
-            .all(|path| match fs::remove_file(path) {
-                Ok(()) => true,
-                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            })
-        {
+        if [
+            dir.join(file),
+            dir.join(FALLBACK),
+            dir.join(USED_FALLBACK),
+            dir.join(REJECTED),
+        ]
+        .iter()
+        .all(|path| match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }) {
             let _ = fs::remove_file(marker);
         }
     }
@@ -432,6 +447,104 @@ done
         collect(&root, now + 91 * 86400, &HashSet::new());
         assert!(!dir.join(file).exists());
         assert!(dir.join("journal.jsonl").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn revision339_marqueur_repli_symbolique_refuse_avant_spawn() {
+        let root = std::env::temp_dir().join(format!("resume339-{}", uuid::Uuid::new_v4()));
+        let child = uuid::Uuid::new_v4().to_string();
+        let source = uuid::Uuid::new_v4().to_string();
+        let launch = stage(&root, &child, &source, i64::MAX, None).unwrap();
+        let dir = root.join(&child);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("codex_provider_thread"), "fil").unwrap();
+        fs::write(root.join("autre"), "1").unwrap();
+        std::os::unix::fs::symlink(root.join("autre"), dir.join(USED_FALLBACK)).unwrap();
+        let res = start(
+            &root,
+            &child,
+            "test",
+            "codex_app_server",
+            Some(&launch),
+            |_| panic!("marqueur suivi"),
+        );
+        assert_eq!(res.err().unwrap().to_string(), MISSING);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn revision339_acp_aucun_repli_si_le_groupe_survit() {
+        use bridget_transport::{
+            AcpOptions, AcpTransport, acp::AcpSessionConfig, managed_session::StartupBudget,
+        };
+        let root = std::env::temp_dir().join(child());
+        let new = child();
+        let source = child();
+        let launch = stage(
+            &root,
+            &new,
+            &source,
+            i64::MAX,
+            Some(&ResumeFallbackContext("privé".into())),
+        )
+        .unwrap();
+        create_private_dir(&root.join(&source)).unwrap();
+        write_private_file_atomic(&root.join(source).join("acp_provider_session"), b"ancien")
+            .unwrap();
+        let mut calls = 0;
+        let budget = StartupBudget::new(Duration::from_secs(1), None);
+        let script = r#"
+import signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+sys.stdin.readline()
+print('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}', flush=True)
+time.sleep(2)
+"#;
+        let result = budget.run(|| {
+            start(&root, &new, "mission", "acp", Some(&launch), |id| {
+                calls += 1;
+                assert_eq!(id, Some("ancien"));
+                let options = AcpOptions {
+                    command: "python3".into(),
+                    args: vec!["-c".into(), script.into()],
+                    permissions: "deny".into(),
+                    queue_capacity: 2,
+                    notify_timeout_secs: 2,
+                    provider_observation: None,
+                };
+                let config = AcpSessionConfig {
+                    resume_session_id: id.map(str::to_string),
+                    ..Default::default()
+                };
+                Ok(Box::new(AcpTransport::spawn_with_session_config(
+                    options,
+                    false,
+                    &[],
+                    vec![],
+                    config,
+                )?))
+            })
+        });
+        assert_eq!(calls, 1);
+        let mut error = result.err().unwrap();
+        let Some(TransportError::StartUnconfirmed { owner, .. }) = error.downcast_mut() else {
+            panic!("arrêt indûment confirmé : {error}");
+        };
+        owner.stop(Duration::from_secs(4)).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn revision339_refus_persistant_bloque_la_relance() {
+        let root = std::env::temp_dir().join(child());
+        let new = child();
+        record_rejection(&root, &new).unwrap();
+        assert_eq!(
+            stage(&root, &new, &child(), i64::MAX, None).err(),
+            Some(MISSING)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

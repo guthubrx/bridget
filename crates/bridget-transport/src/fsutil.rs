@@ -8,6 +8,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
 
+/// Contrôler le fichier ouvert lui-même. Une substitution par un lien,
+/// une FIFO ou un fichier grossissant ne doit ni bloquer ni dépasser la borne.
+pub fn read_bounded_regular(path: &Path, limit: u64) -> io::Result<String> {
+    use std::io::Read;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut raw = String::new();
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(raw)
+}
+
 /// Identifiant d'utilisateur effectif du processus courant.
 pub fn effective_uid() -> u32 {
     // SAFETY: geteuid n'a aucun argument, ne déréférence aucun pointeur et ne peut pas échouer.

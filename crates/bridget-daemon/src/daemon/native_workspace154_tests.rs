@@ -923,7 +923,7 @@ fn native154_partage_discovery_termine_et_statut_compatibles150() {
         "detail":null,"mailbox":null,"suspended":false,"resume_attempts":0,"pending_requests":[],"recent_requests":[],"substitution":null,"quota_wait":null,
         // Champs additifs postérieurs : 32ca19fc (limites de rondes explicites) et
         // 54addd7e (fiche factuelle faisant autorité, calculée par Bridget).
-        "round_limit":8,"rounds_remaining":7});
+        "round_limit":8,"rounds_remaining":7,"session_resumed":false});
     // Fiche calculée à part : la macro json! atteint sa limite de récursion sinon.
     expected["factual_summary"] = json!({"agent_type":"native-test","authority":"bridget","duration_secs":null,"effort":"high",
         "fallback":{"used":false},"git":{"report_status":"not_applicable","strategy":"shared"},
@@ -2711,7 +2711,7 @@ fn native175_conservation_expliquee_sans_mutation_ni_autorisation_de_retrait() {
 }
 
 #[test]
-fn resume339_worktree_conserve_repris_sans_creation_et_absence_refusee() {
+fn resume339_worktree_conserve_repris_sans_creation_et_deplacement_refuse() {
     let fixture = fixture154("resume339");
     let request = |key| request154(&fixture.root, key, Some(json!({"strategy":"worktree"})));
     let mut source = task154(&fixture, &call154(&fixture, request("source339")));
@@ -2746,10 +2746,12 @@ fn resume339_worktree_conserve_repris_sans_creation_et_absence_refusee() {
     let original = Path::new(&source.cwd);
     let absent = original.with_extension("absent");
     fs::rename(original, &absent).unwrap();
+    std::os::unix::fs::symlink(&absent, original).unwrap();
     assert_eq!(
         delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap_err(),
-        "resume_workspace_missing"
+        "workspace_path_unsafe"
     );
+    fs::remove_file(original).unwrap();
     fs::rename(&absent, original).unwrap();
     fs::write(original.join("modification"), "locale").unwrap();
     let before = git154(&fixture.root, &["worktree", "list", "--porcelain"]);
@@ -2770,4 +2772,67 @@ fn resume339_worktree_conserve_repris_sans_creation_et_absence_refusee() {
         fs::read_to_string(original.join("modification")).unwrap(),
         "locale"
     );
+}
+
+#[test]
+fn revision339_reconstitue_worktree_sur_branche_conservee() {
+    let fixture = fixture154("resume339");
+    let request = |key| request154(&fixture.root, key, Some(json!({"strategy":"worktree"})));
+    let mut source = task154(&fixture, &call154(&fixture, request("source339")));
+    {
+        let mut st = fixture.state.lock().unwrap();
+        st.db_path = fixture.root.parent().unwrap().join("resume339.db");
+        let lease = st.managed_spawns.remove(&source.task_id).unwrap().lease;
+        st.fleet
+            .register_connected(&lease, &lease.instance_id, unix_timestamp())
+            .unwrap();
+        st.fleet.mark_stopped(&source.child).unwrap();
+        source.state = "result_available".into();
+        source.cleanup_done = true;
+        source.result_sent = true;
+        source.result = Some("travail".into());
+        source.child_instance = Some(lease.instance_id);
+        source.workspace.as_mut().unwrap().state = crate::delegation::WorkspaceState::Kept;
+        st.delegation_store.save(&source).unwrap();
+    }
+    let mut next = request("reprise339");
+    if let NativeDelegationRequest::Delegate {
+        resume_task_id,
+        resume_fallback_context,
+        ..
+    } = &mut next
+    {
+        *resume_task_id = Some(source.task_id.clone());
+        *resume_fallback_context = Some(bridget_transport::protocol::ResumeFallbackContext(
+            "contexte privé".into(),
+        ));
+    }
+    let original = Path::new(&source.cwd);
+    let head = git154(original, &["rev-parse", "HEAD"]);
+    fs::remove_file(original.join(".git")).unwrap();
+    assert_eq!(
+        crate::workspace_git::restore_retained(source.workspace.as_ref().unwrap()).unwrap_err(),
+        "workspace_path_unsafe"
+    );
+    fs::remove_dir_all(original).unwrap();
+    let restored =
+        crate::workspace_git::restore_retained(source.workspace.as_ref().unwrap()).unwrap();
+    assert_eq!(restored.head_commit.as_deref(), Some(head.trim()));
+    assert_eq!(git154(original, &["rev-parse", "HEAD"]), head);
+    git154(
+        &fixture.root,
+        &["worktree", "remove", original.to_str().unwrap()],
+    );
+    let branch = source.workspace.as_ref().unwrap().branch.clone();
+    git154(&fixture.root, &["branch", "-d", &branch]);
+    assert_eq!(
+        delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap_err(),
+        "resume_workspace_missing"
+    );
+    assert!(!original.exists());
+    git154(&fixture.root, &["branch", &branch, head.trim()]);
+    let receipt =
+        delegate_worktree("conn-1", &next, None, None, None, None, &fixture.state).unwrap();
+    assert_eq!(task154(&fixture, &receipt).cwd, source.cwd);
+    assert_eq!(git154(original, &["rev-parse", "HEAD"]), head);
 }

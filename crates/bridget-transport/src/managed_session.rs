@@ -13,6 +13,100 @@ use crate::transport::{Transport, TransportError};
 use bridget_core::BridgetMessage;
 use std::path::Path;
 
+/// Échéance monotone de la négociation synchrone sur le fil de lancement.
+/// Les lecteurs et le traitement des tours ne l'héritent pas.
+#[derive(Clone)]
+pub struct StartupBudget {
+    deadline: std::time::Instant,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+thread_local! {
+    static STARTUP: std::cell::RefCell<Option<StartupBudget>> = const { std::cell::RefCell::new(None) };
+}
+impl StartupBudget {
+    pub fn new(
+        remaining: std::time::Duration,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        Self {
+            deadline: std::time::Instant::now() + remaining.min(std::time::Duration::from_secs(20)),
+            cancelled,
+        }
+    }
+    pub fn run<R>(&self, start: impl FnOnce() -> R) -> R {
+        struct Reset(Option<StartupBudget>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STARTUP.set(self.0.take());
+            }
+        }
+        let _guard = Reset(STARTUP.replace(Some(self.clone())));
+        start()
+    }
+    pub fn remaining(&self) -> std::time::Duration {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return std::time::Duration::ZERO;
+        }
+        self.deadline
+            .saturating_duration_since(std::time::Instant::now())
+    }
+    pub(crate) fn active() -> bool {
+        STARTUP.with_borrow(Option::is_some)
+    }
+    pub(crate) fn check() -> Result<(), TransportError> {
+        if STARTUP.with_borrow(|scope| {
+            scope
+                .as_ref()
+                .is_some_and(|budget| budget.remaining().is_zero())
+        }) {
+            return Err(TransportError::DeliveryFailed(
+                "resume_session_missing".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn cleanup() -> std::time::Duration {
+        use std::time::Duration;
+        STARTUP.with_borrow(|scope| {
+            scope.as_ref().map_or(Duration::from_secs(4), |budget| {
+                budget
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .clamp(Duration::from_millis(500), Duration::from_secs(2))
+            })
+        })
+    }
+    pub(crate) fn recv<T>(
+        rx: &std::sync::mpsc::Receiver<T>,
+        timeout: std::time::Duration,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        use std::{
+            sync::mpsc::RecvTimeoutError,
+            time::{Duration, Instant},
+        };
+        let Some(budget) = STARTUP.with_borrow(Clone::clone) else {
+            return rx.recv_timeout(timeout);
+        };
+        let start = Instant::now();
+        loop {
+            let remaining = budget
+                .remaining()
+                .min(timeout.saturating_sub(start.elapsed()));
+            if remaining.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
 /// Arrêt borné d'un enfant DÉTENU depuis son lancement. Le groupe n'est
 /// utilisable que si l'appelant l'a créé avec process_group(0). Aucun SIGKILL,
 /// aucun succès inventé : un survivant reste identifié dans l'erreur.
