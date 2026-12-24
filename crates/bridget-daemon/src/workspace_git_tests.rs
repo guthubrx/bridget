@@ -1762,14 +1762,18 @@ fn un_depot_sans_adresse_distante_est_reconnu_par_son_chemin() {
     // Un lien symbolique mis à la place du dépôt désigne un autre dépôt.
     fs::remove_dir(&root).unwrap();
     std::os::unix::fs::symlink(&other, &root).unwrap();
-    assert!(!identity_matches(&origin(1, ""), &root, &path));
-    let below = root.join("projet");
     fs::create_dir(other.join("projet")).unwrap();
-    assert!(!identity_matches(
-        &origin(1, ""),
-        &below,
-        below.to_str().unwrap()
-    ));
+    for form in ["", "/", "/.", "/projet", "/./projet"] {
+        let form = format!("{path}{form}");
+        assert!(
+            !identity_matches(&origin(1, ""), Path::new(&form), &form),
+            "{form}"
+        );
+        assert!(Path::new(&form).is_dir(), "{form}");
+    }
+    let absent = other.join("absent");
+    let expected = absent.to_str().unwrap();
+    assert!(!identity_matches(&origin(1, ""), &absent, expected));
     // Avec une adresse, le contrôle d'origine est inchangé.
     assert!(identity_matches(&added, &other, url));
     assert!(!identity_matches(

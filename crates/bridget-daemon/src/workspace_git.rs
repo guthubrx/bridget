@@ -768,9 +768,22 @@ pub(crate) fn identity_matches(origin: &GitOutput, root: &Path, expected: &str) 
         return false;
     }
     origin.success() && origin.stdout.trim_end_matches(['\r', '\n']) == expected
-        || root.is_absolute()
-            && root == Path::new(expected)
-            && !root.ancestors().any(Path::is_symlink)
+        || root.is_absolute() && root == Path::new(expected) && without_symlink(root)
+}
+
+// Chaque dossier est examiné sans barre finale ni « /. », qui feraient suivre
+// le lien par le système. Un dossier illisible ne prouve rien : refuser.
+fn without_symlink(root: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    root.components().all(|part| {
+        prefix.push(part);
+        match part {
+            std::path::Component::RootDir => true,
+            std::path::Component::Normal(_) => std::fs::symlink_metadata(&prefix)
+                .is_ok_and(|entry| !entry.file_type().is_symlink()),
+            _ => false,
+        }
+    })
 }
 
 // Le miroir configuré est lu sans modifier le checkout pendant Probe.
