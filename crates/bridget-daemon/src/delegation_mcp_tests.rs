@@ -1320,7 +1320,9 @@ fn native160_optin_sans_champ_octets_identiques() {
             "quota_fallback_authorized",
             "reply_timeout",
             "request_id",
+            "resume_fallback_context",
             "resume_on_limit",
+            "resume_task_id",
             "task",
             "workspace"
         ]

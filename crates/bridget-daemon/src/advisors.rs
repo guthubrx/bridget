@@ -118,13 +118,17 @@ pub(crate) fn agents(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 /// Le même agent change d'identifiant : déplacer son rôle, sans jamais le copier.
-pub(crate) fn follow(conn: &Connection, from: &str, to: &str, now: i64) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    if let Some(role) = role_of(&tx, from)? {
-        set_in(&tx, from, None, now)?;
-        set_in(&tx, to, Some(&role), now)?;
+pub(crate) fn follow(
+    tx: &rusqlite::Transaction<'_>,
+    from: &str,
+    to: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    if let Some(role) = role_of(tx, from)? {
+        set_in(tx, from, None, now)?;
+        set_in(tx, to, Some(&role), now)?;
     }
-    tx.commit()
+    Ok(())
 }
 
 pub(crate) fn list(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
@@ -193,7 +197,10 @@ mod tests {
         ensure_schema(&conn).unwrap();
         set(&conn, "a", Some(&Role::All), 1).unwrap();
         conn.execute_batch("CREATE TRIGGER refus BEFORE INSERT ON advisors WHEN NEW.agent_id='b' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
-        assert!(follow(&conn, "a", "b", 2).is_err());
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(follow(&tx, "a", "b", 2).is_err());
+        }
         assert_eq!(role_of(&conn, "a").unwrap(), Some(Role::All));
         assert_eq!(role_of(&conn, "b").unwrap(), None);
         assert_eq!(

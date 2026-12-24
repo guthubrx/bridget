@@ -125,10 +125,23 @@ pub(crate) fn start(
     if launch.is_none() && (uuid::Uuid::parse_str(child).is_err() || filename(protocol).is_none()) {
         return Ok((spawn(None)?, None));
     }
-    let dir = directory(root, child)?;
     let file = filename(protocol).ok_or(MISSING)?;
-    create_private_dir(&dir)?;
-    write_private_file_atomic(&dir.join(MARKER), file.as_bytes())?;
+    let prepare = || -> Result<std::path::PathBuf, Error> {
+        let dir = directory(root, child)?;
+        create_private_dir(&dir)?;
+        write_private_file_atomic(&dir.join(MARKER), file.as_bytes())?;
+        Ok(dir)
+    };
+    let dir = match prepare() {
+        Ok(dir) => dir,
+        Err(error) if launch.is_none() => {
+            log::warn!(
+                "Marqueur de session indisponible pour {child}, poursuite du lancement ordinaire : {error}"
+            );
+            return Ok((spawn(None)?, None));
+        }
+        Err(error) => return Err(error),
+    };
     let (transport, resumed) = if let Some(launch) = launch {
         let input = dir.join(FALLBACK);
         let fallback = if launch.fallback {
@@ -200,6 +213,23 @@ pub(crate) fn start(
                     // silencieusement au fil d'origine après un repli.
                     return Err(MISSING.into());
                 }
+                // Le transport ACP a récolté son enfant et fermé sa sortie.
+                // Dans le groupe isolé d'un wrapper géré, un petit-enfant
+                // peut pourtant avoir fermé stdout et continuer à travailler.
+                // SAFETY: getpgrp ne lit que le groupe du processus courant.
+                let group = unsafe { libc::getpgrp() };
+                if protocol == "acp"
+                    && requested.is_some()
+                    && group == std::process::id() as i32
+                    && !matches!(
+                        crate::managed_process::group_member_count(std::process::id()),
+                        Ok(1)
+                    )
+                {
+                    return Err(
+                        "resume_session_missing: arrêt des descendants ACP non confirmé".into(),
+                    );
+                }
                 write_private_file_atomic(&dir.join(USED_FALLBACK), b"1")?;
                 let mut fresh = spawn(None)?;
                 fresh.set_resume_fallback(mission, context)?;
@@ -212,8 +242,13 @@ pub(crate) fn start(
     // Claude écrit dès system/init, parfois après le premier envoi.
     if protocol != "claude_stream_json" {
         let id = transport.durable_session_id();
-        if let Some(id) = id.filter(|id| valid_id(id)) {
-            write_private_file_atomic(&dir.join(file), id.as_bytes())?;
+        if let Some(id) = id.filter(|id| valid_id(id))
+            && let Err(error) = write_private_file_atomic(&dir.join(file), id.as_bytes())
+        {
+            if launch.is_some() {
+                return Err(error.into());
+            }
+            log::warn!("Identifiant de session non conservé pour {child} : {error}");
         }
     }
     Ok((transport, resumed))
@@ -451,6 +486,28 @@ done
     }
 
     #[test]
+    fn revision4_marqueur_ordinaire_facultatif() {
+        let root = std::env::temp_dir().join(child());
+        fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("sessions")).unwrap();
+        let err = start(
+            &root.join("sessions"),
+            &child(),
+            "mission",
+            "acp",
+            None,
+            |id| {
+                assert_eq!(id, None);
+                Err("démarrage effectué".into())
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), "démarrage effectué");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn revision339_marqueur_repli_symbolique_refuse_avant_spawn() {
         let root = std::env::temp_dir().join(format!("resume339-{}", uuid::Uuid::new_v4()));
         let child = uuid::Uuid::new_v4().to_string();
@@ -470,6 +527,56 @@ done
             |_| panic!("marqueur suivi"),
         );
         assert_eq!(res.err().unwrap().to_string(), MISSING);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn revision4_acp_descendant_sans_stdout_interdit_le_repli() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        // Le groupe de ce sous-test n'inclut ni cargo ni les autres tests.
+        if std::env::var_os("BRIDGET_TEST_ACP_WRAPPER_GROUP").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("revision4_acp_descendant_sans_stdout_interdit_le_repli")
+                .env("BRIDGET_TEST_ACP_WRAPPER_GROUP", "1")
+                .process_group(0)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let root = std::env::temp_dir().join(child());
+        let new = child();
+        let source = child();
+        let launch = stage(
+            &root,
+            &new,
+            &source,
+            i64::MAX,
+            Some(&ResumeFallbackContext("privé".into())),
+        )
+        .unwrap();
+        create_private_dir(&root.join(&source)).unwrap();
+        write_private_file_atomic(&root.join(&source).join("acp_provider_session"), b"ancien")
+            .unwrap();
+        let mut survivor = Command::new("sleep")
+            .arg("8")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut attempts = Vec::new();
+        let error = start(&root, &new, "mission", "acp", Some(&launch), |id| {
+            attempts.push(id.map(str::to_owned));
+            Err("session/load refusé".into())
+        })
+        .err()
+        .unwrap();
+        survivor.kill().unwrap();
+        survivor.wait().unwrap();
+        assert_eq!(attempts, [Some("ancien".to_owned())]);
+        assert!(error.to_string().contains("descendants ACP"));
+        assert!(!root.join(&new).join(USED_FALLBACK).exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -500,7 +607,7 @@ signal.signal(signal.SIGTERM, signal.SIG_IGN)
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 sys.stdin.readline()
 print('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}', flush=True)
-time.sleep(2)
+time.sleep(6)
 "#;
         let result = budget.run(|| {
             start(&root, &new, "mission", "acp", Some(&launch), |id| {
@@ -532,7 +639,12 @@ time.sleep(2)
         let Some(TransportError::StartUnconfirmed { owner, .. }) = error.downcast_mut() else {
             panic!("arrêt indûment confirmé : {error}");
         };
-        owner.stop(Duration::from_secs(4)).unwrap();
+        let pid = owner.process_id();
+        assert!(crate::managed_process::group_exists(pid).unwrap());
+        // Un repli reste interdit. L'abandon final du lancement doit en
+        // revanche fermer le groupe dont le wrapper est encore propriétaire.
+        drop(error);
+        assert!(!crate::managed_process::group_exists(pid).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 

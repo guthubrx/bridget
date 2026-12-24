@@ -19,6 +19,7 @@ fn c19_master_file_fixture() -> (
     };
     task.commit_view_prepare = Some(binding.clone());
     task.workspace = Some(WorkspaceRecord {
+        salvage: None,
         strategy: WorkspaceStrategy::CommitView,
         commit_view: Some(CommitViewRecord {
             proof_root: "/private/proofs".into(),
@@ -549,6 +550,7 @@ fn spec221_c19_view_retention_distinguishes_file_report_from_git_without_mutatio
         },
     };
     task.workspace = Some(WorkspaceRecord {
+        salvage: None,
         strategy: WorkspaceStrategy::CommitView,
         commit_view: Some(reference),
         state: WorkspaceState::Kept,
@@ -831,6 +833,7 @@ fn spec221_c19_master_conservation_requires_closed_noncontinuable_task_and_exact
     task.guarded = false;
     task.guard_released = false;
     task.workspace = Some(WorkspaceRecord {
+        salvage: None,
         strategy: WorkspaceStrategy::CommitView,
         state: WorkspaceState::Kept,
         commit_view: Some(CommitViewRecord {

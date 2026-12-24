@@ -17,6 +17,9 @@ mod tests;
 mod commit_view;
 #[path = "workspace_compact.rs"]
 mod compact;
+#[path = "workspace_salvage.rs"]
+mod salvage;
+pub(crate) use salvage::{save_salvage, valid_reference};
 #[path = "workspace_repair_git.rs"]
 mod repair;
 /// Parcours de vue négocié : lecteur durable et créateur discovery.
@@ -84,7 +87,7 @@ impl GitOutput {
         self.complete().map_err(|error| format!("{code}: {error}"))
     }
 
-    fn complete(self) -> Result<String, String> {
+    pub(crate) fn complete(self) -> Result<String, String> {
         if self.truncated {
             return Err("sortie Git tronquée : limite de lecture atteinte".into());
         }
@@ -213,7 +216,21 @@ fn allowed(args: &[&str]) -> bool {
         ["ls-tree", "--full-tree", "-r", "-l", "-z", base] => sha(base),
         ["ls-files", "-v", "-z"] => true,
         ["cat-file", "--batch-command"] => true,
-        ["read-tree", "-mu", "HEAD"] => true,
+        ["read-tree", "-mu", "HEAD"] | ["write-tree"] => true,
+        [
+            "restore",
+            "--source",
+            source,
+            "--worktree" | "--staged",
+            "--",
+            ".",
+        ] => sha(source),
+        [
+            "status",
+            "--porcelain=v1",
+            "--ignored",
+            "--untracked-files=normal",
+        ] => true,
         [
             "config",
             "--local",
@@ -464,6 +481,7 @@ fn capture_with_objects(
     let timeout = timeout.min(
         if args.first() == Some(&"worktree") && args.get(1) == Some(&"add")
             || args.first() == Some(&"read-tree")
+            || args.first() == Some(&"restore")
             || args.first() == Some(&"checkout-index")
         {
             WORKTREE_ADD_TIMEOUT
@@ -1291,8 +1309,14 @@ pub(crate) fn create(
             "worktree ou décalage non canonique".into(),
         ));
     }
-    protect_branch(&preflight.toplevel, &branch)?;
+    protect_branch(&preflight.toplevel, &branch).map_err(|error| {
+        residue(
+            "workspace_create_failed",
+            format!("protection impossible, worktree et branche conservés : {error}"),
+        )
+    })?;
     Ok(WorkspaceRecord {
+        salvage: None,
         strategy: WorkspaceStrategy::Worktree,
         commit_view: None,
         state: WorkspaceState::Active,
@@ -1426,8 +1450,10 @@ pub(crate) fn restore_retained(record: &WorkspaceRecord) -> Result<WorkspaceReco
     let _guard = lock.lock().recover_poison();
     if let Some(report) = retained_report(record)? {
         protect_branch(root, &record.branch)?;
-        return Ok(report);
+        return salvage::recover(report, false);
     }
+    // Une protection impossible ne doit pas laisser une extraction partielle.
+    protect_branch(root, &record.branch)?;
     let list = run_git(
         root,
         &["worktree", "list", "--porcelain", "-z"],
@@ -1450,30 +1476,62 @@ pub(crate) fn restore_retained(record: &WorkspaceRecord) -> Result<WorkspaceReco
         if !parent.try_exists().map_err(|_| conflict)? {
             fs::create_dir(parent).map_err(|_| conflict)?;
         }
-        fs::create_dir(path).map_err(|_| conflict)?;
-        let (admin, checkout) = report_anchor(record).map_err(|_| conflict)?;
-        if report_at(record, &admin, &checkout)
-            .map_err(|_| conflict)?
-            .head_on_branch
-            != Some(true)
-        {
-            return Err(conflict.into());
-        }
-        capture(
-            path,
-            &["checkout-index", "--all"],
-            WORKTREE_ADD_TIMEOUT,
-            Some((&admin, path)),
-        )?
-        .complete()
-        .map_err(|_| conflict)?;
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path.join(".git"))
+        // L'ancre Git exige le chemin final. Extraire sous un nom privé
+        // puis publier par renommage seulement si ce chemin est encore
+        // notre dossier vide. Un fichier concurrent empêche le renommage.
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let staging = parent.join(format!(".restore-{}", uuid::Uuid::new_v4().simple()));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700).create(path).map_err(|_| conflict)?;
+        let own = fs::symlink_metadata(path).map_err(|_| conflict)?;
+        let ours = || {
+            fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && m.dev() == own.dev() && m.ino() == own.ino())
+        };
+        let build = || -> Result<(), String> {
+            let (admin, checkout) = report_anchor(record).map_err(|_| conflict)?;
+            if report_at(record, &admin, &checkout)
+                .map_err(|_| conflict)?
+                .head_on_branch
+                != Some(true)
+            {
+                return Err(conflict.into());
+            }
+            capture(
+                &staging,
+                &["checkout-index", "--all"],
+                WORKTREE_ADD_TIMEOUT,
+                Some((&admin, &staging)),
+            )?
+            .complete()
             .map_err(|_| conflict)?;
-        writeln!(file, "gitdir: {}", admin.display()).map_err(|_| conflict)?;
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(staging.join(".git"))
+                .map_err(|_| conflict)?;
+            writeln!(file, "gitdir: {}", admin.display()).map_err(|_| conflict)?;
+            if !ours() {
+                return Err(conflict.into());
+            }
+            fs::rename(&staging, path).map_err(|_| conflict.into())
+        };
+        let result = if builder.create(&staging).is_ok() {
+            let result = build();
+            if result.is_err() {
+                let _ = fs::remove_dir_all(&staging);
+            }
+            result
+        } else {
+            Err(conflict.into())
+        };
+        if let Err(error) = result {
+            if ours() {
+                let _ = fs::remove_dir(path);
+            }
+            return Err(error);
+        }
     } else {
         run_git(
             root,
@@ -1487,8 +1545,7 @@ pub(crate) fn restore_retained(record: &WorkspaceRecord) -> Result<WorkspaceReco
     if report.head_on_branch != Some(true) {
         return Err(conflict.into());
     }
-    protect_branch(root, &record.branch)?;
-    Ok(report)
+    salvage::recover(report, true)
 }
 
 // O(a+w), a ancêtres du parent, w entrées du registre (sortie/fichiers bornés).

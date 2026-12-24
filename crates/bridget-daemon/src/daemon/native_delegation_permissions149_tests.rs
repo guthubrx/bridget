@@ -1153,6 +1153,7 @@ fn tache_enregistree(
         error: None,
         result_sent: false,
         session_resume: None,
+        remote_session_saved: false,
         session_resumed: None,
         cleanup_done: false,
         failure_sent: false,
@@ -6558,7 +6559,7 @@ fn resume339_concurrence_et_verrou_sur_toute_la_conversation() {
         st.conn_instances
             .insert("child339".into(), "instance339".into());
     }
-    super::super::wrapper_dispatch::on_journal_ready(false, Some(false), "conn-1", &state);
+    super::super::wrapper_dispatch::on_journal_ready(false, Some(false), false, "conn-1", &state);
     assert_eq!(
         state
             .lock()
@@ -6571,7 +6572,13 @@ fn resume339_concurrence_et_verrou_sur_toute_la_conversation() {
         None
     );
     for value in [true, false] {
-        super::super::wrapper_dispatch::on_journal_ready(false, Some(value), "child339", &state);
+        super::super::wrapper_dispatch::on_journal_ready(
+            false,
+            Some(value),
+            false,
+            "child339",
+            &state,
+        );
     }
     let mut st = state.lock().unwrap();
     st.presences.remove("instance339");
@@ -6723,7 +6730,7 @@ fn revision339_confirmation_apres_resultat_identite_stricte() {
     st.presences.insert(instance.clone(), presence);
     st.conn_instances.insert("child339".into(), instance);
     let state = Arc::new(Mutex::new(st));
-    super::super::wrapper_dispatch::on_journal_ready(false, Some(true), "child339", &state);
+    super::super::wrapper_dispatch::on_journal_ready(false, Some(true), false, "child339", &state);
     let task = state
         .lock()
         .unwrap()
@@ -6734,4 +6741,148 @@ fn revision339_confirmation_apres_resultat_identite_stricte() {
     assert_eq!(task.session_resumed, Some(true));
     assert_eq!(task.state, "result_available");
     let _ = fs::remove_file(config.db_path);
+}
+
+#[test]
+fn revision4_admission_ordinaire_4000() {
+    let (mut st, config, _rx, _reader) = fixture_with_reader("bench");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3999)
+         INSERT INTO native_delegations(task_id,owner_instance,request_id,canonical,payload)
+         SELECT 'task-'||i,owner_instance,'old-'||i,canonical,
+                json_set(payload,'$.task_id','task-'||i,'$.child','child-'||i,
+                         '$.mission','mission-'||i,'$.request.request_id','old-'||i)
+         FROM native_delegations,n WHERE task_id=?1",
+        [&source.task_id],
+    )
+    .unwrap();
+    let mut samples = Vec::new();
+    for i in 0..21 {
+        assert_eq!(
+            st.delegation_store
+                .admission_counts(&source.owner_instance)
+                .unwrap()
+                .2,
+            4000
+        );
+        let request = delegate_request(
+            "native-test",
+            &format!("admission-{i}"),
+            &source.cwd,
+            Some(SpawnPosture::Development),
+        );
+        let before = std::time::Instant::now();
+        let reply = handle_locked("conn-1", request, &mut st).unwrap();
+        samples.push(before.elapsed().as_micros());
+        conn.execute(
+            "DELETE FROM native_delegations WHERE task_id=?1",
+            [reply["task_id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+    samples.sort_unstable();
+    eprintln!(
+        "4000 tâches, 21 admissions ordinaires, médiane {} µs, min {}, max {}",
+        samples[10], samples[0], samples[20]
+    );
+}
+
+#[test]
+fn revision4_conseiller_et_mission_annules_ensemble() {
+    use crate::advisors::{Role, role_of, set};
+    let (mut st, _config, _rx, _reader) = fixture_with_reader("conseiller4");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    resume339_session(&st, &source);
+    let conn = st.store.connection();
+    set(conn, &source.child, Some(&Role::All), 1).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refus BEFORE INSERT ON advisors BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+    )
+    .unwrap();
+    let result = handle_locked("conn-1", resume339_request(&source, "conseiller4"), &mut st);
+    assert!(result.is_err());
+    assert_eq!(st.delegation_store.tasks().unwrap().len(), 1);
+    assert_eq!(
+        role_of(st.store.connection(), &source.child).unwrap(),
+        Some(Role::All)
+    );
+}
+
+#[test]
+fn revision4_retention_sessions_bornee() {
+    let (mut st, _config, _rx, _reader) = fixture_with_reader("retention4");
+    let mut source = resume339_source(&mut st);
+    resume339_close(&mut st, &mut source);
+    source.delivery_acked = true;
+    st.delegation_store.save(&source).unwrap();
+    resume339_session(&st, &source);
+    for i in 1..=512 {
+        let mut task = source.clone();
+        task.task_id = Uuid::new_v4().to_string();
+        task.child = Uuid::new_v4().to_string();
+        task.mission = Uuid::new_v4().to_string();
+        task.completed_at = Some(unix_timestamp() + i);
+        resume339_session(&st, &task);
+        st.delegation_store
+            .insert(&task, &format!("retention-{i}"), b"{}")
+            .unwrap();
+    }
+    assert_eq!(
+        purge_retained(&st, unix_timestamp() + 8 * 86400, None, 128),
+        1
+    );
+    assert!(st.delegation_store.get(&source.task_id).unwrap().is_none());
+    assert_eq!(st.delegation_store.tasks().unwrap().len(), 512);
+}
+
+#[test]
+fn revision4_retention_distante_exige_la_preuve_du_bon_enfant() {
+    for saved in [false, true] {
+        let (mut st, _config, _rx, _reader) = fixture_with_reader("proof4");
+        let mut source = resume339_source(&mut st);
+        source.remote_placement = Some(
+            serde_json::from_value(json!({
+                "machine_id":"cartae","worker_id":"worker","provisioning_revision":1,
+                "project_id":"project","mapping_revision":1,"origin_host":"fixture",
+                "origin_cwd":source.cwd,"source_root_identity":"git:project",
+                "relative_cwd":".","execution_cwd":source.cwd,"base_commit":null,
+                "definition_digest":"a".repeat(64),"permission_digest":"b".repeat(64)
+            }))
+            .unwrap(),
+        );
+        source.delivery_acked = true;
+        resume339_close(&mut st, &mut source);
+        let instance = source.child_instance.clone().unwrap();
+        let mut child = st.presences.get(&source.owner_instance).unwrap().clone();
+        child.name = source.child.clone();
+        st.presences.insert(instance.clone(), child);
+        st.conn_instances
+            .insert("remote-proof".into(), instance.clone());
+        let state = Arc::new(Mutex::new(st));
+        super::super::wrapper_dispatch::on_journal_ready(
+            false,
+            None,
+            true,
+            if saved { "remote-proof" } else { "conn-1" },
+            &state,
+        );
+        let mut st = state.lock().unwrap();
+        st.presences.remove(&instance);
+        assert_eq!(
+            st.delegation_store
+                .get(&source.task_id)
+                .unwrap()
+                .unwrap()
+                .remote_session_saved,
+            saved
+        );
+        assert_eq!(
+            purge_retained(&st, unix_timestamp() + 8 * 86400, None, 128),
+            usize::from(!saved)
+        );
+    }
 }

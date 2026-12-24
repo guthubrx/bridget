@@ -2501,6 +2501,7 @@ impl ViewProofs {
             return Err(refusal("git_stop_unconfirmed"));
         }
         Ok(WorkspaceRecord {
+            salvage: None,
             strategy: WorkspaceStrategy::CommitView,
             state,
             toplevel: intent.source.to_string_lossy().into(),

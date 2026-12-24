@@ -113,6 +113,8 @@ pub struct AcpOptions {
 /// mode, modèle et niveau de réflexion), rétrocompatibles via `Default`.
 #[derive(Debug, Clone, Default)]
 pub struct AcpSessionConfig {
+    /// Le superviseur a déjà isolé le wrapper et mémorisé son groupe.
+    pub inherit_wrapper_group: bool,
     pub resume_session_id: Option<String>,
     pub client_info: Option<(String, String)>,
     pub auth_method_id: Option<String>,
@@ -447,8 +449,31 @@ impl AcpTransport {
             Stdio::null()
         };
         use std::os::unix::process::CommandExt;
-        let mut child = Command::new(&options.command)
-            .process_group(0)
+        let mut command = Command::new(&options.command);
+        if context.session_config.inherit_wrapper_group {
+            // Le marqueur du démon couvre aussi npx et ses descendants.
+            // Sous Linux, couvrir de plus la mort brutale du seul wrapper.
+            #[cfg(target_os = "linux")]
+            {
+                let parent = std::process::id() as libc::pid_t;
+                // SAFETY: uniquement des appels système sans allocation
+                // entre fork et exec. Détecter aussi la mort avant prctl.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::getppid() != parent {
+                            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        } else {
+            command.process_group(0);
+        }
+        let mut child = command
             .args(&options.args)
             .envs(context.environment.iter().cloned())
             .stdin(Stdio::piped())
@@ -687,6 +712,13 @@ impl AcpTransport {
                 if let Ok(mut writer) = writer.try_lock() {
                     writer.take();
                 }
+                if context.session_config.resume_session_id.is_none() {
+                    if let Err(stop) = crate::managed_session::terminate_adapter(&mut child) {
+                        log::warn!("Arrêt après erreur de négociation ACP : {stop}");
+                    }
+                    crate::managed_session::finish_thread(reader_handle);
+                    return Err(error);
+                }
                 let mut owner = crate::transport::RetainedStart::new(child, reader_handle);
                 if owner
                     .stop(crate::managed_session::StartupBudget::cleanup())
@@ -832,23 +864,28 @@ impl AcpTransport {
         drain_queue(&mut queue, &self.events, "équipier arrêté");
         wakeup.notify_all();
         drop(queue);
-        let _ = write_json(
-            &self.writer,
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": self.session_id }
-            }),
-        );
-        self.writer.lock().recover_poison().take();
+        // Un fournisseur peut avoir cessé de lire son entrée. Ne jamais
+        // attendre un rédacteur bloqué ni remplir un tube pendant l'arrêt.
+        if let Ok(mut writer) = self.writer.try_lock()
+            && let Some(mut pipe) = writer.take()
+            && set_nonblocking(&pipe, true).is_ok()
+        {
+            let _ = writeln!(
+                pipe,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId": self.session_id}})
+            );
+        }
         let mut child = self.child.lock().recover_poison();
-        let _ = crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(2));
+        if let Err(error) = crate::managed_session::terminate_adapter(&mut child) {
+            log::warn!("Arrêt ACP : {error}");
+        }
         drop(child);
         if let Some(handle) = self.reader_handle.lock().recover_poison().take() {
-            let _ = handle.join();
+            crate::managed_session::finish_thread(handle);
         }
         if let Some(handle) = self.worker_handle.lock().recover_poison().take() {
-            let _ = handle.join();
+            crate::managed_session::finish_thread(handle);
         }
         if let Some(journal) = self.journal.lock().recover_poison().take() {
             journal.stop();
@@ -2194,9 +2231,13 @@ fn force_stop_transport(
     drain_queue(&mut queue_state, events, reason);
     wakeup.notify_all();
     drop(queue_state);
-    writer.lock().recover_poison().take();
+    if let Ok(mut writer) = writer.try_lock() {
+        writer.take();
+    }
     let mut child = child.lock().recover_poison();
-    let _ = crate::managed_session::stop_owned_child(&mut child, true, Duration::from_secs(2));
+    if let Err(error) = crate::managed_session::terminate_adapter(&mut child) {
+        log::warn!("Arrêt ACP : {error}");
+    }
     fail_waiters(waiters, reason);
     completions.lock().recover_poison().clear();
 }
@@ -2216,12 +2257,16 @@ fn classify_session_open_error(error: TransportError) -> TransportError {
 }
 
 fn startup_pipe(writer: &Writer, nonblocking: bool) -> Result<(), TransportError> {
-    use std::os::fd::AsRawFd;
     let writer = writer.lock().recover_poison();
-    let fd = writer
-        .as_ref()
-        .ok_or(TransportError::AgentDead)?
-        .as_raw_fd();
+    set_nonblocking(
+        writer.as_ref().ok_or(TransportError::AgentDead)?,
+        nonblocking,
+    )
+}
+
+fn set_nonblocking(pipe: &ChildStdin, nonblocking: bool) -> Result<(), TransportError> {
+    use std::os::fd::AsRawFd;
+    let fd = pipe.as_raw_fd();
     // SAFETY: descripteur conservé sous verrou, arguments entiers.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     let updated = if nonblocking {

@@ -1832,6 +1832,7 @@ pub(super) fn on_session_resume_rejected(
 pub(super) fn on_journal_ready(
     receipt_probe: bool,
     session_resumed: Option<bool>,
+    session_saved: bool,
     conn_id: &str,
     state: &Arc<Mutex<DaemonState>>,
 ) -> Option<DaemonToWrapper> {
@@ -1849,15 +1850,20 @@ pub(super) fn on_journal_ready(
         });
     };
     presence.journal_available = true;
-    let child = session_resumed.map(|outcome| (presence.name.clone(), outcome));
-    if let Some((child, outcome)) = child
+    let child = presence.name.clone();
+    if (session_saved || session_resumed.is_some())
         && !st.auxiliary_connections.contains(conn_id)
         && let Ok(Some(mut task)) = st.delegation_store.for_child(&child)
         && task.child_instance.as_deref() == Some(&instance_id)
-        && task.session_resume.is_some()
-        && task.session_resumed.is_none()
+        && ((session_saved && task.remote_placement.is_some() && !task.remote_session_saved)
+            || (session_resumed.is_some()
+                && task.session_resume.is_some()
+                && task.session_resumed.is_none()))
     {
-        task.session_resumed = Some(outcome);
+        if task.session_resume.is_some() {
+            task.session_resumed = task.session_resumed.or(session_resumed);
+        }
+        task.remote_session_saved |= session_saved && task.remote_placement.is_some();
         if let Err(error) = st.delegation_store.save(&task) {
             warn!("reprise non enregistrée pour {} : {error}", task.task_id);
         }

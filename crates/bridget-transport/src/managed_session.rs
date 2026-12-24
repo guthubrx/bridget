@@ -115,10 +115,57 @@ pub fn stop_owned_child(
     process_group: bool,
     budget: std::time::Duration,
 ) -> std::io::Result<()> {
+    stop_sequence(child, process_group, budget, &[libc::SIGTERM, libc::SIGINT])
+}
+
+/// Les adaptateurs isolés (y compris par setsid après exec) possèdent
+/// leur groupe. Dans le groupe du wrapper, seul le PID enfant est visé.
+/// Après récolte, seul le groupe de même identifiant peut encore subsister.
+pub(crate) fn adapter_owns_group(child: &std::process::Child) -> bool {
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: lecture du groupe du PID détenu, sans envoi de signal.
+    let group = unsafe { libc::getpgid(pid) };
+    group == pid
+        || (group < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+}
+
+/// Arrêt définitif de l'adaptateur en respectant le groupe du superviseur.
+/// L'escalade est exclue de la preuve d'arrêt préalable au repli.
+pub(crate) fn terminate_adapter(child: &mut std::process::Child) -> std::io::Result<()> {
+    // En réconciliation ordinaire le wrapper dispose de 500 ms avant
+    // le signal forcé. Escalader après 300 ms et réserver le reste à wait.
+    stop_sequence(
+        child,
+        adapter_owns_group(child),
+        std::time::Duration::from_millis(450),
+        &[libc::SIGTERM, libc::SIGINT, libc::SIGKILL],
+    )
+}
+
+/// Même après la disparition du groupe, un descripteur hérité par un
+/// processus extérieur ne doit pas immobiliser le wrapper.
+pub(crate) fn finish_thread(handle: std::thread::JoinHandle<()>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            log::warn!("Fil de transport toujours occupé après arrêt, détaché");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
+fn stop_sequence(
+    child: &mut std::process::Child,
+    process_group: bool,
+    budget: std::time::Duration,
+    signals: &[i32],
+) -> std::io::Result<()> {
     let pid = child.id() as i32;
     let target = if process_group { -pid } else { pid };
     let started = std::time::Instant::now();
-    for (index, signal) in [libc::SIGTERM, libc::SIGINT].into_iter().enumerate() {
+    for (index, signal) in signals.iter().copied().enumerate() {
         let exited = child.try_wait()?.is_some();
         if exited
             && (!process_group
@@ -134,7 +181,7 @@ pub fn stop_owned_child(
         {
             return Err(std::io::Error::last_os_error());
         }
-        let deadline = started + budget.mul_f64((index + 1) as f64 / 2.0);
+        let deadline = started + budget.mul_f64((index + 1) as f64 / signals.len() as f64);
         while std::time::Instant::now() < deadline {
             let exited = child.try_wait()?.is_some();
             if exited
@@ -150,7 +197,7 @@ pub fn stop_owned_child(
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
-        format!("arrêt non confirmé du processus/groupe détenu {pid} après TERM et INT"),
+        format!("arrêt non confirmé du processus/groupe détenu {pid} après signaux {signals:?}"),
     ))
 }
 

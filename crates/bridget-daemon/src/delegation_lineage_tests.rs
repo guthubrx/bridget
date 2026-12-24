@@ -110,6 +110,7 @@ pub(crate) fn task(
         error: None,
         result_sent: false,
         session_resume: None,
+        remote_session_saved: false,
         session_resumed: None,
         cleanup_done: false,
         failure_sent: false,

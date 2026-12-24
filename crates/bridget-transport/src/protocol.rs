@@ -7094,6 +7094,9 @@ pub enum WrapperToDaemon {
     /// à chaud sans redémarrer `bridget-core` ni interrompre les workers actifs.
     RegistryReload,
     JournalReady {
+        /// Preuve locale du wrapper distant, sans exposer l'identifiant moteur.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session_saved: bool,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

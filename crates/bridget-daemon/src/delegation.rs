@@ -1001,9 +1001,34 @@ pub(crate) struct CommitViewRecord {
     pub intent_digest: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceSalvage {
+    pub reference: String,
+    pub restored: bool,
+}
+
+impl WorkspaceSalvage {
+    pub fn message(&self) -> String {
+        if self.restored {
+            format!(
+                "Travail non commité restauré depuis {}. Vérifiez git status avant de continuer.",
+                self.reference
+            )
+        } else {
+            format!(
+                "Travail non commité conservé dans {}. Restauration automatique impossible sans risque. Comparez avec git diff HEAD {} avant de modifier ce dossier.",
+                self.reference, self.reference
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salvage: Option<WorkspaceSalvage>,
     pub strategy: WorkspaceStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_view: Option<CommitViewRecord>,
@@ -1163,6 +1188,8 @@ pub(crate) struct Task {
     pub session_resume: Option<SessionResume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_resumed: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_session_saved: bool,
     pub task_id: String,
     #[serde(default)]
     pub root_owner_agent_id: String,

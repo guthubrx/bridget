@@ -10292,6 +10292,10 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "head_on_branch":workspace.head_on_branch,"commit_count":workspace.commit_count,
             "commits":workspace.commits,"truncated":workspace.truncated,"dirty":workspace.dirty,
             "retention":{"code":code,"message":message,"recovery":recovery}});
+        if let Some(salvage) = &workspace.salvage {
+            view["workspace"]["salvage"] = json!(salvage);
+            view["workspace"]["salvage"]["message"] = json!(salvage.message());
+        }
     }
     if let Some(repair) = task.workspace_repairs.last() {
         view["workspace_repair"] = json!({
@@ -13736,6 +13740,18 @@ fn delegate_remote_with_routing(
             ) {
                 return Err("remote_workspace_missing".into());
             }
+            if let Some(ws) = &record
+                && let Some(salvage) = &ws.salvage
+                && (resume_anchor.is_none()
+                    || !Path::new(&ws.path)
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .is_some_and(|id| {
+                            crate::workspace_git::valid_reference(&salvage.reference, id)
+                        }))
+            {
+                return Err("remote_workspace_invalid".into());
+            }
             task.workspace = record;
             task.remote_placement = Some(prepared.placement.clone());
             task.cwd = prepared.placement.execution_cwd.clone();
@@ -14023,6 +14039,16 @@ pub(super) fn recheck_remote_dispatch(
     Ok(())
 }
 
+fn mission_instructions(task: &Task, body: &str) -> String {
+    let text = task.round_body.as_deref().unwrap_or(body);
+    if task.round_no() == 1
+        && let Some(saved) = task.workspace.as_ref().and_then(|ws| ws.salvage.as_ref())
+    {
+        return format!("[Bridget] {}\n\n{text}", saved.message());
+    }
+    text.to_owned()
+}
+
 pub(super) fn remote_mission_message(task: &Task) -> Result<bridget_core::BridgetMessage, String> {
     let NativeDelegationRequest::Delegate { task: body, .. } = &task.request else {
         return Err("invalid_record".into());
@@ -14030,7 +14056,7 @@ pub(super) fn remote_mission_message(task: &Task) -> Result<bridget_core::Bridge
     let mut message = bridget_core::BridgetMessage::new(
         &task.owner,
         &task.child,
-        task.round_body.as_deref().unwrap_or(body),
+        mission_instructions(task, body),
     );
     message.id = task.mission.clone();
     message.reply = true;
@@ -14847,7 +14873,7 @@ fn delegate_worktree(
         // Git hors du mutex. Le puits revérifie propriétaire et conversation
         // avant insertion, sans passer par la création d'un autre worktree.
         let record = old.workspace.as_ref().ok_or(session_resume::WORKSPACE)?;
-        crate::workspace_git::restore_retained(record)?;
+        let restored = crate::workspace_git::restore_retained(record)?;
         if std::fs::canonicalize(&old.cwd).ok().as_deref() != Some(Path::new(&old.cwd)) {
             return Err("workspace_path_unsafe".into());
         }
@@ -14859,7 +14885,7 @@ fn delegate_worktree(
             project,
             fact,
             &mut st,
-            WorkspacePass::Shared,
+            WorkspacePass::Restored(&restored),
             auto_receipt,
         )? {
             WorkspaceAdmission::View(view) => Ok(view),
@@ -15157,6 +15183,7 @@ fn wait_tasks(
 #[derive(Clone, Copy)]
 enum WorkspacePass<'a> {
     Shared,
+    Restored(&'a WorkspaceRecord),
     Remote {
         prepared: &'a bridget_transport::protocol::WorkerPrepared,
         task_id: &'a str,
@@ -16178,7 +16205,7 @@ fn admit_delegate(
                     effective,
                 )
             }
-            WorkspacePass::Shared | WorkspacePass::Probe => {
+            WorkspacePass::Shared | WorkspacePass::Restored(_) | WorkspacePass::Probe => {
                 let service_tier = auto_receipt
                     .filter(|receipt| receipt.metadata_version == 2)
                     .map(recovered_routing_request)
@@ -16356,7 +16383,7 @@ fn admit_delegate(
                 }
                 (scoped, snapshot, child)
             }
-            WorkspacePass::Shared | WorkspacePass::Remote { .. } => {
+            WorkspacePass::Shared | WorkspacePass::Restored(_) | WorkspacePass::Remote { .. } => {
                 (scoped, permission_snapshot, frozen_cwd)
             }
             WorkspacePass::Probe => unreachable!(),
@@ -16429,7 +16456,7 @@ fn admit_delegate(
                 return Err("retention_saturated".into());
             }
         }
-        let task_id = if matches!(pass, WorkspacePass::Shared) {
+        let task_id = if matches!(pass, WorkspacePass::Shared | WorkspacePass::Restored(_)) {
             Uuid::new_v4().to_string()
         } else {
             task_id_for_pass(pass).to_owned()
@@ -16538,6 +16565,7 @@ fn admit_delegate(
             error: None,
             result_sent: false,
             session_resume: resumed.as_ref().map(session_resume::link),
+            remote_session_saved: false,
             session_resumed: resumed.is_none().then_some(false),
             cleanup_done: false,
             failure_sent: false,
@@ -16553,8 +16581,12 @@ fn admit_delegate(
             unacked_rounds: Vec::new(),
             quota_waits: Vec::new(),
             quota_hold: None,
-            workspace: if let WorkspacePass::Commit { record, .. } = pass {
-                Some(record.clone())
+            workspace: if let WorkspacePass::Commit { record, .. }
+            | WorkspacePass::Restored(record) = pass
+            {
+                let mut record = record.clone();
+                record.state = crate::delegation::WorkspaceState::Active;
+                Some(record)
             } else {
                 resumed
                     .as_ref()
@@ -16606,12 +16638,6 @@ fn admit_delegate(
             st.delegation_store
                 .insert(&record, request_id, &canonical)?;
         }
-        if let Some(old) = &resumed
-            && let Err(error) = session_resume::keep_advisor(st, old, &record)
-        {
-            // La reprise est admise ; un rôle non transmis reste absent, jamais élargi.
-            warn!("rôle de conseiller non transmis à la reprise : {error}");
-        }
         if matches!(pass, WorkspacePass::Commit { .. }) {
             // La place réservée devient la tâche durable sous le même verrou.
             st.workspace_work
@@ -16621,9 +16647,11 @@ fn admit_delegate(
                 .remove(&(record.owner.clone(), request_id.clone()));
         }
         let mut view = current_task_view(st, &record, true)?;
-        if let Some(workspace) = &record.workspace {
+        if let Some(workspace) = &record.workspace
+            && workspace.salvage.is_none()
+        {
             view["workspace"] = json!({"state":workspace.state,"path":workspace.path,
-                "branch":workspace.branch,"base_commit":workspace.base_commit});
+                    "branch":workspace.branch,"base_commit":workspace.base_commit});
         }
         if shared_writers > 0 {
             view["shared_writers"] = json!(shared_writers);
@@ -20075,6 +20103,10 @@ fn complete_workspace_report(state: &Arc<Mutex<DaemonState>>, job: WorkspaceRepo
         }
     };
     workspace.state = WorkspaceState::Kept;
+    // Un reçu strict de worker peut omettre l'avis transmis à la reprise.
+    if workspace.salvage.is_none() {
+        workspace.salvage = job.workspace.salvage.clone();
+    }
     task.workspace = Some(workspace);
     task.workspace_report_mission = Some(task.mission.clone());
     if matches!(
@@ -21942,7 +21974,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 let mut message = bridget_core::BridgetMessage::new(
                     &task.owner,
                     &task.child,
-                    task.round_body.as_deref().unwrap_or(body),
+                    mission_instructions(&task, body),
                 );
                 message.id = task.mission.clone();
                 message.reply = true;
@@ -23506,25 +23538,37 @@ pub(super) fn purge_retained(
                 .get(child)
                 .is_some_and(|entry| entry.lifecycle_state == DesiredLifecycleState::Running)
     };
-    let purged = st.delegation_store.purge_trees(now, bound, max_trees, |tree| {
-        if tree.iter().any(|task| may_run(&task.child)) {
-            return false;
-        }
-        // Hors pression, préserver le droit de citer une session au-delà
-        // des sept jours habituels. Le maître ne lit jamais un fichier distant.
-        if bound.is_none() && tree.iter().any(|task| {
-            task.child_instance.is_some()
-                && !requests_neutral_context(&task.request)
-                && task.commit_view_binding().is_none()
-                && now.saturating_sub(task.completed_at.unwrap_or(task.updated_at)) <= crate::native_session::RETENTION_SECS
-                && (task.remote_placement.is_some() || st.db_path.parent().is_some_and(|root| {
+    let resumable = |task: &Task| {
+        task.child_instance.is_some()
+            && Uuid::parse_str(&task.child).is_ok()
+            && (!task.guarded || task.guard_released)
+            && !requests_neutral_context(&task.request)
+            && task.commit_view_prepare.is_none()
+            && task.commit_view_binding().is_none()
+            && !matches!(
+                task.request,
+                NativeDelegationRequest::Delegate {
+                    workspace: Some(WorkspaceRequest::CommitView {}),
+                    ..
+                }
+            )
+            && now.saturating_sub(task.completed_at.unwrap_or(task.updated_at))
+                <= crate::native_session::RETENTION_SECS
+            && if task.remote_placement.is_some() {
+                task.remote_session_saved
+            } else {
+                st.db_path.parent().is_some_and(|root| {
                     crate::native_session::load(
                         &root.join("sessions"),
                         &task.child,
                         &task.definition.protocol,
-                    ).is_some()
-                }))
-        }) {
+                    )
+                    .is_some()
+                })
+            }
+    };
+    let purged = st.delegation_store.purge_with_sessions(now, bound, max_trees,resumable, |tree| {
+        if tree.iter().any(|task| may_run(&task.child)) {
             return false;
         }
         let children: Vec<&str> = tree.iter().map(|task| task.child.as_str()).collect();

@@ -11,46 +11,11 @@ pub(super) const WORKSPACE: &str = "resume_workspace_missing";
 const UNAVAILABLE: &str = "resume_task_unavailable";
 const ACTIVE: &str = "resume_task_active";
 
-fn conversation(task: &Task) -> &str {
-    // Un repli attesté commence une conversation distincte. Sans preuve
-    // d'issue, conserver le verrou de la conversation demandée.
-    task.session_resume
-        .as_ref()
-        .filter(|_| {
-            task.session_resumed != Some(false)
-                || (task.state == "failed"
-                    && task.error.as_deref() == Some("resume_session_missing")
-                    && task.mission_issued_at.is_none())
-        })
-        .map_or(&task.task_id, |resume| &resume.root_task_id)
-}
-
 pub(super) fn link(task: &Task) -> SessionResume {
     SessionResume {
-        root_task_id: conversation(task).into(),
+        root_task_id: task.conversation().into(),
         child_id: task.child.clone(),
     }
-}
-
-/// Une reprise donne un nouvel identifiant au même agent. Le rôle donné par
-/// l'utilisateur le suit, y compris après une reprise échouée puis recommencée.
-/// Le propriétaire de la tâche a déjà été vérifié. Un seul identifiant le garde.
-pub(super) fn keep_advisor(st: &DaemonState, old: &Task, new: &Task) -> Result<(), String> {
-    let conn = st.store.connection();
-    for agent in crate::advisors::agents(conn).map_err(|error| error.to_string())? {
-        let holder = st.delegation_store.for_child(&agent)?;
-        if agent == new.child
-            || holder.is_none_or(|task| {
-                task.owner != old.owner
-                    || (agent != old.child && conversation(&task) != conversation(old))
-            })
-        {
-            continue;
-        }
-        crate::advisors::follow(conn, &agent, &new.child, unix_timestamp())
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
 }
 
 fn source(
@@ -101,7 +66,7 @@ fn source(
             .map_err(|_| ACTIVE)?
             .is_some_and(|entry| entry.lifecycle_state == DesiredLifecycleState::Running)
         || st.delegation_store.child_closure_pending(id)?
-        || st.delegation_store.live_conversation(conversation(&old))?
+        || st.delegation_store.live_conversation(old.conversation())?
     {
         return Err(ACTIVE.into());
     }

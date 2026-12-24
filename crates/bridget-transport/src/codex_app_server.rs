@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn stop_interactive_server(child: &mut Child, socket: &Path) -> std::io::Result<()> {
-    crate::managed_session::stop_owned_child(child, true, Duration::from_secs(4))?;
+    crate::managed_session::terminate_adapter(child)?;
     match std::fs::remove_file(socket) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -793,15 +793,16 @@ impl CodexAppServerTransport {
                     }
                     return Err(error);
                 }
-                writer.lock().recover_poison().take();
+                if let Ok(mut writer) = writer.try_lock() {
+                    writer.take();
+                }
                 if let Some(socket) = interactive_socket {
                     stop_interactive_server(&mut child, socket)
                         .map_err(|stop| TransportError::Io(format!("{error} ; {stop}")))?;
-                } else {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                } else if let Err(stop) = crate::managed_session::terminate_adapter(&mut child) {
+                    log::warn!("Arrêt après erreur de négociation Codex : {stop}");
                 }
-                let _ = reader_handle.join();
+                crate::managed_session::finish_thread(reader_handle);
                 return Err(error);
             }
         };
@@ -1019,7 +1020,11 @@ impl CodexAppServerTransport {
                 );
             }
         }
-        self.writer.lock().recover_poison().take();
+        // Une écriture en cours peut occuper son budget complet. Le
+        // signal au groupe doit partir dans le délai du superviseur.
+        if let Ok(mut writer) = self.writer.try_lock() {
+            writer.take();
+        }
         let mut child = self.child.lock().recover_poison();
         if let Some(socket) = &self.interactive_socket {
             if let Err(error) = stop_interactive_server(&mut child, socket) {
@@ -1029,17 +1034,17 @@ impl CodexAppServerTransport {
                     detail: error.to_string(),
                 });
             }
-        } else {
-            // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
-            let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
-            let _ = child.wait();
+        } else if let Err(error) = crate::managed_session::terminate_adapter(&mut child) {
+            self.push_internal(ManagedEventKind::Error {
+                detail: error.to_string(),
+            });
         }
         drop(child);
         if let Some(handle) = self.reader_handle.lock().recover_poison().take() {
-            let _ = handle.join();
+            crate::managed_session::finish_thread(handle);
         }
         if let Some(handle) = self.worker_handle.lock().recover_poison().take() {
-            let _ = handle.join();
+            crate::managed_session::finish_thread(handle);
         }
         if let Some(journal) = self.journal.lock().recover_poison().take() {
             journal.stop();

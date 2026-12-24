@@ -892,7 +892,7 @@ pub fn wait_group_gone(pgid: u32, timeout: Duration, poll_interval: Duration) ->
 }
 
 #[cfg(target_os = "macos")]
-fn group_member_count(pgid: u32) -> io::Result<usize> {
+pub(crate) fn group_member_count(pgid: u32) -> io::Result<usize> {
     const PROC_PGRP_ONLY: u32 = 2;
     // SAFETY: le tampon de sortie est valide en mémoire pour toute la taille en octets passée à l'appel noyau, et la longueur écrite est contrôlée au retour.
     let required = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid, std::ptr::null_mut(), 0) };
@@ -923,28 +923,25 @@ fn group_member_count(pgid: u32) -> io::Result<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn group_member_count(pgid: u32) -> io::Result<usize> {
+pub(crate) fn group_member_count(pgid: u32) -> io::Result<usize> {
     let mut count = 0;
     for entry in fs::read_dir("/proc")? {
-        let Ok(entry) = entry else { continue };
-        if entry
+        let Some(pid) = entry?
             .file_name()
             .to_str()
-            .is_none_or(|name| !name.bytes().all(|byte| byte.is_ascii_digit()))
-        {
-            continue;
-        }
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            .and_then(|v| v.parse::<libc::pid_t>().ok())
+        else {
             continue;
         };
-        let Some((_, tail)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let member_pgid = tail
-            .split_whitespace()
-            .nth(2)
-            .and_then(|value| value.parse::<u32>().ok());
-        if member_pgid == Some(pgid) {
+        // Éviter /proc/PID/stat, illisible pour certains noms non UTF-8.
+        // SAFETY: sonde sans signal, pas de pointeur.
+        let group = unsafe { libc::getpgid(pid) };
+        if group < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        } else if group as u32 == pgid {
             count += 1;
         }
     }

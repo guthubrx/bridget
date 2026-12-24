@@ -607,7 +607,8 @@ pub(crate) fn trim_federation_logs_default() -> usize {
 /// Sauvegarde sans perte tous les fichiers modifiés et non suivis (hors `.gitignore`) d'un
 /// worktree sale dans une référence Git dédiée `refs/bridget-salvage/<short_id>`, sans jamais
 /// modifier `HEAD` ni aucune branche `refs/heads/*`, en utilisant un index temporaire privé.
-/// Retourne le SHA du commit de sauvetage attesté dans `refs/bridget-salvage/<short_id>`.
+/// Retourne le SHA après création exclusive de la référence et publication
+/// de la preuve qui permettra de restaurer le bon checkout.
 pub(crate) fn salvage_dirty_worktree_to_git(
     toplevel: &Path,
     worktree_path: &Path,
@@ -652,9 +653,9 @@ pub(crate) fn salvage_dirty_worktree_to_git(
             .env("GIT_INDEX_FILE", &tmp_idx)
             .env("LC_ALL", "C")
             .env("GIT_AUTHOR_NAME", "Bridget Salvage")
-            .env("GIT_AUTHOR_EMAIL", "salvage@localhost")
+            .env("GIT_AUTHOR_EMAIL", "salvage@example.com")
             .env("GIT_COMMITTER_NAME", "Bridget Salvage")
-            .env("GIT_COMMITTER_EMAIL", "salvage@localhost")
+            .env("GIT_COMMITTER_EMAIL", "salvage@example.com")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -677,21 +678,49 @@ pub(crate) fn salvage_dirty_worktree_to_git(
     };
 
     let result = (|| -> Result<String, String> {
-        run_with_idx(&["read-tree", &head_sha])?;
+        let branch = run_with_idx(&["symbolic-ref", "--short", "HEAD"])?;
+        // Conserver aussi l'index : le contenu préparé peut différer à
+        // la fois du dernier commit et du fichier visible. En cas de
+        // conflits non résolus, write-tree échoue et le dossier reste.
+        let staged =
+            crate::workspace_git::run_git(worktree_path, &["write-tree"], Duration::from_secs(30))?
+                .complete()?;
+        let staged_commit = run_with_idx(&[
+            "commit-tree",
+            &staged,
+            "-p",
+            &head_sha,
+            "-m",
+            "Index avant sauvegarde",
+        ])?;
+        run_with_idx(&["read-tree", &staged])?;
         let mut add_args = vec!["-c", "advice.addIgnoredFile=false", "add", "-A", "--", "."];
         add_args.extend(BUILD_OUTPUT_EXCLUDES);
         run_with_idx(&add_args)?;
         let tree_sha = run_with_idx(&["write-tree"])?;
         let msg = format!("bridget-salvage: {clean_id}");
-        let commit_sha = run_with_idx(&["commit-tree", &tree_sha, "-p", &head_sha, "-m", &msg])?;
+        let commit_sha = run_with_idx(&[
+            "commit-tree",
+            &tree_sha,
+            "-p",
+            &head_sha,
+            "-p",
+            &staged_commit,
+            "-m",
+            &msg,
+        ])?;
         if commit_sha.len() != 40 || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("salvage_commit_invalid".into());
         }
-        let ref_name = format!("refs/bridget-salvage/{clean_id}");
+        let mut ref_name = format!("refs/bridget-salvage/{clean_id}");
+        if run_with_idx(&["show-ref", "--verify", "--quiet", &ref_name]).is_ok() {
+            ref_name.push_str(&format!("-{}", uuid::Uuid::new_v4().simple()));
+        }
+        // L'ancien objet vide exige une création, même en cas de course.
         let upd = Command::new("git")
             .arg("-C")
             .arg(toplevel)
-            .args(["update-ref", &ref_name, &commit_sha])
+            .args(["update-ref", "--no-deref", &ref_name, &commit_sha, ""])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -715,6 +744,13 @@ pub(crate) fn salvage_dirty_worktree_to_git(
         if !ver.status.success() || String::from_utf8_lossy(&ver.stdout).trim() != commit_sha {
             return Err("salvage_verify_mismatch".into());
         }
+        crate::workspace_git::save_salvage(
+            toplevel,
+            worktree_path,
+            &branch,
+            &ref_name,
+            &commit_sha,
+        )?;
         Ok(commit_sha)
     })();
 
@@ -731,7 +767,7 @@ pub(crate) fn prune_expired_salvage_refs(toplevel: &Path, now: i64, retention_da
         .arg(toplevel)
         .args([
             "for-each-ref",
-            "--format=%(refname) %(committerdate:unix)",
+            "--format=%(refname) %(committerdate:unix) %(objectname)",
             "refs/bridget-salvage",
         ])
         .stdin(Stdio::null())
@@ -757,11 +793,14 @@ pub(crate) fn prune_expired_salvage_refs(toplevel: &Path, now: i64, retention_da
         let Ok(ts) = ts_str.parse::<i64>() else {
             continue;
         };
+        let Some(expected) = parts.next() else {
+            continue;
+        };
         if ts < cutoff {
             let ok = Command::new("git")
                 .arg("-C")
                 .arg(toplevel)
-                .args(["update-ref", "-d", refname])
+                .args(["update-ref", "--no-deref", "-d", refname, expected])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

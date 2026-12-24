@@ -19338,8 +19338,15 @@ fn handle_wrapper_message_with_peer(
         }
         WrapperToDaemon::JournalReady {
             receipt_probe,
+            session_saved,
             session_resumed,
-        } => wrapper_dispatch::on_journal_ready(receipt_probe, session_resumed, conn_id, state),
+        } => wrapper_dispatch::on_journal_ready(
+            receipt_probe,
+            session_resumed,
+            session_saved,
+            conn_id,
+            state,
+        ),
 
         WrapperToDaemon::TerminalSessionReady => {
             wrapper_dispatch::on_terminal_session_ready(conn_id, state)

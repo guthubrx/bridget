@@ -2027,6 +2027,7 @@ fn spec221_c19_worker_reader_reopens_receipt_but_rejects_new_prepare_without_eff
     command.instance_id.clear();
     command.generation = 0;
     let record = WorkspaceRecord {
+        salvage: None,
         strategy: WorkspaceStrategy::CommitView,
         commit_view: None,
         state: WorkspaceState::Kept,
@@ -10556,7 +10557,15 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
         runtime.prepared.remove(&order.command_id);
     }
     let after_work = git(&project, &["worktree", "list", "--porcelain"]);
-    git(&project, &["worktree", "remove", &record.path]);
+    let checkout = Path::new(&record.path);
+    fs::write(checkout.join("note"), "brouillon").unwrap();
+    crate::disk_maintenance::salvage_dirty_worktree_to_git(
+        &project,
+        checkout,
+        checkout.file_name().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    git(&project, &["worktree", "remove", "--force", &record.path]);
     let retained_head = git(&project, &["rev-parse", &record.branch]);
     git(&project, &["branch", "-D", &record.branch]);
     assert_eq!(
@@ -10568,6 +10577,54 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
     git(&project, &["branch", &record.branch, retained_head.trim()]);
     let resumed = runtime.prepare(&successor, &resume).unwrap();
     assert_eq!(resumed.placement.execution_cwd, record.path);
+    assert_eq!(
+        resumed.workspace.as_ref().unwrap()["salvage"]["restored"],
+        true
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("note")).unwrap(),
+        "brouillon"
+    );
+    {
+        // Un lecteur antérieur refuse toute extension de WorkerPrepare.
+        let mut launched = successor.clone();
+        launched.instance_id = "instance-rollback4".into();
+        launched.generation = 2;
+        let root = fixture.0.join("rollback4");
+        let store = WorkerStore::open(&root, runtime.identity.clone()).unwrap();
+        store
+            .reserve_command(
+                &launched,
+                &"d".repeat(64),
+                &resumed.placement,
+                worker_now() + 300,
+                worker_now(),
+            )
+            .unwrap();
+        let prepared = &runtime.prepared[&successor.command_id];
+        store.bind_preparation(&launched, prepared).unwrap();
+        use bridget_transport::protocol::WorkerStartupFailure;
+        store
+            .record_startup_outcome(
+                &launched,
+                Some(WorkerStartupFailure::ResumeSessionMissing),
+                Some(1),
+            )
+            .unwrap();
+        let receipt = store.command_path(&launched);
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        assert!(raw["preparation"][0].get("resume").is_none());
+        assert_eq!(raw["startup_failure"], "negotiation_failed");
+        drop(store);
+        let store = WorkerStore::open(&root, runtime.identity.clone()).unwrap();
+        let expected = Some((prepared.request.clone(), prepared.prepared.clone()));
+        assert_eq!(store.command(&launched).unwrap().preparation, expected);
+        assert_eq!(store.commands().unwrap()[0].preparation, expected);
+        assert_eq!(
+            store.command(&launched).unwrap().startup_failure,
+            Some(WorkerStartupFailure::ResumeSessionMissing)
+        );
+    }
     runtime
         .recheck(&runtime.prepared[&successor.command_id])
         .unwrap();

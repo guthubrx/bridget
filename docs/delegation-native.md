@@ -8,6 +8,8 @@ Check `features.resume_task_id` in `bridget_capabilities`. Once the child has st
 
 Only the owner can resume the conversation. The project, machine, connection, engine and model stay fixed. The advisor role follows the agent at admission, including a wake-up with fallback context. Only one mission can use the conversation at a time. Neutral readers and commit views are excluded. Local session identifiers are retained for up to 90 days and longer while in use. The engine may discard its history sooner.
 
+After seven days, extended retention covers up to 512 tasks with confirmed session storage, including their descendants, subject to the overall limit. For a recovered worktree, check `workspace.salvage` in the task status for the Git reference and whether changes were restored. If the branch has advanced, compare the snapshot before continuing.
+
 Check `session_resumed` in the receipt and then in `bridget_task_status`. A value of `null` means pending, `true` confirms a resume and `false` means no resume. If the engine cannot resume, Bridget refuses or fails with `resume_session_missing` before sending the instruction. To allow a fresh session, include `resume_fallback_context` in the request (65,536 UTF-8 bytes combined with `task`). Only then does Bridget prepend that context to the instruction for a fresh session. The engine receives this text. Avoid secrets.
 
 Claude may confirm the conversation ID after the first instruction. Until then, `session_resumed` stays `null`. An ID mismatch fails the task with `resume_session_missing`. Once sent, the instruction is never repeated on a fallback thread. See [decision 288](decisions/288-reprise-conversation.md).

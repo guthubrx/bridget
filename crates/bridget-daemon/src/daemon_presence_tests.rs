@@ -19022,6 +19022,7 @@ fn journal_ready_atteste_le_gate_attach_apres_register() {
         handle_wrapper_message(
             "conn-1",
             WrapperToDaemon::JournalReady {
+                session_saved: false,
                 session_resumed: None,
                 receipt_probe: false
             },
@@ -19549,6 +19550,7 @@ fn inscription_claude_geree_expose_acp_domaine_et_accepte_attach() {
         handle_wrapper_message(
             "89000000-0000-4000-8000-000000000112",
             WrapperToDaemon::JournalReady {
+                session_saved: false,
                 session_resumed: None,
                 receipt_probe: false
             },
@@ -24533,13 +24535,16 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
         .unwrap();
     assert!(crate::managed_process::group_exists(marker.pgid).unwrap());
 
-    let adapter_pgid = std::fs::read_to_string(root.join("adapter.sh.pid"))
+    let adapter_pid = std::fs::read_to_string(root.join("adapter.sh.pid"))
         .unwrap()
         .trim()
         .parse::<u32>()
         .unwrap();
-    assert_ne!(adapter_pgid, marker.pgid);
-    assert!(crate::managed_process::group_exists(adapter_pgid).unwrap());
+    let adapter_birth = crate::managed_process::process_birth(adapter_pid).unwrap();
+    assert_ne!(adapter_pid, marker.pgid);
+    // SAFETY: sonde sans signal de l'adaptateur de la fixture.
+    let adapter_group = unsafe { libc::getpgid(adapter_pid as i32) };
+    assert_eq!(adapter_group, marker.pgid as i32);
     let stop_state = Arc::clone(&shared);
     let (result_tx, result_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -24587,7 +24592,10 @@ fn stop_apres_register_traverse_le_wrapper_et_le_superviseur_reels() {
         })
     ));
     assert!(!crate::managed_process::group_exists(marker.pgid).unwrap());
-    assert!(!crate::managed_process::group_exists(adapter_pgid).unwrap());
+    assert_ne!(
+        crate::managed_process::process_birth(adapter_pid).ok(),
+        Some(adapter_birth)
+    );
     assert!(
         marker_store
             .load("89000000-0000-4000-8000-000000000102")

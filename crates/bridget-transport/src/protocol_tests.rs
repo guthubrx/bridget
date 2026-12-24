@@ -2457,6 +2457,7 @@ fn attach_rejected_historique_omet_les_details_de_presence() {
 #[test]
 fn journal_ready_est_un_signal_wrapper_hors_du_role_attach() {
     let signal = WrapperToDaemon::JournalReady {
+        session_saved: false,
         session_resumed: None,
         receipt_probe: false,
     };
@@ -2480,6 +2481,7 @@ fn spec244_sonde_recu_est_annoncee_sans_casser_journal_ready_historique() {
         JournalReady,
     }
     let wire = encode(&WrapperToDaemon::JournalReady {
+        session_saved: false,
         session_resumed: None,
         receipt_probe: true,
     })
@@ -2491,6 +2493,7 @@ fn spec244_sonde_recu_est_annoncee_sans_casser_journal_ready_historique() {
     assert!(matches!(
         decode(r#"{"type":"JournalReady"}"#).unwrap(),
         WrapperToDaemon::JournalReady {
+            session_saved: false,
             session_resumed: None,
             receipt_probe: false
         }

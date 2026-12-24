@@ -2936,3 +2936,97 @@ fn revision339_redemarrage_avant_init() {
 fn revision339_redemarrage_travail_repli() {
     revision339_redemarrage("working", true)
 }
+
+#[test]
+fn revision4_redemarrage_avec_acp_insensible_aux_signaux_doux() {
+    revision4_crash_acp(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn revision4_sigkill_wrapper_seul_apres_panne_du_demon() {
+    revision4_crash_acp(true);
+}
+
+fn revision4_crash_acp(kill_wrapper: bool) {
+    let mut f = Fixture::new();
+    f.stop();
+    let pid_path = f.root.join("acp.pid");
+    rusqlite::Connection::open(f.root.join("state/bridget.db"))
+        .unwrap()
+        .execute("UPDATE control_state SET agent_posture='complete'", [])
+        .unwrap();
+    let script = r#"
+import signal,sys,time,os
+signal.signal(signal.SIGTERM,signal.SIG_IGN)
+signal.signal(signal.SIGINT,signal.SIG_IGN)
+sys.stdin.readline()
+print('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}',flush=True)
+sys.stdin.readline()
+print('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture"}}',flush=True)
+with open(sys.argv[1],"w") as out: print(os.getpid(),file=out)
+time.sleep(15)
+"#;
+    support::private_write(&f.root.join("provider.py"), script).unwrap();
+    support::private_write(
+        &f.root.join("state/agents.json"),
+        serde_json::to_vec(&json!({"agents":{"fake-acp":{
+            "command":"/usr/bin/python3","args":[f.root.join("provider.py"),pid_path],
+            "protocol":"acp","permissions":"deny","queue_capacity":2,"notify_timeout_secs":2
+        }}}))
+        .unwrap(),
+    )
+    .unwrap();
+    f.start();
+    let mut parent = support::register_agent_as(&support::socket(&f.root), PARENT, INSTANCE);
+    let agent_id = uuid::Uuid::new_v4().to_string();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    parent.send(WrapperToDaemon::SpawnOrder {
+        posture: None,
+        agent_type: "fake-acp".into(),
+        project: None,
+        ownership: None,
+        agent_id: Some(agent_id.clone()),
+        cwd: f.root.to_string_lossy().into_owned(),
+        persistent: false,
+        command_id: uuid::Uuid::new_v4().to_string(),
+        issued_at: now,
+        deadline_at: now + 60,
+    });
+    let accepted = f.receive(&mut parent);
+    assert!(
+        matches!(accepted, DaemonToWrapper::SpawnAccepted { .. }),
+        "{accepted:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "adaptateur absent");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let marker = f.remember_native_group(&agent_id);
+    assert_ne!(pid, marker.pgid);
+    // SAFETY: sonde sans signal du fournisseur créé par la fixture.
+    assert_eq!(unsafe { libc::getpgid(pid as i32) }, marker.pgid as i32);
+    let birth = process_birth(pid).unwrap();
+    drop(parent);
+    f.crash();
+    assert!(group_exists(marker.pgid).unwrap());
+    if kill_wrapper {
+        assert_eq!(process_birth(marker.pgid).unwrap(), marker.birth);
+        // SAFETY: uniquement le wrapper de la fixture, identité vérifiée.
+        assert_eq!(unsafe { libc::kill(marker.pgid as i32, libc::SIGKILL) }, 0);
+        Fixture::await_native_group_gone(marker.pgid);
+    }
+    f.start();
+    assert!(!group_exists(marker.pgid).unwrap());
+    assert_ne!(process_birth(pid).ok(), Some(birth));
+}

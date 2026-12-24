@@ -2836,3 +2836,131 @@ fn revision339_reconstitue_worktree_sur_branche_conservee() {
     assert_eq!(task154(&fixture, &receipt).cwd, source.cwd);
     assert_eq!(git154(original, &["rev-parse", "HEAD"]), head);
 }
+
+#[test]
+fn revision4_echec_protection_cite_les_residus() {
+    let f = fixture154("residu4");
+    let plan = crate::workspace_git::preflight(&f.root, None, Some("bridget/ab12cd34")).unwrap();
+    fs::write(f.root.join(".git/bridget-resume"), "obstacle").unwrap();
+    let err =
+        crate::workspace_git::create(&plan, "ab12cd34-0000-4000-8000-000000000001").unwrap_err();
+    assert!(
+        err.contains("bridget/ab12cd34")
+            && err.contains(f.root.join(".worktrees/ab12cd34").to_str().unwrap()),
+        "{err}"
+    );
+}
+
+#[test]
+fn revision4_echec_restauration_retrait_du_seul_nouveau_dossier() {
+    let f = fixture154("echec4");
+    let record = seed_workspace154(&f).workspace.unwrap();
+    let path = Path::new(&record.path);
+    let index = Path::new(&git154(path, &["rev-parse", "--absolute-git-dir"])).join("index");
+    let bytes = fs::read(&index).unwrap();
+    fs::remove_dir_all(path).unwrap();
+    fs::write(f.root.join(".git/bridget-resume"), "obstacle").unwrap();
+    assert!(crate::workspace_git::restore_retained(&record).is_err());
+    assert!(!path.exists());
+    fs::remove_file(f.root.join(".git/bridget-resume")).unwrap();
+    // L'ancre est présente, mais la lecture de l'index échoue après création.
+    fs::write(&index, b"invalide").unwrap();
+    assert!(crate::workspace_git::restore_retained(&record).is_err());
+    assert!(!path.exists());
+    assert!(
+        fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    fs::write(index, bytes).unwrap();
+    crate::workspace_git::restore_retained(&record).unwrap();
+    assert!(path.join(".git").is_file());
+}
+
+#[test]
+fn revision4_sauvetages_distincts_et_restauration_sans_ecrasement() {
+    let f = fixture154("sauvegarde4");
+    let record = seed_workspace154(&f).workspace.unwrap();
+    let path = Path::new(&record.path);
+    let id = path.file_name().unwrap().to_str().unwrap();
+    let save = |text: &str| {
+        fs::write(path.join("note"), text).unwrap();
+        crate::disk_maintenance::salvage_dirty_worktree_to_git(&f.root, path, id).unwrap()
+    };
+    let first = save("premier");
+    fs::write(path.join("a.rs"), "index").unwrap();
+    git154(path, &["add", "a.rs"]);
+    fs::write(path.join("a.rs"), "fichier").unwrap();
+    fs::remove_file(path.join("sub/a.rs")).unwrap();
+    let last = save("récent");
+    let refs = git154(
+        &f.root,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/bridget-salvage/",
+        ],
+    );
+    assert!(refs.contains(&first) && refs.contains(&last));
+    git154(&f.root, &["worktree", "remove", "--force", &record.path]);
+    let restored = crate::workspace_git::restore_retained(&record).unwrap();
+    assert!(restored.salvage.unwrap().restored);
+    assert_eq!(git154(path, &["show", ":a.rs"]), "index");
+    assert_eq!(fs::read_to_string(path.join("a.rs")).unwrap(), "fichier");
+    assert!(!path.join("sub/a.rs").exists());
+    assert_eq!(fs::read_to_string(path.join("note")).unwrap(), "récent");
+    fs::write(path.join("note"), "travail en cours").unwrap();
+    crate::workspace_git::restore_retained(&record).unwrap();
+    assert_eq!(
+        fs::read_to_string(path.join("note")).unwrap(),
+        "travail en cours"
+    );
+}
+
+#[test]
+fn revision4_branche_avancee_reference_visible_sans_ecrasement() {
+    let f = fixture154("avance4");
+    let mut task = seed_workspace154(&f);
+    let record = task.workspace.as_ref().unwrap();
+    let path = Path::new(&record.path);
+    let id = path.file_name().unwrap().to_str().unwrap();
+    let reference = format!("refs/bridget-salvage/{id}");
+    fs::write(path.join("note"), "brouillon").unwrap();
+    crate::disk_maintenance::salvage_dirty_worktree_to_git(&f.root, path, id).unwrap();
+    git154(&f.root, &["worktree", "remove", "--force", &record.path]);
+    fs::write(f.root.join("note"), "travail plus récent").unwrap();
+    git154(&f.root, &["add", "note"]);
+    git154(
+        &f.root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "suite",
+        ],
+    );
+    git154(&f.root, &["branch", "-f", &record.branch, "HEAD"]);
+    let recovered = crate::workspace_git::restore_retained(record).unwrap();
+    assert_eq!(
+        fs::read_to_string(path.join("note")).unwrap(),
+        "travail plus récent"
+    );
+    assert_eq!(
+        git154(&f.root, &["show", &format!("{reference}:note")]),
+        "brouillon"
+    );
+    task.workspace = Some(recovered);
+    let view = task_view(&task, None, true);
+    assert_eq!(view["workspace"]["salvage"]["reference"], reference);
+    assert_eq!(view["workspace"]["salvage"]["restored"], false);
+    assert!(
+        remote_mission_message(&task)
+            .unwrap()
+            .body
+            .contains(&reference)
+    );
+}

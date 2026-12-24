@@ -60,6 +60,20 @@ fn tree_age(tree: &[Task]) -> i64 {
 }
 
 impl Task {
+    pub(crate) fn conversation(&self) -> &str {
+        // Un repli attesté commence une conversation distincte. Sans preuve
+        // d'issue, conserver le verrou de la conversation demandée.
+        self.session_resume
+            .as_ref()
+            .filter(|_| {
+                self.session_resumed != Some(false)
+                    || (self.state == "failed"
+                        && self.error.as_deref() == Some("resume_session_missing")
+                        && self.mission_issued_at.is_none())
+            })
+            .map_or(&self.task_id, |resume| &resume.root_task_id)
+    }
+
     pub fn root_owner(&self) -> &str {
         if self.root_owner_agent_id.is_empty() {
             &self.owner
@@ -443,11 +457,23 @@ impl DelegationStore {
     /// l'appelant sous le verrou du daemon : il retire aussi les enfants de la flotte
     /// et rend `false` pour conserver l'arbre. Rend le nombre d'arbres supprimés.
     /// Complexité : O(n log n) — n ≤ 4096 lignes conservées ; une transaction par arbre.
+    #[cfg(test)]
     pub fn purge_trees(
         &self,
         now: i64,
         bound: Option<usize>,
         max_trees: usize,
+        releasable: impl FnMut(&[Task]) -> bool,
+    ) -> Result<usize, String> {
+        self.purge_with_sessions(now, bound, max_trees, |_| false, releasable)
+    }
+
+    pub(crate) fn purge_with_sessions(
+        &self,
+        now: i64,
+        bound: Option<usize>,
+        max_trees: usize,
+        resumable: impl Fn(&Task) -> bool,
         mut releasable: impl FnMut(&[Task]) -> bool,
     ) -> Result<usize, String> {
         let mut trees: Vec<(i64, Vec<Task>)> = self
@@ -456,6 +482,26 @@ impl DelegationStore {
             .map(|t| (tree_age(&t), t))
             .collect();
         trees.sort_by(|a, b| (a.0, &a.1[0].task_id).cmp(&(b.0, &b.1[0].task_id)));
+        // Les 512 places concernent uniquement la prolongation au-delà
+        // des sept jours habituels. Compter aussi les descendants indivisibles.
+        // Réutiliser les arbres déjà lus. Aucun accès aux sessions sous
+        // pression de la borne d'admission.
+        let mut extended = HashSet::new();
+        if bound.is_none() {
+            let mut left = MAX_RETAINED_TASKS / 8;
+            for (age, tree) in trees.iter().rev() {
+                if left == 0 {
+                    break;
+                }
+                if now.saturating_sub(*age) > RETENTION_SECS
+                    && tree.len() <= left
+                    && tree.iter().any(&resumable)
+                {
+                    extended.insert(tree[0].task_id.clone());
+                    left -= tree.len();
+                }
+            }
+        }
         let mut total: usize = self
             .conn
             .query_row(
@@ -476,7 +522,7 @@ impl DelegationStore {
             if bound.is_none() && now.saturating_sub(age) <= RETENTION_SECS {
                 break;
             }
-            if !releasable(&tree) {
+            if extended.contains(&tree[0].task_id) || !releasable(&tree) {
                 continue;
             }
             self.delete_tree(&tree, now)?;
@@ -616,6 +662,20 @@ impl DelegationStore {
                 detail
             }
         })?;
+        // Les deux admissions (directe et automatique) passent par cette
+        // transaction. Un échec du transfert annule aussi la nouvelle tâche.
+        if let Some(source) = &task.session_resume {
+            for agent in crate::advisors::agents(tx).map_err(|e| e.to_string())? {
+                if agent != task.child
+                    && let Some(holder) = self.for_child(&agent)?
+                    && holder.owner == task.owner
+                    && (agent == source.child_id || holder.conversation() == source.root_task_id)
+                {
+                    crate::advisors::follow(tx, &agent, &task.child, task.updated_at)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         let mutation = increment(tx).map_err(|e| e.to_string())?;
         Ok((task, mutation))
     }
@@ -629,6 +689,7 @@ impl DelegationStore {
         let old = self.get(&task.task_id)?.ok_or("task_unavailable")?;
         let mut task = stamp(task.clone(), Some(&old));
         task.session_resumed = old.session_resumed.or(task.session_resumed);
+        task.remote_session_saved |= old.remote_session_saved;
         task.session_resume.clone_from(&old.session_resume);
         // Ces références ne suivent jamais une instance runtime ou un retry.
         task.root_owner_agent_id = old.root_owner_agent_id.clone();

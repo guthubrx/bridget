@@ -53,6 +53,7 @@ pub trait Transport: Send {
 /// Le wrapper doit les conserver et fermer les admissions, jamais relancer.
 #[derive(Debug)]
 pub struct RetainedStart {
+    group_stopped: bool,
     child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
@@ -67,7 +68,11 @@ impl RetainedStart {
         child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
         reader: Option<std::thread::JoinHandle<()>>,
     ) -> Self {
-        Self { child, reader }
+        Self {
+            child,
+            reader,
+            group_stopped: false,
+        }
     }
     pub fn process_id(&self) -> u32 {
         self.child.lock().unwrap_or_else(|e| e.into_inner()).id()
@@ -79,7 +84,11 @@ impl RetainedStart {
                 .child
                 .try_lock()
                 .map_err(|_| std::io::Error::other("processus encore occupé"))?;
-            crate::managed_session::stop_owned_child(&mut child, true, budget)?;
+            if !self.group_stopped {
+                let group = crate::managed_session::adapter_owns_group(&child);
+                crate::managed_session::stop_owned_child(&mut child, group, budget)?;
+                self.group_stopped = true;
+            }
         }
         while self.reader.as_ref().is_some_and(|v| !v.is_finished()) {
             if std::time::Instant::now() >= deadline {
@@ -96,5 +105,26 @@ impl RetainedStart {
                 .map_err(|_| std::io::Error::other("lecture fournisseur en échec"))?;
         }
         Ok(())
+    }
+}
+
+impl Drop for RetainedStart {
+    fn drop(&mut self) {
+        // Un échec de la preuve douce interdit déjà tout repli. Quand le
+        // propriétaire renonce définitivement au lancement, fermer aussi
+        // le groupe qui n'a pas coopéré, sans convertir le refus en succès.
+        if !self.group_stopped {
+            match self.child.try_lock() {
+                Ok(mut child) => {
+                    if let Err(error) = crate::managed_session::terminate_adapter(&mut child) {
+                        log::warn!("Arrêt final du lancement non confirmé : {error}");
+                    }
+                }
+                Err(_) => log::warn!("Arrêt final du lancement non confirmé, processus occupé"),
+            }
+        }
+        if let Some(reader) = self.reader.take() {
+            crate::managed_session::finish_thread(reader);
+        }
     }
 }

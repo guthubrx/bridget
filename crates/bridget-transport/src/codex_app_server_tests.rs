@@ -6234,3 +6234,42 @@ for line in sys.stdin:
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn revision4_codex_arret_borne_sortie_ouverte() {
+    let root = root("stop339");
+    let mut options = repair185_options(&root.join("trace"));
+    options.command = "python3".into();
+    options.args=vec!["-u".into(),"-c".into(),r#"
+import json,sys,signal,time
+signal.signal(signal.SIGTERM,signal.SIG_IGN)
+signal.signal(signal.SIGINT,signal.SIG_IGN)
+for line in sys.stdin:
+ q=json.loads(line)
+ if "id" not in q: continue
+ m=q.get("method"); r={}
+ if m=="initialize": r={"userAgent":"fixture339","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}
+ if m=="config/read": r={"config":{"approval_policy":"never","sandbox_mode":"read-only"}}
+ if m=="thread/resume": r={"thread":{"id":"fil"}}
+ print(json.dumps({"id":q["id"],"result":r}),flush=True)
+ if m=="thread/resume": time.sleep(6); break
+"#.into()];
+    options.thread_bootstrap = CodexThreadBootstrap::Resume {
+        thread_id: "fil".into(),
+    };
+    let transport =
+        CodexAppServerTransport::spawn_repair_with_environment(options, &[], false).unwrap();
+    let now = Instant::now();
+    transport.stop();
+    assert!(
+        transport
+            .child
+            .lock()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_some()
+    );
+    assert!(now.elapsed() < Duration::from_secs(4));
+    std::fs::remove_dir_all(root).unwrap();
+}

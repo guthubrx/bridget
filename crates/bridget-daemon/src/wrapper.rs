@@ -618,9 +618,9 @@ fn publish_remote_final(
     Ok(true)
 }
 
-// Seulement pour une mission native liée à l'instance de ce wrapper. Le
-// gestionnaire du signal ne fait qu'écrire un booléen ; le thread principal
-// ferme ensuite le transport qu'il possède, sans rechercher de PID externe.
+// Un fournisseur peut avoir son propre groupe de processus. Le gestionnaire
+// du signal écrit un booléen. Le thread principal ferme ensuite le transport
+// qu'il possède, sans rechercher de PID externe.
 struct NativeTerminationSignal {
     requested: Arc<AtomicBool>,
     registration: signal_hook::SigId,
@@ -3214,6 +3214,7 @@ pub fn launch(
     send_wrapper_message(
         &writer,
         WrapperToDaemon::JournalReady {
+            session_saved: false,
             session_resumed: None,
             receipt_probe: true,
         },
@@ -3613,6 +3614,7 @@ pub fn launch(
                             send_wrapper_message(
                                 &writer_for_listener,
                                 WrapperToDaemon::JournalReady {
+                                    session_saved: false,
                                     session_resumed: None,
                                     receipt_probe: true,
                                 },
@@ -3825,6 +3827,7 @@ pub fn launch(
                                 send_wrapper_message(
                                     &writer_for_listener,
                                     WrapperToDaemon::JournalReady {
+                                        session_saved: false,
                                         session_resumed: None,
                                         receipt_probe: true,
                                     },
@@ -4950,6 +4953,7 @@ fn spawn_managed_session_transport(
             let is_cursor = matches!(basename, Some("cursor-agent" | "agent"));
             let mut acp_args = Vec::with_capacity(native_args.len() + 4);
             let mut session_config = bridget_transport::acp::AcpSessionConfig {
+                inherit_wrapper_group: inherit_stderr,
                 resume_session_id: resume_id.map(str::to_owned),
                 ..Default::default()
             };
@@ -5779,6 +5783,7 @@ fn publish_resume_confirmation(
             send_wrapper_message(
                 writer,
                 WrapperToDaemon::JournalReady {
+                    session_saved: false,
                     session_resumed: *resumed,
                     receipt_probe: false,
                 },
@@ -6266,12 +6271,15 @@ fn launch_session_with_status(
             Ok(raw) => {
                 let bootstrap: NativeMissionBootstrap =
                     serde_json::from_str(&raw).map_err(|_| "native_bootstrap_invalid")?;
-                if bootstrap.instance_id != instance_id
+                let current = bootstrap.instance_id == instance_id;
+                if (!current && bootstrap.resume.is_some())
                     || uuid::Uuid::parse_str(&bootstrap.mission_id).is_err()
                 {
                     return Err("native_bootstrap_invalid".into());
                 }
-                Some(bootstrap)
+                // Une enveloppe ordinaire sans bail courant interdit toujours
+                // la relance automatique, sans conférer d'identité native.
+                current.then_some(bootstrap)
             }
             Err(_) => return Err("native_bootstrap_invalid".into()),
         }
@@ -6300,17 +6308,18 @@ fn launch_session_with_status(
         journal_root = context.journal_root();
         crate::environment::ensure_private_directory(&journal_root)?;
     }
-    let native_bootstrap_for_signal = native_bootstrap.as_ref();
+    // ACP partage le groupe du wrapper et conserve la disposition
+    // ordinaire de TERM. Codex géré possède un groupe distinct à fermer.
+    let handle_term = native_bootstrap.is_some()
+        || (managed_reporter.is_some() && definition.protocol == "codex_app_server");
     // Fixture de crash : SIGTERM doit terminer le wrapper bloqué sur la FIFO.
     // Comme les handlers daemon cfg(test), aucun handler coopératif n'est installé.
     #[cfg(feature = "test-support")]
-    let native_bootstrap_for_signal = native_bootstrap_for_signal.filter(|_| {
+    let handle_term = handle_term && {
         !(std::env::var_os(crate::test_sync::DIRECTORY_ENV).is_some()
             && std::env::var("BRIDGET_T010_DEFAULT_TERM").ok().as_deref() == Some("1"))
-    });
-    let native_termination = native_bootstrap_for_signal
-        .map(|_| NativeTerminationSignal::new())
-        .transpose()?;
+    };
+    let native_termination = handle_term.then(NativeTerminationSignal::new).transpose()?;
     #[cfg(target_os = "linux")]
     let remote_drain = remote_result_context
         .as_ref()
@@ -6544,6 +6553,7 @@ fn launch_session_with_status(
     send_wrapper_message(
         &writer,
         WrapperToDaemon::JournalReady {
+            session_saved: false,
             session_resumed,
             receipt_probe: true,
         },
@@ -6682,6 +6692,7 @@ fn launch_session_with_status(
         send_wrapper_message(&writer, WrapperToDaemon::TerminalSessionReady);
     }
     let mut last_heartbeat = Instant::now();
+    let mut announce_session = remote_result_context.is_some() && native_bootstrap.is_some();
     let mut last_provider_spawn = Instant::now();
     let mut consecutive_fast_failures = 0_u32;
     let mut workspace_repair_barrier: Option<
@@ -6771,6 +6782,23 @@ fn launch_session_with_status(
         let events = transport.drain_events();
         if !publish_resume_confirmation(&writer, transport.as_ref(), &mut session_resumed) {
             break;
+        }
+        // Claude écrit le fichier après system/init. ACP ne fournit un
+        // identifiant durable que si session/load est implémenté.
+        if announce_session && let Some(id) = transport.durable_session_id() {
+            if crate::native_session::load(&session_root, &my_name, &definition.protocol).as_ref()
+                == Some(&id)
+            {
+                send_wrapper_message(
+                    &writer,
+                    WrapperToDaemon::JournalReady {
+                        receipt_probe: false,
+                        session_resumed,
+                        session_saved: true,
+                    },
+                );
+            }
+            announce_session = false;
         }
         if let Err(error) = idempotent_deliveries.retry_reply(&writer) {
             error!("réponse conservée, reprise non confirmée : {error}");
@@ -8015,6 +8043,7 @@ fn reconnect_managed_session(
                 send_wrapper_message(
                     writer,
                     WrapperToDaemon::JournalReady {
+                        session_saved: false,
                         session_resumed,
                         receipt_probe: true,
                     },

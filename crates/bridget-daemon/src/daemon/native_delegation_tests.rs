@@ -279,6 +279,7 @@ fn spec269_refus_avant_lease_conserve_sans_inventer_un_rapport_git() {
         });
         task.cwd = "/remote269/retained".into();
         task.workspace = Some(WorkspaceRecord {
+            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             state: WorkspaceState::Active,
             commit_view: None,
@@ -17515,6 +17516,7 @@ fn spec206_durable_refusal_replay_and_cleanup_guidance_without_spawn() {
         assert_eq!(done["status"], "failed");
         // Un rapport achevé peut être indisponible ; ne jamais le dire confirmé.
         task.workspace = Some(crate::delegation::WorkspaceRecord {
+            salvage: None,
             strategy: crate::delegation::WorkspaceStrategy::Worktree,
             commit_view: None,
             state: crate::delegation::WorkspaceState::Kept,
@@ -23831,6 +23833,7 @@ fn native174_delai_transport_statut_failed_guide_sans_reouvrir() {
     // Variante ACP active avec worktree sale conservé (incident ad12784c).
     task.error = Some("livraison échouée: timeout ACP pour session/prompt".into());
     task.workspace = Some(crate::delegation::WorkspaceRecord {
+        salvage: None,
         strategy: crate::delegation::WorkspaceStrategy::Worktree,
         state: crate::delegation::WorkspaceState::Kept,
         toplevel: "/tmp/repo".into(),
@@ -30236,6 +30239,7 @@ fn spec340_factual_summary_projects_authoritative_execution_git_and_warnings() {
 
     // 1. Worktree propre avec 2 commits : zéro alerte, ligne Commits présente.
     task.workspace = Some(crate::delegation::WorkspaceRecord {
+        salvage: None,
         strategy: crate::delegation::WorkspaceStrategy::Worktree,
         state: crate::delegation::WorkspaceState::Kept,
         toplevel: "/tmp/repo".into(),
@@ -31030,6 +31034,7 @@ fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_
     let base_sha = "1111111111111111111111111111111111111111";
     let head_sha = "2222222222222222222222222222222222222222";
     task.workspace = Some(WorkspaceRecord {
+        salvage: None,
         strategy: crate::delegation::WorkspaceStrategy::Worktree,
         state: WorkspaceState::Active,
         toplevel: "/tmp/parix".into(),
@@ -31109,6 +31114,7 @@ fn incident459_remote_worker_reboot_terminal_observation_fails_working_task_and_
     // Le worker repond ensuite au Reconcile du rapport Git declenche par cancel_tree/cleanup.
     let responder = state.clone();
     let expected_ws = WorkspaceRecord {
+        salvage: None,
         strategy: crate::delegation::WorkspaceStrategy::Worktree,
         state: WorkspaceState::Active,
         toplevel: "/tmp/parix".into(),
