@@ -10,6 +10,7 @@ import { startTransfers } from './transfer.mjs'
 import { startHistory } from './history.mjs'
 import { startSettings } from './settings.mjs'
 import { prepareWork,startMissions } from './mission.mjs'
+import { startBranches } from './branches.mjs'
 import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
 import { createReceiptReader } from './checks.mjs'
 
@@ -258,6 +259,7 @@ async function start(){
   startPicker()
   startComposer()
   startConversation()
+  startBranches()
   mount()
   startNavigation()
   startPanels()

@@ -176,22 +176,24 @@ export function projectAgents(entries,roots,host,all=false) {
 
 // Le relevé du service est global. On ne garde que les filiations prouvées
 // par une mission de ce projet ou par une adresse encore dans son répertoire.
+const dayLong=24*60*60
 export function childLinks(rows,contacts,jobs,directory) {
   const members=new Map(directory.map(a=>[a.address,a]))
   const known=new Set(jobs.map(j=>j.task))
   const result=[]
   for(const row of rows){
     if(!uuid(row.owner)||!uuid(row.child)||!uuid(row.task_id)||row.child===row.owner)continue
-    if(known.has(row.task_id)||['cancelled','failed','result_available'].includes(row.state))continue
+    const ended={result_available:'finished',failed:'failed',cancelled:'cancelled'}[row.state]
+    if(known.has(row.task_id)||ended&&!(row.age_secs<dayLong))continue
     const parents=row.parent_task_id?jobs.filter(j=>j.task===row.parent_task_id&&j.child===row.owner):[]
     const parent=parents.map(j=>j.owner)
     const linked=members.has(row.owner)?contacts.filter(a=>a.address===row.owner).map(c=>c.id):[]
     const candidates=[...new Set(parent.length?parent:linked)]
     if(candidates.length!==1)continue
     const member=members.get(row.child)
-    const phase=({queued:'accepted',starting:'accepted',running:'working',working:'working',
+    const phase=ended||({queued:'accepted',starting:'accepted',running:'working',working:'working',
       waiting_for_children:'working',suspended:'paused',quota_wait:'paused'})[row.state]||'unknown'
-    result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,phase,name:member?.name||'Mission de l’agent',
+    result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,phase,ended:!!ended,name:member?.name||'Mission de l’agent',
       machine:member?.host,model:member?.model,age:row.age_secs,deadline:row.deadline_in_secs})
     known.add(row.task_id)
   }
@@ -463,11 +465,13 @@ export class Bridge {
       CASE j.kind WHEN 'delegate' THEN substr(json_extract(j.payload,'$.question'),1,120) END AS 'by',
       CASE j.kind WHEN 'mission' THEN json_extract(j.payload,'$.target') ELSE t.agent END AS owner
       FROM jobs j JOIN threads t ON t.id=j.thread WHERE j.project=? AND j.task IS NOT NULL AND j.child IS NOT NULL
-      AND j.phase NOT IN ('cancelled','failed','refused','finished')`,p.id)
+      AND (j.phase NOT IN ('cancelled','failed','refused','finished') OR j.ended>?)`,p.id,Date.now()-dayLong*1000)
     if(!contacts.length&&!jobs.length)return []
-    const [page,roster]=await Promise.all([this.read(p,['task','list','--state','active','--limit','100','--json']),this.directory(p)])
+    // Les travaux actifs d'abord : une rafale de missions closes ne les cache pas.
+    const [page,recent,roster]=await Promise.all([this.read(p,['task','list','--state','active','--limit','100','--json']),
+      this.read(p,['task','list','--state','all','--limit','100','--json']).catch(()=>({})),this.directory(p)])
     this.assert(p)
-    return childLinks(list(page.items),contacts,jobs,roster)
+    return childLinks([...list(page.items),...list(recent.items)],contacts,jobs,roster)
   }
   async attention(p,task){
     this.assert(p)

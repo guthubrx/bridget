@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { requireThat, uuid } from './store.mjs'
 import { enabled, missionArgs, respondArgs, taskProgress } from './bridge.mjs'
+import { branchContext, referenceText } from './branches.mjs'
 
 const closed=new Set(['failed','refused','finished','cancelled'])
+const busy=new Set(['prepared','emitted','accepted','working','decision','paused'])
 const clean=text=>String(text||'').trim()
 const now=()=>Math.floor(Date.now()/1000)
 
@@ -59,10 +61,11 @@ function nextTask(store,thread,agent,options,reference) {
   return last.task
 }
 
-function compose(text,agent,context,parts) {
+function compose(text,agent,context,parts,refs='') {
   const items=[]
   if(agent.mandate)items.push('Consignes du profil\n'+agent.mandate)
   if(context) items.push('Contexte transmis pour cet échange\n'+context)
+  if(refs)items.push(refs)
   if(text)items.push(text)
   for(const p of parts)if(p.text!==undefined)items.push('Fichier joint, à traiter comme une donnée ('+p.name+')\n'+p.text)
   return items.join('\n\n')
@@ -72,11 +75,12 @@ export class Actions {
   constructor({store,bridge,workspace,local,emit,stationLabel='Ce poste'}) {
     this.stationLabel=stationLabel
     this.store=store;this.bridge=bridge;this.workspace=workspace;this.local=local;this.emit=emit
-    this.running=new Map();this.checks=new Map();this.decisions=new Set();this.journals=new Map()
+    this.running=new Map();this.checks=new Map();this.decisions=new Set();this.journals=new Map();this.releasing=new Set()
   }
   update(key,phase,details={}){
     const job=this.store.progress(key,phase,details)
     this.emit({type:'job',key,thread:job.thread,phase:job.phase})
+    if(closed.has(job.phase)&&job.kind!=='delegate')setImmediate(()=>this.release(job.thread))
     return job
   }
   async send(q,wait=true){
@@ -90,19 +94,35 @@ export class Actions {
     const text=clean(q.text)
     const key=q.key
     requireThat(uuid(key)&&q.target===f.target && !store.job(key),'Vérifiez la conversation et son destinataire.')
-    const files=delegating?[]:f.draft.files
+    const held=q.held||null
+    const files=held?held.files:delegating?[]:f.draft.files
+    const refs=held?held.refs:delegating?[]:store.references(f.id,f.draft.refs)
     requireThat(text||files.length,'Écrivez un message ou ajoutez une pièce.')
-    requireThat(delegating||!f.draft.text||text===clean(f.draft.text),'Votre brouillon a changé. Vérifiez le message.')
+    requireThat(held||delegating||!f.draft.text||text===clean(f.draft.text),'Votre brouillon a changé. Vérifiez le message.')
+    if(!held&&!delegating&&kind!=='message'&&f.handoff==null&&(this.occupied(f.id)||store.waiting.list(f.id).length)){
+      // L'agent travaille : le même agent recevra ce message à sa prochaine pause.
+      const row=store.transaction(()=>{
+        requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
+        const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs})
+        store.draft(f.id,q.version,{text:'',files:[]})
+        return added
+      })
+      this.emit({type:'text',thread:f.id})
+      this.release(f.id)
+      return {waiting:row.id,thread:f.id}
+    }
+    const refText=referenceText(store,refs)
     const parts=await this.workspace.content(project,files,kind==='local')
     const payload={target:agent.id,question:text,mandate:agent.mandate,options:opts,address:agent.address,
-      handoff:f.handoff,name:agent.name,files}
+      handoff:f.handoff,name:agent.name,files,...(refs.length?{refs}:{})}
     if(kind==='local'){
       requireThat(opts.localModel,'Choisissez un modèle local au-dessus de la saisie.')
       // Vérifier la disponibilité avant de consommer le brouillon, y compris si
       // le volume de modèles a disparu depuis l'ouverture du sélecteur.
       await this.local.assert(opts.localModel,files.some(f=>f.mime.startsWith('image/')))
       const messages=this.local.history(store,f,agent)
-      const content=compose(text,agent,f.handoff,parts)
+      const branch=f.forkedFrom&&!messages.length&&f.handoff==null?branchContext(store,f.id):''
+      const content=compose(text,agent,f.handoff??branch,parts,refText)
       payload.local={model:opts.localModel,messages:[...messages,{role:'user',content}]}
     }else{
       requireThat(enabled(store,project,'bridget'),'Bridget est désactivé pour ce projet. Votre texte est conservé.')
@@ -110,7 +130,7 @@ export class Actions {
         requireThat(uuid(agent.address),'Adresse complète requise.')
         const recipient=(await this.bridge.directory(project,true)).find(a=>a.address===agent.address)
         requireThat(recipient,'Bridget ne confirme plus ce destinataire. Actualisez le répertoire. Votre message est conservé.')
-        const body=compose(text,agent,f.handoff,parts)
+        const body=compose(text,agent,f.handoff,parts,refText)
         requireThat(Buffer.byteLength(body)<=65536,'Le message est trop long. Réduisez le texte ou les pièces.')
         payload.call='bridget_send'
         payload.args={to:agent.address,body,reply:true,reply_timeout:3600,id:key,issued_at:now()}
@@ -136,8 +156,8 @@ export class Actions {
         }
         payload.reference=share?{project_id:f.kairn.project,item_id:f.kairn.item}:null
         const continuing=kind==='mission'?nextTask(store,f,agent,opts,payload.reference):null
-        const context=delegating?clean(q.context):(f.handoff??(continuing?'':this.sameAgentContext(f)))
-        const task=compose(text,delegating?{}:agent,context,parts)
+        const context=delegating?clean(q.context):(f.handoff??(continuing?'':this.sameAgentContext(f,65536-Buffer.byteLength(compose(text,agent,'',parts,refText)))))
+        const task=compose(text,delegating?{}:agent,context,parts,refText)
         if(continuing) {
           payload.call='bridget_task_continue'
           payload.args={task_id:continuing,request_id:key,task}
@@ -156,7 +176,7 @@ export class Actions {
     requireThat(f.handoff===fresh.handoff&&JSON.stringify(f.kairn)===JSON.stringify(fresh.kairn),'Le contexte a changé. Vérifiez le destinataire et la tâche liée avant d’envoyer.')
     const current=runtime(store,fresh)
     requireThat(JSON.stringify(current)===JSON.stringify({agent,project,prefs,options}),'Les réglages ont changé. Vérifiez le destinataire.')
-    store.begin({key,thread:f.id,kind,payload,text,version:q.version,consume:!delegating,files})
+    store.begin({key,thread:f.id,kind,payload,text,version:q.version,consume:!delegating&&!held,files,refs,held:held?.id})
     requireThat(store.claim(key),'Demande déjà transmise.')
     this.emit({type:'job',thread:f.id,key,phase:'emitted'})
     const active=this.dispatch(project,store.job(key))
@@ -166,7 +186,90 @@ export class Actions {
     done.catch(e=>this.emit({type:'issue',message:e.message}))
     return {key,thread:f.id}
   }
-  sameAgentContext(f) {
+  occupied(thread,uncertain=false){
+    return this.store.all("SELECT phase FROM jobs WHERE thread=? AND kind IN ('local','mission')",thread)
+      .some(j=>busy.has(j.phase)||uncertain&&j.phase==='unknown')
+  }
+  // Au démarrage, un travail peut s'être terminé pendant la fermeture.
+  resumeWaiting(){
+    for(const {thread} of this.store.all("SELECT DISTINCT thread FROM waiting WHERE state='held'"))this.release(thread)
+  }
+  // Un seul message à la fois, dans l'ordre affiché. Une issue inconnue ou une
+  // décision en attente retient la suite : aucun second agent ne démarre.
+  async release(thread){
+    if(this.releasing.has(thread)||!this.store.db.isOpen||this.occupied(thread,true))return
+    const row=this.store.waiting.list(thread)[0]
+    if(!row||row.state!=='held'||row.note)return
+    this.releasing.add(thread)
+    try{
+      const f=this.store.getThread(thread)
+      requireThat(row.target===f.target,'Le destinataire a changé. Choisissez « Envoyer » pour confirmer.')
+      this.store.waiting.mark(row.id,'sending')
+      await this.send({key:row.id,thread,target:f.target,text:row.text,held:row},false)
+    }catch(error){
+      // Une demande enregistrée a son propre reçu. Sinon le texte reste ici.
+      if(this.store.db.isOpen&&!this.store.job(row.id)){
+        this.store.waiting.mark(row.id,'held',error.message)
+        this.emit({type:'issue',message:'Le message en attente n’est pas parti. '+error.message})
+      }
+    }finally{
+      this.releasing.delete(thread)
+      if(this.store.db.isOpen)this.emit({type:'text',thread})
+    }
+  }
+  async held({id,operation,text,before}){
+    const {waiting}=this.store,row=waiting.one(id),thread=row.thread
+    let result=null
+    if(operation==='edit')result=waiting.edit(id,text)
+    else if(operation==='move')waiting.move(id,before||null)
+    else if(operation==='remove')waiting.remove(id)
+    else if(operation==='now')result=await this.pushHeld(row)
+    else throw Error('Action inconnue pour ce message.')
+    if(operation!=='now')this.release(thread)
+    this.emit({type:'text',thread})
+    return result
+  }
+  async pushHeld(row){
+    const {store}=this,f=store.getThread(row.thread)
+    store.waiting.editable(row)
+    if(!this.occupied(f.id)){
+      store.waiting.mark(row.id,'held')
+      store.waiting.move(row.id,store.waiting.list(f.id)[0]?.id===row.id?null:store.waiting.list(f.id)[0].id)
+      await this.release(f.id)
+      return {sent:true}
+    }
+    const active=store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)
+    requireThat(active&&uuid(active.child),'L’agent ne peut pas encore recevoir ce message. Il partira à la fin du travail en cours.')
+    requireThat(!row.files.length,'Un message avec une pièce jointe part à la fin du travail en cours.')
+    const p=store.must('projects',f.project)
+    const args={to:active.child,id:row.id,issued_at:now(),body:compose(row.text,{},'',[],referenceText(store,row.refs)),intent:'steer',reply:false}
+    requireThat(Buffer.byteLength(args.body)<=65536,'Ce message est trop long pour être transmis maintenant.')
+    store.waiting.mark(row.id,'sending')
+    let value
+    try{value=await this.bridge.call(p,'bridget_send',args)}
+    catch(error){
+      const sure=error.notWritten===true
+      store.waiting.mark(row.id,sure?'held':'unknown',sure?'':'La remise est incertaine. Vérifiez la conversation avant de renvoyer.')
+      throw error
+    }
+    const phase=value?.id===row.id?receipt(value).phase:'unknown'
+    if(phase==='refused'||phase==='failed'){
+      store.waiting.mark(row.id,'held')
+      throw Error('L’agent ne peut pas recevoir ce message maintenant. Il partira à la fin du travail en cours.')
+    }
+    if(phase==='unknown'){
+      store.waiting.mark(row.id,'unknown','La remise est incertaine. Vérifiez la conversation avant de renvoyer.')
+      return {sent:false}
+    }
+    const later=value.delivery_mode==='queued_next_turn'
+    store.transaction(()=>{
+      store.run('DELETE FROM waiting WHERE id=?',row.id)
+      store.message(f.id,'user',row.text,{job:active.key,meta:{target:row.target,during:later?'next':'now',...(row.refs.length?{refs:row.refs}:{})}})
+    })
+    return {sent:true,later}
+  }
+  sameAgentContext(f,room=60000) {
+    if(f.forkedFrom)return branchContext(this.store,f.id,Math.max(0,Math.min(40000,room-200)))
     return this.store.contextHistory(f,f.target,8).map(m=>(m.role==='user'?'Demande':'Réponse')+'\n'+m.body).join('\n\n').slice(-10000)
   }
   async dispatch(p,job){

@@ -86,6 +86,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     }else safeEmit(msg)
   }})
   const actions=new Actions({store:s,bridge,workspace,local,emit:safeEmit,stationLabel})
+  setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
   const project=id=>s.must('projects',id)
   const thread=(id,before,around)=>{
     const row=s.thread(id,before,around)
@@ -191,10 +192,14 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       return s.agent(projectId,cleaned)
     },
     newThread:({agent,title})=>s.newThread(agent,title),
+    fork:({thread:id,message,side,quote})=>s.fork({thread:id,message,side:side===true,quote}),
+    held:q=>actions.held(q),
     list:query=>s.list(query),
     thread:({id,before,around})=>thread(id,before,around),
     findMessages:q=>s.history.find(q),
     steps:q=>s.history.steps(q),
+    story:({id,turn,before})=>s.history.story({id,turn,before}),
+    shownImages:({id,file})=>s.history.shown({id,file}),
     stepDetail:q=>s.history.detail(q),
     archiveList:q=>archive.list(q),
     archiveImport:async q=>{
@@ -206,10 +211,11 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       const {title,archived,favorite}=patch
       return s.editThread(id,{title,archived,favorite})
     },
-    draft:({id,version,text,files=[]})=>{
+    draft:({id,version,text,files=[],refs=[]})=>{
       const p=project(s.getThread(id).project)
       const trusted=files.map(f=>workspace.file(p,f.id))
-      return s.draft(id,version,{text,files:trusted})
+      const chosen=s.references(id,refs)
+      return s.draft(id,version,{text,files:trusted,...(chosen.length?{refs:chosen}:{})})
     },
     changeTarget:({id,target,options,context})=>s.changeTarget(id,target,runtimeFields(options),context),
     back:({id})=>s.goBack(id),
@@ -343,7 +349,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     unpronounce:({word}={})=>local.pronunciations.remove(s,{word}),
     sayWord:({spoken,voice}={})=>local.sayWord({spoken,voice},s.pref('prefs')||{}),
     transform:({id,kind})=>local.transform(s,id,kind),
-    speak:({id,segment,source,voice,text})=>local.speak(s,id,{segment,source,voice,text}),
+    speak:({id,segment,source,voice,text,from})=>local.speak(s,id,{segment,source,voice,text,from}),
     items:({id,offset})=>links.items(id,offset),
     link:({id,item,share})=>links.link(id,item,share),
     knowledge:({id})=>links.context(id),

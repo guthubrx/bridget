@@ -1,11 +1,14 @@
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
-  done,note,toast,enabled,formDialog,area,clamp,dialog } from './ui.mjs'
-import { otherMessage,priorActivity,sourceNotice,wiredSteps,stepIcon,ensureVisibleInFeed } from './history.mjs'
+  done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
+import { otherMessage,priorActivity,sourceNotice,wiredSteps,ensureVisibleInFeed } from './history.mjs'
 import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
 import { remote } from './client.mjs'
 import { prose,userProse } from './prose.mjs'
 import { mountMinimap } from './minimap.mjs'
+import { storyHtml } from './story.mjs'
+import { openLightbox } from './lightbox.mjs'
+import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
 import { startSelection } from './selection.mjs'
 
 export { prose }
@@ -85,13 +88,8 @@ export async function loadImageSrc(projectId,fileId){
   return pending
 }
 
-export async function openImageLightbox(projectId,fileId,label='Image'){
-  const src=await loadImageSrc(projectId,fileId)
-  if(!src){go('attachment',fileId);return}
-  dialog(label,'<div class="imageLightboxBody"><img src="'+esc(src)+'" alt="'+esc(label)+'"></div>'+
-    '<div class="line end formEnd">'+button('attachment','PanelRightOpen','Ouvrir dans le volet','Consulter la pièce dans le volet droit.','outlined',fileId)+
-    button('dismissDialog','','Fermer','Fermer l’aperçu agrandi.','primary')+'</div>','large')
-}
+export const openImageLightbox=(projectId,file,name='Image')=>
+  openLightbox({file,name,load:id=>loadImageSrc(projectId,id)})
 
 export function hydrateImageThumbs(root,projectId=s.f?.project){
   if(!root||!projectId)return
@@ -115,6 +113,12 @@ function disclosure(key,summary,body,cls='',tip=''){
   return '<details class="'+cls+'" data-collapse="'+esc(key)+'" '+(openStates.has(key)?'open':'')+'><summary data-tip="'+esc(tip)+'">'+
     icon('ChevronRight',14)+summary+'</summary>'+body+'</details>'
 }
+function eventFamily(e){
+  if(e.type==='file')return 'edit'
+  if(/command/.test(e.kind||''))return 'command'
+  const name=String(e.text||'')
+  return /^(?:read|grep|glob|ls|view)\b/i.test(name)?'read':/^(?:edit|write)\b/i.test(name)?'edit':/^web/i.test(name)?'web':'tool'
+}
 function publicActivity(j){
   if(!j)return ''
   const events=j.events||[]
@@ -124,25 +128,24 @@ function publicActivity(j){
   const publicLines=(j.details.lines||[]).map(line=>'<p>'+esc(line)+'</p>').join('')
   const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
   if(!events.length&&!reported&&!publicLines&&!j.ended)return ''
-  let segments=''
-  for(let i=0;i<events.length;){
-    const e=events[i]
-    if(e.type==='note'){
-      segments+='<div class="progressNote">'+(e.time?'<time>'+time(e.time,true)+'</time>':'')+prose(e.text)+'</div>'
-      i++
-    }else{
-      const start=i
-      const group=[]
-      while(i<events.length&&events[i].type!=='note')group.push(events[i++])
-      const entries=group.map((ev,k)=>{
-        const title=icon(ev.type==='file'?'FileCode2':'SquareTerminal',14)+'<span>'+(ev.failed?'Échec · ':'')+esc(ev.text)+'</span>'+(ev.time?'<time>'+time(ev.time,true)+'</time>':'')
-        return ev.output?disclosure(j.key+'-step-'+(start+k),title,'<pre>'+esc(ev.output)+'</pre>','publicStep','Afficher la sortie publiée par cet outil. Le bureau ne relance pas la commande.'):
-          '<div class="publicStep line">'+title+'</div>'
-      }).join('')
-      const label=group.length===1?'1 opération':group.length+' opérations'
-      segments+=disclosure(j.key+'-ops-'+start,icon('Terminal',15)+label,entries,'ops','Commandes et fichiers extraits du journal public de ce travail.')
-    }
-  }
+  // Même récit que les fils synchronisés : phrases, puis groupes d'opérations.
+  const blocks=[]
+  events.forEach((e,i)=>{
+    if(e.type==='note'){blocks.push({type:'say',id:i,time:e.time,text:e.text});return}
+    let g=blocks.at(-1)
+    if(g?.type!=='work')blocks.push(g={type:'work',id:i,time:e.time,n:0,counts:{},failed:0,events:[]})
+    const kind=eventFamily(e)
+    g.n++;g.counts[kind]=(g.counts[kind]||0)+1
+    if(e.failed)g.failed++
+    g.last={kind,label:String(e.text||'').replace(/\s+/g,' ').slice(0,140),running:!j.ended}
+    g.events.push([e,i])
+  })
+  const entries=b=>b.events.map(([ev,i])=>{
+    const title=icon(ev.type==='file'?'FileCode2':'SquareTerminal',14)+'<span>'+(ev.failed?'Échec · ':'')+esc(ev.text)+'</span>'+(ev.time?'<time>'+time(ev.time,true)+'</time>':'')
+    return ev.output?disclosure(j.key+'-step-'+i,title,'<pre>'+esc(ev.output)+'</pre>','publicStep','Afficher la sortie publiée par cet outil. Le bureau ne relance pas la commande.'):
+      '<div class="publicStep line">'+title+'</div>'
+  }).join('')
+  const segments=blocks.length||!j.ended?storyHtml(blocks,{key:j.key,live:!j.ended&&j.phase==='working',openStates,detail:entries}):''
   const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Travail en cours · '+dt
   const full=j.details.steps&&(j.details.more||j.details.steps>events.length)
   const details=full?'<details class="ops" data-record="'+esc(j.key)+'"><summary data-tip="Ouvrir les opérations conservées par Bridget, par pages de cinquante.">'+
@@ -155,13 +158,9 @@ function publicActivity(j){
   const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="Travail en cours · "':''
   const summary='<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
   if(!j.ended){
-    const recent=events.slice(-2)
-    const preview=recent.length?'<div class="liveSteps">'+recent.map(ev=>
-      '<div class="liveStep'+(ev.type==='note'?' isThinking':'')+'">'+stepIcon(ev.type==='note'?'thinking':ev.type,14)+
-      '<span class="liveStepText">'+esc((ev.failed?'Échec · ':'')+ev.text)+'</span></div>'
-    ).join('')+'</div>':''
-    return '<div class="liveActivity"><div class="liveHead">'+summary+'</div>'+preview+
-      (body?disclosure(j.key,'<span>Voir le détail</span>','<div class="activityBody">'+body+'</div>','activity liveAll',help):'')+'</div>'
+    const extra=(reported?note(reported):'')+publicLines+details
+    return '<div class="liveActivity">'+segments+'<div class="liveHead">'+summary+'</div>'+
+      (extra?disclosure(j.key,'<span>Agent et machine</span>','<div class="activityBody">'+extra+'</div>','activity liveAll',help):'')+'</div>'
   }
   return body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>'
 }
@@ -224,7 +223,7 @@ function assistant(m,j){
       !m.meta.partial&&!remote()&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
     (j?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',j.key):'')+
     '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
-    (s.f.archived?'':button('quote','CornerDownLeft','','Ajouter cette version au brouillon sans l’envoyer.','small',m.id))+
+    messageGestures(m)+
     '<time class="msgTime" data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time>'+
     '</div>'+(fallbackNotice?'<div class="audioFallback" role="status">'+icon('Info',14)+'<span>'+esc(fallbackNotice)+'</span></div>':'')+
     '</div></article>'
@@ -248,14 +247,39 @@ function active(j){
     (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
     (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+'</div></article>'
 }
+// Un message écrit ici à un agent revient par la synchronisation, avec son
+// enveloppe de transport. Rattacher ce retour à la bulle d'origine.
+const envelope=/^💬 Message Bridget de [^\n]*\(id ([^\s)]+)\)/u
+const relayed=/^↪ Réponse à [^\n]*?\(relayée par Bridget\)\s*:\s*/u
+function echoes(f){
+  const byKey=new Map(),byTurn=new Map(),answered=new Set()
+  for(const m of f.messages)if(m.role==='integration'){
+    const key=envelope.exec(m.body)?.[1]
+    if(key&&f.jobs.some(j=>j.key===key&&j.kind==='message')){byKey.set(key,m);if(m.meta?.turn)byTurn.set(m.meta.turn,key)}
+  }
+  for(const m of f.messages)if(m.role==='assistant'&&byTurn.has(m.meta?.turn))answered.add(m.meta.turn)
+  return {byKey,byTurn,answered}
+}
+let echo={byKey:new Map(),byTurn:new Map(),answered:new Set()}
+function sentState(j){
+  if(echo.byKey.has(j.key))return ''
+  const text={emitted:'Envoi…',prepared:'Envoi…',accepted:'Envoyé',delivered:'Remis à l’agent'}[j.phase]
+  return text?'<div class="sentState" data-tip="La réponse s’affichera ici.">'+icon(j.phase==='delivered'?'CheckCheck':'Check',13)+'<span>'+text+'</span></div>':active(j)
+}
 function display(m){
   const j=job(m.job)
+  if(m.role==='integration'&&echo.byKey.get(echo.byTurn.get(m.meta?.turn))===m)return priorActivity(m,openStates)
+  // La réponse synchronisée porte aussi le récit : ne pas montrer son double.
+  if(m.role==='assistant'&&j?.kind==='message'&&echo.answered.has(echo.byKey.get(j.key)?.meta?.turn))return ''
+  if(m.role==='assistant'&&echo.byTurn.has(m.meta?.turn))return assistant({...m,body:m.body.replace(relayed,'')},j)
   if(m.role==='assistant')return assistant(m,j)
   if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
   return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
-    (userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+'</div>'+priorActivity(m,openStates)+
-    (j&&!j.result?active(j):'')
+    refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
+    '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Transmis pendant le travail':'Sera lu à la prochaine pause')+'</small>':'')+
+    button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+priorActivity(m,openStates)+
+    (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')
 }
 const follow=host=>host.scrollHeight-host.scrollTop-host.clientHeight<70
 export function renderConversation({end=false,earlier=false}={}){
@@ -263,18 +287,26 @@ export function renderConversation({end=false,earlier=false}={}){
   if(!f)return
   const near=follow(host),previous=host.scrollTop,old=host.scrollHeight
   const a=target()
+  echo=echoes(f)
   host.innerHTML=f.messages.length?'<div class="transcript">'+
     (f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')+
-    f.messages.map(display).join('')+
+    f.messages.map(m=>display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')).join('')+
     (f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')+'</div>':
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
   markWork()
-  wiredSteps(host,f)
+  wiredSteps(host,f,{openStates,afterStory:part=>{hydrateImageThumbs(part,f.project);keepOpen(part)}})
   hydrateImageThumbs(host,f.project)
   wireInteractiveProse(host,f.project)
   mountMinimap($('.chat'),host)
+  keepOpen(host)
+  if(player)wirePlayer()
+  host.scrollTop=earlier?host.scrollHeight-old+previous:end||near?host.scrollHeight:previous
+  maybePrepareBrief()
+  refreshAside().catch(()=>{})
+}
+function keepOpen(host){
   for(const d of all('details[data-collapse]',host))d.addEventListener('toggle',()=>{
     if(!d.isConnected)return
     if(d.open){
@@ -282,9 +314,6 @@ export function renderConversation({end=false,earlier=false}={}){
       ensureVisibleInFeed(d)
     }else openStates.delete(d.dataset.collapse)
   })
-  if(player)wirePlayer()
-  host.scrollTop=earlier?host.scrollHeight-old+previous:end||near?host.scrollHeight:previous
-  maybePrepareBrief()
 }
 function wireInteractiveProse(host,projectId){
   if(host._proseWired)return
@@ -380,7 +409,7 @@ function prefetchAhead(current,fromIndex){
 }
 function prefetchHtmlSegment(current,index){
   if(!current||player!==current||index>=current.total||current.cache.has(index))return
-  const promise=api.speak({id:current.id,segment:index,source:current.source,...(current.selection?{text:current.selection}:{})}).then(voice=>{
+  const promise=api.speak({id:current.id,segment:index,source:current.source,...(current.from?{from:current.from}:{}),...(current.selection?{text:current.selection}:{})}).then(voice=>{
     if(player!==current)return null
     return buildHtmlAudio(voice)
   })
@@ -424,7 +453,7 @@ async function advanceHtmlSegment(current){
 }
 function prefetchGapless(current,index){
   if(!current||player!==current||index>=current.total||current.buffers.has(index)||current.loading.has(index))return
-  const promise=api.speak({id:current.id,segment:index,source:current.source,...(current.selection?{text:current.selection}:{})}).then(async voice=>{
+  const promise=api.speak({id:current.id,segment:index,source:current.source,...(current.from?{from:current.from}:{}),...(current.selection?{text:current.selection}:{})}).then(async voice=>{
     if(player!==current)return null
     const bytes=decodeVoiceBytes(voice)
     const buf=await current.ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
@@ -651,7 +680,7 @@ function textOf(id){
   if(!m)throw Error('Message absent de la page actuelle.')
   return activeVersion(m)?m.summary:m.body
 }
-export async function speakMessage(id,{full=false,auto=false,selection=''}={}){
+export async function speakMessage(id,{full=false,auto=false,from=null,selection=''}={}){
   const m=message(id)
   if(!m)return
   stopVoice()
@@ -663,7 +692,7 @@ export async function speakMessage(id,{full=false,auto=false,selection=''}={}){
   renderConversation()
   let voice
   try{
-    voice=await api.speak({id:m.id,segment:0,...(requestedSource?{source:requestedSource}:{}),...(selection?{text:selection}:{})})
+    voice=await api.speak({id:m.id,segment:0,...(requestedSource?{source:requestedSource}:{}),...(from?{from}:{}),...(selection?{text:selection}:{})})
   }catch(error){
     if(preparing!==request)return
     preparing=null
@@ -693,7 +722,7 @@ export async function speakMessage(id,{full=false,auto=false,selection=''}={}){
       const firstBuf=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
       if(s.f?.id!==m.thread){ctx.close().catch(()=>{});return}
       const current={
-        kind:'webaudio',id:m.id,thread:m.thread,source:actualSource,selection,mode,briefLevel:voice.briefLevel||'',
+        kind:'webaudio',id:m.id,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',
         segment,total,ctx,buffers:new Map([[segment,firstBuf]]),loading:new Map(),scheduled:new Map(),
         nextToSchedule:segment,cursorTime:ctx.currentTime+0.01,seekSegment:-1,seekOffset:0,
         paused:false,ended:false,timer:null,attempt:null
@@ -708,7 +737,7 @@ export async function speakMessage(id,{full=false,auto=false,selection=''}={}){
     }
   }
   const {audio,url}=buildHtmlAudio(voice)
-  player={kind:'html',id:m.id,thread:m.thread,source:actualSource,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
+  player={kind:'html',id:m.id,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
   renderConversation()
   if(segment+1<total)prefetchAhead(player,segment+1)
   if(player?.audio===audio)await playVoice(player,{auto})
@@ -768,7 +797,7 @@ export function startConversation(){
     },
     version(id){const m=message(id);versions.set(m.id,!activeVersion(m));renderConversation()},
     async copy(id){await api.copy({text:textOf(id)});toast('Texte copié.')},
-    quote:id=>go('insert',textOf(id)),
+    listenFrom:({id,text,prefix})=>speakMessage(id,{full:true,from:{text,prefix}}),
     recover:key=>go('insert',job(key).payload.question),
     shorten:(id,b)=>withWriter(id,b,false),
     listen:(id,b)=>withWriter(id,b,true),

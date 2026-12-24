@@ -1,6 +1,6 @@
 import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
-  popup, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail } from './ui.mjs'
+  popup, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote } from './client.mjs'
 import { moving,canTransfer,transferText } from './transfer.mjs'
@@ -49,7 +49,7 @@ function badgeOf(a){
   return '<span class="repoBadge tone-'+esc(tone)+'" aria-hidden="true" data-tip="Répertoire : '+esc(p?.name||'')+'">'+esc(badge)+'</span>'
 }
 function person(a,short=false,opts={}){
-  const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false}=opts
+  const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false,branches=!short}=opts
   const current=s.f?.agent===a.id
   const isMulti=selectedIds.size>=2&&selectedIds.has(a.id)
   const links=agentLabelLinks(a.id)
@@ -57,7 +57,8 @@ function person(a,short=false,opts={}){
   const hint=[a.name,labels[a.kind],project(a.project)?.name,lblNames.length?lblNames.join(', '):path(group(a.groupId)),a.pilot?'Pilote du groupe':''].filter(Boolean).join(' · ')
   const jobs=s.jobs.filter(j=>j.owner===a.id)
   const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
-  const tasks=jobs.filter(j=>j.kind==='delegate').concat(observed)
+  const tasks=jobs.filter(j=>j.kind==='delegate').concat(observed.filter(r=>!r.ended),
+    (s.recent||[]).filter(j=>j.owner===a.id),observed.filter(r=>r.ended))
   const active=jobs.find(j=>j.phase==='decision')||jobs.find(j=>j.kind!=='delegate')
   const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':active?status(active):a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',14)+'</i>':''
   const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
@@ -69,22 +70,28 @@ function person(a,short=false,opts={}){
     '<button class="person" data-act="agent" data-id="'+a.id+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
     ' data-tip="'+esc(hint)+'. Ouvrir le dernier fil pour écrire. Clic droit pour les libellés et réglages.">'+
     (isMulti?'<span class="multiCheck" aria-hidden="true">✓</span>':'')+
-    (useBadge?badgeOf(a):avatar(a))+'<span class="nm">'+esc(a.name)+'</span>'+flags+badge+'</button>'+contextButton('agent',a.id,a.name,parentLabel||'')+'</div>'
+    (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':useBadge?badgeOf(a):avatar(a))+'<span class="nm">'+esc(a.name)+'</span>'+flags+badge+'</button>'+contextButton('agent',a.id,a.name,parentLabel||'')+'</div>'
   if(!short&&tasks.length){
     const open=!(s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
-      '" data-tip="Missions déléguées dans les conversations de cet agent. Ouvrir une ligne permet de lire son reçu et d’intervenir."><i class="arrow"></i>Sous-agents '+tasks.length+'</button></div>'+
+      '" data-tip="Missions déléguées dans les conversations de cet agent. Ouvrir une ligne permet de lire son reçu et d’intervenir."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>!done(j)).length||'')+'</button></div>'+
       (open?'<div class="branch">'+tasks.map(j=>{
         const link=j.key?button('job','',j.question||'Mission','Voir la demande et son état dans le fil d’origine. '+j.question,'person',j.key):
           button('subagent','',j.name,'Mission confiée par '+(j.by||a.name)+', annoncée par Bridget. Voir son état et les moyens de joindre le sous-agent.','person',j.id)
-        return '<div class="aRow">'+link.replace('</button>',status(j)+'</button>')+'</div>'
+        return '<div class="aRow'+(done(j)?' ended':'')+'">'+link.replace('</button>',status(j)+'</button>')+'</div>'
       }).join('')+'</div>':'')+'</div>'
   }
+  if(branches)result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
   return result
 }
+// Une branche suit son agent d'origine. Sans lui, ou avec le seul filtre des
+// épinglés, elle reprend sa place ordinaire et ne disparaît jamais.
+const nested=a=>!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project
+const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b))
+const topAgents=()=>s.agents.filter(a=>!nested(a))
 function matchesPin(a){return !onlyPinned||a.favorite}
 function labelBranch(lbl,depth=0){
-  const items=containerItems({labels:s.labels,agents:s.agents,agentLabels:s.agentLabels},lbl.id)
+  const items=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},lbl.id)
   const subIds=descendantsOf(s.labels,lbl.id)
   const allAgents=s.agents.filter(a=>agentLabelLinks(a.id).some(x=>subIds.has(x.label))&&matchesPin(a))
   const total=allAgents.length
@@ -116,7 +123,7 @@ function branch(p,g=null){
   const open=remote()?(s.view.expanded?.[node.id]??!node.collapsed):!node.collapsed
   const name=g?path(g):p.name+' · '+p.root
   const children=s.groups.filter(v=>v.project===p.id&&v.parent===(g?.id||null))
-  const profiles=agents(p).filter(a=>a.groupId===(g?.id||null)&&matchesPin(a))
+  const profiles=agents(p).filter(a=>!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
   if(onlyPinned&&!profiles.length&&!children.some(v=>branch(p,v)))return ''
   const childrenHtml=open?profiles.map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels()})+'</div>').join('')+
     children.map(v=>{const h=branch(p,v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
@@ -235,7 +242,7 @@ export function navigation(){
 
     let bodyHtml=''
     if(mode==='labels'&&hasLabels()){
-      const rootItems=containerItems({labels:s.labels,agents:s.agents,agentLabels:s.agentLabels},null)
+      const rootItems=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},null)
       bodyHtml=rootItems.map(entry=>{
         if(entry.kind==='label')return labelBranch(entry.item,0)
         if(!matchesPin(entry.item))return ''
@@ -243,14 +250,14 @@ export function navigation(){
       }).join('')
       if(!s.offline)bodyHtml+='<div class="rootTailDrop" data-root-tail="1"></div>'
       const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
-      const unclassified=s.agents.filter(a=>!labelled.has(a.id)&&a.root_order==null&&matchesPin(a))
+      const unclassified=topAgents().filter(a=>!labelled.has(a.id)&&a.root_order==null&&matchesPin(a))
       const isUngrOpen=ungroupedOpen===null?(labelled.size===0&&unclassified.length>0):ungroupedOpen
       if(unclassified.length){
         const byRepo=Map.groupBy(unclassified,a=>a.project)
         const ungrBody=isUngrOpen?[...byRepo.entries()].map(([pid,rows])=>{
           const p=project(pid)
           return '<div class="treeNode"><div class="ungrRepo"><strong>'+esc(p?.name||'Projet')+'</strong><span class="folderCount">'+rows.length+'</span></div>'+
-            rows.map(a=>person(a,true,{useBadge:true,inUngrouped:true})).join('')+'</div>'
+            rows.map(a=>person(a,true,{useBadge:true,inUngrouped:true,branches:true})).join('')+'</div>'
         }).join(''):''
         bodyHtml+='<div class="ungrSection"><div class="gRow"'+(!s.offline?' data-unclassify-drop="1"':'')+'><button class="fold" aria-expanded="'+isUngrOpen+'" data-act="foldUngrouped">'+
           '<i class="arrow"></i><span class="nm">Non classés</span></button><span class="folderCount">'+unclassified.length+'</span></div>'+

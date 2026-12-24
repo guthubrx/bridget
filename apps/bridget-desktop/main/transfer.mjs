@@ -110,6 +110,8 @@ export class Transfer {
     requireThat(!s.one(`SELECT 1 FROM turns r JOIN threads t ON t.id=r.thread WHERE t.agent=?
       AND json_extract(r.meta,'$.status') IN ('running','pending','queued') LIMIT 1`,a.id),
       'Un échange importé était encore en cours. Actualisez son historique avant le départ.')
+    requireThat(!s.one('SELECT 1 FROM waiting w JOIN threads t ON t.id=w.thread WHERE t.agent=? LIMIT 1',a.id),
+      'Des messages attendent encore cet agent. Envoyez-les ou retirez-les avant la passation.')
     const {actions}=this.service
     for(const key of [...actions.running.keys(),...actions.journals.keys(),...actions.checks.keys(),...actions.decisions])
       requireThat(!s.one('SELECT 1 FROM jobs j JOIN threads t ON t.id=j.thread WHERE j.key=? AND t.agent=?',key,a.id),waiting)

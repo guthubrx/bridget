@@ -26,7 +26,7 @@ export function installCustody(store){
   })
   // Seul le changement d'état local peut lever le gel. Un travail commencé
   // avant la passation conserve sa génération après une attente asynchrone.
-  const key={agents:'@.id',threads:'@.agent',messages:'',jobs:'',steps:'',turns:'',origins:''}
+  const key={agents:'@.id',threads:'@.agent',messages:'',jobs:'',waiting:'',steps:'',turns:'',origins:''}
   for(const [table,value] of Object.entries(key)){
     for(const action of ['INSERT','UPDATE','DELETE']){
       const row=action==='DELETE'?'old':'new'
@@ -52,7 +52,7 @@ export function guardCommand(store,{name,params:q},execute){
   let agent
   if(name==='agent')agent=q.data?.id
   else if(name==='newThread')agent=q.agent
-  else if(name==='send'||name==='attachIncoming'||threadCommands.has(name))agent=store.getThread(q.thread||q.id).agent
+  else if(name==='send'||name==='fork'||name==='attachIncoming'||threadCommands.has(name))agent=store.getThread(q.thread||q.id).agent
   else if(name==='intervene'||name==='decision'&&q.key){
     const job=store.job(q.key)
     if(job)agent=store.getThread(job.thread).agent

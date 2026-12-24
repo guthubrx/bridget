@@ -1,6 +1,7 @@
 import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,closeDialog,note,stamp,
   duration,errorHtml,empty,waiting,fail } from './ui.mjs'
 import { stations } from './client.mjs'
+import { loadStory,storyGroups,storyHtml } from './story.mjs'
 
 const overview={queued:'En attente',running:'Travail en cours',pending:'En attente',
   cancelled:'Annulé',failed:'En échec',interrupted:'Interrompu',rolled_back:'Annulé dans la source'}
@@ -186,17 +187,9 @@ function findMessages(){
   show()
 }
 
-function liveStepRow(r){
-  const kindLabel=kinds[r.kind]||'Opération'
-  const text=(r.label||'').trim()
-  const display=text?text:kindLabel
-  const thinking=['reasoning','thinking','assistant_message','note'].includes(r.kind)
-  return '<div class="liveStep'+(thinking?' isThinking':'')+'">'+stepIcon(r.kind,14)+
-    '<span class="liveStepText">'+esc(display)+'</span></div>'
-}
 export function priorActivity(m,openStates){
   if(!m.meta.steps&&!activeStatus.has(m.meta.status))return ''
-  const {started,ended,status,steps,recentSteps}=m.meta
+  const {started,ended,status,story=[]}=m.meta
   const key='journal-'+m.id
   const openAttr=openStates?.has(key)?' open':''
   const hint='Déplier les messages d’avancement et les opérations publiées. Les heures proviennent de l’historique conservé. Aucune commande ne sera relancée.'
@@ -204,13 +197,8 @@ export function priorActivity(m,openStates){
     const running=status==='running'
     const elapsed=running&&started?'Travail en cours · '+duration(Math.max(0,Date.now()-started)):overview[status]||'Travail en cours'
     const clock=running&&started?' data-since="'+Number(started)+'" data-since-prefix="Travail en cours · "':''
-    const rows=Array.isArray(recentSteps)&&recentSteps.length?recentSteps.map(liveStepRow).join(''):
-      '<div class="liveStep isThinking">'+stepIcon('thinking',14)+'<span class="liveStepText">Réflexion en cours…</span></div>'
-    const allLabel=steps>1?'Voir les '+steps+' opérations':steps===1?'Voir l’opération':'Voir le détail'
-    const expander=steps?'<details class="activity liveAll" data-journal="'+m.id+'" data-collapse="'+key+'"'+openAttr+'><summary data-tip="'+hint+'">'+
-      icon('ChevronRight',13)+'<span>'+esc(allLabel)+'</span></summary><div class="activityBody"></div></details>':''
-    return '<div class="liveActivity"><div class="liveHead"><span'+clock+'>'+esc(elapsed)+'</span><i></i><time>'+esc(stamp(started))+'</time></div>'+
-      '<div class="liveSteps">'+rows+'</div>'+expander+'</div>'
+    return '<div class="liveActivity" data-live-story="'+m.id+'">'+storyHtml(story,{key:'t'+m.id,live:running,openStates})+
+      '<div class="liveHead"><span'+clock+'>'+esc(elapsed)+'</span><i></i><time>'+esc(stamp(started))+'</time></div></div>'
   }
   const text=ended&&started&&ended>=started?'Travail effectué en '+duration(ended-started):
     overview[status]||'Voir le travail'
@@ -240,12 +228,12 @@ async function showStep(details,id,event,offset=0){
     ensureVisibleInFeed(details)
   }catch(error){host.innerHTML=errorHtml(error)}
 }
-async function loadSteps(box,id,turn,offset=0){
-  const host=$('.activityBody',box)
+async function loadSteps(box,id,turn,offset=0,range={}){
+  const host=$('.activityBody,.storyDetail',box)
   host.innerHTML=waiting('Lecture des étapes')
   ensureVisibleInFeed(box)
   try{
-    const {rows,next}=await api.steps({id,turn,offset})
+    const {rows,next}=await api.steps({id,turn,offset,...range})
     if(!box.isConnected)return
     host.innerHTML=rows.map((r,i)=>{
       const label=kinds[r.kind]||'Opération'
@@ -259,16 +247,32 @@ async function loadSteps(box,id,turn,offset=0){
         else ensureVisibleInFeed(entry)
       }
     }
-    paginate(host,page=>loadSteps(box,id,turn,page))
+    paginate(host,page=>loadSteps(box,id,turn,page,range))
     ensureVisibleInFeed(box)
   }catch(error){host.innerHTML=errorHtml(error)}
 }
 const timeLabel=ts=>ts?new Date(ts).toLocaleTimeString('fr-FR'):''
-export function wiredSteps(host,f){
+function wireGroups(host,id,turn){
+  for(const box of storyGroups(host)){
+    const load=()=>{if(!$('.storyDetail',box).childElementCount)loadSteps(box,id,turn,0,{first:Number(box.dataset.from),last:Number(box.dataset.to)})}
+    box.addEventListener('toggle',()=>{if(box.open)load()})
+    if(box.open)load()
+  }
+}
+export function wiredSteps(host,f,{openStates,afterStory}={}){
+  for(const live of all('[data-live-story]',host)){
+    const m=f.messages.find(v=>v.id===Number(live.dataset.liveStory))
+    if(m?.meta?.turn)wireGroups(live,f.id,m.meta.turn)
+  }
   for(const box of all('[data-journal],[data-record]',host)){
     const row=f.messages.find(m=>m.id===Number(box.dataset.journal))
     const turn=box.dataset.record||row?.meta?.turn
-    const load=()=>{if(turn&&!$('.activityBody',box).childElementCount)loadSteps(box,f.id,turn)}
+    const load=()=>{
+      const body=$('.activityBody',box)
+      if(!turn||body.childElementCount)return
+      if(box.dataset.record)return loadSteps(box,f.id,turn)
+      loadStory(body,f.id,turn,{key:'t'+row.id,openStates,wire:part=>{wireGroups(part,f.id,turn);afterStory?.(part);ensureVisibleInFeed(box)}})
+    }
     box.ontoggle=()=>{
       if(box.open){
         if(!$('.activityBody',box).childElementCount)load()

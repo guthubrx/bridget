@@ -6,6 +6,7 @@ import { displayMachine } from './subscriptions.mjs'
 import { engineName,effortName,provider,modelLabel,prepareQuota } from './picker.mjs'
 import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.mjs'
 import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
+import { heldList,refChips } from './branches.mjs'
 
 let editor=null
 let cachedVoices=null
@@ -85,6 +86,13 @@ function updateButtons(){
   const a=agent(f.agent)
   a.hasDraft=$('#msg').value.length>0||editor.files.length>0
 }
+function paintHeld(force=false){
+  const host=$('.heldHost')
+  if(!host||!force&&host.querySelector('form'))return
+  const html=heldList(s.f)
+  if(force||editor.held!==html)host.innerHTML=html
+  editor.held=html
+}
 export function controls(){
   if(!editor||editor.id!==s.f?.id)return
   const f=s.f
@@ -105,6 +113,8 @@ export function controls(){
   const att=$('.attachments')
   att.innerHTML=renderAttachmentStrip(editor.files,attachment)
   hydrateImageThumbs(att,f.project)
+  $('.composerRefs').innerHTML=refChips(editor.refs,true)
+  paintHeld()
   const change=f.handoff!=null||f.target!==f.agent||Object.keys(f.options).length>0
   $('.handoff').innerHTML=change?'<div class="line wrap">'+button('reviewHandoff','ArrowRightLeft',f.handoff?'Contexte à transmettre':'Prochain envoi',
     'Revoir le destinataire, les réglages et le texte partagé avant de transmettre.','small',f.id)+
@@ -126,7 +136,7 @@ export function controls(){
 function changed(){
   const ed=editor
   ed.count++
-  ed.controller.notifierChangement({text:$('#msg').value,files:[...ed.files],count:ed.count})
+  ed.controller.notifierChangement({text:$('#msg').value,files:[...ed.files],refs:[...ed.refs],count:ed.count})
   updateButtons()
   size()
 }
@@ -150,7 +160,7 @@ export function mountComposer(){
     host.innerHTML='<div class="closed">'+icon('Archive')+'Ce fil est archivé.'+button('archive','ArchiveRestore','Rouvrir','Réactiver cet échange. Le brouillon et les pièces sont conservés.','outlined',f.id)+'</div>'
     return
   }
-  host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="handoff"></div><div class="composer"><div class="attachments"></div><div class="composerTokens"></div>'+
+  host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
     '<textarea id="msg" rows="2" placeholder="Écrire un message… ($ compétence, @ fichier, coller une image)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre message reste dans le brouillon de ce fil jusqu’à l’envoi. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
     '<div class="line footbar">'+button('attach','Paperclip','','Joindre une copie locale d’un fichier. Les messages Bridget acceptent du texte. Les images nécessitent un modèle local compatible.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
@@ -158,7 +168,7 @@ export function mountComposer(){
     button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
   const field=$('#msg')
   field.value=f.draft.text
-  const ed={id:f.id,files:f.draft.files.slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
+  const ed={id:f.id,files:f.draft.files.slice(),refs:(f.draft.refs||[]).slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
   const lamp=window.DraftKit.creerIndicateurBrouillon(document)
   $('#draftLamp').append(lamp.element)
   ed.controller=window.DraftKit.creerControleurSauvegardeAuto({delaiMs:240,
@@ -166,9 +176,9 @@ export function mountComposer(){
       if(ed.saved>=v.count)return
       if(s.offline)throw Error('Hors ligne. Le texte reste dans cette fenêtre.')
       if(ed.conflict)throw Error('Choisissez le brouillon à conserver avant toute modification.')
-      ed.writing=api.draft({id:f.id,generation:ed.generation,version:ed.version,text:v.text,files:v.files}).then(({version})=>{
+      ed.writing=api.draft({id:f.id,generation:ed.generation,version:ed.version,text:v.text,files:v.files,refs:v.refs}).then(({version})=>{
         ed.version=version
-        if(s.f?.id===ed.id){s.f.version=version;s.f.draft={text:v.text,files:v.files}}
+        if(s.f?.id===ed.id){s.f.version=version;s.f.draft={text:v.text,files:v.files,refs:v.refs}}
         ed.saved=v.count
         ed.error=null
       }).catch(async e=>{
@@ -253,7 +263,7 @@ async function resolveDraft(){
       const both=choice==='both'
       const text=both?[f.draft.text,local].filter(Boolean).join('\n\n'):local
       const files=both?[...new Map([...f.draft.files,...ed.files].map(file=>[file.id,file])).values()]:ed.files
-      await api.draft({id:f.id,text,files,version:f.version,generation:f.generation})
+      await api.draft({id:f.id,text,files,refs:both?[...(f.draft.refs||[]),...ed.refs].slice(0,8):ed.refs,version:f.version,generation:f.generation})
     }
     await go('reload',{resetDraft:true})
     if(d.isConnected)closeDialog()
@@ -419,6 +429,20 @@ export function startComposer(){
       if(files.length)await addFiles(files,ed)
     },
     addFiles,
+    async addRef({message,quote=''}){
+      const ed=editor,m=s.f?.messages.find(v=>v.id===message)
+      if(!ed||!m||s.sending)throw Error('Ouvrez une conversation pour répondre à un message.')
+      if(ed.refs.some(r=>r.message===message&&(r.quote||'')===quote)){$('#msg').focus();return}
+      if(ed.refs.length>=8)throw Error('Votre message contient déjà huit références.')
+      const name=m.role==='user'?'Vous':agent(m.meta?.target)?.name||agent(s.f.agent)?.name||'Agent'
+      ed.refs.push({message,quote,role:m.role,name,time:m.time,excerpt:(quote||m.body).replace(/\s+/g,' ').trim().slice(0,160)})
+      changed()
+      controls()
+      $('#msg').focus()
+      await save()
+    },
+    dropRef(index){editor.refs.splice(Number(index),1);changed();controls();$('#msg').focus();return save()},
+    refreshHeld:()=>paintHeld(true),
     detach(id){editor.files=editor.files.filter(f=>f.id!==id);changed();controls();return save()},
     async insert(text){
       const f=$('#msg')

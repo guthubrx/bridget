@@ -1,6 +1,7 @@
 // La source est ouverte en lecture seule, sur demande ou suivi activé. Les fils
 // restent lisibles avec la seule base du bureau, même si la source disparaît.
 import { DatabaseSync } from 'node:sqlite'
+import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { readdir, lstat } from 'node:fs/promises'
 import { join, dirname, basename, isAbsolute, normalize } from 'node:path'
@@ -29,6 +30,8 @@ const detailFields={
   assistant_message:['text'],subagent:['prompt','summary','result'],system_notice:['message','text'],
   run_interrupt_request:['reason'],run_interrupt_result:['message'],compaction:['summary']
 }
+const viewable=/\.(?:png|jpe?g|webp|gif)$/i
+const viewLimit=8*1024*1024
 const forbidden=/^(?:thoughts?|thinking|reasoning|private[_-]?reasoning|encrypted[_-]?content|access[_-]?token|authorization|cookie|password|secret|api[_-]?key)$/i
 function printable(v){
   if(typeof v==='string')return v
@@ -361,6 +364,18 @@ export class Archive {
     if(!data||(Number.isInteger(a.sizeBytes)&&a.sizeBytes!==data.length))return missing
     return this.workspace.saveBytes(project,label,data,key)
   }
+  // Garder l'image telle que l'agent l'a vue : un fichier d'essai est souvent
+  // réécrit ou supprimé ensuite. Deux images identiques partagent leur copie.
+  async viewed(project,path){
+    if(typeof path!=='string'||!isAbsolute(path)||!viewable.test(path))return null
+    const info=await lstat(path).catch(()=>null)
+    if(!info?.isFile()||info.size>viewLimit)return null
+    const data=await bounded(path,viewLimit).catch(()=>null)
+    if(!data)return null
+    const key='image:'+createHash('sha256').update(data).digest('hex')
+    const found=this.s.one('SELECT file AS id FROM file_sources WHERE project=? AND source=?',project.id,key)
+    return found||this.workspace.saveBytes(project,name(basename(path),'Image'),data,key).catch(()=>null)
+  }
   // Plusieurs branches peuvent reprendre des milliers de tours communs.
   // Vérifier leur version avant de prendre le verrou, puis regrouper les
   // copies locales. Le premier écart rend la main au parcours ordinaire.
@@ -425,7 +440,9 @@ export class Archive {
     const response=items.filter(p=>p.type==='assistant_message')
     const explicit=response.some(p=>p.phase==='final_answer')
     const last=response.at(-1)
-    const steps=[],messages=[],notes=[],answers=[]
+    const steps=[],messages=[],notes=[],answers=[],views=[]
+    // Un ancien tour décrit des fichiers qui ont pu changer depuis.
+    const recent=!inherited&&Date.now()-(date(r.completed_at)||Date.now())<10*60*1000
     let missing=0,files=0
     const run=safely(r.payload_json,{})
     const meta={origin,turn,started:date(run.startedAt)||date(r.requested_at),ended:date(r.completed_at),
@@ -435,6 +452,11 @@ export class Archive {
       const final=assistant&&(p.phase==='final_answer'||!p.phase&&!explicit&&last===p&&r.status!=='running')
       if(p.type!=='user_message'&&!final&&!list(p.attachments).length){
         steps.push(step(p,r))
+        if(recent&&p.viewedImagePath&&p.status==='completed'&&views.length<60&&
+          !s.one('SELECT 1 FROM step_images WHERE thread=? AND turn=? AND ref=?',f.id,turn,p.id)){
+          const image=await this.viewed(project,p.viewedImagePath)
+          if(image)views.push([p.id,image.id])
+        }
         if(assistant)notes.push(origin+':'+(p.messageId||p.id))
         continue
       }
@@ -477,6 +499,7 @@ export class Archive {
       for(const msg of messages)count+=s.history.saveMessage(f.id,msg)
       if(messages.length)s.run('UPDATE threads SET updated=max(updated,?) WHERE id=?',messages.reduce((ts,m)=>Math.max(ts,m.time),0),f.id)
       for(const entry of steps)s.history.saveStep(f.id,turn,entry,!!saved)
+      for(const [ref,file] of views)s.history.saveImage(f.id,turn,ref,file)
       s.run('INSERT OR REPLACE INTO turns(thread,turn,stamp,meta) VALUES(?,?,?,?)',f.id,turn,missing?'':signature,JSON.stringify({...meta,missing,files}))
       return count
     })

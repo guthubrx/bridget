@@ -6,9 +6,9 @@ import { requireThat } from './store.mjs'
 // Les opérations locales (ex. choix de dossier et de terminal) ne sont jamais
 // enregistrées sur l'écoute HTTP. Un pair n'offre aucun deuxième saut.
 const remote=new Set([
-  'tree','thread','list','findMessages','steps','stepDetail','receipt','inspect','context','piece',
+  'tree','thread','list','findMessages','steps','story','shownImages','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
-  'newThread','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
+  'newThread','fork','held','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','setQuickAccess'
 ])

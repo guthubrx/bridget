@@ -7,7 +7,7 @@ import { fit,saveView } from './layout.mjs'
 
 const panels={files:['Files','Fichiers'],diff:['GitCompare','Changements'],file:['FileText','Fichier'],piece:['Paperclip','Pièce'],
   web:['Globe','Web'],measure:['ChartNoAxesCombined','Travail confié'],receipts:['ListChecks','Reçu'],profile:['Contact','Fiche'],kairn:['Compass','Kairn'],iris:['GitPullRequest','Iris'],
-  subagent:['Workflow','Sous-agent'],alerts:['Bell','Notifications'],directory:['ContactRound','Répertoire']}
+  subagent:['Workflow','Sous-agent'],side:['MessageCircleQuestion','Question annexe'],alerts:['Bell','Notifications'],directory:['ContactRound','Répertoire']}
 let selected=null,epoch=0
 const permitted=new Set(['files','diff','profile','kairn','iris','receipts','alerts','directory'])
 function fitTabs(){
@@ -110,7 +110,7 @@ export async function changeProject(){
   webVisibility()
 }
 export function leaveThread(){
-  s.tabs=s.tabs.filter(t=>!['receipts','profile','piece','measure'].includes(t.type))
+  s.tabs=s.tabs.filter(t=>!['receipts','profile','piece','measure','side'].includes(t.type))
   if(!s.tabs.includes(s.panel))s.panel=null
   if(!s.tabs.includes(selected))selected=null
 }

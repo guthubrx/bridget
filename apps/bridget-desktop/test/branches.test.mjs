@@ -1,0 +1,189 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync,rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { Store } from '../main/store.mjs'
+import { Actions } from '../main/actions.mjs'
+import { branchContext } from '../main/branches.mjs'
+import { passageStart } from '../main/local.mjs'
+
+const head='a'.repeat(40)
+const tick=()=>new Promise(r=>setTimeout(r,60))
+const until=async f=>{for(let i=0;i<200&&!f();i++)await new Promise(r=>setTimeout(r,5));assert.ok(f())}
+function setup(t,{kind='auto'}={}){
+  const s=new Store(':memory:')
+  t.after(()=>s.close())
+  const p=s.project('/projet')
+  s.editProject(p.id,{settings:{bridget:true}})
+  const a=s.agent(p.id,{name:'Pilote',kind,...(kind==='contact'?{address:randomUUID()}:{})})
+  const f=s.newThread(a.id,'Barre latérale')
+  const say=(role,body,time,meta={})=>Number(s.message(f.id,role,body,{time,meta}))
+  return {s,p,a,f,say}
+}
+function engine(s,{status='running'}={}){
+  const calls=[],state={status,reply:null},events=[]
+  const bridge={catalogue:async()=>[],call:async(_p,name,args)=>{
+    calls.push([name,args])
+    if(name==='bridget_send')return typeof state.reply==='function'?state.reply(args):{id:args.id,status:'accepted'}
+    if(name==='bridget_task_status')return {task_id:args.task_id,status:state.status,result:state.status==='result_available'?'Fini':null,continuable:true,child_agent_id:state.child}
+    state.child??=randomUUID()
+    return {task_id:args.task_id||randomUUID(),status:state.status,child_agent_id:state.child,continuable:true}
+  }}
+  const actions=new Actions({store:s,bridge,workspace:{head:async()=>head,content:async()=>[]},emit:e=>events.push(e)})
+  const send=(f,text)=>actions.send({key:randomUUID(),thread:f.id,target:f.target,text,version:s.getThread(f.id).version})
+  return {actions,calls,state,events,send}
+}
+
+test('une branche garde sa copie jusqu’à la réponse choisie, sans toucher au fil d’origine',t=>{
+  const {s,a,f,say}=setup(t,{kind:'contact'})
+  say('user','Refais la barre',10)
+  const cut=say('assistant','Barre refaite',20,{turn:'t1',steps:4,status:'completed'})
+  say('user','Et les réglages',30)
+  const branch=s.fork({thread:f.id,message:cut})
+  const own=s.must('agents',branch.agent)
+  assert.equal(own.kind,'auto','un fil synchronisé donne un agent propre à Bridget')
+  assert.equal(own.address,null)
+  assert.equal(own.parent,a.id)
+  assert.equal(own.relation,'fork')
+  const copy=s.thread(branch.id)
+  assert.deepEqual(copy.messages.map(m=>m.body),['Refais la barre','Barre refaite'])
+  assert.equal(copy.messages[1].meta.turn,undefined)
+  assert.equal(s.all("SELECT rowid FROM search WHERE search MATCH '\"refaite\"'").length,1,'la recherche ne montre pas le texte deux fois')
+  assert.equal(copy.forkedFrom.title,'Barre latérale')
+  assert.equal(copy.forkedFrom.last,copy.messages[1].id)
+  assert.equal(s.thread(f.id).messages.length,3)
+  assert.notEqual(s.must('agents',s.fork({thread:f.id,message:cut}).agent).name,own.name)
+})
+
+test('une branche refuse une demande, une réponse en cours ou un message d’un autre fil',t=>{
+  const {s,a,f,say}=setup(t)
+  const ask=say('user','Question',10),partial=say('assistant','Début',20,{status:'running'})
+  const other=s.newThread(a.id),foreign=Number(s.message(other.id,'assistant','Ailleurs'))
+  for(const message of [ask,partial,foreign,'x'])assert.throws(()=>s.fork({thread:f.id,message}))
+  assert.equal(s.tree().agents.length,1)
+})
+
+test('la question annexe reste en lecture et vise le passage choisi',t=>{
+  const {s,f,say}=setup(t)
+  const id=say('assistant','Le registre des appareils est complet.',20)
+  const side=s.fork({thread:f.id,message:id,side:true,quote:'registre des appareils'})
+  assert.equal(s.must('agents',side.agent).options.access,'read')
+  assert.equal(s.must('agents',side.agent).relation,'side')
+  assert.equal(side.draft.refs[0].quote,'registre des appareils')
+  assert.equal(side.forkedFrom.side,true)
+})
+
+test('le premier message d’une branche transmet les échanges récents et la référence',async t=>{
+  const {s,f,say}=setup(t)
+  say('user','Refais la barre',10)
+  const id=say('assistant','Barre refaite',20)
+  const branch=s.fork({thread:f.id,message:id}),e=engine(s)
+  s.draft(branch.id,branch.version,{text:'Continue',files:[],refs:s.references(branch.id,[{message:branch.forkedFrom.last,quote:'refaite'}])})
+  await e.send(branch,'Continue')
+  const task=e.calls[0][1].task
+  assert.match(task,/Refais la barre/)
+  assert.match(task,/Passage cité \(réponse de Pilote · bifurcation[^\n]*\)\n> refaite/)
+  assert.ok(task.endsWith('Continue'))
+  assert.equal(s.thread(branch.id).messages.at(-1).meta.refs[0].quote,'refaite')
+  assert.equal(s.must('agents',branch.agent).name,'Continue','la branche prend le nom de sa demande')
+})
+
+test('un long historique tient dans la limite et le dit',t=>{
+  const {s,f,say}=setup(t)
+  for(let i=0;i<40;i++)say('assistant','é'.repeat(1500)+' n'+i,i+1)
+  const text=branchContext(s,f.id,40000)
+  assert.ok(Buffer.byteLength(text)<=40200)
+  assert.match(text,/n39/)
+  assert.doesNotMatch(text,/n2\b/)
+  assert.match(text,/^Les échanges plus anciens/)
+  say('assistant','é'.repeat(60000),100)
+  assert.ok(Buffer.byteLength(branchContext(s,f.id,40000))<=40200)
+})
+
+test('un message écrit pendant le travail attend, puis repart vers la même mission',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Refais la barre')
+  assert.equal(first.phase,'working')
+  const held=await e.send(f,'Puis les réglages')
+  await e.send(f,'Puis les tests')
+  assert.ok(held.waiting)
+  assert.deepEqual(s.thread(f.id).waiting.map(w=>w.text),['Puis les réglages','Puis les tests'])
+  assert.equal(s.getThread(f.id).draft.text,'')
+  assert.equal(e.calls.length,1,'aucun second agent')
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  e.state.status='running'
+  await until(()=>s.waiting.list(f.id).length===1)
+  assert.deepEqual(e.calls.at(-1)[0],'bridget_task_continue')
+  assert.equal(e.calls.at(-1)[1].task_id,s.job(first.key).task)
+  assert.deepEqual(s.thread(f.id).waiting.map(w=>w.text),['Puis les tests'],'un seul message repart à la fois')
+  assert.equal(e.calls.filter(c=>c[0]==='bridget_auto_delegate').length,1)
+})
+
+test('envoyer maintenant guide l’agent au travail, un refus garde le message en attente',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  await e.send(f,'Refais la barre')
+  const {waiting}=await e.send(f,'Ne touche pas aux couleurs')
+  e.state.reply=a=>({id:a.id,status:'refused'})
+  await assert.rejects(e.actions.held({id:waiting,operation:'now'}),/fin du travail/)
+  assert.equal(s.waiting.one(waiting).state,'held')
+  e.state.reply=a=>({id:a.id,status:'accepted',delivery_mode:'queued_next_turn'})
+  assert.deepEqual(await e.actions.held({id:waiting,operation:'now'}),{sent:true,later:true})
+  assert.equal(s.thread(f.id).waiting.length,0)
+  assert.equal(s.thread(f.id).messages.at(-1).meta.during,'next')
+  const call=e.calls.findLast(c=>c[0]==='bridget_send')[1]
+  assert.equal(call.intent,'steer')
+  assert.equal(call.to,e.state.child)
+})
+
+test('une remise incertaine n’est jamais renvoyée seule',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Refais la barre')
+  const {waiting}=await e.send(f,'Stop')
+  e.state.reply=()=>{throw Error('coupure')}
+  await assert.rejects(e.actions.held({id:waiting,operation:'now'}),/coupure/)
+  assert.equal(s.waiting.one(waiting).state,'unknown')
+  assert.throws(()=>s.waiting.edit(waiting,'Autre'),/incertaine/)
+  const before=e.calls.length
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  await tick()
+  assert.equal(e.calls.slice(before).filter(c=>c[0]!=='bridget_task_status').length,0)
+  await e.actions.held({id:waiting,operation:'remove'})
+  assert.equal(s.waiting.list(f.id).length,0)
+})
+
+test('modifier, réordonner et retirer un message en attente',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  await e.send(f,'Travail')
+  const [a,b]=[(await e.send(f,'A')).waiting,(await e.send(f,'B')).waiting]
+  await e.actions.held({id:a,operation:'edit',text:'A corrigé'})
+  await e.actions.held({id:b,operation:'move',before:a})
+  assert.deepEqual(s.waiting.list(f.id).map(w=>w.text),['B','A corrigé'])
+  await assert.rejects(e.actions.held({id:a,operation:'edit',text:' '}),/Écrivez/)
+  await e.actions.held({id:b,operation:'remove'})
+  assert.deepEqual(s.waiting.list(f.id).map(w=>w.text),['A corrigé'])
+})
+
+test('un arrêt pendant l’envoi laisse une trace à vérifier après redémarrage',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-branches-')),file=join(dir,'desktop.db')
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const s=new Store(file),p=s.project('/projet'),a=s.agent(p.id,{name:'Pilote',kind:'auto'}),f=s.newThread(a.id)
+  const row=s.waiting.add({thread:f.id,target:a.id,text:'Suite'})
+  s.waiting.mark(row.id,'sending')
+  s.close()
+  const next=new Store(file)
+  assert.equal(next.waiting.one(row.id).state,'unknown')
+  next.close()
+})
+
+test('lire d’ici retrouve le passage malgré la mise en forme et choisit la bonne répétition',()=>{
+  const body='Le **registre** est long.\n\n- Le registre des `appareils` affiche 12 lignes.'
+  assert.equal(body.slice(passageStart(body,{text:'registre des appareils',prefix:30})).slice(0,8),'registre')
+  assert.equal(passageStart(body,{text:'registre',prefix:3}),body.indexOf('registre'))
+  assert.equal(passageStart(body,{text:'registre',prefix:30}),body.lastIndexOf('registre'))
+  assert.equal(passageStart(body,{text:'absent',prefix:0}),-1)
+  assert.equal(passageStart(body,{text:' … ',prefix:0}),-1)
+})

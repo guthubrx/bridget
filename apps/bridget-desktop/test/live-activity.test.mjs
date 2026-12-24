@@ -1,16 +1,17 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { Store } from '../main/store.mjs'
+import { family, shortLabel } from '../main/story.mjs'
 
-describe('activité en cours : recentSteps sur thread()', () => {
-  it('joint les 2 dernières étapes dans l’ordre chronologique pour un tour en cours uniquement', () => {
+describe('activité en cours : récit sur thread()', () => {
+  it('alterne phrases entières et groupes d’opérations pour un tour en cours uniquement', () => {
     const s = new Store(':memory:')
     const p = s.project('/tmp/demo-live', '/tmp/demo-live', 'Demo')
     const a = s.agent(p.id, { name: 'Agent Test', kind: 'contact', address: '11111111-1111-4111-8111-111111111111' })
     const f = s.newThread(a.id, 'Fil test')
     const t0 = Date.now() - 90000
     s.history.saveStep(f.id, 't3:run-live', { ref: 's1', position: 1, time: t0, kind: 'command_execution', status: 'completed', label: 'git status', detail: { output: 'clean' } })
-    s.history.saveStep(f.id, 't3:run-live', { ref: 's2', position: 2, time: t0 + 10000, kind: 'assistant_message', status: 'completed', label: 'Analyse du cache audio en cours', detail: { text: 'Analyse' } })
+    s.history.saveStep(f.id, 't3:run-live', { ref: 's2', position: 2, time: t0 + 10000, kind: 'assistant_message', status: 'completed', label: 'Analyse du cache audio en cours', detail: { text: 'Analyse du **cache audio**.\n\n'+'x'.repeat(400) } })
     s.history.saveStep(f.id, 't3:run-live', { ref: 's3', position: 3, time: t0 + 20000, kind: 'file_change', status: 'running', label: 'main/local.mjs', detail: { fileName: 'main/local.mjs' } })
     s.history.saveMessage(f.id, {
       role: 'event',
@@ -31,9 +32,44 @@ describe('activité en cours : recentSteps sur thread()', () => {
     const view = s.thread(f.id)
     const live = view.messages.find(m => m.meta.turn === 't3:run-live')
     const done = view.messages.find(m => m.meta.turn === 't3:run-done')
-    assert.equal(live.meta.recentSteps.length, 2)
-    assert.deepEqual(live.meta.recentSteps.map(r => r.label), ['Analyse du cache audio en cours', 'main/local.mjs'])
-    assert.equal(done.meta.recentSteps, undefined)
+    assert.deepEqual(live.meta.story.map(b => b.type), ['work', 'say', 'work'])
+    assert.ok(live.meta.story[1].text.length > 400, 'une phrase n’est jamais coupée')
+    assert.deepEqual(live.meta.story[2].last, { kind: 'edit', label: 'main/local.mjs', running: true })
+    assert.equal(done.meta.story, undefined)
+    assert.deepEqual(s.history.story({ id: f.id, turn: 't3:run-done' }).blocks[0].counts, { command: 1 })
+    s.close()
+  })
+
+  it('résume les opérations et remonte un long travail par morceaux', () => {
+    assert.equal(family('dynamic_tool', 'Read'), 'read')
+    assert.equal(family('dynamic_tool', 'mcp__bridget__bridget_auto_delegate'), 'agent')
+    assert.equal(shortLabel('cd ~/projet; set -e; npm test 2>&1'), 'npm test 2>&1')
+    assert.equal(shortLabel('cd /seul'), 'cd /seul')
+    const s = new Store(':memory:'), p = s.project('/tmp/long'), a = s.agent(p.id, { name: 'A', kind: 'auto' }), f = s.newThread(a.id)
+    for (let i = 0; i < 200; i++) s.history.saveStep(f.id, 't', { ref: 'r' + i, position: i, time: i, kind: i % 4 ? 'command_execution' : 'assistant_message', status: i === 3 ? 'failed' : 'completed', label: 'l' + i, detail: { text: 'Phrase ' + i } })
+    const last = s.history.story({ id: f.id, turn: 't' })
+    assert.equal(last.blocks.length, 60)
+    let before = last.before, all = last.blocks
+    while (before != null) { const page = s.history.story({ id: f.id, turn: 't', before }); all = [...page.blocks, ...all]; before = page.before }
+    assert.equal(all.length, 100)
+    assert.equal(all.filter(b => b.type === 'work').reduce((n, b) => n + b.n, 0), 150)
+    assert.equal(all[1].failed, 1)
+    assert.deepEqual(s.history.steps({ id: f.id, turn: 't', first: all[1].from, last: all[1].to }).rows.map(r => r.label), ['l1', 'l2', 'l3'])
+    s.close()
+  })
+
+  it('la visionneuse réunit les images montrées depuis la question, sans celles d’une autre', () => {
+    const s = new Store(':memory:'), p = s.project('/tmp/vues'), a = s.agent(p.id, { name: 'A', kind: 'auto' }), f = s.newThread(a.id)
+    const file = name => { const id = crypto.randomUUID(); s.run('INSERT INTO files(id,project,name,mime,size) VALUES(?,?,?,?,1)', id, p.id, name, 'image/png'); return id }
+    const view = (turn, n, time, id) => { s.history.saveStep(f.id, turn, { ref: turn + n, position: n, time, kind: 'dynamic_tool', label: 'Read', detail: {} }); s.history.saveImage(f.id, turn, turn + n, id) }
+    const [old, one, two, end, next] = ['old', 'one', 'two', 'end', 'next'].map(file)
+    s.message(f.id, 'user', 'Avant', { time: 1 }); view('a', 1, 2, old)
+    s.message(f.id, 'user', 'Question', { time: 10 }); view('b', 1, 11, one); view('b', 5, 15, two); view('b', 6, 16, one)
+    s.message(f.id, 'assistant', 'Fini', { time: 20, files: [{ id: end, name: 'end', mime: 'image/png' }] })
+    s.message(f.id, 'user', 'Après', { time: 30 }); view('c', 1, 31, next)
+    assert.deepEqual(s.history.shown({ id: f.id, file: two }).map(i => i.name), ['one', 'two', 'end'])
+    assert.deepEqual(s.history.shown({ id: f.id, file: old }).map(i => i.name), ['old'])
+    assert.deepEqual(s.history.shown({ id: f.id, file: 'absent' }), [])
     s.close()
   })
 })

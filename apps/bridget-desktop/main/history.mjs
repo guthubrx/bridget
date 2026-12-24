@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { requireThat } from './store.mjs'
+import { tell } from './story.mjs'
 
 // Les détails restent sur le poste. Une page de messages ne lit jamais les sorties
 // des commandes. L'identité de la source est locale au fil, y compris après un retour.
@@ -69,6 +70,8 @@ export class History {
       CREATE TRIGGER IF NOT EXISTS replace_output AFTER UPDATE OF detail ON steps WHEN new.detail<>old.detail BEGIN
         DELETE FROM outputs WHERE hash=old.detail AND NOT EXISTS(SELECT 1 FROM steps WHERE detail=old.detail);
       END;
+      CREATE TABLE IF NOT EXISTS step_images(thread TEXT NOT NULL REFERENCES threads,turn TEXT NOT NULL,ref TEXT NOT NULL,
+        file TEXT NOT NULL REFERENCES files,PRIMARY KEY(thread,turn,ref)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS file_sources(project TEXT NOT NULL REFERENCES projects, source TEXT NOT NULL,
         file TEXT NOT NULL REFERENCES files,PRIMARY KEY(project,source));
     `)
@@ -93,6 +96,7 @@ export class History {
       const steps=s.run(`INSERT INTO steps(thread,turn,ref,position,time,kind,status,label,detail)
         SELECT ?,turn,ref,position,time,kind,status,label,detail FROM steps WHERE thread=? AND turn=? ORDER BY position,id`,
         to.id,from,turn).changes
+      s.run('INSERT OR IGNORE INTO step_images(thread,turn,ref,file) SELECT ?,turn,ref,file FROM step_images WHERE thread=? AND turn=?',to.id,from,turn)
       s.run('INSERT INTO turns(thread,turn,stamp,meta) VALUES(?,?,?,?)',to.id,turn,stamp,json(meta))
       return {added,missing:0,files:meta.files,steps}
     })
@@ -112,20 +116,50 @@ export class History {
         (excluded.position,excluded.time,excluded.kind,excluded.status,excluded.label,excluded.detail)`,
       thread,turn,ref,position,time,kind,status,label.slice(0,200),hash)
   }
-  steps({id,turn,offset}){
+  // Les derniers passages d'abord. Un long travail se remonte par morceaux.
+  story({id,turn,before=null},size=60){
+    const rows=this.s.all(`SELECT id,position,time,kind,status,label,detail FROM steps WHERE thread=? AND turn=? AND position<? ORDER BY position,id`,
+      id,turn,before??Number.MAX_SAFE_INTEGER)
+    const seen=new Map(this.s.all('SELECT ref,file,f.name FROM step_images i JOIN files f ON f.id=i.file WHERE i.thread=? AND i.turn=?',id,turn).map(r=>[r.ref,{id:r.file,name:r.name}]))
+    if(seen.size)for(const r of this.s.all('SELECT id,ref FROM steps WHERE thread=? AND turn=?',id,turn))if(seen.has(r.ref)){
+      const row=rows.find(x=>x.id===r.id)
+      if(row)row.image=seen.get(r.ref)
+    }
+    // Couper entre deux passages, jamais au milieu d'un groupe.
+    const starts=[]
+    rows.forEach((r,i)=>{if(!i||r.kind==='assistant_message'||rows[i-1].kind==='assistant_message')starts.push(i)})
+    const at=starts.length>size?starts.at(-size):0
+    const blocks=tell(rows.slice(at),hash=>{
+      const out=this.s.one('SELECT bytes FROM outputs WHERE hash=?',hash)
+      return out&&unpack(out.bytes)
+    })
+    return {blocks,before:at?rows[at].position:null}
+  }
+  // Toutes les images montrées entre deux questions, dans l'ordre d'apparition.
+  shown({id,file}){
+    const rows=[...this.s.all(`SELECT i.file AS id,f.name,p.time,p.position AS rank FROM step_images i JOIN files f ON f.id=i.file
+        JOIN steps p ON p.thread=i.thread AND p.turn=i.turn AND p.ref=i.ref WHERE i.thread=?`,id),
+      ...this.s.all(`SELECT json_extract(j.value,'$.id') AS id,json_extract(j.value,'$.name') AS name,m.time,CASE m.role WHEN 'user' THEN -1 ELSE 1e12 END AS rank
+        FROM messages m,json_each(m.files) j WHERE m.thread=? AND json_extract(j.value,'$.mime') LIKE 'image/%' AND json_extract(j.value,'$.missing') IS NULL`,id)]
+      .sort((a,b)=>a.time-b.time||a.rank-b.rank)
+    const chosen=rows.findLast(r=>r.id===file)
+    if(!chosen)return []
+    const start=this.s.one("SELECT max(time) t FROM messages WHERE thread=? AND role='user' AND time<=?",id,chosen.time)?.t??0
+    const end=this.s.one("SELECT min(time) t FROM messages WHERE thread=? AND role='user' AND time>?",id,chosen.time)?.t??Infinity
+    const seen=new Set()
+    return rows.filter(r=>r.time>=start&&r.time<end&&!seen.has(r.id)&&seen.add(r.id)).map(({id:key,name})=>({id:key,name}))
+  }
+  saveImage(thread,turn,ref,file){
+    this.s.run('INSERT OR REPLACE INTO step_images(thread,turn,ref,file) VALUES(?,?,?,?)',thread,turn,ref,file)
+  }
+  steps({id,turn,offset,first=0,last=Number.MAX_SAFE_INTEGER}){
     const from=offsetOf(offset)
-    const rows=this.s.all(`SELECT id,time,kind,status,label FROM steps WHERE thread=? AND turn=?
-      ORDER BY position,id LIMIT ? OFFSET ?`,id,turn,pageSize+1,from)
+    const rows=this.s.all(`SELECT id,time,kind,status,label FROM steps WHERE thread=? AND turn=? AND position BETWEEN ? AND ?
+      ORDER BY position,id LIMIT ? OFFSET ?`,id,turn,first,last,pageSize+1,from)
     const more=rows.length>pageSize
     if(more)rows.pop()
     for(const row of rows)if(row.kind==='dynamic_tool')row.label=names[delegation(row.label)]||row.label
     return {rows,next:more?from+pageSize:null,meta:this.s.one('SELECT meta FROM turns WHERE thread=? AND turn=?',id,turn)?.meta}
-  }
-  recentSteps(id,turn,limit=2){
-    const rows=this.s.all(`SELECT id,time,kind,status,label FROM steps WHERE thread=? AND turn=?
-      ORDER BY position DESC,id DESC LIMIT ?`,id,turn,limit).reverse()
-    for(const row of rows)if(row.kind==='dynamic_tool')row.label=names[delegation(row.label)]||row.label
-    return rows
   }
   detail({id,event,offset}){
     const row=this.s.one('SELECT bytes AS detail FROM steps JOIN outputs ON hash=detail WHERE thread=? AND id=?',id,event)

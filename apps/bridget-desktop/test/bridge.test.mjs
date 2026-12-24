@@ -171,7 +171,7 @@ test('un renfort appartient au donneur d’ordre vérifié, jamais à son homony
   const invalid=[
     {...job,owner:id(),child:id(),task_id:id()},
     {...job,parent_task_id:other,child:id(),task_id:id()},
-    {...sibling,state:'cancelled',task_id:id()},
+    {...sibling,state:'cancelled',age_secs:90000,task_id:id()},
     {...sibling,task_id:task},
     {...sibling,owner:other,task_id:id()},
   ]
@@ -182,6 +182,8 @@ test('un renfort appartient au donneur d’ordre vérifié, jamais à son homony
   assert.equal(rows[0].address,nested)
   assert.ok(!rows[1].address)
   assert.deepEqual(childLinks([sibling],contacts,[],[]),[])
+  const over=childLinks([sibling,{...sibling,state:'failed',task_id:id()}],contacts,active,present)
+  assert.deepEqual(over.map(r=>[r.phase,r.ended]),[['accepted',false],['failed',true]],'un travail clos reste lisible une journée')
   assert.deepEqual(childLinks([job],[],[...active,{...active[0],owner:other}],present),[])
 })
 

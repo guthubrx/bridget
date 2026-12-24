@@ -21,6 +21,28 @@ const instruction={
   summary:'Formule la réponse orale en français comme si tu parlais directement à la personne que tu tutoies. Deux phrases, trente mots au maximum. Donne uniquement la conclusion et ce que tu attends de la personne. Conserve les mesures décisives en chiffres, les négations et les réserves. Si une personne doit donner son accord, formule clairement la demande à la première personne, par exemple « J’ai besoin de ton accord pour continuer. » N’utilise ni impératif ni abréviation. Oublie les détails secondaires et les titres. Ne confirme jamais une action qui attend un accord.'
 }
 
+// Le texte affiché n'a plus la mise en forme du texte reçu. On compare donc les
+// lettres et les chiffres, à partir de la position choisie dans la réponse.
+export function passageStart(body,{text='',prefix=0}={}){
+  const letters=[],places=[]
+  let at=0
+  for(const c of String(body)){
+    if(/[\p{L}\p{N}]/u.test(c)){letters.push(c.toLowerCase().slice(0,c.length));for(let i=0;i<c.length;i++)places.push(at)}
+    at+=c.length
+  }
+  const wanted=[...String(text)].filter(c=>/[\p{L}\p{N}]/u.test(c)).map(c=>c.toLowerCase().slice(0,c.length)).join('').slice(0,120)
+  if(!wanted)return -1
+  const flat=letters.join('')
+  // La mise en forme n'ajoute presque rien : choisir l'occurrence la plus proche.
+  const expected=Math.max(0,Number(prefix)||0)
+  let best=-1
+  for(let i=flat.indexOf(wanted);i>=0;i=flat.indexOf(wanted,i+1)){
+    if(best<0||Math.abs(places[i]-expected)<Math.abs(places[best]-expected))best=i
+    if(places[i]>expected)break
+  }
+  return best<0?-1:places[best]
+}
+
 export function speechText(raw,lang='fr',pronounce=pronunciationRules()){
   let text=String(raw||'')
   text=text.replace(/```[\s\S]*?```/g,'\n')
@@ -405,6 +427,13 @@ export class Local {
       briefModel=resolved.model||''
       fallbackReason=resolved.fallbackReason||''
     }
+    // Lire à partir d'un passage : la suite réutilise la position déjà résolue.
+    let from=null
+    if(opts.from!=null&&mode!=='brief'){
+      from=Number.isInteger(opts.from)?opts.from:passageStart(spokenSource,opts.from)
+      requireThat(from>=0&&from<spokenSource.length,'Ce passage n’est plus dans la réponse.')
+      spokenSource=spokenSource.slice(from)
+    }
     if(first){
       // Seulement s'il reste un mot inconnu, et sans retenir la lecture au-delà de ce délai.
       const learning=this.learnWords(store,m,spokenSource)
@@ -422,6 +451,7 @@ export class Local {
     const speedKey=expectedEngine==='macos'?(Number(prefs.speed)||175):Math.round(tempoRate*100)
     const meta={
       text:m.body,
+      ...(from!=null?{from}:{}),
       segment:index,
       total:segments.length,
       mode,

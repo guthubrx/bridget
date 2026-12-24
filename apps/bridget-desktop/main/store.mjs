@@ -4,6 +4,8 @@ import { basename, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { custody,installCustody,writable } from './custody.mjs'
 import { History,passageReader } from './history.mjs'
+import { fork,nameBranch,references } from './branches.mjs'
+import { Waiting } from './waiting.mjs'
 
 export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
 export function requireThat(condition,message) {
@@ -20,7 +22,7 @@ const decode = row => {
   if (!row) return row
   const result={...row}
   for(const key of ['pilot','favorite','archived','collapsed','manual','seen','manual_label_override','manual_name_override','quick_access']) if (key in result) result[key]=Boolean(row[key])
-  for(const key of ['options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn']) {
+  for(const key of ['options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn','forkedFrom']) {
     if(typeof row[key]==='string') result[key]=JSON.parse(row[key])
   }
   return result
@@ -61,7 +63,8 @@ export class Store {
         body TEXT NOT NULL, time INTEGER NOT NULL, job TEXT, files TEXT DEFAULT '[]', summary TEXT, meta TEXT DEFAULT '{}');
       CREATE INDEX IF NOT EXISTS by_thread ON messages(thread,id DESC);
       CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(thread UNINDEXED,body,tokenize='trigram');
-      CREATE TRIGGER IF NOT EXISTS message_search AFTER INSERT ON messages BEGIN
+      DROP TRIGGER IF EXISTS message_search;
+      CREATE TRIGGER message_search AFTER INSERT ON messages WHEN json_extract(new.meta,'$.copied') IS NULL BEGIN
         INSERT INTO search(rowid,thread,body) VALUES(new.id,new.thread,new.body);
       END;
       CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads, project TEXT NOT NULL REFERENCES projects,
@@ -89,11 +92,17 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS pronunciations(key TEXT PRIMARY KEY, word TEXT NOT NULL, spoken TEXT NOT NULL,
         source TEXT NOT NULL CHECK(source IN ('manual','auto')), updated INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS waiting(id TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads, target TEXT NOT NULL REFERENCES agents,
+        text TEXT NOT NULL, files TEXT NOT NULL DEFAULT '[]', refs TEXT NOT NULL DEFAULT '[]', position INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'held' CHECK(state IN ('held','sending','unknown')), note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS by_waiting ON waiting(thread,position);
+      UPDATE waiting SET state='unknown',note='Le bureau s’est arrêté pendant l’envoi. Vérifiez la conversation avant de renvoyer.' WHERE state='sending';
       UPDATE jobs SET phase='failed',ended=unixepoch()*1000,details='{"error":"Réponse interrompue sur ce poste. Votre question reste dans le fil."}' WHERE kind='local' AND phase IN ('working','emitted');
       UPDATE jobs SET phase='unknown' WHERE phase='emitted';
       UPDATE jobs SET phase='refused', details='{"error":"Fermeture avant transmission. Le texte est récupérable."}' WHERE phase='prepared';
     `)
     this.history=new History(this)
+    this.waiting=new Waiting(this)
     installCustody(this)
     this.migrateV3()
     this.db.exec('PRAGMA user_version=3')
@@ -135,6 +144,12 @@ export class Store {
       this.db.exec("ALTER TABLE agents ADD COLUMN voice TEXT NOT NULL DEFAULT ''")
     if(!hasCol('agents','auto_speak'))
       this.db.exec('ALTER TABLE agents ADD COLUMN auto_speak INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','parent'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN parent TEXT DEFAULT NULL')
+    if(!hasCol('agents','relation'))
+      this.db.exec("ALTER TABLE agents ADD COLUMN relation TEXT NOT NULL DEFAULT ''")
+    if(!hasCol('threads','forkedFrom'))
+      this.db.exec("ALTER TABLE threads ADD COLUMN forkedFrom TEXT NOT NULL DEFAULT 'null'")
 
     // Rattachement 1:1 par défaut pour tout répertoire sans projet métier
     const orphanProjects=this.all('SELECT * FROM projects WHERE business_project IS NULL ORDER BY rowid')
@@ -630,9 +645,16 @@ export class Store {
         EXISTS(SELECT 1 FROM threads d WHERE d.agent=a.id AND archived=0 AND
           (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a LEFT JOIN custody c ON c.agent=a.id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`),
       alerts:this.all('SELECT * FROM alerts ORDER BY time DESC LIMIT 80'),
-      jobs:this.pendingJobs(),
+      jobs:this.pendingJobs(),recent:this.recentDelegations(),
       prefs:this.pref('prefs'),view:this.pref('view')
     }
+  }
+  // Un sous-agent terminé reste lisible une journée sous son agent.
+  recentDelegations(){
+    return this.all(`SELECT key,thread,project,kind,phase,child,task,started,ended,
+       (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,substr(json_extract(payload,'$.question'),1,160) AS question
+       FROM jobs WHERE kind='delegate' AND phase IN ('finished','cancelled','failed','refused') AND ended>?
+       ORDER BY ended DESC LIMIT 60`,Date.now()-24*60*60*1000)
   }
   pendingJobs(){
     return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
@@ -649,6 +671,8 @@ export class Store {
     return this.getThread(id)
   }
   getThread(id){return this.must('threads',id)}
+  fork(q){return fork(this,q)}
+  references(thread,refs){return references(this,thread,refs)}
   editThread(id,patch){
     const row=this.getThread(id)
     this.run('UPDATE threads SET title=?,manual=?,archived=?,favorite=?,kairn=? WHERE id=?',
@@ -743,7 +767,7 @@ export class Store {
     if(around)messages.push(...this.all('SELECT * FROM messages WHERE thread=? AND (time,id)>=(?,?) ORDER BY time,id LIMIT 40',id,anchor.time,anchor.id))
     for(const m of messages){
       if(m.meta?.steps>0&&m.meta?.turn&&['running','queued','pending'].includes(m.meta.status)){
-        m.meta={...m.meta,recentSteps:this.history.recentSteps(id,m.meta.turn,2)}
+        m.meta={...m.meta,story:this.history.story({id,turn:m.meta.turn}).blocks}
       }
     }
     const keys=[...new Set(messages.map(m=>m.job).filter(Boolean))]
@@ -752,12 +776,12 @@ export class Store {
     const lease=custody(this,f.agent)
     const turn=around&&messages.find(m=>m.id===around)?.meta?.turn
     const point=turn&&passageReader(this.db)(id,turn)
-    return {...f,messages,jobs,...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+    return {...f,messages,jobs,waiting:this.waiting.list(id),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
       hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
       hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
   }
   job(key){return this.one('SELECT * FROM jobs WHERE key=?',key)}
-  begin({key,thread,kind,payload,text,version,consume=true,files=[]}){
+  begin({key,thread,kind,payload,text,version,consume=true,files=[],refs=[],held=null}){
     return this.transaction(()=>{
       requireThat(uuid(key) && !this.job(key),'Cette demande est déjà enregistrée.')
       const f=this.getThread(thread)
@@ -765,10 +789,13 @@ export class Store {
       writable(this,f.target)
       requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
       requireThat(!consume || (version===f.version && f.target===payload.target),'La saisie ou le destinataire a changé. Vérifiez le message.')
-      requireThat(!consume || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
+      requireThat(!(consume||held) || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
+      if(f.forkedFrom&&kind!=='delegate')nameBranch(this,thread,text)
       const t=Date.now()
       this.run('INSERT INTO jobs(key,thread,project,kind,phase,payload,started) VALUES(?,?,?,?,?,?,?)',key,thread,f.project,kind,'prepared',json(payload),t)
-      this.message(thread,'user',text,{job:key,files,time:t,meta:{target:payload.target}})
+      this.message(thread,'user',text,{job:key,files,time:t,meta:{target:payload.target,...(refs.length?{refs}:{})}})
+      if(held)requireThat(this.run("DELETE FROM waiting WHERE id=? AND state='sending'",held).changes===1,'Ce message n’est plus en attente.')
+      if(held)this.run("UPDATE threads SET handoff='null',options='{}' WHERE id=?",thread)
       if(consume) {
         this.draft(thread,version,empty())
         this.run("UPDATE threads SET handoff='null',options='{}' WHERE id=?",thread)
