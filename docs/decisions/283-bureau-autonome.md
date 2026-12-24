@@ -25,5 +25,7 @@ Décision de l'utilisateur : le navigateur doit permettre la même chose que l'a
 - Un navigateur associé peut arrêter un agent, nommer un conseiller, accorder une autorisation, changer de compte, gérer les projets, les agents et les réglages.
 - Chaque geste qui arrête, autorise ou lance demande une confirmation dans la page. Une question laissée ouverte est annulée après trois minutes.
 - Le choix d'un dossier passe par une liste limitée aux dossiers personnels et aux volumes du poste.
-- Restent dans l'application du poste, en attente d'un choix de l'utilisateur : le terminal, l'accès complet et l'association des appareils.
+- Choix de l'utilisateur : l'accès complet et la gestion des appareils se font aussi dans le navigateur. Seul le terminal reste dans l'application du poste.
+- L'enregistrement par code est l'unique confirmation d'un navigateur. Il est prolongé d'un mois à chaque visite. Un appareil perdu se retire depuis un autre écran.
+- L'accès complet appartient au poste. Un agent lancé depuis le web reçoit les mêmes droits que depuis le Mac, sur la machine où il travaille.
 - Un test compare la liste de la fenêtre à celle du navigateur. Une nouvelle commande absente du navigateur le fait échouer.
