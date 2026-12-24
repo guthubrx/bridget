@@ -8,6 +8,11 @@ if git grep -nIiE '[a-z0-9._%+-]+@(gmail|googlemail|runbox|outlook|hotmail|iclou
   printf '%s\n' 'Adresse mail réelle dans les fichiers suivis : la remplacer par une adresse example.com.' >&2
   exit 1
 fi
+# Une signature de commit est publique, comme un fichier.
+if git log HEAD --format='%ae%n%ce' | sort -u | grep -viE '@users\.noreply\.github\.com$|^noreply@github\.com$'; then
+  printf '%s\n' 'Adresse mail réelle dans une signature : utiliser son adresse masquée GitHub (git config user.email).' >&2
+  exit 1
+fi
 # Décision de François du 24 décembre 2026 : l'analyse de l'historique sature un poste de travail.
 if [[ "$(uname -s)" == Darwin ]]; then
   printf '%s\n' "Adresses vérifiées. L'analyse Gitleaks ne se lance pas sur un Mac : utiliser une machine Linux ou la CI." >&2
