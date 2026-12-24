@@ -80,12 +80,16 @@ export class Actions {
   update(key,phase,details={}){
     const job=this.store.progress(key,phase,details)
     this.emit({type:'job',key,thread:job.thread,phase:job.phase})
-    if(closed.has(job.phase)&&job.kind!=='delegate')setImmediate(()=>this.release(job.thread))
+    if(closed.has(job.phase)&&job.kind!=='delegate'&&job.kind!=='message')setImmediate(()=>this.release(job.thread))
     return job
   }
   async send(q,wait=true){
     const {store}=this
-    const f=store.getThread(q.thread)
+    // Un message mis en attente garde les réglages de l'agent. Les choix en
+    // préparation dans la saisie restent réservés au message suivant.
+    const held=q.held||null
+    const read=()=>{const row=store.getThread(q.thread);return held?{...row,options:{},handoff:null}:row}
+    const f=read()
     const {agent,project,options,prefs}=runtime(store,f)
     const delegating=q.delegate===true
     const opts=delegating?{...prefs.runtime,...project.settings.runtime,...q.options}:options
@@ -94,7 +98,6 @@ export class Actions {
     const text=clean(q.text)
     const key=q.key
     requireThat(uuid(key)&&q.target===f.target && !store.job(key),'Vérifiez la conversation et son destinataire.')
-    const held=q.held||null
     const files=held?held.files:delegating?[]:f.draft.files
     const refs=held?held.refs:delegating?[]:store.references(f.id,f.draft.refs)
     requireThat(text||files.length,'Écrivez un message ou ajoutez une pièce.')
@@ -172,7 +175,7 @@ export class Actions {
       if(this.bridge.session) await this.bridge.session(project)
       if(kind==='message'&&this.bridge.cursor)payload.cursor=await this.bridge.cursor(project,agent.address).catch(()=>null)
     }
-    const fresh=store.getThread(f.id)
+    const fresh=read()
     requireThat(f.handoff===fresh.handoff&&JSON.stringify(f.kairn)===JSON.stringify(fresh.kairn),'Le contexte a changé. Vérifiez le destinataire et la tâche liée avant d’envoyer.')
     const current=runtime(store,fresh)
     requireThat(JSON.stringify(current)===JSON.stringify({agent,project,prefs,options}),'Les réglages ont changé. Vérifiez le destinataire.')
@@ -196,33 +199,47 @@ export class Actions {
   }
   // Un seul message à la fois, dans l'ordre affiché. Une issue inconnue ou une
   // décision en attente retient la suite : aucun second agent ne démarre.
-  release(thread){
-    return this.releaseNext(thread).catch(error=>{if(this.store.db.isOpen)this.emit({type:'issue',message:error.message})})
+  release(thread,force=false){
+    return this.releaseNext(thread,force).catch(error=>{if(this.store.db.isOpen)this.emit({type:'issue',message:error.message})})
   }
-  async releaseNext(thread){
-    if(this.releasing.has(thread)||!this.store.db.isOpen||this.occupied(thread,true))return
-    const row=this.store.waiting.list(thread)[0]
-    if(!row||row.state!=='held'||row.note)return
+  async releaseNext(thread,force){
+    const {store}=this
+    if(this.releasing.has(thread)||!store.db.isOpen||this.occupied(thread,true))return
+    const rows=store.waiting.list(thread),row=rows[0]
+    // Une remise incertaine retient toute la suite, quel que soit son rang.
+    if(!row||rows.some(w=>w.state!=='held')||row.note&&!force)return
+    const f=store.getThread(thread)
+    if(f.archived)return
+    const last=store.one("SELECT phase FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
+    if(!force&&last&&last.phase!=='finished'){
+      store.waiting.mark(row.id,'held','Le travail précédent s’est arrêté avant la fin. Choisissez « Envoyer maintenant » pour poursuivre.')
+      this.emit({type:'text',thread})
+      return
+    }
+    if(row.target!==f.target){
+      store.waiting.mark(row.id,'held','Le destinataire a changé. Choisissez « Envoyer maintenant » pour confirmer.')
+      this.emit({type:'text',thread})
+      return
+    }
     this.releasing.add(thread)
     try{
-      const f=this.store.getThread(thread)
-      requireThat(row.target===f.target,'Le destinataire a changé. Choisissez « Envoyer » pour confirmer.')
-      this.store.waiting.mark(row.id,'sending')
+      store.waiting.mark(row.id,'sending')
       await this.send({key:row.id,thread,target:f.target,text:row.text,held:row},false)
     }catch(error){
       // Une demande enregistrée a son propre reçu. Sinon le texte reste ici.
-      if(this.store.db.isOpen&&!this.store.job(row.id)){
-        this.store.waiting.mark(row.id,'held',error.message)
+      if(store.db.isOpen&&!store.job(row.id)){
+        store.waiting.mark(row.id,'held',error.message)
         this.emit({type:'issue',message:'Le message en attente n’est pas parti. '+error.message})
       }
     }finally{
       this.releasing.delete(thread)
-      if(this.store.db.isOpen)this.emit({type:'text',thread})
+      if(store.db.isOpen)this.emit({type:'text',thread})
     }
   }
   async held({id,operation,text,before}){
     const {waiting}=this.store,row=waiting.one(id),thread=row.thread
     let result=null
+    try{
     if(operation==='edit')result=waiting.edit(id,text)
     else if(operation==='move')waiting.move(id,before||null)
     else if(operation==='remove')waiting.remove(id)
@@ -230,23 +247,27 @@ export class Actions {
     else if(operation==='now')try{result=await this.pushHeld(row)}finally{this.release(thread)}
     else throw Error('Action inconnue pour ce message.')
     if(operation!=='now')this.release(thread)
-    this.emit({type:'text',thread})
     return result
+    }finally{if(this.store.db.isOpen)this.emit({type:'text',thread})}
   }
   async pushHeld(row){
     const {store}=this,f=store.getThread(row.thread)
     store.waiting.editable(row)
+    requireThat(!f.archived,'Rouvrez cet échange avant d’envoyer.')
+    requireThat(store.waiting.list(f.id).every(w=>w.state==='held'),'Un autre message est en cours de remise ou à vérifier. Traitez-le d’abord.')
     if(!this.occupied(f.id)){
-      store.waiting.mark(row.id,'held')
+      requireThat(!this.occupied(f.id,true),'L’issue de la demande précédente est inconnue. Vérifiez son reçu avant d’envoyer la suite.')
+      // Un clic explicite confirme aussi le destinataire actuel du fil.
+      store.run("UPDATE waiting SET target=?,note='' WHERE id=?",f.target,row.id)
       const first=store.waiting.list(f.id)[0]
       if(first.id!==row.id)store.waiting.move(row.id,first.id)
-      await this.release(f.id)
+      await this.release(f.id,true)
       const left=store.waiting.list(f.id).find(w=>w.id===row.id)
       requireThat(!left,left?.note||'Ce message attend encore. Vérifiez la demande précédente.')
       return {sent:true}
     }
     const active=store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)
-    requireThat(active&&uuid(active.child),'L’agent ne peut pas encore recevoir ce message. Il partira à la fin du travail en cours.')
+    requireThat(active&&uuid(active.child)&&active.payload.target===row.target,'L’agent ne peut pas encore recevoir ce message. Il partira à la fin du travail en cours.')
     requireThat(!row.files.length,'Un message avec une pièce jointe part à la fin du travail en cours.')
     const p=store.must('projects',f.project)
     const args={to:active.child,id:row.id,issued_at:now(),body:compose(row.text,{},'',[],referenceText(store,row.refs)),intent:'steer',reply:false}

@@ -9,7 +9,7 @@ export let current=null
 export const remote=()=>browser||!!current&&!current.local
 const key='bridget.poste'
 const generations=new Map(),threads=new Map(),jobs=new Map(),messages=new Map()
-const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','attachIncoming','intervene','decision','fork'])
+const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','attachIncoming','intervene','decision','fork','held'])
 function remember(name,data){
   if(name==='tree')for(const a of data.agents)generations.set(a.id,a.generation||0)
   if(name==='thread'||name==='newThread'){

@@ -791,11 +791,14 @@ export class Store {
       requireThat(!consume || (version===f.version && f.target===payload.target),'La saisie ou le destinataire a changé. Vérifiez le message.')
       requireThat(!(consume||held) || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
       if(f.forkedFrom&&kind!=='delegate')nameBranch(this,thread,text)
+      // Deux fenêtres peuvent écrire au même instant. Sans changement explicite
+      // de contexte, un seul travail à la fois pour le même agent.
+      if((consume&&f.handoff==null||held)&&['local','mission'].includes(kind))requireThat(!this.one(`SELECT 1 FROM jobs WHERE thread=? AND kind IN ('local','mission')
+        AND phase IN ('prepared','emitted','accepted','working','decision','paused') LIMIT 1`,thread),'Un autre envoi vient de commencer dans cette conversation. Votre texte est conservé.')
       const t=Date.now()
       this.run('INSERT INTO jobs(key,thread,project,kind,phase,payload,started) VALUES(?,?,?,?,?,?,?)',key,thread,f.project,kind,'prepared',json(payload),t)
       this.message(thread,'user',text,{job:key,files,time:t,meta:{target:payload.target,...(refs.length?{refs}:{})}})
       if(held)requireThat(this.run("DELETE FROM waiting WHERE id=? AND state='sending'",held).changes===1,'Ce message n’est plus en attente.')
-      if(held)this.run("UPDATE threads SET handoff='null',options='{}' WHERE id=?",thread)
       if(consume) {
         this.draft(thread,version,empty())
         this.run("UPDATE threads SET handoff='null',options='{}' WHERE id=?",thread)

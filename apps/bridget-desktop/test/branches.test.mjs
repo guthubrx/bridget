@@ -8,6 +8,8 @@ import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
 import { branchContext } from '../main/branches.mjs'
 import { passageStart } from '../main/local.mjs'
+import { isImage } from '../main/archive.mjs'
+import { readFileSync,readdirSync } from 'node:fs'
 
 const head='a'.repeat(40)
 const tick=()=>new Promise(r=>setTimeout(r,60))
@@ -219,4 +221,86 @@ test('un refus reçu juste après la fin du travail ne bloque pas le message',as
   await assert.rejects(e.actions.held({id:waiting,operation:'now'}))
   await until(()=>s.waiting.list(f.id).length===0)
   assert.equal(e.calls.filter(c=>c[0]==='bridget_task_continue').length,1)
+})
+
+test('la fenêtre Mac expose chaque commande appelée par l’interface',()=>{
+  const read=p=>readFileSync(new URL(p,import.meta.url),'utf8')
+  const exposed=new Set(read('../preload.cjs').match(/const methods = \[([\s\S]*?)\]/)[1].match(/[a-zA-Z]+/g).concat('listen'))
+  const used=new Set(readdirSync(new URL('../renderer/',import.meta.url)).filter(f=>f.endsWith('.mjs')&&f!=='client.mjs')
+    .flatMap(f=>[...read('../renderer/'+f).matchAll(/\bapi\.([a-zA-Z]+)/g)].map(m=>m[1])))
+  assert.deepEqual([...used].filter(name=>!exposed.has(name)),[])
+})
+
+test('un travail interrompu met la file en pause au lieu de la vider',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  const {waiting}=await e.send(f,'Suite')
+  await e.send(f,'Fin')
+  e.state.status='cancelled'
+  await e.actions.inspect(first.key)
+  await until(()=>s.waiting.one(waiting).note)
+  assert.equal(e.calls.filter(c=>/delegate|continue/.test(c[0])).length,1)
+  e.state.status='running'
+  await e.actions.held({id:waiting,operation:'now'})
+  assert.deepEqual(s.waiting.list(f.id).map(w=>w.text),['Fin'])
+})
+
+test('une remise incertaine en milieu de file retient toute la suite',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  const {waiting:a}=await e.send(f,'A'),{waiting:b}=await e.send(f,'B')
+  s.waiting.mark(b,'unknown','À vérifier')
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  await tick()
+  assert.equal(s.waiting.list(f.id).length,2)
+  await assert.rejects(e.actions.held({id:a,operation:'now'}),/à vérifier/)
+})
+
+test('un message en attente laisse intacts les réglages préparés pour le suivant',async t=>{
+  const {s,a,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  await e.send(f,'Suite')
+  s.changeTarget(f.id,a.id,{effort:'low'},'Contexte du prochain')
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  await until(()=>s.waiting.list(f.id).length===0)
+  assert.equal(s.getThread(f.id).handoff,'Contexte du prochain')
+  assert.doesNotMatch(e.calls.at(-1)[1].task,/Contexte du prochain/)
+})
+
+test('un fil archivé garde sa file et la reprend à la réouverture',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  const {waiting}=await e.send(f,'Suite')
+  s.editThread(f.id,{archived:true})
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  await tick()
+  assert.equal(s.waiting.one(waiting).note,'')
+  s.editThread(f.id,{archived:false})
+  await e.actions.release(f.id)
+  assert.equal(s.waiting.list(f.id).length,0)
+})
+
+test('deux envois au même instant ne lancent qu’un travail',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const q=text=>({key:randomUUID(),thread:f.id,target:f.target,text,version:0})
+  const done=await Promise.allSettled([e.actions.send(q('Un')),e.actions.send(q('Deux'))])
+  assert.equal(done.filter(r=>r.status==='fulfilled').length,1)
+  assert.equal(e.calls.filter(c=>c[0]==='bridget_auto_delegate').length,1)
+})
+
+test('les références copiées visent les messages de la branche',t=>{
+  const {s,f,say}=setup(t)
+  const a=say('assistant','Première',10)
+  say('user','Sur ce point',20,{refs:[{message:a,quote:'',role:'assistant',name:'Pilote',time:10,excerpt:'Première'}]})
+  const end=say('assistant','Seconde',30)
+  const copy=s.thread(s.fork({thread:f.id,message:end}).id).messages
+  assert.equal(copy[1].meta.refs[0].message,copy[0].id)
+})
+
+test('seul un vrai contenu d’image est copié',()=>{
+  assert.ok(isImage(Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),Buffer.alloc(8)])))
+  assert.equal(isImage(Buffer.from('Notes personnelles renommées en .png')),false)
 })

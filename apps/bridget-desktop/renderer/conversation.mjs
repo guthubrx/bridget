@@ -206,7 +206,7 @@ function playerControls(m){
   const fullBtn=briefActive?button('listenFull','BookOpen','Tout lire','Lire toute la réponse à voix haute, sans résumé.','small',m.id):''
   return button('listen','Play','Écouter',tip,'audioBtn small',m.id)+fullBtn
 }
-function assistant(m,j){
+function assistant(m,j,receipt=j){
   const a=agent(m.meta.target)||{name:s.agents.find(a=>a.address===m.meta.sender)?.name||'Correspondant Bridget'}
   const name=botName(j)||a.name
   const otherSpeaker=j?.kind==='delegate'||Boolean(m.meta.target&&s.f?.agent&&m.meta.target!==s.f.agent)
@@ -221,7 +221,7 @@ function assistant(m,j){
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&!remote()&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
-    (j?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',j.key):'')+
+    (receipt?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
     '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     messageGestures(m)+
     '<time class="msgTime" data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time>'+
@@ -251,27 +251,44 @@ function active(j){
 // enveloppe de transport. Rattacher ce retour à la bulle d'origine.
 const envelope=/^💬 Message Bridget de [^\n]*\(id ([^\s)]+)\)/u
 const relayed=/^↪ Réponse à [^\n]*?\(relayée par Bridget\)\s*:\s*/u
+const flat=t=>String(t||'').replace(relayed,'').replace(/\s+/g,' ').trim()
 function echoes(f){
-  const byKey=new Map(),byTurn=new Map(),answered=new Set()
+  const byKey=new Map(),byTurn=new Map(),answers=new Map(),hidden=new Set()
   for(const m of f.messages)if(m.role==='integration'){
-    const key=envelope.exec(m.body)?.[1]
-    if(key&&f.jobs.some(j=>j.key===key&&j.kind==='message')){byKey.set(key,m);if(m.meta?.turn)byTurn.set(m.meta.turn,key)}
+    const key=envelope.exec(m.body)?.[1],turn=m.meta?.turn
+    if(!key||!f.jobs.some(j=>j.key===key&&j.kind==='message'))continue
+    byKey.set(key,m)
+    // Plusieurs messages dans un même tour : garder toutes les réponses.
+    if(turn)byTurn.set(turn,byTurn.has(turn)?null:key)
   }
-  for(const m of f.messages)if(m.role==='assistant'&&byTurn.has(m.meta?.turn))answered.add(m.meta.turn)
-  return {byKey,byTurn,answered}
+  // Ne masquer le double que si les deux textes disent bien la même chose.
+  for(const m of f.messages){
+    const key=m.role==='assistant'&&byTurn.get(m.meta?.turn)
+    if(!key||m.meta.partial||!m.body.trim())continue
+    const j=f.jobs.find(v=>v.key===key),relay=f.messages.find(v=>v.id===j.result)
+    if(relay&&relay.id!==m.id&&flat(relay.body).slice(0,400)===flat(m.body).slice(0,400)){
+      answers.set(m.id,j)
+      hidden.add(relay.id)
+    }
+  }
+  return {byKey,byTurn,answers,hidden}
 }
-let echo={byKey:new Map(),byTurn:new Map(),answered:new Set()}
+let echo={byKey:new Map(),byTurn:new Map(),answers:new Map(),hidden:new Set()}
 function sentState(j){
-  if(echo.byKey.has(j.key))return ''
   const text={emitted:'Envoi…',prepared:'Envoi…',accepted:'Envoyé',delivered:'Remis à l’agent'}[j.phase]
-  return text?'<div class="sentState" data-tip="La réponse s’affichera ici.">'+icon(j.phase==='delivered'?'CheckCheck':'Check',13)+'<span>'+text+'</span></div>':active(j)
+  if(!text)return active(j)
+  return echo.byKey.has(j.key)?'':'<div class="sentState" data-tip="La réponse s’affichera ici.">'+icon(j.phase==='delivered'?'CheckCheck':'Check',13)+'<span>'+text+'</span></div>'
 }
 function display(m){
   const j=job(m.job)
-  if(m.role==='integration'&&echo.byKey.get(echo.byTurn.get(m.meta?.turn))===m)return priorActivity(m,openStates)
-  // La réponse synchronisée porte aussi le récit : ne pas montrer son double.
-  if(m.role==='assistant'&&j?.kind==='message'&&echo.answered.has(echo.byKey.get(j.key)?.meta?.turn))return ''
-  if(m.role==='assistant'&&echo.byTurn.has(m.meta?.turn))return assistant({...m,body:m.body.replace(relayed,'')},j)
+  if(m.role==='integration'&&echo.byKey.get(envelope.exec(m.body)?.[1])===m)return priorActivity(m,openStates)
+  // La réponse synchronisée porte aussi le récit. Le reçu et l'ancre du double
+  // masqué restent joignables depuis elle.
+  if(echo.hidden.has(m.id))return ''
+  if(m.role==='assistant'&&relayed.test(m.body)){
+    const own=echo.answers.get(m.id)
+    return (own?'<span data-message="'+own.result+'"></span>':'')+assistant({...m,body:m.body.replace(relayed,'')},j,own)
+  }
   if(m.role==='assistant')return assistant(m,j)
   if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
   return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
@@ -678,7 +695,7 @@ function selectionControls(m){
 function textOf(id){
   const m=message(id)
   if(!m)throw Error('Message absent de la page actuelle.')
-  return activeVersion(m)?m.summary:m.body
+  return activeVersion(m)?m.summary:m.body.replace(relayed,'')
 }
 export async function speakMessage(id,{full=false,auto=false,from=null,selection=''}={}){
   const m=message(id)

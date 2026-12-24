@@ -45,6 +45,7 @@ export class Waiting {
   }
   remove(id){
     const row=this.one(id)
+    writable(this.store,this.store.getThread(row.thread).agent)
     requireThat(row.state!=='sending','Ce message est en cours de transmission.')
     this.store.run('DELETE FROM waiting WHERE id=?',id)
     return row

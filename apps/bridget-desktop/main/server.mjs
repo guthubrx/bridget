@@ -21,11 +21,11 @@ import { connectPeers, stationId } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 
 const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','draft','changeTarget','back',
-  'send','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm'])
+  'send','fork','held','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm'])
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
 // le statut et les notifications restent disponibles, sans différer un envoi.
-const readsJournal=new Set(['tree','thread','list','findMessages','steps','stepDetail','piece','receipt','inbox','questions','subagents'])
+const readsJournal=new Set(['tree','thread','list','findMessages','steps','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
 
 export async function listen(server,...args){
   server.listen(...args)

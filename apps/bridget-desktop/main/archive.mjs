@@ -3,7 +3,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
-import { readdir, lstat } from 'node:fs/promises'
+import { readdir, lstat, realpath } from 'node:fs/promises'
 import { join, dirname, basename, isAbsolute, normalize } from 'node:path'
 import { homedir } from 'node:os'
 import { setImmediate as giveTime } from 'node:timers/promises'
@@ -32,6 +32,8 @@ const detailFields={
 }
 const viewable=/\.(?:png|jpe?g|webp|gif)$/i
 const viewLimit=8*1024*1024
+export const isImage=b=>b.length>12&&(b.readUInt32BE(0)===0x89504e47||b.readUIntBE(0,3)===0xffd8ff||
+  b.toString('latin1',0,4)==='GIF8'||b.toString('latin1',0,4)==='RIFF'&&b.toString('latin1',8,12)==='WEBP')
 const forbidden=/^(?:thoughts?|thinking|reasoning|private[_-]?reasoning|encrypted[_-]?content|access[_-]?token|authorization|cookie|password|secret|api[_-]?key)$/i
 function printable(v){
   if(typeof v==='string')return v
@@ -368,10 +370,13 @@ export class Archive {
   // réécrit ou supprimé ensuite. Deux images identiques partagent leur copie.
   async viewed(project,path){
     if(typeof path!=='string'||!isAbsolute(path)||!viewable.test(path))return null
-    const info=await lstat(path).catch(()=>null)
+    const real=await realpath(path).catch(()=>null)
+    if(!real||!viewable.test(real))return null
+    const info=await lstat(real).catch(()=>null)
     if(!info?.isFile()||info.size>viewLimit)return null
-    const data=await bounded(path,viewLimit).catch(()=>null)
-    if(!data)return null
+    const data=await bounded(real,viewLimit).catch(()=>null)
+    // Un nom en .png ne suffit pas : seul un vrai contenu d'image est copié.
+    if(!data||!isImage(data))return null
     const key='image:'+createHash('sha256').update(data).digest('hex')
     const found=this.s.one('SELECT file AS id FROM file_sources WHERE project=? AND source=?',project.id,key)
     return found||this.workspace.saveBytes(project,name(basename(path),'Image'),data,key).catch(()=>null)

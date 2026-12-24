@@ -78,7 +78,7 @@ export function heldList(f){
   const rows=f?.waiting||[]
   if(!rows.length)return ''
   return '<section class="heldBox" aria-label="Messages en attente"><div class="heldHead">'+icon('Clock3',13)+'<span>En attente'+(rows.length>1?' · '+rows.length:'')+'</span>'+
-    '<small>'+(rows.some(r=>r.state==='unknown'||r.note)?'À vérifier':'Lu à la prochaine pause de l’agent')+'</small></div>'+
+    '<small>'+(rows.some(r=>r.state==='unknown')?'À vérifier':rows[0].note?'En pause':'Lu à la prochaine pause de l’agent')+'</small></div>'+
     rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+'<p>'+esc(r.text||r.files.map(x=>x.name).join(', '))+'</p>'+heldNote(r)+'</div>'+
       '<div class="heldActions">'+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
@@ -87,8 +87,7 @@ export function heldList(f){
       button('heldRemove','X','','Retirer ce message. Son texte revient dans la saisie si elle est vide.','small',r.id)+'</div></div>').join('')+'</section>'
 }
 async function held(id,operation,more={}){
-  const result=await api.held({id,operation,...more})
-  await go('reload')
+  const result=await api.held({id,operation,generation:s.f?.generation,...more}).finally(()=>go('reload'))
   return result
 }
 function editHeld(id){
@@ -115,14 +114,14 @@ function asideBody(f){
   const start=f.messages.findIndex(m=>m.id===f.forkedFrom?.last)
   const own=f.messages.slice(start+1)
   const active=working(f),problem=f.jobs.findLast(j=>['failed','refused','unknown'].includes(j.phase))
-  const refs=f.draft.refs||[]
+  const refs=f.draft.refs||[],later=(f.waiting||[]).map(r=>'<div class="mine isWaiting"><div class="mineText">'+userProse(r.text,r.files)+'</div><small>'+esc(r.note||'En attente')+'</small></div>').join('')
   return '<div class="asideFeed">'+(own.length?'':'<div class="asideIntro">'+(refs.some(r=>r.quote)?refChips(refs.filter(r=>r.quote)):'')+
       note('Posez votre question. L’agent connaît la conversation et peut lire les fichiers, sans les modifier.')+'</div>')+
     own.map(m=>m.role==='user'?'<div class="mine">'+refChips(m.meta?.refs?.filter(r=>r.quote))+'<div class="mineText">'+userProse(m.body,m.files)+'</div></div>':
       m.role==='assistant'?'<div class="answer"><div class="responseText gk-prose" data-gk-prose="true">'+prose(m.body)+'</div></div>':'').join('')+
     (active?'<div class="asideWork" role="status">'+(active.phase==='decision'?icon('MessageCircleQuestion',14)+'Une décision est attendue. ':'<i class="spinning">'+icon('LoaderCircle',14)+'</i>L’agent prépare sa réponse. ')+
       (active.phase==='decision'?button('open','ArrowRight','Ouvrir','Ouvrir cette question comme une conversation.','small outlined',f.id):'')+'</div>':
-    problem&&f.jobs.at(-1)===problem?'<div class="problem" role="alert">'+icon('CircleAlert')+'<span>'+esc(problem.details.reason||'La question n’a pas abouti.')+'</span></div>':'')+
+    problem&&f.jobs.at(-1)===problem?'<div class="problem" role="alert">'+icon('CircleAlert')+'<span>'+esc(problem.details.reason||'La question n’a pas abouti.')+'</span></div>':'')+later+
     '</div>'
 }
 async function paintAside({t,host}){
@@ -218,7 +217,7 @@ export function startBranches(){
       try{
         const r=await held(id,'now')
         toast(r?.later?'L’agent le lira à sa prochaine pause.':r?.sent?'Message transmis à l’agent.':'Remise à vérifier. Rien n’est renvoyé.',r?.sent===false)
-      }catch(error){await go('reload');throw error}
+      }finally{if(el?.isConnected)el.disabled=false}
     },
     heldFirst:id=>held(id,'move',{before:s.f.waiting[0].id}),
     heldEdit:editHeld,

@@ -70,6 +70,15 @@ export function fork(store,{thread,message,side=false,quote}) {
       SELECT ?,role,body,time,files,summary,json_set(json_remove(meta,'$.turn','$.steps','$.status','$.sourceId','$.origin'),'$.copied',1) FROM messages
       WHERE thread=? AND (time,id)<=(?,?) AND role IN ('user','assistant') ORDER BY time,id`,next.id,thread,anchor.time,anchor.id)
     const last=store.one('SELECT id FROM messages WHERE thread=? ORDER BY time DESC,id DESC LIMIT 1',next.id)
+    // Les références copiées doivent viser les messages de la branche.
+    const cited=store.all("SELECT id,meta FROM messages WHERE thread=? AND json_extract(meta,'$.refs') IS NOT NULL",next.id)
+    if(cited.length){
+      const before=store.all("SELECT id FROM messages WHERE thread=? AND (time,id)<=(?,?) AND role IN ('user','assistant') ORDER BY time,id",thread,anchor.time,anchor.id)
+      const after=store.all('SELECT id FROM messages WHERE thread=? ORDER BY time,id',next.id)
+      const map=new Map(before.map((m,i)=>[m.id,after[i]?.id]))
+      for(const m of cited)store.run('UPDATE messages SET meta=? WHERE id=?',
+        json({...m.meta,refs:m.meta.refs.map(r=>({...r,message:map.get(r.message)})).filter(r=>r.message)}),m.id)
+    }
     store.run('UPDATE threads SET forkedFrom=?,manual=1 WHERE id=?',
       json({thread,message:anchor.id,title:from.title,name:owner.name,time:anchor.time,last:last.id,side:Boolean(side)}),next.id)
     if(side)store.draft(next.id,next.version,{text:'',files:[],refs:references(store,next.id,[{message:last.id,quote}])})

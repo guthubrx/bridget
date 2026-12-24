@@ -53,7 +53,11 @@ export function guardCommand(store,{name,params:q},execute){
   if(name==='agent')agent=q.data?.id
   else if(name==='newThread')agent=q.agent
   else if(name==='send'||name==='fork'||name==='attachIncoming'||threadCommands.has(name))agent=store.getThread(q.thread||q.id).agent
-  else if(name==='intervene'||name==='decision'&&q.key){
+  else if(name==='held'){
+    const row=store.waiting.one(q.id)
+    agent=store.getThread(row.thread).agent
+    writable(store,row.target)
+  }else if(name==='intervene'||name==='decision'&&q.key){
     const job=store.job(q.key)
     if(job)agent=store.getThread(job.thread).agent
   }else if(name==='transform'){

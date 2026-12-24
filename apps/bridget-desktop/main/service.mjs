@@ -209,7 +209,9 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     editThread:({id,patch})=>{
       const {title,archived,favorite}=patch
-      return s.editThread(id,{title,archived,favorite})
+      const saved=s.editThread(id,{title,archived,favorite})
+      if(archived===false)actions.release(id)
+      return saved
     },
     draft:({id,version,text,files=[],refs=[]})=>{
       const p=project(s.getThread(id).project)
