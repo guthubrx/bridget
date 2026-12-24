@@ -792,8 +792,8 @@ pub(crate) fn project_remote_permissions(
 }
 
 /// Lecture seule : un dossier du parent qui contient la source copiée (projet entier,
-/// copie d'un seul dossier de travail) se réduit à cette source. L'enfant reçoit donc
-/// toujours moins que son parent ; un dossier sans rapport reste refusé plus bas.
+/// copie d'un seul dossier de travail) se réduit à cette source. Aucun dossier n'est
+/// ajouté à ceux du parent ; un dossier sans rapport reste refusé plus bas.
 fn narrow_to_copied_source(
     parent: &ProviderPermissions,
     source_root: &Path,
@@ -858,9 +858,12 @@ pub(crate) fn project_remote_permissions_in_operation(
     if commit_view && posture != Some(SpawnPosture::Discovery) {
         return Err("permission_not_inherited".into());
     }
+    // Le parent réduit sert à choisir la source et à traduire vers une autre machine.
+    // Sur place, ses dossiers d'origine existent déjà : ils restent tels quels.
+    let origin = parent;
     let narrowed = (!commit_view && posture == Some(SpawnPosture::Discovery))
         .then(|| narrow_to_copied_source(parent, &mapping.source_root));
-    let parent = narrowed.as_ref().unwrap_or(parent);
+    let parent = narrowed.as_ref().unwrap_or(origin);
     let working_alias = commit_view.then(|| Path::new(&parent.cwd));
     let project_path = |origin: &str| {
         mapped_existing_permission_directory171(
@@ -898,7 +901,7 @@ pub(crate) fn project_remote_permissions_in_operation(
     {
         return Err("permission_mapping_unavailable".into());
     }
-    let mut translated = parent.clone();
+    let mut translated = if same_host { origin } else { parent }.clone();
     translated.cwd = cwd.to_string_lossy().into_owned();
     // Explicit tool restrictions remain portable constraints. Personal launch
     // settings, plugins and source paths are not copied to another machine.
@@ -964,7 +967,7 @@ pub(crate) fn project_remote_permissions_in_operation(
         source,
         protected,
         Some(mapping),
-        Some(parent),
+        Some(origin),
     )?;
     Ok((policy, effective))
 }
