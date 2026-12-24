@@ -18,7 +18,7 @@ jobs:
             echo "ERROR: unaudited SAFETY placeholder found in crates/" >&2
             exit 1
           fi
-      - run: cargo clippy --workspace --all-targets --locked --features bridget-daemon/test-support -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --features bridget-daemon/test-support,bridget-daemon/desktop-link -- -D warnings
   format:
     runs-on: ubuntu-latest
     steps:
@@ -40,7 +40,7 @@ jobs:
           export TMPDIR="$(mktemp -d /tmp/b.XXXX)"
           cargo test -p bridget-core --locked
           cargo test -p bridget-transport --lib --locked
-          cargo test -p bridget-daemon --lib --locked --features bridget-daemon/test-support -- spec306 mobile::store::tests mobile::http::tests sentinel::tests
+          cargo test -p bridget-daemon --lib --locked --features bridget-daemon/test-support,bridget-daemon/desktop-link -- spec306 mobile::store::tests mobile::http::tests sentinel::tests desktop_link
       - name: Reprises, annulations, contrôle du travail et quotas
         if: ${{ !cancelled() }}
         run: make test-fiabilite
