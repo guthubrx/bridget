@@ -208,12 +208,14 @@ function playerControls(m){
 function assistant(m,j){
   const a=agent(m.meta.target)||{name:s.agents.find(a=>a.address===m.meta.sender)?.name||'Correspondant Bridget'}
   const name=botName(j)||a.name
+  const otherSpeaker=j?.kind==='delegate'||Boolean(m.meta.target&&s.f?.agent&&m.meta.target!==s.f.agent)
+  const header=otherSpeaker?'<div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b></div>':''
   const brief=activeVersion(m)
   const canWrite=!!(s.prefs.writer||j?.kind==='local')
   const text=brief?m.summary:m.body
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
-  return '<article data-message="'+m.id+'"><div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b><time data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time></div>'+
+  return '<article data-message="'+m.id+'">'+header+
     '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
@@ -221,6 +223,7 @@ function assistant(m,j){
     (j?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',j.key):'')+
     '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     (s.f.archived?'':button('quote','CornerDownLeft','','Ajouter cette version au brouillon sans l’envoyer.','small',m.id))+
+    '<time class="msgTime" data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time>'+
     '</div>'+(fallbackNotice?'<div class="audioFallback" role="status">'+icon('Info',14)+'<span>'+esc(fallbackNotice)+'</span></div>':'')+
     '</div></article>'
 }
