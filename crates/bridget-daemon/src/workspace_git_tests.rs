@@ -1749,6 +1749,7 @@ fn un_depot_sans_adresse_distante_est_reconnu_par_son_chemin() {
         Path::new(&format!("{path}/")),
         &path
     ));
+    assert!(identity_matches(&origin(1, ""), &root, &format!("{path}/")));
     // Un dossier qui n'est plus un dépôt lisible, une sortie coupée, une autre racine.
     assert!(!identity_matches(&origin(128, ""), &root, &path));
     let cut = GitOutput {
@@ -1762,6 +1763,13 @@ fn un_depot_sans_adresse_distante_est_reconnu_par_son_chemin() {
     fs::remove_dir(&root).unwrap();
     std::os::unix::fs::symlink(&other, &root).unwrap();
     assert!(!identity_matches(&origin(1, ""), &root, &path));
+    let below = root.join("projet");
+    fs::create_dir(other.join("projet")).unwrap();
+    assert!(!identity_matches(
+        &origin(1, ""),
+        &below,
+        below.to_str().unwrap()
+    ));
     // Avec une adresse, le contrôle d'origine est inchangé.
     assert!(identity_matches(&added, &other, url));
     assert!(!identity_matches(

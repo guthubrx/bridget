@@ -759,16 +759,18 @@ pub(crate) fn resolve_source_commit(
 }
 
 // L'identité d'un dépôt est son adresse distante. Un dépôt qui n'en a pas ne
-// quitte pas son poste : son propre chemin réel le désigne. Git rend 1 quand
-// l'adresse est absente ; tout autre échec ne prouve pas un dépôt lisible.
+// quitte pas son poste : son propre chemin le désigne, sans lien symbolique,
+// comme no_links dans prepare-project.py. Un chemin résolu par le système peut
+// changer l'écriture des accents sur macOS : ne pas le comparer. Git rend 1
+// quand l'adresse est absente ; tout autre échec ne prouve pas un dépôt lisible.
 pub(crate) fn identity_matches(origin: &GitOutput, root: &Path, expected: &str) -> bool {
     if origin.truncated || !matches!(origin.code, Some(0 | 1)) {
         return false;
     }
     origin.success() && origin.stdout.trim_end_matches(['\r', '\n']) == expected
-        || root
-            .canonicalize()
-            .is_ok_and(|real| real.to_str() == Some(expected))
+        || root.is_absolute()
+            && root == Path::new(expected)
+            && !root.ancestors().any(Path::is_symlink)
 }
 
 // Le miroir configuré est lu sans modifier le checkout pendant Probe.

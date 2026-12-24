@@ -475,7 +475,7 @@ def remote_inspect(request, registry_path):
                          "--get", "remote.origin.url", check=False)
             # Un dépôt sans adresse distante est reconnu par son propre chemin.
             # Un autre code que 0 ou 1 ne prouve pas un dépôt lisible.
-            require(origin.returncode in (0, 1) and mapping["expected_git_identity"] == str(root)
+            require(origin.returncode in (0, 1) and Path(mapping["expected_git_identity"]) == root
                     or origin.returncode == 0
                     and origin.stdout.decode().strip() == mapping["expected_git_identity"],
                     "project_preparation_destination_occupied")
