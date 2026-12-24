@@ -281,7 +281,10 @@ export class SpokenBriefService {
       env:this.env||environment(),timeout:BRIEF_TIMEOUT_MS,input:words.join('\n')+'\n'
     })
     if(res.data?.status==='ok'&&res.data.words&&typeof res.data.words==='object')return {ok:true,words:res.data.words}
-    return {ok:false,reason:String(res.data?.reason||'Les propositions automatiques ne sont pas disponibles sur ce poste.').slice(0,240)}
+    // Un Bridget plus ancien répond par son mode d'emploi : ce n'est pas une raison lisible.
+    const reason=String(res.data?.reason||'')
+    return {ok:false,reason:reason&&!/^usage\b/i.test(reason)?reason.slice(0,240):
+      'Les propositions automatiques attendent la mise à jour de Bridget sur ce poste. Vos mots et ceux fournis sont déjà appliqués.'}
   }
   async resolve(store,id,opts={}){
     const m=store.must('messages',id)

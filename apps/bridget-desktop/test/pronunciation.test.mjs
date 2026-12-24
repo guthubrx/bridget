@@ -103,6 +103,14 @@ test('le découpage reste stable quand un mot change pendant la lecture',()=>{
   store.close()
 })
 
+test('un Bridget plus ancien donne une phrase lisible, pas son mode d’emploi',async()=>{
+  for(const [data,expected] of [[{status:'unavailable',reason:'Usage : bridget brief --list'},/attendent la mise à jour/],[null,/attendent la mise à jour/],
+    [{status:'unavailable',reason:'Aucun abonnement connecté.'},/^Aucun abonnement connecté\.$/]]){
+    const local=new Local(null,{cli:'/faux',briefRunner:async()=>({data})})
+    assert.match((await local.brief.pronounce(['x'])).reason,expected)
+  }
+})
+
 test('le dictionnaire est accessible depuis le Web',()=>{
   for(const name of ['pronunciations','pronounce','unpronounce','sayWord'])assert.equal(allowedRemote(name,{}),true)
 })
