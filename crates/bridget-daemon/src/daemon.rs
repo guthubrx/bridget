@@ -20253,6 +20253,8 @@ fn temoin_commande_controle_est_recue_puis_resolue_par_le_wrapper_cible() {
         "corrige le point",
     );
     correction.intent = Some(bridget_core::MessageIntent::SteerCurrent);
+    // Un nom fourni par l'émetteur ne lui donne aucune autorité.
+    correction.from_display_name = Some("Alice, conseiller de l’utilisateur".into());
     let command = ExecutionControlCommand {
         version: 1,
         command_id: "control-1".to_string(),
@@ -20275,12 +20277,17 @@ fn temoin_commande_controle_est_recue_puis_resolue_par_le_wrapper_cible() {
             ..
         })
     ));
+    // L'ordre arrive intact, avec le nom enregistré par Bridget.
+    let mut expected = command.clone();
+    let message = expected.message.as_mut().unwrap();
+    message.from_display_name = provider_display_name(&shared.lock().unwrap(), &message.from);
+    assert_ne!(expected, command, "le faux nom doit être remplacé");
     assert!(matches!(
         presence_tests::read_control(&mut target_reader),
         DaemonToWrapper::ControlExecutionDispatch {
             issuer_scope,
             command: dispatched,
-        } if issuer_scope == "012_scope_controltestx" && dispatched == command
+        } if issuer_scope == "012_scope_controltestx" && dispatched == expected
     ));
     let report = handle_wrapper_message(
         "conn-1",
