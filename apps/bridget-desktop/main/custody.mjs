@@ -52,7 +52,7 @@ export function guardCommand(store,{name,params:q},execute){
   let agent
   if(name==='agent')agent=q.data?.id
   else if(name==='newThread')agent=q.agent
-  else if(name==='send'||name==='fork'||name==='attachIncoming'||threadCommands.has(name))agent=store.getThread(q.thread||q.id).agent
+  else if(name==='send'||name==='queueOffline'||name==='fork'||name==='attachIncoming'||threadCommands.has(name))agent=store.getThread(q.thread||q.id).agent
   else if(name==='held'){
     const row=store.waiting.one(q.id)
     agent=store.getThread(row.thread).agent
@@ -65,7 +65,7 @@ export function guardCommand(store,{name,params:q},execute){
     agent=store.getThread(message.thread).agent
   }
   if(name==='changeTarget')writable(store,q.target)
-  if(name==='send')writable(store,store.getThread(q.thread).target)
+  if(name==='send'||name==='queueOffline')writable(store,store.getThread(q.thread).target)
   if(!agent)return execute()
   const generation=q.generation??0
   writable(store,agent,generation)

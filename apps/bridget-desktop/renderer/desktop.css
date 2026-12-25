@@ -135,6 +135,7 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
 #appShell{grid-template-columns:var(--as-sb-w) 6px minmax(0,1fr)}
 #appShell.is-navrail{grid-template-columns:60px 6px minmax(0,1fr)}
 #appShell #mobileMenuBtn,#appShell #mobileNavBackdrop{display:none}
+#appShell #mobileComposerTools{display:none}
 #appShell #appSidebar{position:relative;inset:auto;width:auto;height:100%;transform:none;transition:none;z-index:5;overflow:hidden}
 #appShell #sidebarResizer{display:block}
 #appShell.is-navrail .as-brand-row{padding-top:2px;margin-top:31px}
@@ -169,6 +170,9 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
  .browser #appShell #appSidebar{position:fixed;inset:0 auto 0 0;width:min(84vw,315px);height:100dvh;z-index:101;transform:translateX(-104%);visibility:hidden}
  .browser #appShell #appSidebar.is-mobile-open{transform:none;visibility:visible}
  .browser #appShell #mobileMenuBtn{display:inline-flex;min-width:34px;min-height:36px}
+ .browser #appShell #mobileComposerTools{display:inline-flex}
+ .browser #desktop .footbar :is(.routebox,.voicePick,.voiceLbl,#delegate,#draftLamp){display:none}
+ .browser #desktop .footbar #send{margin-left:auto}
  .browser #appShell #mobileNavBackdrop.is-open{display:block;position:fixed;inset:0;z-index:100}
  .browser #appShell #sidebarResizer{display:none}
  .browser #appShell .as-topbar{min-height:48px;padding-inline:5px;gap:3px}
@@ -183,7 +187,7 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
  .browser .transcript,.browser .foot{width:calc(100% - 24px)}
  .browser .person,.browser .fold,.browser .bt.fill{min-height:36px}
  .browser #desktop .footbar .routebox{max-width:calc(100% - 126px)}
- .browser #desktop .footbar .bt.ico,.browser #desktop #delegate{width:36px;height:36px}
+ .browser #desktop .footbar :is([data-act=attach],.voiceToggle,#send){min-width:44px;min-height:36px}
  .browser .desktopModal .modalBody{padding-inline:15px}
  .browser .desktopModal>header{padding:14px}
  .browser .menu.picker .modelList{max-height:38dvh}
@@ -199,7 +203,8 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
 
 .offlineStatus{display:flex;align-items:center;gap:6px;min-height:32px;color:var(--text);font-size:13px}
 .offline .composer{box-shadow:none}
-.offline :is([data-act=send],[data-act=archive],[data-act=new],[data-act=guide],[data-act=cancelWork],[data-act=inspect],[data-act=quote],[data-act=receipt]){pointer-events:none;opacity:.5}
+.offline #send:not(:disabled){background:var(--surface-raised,var(--surface));color:var(--text);border:var(--line)}
+.offline :is([data-act=archive],[data-act=new],[data-act=guide],[data-act=cancelWork],[data-act=inspect],[data-act=quote],[data-act=receipt]){pointer-events:none;opacity:.5}
 
 .destinationPath{overflow-wrap:anywhere;white-space:pre-wrap;color:var(--muted);font-size:13px;line-height:1.55}
 #location>.destinationPath{margin-top:-10px}

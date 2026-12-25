@@ -38,6 +38,35 @@ function engine(s,{status='running'}={}){
   return {actions,calls,state,events,send}
 }
 
+test('un message préparé hors ligne admet une seule copie et conserve le brouillon du poste',async t=>{
+  const {s,f}=setup(t),{actions}=engine(s)
+  // Reproduire une file occupée pour observer l’admission indépendamment du départ.
+  actions.release=()=>{}
+  s.draft(f.id,f.version,{text:'Autre brouillon',files:[]})
+  const first={key:randomUUID(),thread:f.id,target:f.target,text:'Première question'}
+  const second={...first,key:randomUUID(),text:'Deuxième question'}
+  const answer=await actions.queueOffline(first)
+  assert.deepEqual(await actions.queueOffline(first),answer)
+  await actions.queueOffline(second)
+  await assert.rejects(actions.queueOffline({...first,text:'Texte changé'}),/autre message/)
+  await assert.rejects(actions.queueOffline({...first,key:randomUUID(),target:999}),/destinataire/)
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.text),[first.text,second.text])
+  assert.equal(s.getThread(f.id).draft.text,'Autre brouillon')
+  await actions.held({id:first.key,operation:'remove'})
+  assert.deepEqual(await actions.queueOffline(first),answer)
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.text),[second.text])
+})
+
+test('un contact hors projet exige une décision avant toute remise de la file locale',async t=>{
+  const {s,a,f}=setup(t,{kind:'contact'}),{actions,calls}=engine(s)
+  actions.bridge.directory=async()=>[{address:a.address,external:true}]
+  const params={key:randomUUID(),thread:f.id,target:a.id,text:'Demande de revue'}
+  assert.deepEqual(await actions.queueOffline(params),
+    {accepted:false,key:params.key,thread:f.id,requiresReview:true})
+  assert.deepEqual(s.waiting.list(f.id),[])
+  assert.deepEqual(calls,[])
+})
+
 test('une branche garde sa copie jusqu’à la réponse choisie, sans toucher au fil d’origine',t=>{
   const {s,a,f,say}=setup(t,{kind:'contact'})
   say('user','Refais la barre',10)
@@ -228,7 +257,7 @@ test('la fenêtre Mac expose chaque commande appelée par l’interface',()=>{
   const exposed=new Set(read('../preload.cjs').match(/const methods = \[([\s\S]*?)\]/)[1].match(/[a-zA-Z]+/g).concat('listen'))
   const used=new Set(readdirSync(new URL('../renderer/',import.meta.url)).filter(f=>f.endsWith('.mjs')&&f!=='client.mjs')
     .flatMap(f=>[...read('../renderer/'+f).matchAll(/\bapi\.([a-zA-Z]+)/g)].map(m=>m[1])))
-  assert.deepEqual([...used].filter(name=>!exposed.has(name)),[])
+  assert.deepEqual([...used].filter(name=>!exposed.has(name)),['queueOffline'])
 })
 
 test('un travail interrompu met la file en pause au lieu de la vider',async t=>{

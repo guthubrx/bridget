@@ -296,3 +296,9 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .bridgeCard details[open]>.cardLine>span,.cardMember[open]>summary>span{visibility:hidden}
 .mine.isSending{animation:storyIn .16s ease-out}
 @media(prefers-reduced-motion:reduce){.mine.isSending{animation:none}}
+
+.mine.localMessage{border-style:dashed;color:var(--text-2)}
+.localMessage .mineText{font-style:italic;white-space:pre-wrap;overflow-wrap:anywhere}
+.localReceipt{display:inline-flex;align-items:center;color:var(--muted)}
+.outboxActions{display:flex;align-items:center;justify-content:flex-end;gap:3px;margin-top:3px}
+.outboxActions .bt{width:36px;height:36px;color:var(--text-2)}

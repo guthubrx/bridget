@@ -127,6 +127,7 @@ export function dismiss(){
   const m=$('#popup')
   if(!m)return
   $('.route')?.setAttribute('aria-expanded','false')
+  if(m.trigger?.hasAttribute('aria-expanded'))m.trigger.setAttribute('aria-expanded','false')
   m.remove()
   hideHint()
   webVisibility()

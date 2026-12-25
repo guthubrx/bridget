@@ -9,7 +9,7 @@ import { requireThat } from './store.mjs'
 const remote=new Set([
   'tree','thread','list','findMessages','steps','story','shownImages','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
-  'newThread','startConversation','fork','held','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
+  'newThread','startConversation','fork','held','queueOffline','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','setQuickAccess',
   'intervene','decision','decisionResult','confirm','advisors','rights','types','spawn','agent','group','ungroup','folders','project',

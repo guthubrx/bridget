@@ -96,6 +96,7 @@ export class Store {
         text TEXT NOT NULL, files TEXT NOT NULL DEFAULT '[]', refs TEXT NOT NULL DEFAULT '[]', position INTEGER NOT NULL,
         state TEXT NOT NULL DEFAULT 'held' CHECK(state IN ('held','sending','unknown')), note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS by_waiting ON waiting(thread,position);
+      CREATE TABLE IF NOT EXISTS offline_receipts(id TEXT PRIMARY KEY, digest TEXT NOT NULL);
       UPDATE waiting SET state='unknown',note='Le bureau s’est arrêté pendant l’envoi. Vérifiez la conversation avant de renvoyer.' WHERE state='sending';
       UPDATE jobs SET phase='failed',ended=unixepoch()*1000,details='{"error":"Réponse interrompue sur ce poste. Votre question reste dans le fil."}' WHERE kind='local' AND phase IN ('working','emitted');
       UPDATE jobs SET phase='unknown' WHERE phase='emitted';

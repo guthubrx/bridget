@@ -13,6 +13,7 @@ import { prepareWork,startMissions } from './mission.mjs'
 import { startBranches } from './branches.mjs'
 import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
 import { createReceiptReader } from './checks.mjs'
+import { openOutbox,drainOutbox } from './outbox.mjs'
 
 let viewEpoch=0, refreshEpoch=0, reloadEpoch=0
 let lastContact=Date.now()
@@ -194,13 +195,20 @@ function poll(){
     if(!document.hidden&&!s.sending)api.changes().then(v=>{
       if(s.noTree){location.reload();return}
       if(v.revision!==s.revision||s.offline||limitedUntil>lastContact)changed({type:'remote-change'})
-      else lastContact=Date.now()
+      else{
+        lastContact=Date.now()
+        drainOutbox(row=>api.queueOffline(row),accepted=>{
+          if(accepted)changed({type:'remote-change'})
+          else renderConversation()
+        },()=>!s.offline&&!s.stopping).catch(fail)
+      }
     }).catch(error=>{
       if(error.status===429)return fail(error)
       if(s.offline)return
       availability(lastContact)
       controls()
       navigation()
+      header()
       if(s.screen&&s.screen!=='tools')doAction('paintOverview',{top:$('#overview').scrollTop})
     })
     // Plus souvent quand un travail affiché avance ou qu'une réponse est attendue.
@@ -255,6 +263,7 @@ async function incoming(e){
 async function start(){
   setAsker(askDialog)
   await initialize()
+  if(browser)openOutbox(stations?.outboxOwner,current?.id)
   try{Object.assign(s,await api.tree())}
   catch(e){
     if(!stations?.measurements||current?.local)throw e
@@ -305,7 +314,8 @@ async function start(){
     if(!document.hidden&&!s.screen&&s.f&&!s.offline)api.seen({id:s.f.id}).then(()=>reload({background:true})).catch(fail)
   })
   if(browser){
-    window.addEventListener('offline',()=>{availability(lastContact);controls();navigation()})
+    window.addEventListener('storage',e=>{if(e.key?.startsWith('bridget.envois.'))renderConversation()})
+    window.addEventListener('offline',()=>{availability(lastContact);controls();navigation();header()})
     window.addEventListener('pagehide',()=>go('save').catch(fail))
     window.addEventListener('online',()=>changed({type:'remote-change'}))
   }
