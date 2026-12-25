@@ -12,7 +12,7 @@ import { logoPath, mark } from '../renderer/mark.mjs'
 
 const renderer=fileURLToPath(new URL('../renderer/',import.meta.url))
 const types={'.html':'text/html; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.js':'text/javascript; charset=utf-8',
-  '.css':'text/css; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml','.txt':'text/plain; charset=utf-8'}
+  '.webmanifest':'application/manifest+json', '.png':'image/png', '.css':'text/css; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml','.txt':'text/plain; charset=utf-8'}
 const sum=token=>createHash('sha256').update(token).digest('hex')
 const cookie='__Secure-BridgetBureau'
 const lifetime=30*24*60*60
@@ -64,9 +64,11 @@ export class Devices {
   }
 }
 
-const policy="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
+const appManifest='<link rel="manifest" href="./bridget.webmanifest" crossorigin="use-credentials">'
+const appAssets=new Set(['bridget.webmanifest','bridget-192.png','bridget-512.png'])
+const policy="default-src 'none'; manifest-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
 const pairingPage=label=>`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Accès au bureau Bridget</title>
-<link rel="icon" type="image/svg+xml" href="${logoPath}">
+<link rel="icon" type="image/svg+xml" href="${logoPath}">${appManifest}
 <style>html{font:16px/1.5 system-ui;color-scheme:light dark}body{display:grid;place-items:center;margin:0;min-height:100dvh;background:light-dark(#f5f6fb,#161722);color:light-dark(#25283b,#fafaff)}
 main{margin:18px;padding:clamp(20px,5vw,36px);max-width:350px;border:1px solid #878aa440;background:light-dark(white,#202230);border-radius:20px;box-shadow:0 12px 40px #1312320c}
 h1{display:flex;align-items:center;gap:6px;font-size:clamp(20px,5.1vw,23px);margin:0}h1 img{flex:none}p{font-size:15px;overflow-wrap:anywhere}p[role=alert]{color:light-dark(#a32331,#ffb6b6)}label{display:block;font-size:14px;font-weight:550;margin-top:18px}
@@ -129,6 +131,7 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
     const id=devices.lookup(headers,principal,path==='logout'||path==='pair'?null:renew)
     // Vérification locale au portail, indépendante du poste qui héberge le fil.
     if(!writing&&path==='session')return json(res,200,{associated:Boolean(id)})
+    if(!writing&&appAssets.has(path))return send(res,types[extname(path)],await readFile(join(renderer,path)))
     if(!writing&&path==='deconnecte'){
       if(id){
         res.writeHead(303,{Location:base})
@@ -198,7 +201,7 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
     let data=await readFile(join(renderer,file)).catch(()=>null)
     if(!data)throw new Problem(404,'Ressource introuvable.')
     if(file==='index.html')data=data.toString().replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
-      .replace('</head>',redirect+(shared?'<link rel="stylesheet" href="vendor/service-styles.css">':'')+'</head>')
+      .replace('</head>',appManifest+redirect+(shared?'<link rel="stylesheet" href="vendor/service-styles.css">':'')+'</head>')
     send(res,type,data)
   }
   return createServer({requestTimeout:30000,headersTimeout:12000},whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))
