@@ -1,4 +1,5 @@
 import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
+import {destinationOf,rememberPage} from './passage.mjs'
 import { initialize,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
@@ -84,11 +85,11 @@ async function reload({resetDraft=false,end=false,background=false}={}){
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
 }
-async function selectView({id,index,home,link,keepReturn,receipt}){
+async function selectView({id,index,home,link,keepReturn,receipt,passage,restoring=false}){
   if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
   await go('save')
   const ticket=++viewEpoch
-  const f=id?await api.thread({id,...(link?{around:link.message||null}:{})}):null
+  const f=id?await api.thread({id,...(link||passage?{around:link?.message||passage||null}:{})}):null
   if(ticket!==viewEpoch)return
   if(link&&(!f||f.offline||f.id!==link.thread||f.agent!==link.agent||f.archived||f.custody!=='active'||
     f.generation!==link.generation||link.target&&f.target!==link.target||
@@ -135,7 +136,7 @@ async function selectView({id,index,home,link,keepReturn,receipt}){
     await api.seen({id})
     if(ticket!==viewEpoch)return
     mountComposer()
-    if(link?.message)await go('showPassage',link.message,link.focus)
+    if(link?.message||passage)await go('showPassage',link?.message||passage,link?.focus)
     else renderConversation({end:true})
     prepareWork()
   }else homeScreen()
@@ -154,7 +155,8 @@ async function selectView({id,index,home,link,keepReturn,receipt}){
     await saveView()
   }
   if(ticket!==viewEpoch||s.screen)return
-  $('#msg')?.focus()
+  if(browser&&f&&!restoring)rememberPage(f.id,current?.id,passage||link?.message)
+  $('#msg')?.focus({preventScroll:true})
   if(enabled('bridget')&&s.p)connect(s.p)
 }
 
@@ -295,14 +297,30 @@ async function start(){
   startMissions()
   startOverview()
   api.listen(e=>incoming(e).catch(fail))
-  const id=firstThread()||initial.thread
+  const route=browser&&destinationOf(location.hash)
+  const id=route?.id||firstThread()||initial.thread
   if(s.noTree){navigation();header();homeScreen();fit()}
   else{
-    if(id)await selectView({id})
+    if(id){
+      await selectView({id,passage:route?.message,restoring:true})
+      if(browser&&!route&&!location.search)rememberPage(id,current?.id,null,null,true)
+    }
     else await selectView({home:initial.project||s.projects[0]?.id})
     await restorePanels(initial)
   }
-  restoreDestination()
+  if(route?.screen)await go('destination',route.screen)
+  else if(!route)restoreDestination()
+  if(browser)window.addEventListener('popstate',()=>{
+    const page=destinationOf(location.hash)
+    if(s.sending){rememberPage(s.f?.id,current?.id,null,s.screen,true);return}
+    if(!page||page.post&&page.post!==current?.id){
+      go('save').then(()=>location.reload()).catch(fail)
+      return
+    }
+    selectView({...page,passage:page.message,restoring:true}).then(()=>{
+      if(page.screen&&s.f?.id===page.id)return go('destination',page.screen)
+    }).catch(fail)
+  })
   document.addEventListener('keydown',e=>{
     if(!e.defaultPrevented&&e.key==='Escape'&&!s.settingsOpen&&!$('#modal')&&!$('#popup')){
       if(s.screen)doAction('returnToWork')
@@ -338,6 +356,12 @@ start().catch(e=>{
     root.replaceChildren(title,message)
     setTimeout(()=>location.reload(),Math.max(0,limitedUntil-Date.now()))
     return
+  }
+  if(browser&&destinationOf(location.hash)){
+    const home=document.createElement('button')
+    home.textContent='Revenir aux conversations'
+    home.onclick=()=>{history.replaceState(null,'',location.pathname);location.reload()}
+    root.append(home)
   }
   reload.textContent='Actualiser'
   reload.onclick=()=>location.reload()

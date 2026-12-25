@@ -7,6 +7,7 @@ if(browser)window.addEventListener('pageshow',event=>{if(event.persisted)window.
 export let stations=null
 export let current=null
 export const remote=()=>browser||!!current&&!current.local
+import {address,destinationOf} from './passage.mjs'
 const key='bridget.poste'
 const generations=new Map(),threads=new Map(),jobs=new Map(),messages=new Map()
 const requestsSentHere=new Map()
@@ -119,7 +120,7 @@ function call(name,params={},station=''){
 export async function initialize(){
   stations=await call('stations')
   if(stations){
-    const id=sessionStorage.getItem(key)||(browser?stations.initial:null)
+    const id=(browser&&destinationOf(location.hash)?.post)||sessionStorage.getItem(key)||(browser?stations.initial:null)
     current=stations.stations.find(r=>id?r.id===id:r.local)
     if(!current)throw Error('Le poste sélectionné n’est plus associé. Sélectionnez un poste pour continuer.')
   }
@@ -165,6 +166,13 @@ export function firstThread(){
 export function changeStation(id,thread){
   if(!stations?.stations.some(row=>row.id===id))throw Error('Poste indisponible.')
   sessionStorage.setItem(key,id)
+  if(browser){
+    const url=new URL(location.href)
+    url.hash=''
+    history.pushState(null,'',thread?address(thread,id):url.href)
+    location.reload()
+    return
+  }
   if(thread)sessionStorage.setItem('bridget.ouvrir',thread)
   location.reload()
 }
@@ -202,3 +210,10 @@ export const client=new Proxy({},{
     return async(args={})=>remember(name,await call(name,scoped(name,args),current&&!current.local?current.id:''))
   }
 })
+
+// Lecture seule. Ne jamais mêler les générations des autres postes à celles du fil actif.
+export function peerTree(id){
+  const peer=stations?.stations.find(p=>p.id===id)
+  if(!peer||peer.id===current?.id||readOnly)throw Error('Poste indisponible.')
+  return call('tree',{},peer.local?'':peer.id)
+}

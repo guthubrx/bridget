@@ -87,7 +87,7 @@ export function mount(){
     nomApplication:'Bridget',logoHtml:mark,titreVue:'Bridget',largeurSidebarPx:280,
     boutonRepliHtml:button('menu','PanelLeft','','Replier les projets et les agents','as-rail-toggle').replace('<button','<button id="btnToggleNavrail"'),
     groupesNavigation:[],iconeParametresHtml:icon('Settings',17),
-    contenuSidebarAvantNavHtml:'<div class="find">'+icon('Search',15)+'<input type="search" id="find" aria-label="Chercher un agent ou un échange" placeholder="Agent ou échange" autocomplete="off" data-tip="Rechercher dans les projets, les noms et le texte des conversations, y compris les archives."><kbd>⌘ K</kbd></div>'+button('search','Search','','Chercher un agent ou un échange.','railFind'),
+    contenuSidebarAvantNavHtml:'<div class="find">'+icon('Search',15)+'<input type="search" id="find" aria-label="Chercher un agent ou un échange" placeholder="Agent ou échange" autocomplete="off" data-tip="Rechercher dans les projets, les noms et le texte des conversations, y compris les archives.">'+button('scope','Layers','','Filtrer par projet.','scope','projects','aria-haspopup="true"')+button('scope','Monitor','','Filtrer par poste.','scope','posts','aria-haspopup="true"')+'</div>'+button('search','Search','','Chercher un agent ou un échange.','railFind'),
     filArianeHtml:'<div id="heading"></div>',boutonThemeHtml:'<div class="line" id="tools"></div>',
     contenuPrincipalHtml:'<div class="chat"><div class="feed" tabindex="0" aria-label="Messages"></div><div class="foot"></div></div>'+
       divider('termResize','Hauteur du terminal',true)+'<section id="terminal" aria-label="Terminal du projet"></section>',
@@ -98,7 +98,7 @@ export function mount(){
     '<main id="overview" tabindex="-1" hidden aria-labelledby="heading"></main>')
   const station=document.createElement('div')
   station.id='station'
-  $('.find').before(station)
+  $('#btnSettings').before(station)
   const settings=$('#btnSettings')
   settings.dataset.act='settings'
   settings.dataset.tip='Paramètres du bureau et du projet. ⌘ ,'

@@ -1,3 +1,4 @@
+import {preceding} from './passage.mjs'
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
 import { browser,stations } from './client.mjs'
@@ -251,8 +252,27 @@ export function mountComposer(){
     onOpenImage:(fileId,name)=>openImageLightbox(f.project,fileId,name),
     onError:fail,
   })
+  let recalled=null,original=''
+  field.addEventListener('input',()=>{recalled=null})
   field.onkeydown=e=>{
-    if(ed.rich?.handleKeydown(e))return
+    if(ed.rich?.handleKeydown(e)||e.isComposing||field.readOnly)return
+    if(e.key==='Escape'&&recalled!=null){
+      e.preventDefault();field.value=original;recalled=null;updateButtons();size();return
+    }
+    if(e.key==='ArrowUp'&&!e.altKey&&!e.shiftKey&&field.selectionStart===field.selectionEnd){
+      const own=e.metaKey||e.ctrlKey
+      if(field.selectionStart&&own){e.preventDefault();field.setSelectionRange(0,0);field.scrollTop=0;return}
+      if(field.selectionStart===0){
+        const prior=preceding(s.f.messages,own,recalled)
+        if(!prior)return
+        e.preventDefault()
+        if(recalled==null)original=field.value
+        recalled=prior.id
+        field.value=prior.body
+        field.setSelectionRange(0,0);updateButtons();size()
+        return
+      }
+    }
     if(e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&!e.altKey&&!e.ctrlKey){
       e.preventDefault()
       if(!e.repeat&&!$('#send').disabled)doAction('send')
