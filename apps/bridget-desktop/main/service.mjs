@@ -257,6 +257,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     startConversation:({project:id,label})=>s.startConversation({project:project(id).id,label}),
     fork:({thread:id,message,side,quote})=>s.fork({thread:id,message,side:side===true,quote}),
     held:q=>actions.held(q),
+    queueOffline:q=>actions.queueOffline(q),
     list:query=>s.list(query),
     thread:({id,before,around})=>thread(id,before,around),
     findMessages:q=>s.history.find(q),

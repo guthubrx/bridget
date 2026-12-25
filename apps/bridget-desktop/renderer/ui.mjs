@@ -1,5 +1,6 @@
 // Commandes communes. Les contenus reçus sont toujours rendus comme du texte.
 export {client as api} from './client.mjs'
+import { interruptedRead } from './client.mjs'
 export const $=(selector,parent=document)=>parent.querySelector(selector)
 export const all=(selector,parent=document)=>[...parent.querySelectorAll(selector)]
 import { esc } from './escape.mjs'
@@ -74,7 +75,7 @@ function readableError(error){
 }
 export const errorHtml=error=>'<div class="problem" role="alert">'+icon('CircleAlert')+'<span>'+esc(readableError(error))+'</span></div>'
 export const waiting=label=>'<div class="waiting">'+icon('LoaderCircle')+esc(label)+'</div>'
-let timer
+let timer,readErrorShown=false
 export function toast(text,error=false){
   const host=$('#toast')
   const container=$('#modal')||$('#desktop')
@@ -82,12 +83,22 @@ export function toast(text,error=false){
   host.textContent=error?readableError(text):text
   host.classList.toggle('bad',!!error)
   host.hidden=false
+  readErrorShown=false
   clearTimeout(timer)
   timer=setTimeout(()=>{host.hidden=true},error?9000:3400)
 }
 export function fail(error){
   if(!error)return
+  const readError=error.code===interruptedRead
+  if(readError&&state.offline)return
   toast(error.message||String(error),true)
+  readErrorShown=readError
+}
+export function dismissInterruptedRead(){
+  if(!readErrorShown)return
+  clearTimeout(timer)
+  $('#toast').hidden=true
+  readErrorShown=false
 }
 const commands=new Map()
 export function register(o){
@@ -127,6 +138,7 @@ export function dismiss(){
   const m=$('#popup')
   if(!m)return
   $('.route')?.setAttribute('aria-expanded','false')
+  if(m.trigger?.hasAttribute('aria-expanded'))m.trigger.setAttribute('aria-expanded','false')
   m.remove()
   hideHint()
   webVisibility()

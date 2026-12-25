@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { requireThat, uuid } from './store.mjs'
 import { enabled, missionArgs, respondArgs, taskProgress } from './bridge.mjs'
 import { branchContext, referenceText } from './branches.mjs'
@@ -90,6 +90,43 @@ export class Actions {
     this.emit({type:'job',key,thread:job.thread,phase:job.phase})
     if(closed.has(job.phase)&&job.kind!=='delegate'&&job.kind!=='message')setImmediate(()=>this.release(job.thread))
     return job
+  }
+  async queueOffline({key,thread,target,text}){
+    const {store}=this
+    requireThat(uuid(key)&&typeof text==='string'&&text.trim()&&text.length<=150000,'Ce message doit contenir du texte.')
+    const digest=createHash('sha256').update(JSON.stringify([thread,target,text])).digest('hex')
+    const receipt=()=>({accepted:true,key,thread})
+    const recorded=()=>{
+      const previous=store.one('SELECT digest FROM offline_receipts WHERE id=?',key)
+      if(!previous)return false
+      requireThat(previous.digest===digest,'Un autre message a déjà été enregistré sous ce reçu.')
+      return true
+    }
+    const destination=()=>{
+      const f=store.getThread(thread)
+      requireThat(!f.archived&&target===f.target,'Vérifiez la conversation et son destinataire.')
+      return runtime(store,f)
+    }
+    if(recorded())return receipt()
+    const {agent,project}=destination()
+    if(agent.kind==='contact'){
+      const to=(await this.bridge.directory(project,true)).find(row=>row.address===agent.address)
+      if(recorded())return receipt()
+      if(!to||to.external)return {accepted:false,key,thread,requiresReview:true}
+    }
+    const accepted=store.transaction(()=>{
+      if(recorded())return false
+      destination()
+      requireThat(!store.job(key),'Un envoi existe déjà sous ce reçu.')
+      store.waiting.add({id:key,thread,target,text:text.trim(),files:[],refs:[]})
+      store.run('INSERT INTO offline_receipts(id,digest) VALUES(?,?)',key,digest)
+      return true
+    })
+    if(accepted){
+      this.emit({type:'text',thread})
+      this.release(thread)
+    }
+    return receipt()
   }
   async send(q,wait=true,again=false){
     const {store}=this

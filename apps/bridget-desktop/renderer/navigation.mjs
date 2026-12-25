@@ -359,7 +359,8 @@ export function header(){
     (remote()?sep:tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
     button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':'')))+
     button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
-    themeButton)
+    themeButton+(f&&!f.archived?button('mobileComposerTools','SlidersHorizontal','','Options de ce fil. Modèle, voix et délégation.','mobileComposerTools',null,
+      'id="mobileComposerTools" data-popup="true" aria-haspopup="true"'+(s.offline?' disabled':'')):''))
 }
 export function homeScreen(){
   const p=s.p

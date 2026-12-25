@@ -7,6 +7,7 @@ import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepar
 import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.mjs'
 import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 import { heldList,refChips } from './branches.mjs'
+import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 
 let editor=null
 let cachedVoices=null
@@ -78,13 +79,16 @@ function attachment(f){
   return '<div class="line chip">'+button('attachment','File',f.name,'Voir la copie locale jointe au prochain message.','small',f.id)+button('detach','X','','Retirer '+f.name+' du brouillon. Le fichier d’origine est conservé.','small',f.id)+'</div>'
 }
 const edConflict=()=>!!editor?.conflict
-const locked=()=>!!s.offline||['retired','frozen'].includes(agent(s.f?.agent)?.custody)
+const moved=()=>['retired','frozen'].includes(agent(s.f?.agent)?.custody)
+const locked=()=>!!s.offline||moved()
+const localDraft=()=>!!s.offline&&!moved()&&outboxReady()
 function updateButtons(){
   if(!editor)return
   const {f}=s
-  const disabled=locked()||s.sending||edConflict()||target()?.kind!=='local'&&!enabled('bridget')||(!$('#msg').value.trim()&&!editor.files.length)
+  const offlineText=localDraft()&&!editor.files.length&&!editor.refs.length&&!f.handoff
+  const disabled=locked()&&!offlineText||s.sending||edConflict()||target()?.kind!=='local'&&!enabled('bridget')||(!$('#msg').value.trim()&&!editor.files.length)
   $('#send').disabled=disabled
-  $('#msg').readOnly=locked()||!!s.sending||edConflict()
+  $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
   for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
     const act=el.dataset.act
     if(act==='toggleAutoSpeak'||act==='voiceMenu')el.disabled=!!s.offline||!!s.sending
@@ -133,7 +137,8 @@ export function controls(){
   const peer=stations?.stations.find(p=>p.id===owner?.peer)
   const moved=owner?.custody==='retired'
   $('.connectionNote').innerHTML=s.offline?'<span class="offlineStatus" role="status">'+icon('WifiOff')+
-    'Hors ligne · Lecture seule au '+new Date(s.offline).toLocaleString('fr-FR')+'</span>':
+    (localDraft()?'Hors ligne. Les messages texte restent sur cet appareil.':
+      'Hors ligne · Lecture seule au '+new Date(s.offline).toLocaleString('fr-FR'))+'</span>':
     locked()?'<div class="line wrap">'+icon('LockKeyhole')+'<span>Lecture seule · '+(moved?'Transfert vers ':'Préparation pour ')+esc(peer?.label||'l’autre poste')+'</span>'+
       (!browser?button('transfer','ArrowRightLeft','Voir le transfert','Vérifier le poste responsable et reprendre la même passation.','small outlined',owner.id):
         moved&&peer?button('follow','ArrowRight','Ouvrir','Retrouver le fil sur son nouveau poste.','small outlined',owner.id):'')+'</div>':
@@ -144,6 +149,15 @@ export function controls(){
 }
 function changed(){
   const ed=editor
+  if(localDraft()){
+    try{
+      keepOutboxDraft({...s.f,version:ed.version,generation:ed.generation},$('#msg').value)
+      ed.local=outboxDraft(ed.id)
+    }catch(error){fail(error)}
+    updateButtons()
+    size()
+    return
+  }
   ed.count++
   ed.controller.notifierChangement({text:$('#msg').value,files:[...ed.files],refs:[...ed.refs],count:ed.count})
   updateButtons()
@@ -151,7 +165,7 @@ function changed(){
 }
 async function save(){
   const ed=editor
-  if(!ed||ed.saved===ed.count)return
+  if(!ed||ed.saved===ed.count||s.offline&&ed.local)return
   // Une écriture antérieure peut être en cours. On attend aussi celle de la
   // dernière frappe avant toute navigation, fermeture ou émission.
   while(ed===editor&&ed.saved!==ed.count){
@@ -178,6 +192,8 @@ export function mountComposer(){
   const field=$('#msg')
   field.value=f.draft.text
   const ed={id:f.id,files:f.draft.files.slice(),refs:(f.draft.refs||[]).slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
+  ed.local=outboxDraft(f.id)
+  if(ed.local)field.value=ed.local.text
   const lamp=window.DraftKit.creerIndicateurBrouillon(document)
   $('#draftLamp').append(lamp.element)
   ed.controller=window.DraftKit.creerControleurSauvegardeAuto({delaiMs:240,
@@ -185,10 +201,15 @@ export function mountComposer(){
       if(ed.saved>=v.count)return
       if(s.offline)throw Error('Hors ligne. Le texte reste dans cette fenêtre.')
       if(ed.conflict)throw Error('Choisissez le brouillon à conserver avant toute modification.')
+      const savedLocally=ed.local
       ed.writing=api.draft({id:f.id,generation:ed.generation,version:ed.version,text:v.text,files:v.files,refs:v.refs}).then(({version})=>{
         ed.version=version
         if(s.f?.id===ed.id){s.f.version=version;s.f.draft={text:v.text,files:v.files,refs:v.refs}}
         ed.saved=v.count
+        if(savedLocally){
+          clearOutboxDraft(ed.id,savedLocally)
+          if(ed.local===savedLocally)ed.local=null
+        }
         ed.error=null
       }).catch(async e=>{
         ed.error=e
@@ -234,10 +255,21 @@ export function mountComposer(){
   }
   controls()
   size()
+  if(ed.local&&!s.offline)reconcileDraft(f)
 }
 export function reconcileDraft(f){
   const ed=editor
-  if(!f||!ed||ed.id!==f.id||f.version<=ed.version&&ed.generation===f.generation)return
+  if(!f||!ed||ed.id!==f.id)return
+  if(ed.local){
+    if(f.offline||s.offline)return
+    if(f.version!==ed.local.version||f.generation!==ed.local.generation||f.target!==ed.local.target){
+      conflict(ed,f)
+      return
+    }
+    if(ed.count===ed.saved)changed()
+    return
+  }
+  if(f.version<=ed.version&&ed.generation===f.generation)return
   if(ed.saved===ed.count&&!ed.error){
     const field=$('#msg')
     if(!field||f.archived){mountComposer();return}
@@ -288,6 +320,7 @@ async function resolveDraft(){
       const files=both?[...new Map([...f.draft.files,...ed.files].map(file=>[file.id,file])).values()]:ed.files
       await api.draft({id:f.id,text,files,refs:both?[...(f.draft.refs||[]),...ed.refs].slice(0,8):ed.refs,version:f.version,generation:f.generation})
     }
+    if(ed.local)clearOutboxDraft(ed.id,ed.local)
     await go('reload',{resetDraft:true})
     if(d.isConnected)closeDialog()
     $('#msg')?.focus()
@@ -334,6 +367,16 @@ async function send(){
   s.sending=true
   updateButtons()
   try{
+    if(localDraft()){
+      const field=$('#msg')
+      await stageOutbox({...f,version:ed.version,generation:ed.generation},field.value.trim())
+      ed.local=outboxDraft(ed.id)
+      field.value=''
+      updateButtons()
+      size()
+      await go('paintOutbox',true)
+      return
+    }
     await save()
     if(s.f?.id!==ed.id)throw Error('La conversation a changé avant l’envoi.')
     const key=crypto.randomUUID(),field=$('#msg'),text=field.value
@@ -464,10 +507,20 @@ async function openVoiceMenu(_id,el){
   }
 }
 
+function mobileComposerTools(_id,el){
+  if(!s.f||s.f.archived||locked()||s.sending)return
+  const model=target().kind==='contact'?fixedRoute(target()):
+    button('mobilePicker','Cpu','Choisir le modèle','Régler le modèle de cette conversation.','fill')
+  const voice=button('mobileVoice','AudioLines','Choisir la voix','Régler la voix de lecture pour cette conversation.','fill')
+  const mission=enabled('bridget')?button('delegate','Workflow','Déléguer une mission','Confier un travail distinct à un sous-agent.','fill'):''
+  popup(el,model+voice+mission)
+}
 export function startComposer(){
   window.addEventListener('resize',size)
   register({
-    save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceMenu:openVoiceMenu,
+    save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceMenu:openVoiceMenu,mobileComposerTools,
+    mobilePicker:()=>go('picker','',$('#mobileComposerTools')),
+    mobileVoice:()=>openVoiceMenu('',$('#mobileComposerTools')),
     async attach(){
       if(!editor)throw Error('Ouvrez une conversation pour joindre une pièce.')
       const ed=editor,files=await api.openFiles({id:s.p.id})

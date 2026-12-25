@@ -14,6 +14,7 @@ import { echoes } from './echoes.mjs'
 import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
 import { startSelection } from './selection.mjs'
 import { newPhrases,wholeNotes } from './narration.mjs'
+import { outboxRows,changeOutbox } from './outbox.mjs'
 
 export { prose }
 
@@ -397,6 +398,16 @@ function outgoing(f){
   if(f.messages.some(m=>m.job===key)||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
   return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'</div>'
 }
+function localMessages(f){
+  return outboxRows(f.id).filter(r=>!f.messages.some(m=>m.job===r.key)&&!f.waiting?.some(w=>w.id===r.key))
+    .map(r=>['local-'+r.key,'<div class="mine localMessage"><div class="mineText">'+esc(r.text)+'</div>'+
+      '<div class="outboxActions"><span class="localReceipt" role="status" aria-label="'+
+      (r.review?'Vérifiez le destinataire avant de l’envoyer.':r.attempted?'Remise à vérifier':'Message sur cet appareil, en attente de connexion')+'">'+
+      icon(r.attempted||r.review?'CircleAlert':'Clock3',15)+(r.review?'Vérifiez le destinataire':'')+'</span>'+
+      (r.attempted?'':(r.review?button('outboxCopy','Copy','','Copier le texte pour le reprendre dans la saisie.','small',r.key):
+        button('outboxEdit','Pencil','','Modifier avant l’envoi.','small',r.key))+
+        button('outboxRemove','X','','Retirer avant l’envoi.','small',r.key))+'</div></div>'])
+}
 export function renderConversation({end=false,earlier=false}={}){
   const host=$('.feed'),f=s.f
   if(!f)return
@@ -410,12 +421,14 @@ export function renderConversation({end=false,earlier=false}={}){
   const a=target()
   echo=echoes(f)
   const leaving=outgoing(f)
-  if(f.messages.length||leaving){
+  const local=localMessages(f)
+  if(f.messages.length||leaving||local.length){
     for(const mark of all('.transcript > .workMark',host))mark.remove()
     updateFeed(host,f.id,[
       ['older',(f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')],
       ...echo.order.map(m=>[m.id,display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')]),
       ['sending',leaving],
+      ...local,
       ['sleep',(f.asleep&&!leaving&&!f.hasNewer?'<p class="asleep" role="status">'+icon('Moon',14)+'<span>En sommeil. Écrivez-lui pour le réveiller, il se souvient de cette conversation.</span></p>':'')],
       ['newer',(f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')]
     ])
@@ -937,6 +950,27 @@ export function startConversation(){
       renderConversation()
     },
     hideSending(){sending=null;renderConversation()},
+    paintOutbox(end=false){renderConversation({end})},
+    outboxEdit(key){
+      const id=s.f?.id,row=outboxRows(id).find(item=>item.key===key)
+      if(!row||row.attempted)return
+      formDialog('Modifier le message',area('text','Message',row.text,'required maxlength="150000"'),
+        'Enregistrer',async data=>{
+          const text=data.text.trim()
+          if(!text)throw Error('Écrivez un message ou retirez-le.')
+          await changeOutbox(id,key,text)
+          renderConversation()
+        })
+    },
+    async outboxCopy(key){
+      const row=outboxRows(s.f?.id).find(item=>item.key===key)
+      if(row)await api.copy({text:row.text})
+    },
+    async outboxRemove(key){
+      const id=s.f?.id
+      await changeOutbox(id,key,null)
+      renderConversation()
+    },
     showPassage(id,focus){
       renderConversation()
       const m=$('[data-message="'+id+'"]')

@@ -50,14 +50,12 @@ function anchorPicker(root,trigger,central){
   const w=Math.min(430,innerWidth-24)
   root.style.width=w+'px'
   root.style.left=clamp(central?(innerWidth-w)/2:r.right-w,12,innerWidth-w-12)+'px'
-  const top=central?innerHeight-30:r.top-10
-  root.style.maxHeight=Math.max(280,top-12)+'px'
-  root.style.top='auto'
-  if(central){
-    root.style.bottom='auto'
-    root.style.top='50%'
-    root.style.transform='translateY(-50%)'
-  }else root.style.bottom=Math.max(12,innerHeight-top)+'px'
+  const below=!central&&r.top<innerHeight-r.bottom
+  const top=central?innerHeight-30:below?innerHeight-r.bottom-8:r.top-10
+  root.style.maxHeight=Math.max(140,top-12)+'px'
+  root.style.transform=central?'translateY(-50%)':'none'
+  root.style.top=central?'50%':below?r.bottom+8+'px':'auto'
+  root.style.bottom=central||below?'auto':Math.max(12,innerHeight-top)+'px'
 }
 function selectButton(action,value,body,on,tip,disabled=false,cls=''){
   return '<button type="button" class="pickRow '+cls+(on?' selected':'')+'" data-pick="'+action+'" data-value="'+esc(value)+'" aria-pressed="'+on+
@@ -144,7 +142,11 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
   root.setAttribute('aria-label','Choisir le modèle')
   const parent=trigger.closest('dialog')
   if(parent&&!parent.contains(root))parent.append(root)
-  root.reposition=()=>anchorPicker(root,direct?$('.route')||trigger:trigger,!direct)
+  const directAnchor=()=>{
+    const route=$('.route')
+    return route?.getClientRects().length?route:$('#mobileComposerTools')||trigger
+  }
+  root.reposition=()=>anchorPicker(root,direct?directAnchor():trigger,!direct)
   root.reposition()
   const isLive=()=>root.isConnected&&(!direct||s.f?.id===thread.id)
   const families=()=>modelFamilies(rows,tab)
@@ -178,8 +180,8 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
         if(s.f?.id!==thread.id)return
         s.f.options=f.options
         await go('composerControls')
-        const route=$('.route')
-        if(route&&root.isConnected){route.setAttribute('aria-expanded','true');root.trigger=route}
+        const anchor=directAnchor()
+        if(root.isConnected){anchor.setAttribute('aria-expanded','true');root.trigger=anchor}
       }).catch(e=>{if(root.isConnected)report(e.message);else fail(e)})
     },120)
   }
@@ -304,7 +306,7 @@ async function defaultsEditor({host,options:initial,project:p,base,onChange}){
 }
 export function startPicker(){
   register({
-    picker:()=>s.f&&target()?.kind!=='contact'?openPicker({trigger:$('.route'),base:defaults(),options:s.f.options,direct:true}):null,
+    picker:(_id,el)=>s.f&&target()?.kind!=='contact'?openPicker({trigger:el||$('.route'),base:defaults(),options:s.f.options,direct:true}):null,
     defaultsEditor,passOn,
     reviewHandoff:()=>passOn(s.f.id),
     async backTarget(){

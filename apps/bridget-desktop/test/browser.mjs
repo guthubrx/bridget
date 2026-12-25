@@ -349,7 +349,9 @@ try{
   await page.waitForSelector('.chip')
   const fullChoice=await page.innerText('.route')
   await page.setViewportSize({width:390,height:844})
-  assert.ok(await page.locator('.route').evaluate(el=>{const r=el.getBoundingClientRect();return r.width>0&&r.left>=0&&r.right<=innerWidth}),'Le modèle reste visible sur téléphone.')
+  assert.equal(await page.locator('.route').isVisible(),false)
+  for(const control of ['#send','.voiceToggle','[data-act=attach]'])assert.equal(await page.locator(control).isVisible(),true)
+  for(const control of ['#delegate','.voicePick'])assert.equal(await page.locator(control).isVisible(),false)
   // Seules les deux missions encore ouvertes peuvent être arrêtées.
   assert.equal(await page.locator('.feed [data-act=cancelWork]').count(),2)
   assert.equal(await page.locator('.feed article[data-message] [data-act=cancelWork]').count(),0)
@@ -370,7 +372,8 @@ try{
   await page.waitForSelector('.historyHits .hit')
   await page.click('.historyHits .hit')
   await page.waitForSelector('.foundMessage')
-  await page.click('.route')
+  await page.click('#mobileComposerTools')
+  await page.click('[data-act=mobilePicker]')
   await page.waitForSelector('#popup')
   await page.waitForFunction(()=>document.querySelector('.pickBody')&&document.querySelector('.modelRows'))
   await capture('web-04-choix')
@@ -385,7 +388,7 @@ try{
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
     const fits=await page.evaluate(()=>{
       const body=document.querySelector('.picker .modelList'),root=document.querySelector('#popup')?.getBoundingClientRect()
-      return body&&body.scrollWidth<=body.clientWidth+1&&root?.left>=0&&root.right<=innerWidth+1
+      return body&&body.scrollWidth<=body.clientWidth+1&&root?.left>=0&&root.right<=innerWidth+1&&root.top>=0&&root.bottom<=innerHeight+1
     })
     assert.ok(fits,'Réglages du modèle accessibles à '+width+' px')
   }
@@ -400,7 +403,7 @@ try{
   cutting=false
   assert.ok(interruptedReads<=1)
   assert.equal(await page.locator('#send').isDisabled(),true)
-  assert.ok(await page.locator('#msg').evaluate(el=>el.readOnly))
+  assert.ok(await page.locator('#msg').isEditable())
   await capture('web-07-coupure')
   await page.click('#mobileMenuBtn')
   await page.click('#links [data-id=usage]')
@@ -423,6 +426,61 @@ try{
   assert.equal(recovered,true,'Les sous-agents sont à nouveau accessibles depuis le navigateur associé.')
   console.log('Lectures des sous-agents interrompues pendant la coupure volontaire',interruptedReads)
   assert.equal(await page.inputValue('#msg'),next.draft.text)
+  // Un réseau réellement coupé côté navigateur, puis un reçu perdu après acceptation.
+  const testThread=await call('newThread',{agent:(await call('thread',{id:ids.f})).agent,title:'File locale témoin'})
+  const actions=owner.station.service.actions,release=actions.release
+  actions.release=()=>{}
+  const focus=id=>page.evaluate(async id=>{
+    const {go}=await import(new URL('ui.mjs',location.href))
+    await go('open',id)
+  },id)
+  await focus(testThread.id)
+  await ctx.setOffline(true)
+  await page.waitForSelector('.offlineStatus')
+  await page.evaluate(async()=>{
+    const {go,fail}=await import(new URL('ui.mjs',location.href))
+    await go('reload').catch(fail)
+  })
+  assert.equal(await page.locator('#toast').filter({hasText:'Impossible de récupérer les données du Bureau'}).isVisible(),false)
+  for(const text of ['Premier texte','Second texte','À retirer']){
+    await page.fill('#msg',text)
+    await page.click('#send')
+    await page.locator('.localMessage').getByText(text).waitFor()
+  }
+  await page.locator('.localMessage').filter({hasText:'Second texte'}).locator('[data-act=outboxEdit]').click()
+  await page.fill('#modal [name=text]','Deuxième texte corrigé')
+  await page.click('#modal [type=submit]')
+  await page.locator('.localMessage').getByText('Deuxième texte corrigé').waitFor()
+  const removed=page.locator('.localMessage').filter({hasText:'À retirer'})
+  await removed.locator('[data-act=outboxRemove]').click()
+  await removed.waitFor({state:'detached'})
+  assert.equal(await page.locator('.localMessage').count(),2)
+  assert.ok(await page.locator('.localMessage [data-act=outboxRemove]').first().evaluate(
+    el=>el.checkVisibility({opacityProperty:true,visibilityProperty:true})))
+  await capture('web-hors-ligne-envois')
+  let last
+  const lost=Promise.withResolvers()
+  await page.route('**/bureau/api',async route=>{
+    const q=route.request().postDataJSON()
+    if(q.name!=='queueOffline'||last)return route.continue()
+    const result=await route.fetch()
+    assert.equal(result.status(),200)
+    last=q.params.key
+    await route.abort()
+    lost.resolve()
+  })
+  await ctx.setOffline(false)
+  await lost.promise
+  await page.waitForFunction(()=>document.querySelector('.localMessage [aria-label="Remise à vérifier"]'))
+  assert.deepEqual(owner.store.waiting.list(testThread.id).map(r=>r.id),[last])
+  await page.reload()
+  await page.waitForSelector('.heldText:has-text("Deuxième texte corrigé")',{state:'attached'})
+  const rows=owner.store.waiting.list(testThread.id)
+  assert.deepEqual(rows.map(row=>row.text),['Premier texte','Deuxième texte corrigé'])
+  assert.equal(rows[0].id,last)
+  for(const row of rows)owner.store.waiting.remove(row.id)
+  actions.release=release
+  await focus(ids.f)
   await page.click('#mobileMenuBtn')
   await page.click('#btnSettings')
   await page.waitForSelector('.sk-overlay')

@@ -21,7 +21,7 @@ import { connectPeers, stationId } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 
 const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','startConversation','draft','changeTarget','back',
-  'send','fork','held','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm'])
+  'send','fork','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm'])
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
 // le statut et les notifications restent disponibles, sans différer un envoi.
@@ -262,7 +262,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     }
     function invoke(q,device){
       checkRequest(q)
-      if(q.name==='stations')return info()
+      if(q.name==='stations')return {...info(),...(device?{outboxOwner:device}:{})}
       if(q.name==='subscription'){
         requireThat(stationId(config.measurements)&&(!device||config.tools===true&&portal?.requireSSO===true&&id===config.measurements),
           'Ouvrez le bureau de gestion avec un appareil associé.')

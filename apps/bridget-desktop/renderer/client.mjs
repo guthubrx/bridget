@@ -61,6 +61,7 @@ const safeURL=address=>{
 }
 const denied=()=>{throw Error('Cette action se fait dans l’application Bridget Desktop de ce poste.')}
 export let limitedUntil=0
+export const interruptedRead='desktop_read_unavailable'
 let checkingSession
 let loggingOut=false
 if(browser)window.addEventListener('submit',event=>{
@@ -73,11 +74,12 @@ function associated(){
     .catch(()=>undefined).finally(()=>{checkingSession=null})
   return checkingSession
 }
-async function post(path,body,headers,reading=false,retry=false){
-  const interrupted=()=>{throw Error(reading?
-    'Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.':
-    'Réponse interrompue. Vérifiez le résultat dans le Bureau avant de répéter cette action.')}
-  const res=await fetch('./'+path,{method:'POST',credentials:'same-origin',redirect:'error',headers:{...headers,Accept:'application/json'},body,cache:'no-store'})
+async function post(path,body,headers,reading=false,retry=false,limitedWrite=false){
+  const interrupted=()=>{
+    if(reading)throw Object.assign(Error('Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.'),{code:interruptedRead})
+    throw Error('Réponse interrompue. Vérifiez le résultat dans le Bureau avant de répéter cette action.')
+  }
+  const res=await fetch('./'+path,{method:'POST',credentials:'same-origin',redirect:'error',headers:{...headers,Accept:'application/json'},body,cache:'no-store',signal:limitedWrite?AbortSignal.timeout(8000):undefined})
     .catch(interrupted)
   if(res.status===429){
     limitedUntil=Date.now()+60000
@@ -112,7 +114,7 @@ function call(name,params={},station=''){
   return native?(station?native.remote(name,params,station):native[name](params)):
     post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
       retry||name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op),
-      retry)
+      retry,name==='queueOffline')
 }
 export async function initialize(){
   stations=await call('stations')
