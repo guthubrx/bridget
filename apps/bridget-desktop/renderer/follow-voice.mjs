@@ -1,3 +1,4 @@
+import {runway} from './buffer.mjs'
 import { api,state as s,go,toast } from './ui.mjs'
 import { limitedUntil } from './client.mjs'
 
@@ -53,7 +54,9 @@ function finish(item){
   schedule()
 }
 async function load(item,segment){
-  const voice=await api.speak({id:item.id,segment,...(item.source?{source:item.source}:{})})
+  const started=performance.now()
+  const voice=await (item.pending||api.speak({id:item.id,segment,...(item.source?{source:item.source}:{})}))
+  item.pending=null
   if(reading!==item)return
   if(!segment){
     item.source=voice.actualSource||null
@@ -67,12 +70,18 @@ async function load(item,segment){
   item.audio??=new Audio()
   item.audio.onended=()=>{
     if(segment+1>=item.total)finish(item)
-    else load(item,segment+1).then(()=>play(item)).catch(()=>finish(item))
+    else load(item,segment+1).then(()=>{anticipate(item,segment+1);return play(item)}).catch(()=>finish(item))
   }
   item.audio.onerror=()=>finish(item)
   item.audio.src=url
   item.audio.playbackRate=voice.speedApplied===true?1:(Number(s.prefs?.speed)||175)/175
   item.audio.preservesPitch=true
+  item.started=started
+}
+function anticipate(item,segment){
+  if(reading!==item||segment+1>=item.total)return
+  item.pending=api.speak({id:item.id,segment:segment+1,...(item.source?{source:item.source}:{})})
+  item.pending.catch(()=>{})
 }
 async function play(item){
   if(reading!==item||!follows(item.thread))return
@@ -99,6 +108,8 @@ async function prepare(next){
     receive(reply)
     if(reply.claimed){
       retryVoiceAt=0
+      anticipate(item,0)
+      await runway((item.audio?.duration||0)/(item.audio?.playbackRate||1),item.started,[item.pending])
       await play(item)
     }
     else finish(item)

@@ -1,3 +1,6 @@
+import { ancestry, identify, projectOf, glyphs } from './identity.mjs'
+import { follows } from './follow-voice.mjs'
+import { peerTree } from './client.mjs'
 import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
   popup,dismiss, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
@@ -5,7 +8,7 @@ import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote } from './client.mjs'
 import { moving,canTransfer,transferText } from './transfer.mjs'
 import { mark } from './mark.mjs'
-import { repoBadge,labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
+import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
@@ -30,7 +33,7 @@ const activeNavMode=()=>navViewPref||(hasLabels()?'labels':'projects')
 const agentLabelLinks=agentId=>(s.agentLabels||[]).filter(x=>x.agent===agentId)
 const agents=p=>s.agents.filter(a=>a.project===p.id)
 const labels={local:'Modèle sur ce Mac',auto:'Exécution par Bridget',contact:'Agent du répertoire Bridget'}
-const contextButton=(type,id,name,extra='')=>button('context','ChevronDown','','Actions de '+name+'. Également par clic droit.','ctx',type+':'+id+(extra?':'+extra:''))
+const contextButton=(type,id,name,extra='')=>button('context','Ellipsis','','Actions de '+name+'. Également par clic droit.','ctx',type+':'+id+(extra?':'+extra:''))
 const rightMenu=(type,id,extra='')=>' data-context="'+type+':'+esc(id)+(extra?':'+esc(extra):'')+'"'
 const path=g=>g?(g.parent?path(group(g.parent))+' / ':'')+g.name:''
 const groups=(p,exclude)=>[['','À la racine du projet'],...s.groups.filter(g=>g.project===p.id&&g.id!==exclude).map(g=>[g.id,path(g)])]
@@ -43,10 +46,80 @@ const labelOptions=(exclude=null)=>{
 function status(j){
   return '<span class="status '+esc(j.phase)+'">'+esc(statusNames[j.phase])+'</span>'
 }
-function badgeOf(a){
-  const p=project(a.project)
-  const {badge,tone}=repoBadge(p)
-  return '<span class="repoBadge tone-'+esc(tone)+'" aria-hidden="true" data-tip="Répertoire : '+esc(p?.name||'')+'">'+esc(badge)+'</span>'
+const peers=new Map()
+let selectedStation='',selectedProject='',listening=false
+const scopeKey=(post,key)=>JSON.stringify(['bridget.icones',stations?.outboxOwner,post?.id,key])
+function identity(tree,post,type,id,skip=false,label){
+  return identify(ancestry(tree,type,id,label).slice(skip?1:0),key=>localStorage.getItem(scopeKey(post,key)))
+}
+function emblem(tree,post,type,id,fallback,label){
+  const picked=identity(tree,post,type,id,false,label)
+  return '<span class="identityMark" aria-hidden="true">'+icon(picked?.symbol||fallback,16)+'</span>'
+}
+function chooseMark(value){
+  const [type,id,label]=value.split(':')
+  const chain=ancestry(s,type,id)
+  if(!chain.length)return
+  const inherited=identity(s,stationNow,type,id,true,label)
+  const selected=identity(s,stationNow,type,id,false,label)
+  const d=dialog('Icône de '+chain[0].name,note(selected?'Choix de '+esc(selected.name):'Icône par défaut')+
+    '<div class="glyphGrid">'+glyphs.map((g,i)=>button('setMark',g,'',glyphNames[i],'',g,'aria-pressed="'+(selected?.symbol===g)+'"')).join('')+'</div>'+
+    button('setMark','Undo2',inherited?'Hériter de '+inherited.name:'Rétablir l’icône par défaut','Retirer le choix personnel.','fill'))
+  d.dataset.mark=scopeKey(stationNow,chain[0].key)
+}
+const glyphNames=['Calques','Dossier','Personne','Boussole','Carte','Cube','Voiture','Train','Immeuble','Relief','Route','Usine','Réseau','Serveur','Écran','Clé','Marteau','Plume','Document','Journal','Micro','Musique','Casque','Livre','Graphique','Sciences','Protection','Accès','Recherche','Photo','Étoile','Drapeau']
+const posts=()=>stations?.stations?.length?stations.stations:[{id:stationNow?.id,label:'Ce poste'}]
+const allowed=(tree,post,a)=>(!selectedStation||selectedStation===post?.id)&&(!selectedProject||selectedProject===projectOf(tree,a))&&(!listening||post===stationNow&&follows(a.latest))&&(!onlyPinned||a.favorite)
+function machine(post){
+  return '<span class="machine">'+icon(post?.local?'Laptop':'Monitor',12)+esc(post?.label||'Ce poste')+'</span>'
+}
+function federated(query,others=false){
+  const q=fold(query),rows=[]
+  for(const post of posts()){
+    if(others&&post.id===stationNow?.id)continue
+    if(selectedStation&&selectedStation!==post.id)continue
+    const here=post.id===stationNow?.id
+    if(!here&&s.offline)continue
+    const tree=here?s:peers.get(post.id)
+    if(!tree){
+      if(!here&&!s.offline)rows.push(button('reloadPeer','RefreshCw',post.label+(tree===null?' · Réessayer':' · Lecture…'),'Actualiser les agents de ce poste.','fill',post.id))
+      continue
+    }
+    const matches=tree.agents.filter(a=>!shelved(a)&&allowed(tree,here?stationNow:post,a)&&fold([a.name,a.mandate,post.label,projectOf(tree,a),...(tree.agentLabels||[]).filter(l=>l.agent===a.id).map(l=>tree.labels?.find(x=>x.id===l.label)?.name),...ancestry(tree,'agent',a.id).map(x=>x.name)].join(' ')).includes(q))
+    for(const [name,list] of Map.groupBy(matches,a=>projectOf(tree,a))){
+      rows.push('<div class="menuTitle">'+esc(name)+' · '+esc(post.label)+'</div>')
+      for(const a of list){
+        if(here)rows.push(person(a,true))
+        else rows.push('<div class="aRow"><button class="person" data-act="visitPeer" data-id="'+esc(JSON.stringify([post.id,a.id]))+'">'+emblem(tree,post,'agent',a.id,'UserRound')+'<span class="nm">'+esc(a.name)+machine(post)+'</span>'+(a.favorite?icon('Pin',12):'')+'</button></div>')
+      }
+    }
+  }
+  return rows.join('')
+}
+const pendingPosts=new Set()
+async function readPeer(id){
+  if(pendingPosts.has(id)||s.offline)return
+  pendingPosts.add(id)
+  try{peers.set(id,await peerTree(id))}catch{peers.set(id,null)}
+  finally{pendingPosts.delete(id)}
+  if($('#find').value.trim())cancelSearch()
+  navigation()
+}
+function filters(){
+  for(const [key,val,title] of [['projects',selectedProject,'Projets'],['posts',selectedStation,'Postes']]){
+    const el=$('[data-act="scope"][data-id="'+key+'"]')
+    if(!el)continue
+    const hint=title+' · '+(key==='posts'?posts().find(p=>p.id===val)?.label:val||'')
+    el.dataset.tip=el.title=val?hint:'Filtrer par '+title.toLowerCase()
+    el.setAttribute('aria-label',el.title)
+    el.setAttribute('aria-pressed',String(!!val))
+  }
+}
+function scope(key,el){
+  const projects=key==='projects'
+  const choices=projects?[...new Set([s,...peers.values()].filter(Boolean).flatMap(t=>t.agents.map(a=>projectOf(t,a))))].sort((a,b)=>a.localeCompare(b,'fr')).map(n=>[n,n]):posts().map(p=>[p.id,p.label])
+  choices.unshift(['',projects?'Tous les projets':'Tous les postes'])
+  popup(el,choices.map(([id,n])=>item(projects?'filterProject':'filterStation',id===(projects?selectedProject:selectedStation)?'Check':projects?'Layers':'Monitor',n,'Filtrer la liste des agents.',id)).join(''))
 }
 function person(a,short=false,opts={}){
   const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false,branches=!short}=opts
@@ -71,7 +144,7 @@ function person(a,short=false,opts={}){
     '<button class="person" data-act="agent" data-id="'+a.id+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
     ' data-tip="'+esc(hint)+'. Ouvrir le dernier fil pour écrire. Clic droit pour les libellés et réglages.">'+
     (isMulti?'<span class="multiCheck" aria-hidden="true">✓</span>':'')+
-    (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':useBadge?badgeOf(a):avatar(a))+'<span class="nm">'+esc(a.name)+'</span>'+flags+badge+'</button>'+contextButton('agent',a.id,a.name,parentLabel||'')+'</div>'
+    (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':emblem(s,stationNow,'agent',a.id,'UserRound',parentLabel))+'<span class="nm">'+esc(a.name)+machine(stationNow)+'</span>'+flags+badge+'</button>'+contextButton('agent',a.id,a.name,parentLabel||'')+'</div>'
   if(!short&&tasks.length){
     const open=!(s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
@@ -114,7 +187,7 @@ function labelBranch(lbl,depth=0){
   const tip=(open?'Replier ':'Déplier ')+labelPath(s.labels,lbl.id)+'. Glisser-déposer pour réordonner ou imbriquer.'
   return '<div class="folder team'+(depth===0?' rootLabel':'')+'"><div class="gRow"'+rightMenu('label',lbl.id)+dndAttrs+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="foldLabel" data-id="'+lbl.id+'" data-tip="'+esc(tip)+'">'+
-    '<i class="arrow"></i>'+icon(open?'FolderOpen':'Folder',14)+'<span class="nm">'+esc(lbl.name)+'</span></button>'+
+    '<i class="arrow"></i>'+emblem(s,stationNow,'label',lbl.id,'Folder')+'<span class="nm">'+esc(lbl.name)+'</span></button>'+
     (hasActive&&!open?'<span class="folderWork" aria-hidden="true"></span>':'')+
     (total>0?'<span class="folderCount">'+total+'</span>':'')+
     (!s.offline?button('newLabel','Plus','','Créer un sous-dossier dans '+lbl.name+'.','ctx plusSmall',lbl.id):'')+
@@ -134,7 +207,7 @@ function branch(p,g=null){
   const tip=(open?'Replier ':'Déplier ')+name+'. Clic droit pour classer les agents ou créer un sous-groupe.'
   return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="'+(g?'foldGroup':'foldProject')+'" data-id="'+node.id+'" data-tip="'+esc(tip)+'">'+
-    '<i class="arrow"></i>'+(g?icon(open?'FolderOpen':'Folder',14):'<span class="entity-ico">'+icon('Box',17)+'</span>')+
+    '<i class="arrow"></i>'+(emblem(s,stationNow,type,node.id,g?'Folder':'Layers'))+
     '<span class="nm">'+esc(node.name)+'</span></button>'+
     (g?contextButton(type,node.id,node.name):button('context','Plus','','Ajouter un agent ou un groupe dans '+node.name+'. Choisir une action avant toute création.','plus',type+':'+p.id))+'</div>'+
     (open?'<div class="branch treeBranch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
@@ -142,15 +215,15 @@ function branch(p,g=null){
 function businessProjectBranch(bp){
   const repos=s.projects.filter(p=>p.business_project===bp.id)
   if(!repos.length)return ''
-  if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0])
+
   const open=remote()?(s.view.expanded?.['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
   const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p)+'</div>').join(''):''
   const total=repos.reduce((n,p)=>n+agents(p).filter(matchesPin).length,0)
   if(onlyPinned&&!total)return ''
-  return '<div class="folder project bpFolder"><div class="gRow">'+
+  return '<div class="folder project bpFolder"><div class="gRow"'+rightMenu('bp',bp.id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires.">'+
-    '<i class="arrow"></i><span class="entity-ico">'+icon('Layers',16)+'</span><span class="nm">'+esc(bp.name)+'</span></button>'+
-    (total>0?'<span class="folderCount">'+total+'</span>':'')+'</div>'+
+    '<i class="arrow"></i><span class="entity-ico">'+emblem(s,stationNow,'bp',bp.id,'Layers')+'</span><span class="nm">'+esc(bp.name)+'</span></button>'+
+    contextButton('bp',bp.id,bp.name)+(total>0?'<span class="folderCount">'+total+'</span>':'')+'</div>'+
     (open?'<div class="treeBranch">'+inner+'</div>':'')+'</div>'
 }
 function hit(f){
@@ -159,7 +232,7 @@ function hit(f){
     esc([f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
 }
 let searchTask,shownQuery='',shownOffset=0
-const firstHit=()=>$('.person[data-act=agent],.hit[data-act=open]',nav())
+const firstHit=()=>$('.person[data-act=visitPeer],.person[data-act=agent],.hit[data-act=open]',nav())
 function cancelSearch(){
   clearTimeout(searchTask?.timer)
   searchTask=null
@@ -183,12 +256,10 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
     task.started=true
     clearTimeout(task.timer)
     try{
-      const q=fold(query)
-      const matches=offset?[]:s.agents.filter(a=>fold(a.name+' '+a.mandate+' '+path(group(a.groupId))+' '+
-        agentLabelLinks(a.id).map(x=>labelPath(s.labels,x.label)).join(' ')+' '+project(a.project).name).includes(q))
-      const people=matches.length?'<div class="menuTitle">Agents</div>'+matches.map(a=>person(a,true)).join(''):''
+      const people=offset?'':federated(query)
       if(changed&&people)draw(panel,people+waiting('Recherche dans les conversations…'))
-      const page=await api.list({query,archived:null,offset})
+      const page=selectedStation&&stationNow?.id!==selectedStation?{rows:[],previous:null,next:null}:await api.list({query,archived:null,offset})
+      if(selectedProject||listening||onlyPinned)page.rows=page.rows.filter(f=>agent(f.agent)&&allowed(s,stationNow,agent(f.agent)))
       if(!current())return
       const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(hit).join(''):
         offset?note('Les résultats ont changé. Revenez à la page précédente.'):people?'':note('Aucun agent ou message trouvé.')
@@ -220,6 +291,7 @@ function visibleAgentOrder(){
   return order
 }
 export function navigation(){
+  filters()
   const q=$('#find').value.trim()
   if(q)paintSearch(q)
   else{
@@ -231,9 +303,7 @@ export function navigation(){
     const showControls=hasLabels()||s.projects.length>1
     const controlsHtml=showControls?'<div class="navControls"><div class="navSeg" role="group" aria-label="Mode d’organisation">'+
       '<button type="button" data-act="navView" data-id="labels" aria-pressed="'+(mode==='labels')+'">Dossiers</button>'+
-      '<button type="button" data-act="navView" data-id="projects" aria-pressed="'+(mode==='projects')+'">Projets</button></div>'+
-      '<button type="button" class="navPinFilter" data-act="togglePinFilter" aria-pressed="'+onlyPinned+'" data-tip="Filtrer l’arborescence sur les agents épinglés.">'+
-      icon('Pin',12)+'<span>Épinglés</span></button></div>':''
+      '<button type="button" data-act="navView" data-id="projects" aria-pressed="'+(mode==='projects')+'">Projets</button></div></div>':''
     const startHtml=s.projects.length&&!s.offline?'<div class="navStart">'+button('startConversation','SquarePen','Nouvelle conversation','Choisir un projet et écrire au modèle de votre choix.','fill outlined')+'</div>':''
     const multiHtml=!s.offline&&selectedIds.size>=2?'<div class="multiBar"><div class="multiHead"><span>'+selectedIds.size+' fils sélectionnés</span>'+
       '<button type="button" class="bt ico miniClose" data-act="clearMulti" aria-label="Effacer la sélection">'+icon('X',13)+'</button></div>'+
@@ -275,13 +345,18 @@ export function navigation(){
       bodyHtml=bps.map(bp=>{
         for(const p of s.projects)if(p.business_project===bp.id)covered.add(p.id)
         return businessProjectBranch(bp)
-      }).join('')+s.projects.filter(p=>!covered.has(p.id)).map(p=>branch(p)).join('')+
+      }).join('')+s.projects.filter(p=>!covered.has(p.id)).map(p=>branch(p)).join('')+federated('',true)+
         (s.projects.length>1?button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool'):'')+
         button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur ce poste. Les documents restent à cet emplacement.','fill navTool')
     }
-    const changed=draw(nav(),startHtml+controlsHtml+multiHtml+quickHtml+bodyHtml)
+    if(mode==='labels')bodyHtml+=federated('',true)
+    const scoped=selectedProject||selectedStation||listening
+    const toggles='<div class="navShort">'+button('togglePinFilter','Pin','Épinglés','Limiter aux agents épinglés.','small','','aria-pressed="'+onlyPinned+'"')+
+      button('filterVoice','Headphones','En écoute','Filtrer les fils suivis ici.','small','','aria-pressed="'+listening+'"')+
+      (scoped?button('resetScope','X','','Effacer les filtres.','small'):'')+'</div>'
+    const changed=draw(nav(),startHtml+toggles+(scoped?(federated('')||note('Aucun agent pour ces filtres.')):controlsHtml+multiHtml+quickHtml+bodyHtml))
     nav().scrollTop=scroll
-    if(changed&&!s.offline&&mode==='labels'&&hasLabels()){
+    if(changed&&!scoped&&!s.offline&&mode==='labels'&&hasLabels()){
       attachSidebarDnd(nav(),{
         state:s,selectedIds,selectedFrom,visibleOrder:visibleAgentOrder,
         onSpringOpen:async lid=>{
@@ -347,7 +422,7 @@ export function header(){
     'Revenir à la vue précédente avec les filtres et la date sélectionnée.','returnScreen'):'')+(s.trail.length>1&&!s.returnScreen?'<div class="line hist">'+skip(false,s.index<1)+skip(true,s.index>=s.trail.length-1)+'</div>':'')+
     (a?'<button class="name" data-act="profile" data-id="'+a.id+'" data-tip="Modifier le rôle, les consignes et les réglages de cet agent.">'+esc(a.name)+'</button>'+
       (f.title===a.name?
-        button('context','ChevronDown','','Actions de cette conversation. Renommer, ajouter aux favoris ou retrouver un autre fil.','compactTopic','thread:'+f.id):
+        button('context','Ellipsis','','Actions de cette conversation. Renommer, ajouter aux favoris ou retrouver un autre fil.','compactTopic','thread:'+f.id):
         button('context','',f.title,'Titre et actions de cette conversation. Renommer, ajouter aux favoris, classer ou retrouver un autre fil.','topic','thread:'+f.id)
         .replace('</button>',icon('ChevronDown',13)+'</button>')):
       (s.p?'<button class="name" data-act="settings" data-id="project" data-tip="Paramètres du dossier '+esc(s.p.root)+'">'+esc(s.p.name)+'</button>':'')))
@@ -459,6 +534,7 @@ async function context(value,el,event){
       '<hr>'+item('history','History','Autres conversations','Afficher les conversations de cet agent, archives comprises.',f.agent)+
       item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
   }
+  if(['agent','group','project','bp','label'].includes(type))html=(html||'')+item('chooseMark','Shapes','Choisir une icône','Personnaliser ou rétablir l’héritage.',value)
   if(html)popup(el,html,'',pos)
 }
 function openLabelDialog(parentId='',assignIds=[],existing=null){
@@ -835,7 +911,36 @@ function foldHere(row){
   navigation()
 }
 export function startNavigation(){
-  register({refreshNav:navigation})
+  register({refreshNav:navigation,scope,chooseMark,reloadPeer:readPeer,
+    setMark(g){
+      const key=$('#modal')?.dataset.mark
+      if(!key)return
+      if(glyphs.includes(g))localStorage.setItem(key,g)
+      else if(!g)localStorage.removeItem(key)
+      closeDialog();navigation()
+    },
+    filterProject(id){selectedProject=id;cancelSearch();navigation()},
+    filterStation(id){selectedStation=id;cancelSearch();navigation()},
+    filterVoice(){listening=!listening;navigation()},
+    resetScope(){selectedStation=selectedProject='';listening=onlyPinned=false;navigation()},
+    async visitPeer(value){
+      const [id,aid]=JSON.parse(value)
+      if(s.sending||s.offline)throw Error('Changement de poste indisponible.')
+      await go('save')
+      await saveView()
+      const a=(await peerTree(id)).agents.find(row=>row.id===aid)
+      if(!a?.latest)throw Error('Ce poste ne propose aucun fil actif pour cet agent.')
+      changeStation(id,a.latest)
+    }
+  })
+  let loadedAt=0
+  const loadPeers=()=>{
+    if(s.offline||Date.now()-loadedAt<30000)return
+    loadedAt=Date.now()
+    for(const p of posts())if(p.id!==stationNow?.id)readPeer(p.id)
+  }
+  loadPeers()
+  window.addEventListener('focus',loadPeers)
   register({
     async subagent(id){
       const record=[...s.children.values()].flat().find(r=>r.id===id)
@@ -1008,7 +1113,30 @@ export function startNavigation(){
       navigation()
     }
   })
+  let press,opened
+  function cancelPress(){clearTimeout(press?.timer);press=null}
+  document.addEventListener('pointerdown',e=>{
+    cancelPress()
+    opened=null
+    if(e.pointerType!=='touch'||!e.isPrimary)return
+    const row=e.target.closest('[data-context]')
+    if(!row)return
+    press={x:e.clientX,y:e.clientY,timer:setTimeout(()=>{
+      if(!row.isConnected)return
+      opened=row
+      doAction('context',row.dataset.context,row,e)
+    },550)}
+  })
+  document.addEventListener('pointermove',e=>{
+    if(press&&Math.hypot(e.clientX-press.x,e.clientY-press.y)>8)cancelPress()
+  })
+  for(const name of ['pointerup','pointercancel'])document.addEventListener(name,cancelPress)
+  document.addEventListener('click',e=>{
+    if(opened?.contains(e.target)){e.preventDefault();e.stopImmediatePropagation();opened=null}
+  },true)
   document.addEventListener('contextmenu',e=>{
+    cancelPress()
+    if(opened?.contains(e.target)){e.preventDefault();return}
     const row=e.target.closest('[data-context]')
     if(!row)return
     e.preventDefault()

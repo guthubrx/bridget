@@ -1,7 +1,8 @@
 // Une seule fenêtre. L'espace de travail reste monté, y compris le terminal,
 // la position du fil et la sélection du texte. Seule la destination est remplacée.
 import { $,state as s,target,theme,api,register,go,doAction,button,waiting,empty,errorHtml,dismiss,closeDialog } from './ui.mjs'
-import { stations,browser } from './client.mjs'
+import {rememberPage} from './passage.mjs'
+import { stations,browser,current } from './client.mjs'
 import { machineNames } from './subscriptions.mjs'
 import { markWork } from './mission.mjs'
 import { startActivity } from './activity.mjs'
@@ -45,6 +46,7 @@ export function leaveOverview(){
 async function returnToWork(){
   if(!s.screen)return
   leaveOverview()
+  if(browser)rememberPage(s.f?.id,current?.id)
   navigation()
   header()
   const msg=$('#msg')
@@ -166,6 +168,7 @@ async function destination(id,{top=0}={}){
   s.rail.basculerMobile(false)
   s.returnScreen=null
   s.screen=id
+  if(browser&&id!=='tools')rememberPage(s.f?.id,current?.id,null,id)
   s.screenTitle=id==='tools'?s.toolTitle||titles.tools:titles[id]
   s.draftWarnings=null
   if(id!=='activity')s.activity.visible=null

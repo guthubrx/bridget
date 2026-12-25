@@ -1,4 +1,6 @@
-import { limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
+import {runway} from './buffer.mjs'
+import {address} from './passage.mjs'
+import { browser,current as post,limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
 import { mountResults,publications,startResults } from './results.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
@@ -317,7 +319,7 @@ function assistant(m,j,receipt=j){
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
     (receipt?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
-    '<span class="gap"></span>'+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
+    '<span class="gap"></span>'+linkButton(m)+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     messageGestures(m)+
     '<time class="msgTime" data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time>'+
     '</div>'+(fallbackNotice?'<div class="audioFallback" role="status">'+icon('Info',14)+'<span>'+esc(fallbackNotice)+'</span></div>':'')+
@@ -388,7 +390,7 @@ function display(m){
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
     '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Transmis pendant le travail':'Sera lu à la prochaine pause')+'</small>':'')+
-    button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
+    linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
 wakeNote(j)+priorActivity(m,openStates)+
     (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')
@@ -545,6 +547,9 @@ function buildHtmlAudio(voice){
   audio.load()
   return {audio,url}
 }
+function linkButton(m){
+  return browser?button('copyPassage','Link','','Copier le lien vers ce message.','small',m.id):''
+}
 function updatePlayerChrome(current){
   const rail=$('.audioPlayer')
   if(!rail||player!==current)return
@@ -619,7 +624,7 @@ function prefetchGapless(current,index){
   })
   current.loading.set(index,promise)
   promise.then(()=>{
-    if(player===current&&!current.ended)scheduleGapless(current)
+    if(player===current&&!current.ended&&!current.buffering)scheduleGapless(current)
   }).catch(error=>{
     if(player===current&&index===current.nextToSchedule){
       releaseVoice()
@@ -860,6 +865,7 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
   audioNotices.delete(m.id)
   const level=activeBriefLevel()
   const requestedSource=selection?'selection':full?'body':activeVersion(m)?'summary':undefined
+  const started=performance.now()
   const request={id:m.id,auto,mode:!selection&&!full&&level!=='complet'&&!activeVersion(m)?'brief':'full',phrase}
   preparing=request
   renderConversation()
@@ -902,8 +908,11 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
       preparing=null
       player=current
       renderConversation()
+      current.buffering=true
       prefetchAhead(current,segment+1)
-      if(player===current)await playVoice(current,{auto})
+      await runway(firstBuf.duration,started,[current.loading.get(segment+1),current.loading.get(segment+2)])
+      current.buffering=false
+      if(player===current&&!current.paused&&!current.attempt)await playVoice(current,{auto})
       return
     }catch{
       ctx?.close().catch(()=>{})
@@ -915,7 +924,9 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
   player={kind:'html',id:request.id,auto,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
   renderConversation()
   if(segment+1<total)prefetchAhead(player,segment+1)
-  if(player?.audio===audio)await playVoice(player,{auto})
+  const pending=player
+  await runway(audio.duration||0,started,[pending.cache.get(segment+1)])
+  if(player===pending&&!pending.attempt)await playVoice(pending,{auto})
 }
 async function withWriter(id,b,listen,{full=false}={}){
   const m=message(id)
@@ -998,6 +1009,10 @@ export function startConversation(){
       renderConversation({earlier:true})
     },
     version(id){const m=message(id);versions.set(m.id,!activeVersion(m));renderConversation()},
+    async copyPassage(id){
+      await api.copy({text:address(s.f.id,post?.id,id)})
+      toast('Lien copié. L’accès au poste reste nécessaire.')
+    },
     async copy(id){await api.copy({text:textOf(id)});toast('Texte copié.')},
     listenFrom:({id,text,prefix})=>speakMessage(id,{full:true,from:{text,prefix}}),
     recover:key=>go('insert',job(key).payload.question),
