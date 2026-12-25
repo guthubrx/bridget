@@ -46,7 +46,9 @@ function port(value){
   requireThat(Number.isInteger(value)&&value>0&&value<=65535,'Port du poste invalide.')
   return value
 }
-const offline='Poste injoignable ou identité non vérifiée. Consultez le reçu avant de renouveler une demande.'
+const offline='Poste injoignable. La liaison avec le poste du fil a été interrompue.'
+const unverified='L’identité du poste n’a pas pu être vérifiée. Vérifiez le certificat du poste dans les réglages de la liaison.'
+const transient=new Set(['ECONNRESET','ETIMEDOUT','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','EPIPE','EAI_AGAIN'])
 const version=1
 const max=18*1024*1024
 
@@ -116,7 +118,7 @@ export async function connectPeers({config,dir,receive,admin}){
     const data=JSON.stringify({version,from:id,to,op,device,body})
     requireThat(Buffer.byteLength(data)<=max,'Appel trop volumineux. Réduisez la taille de l’envoi.')
     const selected={...identity,ca:[peer.cert],host:peer.host,port:peer.port,servername:dns(to),agent:false,
-      checkServerIdentity:(name,cert)=>checkServerIdentity(name,cert)||(cert.fingerprint256===peer.fp?undefined:Error(offline))}
+      checkServerIdentity:(name,cert)=>checkServerIdentity(name,cert)||(cert.fingerprint256===peer.fp?undefined:Error(unverified))}
     return new Promise((resolve,reject)=>{
       const req=request({...selected,path:'/bureau/1',method:'POST',
         headers:{'content-type':'application/json','content-length':Buffer.byteLength(data)}},async res=>{
@@ -129,7 +131,10 @@ export async function connectPeers({config,dir,receive,admin}){
       const opening=setTimeout(()=>req.destroy(),5000)
       req.on('socket',socket=>socket.once('secureConnect',()=>clearTimeout(opening)))
       req.on('close',()=>clearTimeout(opening))
-      req.on('error',()=>reject(Error(offline)))
+      req.on('error',error=>{
+        const certificate=error.message===unverified||/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER/.test(error.code||'')
+        reject(Object.assign(Error(certificate?unverified:offline),{temporary:transient.has(error.code)}))
+      })
       req.setTimeout(op==='admin'&&!['anchorScope','anchors','measures'].includes(body?.action)?3600000:body?.name==='changes'?6000:125000,()=>req.destroy())
       req.end(data)
     })
@@ -144,12 +149,22 @@ export async function connectPeers({config,dir,receive,admin}){
   }
   async function consult(to,q,device){
     const summary=q.name==='tree'||q.name==='thread'&&Object.keys(q.params).length===1&&q.params.id
-    if(!summary)return invoke(to,'view',q,device)
+    const read=['tree','thread','changes','stations','piece','story','steps','stepDetail','list','overview','subagents','directory'].includes(q.name)
+    const request=async()=>{
+      try{return await invoke(to,'view',q,device)}
+      catch(error){
+        if(!read&&[offline,unverified].includes(error.message))
+          throw Error(error.message+' Vérifiez le résultat sur le poste du fil avant de répéter cette action.')
+        if(!read||!error.temporary)throw error
+        return invoke(to,'view',q,device)
+      }
+    }
+    if(!summary)return request()
     const key=JSON.stringify([to,device,q.name,q.params.id])
     const now=Date.now()
     for(const [k,v] of copies)if(now-v.time>8*3600000)remove(k)
     let value
-    try{value=await invoke(to,'view',q,device)}
+    try{value=await request()}
     catch(e){
       const last=copies.get(key)
       if(!last||e.message!==offline)throw e

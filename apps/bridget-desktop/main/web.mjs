@@ -44,13 +44,16 @@ export class Devices {
     return token
   }
   token(headers){return (headers.cookie||'').split(';').map(x=>x.trim()).find(v=>v.startsWith(cookie+'='))?.slice(cookie.length+1)}
-  lookup(headers,principal){
+  lookup(headers,principal,renew){
     const value=this.token(headers)
     if(!value||value.length!==43)return null
     const now=Date.now()
     const device=this.s.one('SELECT id,last FROM devices WHERE hash=? AND principal=? AND expires>?',sum(value),sum(principal),now)
     // Un navigateur utilisé reste associé : seul un mois sans visite redemande un code.
-    if(device&&now-device.last>60000)this.s.run('UPDATE devices SET last=?,expires=? WHERE id=?',now,now+lifetime*1000,device.id)
+    if(device&&now-device.last>60000){
+      this.s.run('UPDATE devices SET last=?,expires=? WHERE id=?',now,now+lifetime*1000,device.id)
+      renew?.()
+    }
     return device?.id
   }
   list(){return this.s.all('SELECT id,name,created,last,expires FROM devices WHERE expires>? ORDER BY last DESC',Date.now())}
@@ -122,14 +125,22 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
       if(headers.origin!==origin||headers['sec-fetch-site']&&headers['sec-fetch-site']!=='same-origin'||
         !guard.ecritureAutorisee({methode:method,origine:headers.origin,secFetchSite:headers['sec-fetch-site']},[origin],{exigerOrigine:true}))throw denied()
     }
+    const renew=()=>res.setHeader('Set-Cookie',cookie+'='+devices.token(headers)+'; Max-Age='+lifetime+scope)
+    const id=devices.lookup(headers,principal,path==='logout'||path==='pair'?null:renew)
+    // Vérification locale au portail, indépendante du poste qui héberge le fil.
+    if(!writing&&path==='session')return json(res,200,{associated:Boolean(id)})
     if(!writing&&path==='deconnecte'){
+      if(id){
+        res.writeHead(303,{Location:base})
+        return res.end()
+      }
       const locked=page.slice(0,page.indexOf('<main>'))+
-        '<main class="lockedScreen"><h1>Accès expiré</h1><p>Le bureau a fermé cette session. Les données restent sur leurs postes.</p>'+
+        '<main class="lockedScreen"><h1>Navigateur non reconnu</h1><p>Ouvrez le Bureau dans le navigateur déjà associé. Si vous avez changé de navigateur ou effacé ses données, utilisez un nouveau code. Vos conversations restent sur leurs postes.</p>'+
         '<a href="./">Associer de nouveau ce navigateur</a></main></body></html>'
       return send(res,types['.html'],locked)
     }
-    const id=devices.lookup(headers,principal)
-    if(id&&!writing&&!path)res.setHeader('Set-Cookie',cookie+'='+devices.token(headers)+'; Max-Age='+lifetime+scope)
+    if(id&&!writing&&!path)renew()
+    if(!writing&&path==='check-session.js')return send(res,types['.js'],await readFile(join(renderer,path)))
     if(shared&&!writing&&path==='portal-entry.js')return send(res,types['.js'],await readFile(join(renderer,path)))
     if(writing&&path==='pair'){
       let token,target=''
@@ -151,7 +162,12 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
     }
     const component=shared&&!writing&&(path==='service-access.mjs'||/^vendor\/service-[a-z_-]+\.(?:mjs|css)$/.test(path))
     if(!id&&!component){
-      if(!writing&&!path)return send(res,types['.html'],access(raw))
+      if(!writing&&!path){
+        // Un lien externe peut arriver sans le cookie Strict. Vérifier depuis notre origine.
+        const form=access(raw)
+        return send(res,types['.html'],headers['sec-fetch-site']==='cross-site'?
+          form.replace('</head>','<script defer src="./check-session.js"></script></head>'):form)
+      }
       if(!writing&&path===logoPath)return send(res,types['.svg'],await readFile(join(renderer,logoPath)))
       throw new Problem(401,'Cet appareil doit être associé depuis les paramètres du bureau.')
     }

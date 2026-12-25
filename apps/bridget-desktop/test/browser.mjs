@@ -148,6 +148,25 @@ try{
   await page.click('[data-act=returnToWork]')
   await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
   await page.waitForSelector('#msg')
+  // Un refus isolé ne doit ni fermer le fil ni rejouer une écriture.
+  assert.deepEqual(await page.evaluate(async()=>{
+    const {client}=await import('./client.mjs')
+    const original=window.fetch
+    const counts={changes:0,draft:0}
+    window.fetch=(url,options)=>{
+      if(url==='./api'&&options.body?.includes('testInterruption')){
+        const {name}=JSON.parse(options.body)
+        if(++counts[name]===1)return Promise.resolve(new Response(null,{status:401}))
+        return Promise.resolve(Response.json({ok:true,value:42}))
+      }
+      return original(url,options)
+    }
+    try{
+      const value=await client.changes({testInterruption:true})
+      const message=await client.draft({testInterruption:true}).catch(error=>error.message)
+      return {counts,value,warning:message.includes('avant de répéter'),locked:document.body.inert}
+    }finally{window.fetch=original}
+  }),{counts:{changes:2,draft:1},value:42,warning:true,locked:false})
   await checkReading(page)
   await checkRateLimitRecovery(ctx,origin,output)
   await page.locator('.as-brand-logo img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())

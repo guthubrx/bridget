@@ -24,6 +24,26 @@ function fixture(t){
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true})})
   return {dir,store,devices}
 }
+test('le portail distingue une association active, retirée ou absente sans contacter le poste',async t=>{
+  const {request,post,pair,devices,store,calls}=await portal(t)
+  const {cookie}=await pair()
+  const check=headers=>request('session',{},headers).then(r=>r.json())
+  assert.deepEqual(await check({}),{associated:false})
+  assert.deepEqual(await check({cookie,'X-Authenticated-Sub':'autre'}),{associated:false})
+  assert.deepEqual(await check({cookie}),{associated:true})
+  assert.match(await (await request('',{},{'sec-fetch-site':'cross-site'})).text(),/check-session.js/)
+  assert.doesNotMatch(await (await request('',{},{'sec-fetch-site':'same-origin'})).text(),/check-session.js/)
+  assert.equal((await request('deconnecte',{},{cookie})).status,303)
+  assert.equal(calls.length,0)
+  store.run('UPDATE devices SET last=?',Date.now()-120000)
+  const active=await post('api',JSON.stringify({name:'tree',params:{}}),{cookie})
+  assert.equal(active.status,200)
+  assert.match(active.headers.get('set-cookie'),/Max-Age=2592000; Path=\/bureau\/; HttpOnly; Secure; SameSite=Strict/)
+  devices.revoke(devices.list()[0].id)
+  assert.deepEqual(await check({cookie}),{associated:false})
+  assert.match(await (await request('deconnecte',{},{cookie})).text(),/Navigateur non reconnu/)
+})
+
 async function portal(t,options={}){
   const {devices,...rest}=fixture(t)
   const calls=[]
