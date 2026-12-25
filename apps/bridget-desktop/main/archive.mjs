@@ -10,7 +10,7 @@ import { setImmediate as giveTime } from 'node:timers/promises'
 import { requireThat, uuid } from './store.mjs'
 import { bounded,storedLimit } from './workspace.mjs'
 import { run } from './system.mjs'
-import { writable } from './custody.mjs'
+import { custody,writable } from './custody.mjs'
 
 const prefix='orchestration_v2_projection_'
 const list=v=>Array.isArray(v)?v:[]
@@ -77,7 +77,10 @@ function groupRootName(value){
 }
 export function importedProject(row,roots){
   const name=groupRootName(row.groupName),id=roots.get(name)
-  return uuid(row.groupIdentity)&&id?{id,name}:null
+  const identity=row.groupIdentity
+  if(!id||typeof identity!=='string'||!identity||identity.length>240||
+    identity.trim()!==identity||/[\p{Cc}\p{Cf}]/u.test(identity))return null
+  return row.groupName.trim()!==name||identity===id?{id,name}:null
 }
 
 export class Reader {
@@ -320,6 +323,28 @@ export class Archive {
           address,title,group,root,archived,existing,imported,updated,fetched,forked:!!forkedFrom
         }))}
     }finally{reader.close()}
+  }
+  syncImportedProjects(rows){
+    if(!rows.length)return false
+    const s=this.s
+    return s.transaction(()=>{
+      let changed=false
+      for(const row of rows){
+        // Ne reprendre que les fiches liées à ce fil exact, dont ce poste est responsable.
+        const agents=s.all(`SELECT DISTINCT a.id FROM origins o
+          JOIN threads t ON t.id=o.thread
+          JOIN agents a ON a.id=t.agent AND a.address=o.address
+          WHERE o.source=? AND o.remote=? AND o.address=? AND a.kind='contact'
+          AND t.agent=t.target AND t.archived=0 AND NOT EXISTS (
+            SELECT 1 FROM threads other JOIN origins x ON x.thread=other.id
+            WHERE other.agent=a.id AND x.source=o.source AND x.address=o.address AND x.remote<>o.remote
+          )`,origin,row.thread_id,row.address)
+        for(const agent of agents){
+          if(custody(s,agent.id).state==='active'&&s.syncAgentProjectFromT3(agent.id,row.groupProject))changed=true
+        }
+      }
+      return changed
+    })
   }
   async syncTarget(row){
     const s=this.s
