@@ -174,7 +174,7 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
  .browser #appShell .as-topbar{min-height:48px;padding-inline:5px;gap:3px}
  .browser #appShell .as-topbar-left{gap:4px}
  .browser #appShell #heading{gap:2px;min-width:0}
- .browser #appShell .as-topbar .name{max-width:45vw;font-size:14px}
+ .browser #appShell .as-topbar .name{max-width:45vw;font-size:14px;min-height:36px}
  .browser .as-topbar #tools .bt{min-width:36px;min-height:36px}
  /* En navigation mobile, seule la feuille du dessus reste visible et interactive. */
  .browser #appShell .as-main-col[inert],.browser #app[inert],.browser #app[inert] #appShell #appSidebar{visibility:hidden}
