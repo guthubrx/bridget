@@ -17,6 +17,18 @@ variantes peuvent être archivées dans l'historique de `main`. Supprimer les
 builds reproductibles inutilisés après vérification des processus et verrous.
 Cette décision ne demande pas d'interrompre les missions métier ou T3.
 
+## Délai de fusion et suivi des tests (François, 25 décembre 2026)
+
+Fusionner dès que les contrôles bloquants et les revues requises sont verts.
+Attendre aussi `tests-e2e-baseline` uniquement si le lot touche un comportement
+couvert par cette suite, ses tests ou leur exécution. Dans ce cas, comparer
+les échecs à la base exacte et traiter toute régression avant fusion.
+Pour les autres lots, poursuivre la livraison sans attendre ce contrôle.
+Après fusion, comparer les tests en échec sur le commit de fusion de `main`
+à ceux de son premier parent. Vérifier que les deux journaux sont complets.
+Traiter les nouveaux échecs et signaler toute comparaison impossible.
+Un échec intermittent reste à diagnostiquer.
+
 ## Avancement : développement par lots, vérification utile
 
 Consigne utilisateur du31octobre2026 : privilégier les développements utiles,

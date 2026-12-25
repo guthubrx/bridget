@@ -1,6 +1,7 @@
 name: Repository hygiene
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
