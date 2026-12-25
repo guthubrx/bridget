@@ -4218,13 +4218,14 @@ pub(crate) fn tools() -> Vec<Value> {
                     "payload": { "type": "object", "description": "Données structurées de l'artefact. Pour kind=html, inclure html (document complet autonome), data (données injectées) et inline_height_hint (0..1200) ; aucune URL, CDN ou dépendance externe. Pour image/fichier avec blob, inclure blob_digest SHA-256 et media_type." },
                     "sources": {
                         "type": "array", "minItems": 1, "maxItems": 100,
+                        "description": "Pour une source agent_computed, indiquez content_digest (empreinte SHA-256 du contenu source) et transformations (au moins une étape du calcul).",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "source_kind": { "enum": ["remote", "local_project", "user_supplied", "agent_computed", "restored"] },
                                 "locator": { "type": "string", "minLength": 1 },
                                 "fetched_at": { "type": ["integer", "null"] },
-                                "content_digest": { "type": ["string", "null"], "description": "SHA-256 du contenu source lorsque disponible." },
+                                "content_digest": { "type": ["string", "null"], "description": "SHA-256 du contenu source, obligatoire pour agent_computed, local_project, remote et restored." },
                                 "citation": { "type": "string", "minLength": 1 },
                                 "units": { "type": ["string", "null"] },
                                 "transformations": { "type": "array", "items": { "type": "string" } },

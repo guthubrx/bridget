@@ -2860,10 +2860,10 @@ pub(super) fn on_artifact_publish(
             "publication_interrupted",
             "La publication a été interrompue avant validation. Aucun artefact partiel n'a été créé.",
         ),
-        Err(ArtifactServiceError::Validation(_)) => artifact_publication_refusal(
-            "publication_refused",
-            "La publication ne respecte pas les règles d'artefact et de provenance.",
-        ),
+        // Les erreurs de validation ne contiennent que des libellés de champs et des règles fixes.
+        Err(ArtifactServiceError::Validation(message)) => {
+            artifact_publication_refusal("publication_refused", &message)
+        }
         Err(ArtifactServiceError::Store(_) | ArtifactServiceError::BlobStore(_)) => {
             artifact_publication_refusal(
                 "storage_unavailable",
