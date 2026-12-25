@@ -242,19 +242,19 @@ test('accès expiré, taille des requêtes, cadence et aucun contournement par u
 })
 
 test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
-  for(const name of ['terminal','input','openFiles','console','page','deviceCode','deviceRevoke','devices','peer','constructor','__proto__',
+  for(const name of ['terminal','input','openFiles','console','page','deviceCode','devicePolicy','deviceRevoke','devices','peer','constructor','__proto__',
     'transferInfo','prepareTransfer','commitTransfer','abortTransfer']){
     assert.equal(allowedRemote(name,{}),false,name)
     await assert.rejects(handleRemote({commands:{[name]:()=>true}},{name,params:{}}),/poste/)
   }
   assert.equal(allowedRemote('decision'),true)
   // Un pair ne gère jamais les appareils d'un autre poste par ce chemin.
-  assert.deepEqual([...deviceCommands].sort(),['deviceCode','deviceRevoke','devices'])
+  assert.deepEqual([...deviceCommands].sort(),['deviceCode','devicePolicy','deviceRevoke','devices'])
   for(const name of ['confirm','decisionResult','agent','project','folders','editProject','settings','spawn','preview','folder','diff','link','syncControl','pieceData'])
     assert.equal(allowedRemote(name,{}),true,name)
   // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
   const window=readFileSync(new URL('../preload.cjs',import.meta.url),'utf8').match(/const methods = \[([\s\S]*?)\]/)[1].match(/'(\w+)'/g).map(x=>x.slice(1,-1))
-  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','closeReady','commitTransfer','copy','deviceCode','deviceRevoke','devices','external','input',
+  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','external','input',
     'openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','savePiece','stations','subscription','terminal','transferInfo','version'])
   for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
     assert.equal(allowedRemote(name,{}),true,name)
@@ -697,4 +697,34 @@ test('un navigateur associé gère les appareils et reste associé tant qu’il 
   await web('deviceRevoke',{id:device.id})
   assert.deepEqual((await web('devices')).devices,[])
   assert.throws(()=>station.invoke({name:'deviceCode',params:{},station:'ailleurs'},'téléphone'),/inaccessible/)
+})
+
+test('les durées restent dans le profil et une consultation de la passerelle ne prolonge rien',async t=>{
+  const {request,pair,devices,store}=await portal(t)
+  const {cookie}=await pair()
+  const defaults={days:30,idle:1800,maximum:28800}
+  assert.deepEqual({...devices.policy()},defaults)
+  const now=Date.now()
+  store.run('UPDATE devices SET last=?',now-120000)
+  const read=async()=>await (await request('session-policy',{},{cookie})).json()
+  assert.deepEqual(await read(),{associated:true,idle:1800,maximum:28800})
+  assert.equal(devices.list()[0].last,now-120000)
+  const unlimited={days:0,idle:0,maximum:0}
+  devices.configure(unlimited)
+  assert.deepEqual({...new Devices(store).policy()},unlimited)
+  assert.equal(devices.list()[0].expires,Number.MAX_SAFE_INTEGER)
+  assert.deepEqual(await read(),{associated:true,idle:0,maximum:0})
+  assert.match((await request('',{},{cookie})).headers.get('set-cookie'),/Max-Age=34560000/)
+  for(const key of Object.keys(defaults))assert.throws(()=>devices.configure({...defaults,[key]:-1}),/invalide/)
+  assert.deepEqual({...devices.policy()},unlimited)
+  devices.configure({days:7,idle:900,maximum:86400})
+  assert.equal(devices.list()[0].expires,devices.list()[0].last+7*86400000)
+  store.run('UPDATE devices SET expires=?',now-1)
+  devices.configure(unlimited)
+  assert.equal((await read()).associated,false)
+  const second=await pair()
+  devices.revoke(devices.list()[0].id)
+  assert.equal((await (await request('session-policy',{},{cookie:second.cookie})).json()).associated,false)
+  devices.configure(defaults)
+  assert.deepEqual({...devices.policy()},defaults)
 })

@@ -18,7 +18,7 @@ const remote=new Set([
 ])
 export const allowedRemote=name=>remote.has(name)
 // Appareils de tous les postes : seul le portail qui répond au navigateur les demande aux pairs.
-export const deviceCommands=new Set(['devices','deviceCode','deviceRevoke'])
+export const deviceCommands=new Set(['devices','deviceCode','devicePolicy','deviceRevoke'])
 export function checkRequest(q){
   requireThat(q&&Object.getPrototypeOf(q)===Object.prototype&&typeof q.name==='string'&&q.params&&
     Object.getPrototypeOf(q.params)===Object.prototype,'Demande incomplète.')

@@ -32,12 +32,12 @@ function scoped(name,params){
     name==='intervene'||name==='decision'?jobs.get(params.key):threads.get(params.thread||params.id)
   return generations.has(owner)?{...params,generation:generations.get(owner)}:params
 }
-const localOnly=new Set(['stations','devices','deviceCode','deviceRevoke','ready','copy','version','closeReady','listen',
+const localOnly=new Set(['stations','devices','deviceCode','devicePolicy','deviceRevoke','ready','copy','version','closeReady','listen',
   'pageBounds','page','external','savePiece'])
 // Le terminal s'ouvre seulement dans l'application du poste.
 const forbidden=new Set(['input','terminal'])
 // Le portail qui a ouvert la page gère les appareils de tous les postes.
-const deviceCommands=new Set(['devices','deviceCode','deviceRevoke'])
+const deviceCommands=new Set(['devices','deviceCode','devicePolicy','deviceRevoke'])
 // Questions posées par le système dans la fenêtre du Mac, posées ici par la page.
 const questions=(name,p)=>name==='spawn'?['Lancer cet agent dans Bridget ?',(p.data?.name||'Cet agent')+' travaillera en lecture dans le projet choisi.','Lancer']:
   name==='intervene'&&p.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']:
