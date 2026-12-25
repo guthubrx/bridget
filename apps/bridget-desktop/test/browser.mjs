@@ -437,6 +437,11 @@ try{
   await focus(testThread.id)
   await ctx.setOffline(true)
   await page.waitForSelector('.offlineStatus')
+  await page.evaluate(async()=>{
+    const {go,fail}=await import(new URL('ui.mjs',location.href))
+    await go('reload').catch(fail)
+  })
+  assert.equal(await page.locator('#toast').filter({hasText:'Impossible de récupérer les données du Bureau'}).isVisible(),false)
   for(const text of ['Premier texte','Second texte','À retirer']){
     await page.fill('#msg',text)
     await page.click('#send')

@@ -1,4 +1,4 @@
-import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog } from './ui.mjs'
+import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import { initialize,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
@@ -25,7 +25,8 @@ function availability(time){
   }
   s.offline=time||null
   setReadOnly(s.offline)
-  if(!s.offline)lastContact=Date.now()
+  if(s.offline)dismissInterruptedRead()
+  else lastContact=Date.now()
 }
 async function refresh(){
   const rev=++refreshEpoch
