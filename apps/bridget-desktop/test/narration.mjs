@@ -15,7 +15,7 @@ function silence(ms){
   return b.toString('base64')
 }
 const fixture=`
-import {api,state,go} from './ui.mjs'
+import {api,state,go,theme} from './ui.mjs'
 import {renderConversation,startConversation} from './conversation.mjs'
 const owner={id:1,name:'Carnet de test',kind:'contact',auto_speak:true}
 state.agents.push(owner)
@@ -52,6 +52,7 @@ window.answer=({key,id},body)=>{
   state.f.messages.push({id:id+5,thread:'fil',role:'assistant',job:key,body,time:now(),meta:{turn:key,steps:3,status:'completed',started:now()-9000,ended:now()},files:[]})
   renderConversation()
 }
+window.setTheme=mode=>{theme.definirMode(mode);theme.appliquer()}
 window.act=name=>go(name)
 window.listen=id=>go('listen',id,document.createElement('button'))
 document.body.dataset.ready='true'
@@ -96,7 +97,7 @@ async function open({dark=false,phone=false,length=450,refuse=()=>false}={}){
     return route.fulfill({path:file,...(path.endsWith('.mjs')?{contentType:'text/javascript'}:{})})
   })
   await page.goto(address)
-  await page.evaluate(theme=>{document.documentElement.dataset.theme=theme},dark?'dark':'light')
+  await page.evaluate(mode=>window.setTheme(mode),dark?'dark':'light')
   await page.locator('body[data-ready=true]').waitFor()
   return page
 }
