@@ -5767,6 +5767,70 @@ fn register_artifact_fixture(state: &mut DaemonState, conn: &str, agent: &str) -
 }
 
 #[test]
+fn publication_artefact_calcule_indique_le_champ_manquant_et_accepte_le_guide() {
+    let root = std::env::temp_dir().join(format!("bridget-artifact-guide-{}", Uuid::new_v4()));
+    let (mut state, config) = recovery_fixture_state(&root);
+    let _peer = register_artifact_fixture(
+        &mut state,
+        "conn-artifact",
+        "a3d27a89-80d5-4e0f-9b84-cf5523ecb026",
+    );
+    state.artifact_root = config.db_path.with_extension("artifacts");
+    let line = include_str!("../../../skills/bridget/references/commandes.md")
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                r#"{"name":"bridget_publish_artifact","arguments":{"idempotency_key":"table-1"#,
+            )
+        })
+        .expect("exemple de publication dans le guide");
+    let example: serde_json::Value = serde_json::from_str(line).unwrap();
+    let publication: ArtifactPublicationV1 =
+        serde_json::from_value(example["arguments"].clone()).unwrap();
+    let shared = Arc::new(Mutex::new(state));
+    let publish = |publication: &ArtifactPublicationV1| {
+        handle_wrapper_message(
+            "conn-artifact",
+            WrapperToDaemon::ArtifactPublish {
+                contract_version: ARTIFACT_CONTRACT_VERSION,
+                canonical_publication: publication.canonical_bytes(),
+            },
+            &shared,
+        )
+    };
+
+    let mut invalid = publication.clone();
+    invalid.sources[0].locator = "/projet/chemin-prive".into();
+    invalid.sources[0].content_digest = None;
+    for field in ["content_digest", "transformations"] {
+        let Some(DaemonToWrapper::ArtifactPublicationResult {
+            receipt_json: None,
+            refusal_code: Some(code),
+            refusal_message: Some(message),
+            ..
+        }) = publish(&invalid)
+        else {
+            panic!("refus explicite attendu pour {field}");
+        };
+        assert_eq!(code, "publication_refused");
+        assert!(message.contains(&format!("sources[0].{field}")));
+        assert!(!message.contains("/projet/chemin-prive"));
+        invalid.sources[0].content_digest = publication.sources[0].content_digest.clone();
+        invalid.sources[0].transformations.clear();
+    }
+    assert!(matches!(
+        publish(&publication),
+        Some(DaemonToWrapper::ArtifactPublicationResult {
+            receipt_json: Some(_),
+            refusal_code: None,
+            ..
+        })
+    ));
+    drop(shared);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn publication_artefact_sans_projet_reste_dans_la_portee_de_conversation() {
     let root = std::env::temp_dir().join(format!(
         "bridget-artifact-unbound-{}-{}",
