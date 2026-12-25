@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { chmodSync } from 'node:fs'
-import { requireThat } from './store.mjs'
+import { requireThat,uuid } from './store.mjs'
 
 // Le navigateur agit par le même service que la fenêtre du Mac : il a les mêmes
 // commandes, avec les mêmes confirmations. Seul le terminal reste sur le poste.
@@ -38,8 +38,15 @@ export async function handleRemote(service,q,device=''){
   const key='view:'+device
   if(name==='view')return service.store.setPref(key,{thread:params.thread,project:params.project})
   // Mineur 5 : un client distant ne peut jamais usurper source='t3' (manual:false).
-  const safeParams=name==='setAgentLabels'?{...params,manual:true}:
-    name==='voiceFollow'&&device&&device!=='desktop'?{...params,device}:params
+  let safeParams=params
+  if(name==='setAgentLabels')safeParams={...params,manual:true}
+  if(name==='voiceFollow'&&device&&device!=='desktop'){
+    // Un navigateur est identifié par le portail. Une fenêtre native relayée
+    // garde sa propre identité, qualifiée par le poste qui lui donne accès.
+    const listener=device.endsWith(':desktop')?
+      (uuid(params.device)?device+':'+params.device:null):device
+    safeParams={...params,device:listener}
+  }
   const result=await service.commands[name](safeParams)
   if(name==='tree')return {...result,view:service.store?.pref(key)||{},remote:true}
   return result
