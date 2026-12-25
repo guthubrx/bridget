@@ -38,6 +38,10 @@ describe('phrases lues pendant le travail',()=>{
       {type:'note',time:now,text:'Précision transmise.'},{type:'note',seq:3,time:now,text:'Réponse finale probable.'}]
     const f={id:'fil',messages:[{id:7,role:'user',job:'m',body:'Question',meta:{}}],jobs:[{key:'m',kind:'mission',phase:'working',started:start,events,details:{}}]}
     assert.deepEqual(texts(newPhrases(f,['m'],echoes(f),new Set(),now)),['Je commence.'])
+    // Le journal réel coupe un texte en deux : ni demi-phrase lue, ni réponse finale entamée.
+    f.jobs[0].events=[{type:'note',seq:1,time:now,text:'La commande est finie et `'},{type:'note',seq:4,time:now,text:'date` a répondu.'},{type:'tool',seq:5,time:now,text:'Bash'},
+      {type:'note',seq:6,time:now,text:'Début du bilan.'},{type:'note',seq:9,time:now,text:'Suite du bilan.'}]
+    assert.deepEqual(texts(newPhrases(f,['m'],echoes(f),new Set(),now)),['La commande est finie et `date` a répondu.'])
     f.jobs[0].ended=now
     assert.deepEqual(newPhrases(f,['m'],echoes(f),new Set(),now),[])
   })

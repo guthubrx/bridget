@@ -13,7 +13,7 @@ import { readEnvelope,relayTarget,withoutRelay } from './envelope.mjs'
 import { echoes } from './echoes.mjs'
 import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
 import { startSelection } from './selection.mjs'
-import { newPhrases } from './narration.mjs'
+import { newPhrases,wholeNotes } from './narration.mjs'
 
 export { prose }
 
@@ -210,7 +210,7 @@ function eventFamily(e){
 }
 function publicActivity(j){
   if(!j)return ''
-  const events=j.events||[]
+  const events=wholeNotes(j.events)
   const reportedDuration=j.ended&&Number.isFinite(j.details.duration)&&j.details.duration>=0
   const dt=duration(reportedDuration?j.details.duration*1000:(j.ended||Date.now())-j.started)
   const times='<time>'+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
@@ -236,7 +236,7 @@ function publicActivity(j){
   }).join('')
   const segments=blocks.length||!j.ended?storyHtml(blocks,{key:j.key,live:!j.ended&&j.phase==='working',openStates,detail:entries,voice:phraseControls}):''
   const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Travail en cours · '+dt
-  const full=j.details.steps&&(j.details.more||j.details.steps>events.length)
+  const full=j.details.steps&&(j.details.more||j.details.steps>(j.events||[]).length)
   const details=full?'<details class="ops" data-record="'+esc(j.key)+'"><summary data-tip="Ouvrir les opérations conservées par Bridget, par pages de cinquante.">'+
     icon('ChevronRight',14)+'Détail des opérations · '+j.details.steps+'</summary><div class="activityBody"></div></details>':''
   const body=(reported?note(reported):'')+publicLines+segments+details+
