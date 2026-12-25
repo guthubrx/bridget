@@ -21,8 +21,8 @@ function voiceControlsMarkup(){
   const owner=agent(s.f?.agent)
   if(!owner)return ''
   const autoOn=Boolean(owner.auto_speak)
-  const autoTip=autoOn?'Les réponses aux messages envoyés ici sont lues automatiquement dans cette fenêtre. Cliquer pour désactiver.':
-    'Lire automatiquement ici les réponses aux messages envoyés depuis cette fenêtre.'
+  const autoTip=autoOn?'Pour les messages envoyés ici, les phrases écrites pendant le travail sont lues au fur et à mesure, puis la réponse. Cliquer pour désactiver.':
+    'Lire automatiquement ici les phrases écrites pendant le travail, puis la réponse, pour les messages envoyés depuis cette fenêtre.'
   const voiceId=owner.voice||''
   const voiceShort=shortVoiceName(voiceId)
   const globalShort=shortVoiceName(s.prefs?.voice)||'Estelle'
@@ -409,7 +409,8 @@ async function toggleAutoSpeak(){
   const saved=await api.agentVoice({id:owner.id,autoSpeak:next})
   owner.auto_speak=saved?.auto_speak??(next?1:0)
   controls()
-  toast(next?'Lecture automatique des résumés activée pour cette discussion.':'Lecture automatique désactivée pour cette discussion.')
+  if(!next)await go('stop')
+  toast(next?'Lecture automatique activée : les phrases pendant le travail, puis la réponse.':'Lecture automatique désactivée pour cette discussion.')
 }
 function placeAbove(menu,anchor){
   const r=anchor.getBoundingClientRect()
