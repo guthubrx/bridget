@@ -36,6 +36,8 @@ def valid_code(code):
 
 # Ces faits sont attestés par l'appelant, jamais devinés dans un récit.
 FACTS = (
+    "escalation_effort_explicit",
+    "effort_not_exposed",
     "task_closed",
     "result_readable",
     "proof_complete",

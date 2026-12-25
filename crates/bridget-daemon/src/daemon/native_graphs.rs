@@ -4553,6 +4553,52 @@ fn task_is_cancellable_for_graph(st: &DaemonState, task_id: &str) -> bool {
         })
 }
 
+fn explain_escalation_effort(result: &mut Value, tier: u8, explicit_effort: bool) {
+    if tier == 0
+        || !explicit_effort
+        || result["code"] != "routing_candidate_unavailable"
+        || result["detail"]["blocking_axis"] != "effort"
+        || result["detail"]["axis_reason"] != "effort_not_exposed"
+    {
+        return;
+    }
+    let advice = "Vérifiez convergence.escalation.effort de cette étape. Au palier 1, aucune option compatible ne déclare un effort séparé. Pour un futur graphe, choisissez une combinaison compatible dans fleet.options. Si l’effort est facultatif, retirez-le et omettez le bloc escalation s’il ne reste aucune surcharge ni plusieurs candidats. Préservez les contraintes imposées et les résultats précédents. Ne rejouez pas le graphe.";
+    result["message"] = json!(advice);
+    result["detail"]["message"] = json!(advice);
+    result["detail"]["recovery"] = json!(advice);
+    result["detail"]["field"] = json!("convergence.escalation.effort");
+}
+
+#[test]
+fn escalation_effort_guidance_requires_explicit_override_and_catalogue_evidence() {
+    let original = json!({"code":"routing_candidate_unavailable","detail":{
+        "blocking_axis":"effort","axis_reason":"effort_not_exposed",
+        "admission":{"state":"not_recorded"}}});
+    for (tier, explicit) in [(0, true), (1, false)] {
+        let mut other = original.clone();
+        explain_escalation_effort(&mut other, tier, explicit);
+        assert_eq!(other, original);
+    }
+    let mut other = original.clone();
+    other["detail"]["axis_reason"] = json!("unsupported_value");
+    let before = other.clone();
+    explain_escalation_effort(&mut other, 1, true);
+    assert_eq!(other, before);
+    let mut result = original.clone();
+    explain_escalation_effort(&mut result, 1, true);
+    assert_eq!(
+        result["detail"]["admission"],
+        original["detail"]["admission"]
+    );
+    assert_eq!(result["detail"]["field"], "convergence.escalation.effort");
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("omettez le bloc")
+    );
+}
+
 /// Construit un message d'erreur lisible pour un refus d'admission de graphe en
 /// conservant les faits essentiels de `result["detail"]` (`stage`, `project_checks`,
 /// `field`, `cause`) afin que le message ne renvoie jamais vers un détail absent.
@@ -12558,7 +12604,13 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                         now,
                                     );
                                 }
-                                DaemonToWrapper::NativeDelegationResult { result } => {
+                                DaemonToWrapper::NativeDelegationResult { mut result } => {
+                                    let explicit_effort = current.steps[pos]
+                                        .convergence
+                                        .as_ref()
+                                        .and_then(|c| c.escalation.as_ref())
+                                        .is_some_and(|e| e.effort.is_some());
+                                    explain_escalation_effort(&mut result, tier, explicit_effort);
                                     let code = result["code"]
                                         .as_str()
                                         .or_else(|| result["error"].as_str())

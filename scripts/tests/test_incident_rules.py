@@ -40,6 +40,18 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_graph_escalation_requires_confirmed_correction(self):
+        code, action = "routing_candidate_unavailable", "bridget_delegate_graph"
+        facts = ("escalation_effort_explicit", "effort_not_exposed", "corrected")
+        for missing in facts:
+            subset = tuple(f for f in facts if f != missing)
+            self.assertEqual(evaluate(code, action, facts=subset)["verdict"], "send")
+        result = evaluate(code, action, facts=facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("convergence.escalation.effort", result["next_action"])
+        for flag in ("blocking", "unexpected"):
+            self.assertEqual(evaluate(code, action, facts=facts, **{flag: True})["verdict"], "send")
+
     def test_thread_receipt_requires_proven_mismatch_and_successful_ack(self):
         code = "receipt_obsolete"
         action = "bridget_thread"
