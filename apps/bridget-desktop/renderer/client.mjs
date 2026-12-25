@@ -59,7 +59,15 @@ const safeURL=address=>{
 }
 const denied=()=>{throw Error('Cette action se fait dans l’application Bridget Desktop de ce poste.')}
 export let limitedUntil=0
-async function post(path,body,headers,reading=false){
+let checkingSession
+function associated(){
+  if(!checkingSession)checkingSession=fetch('./session',{credentials:'same-origin',redirect:'error',
+    cache:'no-store',signal:AbortSignal.timeout(6000)})
+    .then(async response=>response.ok?(await response.json()).associated:undefined)
+    .catch(()=>undefined).finally(()=>{checkingSession=null})
+  return checkingSession
+}
+async function post(path,body,headers,reading=false,retry=false){
   const interrupted=()=>{throw Error(reading?
     'Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.':
     'Réponse interrompue. Vérifiez le résultat dans le Bureau avant de répéter cette action.')}
@@ -70,6 +78,9 @@ async function post(path,body,headers,reading=false){
     throw Object.assign(Error('Trop de demandes depuis ce navigateur. La lecture reprendra automatiquement dans une minute. Vérifiez le résultat avant de répéter une action.'),{status:429})
   }
   if(res.status===401){
+    const valid=await associated()
+    if(valid===true&&retry)return post(path,body,headers,reading,false)
+    if(valid!==false)interrupted()
     // Une navigation ferme aussi les lectures, délais et composants de la session.
     // Ne pas retirer les nœuds pendant que ses autres réponses sont encore en vol.
     document.body.inert=true
@@ -88,9 +99,11 @@ function call(name,params={},station=''){
     requestsSentHere.set(params.key,params.thread)
     if(requestsSentHere.size>200)requestsSentHere.delete(requestsSentHere.keys().next().value)
   }
+  const retry=['stations','changes','tree','thread'].includes(name)
   return native?(station?native.remote(name,params,station):native[name](params)):
     post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
-      name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op))
+      retry||name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op),
+      retry)
 }
 export async function initialize(){
   stations=await call('stations')
