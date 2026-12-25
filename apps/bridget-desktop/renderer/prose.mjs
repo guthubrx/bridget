@@ -113,6 +113,11 @@ export function renderInline(text, { hasFiles = false } = {}) {
   work = work.replace(/\[([^\]\n]{1,250})\]\((file:\/\/\/[^\s)]+)\)/g, (_, label, url) =>
     stash('<span class="gk-chip-file" data-tip="' + esc(url) + '">' + FILE_SVG + esc(label) + '</span>'))
 
+  // Un chemin local ne donne aucun droit de téléchargement sur le poste.
+  work = work.replace(/\[([^\]\n]{1,250})\]\(<(\/[^<>\r\n]{1,2048})>\)/g, (_, label, path) =>
+    stash('<span class="gk-chip-file" data-tip="' + esc(path) + '">' + FILE_SVG +
+      esc(label) + ' · fichier local</span>'))
+
   // 4. Mentions de compétences ($be-ambitious, $my-specify-all)
   work = work.replace(/(^|[\s([{"'«])\$([a-z][a-z0-9-]{2,40})\b/g, (_, prefix, skill) =>
     prefix + stash('<span class="gk-chip-skill">' + CUBE_SVG + esc(skill) + '</span>'))

@@ -265,6 +265,8 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     steps:q=>s.history.steps(q),
     story:({id,turn,before})=>s.history.story({id,turn,before}),
     shownImages:({id,file})=>s.history.shown({id,file}),
+    publication:q=>archive.publication(q),
+    resultCatalogue:q=>archive.catalogue(q),
     stepDetail:q=>s.history.detail(q),
     archiveList:q=>archive.list(q),
     archiveImport:async q=>{

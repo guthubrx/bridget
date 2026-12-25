@@ -809,6 +809,10 @@ export class Store {
       this.all('SELECT * FROM messages WHERE thread=? ORDER BY time DESC,id DESC LIMIT 60',id).reverse()
     if(around)messages.push(...this.all('SELECT * FROM messages WHERE thread=? AND (time,id)>=(?,?) ORDER BY time,id LIMIT 40',id,anchor.time,anchor.id))
     for(const m of messages){
+      if(m.role==='assistant'&&m.meta?.origin==='t3'&&m.meta.steps&&m.meta.turn&&!m.meta.partial){
+        const results=this.history.publications(id,m.meta.turn)
+        if(results.length)m.results=results
+      }
       if(m.meta?.steps>0&&m.meta?.turn&&['running','queued','pending'].includes(m.meta.status)){
         m.meta={...m.meta,story:this.history.story({id,turn:m.meta.turn}).blocks}
       }

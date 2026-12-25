@@ -1,4 +1,5 @@
 import { limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
+import { mountResults,publications,startResults } from './results.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
   done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
@@ -311,7 +312,7 @@ function assistant(m,j,receipt=j){
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
   return '<article data-message="'+m.id+'">'+header+
-    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
+    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+publications(m)+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
@@ -438,6 +439,7 @@ export function renderConversation({end=false,earlier=false}={}){
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
+  mountResults(host,f,speakMessage)
   markWork()
   wiredSteps(host,f,{openStates,voice:phraseControls,afterStory:part=>{hydrateImageThumbs(part,f.project);keepOpen(part)}})
   hydrateImageThumbs(host,f.project)
@@ -938,6 +940,7 @@ async function intervene(key,operation,args){
   await go('reload')
 }
 export function startConversation(){
+  startResults()
   startSelection(speakMessage)
   // Ne pas reconstruire le fil ni replier un outil pour actualiser la durée.
   setInterval(()=>{

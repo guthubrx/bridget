@@ -99,3 +99,27 @@ test('un ancien reçu sans admission ne sollicite plus la liaison en continu et 
   await read(jobs,inspect)
   assert.equal(seen.filter(key=>key==='ancien').length,3)
 })
+
+test('une publication du tour final, sans aperçus ni accès depuis un autre fil',async t=>{
+  const s=new Store(':memory:'),p=s.project('/projet')
+  t.after(()=>s.close())
+  const a=s.agent(p.id,{kind:'auto',name:'Lecture'})
+  const f=s.newThread(a.id),other=s.newThread(a.id),turn='t3:run:exemple'
+  const meta={turn,origin:'t3',steps:3,status:'completed'}
+  const message=s.message(f.id,'assistant','Texte intact',{meta})
+  for(const [position,label] of ['t3-code.html_preview','t3-code.html_preview','t3-code.html_render'].entries()){
+    s.history.saveStep(f.id,turn,{ref:String(position),position,time:1,kind:'dynamic_tool',label,status:'completed',
+      detail:{toolName:label,input:JSON.stringify({html:'<strong>Résultat</strong>'}),output:JSON.stringify({htmlRender:{title:'Essai',attachmentId:'exemple-html'}})}})
+  }
+  const page=s.thread(f.id)
+  assert.equal(page.messages[0].body,'Texte intact')
+  assert.equal(page.messages[0].results.length,1)
+  const event=page.messages[0].results[0]
+  const {Archive}=await import('../main/archive.mjs')
+  const archive=new Archive({store:s,source:'/inaccessible'})
+  assert.equal((await archive.publication({id:f.id,message,event})).html,'<strong>Résultat</strong>')
+  await assert.rejects(archive.publication({id:other.id,message,event}))
+  await assert.rejects(archive.publication({id:f.id,message,event:event-1}))
+  assert.equal(archive.catalogue({id:f.id}).length,1)
+  assert.equal(archive.catalogue({id:other.id}).length,0)
+})

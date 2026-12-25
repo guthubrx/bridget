@@ -1,0 +1,1 @@
+La clé du résultat associe poste, fil, message et étape. Les données originales restent dans messages, steps et outputs. Une épingle ne confère aucun accès. Comparaison de tableaux sur colonnes et unités identiques, date du message conservée.

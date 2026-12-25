@@ -25,7 +25,7 @@ const modifying=new Set(['agent','project','group','ungroup','label','unlabel','
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
 // le statut et les notifications restent disponibles, sans différer un envoi.
-const readsJournal=new Set(['tree','thread','list','findMessages','steps','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
+const readsJournal=new Set(['tree','thread','list','findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
 
 export async function listen(server,...args){
   server.listen(...args)

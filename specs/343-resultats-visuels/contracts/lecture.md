@@ -1,0 +1,1 @@
+Lecture uniquement, limitée au fil autorisé. Index sans contenu. Au détail, vérifier le lien du message et de la publication terminée, limiter les tailles et refuser les chemins arbitraires. Absence explicite et texte lisible si source indisponible.

@@ -1,0 +1,1 @@
+Dans apps/bridget-desktop exécuter npm ci puis npm run assets, npm run lint et npm test. Ouvrir le même tour publié à 390 et 1400 pixels, agrandir puis fermer, revenir au fil et comparer avec un second résultat. Vérifier le refus hors fil, le texte original, le clavier et le défilement. Refaire sur les trois installations.

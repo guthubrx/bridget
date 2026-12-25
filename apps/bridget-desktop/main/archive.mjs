@@ -1,5 +1,6 @@
 // La source est ouverte en lecture seule, sur demande ou suivi activé. Les fils
 // restent lisibles avec la seule base du bureau, même si la source disparaît.
+import { unpack } from './history.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
@@ -405,6 +406,50 @@ export class Archive {
       s.run('INSERT INTO origins(thread,source,remote,address,originRoot) VALUES (?,?,?,?,?)',f.id,origin,row.thread_id,row.address,row.root||'')
       return f
     })
+  }
+  catalogue({id,before=Number.MAX_SAFE_INTEGER}){
+    this.s.getThread(id)
+    requireThat(Number.isSafeInteger(before),'Repère incorrect.')
+    return this.s.all(`SELECT m.id AS message,m.time,substr(m.body,1,100) AS excerpt
+      FROM messages m WHERE m.thread=? AND m.role='assistant' AND m.id<?
+      AND (instr(m.body,'|---') OR instr(m.body,'| ---') OR m.files<>'[]' OR EXISTS(
+        SELECT 1 FROM steps x WHERE x.thread=m.thread AND x.turn=json_extract(m.meta,'$.turn')
+        AND x.kind='dynamic_tool' AND x.status='completed' AND x.label='t3-code.html_render'))
+      ORDER BY m.id DESC LIMIT 50`,id,before)
+  }
+  async publication({id,message,event}){
+    const row=this.s.one(`SELECT x.ref,x.turn,x.detail,o.bytes,r.remote FROM messages m
+      JOIN steps x ON x.thread=m.thread AND x.turn=json_extract(m.meta,'$.turn')
+      JOIN outputs o ON o.hash=x.detail LEFT JOIN origins r ON r.thread=m.thread AND r.source='t3'
+      WHERE m.thread=? AND m.id=? AND m.role='assistant' AND json_extract(m.meta,'$.origin')='t3'
+      AND json_extract(m.meta,'$.steps')>0 AND NOT coalesce(json_extract(m.meta,'$.partial'),0)
+      AND x.id=? AND x.status='completed' AND x.kind='dynamic_tool' AND x.label='t3-code.html_render'
+      AND length(o.bytes)<=2097152`,id,message,event)
+    requireThat(row,'Cette publication ne fait pas partie de cette réponse.')
+    const detail=unpack(row.bytes,4*1024*1024,row.detail)
+    const result=JSON.parse(detail.output).htmlRender
+    requireThat(detail.toolName==='t3-code.html_render'&&result?.attachmentId,'Publication incomplète.')
+    const {attachmentId:key}=result
+    let html=''
+    // Vérifier la pièce dans la source locale. Aucun chemin de l'appel n'est ouvert.
+    if(row.remote&&typeof key==='string'&&key.startsWith(row.remote+'-')&&/^[\w:-]{1,240}-html$/.test(key)){
+      let reader
+      try{
+        reader=new Reader(this.source)
+        const source=reader.read(`SELECT payload_json FROM @pturn_items WHERE thread_id=? AND run_id=?
+          AND turn_item_id=? AND type='dynamic_tool' AND status='completed' AND length(payload_json)<=4194304`,
+          row.remote,row.turn.slice(3),row.ref)[0]
+        const item=JSON.parse(source.payload_json)
+        const out=typeof item.output==='string'?JSON.parse(item.output):item.output
+        const dir=join(dirname(this.source),'attachments')
+        if(item.toolName===detail.toolName&&out?.htmlRender?.attachmentId===key&&(await lstat(dir)).isDirectory())
+          html=(await bounded(join(dir,key+'.html'),2*1024*1024)).toString()
+      }catch{ /* Une archive transférée peut ne contenir que la version intégrée. */ }
+      finally{reader?.close()}
+    }
+    if(!html)html=JSON.parse(detail.input||'{}').html
+    requireThat(typeof html==='string'&&html.trim()&&Buffer.byteLength(html)<=2*1024*1024,'Visuel indisponible sur ce poste.')
+    return {html,title:name(result.title,'Résultat'),height:result.height,heights:list(result.heights).slice(0,30)}
   }
   async piece(project,a){
     const label=name(basename(String(a?.name||'')),'Pièce jointe')
