@@ -450,13 +450,42 @@ try{
   }finally{await owner.call('syncControl',{action:'pause'})}
   await page.locator('.sk-nav').getByText('Appareils',{exact:true}).click()
   await page.waitForSelector('form[action="./logout"]')
+  const durations=page.locator('form[data-duration]').first()
+  await durations.waitFor()
+  const values=()=>durations.locator('select').evaluateAll(rows=>rows.map(row=>row.value))
+  assert.deepEqual(await values(),['30','1800','28800'])
+  for(const name of ['days','idle','maximum'])await durations.locator('[name='+name+']').selectOption('0')
+  await durations.locator('[type=submit]').click()
+  await page.getByText(/Durées enregistrées sur/).first().waitFor()
+  assert.deepEqual({...await relay.call('devicePolicy',{})},{days:0,idle:0,maximum:0})
+  assert.ok(await durations.evaluate(el=>el.scrollWidth<=el.clientWidth))
   await capture('web-09-deconnexion')
+  await durations.locator('[data-defaults]').click()
+  assert.deepEqual(await values(),['30','1800','28800'])
   await page.setViewportSize({width:1420,height:900})
   assert.equal(await page.innerText('.route'),fullChoice)
   await page.locator('.sk-nav').getByText('Appareils',{exact:true}).click()
   disconnecting=true
+  // Un refus de lecture peut arriver pendant que le formulaire quitte le Bureau.
+  await page.evaluate(async()=>{
+    const {client}=await import('./client.mjs')
+    const form=document.querySelector('form[action="./logout"]')
+    window.addEventListener('submit',event=>{
+      if(event.target!==form)return
+      const original=window.fetch
+      window.fetch=(url,options)=>{
+        if(url==='./api'&&options.body?.includes('lateLogoutRead'))return Promise.resolve(new Response(null,{status:401}))
+        if(url==='./session')return Promise.resolve(Response.json({associated:false}))
+        return original(url,options)
+      }
+      client.changes({lateLogoutRead:true}).catch(()=>{
+        sessionStorage.setItem('lateLogoutRead',String(document.body.inert))
+      }).finally(()=>{window.fetch=original})
+    },{once:true})
+  })
   await page.getByText('Déconnecter ce navigateur',{exact:true}).click()
   await page.waitForSelector('[name=code]')
+  assert.equal(await page.evaluate(()=>sessionStorage.getItem('lateLogoutRead')),'true')
   assert.equal((await call('devices')).devices.length,0)
   assert.ok(await page.locator('form[action="./pair"]').evaluate(form=>{
     const r=form.getBoundingClientRect()

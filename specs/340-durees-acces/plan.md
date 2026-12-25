@@ -1,0 +1,1 @@
+Conserver les choix dans le profil SQLite du poste qui sert le Bureau. La passerelle dédiée lit les limites en secondes sans prolonger l’association. Zéro indique une limite désactivée. Le navigateur peut supprimer ses cookies indépendamment du Bureau.

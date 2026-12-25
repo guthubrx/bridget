@@ -32,12 +32,12 @@ function scoped(name,params){
     name==='intervene'||name==='decision'?jobs.get(params.key):threads.get(params.thread||params.id)
   return generations.has(owner)?{...params,generation:generations.get(owner)}:params
 }
-const localOnly=new Set(['stations','devices','deviceCode','deviceRevoke','ready','copy','version','closeReady','listen',
+const localOnly=new Set(['stations','devices','deviceCode','devicePolicy','deviceRevoke','ready','copy','version','closeReady','listen',
   'pageBounds','page','external','savePiece'])
 // Le terminal s'ouvre seulement dans l'application du poste.
 const forbidden=new Set(['input','terminal'])
 // Le portail qui a ouvert la page gère les appareils de tous les postes.
-const deviceCommands=new Set(['devices','deviceCode','deviceRevoke'])
+const deviceCommands=new Set(['devices','deviceCode','devicePolicy','deviceRevoke'])
 // Questions posées par le système dans la fenêtre du Mac, posées ici par la page.
 const questions=(name,p)=>name==='spawn'?['Lancer cet agent dans Bridget ?',(p.data?.name||'Cet agent')+' travaillera en lecture dans le projet choisi.','Lancer']:
   name==='intervene'&&p.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']:
@@ -62,6 +62,10 @@ const safeURL=address=>{
 const denied=()=>{throw Error('Cette action se fait dans l’application Bridget Desktop de ce poste.')}
 export let limitedUntil=0
 let checkingSession
+let loggingOut=false
+if(browser)window.addEventListener('submit',event=>{
+  if(!event.defaultPrevented&&event.target.matches('form[action="./logout"]'))loggingOut=true
+})
 function associated(){
   if(!checkingSession)checkingSession=fetch('./session',{credentials:'same-origin',redirect:'error',
     cache:'no-store',signal:AbortSignal.timeout(6000)})
@@ -87,7 +91,10 @@ async function post(path,body,headers,reading=false,retry=false){
     // Ne pas retirer les nœuds pendant que ses autres réponses sont encore en vol.
     document.body.inert=true
     document.documentElement.style.visibility='hidden'
-    location.replace('./deconnecte')
+    // Le formulaire de déconnexion redirige déjà vers l’association. Une
+    // lecture tardive ne doit pas annuler cette navigation ni son effacement du cookie.
+    if(loggingOut)setTimeout(()=>location.replace('./'),3000)
+    else location.replace('./deconnecte')
     throw Error('Cet appareil n’est plus autorisé.')
   }
   if(!res.headers.get('content-type')?.startsWith('application/json'))throw Error('Réponse incomplète du poste. Vérifiez le reçu avant de poursuivre.')

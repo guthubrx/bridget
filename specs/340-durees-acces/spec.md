@@ -1,0 +1,1 @@
+Dans Appareils, choisir indépendamment une durée pour l’association, l’inactivité et le plafond de connexion. Chaque liste propose Illimité. Les valeurs distribuées restent 30 jours, 30 minutes et 8 heures. Le retrait doit rester immédiat.

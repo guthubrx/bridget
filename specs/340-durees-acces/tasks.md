@@ -1,0 +1,3 @@
+- [x] Valider et conserver les préférences sur le poste du portail
+- [x] Vérifier les réglages, la révocation et les durées sur écran mobile
+- [ ] Activer et contrôler les trois postes et la passerelle dédiée

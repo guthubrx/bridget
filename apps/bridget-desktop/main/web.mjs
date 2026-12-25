@@ -15,16 +15,43 @@ const types={'.html':'text/html; charset=utf-8','.mjs':'text/javascript; charset
   '.webmanifest':'application/manifest+json', '.png':'image/png', '.css':'text/css; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml','.txt':'text/plain; charset=utf-8'}
 const sum=token=>createHash('sha256').update(token).digest('hex')
 const cookie='__Secure-BridgetBureau'
-const lifetime=30*24*60*60
+const day=86400
 const scope='; Path=/bureau/; HttpOnly; Secure; SameSite=Strict'
 const denied=()=>new Problem(403,'Accès refusé. Ouvrez l’adresse privée et vérifiez le code sur le poste.')
 export class Devices {
   constructor(store){
     this.s=store
     this.current=null
+    store.db.exec(`CREATE TABLE IF NOT EXISTS browser_access(
+      id INTEGER PRIMARY KEY CHECK(id=1),days INTEGER NOT NULL,idle INTEGER NOT NULL,maximum INTEGER NOT NULL)`)
     store.db.exec(`CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,hash TEXT NOT NULL UNIQUE,
        principal TEXT NOT NULL,name TEXT NOT NULL,created INTEGER NOT NULL,expires INTEGER NOT NULL,last INTEGER NOT NULL)`)
     store.run('DELETE FROM devices WHERE expires<=?',Date.now())
+  }
+  policy(){
+    return this.s.one('SELECT days,idle,maximum FROM browser_access WHERE id=1')||{days:30,idle:1800,maximum:28800}
+  }
+  configure({days,idle,maximum}={}){
+    requireThat([7,30,90,365,0].includes(days)&&[900,1800,3600,28800,86400,0].includes(idle)&&
+      [28800,86400,604800,2592000,0].includes(maximum),'Durée d’accès invalide.')
+    return this.s.transaction(()=>{
+      const now=Date.now()
+      const previous=this.policy()
+      this.s.run('INSERT OR REPLACE INTO browser_access(id,days,idle,maximum) VALUES(1,?,?,?)',days,idle,maximum)
+      if(previous.days!==days){
+        this.s.run('DELETE FROM devices WHERE expires<=?',now)
+        this.s.run('UPDATE devices SET expires=CASE WHEN ?=0 THEN ? ELSE last+? END',days,Number.MAX_SAFE_INTEGER,days*day*1000)
+      }
+      return this.policy()
+    })
+  }
+  expires(now){
+    const {days}=this.policy()
+    return days?now+days*day*1000:Number.MAX_SAFE_INTEGER
+  }
+  maxAge(){
+    // Les navigateurs plafonnent le stockage. À chaque visite, le délai repart.
+    return (this.policy().days||400)*day
   }
   issue(){
     const code=String(randomInt(1000000000)).padStart(9,'0')
@@ -40,18 +67,17 @@ export class Devices {
     this.current=null
     const token=randomBytes(32).toString('base64url')
     this.s.run('INSERT INTO devices(id,hash,principal,name,created,expires,last) VALUES(?,?,?,?,?,?,?)',
-      randomUUID(),sum(token),sum(principal),label,time,time+lifetime*1000,time)
+      randomUUID(),sum(token),sum(principal),label,time,this.expires(time),time)
     return token
   }
   token(headers){return (headers.cookie||'').split(';').map(x=>x.trim()).find(v=>v.startsWith(cookie+'='))?.slice(cookie.length+1)}
-  lookup(headers,principal,renew){
+  lookup(headers,principal,renew,touch=true){
     const value=this.token(headers)
     if(!value||value.length!==43)return null
     const now=Date.now()
     const device=this.s.one('SELECT id,last FROM devices WHERE hash=? AND principal=? AND expires>?',sum(value),sum(principal),now)
-    // Un navigateur utilisé reste associé : seul un mois sans visite redemande un code.
-    if(device&&now-device.last>60000){
-      this.s.run('UPDATE devices SET last=?,expires=? WHERE id=?',now,now+lifetime*1000,device.id)
+    if(touch&&device&&now-device.last>60000){
+      this.s.run('UPDATE devices SET last=?,expires=? WHERE id=?',now,this.expires(now),device.id)
       renew?.()
     }
     return device?.id
@@ -127,7 +153,12 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
       if(headers.origin!==origin||headers['sec-fetch-site']&&headers['sec-fetch-site']!=='same-origin'||
         !guard.ecritureAutorisee({methode:method,origine:headers.origin,secFetchSite:headers['sec-fetch-site']},[origin],{exigerOrigine:true}))throw denied()
     }
-    const renew=()=>res.setHeader('Set-Cookie',cookie+'='+devices.token(headers)+'; Max-Age='+lifetime+scope)
+    if(!writing&&path==='session-policy'){
+      const associated=Boolean(devices.lookup(headers,principal,null,false))
+      const {idle,maximum}=devices.policy()
+      return json(res,200,{associated,idle,maximum})
+    }
+    const renew=()=>res.setHeader('Set-Cookie',cookie+'='+devices.token(headers)+'; Max-Age='+devices.maxAge()+scope)
     const id=devices.lookup(headers,principal,path==='logout'||path==='pair'?null:renew)
     // Vérification locale au portail, indépendante du poste qui héberge le fil.
     if(!writing&&path==='session')return json(res,200,{associated:Boolean(id)})
@@ -160,7 +191,7 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
           'Code refusé. Demandez un nouveau code sur la ligne '+esc(station)+' et utilisez-le une seule fois.'
         return send(res,types['.html'],access(target).replace('<form ',()=>'<p role="alert"><strong>'+msg+'</strong></p><form '),status)
       }
-      res.writeHead(303,{'Set-Cookie':cookie+'='+token+'; Max-Age='+lifetime+scope,Location:returnPath(new URLSearchParams(target))})
+      res.writeHead(303,{'Set-Cookie':cookie+'='+token+'; Max-Age='+devices.maxAge()+scope,Location:returnPath(new URLSearchParams(target))})
       return res.end()
     }
     const component=shared&&!writing&&(path==='service-access.mjs'||/^vendor\/service-[a-z_-]+\.(?:mjs|css)$/.test(path))
