@@ -353,6 +353,13 @@ try{
   // Seules les deux missions encore ouvertes peuvent être arrêtées.
   assert.equal(await page.locator('.feed [data-act=cancelWork]').count(),2)
   assert.equal(await page.locator('.feed article[data-message] [data-act=cancelWork]').count(),0)
+  assert.equal(await page.locator('#msg').getAttribute('enterkeyhint'),'send')
+  await page.locator('#msg').focus()
+  await page.setViewportSize({width:390,height:470})
+  const send=await page.locator('#send').boundingBox()
+  assert.ok(send&&send.y+send.height<=470,'Envoyer reste accessible quand la partie visible rétrécit.')
+  await capture('web-mobile-clavier')
+  await page.setViewportSize({width:390,height:844})
   await capture('web-02-mobile')
   await page.click('#mobileMenuBtn')
   await page.waitForSelector('.as-sidebar.is-mobile-open')

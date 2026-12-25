@@ -24,6 +24,34 @@ function fixture(t){
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true})})
   return {dir,store,devices}
 }
+test('le Bureau propose une installation autonome sans exposer de données privées',async t=>{
+  const {request,pair,calls}=await portal(t)
+  const manifest=await request('bridget.webmanifest')
+  assert.equal(manifest.status,200)
+  assert.equal(manifest.headers.get('content-type'),'application/manifest+json')
+  assert.match(manifest.headers.get('content-security-policy'),/manifest-src 'self'/)
+  const install=await manifest.json()
+  assert.equal(install.display,'standalone')
+  assert.equal(install.start_url,'/bureau/')
+  assert.equal(install.scope,'/bureau/')
+  for(const image of install.icons){
+    const response=await request(image.src)
+    assert.equal(response.status,200)
+    assert.equal(response.headers.get('content-type'),'image/png')
+    const bytes=Buffer.from(await response.arrayBuffer())
+    const size=image.sizes.split('x').map(Number)
+    assert.deepEqual([bytes.readUInt32BE(16),bytes.readUInt32BE(20)],size)
+  }
+  assert.equal((await request('bridget.webmanifest',{},{'X-Authenticated-Sub':''})).status,403)
+  assert.equal((await request('app.mjs')).status,401)
+  const entry=await request(''),{cookie}=await pair()
+  assert.match(await entry.text(),/rel="manifest" href="\.\/bridget\.webmanifest" crossorigin="use-credentials"/)
+  const bureau=await (await request('',{},{cookie})).text()
+  assert.match(bureau,/rel="manifest" href="\.\/bridget\.webmanifest" crossorigin="use-credentials"/)
+  assert.match(bureau,/interactive-widget=resizes-content/)
+  assert.equal(calls.length,0)
+})
+
 test('le portail distingue une association active, retirée ou absente sans contacter le poste',async t=>{
   const {request,post,pair,devices,store,calls}=await portal(t)
   const {cookie}=await pair()
