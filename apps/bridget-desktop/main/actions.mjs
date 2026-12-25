@@ -9,6 +9,7 @@ const busy=new Set(['prepared','emitted','accepted','working','decision','paused
 const sureRefusals=new Set(['delegation_grant_required','development_grant_required','permission_not_inherited',
   'cwd_outside_parent_grant','cwd_outside_parent_project','cwd_unavailable','routing_candidate_unavailable','provider_quota_exhausted',
   'child_requests_reviewer_unsupported','project_preparation_git_remote_missing','delegations_halted','referent_paused','effort_unavailable','model_unavailable','task_limit','resume_task_active'])
+const LAST_WORDS_MS=3000
 const clean=text=>String(text||'').trim()
 const now=()=>Math.floor(Date.now()/1000)
 
@@ -464,6 +465,17 @@ export class Actions {
       from=page.next
     }
   }
+  // Lire la fin du journal avant de montrer la réponse, pour en séparer les
+  // phrases du travail. Au-delà de ce délai, la réponse passe devant.
+  async lastWords(job){
+    let timer
+    const read=async()=>{
+      await this.journals.get(job.key)?.promise
+      await this.activity(this.store.job(job.key))
+    }
+    await Promise.race([read().catch(()=>{}),new Promise(resolve=>{timer=setTimeout(resolve,LAST_WORDS_MS)})])
+    clearTimeout(timer)
+  }
   async inspect(key){
     if(this.checks.has(key))return this.checks.get(key)
     const checked=this.inspectOnce(key).finally(()=>this.checks.delete(key))
@@ -516,6 +528,7 @@ export class Actions {
       this.activity(j)
       return j
     }
+    if(progress.phase==='finished')await this.lastWords(j)
     const latest=this.complete(key,progress)
     if(latest.phase!=='finished')this.activity(latest)
     return latest
