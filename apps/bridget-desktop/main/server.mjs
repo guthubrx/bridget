@@ -181,7 +181,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         resolving.set(selection,promise)
         return promise
       }
-      if(['issue','revoke','list','control'].includes(q.action))
+      if(['issue','revoke','list','control','policy'].includes(q.action))
         requireThat(control,'Action réservée au poste de contrôle.')
       // Accepter les profils de ce poste ne lui permet ni de saisir une
       // commande au nom du propriétaire ni d'associer un nouveau navigateur.
@@ -190,6 +190,10 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       if(q.action==='control'){
         requireThat(transferCommands.includes(q.name),'Commande inconnue.')
         return transfer.command(q.name,q.params)
+      }
+      if(q.action==='policy'){
+        requireThat(portal,'L’accès par navigateur n’est pas configuré sur ce poste.')
+        return q.value===undefined?devices.policy():devices.configure(q.value)
       }
       if(q.action==='list')return devices.list()
       if(q.action==='revoke')return devices.revoke(q.id)
@@ -284,11 +288,13 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         const entries=await Promise.all(stations.map(async row=>{
           try{
             const entries=await manage(row.id,{action:'list'})
+            if(row.origin)row.policy=await Promise.resolve().then(()=>manage(row.id,{action:'policy'})).catch(()=>null)
             return entries.map(item=>({...item,station:row.id,stationLabel:row.label}))
           }catch{row.unavailable=true;return []}
         }))
         return {stations,devices:entries.flat(),incoming:mesh?.incoming?.(),unavailable:stations.filter(row=>row.unavailable).map(row=>row.label)}
       },
+      devicePolicy:({station,value})=>manage(station,{action:'policy',value}),
       deviceCode:({station})=>manage(station,{action:'issue'}),
       deviceRevoke:({station,id})=>manage(station,{action:'revoke',id}),
       health:()=>({...info(),busy:!!service.busy()||!!transfer.pending.size||active>1}),

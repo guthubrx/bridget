@@ -366,19 +366,46 @@ async function accountView(host,machines=false,force=false){
       allowance(r)+'</div>').join('')
   }catch(e){list.innerHTML=errorHtml(e)}
 }
+function durationFields(policy,index){
+  if(!policy)return note('Durées indisponibles sur ce poste.')
+  const field=(key,label,choices)=>select(key,label,[...choices.map(([v,t])=>[String(v),t]),['0','Illimité']],String(policy[key]))
+  return '<form class="stack" data-duration="'+index+'"><h3>Durées d’accès</h3>'+
+    field('days','Association du navigateur', [7,30,90,365].map(n=>[n,n+' jours']))+
+    field('idle','Inactivité avant reconnexion',[[900,'15 minutes'],[1800,'30 minutes'],[3600,'1 heure'],[28800,'8 heures'],[86400,'24 heures']])+
+    field('maximum','Durée maximale de connexion',[[28800,'8 heures'],[86400,'24 heures'],[604800,'7 jours'],[2592000,'30 jours']])+
+    note('Ces choix concernent tous les navigateurs de ce Bureau. Avec les trois durées illimitées, retirez les appareils perdus. Effacer les cookies peut imposer une nouvelle connexion.')+
+    '<div class="line wrap"><button type="submit" class="bt primary">Enregistrer les durées</button>'+
+    '<button type="button" class="bt outlined" data-defaults>Valeurs par défaut</button></div></form>'
+}
 async function devices(host){
   const data=await api.devices()
   const portals=data.stations.filter(row=>row.origin)
   host.innerHTML=head('Associer un navigateur','Repérez le nom indiqué dans le navigateur. Cliquez sur « Afficher un code » sur la même ligne. Le code est valable cinq minutes, une seule fois.')+
     (data.incoming===false?note('Votre poste reste accessible ici. Les autres postes pourront le joindre dès que la connexion privée sera disponible.'):'')+
     portals.map((r,i)=>'<div class="device block"><div class="line wrap"><strong>'+esc(r.label)+'</strong><span class="gap"></span>'+
-      '<button class="bt outlined" data-code="'+i+'">Afficher un code</button></div><p class="copyable">'+esc(r.origin)+'/bureau/</p><div class="pairCode" role="status"></div></div>').join('')+
+      '<button class="bt outlined" data-code="'+i+'">Afficher un code</button></div><p class="copyable">'+esc(r.origin)+'/bureau/</p><div class="pairCode" role="status"></div>'+durationFields(r.policy,i)+'</div>').join('')+
     '<div class="stack"><h3>Appareils associés</h3>'+(data.devices.length?data.devices.map((r,i)=>
       '<div class="line wrap device"><span class="grow"><b>'+esc(r.name)+'</b><small>'+esc(r.stationLabel||current.label)+' · '+esc(stamp(r.last))+'</small></span>'+
       '<button class="bt danger" data-revoke="'+i+'">Retirer</button></div>').join(''):note('Aucun navigateur associé.'))+'</div>'+
     (data.unavailable?.length?note('Appareils non vérifiés sur '+data.unavailable.join(', ')+'.'):'')+
     (browser?'<div class="stack"><h3>Ce navigateur</h3>'+note('Il ouvre votre bureau par '+window.location.host+'. Après déconnexion, il faudra un nouveau code. Vos fils et les brouillons enregistrés restent sur leurs postes.')+
       '<form action="./logout" method="post"><button type="submit" class="bt danger">Déconnecter ce navigateur</button></form></div>':'')
+  for(const form of host.querySelectorAll('[data-duration]')){
+    const portal=portals[Number(form.dataset.duration)]
+    $('[data-defaults]',form).onclick=()=>{
+      for(const [key,value] of Object.entries({days:30,idle:1800,maximum:28800}))form.elements.namedItem(key).value=String(value)
+    }
+    form.onsubmit=async event=>{
+      event.preventDefault()
+      const button=$('[type=submit]',form)
+      button.disabled=true
+      try{
+        const value=Object.fromEntries([...new FormData(form)].map(([key,v])=>[key,Number(v)]))
+        await api.devicePolicy({station:portal.id,value})
+        toast('Durées enregistrées sur '+portal.label+'.')
+      }catch(error){fail(error)}finally{button.disabled=false}
+    }
+  }
   for(const el of host.querySelectorAll('[data-code]'))el.onclick=async()=>{
     el.disabled=true
     const box=$('.pairCode',el.closest('.device'))
