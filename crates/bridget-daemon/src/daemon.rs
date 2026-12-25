@@ -1257,8 +1257,6 @@ struct DaemonState {
     observation_result_rx: mpsc::Receiver<ObservationWriteResult>,
     cli_wake_cursor: Option<(i64, String)>,
     observation_lost: Arc<std::sync::atomic::AtomicU64>,
-    #[cfg(test)]
-    fixture_root: Option<FixtureRoot>,
     /// Machine, base et identité **de ce daemon**, retenues une fois au
     /// démarrage.
     ///
@@ -1397,6 +1395,9 @@ struct DaemonState {
     /// L'ordre rend le réenregistrement observable avant toute redélivrance.
     specialist_capture_active: HashSet<String>,
     pending_post_response_controls: HashMap<String, Vec<DeferredControl>>,
+    // Supprimer le dossier de test après la fermeture des connexions SQLite.
+    #[cfg(test)]
+    fixture_root: Option<FixtureRoot>,
 }
 
 struct RemoteWorkerConnection {
@@ -5621,8 +5622,6 @@ impl DaemonState {
             observation_result_rx,
             cli_wake_cursor: None,
             observation_lost,
-            #[cfg(test)]
-            fixture_root: None,
             host: crate::build_info::local_host(),
             db_path: config.db_path.clone(),
             socket_path: config.socket_path.clone(),
@@ -5710,6 +5709,8 @@ impl DaemonState {
             pending_replies: Vec::new(),
             specialist_capture_active: HashSet::new(),
             pending_post_response_controls: HashMap::new(),
+            #[cfg(test)]
+            fixture_root: None,
         })
     }
 

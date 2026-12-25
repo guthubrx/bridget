@@ -2950,10 +2950,10 @@ pub(super) fn state_with_registered_agent_configured(
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     ));
     // Résoudre les liens du dossier temporaire, comme les chemins enregistrés.
-    std::fs::create_dir_all(&base).unwrap();
-    let base = base.canonicalize().unwrap();
-    let registry_home = base.join("home");
+    std::fs::create_dir(&base).unwrap();
+    let registry_home = base.canonicalize().unwrap();
     let fixture_root = FixtureRoot(registry_home.clone());
+    std::fs::set_permissions(&registry_home, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::create_dir_all(registry_home.join(".config/bridget")).unwrap();
     let registry_file = registry_home.join(".config/bridget/agents.json");
     std::fs::write(
@@ -2973,9 +2973,9 @@ pub(super) fn state_with_registered_agent_configured(
     .unwrap();
     std::fs::set_permissions(&registry_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut config = DaemonConfig {
-        socket_path: base.with_extension("sock"),
-        db_path: base.with_extension("db"),
-        log_path: base.with_extension("log"),
+        socket_path: registry_home.join("b.sock"),
+        db_path: registry_home.join("b.db"),
+        log_path: registry_home.join("b.log"),
         circuit_breaker_window: 180,
         circuit_breaker_limit: 8,
         dedup_window: 180,
@@ -3061,6 +3061,19 @@ pub(super) fn state_with_registered_agent_configured(
         },
     );
     (state, config)
+}
+
+#[test]
+fn fixture_presence_retire_la_base_et_les_fichiers_annexes() {
+    let (state, config) = state_with_registered_agent("nettoyage-fixture");
+    let root = state.fixture_root.as_ref().unwrap().0.clone();
+    assert_eq!(config.db_path.parent(), Some(root.as_path()));
+    assert_eq!(config.socket_path.parent(), Some(root.as_path()));
+    assert!(config.db_path.is_file());
+    assert!(root.join("b.db-wal").is_file());
+    assert!(root.join("b.db-shm").is_file());
+    drop(state);
+    assert!(!root.exists());
 }
 
 #[test]
