@@ -3,6 +3,8 @@ import { writable } from './custody.mjs'
 
 const fresh=10*60*1000
 const maxFollows=24
+const peerPrefix=/^[a-z0-9][a-z0-9-]{0,47}:(?:desktop:)?/
+const listenerId=value=>typeof value==='string'&&uuid(value.replace(peerPrefix,''))
 
 export class VoiceFollow {
   constructor(store){
@@ -62,7 +64,7 @@ export class VoiceFollow {
       ORDER BY m.time,m.id LIMIT 1`,route.thread,now-fresh,route.since,device)
   }
   request({device,action,thread,mode,id},now=Date.now()){
-    requireThat(uuid(device),'Impossible de reconnaître cet appareil.')
+    requireThat(listenerId(device),'Impossible de reconnaître cet appareil.')
     if(action==='set'){
       this.set({device,thread,mode},now)
       return {threads:this.routes(device).map(row=>row.thread)}

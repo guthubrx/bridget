@@ -325,6 +325,52 @@ test('deux postes communiquent directement et refusent les commandes locales ou 
   assert.equal((await a.call('thread',{id:f.id},b.id)).draft.text,'sur le bon poste')
 })
 
+test('un navigateur associé transfère le suivi vocal vers lui via un autre poste',async t=>{
+  const [web,host]=await stations(t,['portail','salon'])
+  web.config.portal={port:0,origin,requireSSO:true}
+  await web.open()
+  await host.open()
+  const p=host.store.project(host.dir)
+  const agent=host.store.agent(p.id,{name:'Rapporteur',kind:'local'})
+  const thread=(await host.call('newThread',{agent:agent.id})).id
+  const url='http://127.0.0.1:'+web.station.portal.address().port+'/bureau/'
+  const device=randomUUID()
+  function request(params,headers={}){
+    return fetch(url+'api',{method:'POST',headers:{origin,'x-authenticated-sub':'titulaire',
+      'content-type':'application/json',...headers},body:JSON.stringify({name:'voiceFollow',
+        station:host.id,params:{device,...params}})})
+  }
+  async function associate(name){
+    const {code}=await web.call('deviceCode',{})
+    const reply=await fetch(url+'pair',{method:'POST',redirect:'manual',
+      headers:{origin,'x-authenticated-sub':'titulaire'},body:new URLSearchParams({code,name})})
+    assert.equal(reply.status,303)
+    const cookie=reply.headers.get('set-cookie').split(';')[0]
+    return async params=>{
+      const response=await request(params,{cookie})
+      const {value,error}=await response.json()
+      assert.equal(response.status,200,error)
+      return value
+    }
+  }
+  const phone=await associate('Téléphone')
+  assert.equal((await request({action:'poll'})).status,401)
+  const transferred=await phone({action:'set',mode:'transfer',thread})
+  assert.deepEqual(transferred.threads,[thread])
+  const tablet=await associate('Tablette')
+  assert.deepEqual((await tablet({action:'poll'})).threads,[])
+  assert.deepEqual((await tablet({action:'set',mode:'also',thread})).threads,[thread])
+  assert.deepEqual((await phone({action:'poll'})).threads,[thread])
+
+  const remote=(params)=>web.call('voiceFollow',{device,...params},host.id)
+  assert.deepEqual((await remote({action:'poll'})).threads,[])
+  assert.deepEqual((await remote({action:'set',mode:'transfer',thread})).threads,[thread])
+  assert.deepEqual((await phone({action:'poll'})).threads,[])
+  assert.deepEqual((await tablet({action:'poll'})).threads,[])
+  await assert.rejects(web.call('voiceFollow',{action:'poll',device:'portail:desktop:'+device},host.id),
+    /reconnaître cet appareil/)
+})
+
 test('un autre poste, même de confiance, ne répond pas pour le destinataire demandé',async t=>{
   const [a,b,c]=await stations(t,['atelier','maison','calcul'])
   a.config.peers.find(p=>p.id===b.id).port=c.config.port
