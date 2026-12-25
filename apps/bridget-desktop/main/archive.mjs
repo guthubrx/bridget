@@ -58,6 +58,28 @@ function author(p){
 const fold=v=>String(v).toLowerCase().normalize('NFC')
 const safely=(txt,fallback)=>txt?JSON.parse(txt)??fallback:fallback
 
+// T3 stocke les chemins de groupes sous forme de noms. Un sous-groupe ne
+// fournit un projet que si son groupe racine a un seul identifiant observé.
+export function groupProjectRoots(rows){
+  const roots=new Map()
+  for(const row of rows){
+    const name=groupRootName(row.groupName)
+    if(!name||name!==row.groupName.trim()||!uuid(row.groupIdentity))continue
+    if(!roots.has(name))roots.set(name,row.groupIdentity)
+    else if(roots.get(name)!==row.groupIdentity)roots.set(name,null)
+  }
+  return roots
+}
+function groupRootName(value){
+  if(typeof value!=='string'||value.length>240||/\p{Cc}/u.test(value))return ''
+  const parts=value.split('/').map(part=>part.trim())
+  return parts.every(Boolean)?parts[0]:''
+}
+export function importedProject(row,roots){
+  const name=groupRootName(row.groupName),id=roots.get(name)
+  return uuid(row.groupIdentity)&&id?{id,name}:null
+}
+
 export class Reader {
   constructor(source){
     requireThat(lstatSync(source,{throwIfNoEntry:false})?.isFile(),'Aucune archive locale sur ce poste.')
@@ -85,6 +107,7 @@ export class Reader {
       p.workspace_root,`+(this.hasProjectTitle?'p.title':'NULL')+` AS projectTitle,
       json_extract(t.payload_json,'$.historyOrigin') AS historyOrigin,
       json_extract(t.payload_json,'$.group.name') AS groupName,
+      json_extract(t.payload_json,'$.group.id') AS groupIdentity,
       json_extract(t.payload_json,'$.pinnedAt') AS pin,json_extract(t.payload_json,'$.forkedFrom') AS fork
       FROM @pthreads t JOIN projection_projects p ON p.project_id=t.project_id AND p.deleted_at IS NULL
       WHERE t.deleted_at IS NULL AND (t.archived_at IS NOT NULL)=?
@@ -97,6 +120,7 @@ export class Reader {
   index(){
     return this.read(`SELECT t.thread_id,t.updated_at,t.project_id,t.title,
       json_extract(t.payload_json,'$.group.name') AS groupName,
+      json_extract(t.payload_json,'$.group.id') AS groupIdentity,
       json_extract(t.payload_json,'$.pinnedAt') AS pin
       FROM @pthreads t
       JOIN projection_projects p ON p.project_id=t.project_id
@@ -242,9 +266,22 @@ export class Archive {
     this.source=source
     this.identify=identify||((keys)=>run(binary,['--history-identities'],{structured:true,input:JSON.stringify(keys)}))
   }
-  async catalog(reader,project,{archived=false,children=false,query='',addresses,ids:only,known}={}){
+  confirmsProject({thread_id,group_id}){
+    let reader
+    try{
+      reader=new Reader(this.source)
+      const rows=reader.index(),thread=rows.find(row=>row.thread_id===thread_id)
+      return Boolean(thread&&importedProject(thread,groupProjectRoots(rows))?.id===group_id)
+    }catch{
+      return false
+    }finally{
+      reader?.close()
+    }
+  }
+  async catalog(reader,project,{archived=false,children=false,query='',addresses,ids:only,known,groupRoots}={}){
     const p=project&&this.s.must('projects',project)
     const rows=await reader.rows({archived,children,ids:only})
+    const roots=groupRoots??groupProjectRoots(await reader.index())
     const existing=new Map(p?this.s.all("SELECT address,id FROM agents WHERE project=? AND kind='contact'",p.id).map(a=>[a.address,a.id]):[])
     const taken=new Map(p?this.s.all('SELECT o.remote,o.thread,o.fetched FROM origins o JOIN threads t ON t.id=o.thread WHERE t.project=? AND o.source=?',p.id,origin).map(r=>[r.remote,r]):[])
     const wanted=addresses&&new Set(addresses)
@@ -267,7 +304,7 @@ export class Archive {
         const root=row.workspace_root
         if(search&&!fold([title,group,root,address].join(' ')).includes(search))continue
         const link=taken.get(row.thread_id)
-        visible.push({...row,address,title,hasTitle,group,root,projectTitle:name(row.projectTitle,basename(root)||'Projet'),archived:!!row.archived_at,existing:existing.get(address),
+        visible.push({...row,address,title,hasTitle,group,root,groupProject:importedProject(row,roots),projectTitle:name(row.projectTitle,basename(root)||'Projet'),archived:!!row.archived_at,existing:existing.get(address),
           imported:link?.thread,updated:date(row.updated_at),fetched:link?.fetched,forkedFrom:safely(row.fork,null)})
       }
     }
@@ -317,12 +354,12 @@ export class Archive {
         const f=s.getThread(row.imported)
         const a=s.must('agents',f.agent)
         requireThat(f.project===project&&a.address===row.address,'Le rattachement ne correspond plus à la source.')
-        s.syncAgentLabelFromT3(a.id,row.group,!!row.pin,{threadId:f.id,title:row.hasTitle?row.title:null})
+        s.syncAgentLabelFromT3(a.id,row.group,!!row.pin,{threadId:f.id,title:row.hasTitle?row.title:null,groupProject:row.groupProject})
         return f
       }
       const groupId=row.existing?null:this.classify(project,row)
       const a=s.agent(project,{kind:'contact',address:row.address,name:row.title,groupId,pilot:row.title.startsWith('★'),favorite:!!row.pin})
-      s.syncAgentLabelFromT3(a.id,row.group,!!row.pin)
+      s.syncAgentLabelFromT3(a.id,row.group,!!row.pin,{groupProject:row.groupProject})
       // Une unique conversation existante peut accueillir son passé. Ne jamais
       // arbitrer entre deux conversations distinctes du même interlocuteur.
       const candidates=s.all(`SELECT t.* FROM threads t WHERE t.agent=? AND t.target=? AND NOT EXISTS

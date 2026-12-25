@@ -115,6 +115,12 @@ export class Store {
       CREATE TABLE IF NOT EXISTS business_projects(
         id TEXT PRIMARY KEY, name TEXT NOT NULL, kairn_project TEXT NOT NULL DEFAULT '',
         settings TEXT NOT NULL DEFAULT '{}', collapsed INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS t3_project_groups(
+        group_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+        project TEXT NOT NULL UNIQUE REFERENCES business_projects);
+      CREATE TABLE IF NOT EXISTS t3_agent_projects(
+        agent TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE,
+        group_id TEXT NOT NULL REFERENCES t3_project_groups);
       CREATE TABLE IF NOT EXISTS labels(
         id TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT REFERENCES labels,
         sort_order INTEGER NOT NULL DEFAULT 0, collapsed INTEGER NOT NULL DEFAULT 0);
@@ -130,6 +136,9 @@ export class Store {
     const hasCol=(table,col)=>this.all('PRAGMA table_info('+table+')').some(c=>c.name===col)
     if(!hasCol('projects','business_project'))
       this.db.exec('ALTER TABLE projects ADD COLUMN business_project TEXT REFERENCES business_projects')
+    if(!hasCol('waiting','business_project'))
+      this.db.exec('ALTER TABLE waiting ADD COLUMN business_project TEXT')
+
     if(!hasCol('agents','manual_label_override'))
       this.db.exec('ALTER TABLE agents ADD COLUMN manual_label_override INTEGER NOT NULL DEFAULT 0')
     if(!hasCol('agents','quick_access'))
@@ -407,13 +416,36 @@ export class Store {
       return {updated:uniqueAgents.length}
     })
   }
-  syncAgentLabelFromT3(agentId,groupName,pinned,{threadId=null,title=null}={}){
+  desktopThreadProject(f){
+    if(f.archived||f.agent!==f.target)return null
+    const origins=this.all(`SELECT DISTINCT o.remote thread_id,a.address,g.group_id,g.project business_project
+      FROM agents a JOIN t3_agent_projects m ON m.agent=a.id JOIN t3_project_groups g ON g.group_id=m.group_id
+      JOIN threads t ON t.agent=a.id JOIN origins o ON o.thread=t.id AND o.address=a.address AND o.source='t3'
+      WHERE a.id=? AND a.kind='contact' LIMIT 2`,f.agent)
+    return origins.length===1?origins[0]:null
+  }
+  syncAgentProjectFromT3(agentId,group){
+    if(group===undefined)return false
+    if(!group)return this.run('DELETE FROM t3_agent_projects WHERE agent=?',agentId).changes>0
+    const prior=this.one('SELECT * FROM t3_project_groups WHERE group_id=?',group.id)
+    if(!prior){
+      const project=this.businessProject({name:group.name})
+      this.run('INSERT INTO t3_project_groups(group_id,name,project) VALUES(?,?,?)',group.id,group.name,project.id)
+    }else if(prior.name!==group.name){
+      this.run('UPDATE business_projects SET name=? WHERE id=? AND name=?',group.name,prior.project,prior.name)
+      this.run('UPDATE t3_project_groups SET name=? WHERE group_id=?',group.name,group.id)
+    }
+    const membership=this.run(`INSERT INTO t3_agent_projects(agent,group_id) VALUES(?,?)
+      ON CONFLICT(agent) DO UPDATE SET group_id=excluded.group_id WHERE group_id<>excluded.group_id`,agentId,group.id)
+    return membership.changes>0||prior?.name!==group.name
+  }
+  syncAgentLabelFromT3(agentId,groupName,pinned,{threadId=null,title=null,groupProject}={}){
     if(custody(this,agentId).state!=='active')return false
     const a=this.must('agents',agentId)
     const parts=String(groupName||'').split('/').map(x=>x.replace(/\p{Cc}/gu,' ').trim().slice(0,180)).filter(Boolean).slice(0,12)
     const cleanTitle=typeof title==='string'?title.replace(/\p{Cc}/gu,' ').trim().slice(0,175):''
     return this.transaction(()=>{
-      let changed=false
+      let changed=this.syncAgentProjectFromT3(agentId,groupProject)
       if(cleanTitle){
         const f=threadId?this.one('SELECT id,title,manual FROM threads WHERE id=?',threadId):null
         const threadWasManual=Boolean(f?.manual)
@@ -643,9 +675,11 @@ export class Store {
       groups:this.all('SELECT * FROM groups_local ORDER BY rowid'),
       labels:this.all('SELECT * FROM labels ORDER BY sort_order, rowid'),
       agentLabels:this.all('SELECT * FROM agent_labels ORDER BY sort_order, rowid'),
-      agents:this.all(`SELECT a.*,COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1) AS latest,
+      agents:this.all(`SELECT a.*,COALESCE(t3.project,p.business_project) business_project,
+        COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1) AS latest,
         EXISTS(SELECT 1 FROM threads d WHERE d.agent=a.id AND archived=0 AND
-          (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a LEFT JOIN custody c ON c.agent=a.id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`),
+          (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a JOIN projects p ON p.id=a.project LEFT JOIN custody c ON c.agent=a.id
+        LEFT JOIN t3_agent_projects ap ON ap.agent=a.id LEFT JOIN t3_project_groups t3 ON t3.group_id=ap.group_id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`),
       alerts:this.all('SELECT * FROM alerts ORDER BY time DESC LIMIT 80'),
       jobs:this.pendingJobs(),recent:this.recentDelegations(),
       prefs:this.pref('prefs'),view:this.pref('view'),launch:Boolean(this.pref('launch',null))

@@ -12770,6 +12770,65 @@ fn sent_by_desktop_operator(st: &DaemonState, message: &bridget_core::BridgetMes
             })
 }
 
+/// Le Bureau parle ici dans le projet du fil importé. Le groupe vient de sa
+/// source locale. Le daemon vérifie les deux présences et le lien de ce fil.
+fn desktop_thread_scope(
+    st: &DaemonState,
+    conn: &str,
+    message: &bridget_core::BridgetMessage,
+    recipient: &str,
+    context: &bridget_core::DesktopThreadContext,
+) -> bool {
+    if !st.client_negotiations.get(conn).is_some_and(|negotiation| {
+        negotiation
+            .capabilities
+            .contains(&ClientCapability::DesktopThreadProjectV1)
+    }) || message.intent.is_some()
+        || message.cross_project_reason.is_some()
+        || !message.reply
+        || message.in_reply_to.is_some()
+        || message.delegated_origin.is_some()
+        || context.thread_id.len() > 2048
+        || context.thread_id.is_empty()
+        || context
+            .thread_id
+            .chars()
+            .any(bridget_core::is_disallowed_control)
+        || crate::threads::canonical_uuid(&context.group_id).is_none()
+        || crate::t3code::stable_uuid(&context.thread_id) != recipient
+    {
+        return false;
+    }
+    let Some((sender, instance)) = live_connection_identity(st, conn) else {
+        return false;
+    };
+    if sender != message.from || !desktop_operator(st, &sender, &instance) {
+        return false;
+    }
+    let Some(route) = st.router.get_agent(recipient) else {
+        return false;
+    };
+    if st
+        .t3_thread_bindings
+        .get(&route.connection_id)
+        .and_then(Option::as_ref)
+        != Some(&context.thread_id)
+    {
+        return false;
+    }
+    let Some((target, target_instance)) = live_connection_identity(st, &route.connection_id) else {
+        return false;
+    };
+    target == recipient
+        && st
+            .presences
+            .get(&target_instance)
+            .zip(st.presences.get(&instance))
+            .is_some_and(|(target, desktop)| {
+                target.transport == "t3code" && target.host == desktop.host
+            })
+}
+
 fn guidance_source(
     st: &DaemonState,
     conn: Option<&str>,
@@ -13838,21 +13897,38 @@ fn prepare_dispatch(
         message.cross_project_reason.as_deref(),
     )
     .map_err(|reason| ("invalid_cross_project_reason", reason))?;
-    let inherited_reason = if explicit_reason.is_none() && valid_tracked_reply {
+    let request = if explicit_reason.is_none() && valid_tracked_reply {
         message.in_reply_to.as_deref().and_then(|id| {
             st.idempotency
-                .correlated_project_reason(id, &message.to, &message.from)
+                .correlated_project_send(id, &message.to, &message.from)
                 .ok()
                 .flatten()
         })
     } else {
         None
     };
-    let scope_reason = explicit_reason.or(inherited_reason);
+    let desktop_reply = request
+        .as_ref()
+        .is_some_and(|sent| sent.desktop_thread.is_some());
+    let scope_reason =
+        explicit_reason.or_else(|| request.and_then(|sent| sent.cross_project_reason));
+    let desktop_thread = if let Some(context) = message.desktop_thread.as_ref() {
+        if !desktop_thread_scope(st, conn_id, message, &routing_to, context) {
+            return Err((
+                "desktop_thread_project_unavailable",
+                "Le Bureau ne peut plus confirmer le lien avec ce fil. Vérifiez son rattachement puis ouvrez de nouveau la conversation. Le message est conservé.".into(),
+            ));
+        }
+        true
+    } else {
+        false
+    };
     // La remise interne exacte et la coordination par le parent attesté ne
     // confondent pas les emplacements d’une même mission avec deux projets.
     // La coordination ordinaire ne gagne ni autorité de mission ni exception au sommeil.
     let project_warnings = if native_task_exchange
+        || desktop_thread
+        || desktop_reply
         || native_delegation::admitted_task_communication248(
             st,
             conn_id,

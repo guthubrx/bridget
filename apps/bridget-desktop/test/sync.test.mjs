@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync,readFileSync,renameSync,rmSync,writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { archiveSample,prefix } from './archive-sample.mjs'
 import { Archive,Reader } from '../main/archive.mjs'
 import { Store } from '../main/store.mjs'
@@ -558,6 +559,40 @@ test('un fichier de journal indisponible rend la main au mécanisme natif et ne 
   assert.equal(s.one('SELECT count(*) n FROM volumes').n,1)
   assert.throws(()=>readFileSync(path),{code:'ENOENT'})
   assert.equal(sync.status().error,'')
+})
+
+test('les conversations existantes héritent du même projet de groupe entre deux dépôts',async t=>{
+  const {s,sync,archive,db,ids,threadOf}=sample(t)
+  const workspace=s.project('/regroupé')
+  await archive.import({project:workspace.id,addresses:[ids.a]})
+  const original=threadOf('a')
+  s.draft(original.id,original.version,{text:'Conserver',files:[]})
+  const root=randomUUID(),subgroup=randomUUID()
+  const setGroup=db.prepare(`UPDATE ${prefix}threads SET payload_json=? WHERE thread_id=?`)
+  setGroup.run(JSON.stringify({group:{id:root,name:'Twinz'}}),'a')
+  setGroup.run(JSON.stringify({group:{id:subgroup,name:'Twinz / D3D'}}),'b')
+  await sync.control('start')
+  await drain(sync)
+  const a=threadOf('a'),b=threadOf('b')
+  assert.equal(a.id,original.id)
+  assert.equal(a.project,workspace.id)
+  assert.notEqual(a.project,b.project)
+  assert.equal(a.draft.text,'Conserver')
+  const effective=f=>s.tree().agents.find(row=>row.id===f.agent).business_project
+  const bp=effective(a)
+  assert.ok(bp)
+  assert.equal(effective(b),bp)
+  assert.equal(s.must('business_projects',bp).name,'Twinz')
+  assert.equal(s.one('SELECT COUNT(*) n FROM t3_project_groups').n,1)
+  await drain(sync)
+  assert.equal(effective(a),bp)
+  const prior=s.desktopThreadProject(b)
+  assert.equal(archive.confirmsProject(prior),true)
+  setGroup.run(JSON.stringify({group:{id:randomUUID(),name:'Autre projet'}}),'b')
+  assert.equal(archive.confirmsProject(prior),false)
+  await drain(sync)
+  assert.notEqual(effective(b),bp)
+  assert.equal(s.must('business_projects',effective(b)).name,'Autre projet')
 })
 
 test('la synchro continue suit les déplacements de groupe et épingles T3 sans écraser les libellés manuels',async t=>{

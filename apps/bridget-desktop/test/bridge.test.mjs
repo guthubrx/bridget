@@ -783,6 +783,64 @@ test('relire le périmètre avant émission, y compris si le contact a changé d
   assert.equal(sent[0].args.to,a.address)
 })
 
+test('un rafraîchissement du profil laisse partir le message et un changement d’adresse le retient',async t=>{
+  const store=new Store(':memory:'),address=randomUUID()
+  t.after(()=>store.close())
+  const p=store.editProject(store.project('/atelier').id,{settings:{bridget:true}})
+  const a=store.agent(p.id,{kind:'contact',name:'Responsable',address})
+  const calls=[]
+  let change=()=>store.agent(p.id,{id:a.id,name:'Pilote',favorite:true})
+  const bridge={directory:async()=>[{address,external:false}],session:async()=>change(),
+    call:async(_p,name,args)=>{calls.push({name,args});return {id:args.id,status:'stored'}}}
+  const actions=new Actions({store,bridge,workspace:{content:async()=>[]},emit:()=>{}})
+  const send=async f=>{
+    const text='Vérifiez le plan.'
+    const {version}=store.draft(f.id,f.version,{text})
+    await actions.send({key:randomUUID(),thread:f.id,target:a.id,version,text})
+  }
+  await send(store.newThread(a.id))
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.to,address)
+
+  const f=store.newThread(a.id)
+  change=()=>store.run('UPDATE agents SET address=? WHERE id=?',randomUUID(),a.id)
+  await assert.rejects(send(f),/Le destinataire a changé/)
+  assert.equal(calls.length,1)
+  assert.equal(store.getThread(f.id).draft.text,'Vérifiez le plan.')
+})
+
+test('écrire dans le projet d’un fil importé conserve la preuve et la file hors ligne',async t=>{
+  const store=new Store(':memory:'),address=randomUUID(),group={id:randomUUID(),name:'Équipe'}
+  t.after(()=>store.close())
+  const p=store.editProject(store.project('/atelier').id,{settings:{bridget:true}})
+  const a=store.agent(p.id,{kind:'contact',name:'Pilote',address}),f=store.newThread(a.id)
+  const thread_id='mcp:launch:essai-projet'
+  store.run('INSERT INTO origins(thread,source,remote,address,originRoot) VALUES (?,?,?,?,?)',f.id,'t3',thread_id,address,'/plans')
+  store.syncAgentLabelFromT3(a.id,'Équipe / Conception',false,{groupProject:group})
+  const calls=[]
+  const bridge={directory:async()=>[{address,external:true,root:'/plans',projectHost:'poste'}],
+    call:async(_p,name,args)=>{calls.push({name,args});return {id:args.id,status:'stored'}}}
+  const actions=new Actions({store,bridge,workspace:{content:async()=>[]},emit:()=>{}})
+  const params={key:randomUUID(),thread:f.id,target:a.id,version:0,text:'Vérifiez le plan.'}
+  await actions.send(params)
+  assert.deepEqual(calls[0].args.desktop_thread,{thread_id,group_id:group.id})
+  assert.equal(calls[0].args.cross_project_reason,undefined)
+  const businessProject=store.desktopThreadProject(f).business_project
+  const offline={...params,key:randomUUID(),businessProject}
+  actions.release=()=>{}
+  assert.equal((await actions.queueOffline(offline)).accepted,true)
+  assert.equal((await actions.queueOffline(offline)).accepted,true)
+  assert.equal(store.waiting.list(f.id).length,1)
+  await actions.releaseNext(f.id,false)
+  assert.deepEqual(calls[1].args.desktop_thread,calls[0].args.desktop_thread)
+  await actions.queueOffline({...offline,key:randomUUID()})
+  store.syncAgentLabelFromT3(a.id,'Équipe déplacée',false,{groupProject:{id:randomUUID(),name:'Équipe déplacée'}})
+  await actions.releaseNext(f.id,false)
+  assert.equal(calls.length,2)
+  assert.equal(store.waiting.list(f.id).length,1)
+  assert.match(store.waiting.list(f.id)[0].note,/autre projet/)
+})
+
 test('un extrait borné se poursuit depuis la dernière entrée, y compris au dernier reçu',async t=>{
   const s=new Store(':memory:'),p=s.project('/projet'),address=randomUUID()
   t.after(()=>s.close())

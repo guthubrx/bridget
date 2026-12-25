@@ -1109,7 +1109,7 @@ fn execute_tool_at_with_identity(
     arguments: &serde_json::Map<String, Value>,
     socket: &Path,
 ) -> Result<Value, ToolError> {
-    let first = execute_tool_at_with_identity_once(identity, name, arguments, socket);
+    let first = execute_tool_at_with_identity_once(identity, name, arguments, socket, None);
     if name != "bridget_task_wait"
         || !matches!(
             &first,
@@ -1130,7 +1130,7 @@ fn execute_tool_at_with_identity(
     sleep_interruptible_mcp(TASK_WAIT_RECHECK_BACKOFF)?;
     let mut recheck = arguments.clone();
     recheck.insert("wait_timeout".into(), json!(1));
-    match execute_tool_at_with_identity_once(identity, name, &recheck, socket) {
+    match execute_tool_at_with_identity_once(identity, name, &recheck, socket, None) {
         Ok(mut observed) => {
             let object = observed.as_object_mut().ok_or_else(|| ToolError::Technical {
                 code:"daemon_protocol", message:"réponse d’attente invalide après relecture".into(),
@@ -1154,6 +1154,7 @@ fn execute_tool_at_with_identity_once(
     name: &str,
     arguments: &serde_json::Map<String, Value>,
     socket: &Path,
+    desktop_thread: Option<bridget_core::DesktopThreadContext>,
 ) -> Result<Value, ToolError> {
     let principal = identity.name.as_str();
     let instance_id = identity.instance_id.as_str();
@@ -1332,7 +1333,7 @@ fn execute_tool_at_with_identity_once(
         ),
         "bridget_ask_user" => execute_ask_user(identity, arguments, socket),
         "bridget_request_wait" => execute_request_wait(identity, arguments, socket),
-        "bridget_send" => execute_send(identity, arguments, socket),
+        "bridget_send" => execute_send_with_context(identity, arguments, socket, desktop_thread),
         "bridget_queue" => execute_queue(
             Some(identity),
             queue_request.expect("requête queue validée avant la connexion"),
@@ -1780,6 +1781,36 @@ fn execute_send(
     arguments: &serde_json::Map<String, Value>,
     socket: &Path,
 ) -> Result<Value, ToolError> {
+    execute_send_with_context(identity, arguments, socket, None)
+}
+
+#[cfg(feature = "desktop-link")]
+pub(crate) fn execute_desktop_send(
+    agent: &str,
+    instance_id: &str,
+    arguments: &serde_json::Map<String, Value>,
+    socket: &Path,
+) -> Result<Value, ToolError> {
+    let identity = crate::mcp_identity::ResolvedIdentity {
+        name: agent.to_owned(),
+        instance_id: instance_id.to_owned(),
+        delegated_origin: None,
+    };
+    let mut args = arguments.clone();
+    let desktop_thread = args
+        .remove("desktop_thread")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| ToolError::InvalidParams("Rattachement du fil incomplet.".into()))?;
+    execute_tool_at_with_identity_once(&identity, "bridget_send", &args, socket, desktop_thread)
+}
+
+fn execute_send_with_context(
+    identity: &crate::mcp_identity::ResolvedIdentity,
+    arguments: &serde_json::Map<String, Value>,
+    socket: &Path,
+    desktop_thread: Option<bridget_core::DesktopThreadContext>,
+) -> Result<Value, ToolError> {
     let principal = identity.name.as_str();
     let instance_id = identity.instance_id.as_str();
     reject_unknown_arguments(
@@ -1905,6 +1936,7 @@ fn execute_send(
     message.in_reply_to = in_reply_to;
     message.delegated_origin = identity.delegated_origin.clone();
     message.cross_project_reason = cross_project_reason;
+    message.desktop_thread = desktop_thread;
     message.intent = match requested_intent {
         Some("information") => Some(bridget_core::MessageIntent::StoreOnly),
         Some("steer") => {
@@ -1940,6 +1972,9 @@ fn execute_send(
         if message.cross_project_reason.is_some() {
             requested_capabilities.push(ClientCapability::CommunicationProjectsV1);
         }
+        if message.desktop_thread.is_some() {
+            requested_capabilities.push(ClientCapability::DesktopThreadProjectV1);
+        }
         if requested_intent == Some("information") {
             requested_capabilities.push(ClientCapability::SendInformationV1);
         }
@@ -1960,6 +1995,14 @@ fn execute_send(
                         "Le daemon ne prend pas en charge le dépôt silencieux ; aucun envoi effectué, aucun remplacement par un message normal. Chargez une version compatible pour cet avis.".into() });
                 }
 
+                if message.desktop_thread.is_some()
+                    && !capabilities.contains(&ClientCapability::DesktopThreadProjectV1)
+                {
+                    return Err(ToolError::Technical {
+                        code: "desktop_thread_project_unsupported",
+                        message: "La version active ne reconnaît pas encore le projet du fil. Votre message est conservé.".into(),
+                    });
+                }
                 if message.cross_project_reason.is_some()
                     && !capabilities.contains(&ClientCapability::CommunicationProjectsV1)
                 {

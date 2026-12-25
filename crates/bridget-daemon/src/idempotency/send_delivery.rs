@@ -656,12 +656,12 @@ impl IdempotencyStore {
     }
 
     /// Index existant idx_send_deliveries_kind_key : deux lignes au maximum.
-    pub(crate) fn correlated_project_reason(
+    pub(crate) fn correlated_project_send(
         &self,
         request_id: &str,
         sender: &str,
         target: &str,
-    ) -> Result<Option<String>, IdempotencyError> {
+    ) -> Result<Option<bridget_core::BridgetMessage>, IdempotencyError> {
         let mut stmt = self.conn.prepare("SELECT message_bytes FROM send_deliveries WHERE operation_kind = 'send' AND idempotency_key = ?1 AND phase IN ('dispatching','acked') LIMIT 2")?;
         let mut rows = stmt.query([request_id])?;
         let Some(row) = rows.next()? else {
@@ -674,9 +674,7 @@ impl IdempotencyStore {
         if rows.next()?.is_some() {
             return Ok(None);
         }
-        Ok(message
-            .filter(|m| m.reply && m.from == sender && m.to == target)
-            .and_then(|m| m.cross_project_reason))
+        Ok(message.filter(|m| m.reply && m.from == sender && m.to == target))
     }
     /// Fige la remise d'un envoi. Le changement d'état du socle, l'entrée
     /// `send_deliveries` et la **visibilité ledger** (fait d'émission) partagent

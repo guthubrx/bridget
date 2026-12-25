@@ -50,6 +50,33 @@ export async function visibleUpdate(ui,post,sample){
 
 export const prefix='orchestration_v2_projection_'
 
+export async function visibleProject(ui,post,sample,capture){
+  const [pilot]=post.store.all('SELECT id,project FROM agents WHERE address=?',sample.ids.b)
+  const open=id=>ui.evaluate(async id=>{
+    const {go}=await import(new URL('ui.mjs',location.href).href)
+    await go('refresh')
+    await go('profile',id)
+  },id)
+  await open(pilot.id)
+  await ui.locator('.profile h2').waitFor()
+  assert.equal(await ui.getByText('Projet Twinz · Répertoire plans', {exact:false}).count(),0)
+  await capture(false)
+  const update=sample.db.prepare('UPDATE '+prefix+'threads SET payload_json=? WHERE thread_id=?')
+  update.run(JSON.stringify({group:{id:randomUUID(),name:'Twinz'}}),'a')
+  update.run(JSON.stringify({group:{id:randomUUID(),name:'Twinz / D3D'}}),'b')
+  await ui.waitForFunction(async id=>{
+    const {api}=await import(new URL('ui.mjs',location.href).href)
+    const snapshot=await api.tree()
+    return snapshot.agents.some(a=>a.id===id&&a.business_project)&&
+      snapshot.businessProjects.some(p=>p.name==='Twinz')
+  },pilot.id)
+  await open(pilot.id)
+  await ui.getByText('Projet Twinz · Répertoire plans',{exact:false}).waitFor()
+  assert.equal(post.store.must('agents',pilot.id).project,pilot.project)
+  await capture(true)
+}
+
+
 // Suspendre uniquement la lecture du premier tour de cette source fictive.
 // La fenêtre doit indiquer la première copie et afficher le texte dès son arrivée.
 export async function visibleHistory(ui,post,sample,capture){

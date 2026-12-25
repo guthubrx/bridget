@@ -90,7 +90,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       safeEmit({...msg,type:'job',phase:'finished'})
     }else safeEmit(msg)
   }})
-  const actions=new Actions({store:s,bridge,workspace,local,emit:safeEmit,stationLabel})
+  const actions=new Actions({store:s,bridge,workspace,archive,local,emit:safeEmit,stationLabel})
   setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
   const project=id=>s.must('projects',id)
   // Après une demi-heure sans travail, Bridget arrête le programme de l'agent.
@@ -334,7 +334,12 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     seen:({id})=>s.markSeen(id),
     alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
     catalogue:({id,force})=>bridge.catalogue(project(id),force),
-    directory:({id,all})=>bridge.directory(project(id),all===true),
+    directory:async({id,all,thread})=>{
+      const rows=await bridge.directory(project(id),all===true)
+      const f=thread&&s.getThread(thread)
+      const origin=f?.project===id?s.desktopThreadProject(f):null
+      return origin?rows.map(row=>row.address===origin.address?{...row,external:false}:row):rows
+    },
     subagents:({id})=>bridge.subagents(project(id)),
     rights:({id})=>bridge.rights(project(id)),
     advisors:async()=>{

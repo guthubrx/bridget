@@ -18,12 +18,12 @@ export class Waiting {
     requireThat(row,'Ce message n’est plus en attente. Consultez la conversation.')
     return row
   }
-  add({id=randomUUID(),thread,target,text,files,refs}){
+  add({id=randomUUID(),thread,target,text,files,refs,businessProject=null}){
     requireThat(uuid(id),'Référence de message invalide.')
     requireThat(this.list(thread).length<limit,'Vingt messages attendent déjà. Retirez-en un avant d’en ajouter.')
-    this.store.run(`INSERT INTO waiting(id,thread,target,text,files,refs,position,created)
-      VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(position),0)+10 FROM waiting WHERE thread=?),?)`,
-      id,thread,target,text,json(files||[]),json(refs||[]),thread,Date.now())
+    this.store.run(`INSERT INTO waiting(id,thread,target,text,files,refs,position,created,business_project)
+      VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(position),0)+10 FROM waiting WHERE thread=?),?,?)`,
+      id,thread,target,text,json(files||[]),json(refs||[]),thread,Date.now(),businessProject)
     return this.one(id)
   }
   edit(id,text){
