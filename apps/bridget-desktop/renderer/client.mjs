@@ -62,6 +62,10 @@ const safeURL=address=>{
 const denied=()=>{throw Error('Cette action se fait dans l’application Bridget Desktop de ce poste.')}
 export let limitedUntil=0
 let checkingSession
+let loggingOut=false
+if(browser)window.addEventListener('submit',event=>{
+  if(!event.defaultPrevented&&event.target.matches('form[action="./logout"]'))loggingOut=true
+})
 function associated(){
   if(!checkingSession)checkingSession=fetch('./session',{credentials:'same-origin',redirect:'error',
     cache:'no-store',signal:AbortSignal.timeout(6000)})
@@ -87,7 +91,10 @@ async function post(path,body,headers,reading=false,retry=false){
     // Ne pas retirer les nœuds pendant que ses autres réponses sont encore en vol.
     document.body.inert=true
     document.documentElement.style.visibility='hidden'
-    location.replace('./deconnecte')
+    // Le formulaire de déconnexion redirige déjà vers l’association. Une
+    // lecture tardive ne doit pas annuler cette navigation ni son effacement du cookie.
+    if(loggingOut)setTimeout(()=>location.replace('./'),3000)
+    else location.replace('./deconnecte')
     throw Error('Cet appareil n’est plus autorisé.')
   }
   if(!res.headers.get('content-type')?.startsWith('application/json'))throw Error('Réponse incomplète du poste. Vérifiez le reçu avant de poursuivre.')
