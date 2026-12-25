@@ -116,6 +116,16 @@ export class History {
         (excluded.position,excluded.time,excluded.kind,excluded.status,excluded.label,excluded.detail)`,
       thread,turn,ref,position,time,kind,status,label.slice(0,200),hash)
   }
+  // Les deux derniers textes d'une mission, de part et d'autre de sa dernière opération.
+  closing(thread,turn){
+    const rows=this.s.all('SELECT position,kind,detail FROM steps WHERE thread=? AND turn=? ORDER BY position DESC,id DESC LIMIT 400',thread,turn)
+    const last=rows.findIndex(r=>r.kind!=='note')
+    const cut=last<0?rows.length:last
+    const first=rows.findIndex((r,i)=>i>cut&&r.kind==='note')
+    const stop=first<0?-1:rows.findIndex((r,i)=>i>first&&r.kind!=='note')
+    const read=list=>list.reverse().map(r=>String(unpack(this.s.one('SELECT bytes FROM outputs WHERE hash=?',r.detail).bytes)?.text||'')).join('')
+    return {after:read(rows.slice(0,cut)),before:first<0?'':read(rows.slice(first,stop<0?rows.length:stop)),from:last<0?0:rows[last].position+1}
+  }
   // Les derniers passages d'abord. Un long travail se remonte par morceaux.
   story({id,turn,before=null},size=60){
     const rows=this.s.all(`SELECT id,position,time,kind,status,label,detail FROM steps WHERE thread=? AND turn=? AND position<? ORDER BY position,id`,

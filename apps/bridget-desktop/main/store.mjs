@@ -4,6 +4,7 @@ import { basename, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { custody,installCustody,writable } from './custody.mjs'
 import { History,passageReader } from './history.mjs'
+import { conclusion } from './story.mjs'
 import { fork,startConversation,nameBranch,references } from './branches.mjs'
 import { Waiting } from './waiting.mjs'
 
@@ -835,9 +836,27 @@ export class Store {
       if((phase==='decision' || terminal.has(phase)) && old.phase!==phase){
         this.notify(key+':'+phase,old.thread,phase==='decision'?'Décision attendue':phase==='finished'?'Réponse disponible':phase==='cancelled'?'Mission annulée':'Envoi à vérifier')
       }
+      if(result!==old.result)this.conclude(key)
       this.resolveWaiting(old.project)
       return this.job(key)
     })
+  }
+  // Ne garder dans la réponse que la conclusion. Les phrases du travail restent
+  // dans le récit, et la conclusion n'y est pas répétée.
+  conclude(key){
+    const j=this.job(key)
+    if(!j?.result)return false
+    const m=this.must('messages',j.result)
+    if(m.meta?.partial)return false
+    const closing=this.history.closing(j.thread,key)
+    const body=conclusion(m.body,closing)
+    if(body==null)return false
+    if(body!==m.body)this.run('UPDATE messages SET body=?,summary=NULL WHERE id=?',body,m.id)
+    this.run("DELETE FROM steps WHERE thread=? AND turn=? AND kind='note' AND position>=?",j.thread,key,closing.from)
+    const events=j.events.filter(e=>e.type!=='note'||e.seq==null||e.seq<closing.from)
+    const steps=this.one('SELECT count(*) AS n FROM steps WHERE thread=? AND turn=?',j.thread,key).n
+    this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json({...j.details,steps}),key)
+    return true
   }
   recordIntervention(key,note){
     const current=this.job(key)
@@ -877,7 +896,7 @@ export class Store {
     const changed=json(events)!==json(j.events)
     if(!changed&&json(details)===json(j.details))return false
     this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json(details),j.key)
-    return changed||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
+    return this.conclude(j.key)||changed||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
   }
   notify(id,thread,body){
     const category=id.endsWith(':decision')?'permission':id.endsWith(':finished')?'resultat':'incident'
