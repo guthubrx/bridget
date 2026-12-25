@@ -1946,7 +1946,8 @@ fn native150_purge_entretien_signale_resync() {
 
 #[test]
 fn native150_purge_ouverture_du_daemon_ne_purge_rien() {
-    let (st, config) = crate::daemon::presence_tests::state_with_registered_agent("l150-ouverture");
+    let (mut st, config) =
+        crate::daemon::presence_tests::state_with_registered_agent("l150-ouverture");
     st.delegation_store
         .insert(
             &tache_ancienne_150("15000000-0000-4000-8000-00000000000b", "proprietaire-150"),
@@ -1954,16 +1955,16 @@ fn native150_purge_ouverture_du_daemon_ne_purge_rien() {
             b"c",
         )
         .unwrap();
+    let fixture_root = st.fixture_root.take();
     drop(st);
     let (tx, _rx) = mpsc::channel();
-    let rouvert = DaemonState::new(&config, tx).unwrap();
+    let mut rouvert = DaemonState::new(&config, tx).unwrap();
+    rouvert.fixture_root = fixture_root;
     assert_eq!(
         rouvert.delegation_store.tasks().unwrap().len(),
         1,
         "aucune purge à l'ouverture"
     );
-    drop(rouvert);
-    let _ = std::fs::remove_file(&config.db_path);
 }
 
 #[test]
