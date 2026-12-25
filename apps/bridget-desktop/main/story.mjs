@@ -57,3 +57,29 @@ export function tell(rows,open){
     return {...rest,text:String(open(hash)?.text||'').trim()}
   }).filter(b=>b.type==='work'||b.text)
 }
+
+// Certains moteurs rendent tout le texte du tour : les phrases écrites pendant
+// le travail, collées avant la conclusion. Retrouver où commence la conclusion
+// à partir du journal. Sans correspondance exacte, garder la réponse entière.
+const squeeze=text=>text.replace(/\s+/g,'')
+const NOTE_ONLY=200,REPORT=600
+function startOf(body,tail){
+  let at=body.length
+  for(let i=tail.length-1;i>=0;i--){
+    do at--;while(at>=0&&/\s/.test(body[at]))
+    if(at<0||body[at]!==tail[i])return -1
+  }
+  return at
+}
+export function conclusion(body,{before='',after=''}){
+  const tail=squeeze(after),previous=squeeze(before)
+  if(!tail)return null
+  const start=startOf(body,tail)
+  if(start<0)return null
+  const head=body.slice(0,start).trim(),end=body.slice(start).trim()
+  if(!head)return end
+  if(!previous||!squeeze(head).endsWith(previous))return null
+  // Un rapport suivi d'une dernière vérification et d'un mot de fin reste visible.
+  if(end.length<NOTE_ONLY&&before.trim().length>REPORT)return before.trim()+'\n\n'+end
+  return end
+}
