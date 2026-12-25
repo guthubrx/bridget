@@ -149,7 +149,7 @@ export async function connectPeers({config,dir,receive,admin}){
   }
   async function consult(to,q,device){
     const summary=q.name==='tree'||q.name==='thread'&&Object.keys(q.params).length===1&&q.params.id
-    const read=['tree','thread','changes','stations','piece','story','steps','stepDetail','list','overview','subagents','directory'].includes(q.name)
+    const read=['tree','thread','changes','stations','piece','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','directory'].includes(q.name)
     const request=async()=>{
       try{return await invoke(to,'view',q,device)}
       catch(error){

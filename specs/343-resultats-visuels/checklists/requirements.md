@@ -1,0 +1,2 @@
+- [x] Public, comportement observé, sources, périmètre et exclusions définis.
+- [x] Critères mesurables sur réponse historique, supports et droits.

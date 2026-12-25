@@ -7,7 +7,7 @@ import { requireThat,uuid } from './store.mjs'
 // commandes, avec les mêmes confirmations. Seul le terminal reste sur le poste.
 // Un pair n'offre aucun deuxième saut.
 const remote=new Set([
-  'tree','thread','list','findMessages','steps','story','shownImages','stepDetail','receipt','inspect','context','piece',
+  'tree','thread','list','findMessages','steps','story','shownImages','publication','resultCatalogue','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','startConversation','fork','held','queueOffline','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',

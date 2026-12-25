@@ -81,3 +81,10 @@ describe('renderer/prose.mjs', () => {
     assert.equal(highlightCode('<tag>', 'js'), '&lt;tag&gt;')
   })
 })
+
+it('présente un chemin entre chevrons avec espaces sans le rendre exécutable',()=>{
+  const text=prose('[Résultats](</dossier avec espaces/essai "rapport".zip>)')
+  assert.match(text,/Résultats · fichier local/)
+  assert.match(text,/&quot;rapport&quot;/)
+  assert.doesNotMatch(text,/data-act|href=|\]\(</)
+})

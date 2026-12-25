@@ -171,6 +171,10 @@ export class History {
     for(const row of rows)if(row.kind==='dynamic_tool')row.label=names[delegation(row.label)]||row.label
     return {rows,next:more?from+pageSize:null,meta:this.s.one('SELECT meta FROM turns WHERE thread=? AND turn=?',id,turn)?.meta}
   }
+  publications(id,turn){
+    return this.s.all(`SELECT id FROM steps WHERE thread=? AND turn=? AND kind='dynamic_tool'
+      AND status='completed' AND label='t3-code.html_render' ORDER BY position,id`,id,turn).map(r=>r.id)
+  }
   detail({id,event,offset}){
     const row=this.s.one('SELECT bytes AS detail FROM steps JOIN outputs ON hash=detail WHERE thread=? AND id=?',id,event)
     requireThat(row,'Cette étape ne fait pas partie de cette conversation.')

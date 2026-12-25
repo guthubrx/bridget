@@ -1,0 +1,2 @@
+# Plan
+Étendre la lecture du journal pour fournir les références du tour final, charger les publications à la demande depuis le poste propriétaire. Conserver la séparation des accès des postes. Réutiliser la conversation, les dialogues, la galerie, les tableaux et les commandes vocales. Isoler la présentation HTML sans accès au poste ni au réseau. Épingles locales par référence, contrôle à chaque consultation. Aucun stockage du contenu dans les préférences. Tests Node, navigateur privé et recette installée. Version de retour 1.4.58.
