@@ -1429,8 +1429,12 @@ au moins une source et une raison. Conserver le reçu et transmettre ses
 `artifact_ref`/`version_ref` plutôt que recopier un HTML en Markdown. HTML reste
 du contenu inerte : ni rendu, ni JavaScript, ni navigateur, ni réseau.
 
+Pour une source `agent_computed`, calculer `content_digest` sur le contenu
+source et décrire au moins une étape dans `transformations`. L’empreinte de
+l’exemple correspond au texte UTF-8 `validé` sans saut de ligne.
+
 ```json
-{"name":"bridget_publish_artifact","arguments":{"idempotency_key":"synthese-2026-09-07-v1","kind":"table","title":"Synthèse contrôlée","payload":{"columns":["état"],"rows":[["validé"]]},"sources":[{"source_kind":"agent_computed","locator":"analyse-locale","citation":"Synthèse calculée depuis les faits Bridget"}],"publication_reason":"initial"}}
+{"name":"bridget_publish_artifact","arguments":{"idempotency_key":"synthese-2026-09-07-v1","kind":"table","title":"Synthèse contrôlée","payload":{"columns":["état"],"rows":[["validé"]]},"sources":[{"source_kind":"agent_computed","locator":"analyse-locale","citation":"Texte de contrôle","content_digest":"37d32c66cefffd8e1e1664600370d7211dfec7109519fc6a4c317dd16d0a1bda","transformations":["Placer le texte source dans la colonne état"]}],"publication_reason":"initial"}}
 ```
 
 Relire utilise uniquement les références reçues, un type fermé, un offset et

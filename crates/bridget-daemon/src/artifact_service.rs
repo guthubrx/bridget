@@ -447,7 +447,7 @@ impl ArtifactService {
 }
 
 fn validate_provenance(publication: &ArtifactPublicationV1) -> Result<(), ArtifactServiceError> {
-    for source in &publication.sources {
+    for (index, source) in publication.sources.iter().enumerate() {
         match source.source_kind {
             crate::artifact_types::ArtifactSourceKind::Remote => {
                 if source.content_digest.is_none() || source.fetched_at.is_none() {
@@ -464,10 +464,15 @@ fn validate_provenance(publication: &ArtifactPublicationV1) -> Result<(), Artifa
                 }
             }
             crate::artifact_types::ArtifactSourceKind::AgentComputed => {
-                if source.content_digest.is_none() || source.transformations.is_empty() {
-                    return Err(ArtifactServiceError::Validation(
-                        "provenance calculée incomplète".to_string(),
-                    ));
+                if source.content_digest.is_none() {
+                    return Err(ArtifactServiceError::Validation(format!(
+                        "Ajoutez l’empreinte SHA-256 du contenu source dans sources[{index}].content_digest."
+                    )));
+                }
+                if source.transformations.is_empty() {
+                    return Err(ArtifactServiceError::Validation(format!(
+                        "Décrivez le calcul effectué dans sources[{index}].transformations avec au moins une étape."
+                    )));
                 }
             }
             crate::artifact_types::ArtifactSourceKind::UserSupplied => {}
