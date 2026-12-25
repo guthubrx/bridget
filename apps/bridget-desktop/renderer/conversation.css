@@ -11,6 +11,8 @@
 #desktop .footbar .ico{flex:none}
 #desktop .footbar #delegate{flex:none}
 .voiceBar{display:inline-flex;align-items:center;gap:2px;flex:none;min-width:0}
+.voiceSplit{display:inline-flex;align-items:center;gap:0;flex:none}
+#desktop .footbar .voiceRouteMenu{min-width:28px;padding:0 6px;color:var(--muted)}
 #desktop .footbar .voiceToggle,#desktop .footbar .voicePick{font-size:12px;gap:5px;padding:0 7px;color:var(--muted);flex:none}
 #desktop .footbar .voiceToggle:hover,#desktop .footbar .voicePick:hover{color:var(--text-strong,var(--text))}
 #desktop .footbar .voiceToggle.isActive{background:var(--tint);color:var(--accent);font-weight:560}

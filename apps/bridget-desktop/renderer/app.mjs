@@ -14,6 +14,7 @@ import { startBranches } from './branches.mjs'
 import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
 import { createReceiptReader } from './checks.mjs'
 import { openOutbox,drainOutbox } from './outbox.mjs'
+import { startFollowVoice } from './follow-voice.mjs'
 
 let viewEpoch=0, refreshEpoch=0, reloadEpoch=0
 let lastContact=Date.now()
@@ -321,6 +322,7 @@ async function start(){
     window.addEventListener('online',()=>changed({type:'remote-change'}))
   }
   await api.ready()
+  startFollowVoice()
   setTimeout(poll,1200)
 }
 start().catch(e=>{

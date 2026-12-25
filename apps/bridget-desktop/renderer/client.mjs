@@ -114,7 +114,7 @@ function call(name,params={},station=''){
   return native?(station?native.remote(name,params,station):native[name](params)):
     post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
       retry||name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op),
-      retry,name==='queueOffline')
+      retry,['queueOffline','voiceFollow'].includes(name))
 }
 export async function initialize(){
   stations=await call('stations')

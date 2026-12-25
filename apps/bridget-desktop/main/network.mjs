@@ -10,7 +10,7 @@ const remote=new Set([
   'tree','thread','list','findMessages','steps','story','shownImages','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','startConversation','fork','held','queueOffline','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
-  'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',
+  'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','setQuickAccess',
   'intervene','decision','decisionResult','confirm','advisors','rights','types','spawn','agent','group','ungroup','folders','project',
   'editProject','businessProject','assignBusinessProject','settings','attach','preview','folder','diff','pieceData','link',
@@ -38,7 +38,8 @@ export async function handleRemote(service,q,device=''){
   const key='view:'+device
   if(name==='view')return service.store.setPref(key,{thread:params.thread,project:params.project})
   // Mineur 5 : un client distant ne peut jamais usurper source='t3' (manual:false).
-  const safeParams=name==='setAgentLabels'?{...params,manual:true}:params
+  const safeParams=name==='setAgentLabels'?{...params,manual:true}:
+    name==='voiceFollow'&&device&&device!=='desktop'?{...params,device}:params
   const result=await service.commands[name](safeParams)
   if(name==='tree')return {...result,view:service.store?.pref(key)||{},remote:true}
   return result

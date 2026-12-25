@@ -8,6 +8,7 @@ import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.m
 import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 import { heldList,refChips } from './branches.mjs'
 import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
+import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
 
 let editor=null
 let cachedVoices=null
@@ -21,16 +22,20 @@ function shortVoiceName(id){
 function voiceControlsMarkup(){
   const owner=agent(s.f?.agent)
   if(!owner)return ''
-  const autoOn=Boolean(owner.auto_speak)
-  const autoTip=autoOn?'Pour les messages envoyés ici, les phrases écrites pendant le travail sont lues au fur et à mesure, puis la réponse. Cliquer pour désactiver.':
-    'Lire automatiquement ici les phrases écrites pendant le travail, puis la réponse, pour les messages envoyés depuis cette fenêtre.'
+  const following=follows(s.f.id),legacy=!s.f.voiceManaged&&Boolean(owner.auto_speak)
+  const autoOn=following||legacy
+  const autoTip=following?'Arrêter le suivi vocal sur cet appareil.':
+    legacy?'Lecture des réponses à vos messages. Cliquer pour suivre toutes les nouvelles réponses sur cet appareil.':
+    'Suivre cette conversation à la voix sur cet appareil.'
   const voiceId=owner.voice||''
   const voiceShort=shortVoiceName(voiceId)
   const globalShort=shortVoiceName(s.prefs?.voice)||'Estelle'
   const voiceTip=voiceId?'Voix de « '+owner.name+' » : '+voiceShort+'. Cliquer pour choisir une autre voix pour cette discussion.':
     'Voix de « '+owner.name+' » : par défaut ('+globalShort+'). Cliquer pour attribuer une voix propre à cet agent.'
-  return '<button class="bt voiceToggle'+(autoOn?' isActive':'')+'" type="button" data-act="toggleAutoSpeak" aria-pressed="'+autoOn+'" aria-label="'+esc(autoOn?'Désactiver la lecture automatique':'Activer la lecture automatique')+'" data-tip="'+esc(autoTip)+'">'+
-    icon(autoOn?'Volume2':'VolumeX',15)+'<span class="voiceLbl">Auto</span></button>'+
+  return '<span class="voiceSplit">'+
+    '<button class="bt voiceToggle'+(autoOn?' isActive':'')+'" type="button" data-act="toggleAutoSpeak" aria-pressed="'+following+'" aria-label="'+esc(autoTip)+'" data-tip="'+esc(autoTip)+'">'+
+    icon(autoOn?'Volume2':'VolumeX',15)+'<span class="voiceLbl">'+(following?'Suivi':legacy?'Auto':'Écoute')+'</span></button>'+
+    '<button class="bt voiceRouteMenu" type="button" aria-haspopup="true" aria-expanded="false" data-act="voiceRouteMenu" data-popup="true" aria-label="Appareils pour cette écoute" data-tip="Choisir les appareils qui lisent cette conversation.">'+icon('ChevronDown',13)+'</button></span>'+
     '<button class="bt voicePick'+(voiceId?' hasVoice':'')+'" type="button" aria-haspopup="true" data-act="voiceMenu" data-popup="true" aria-label="Choisir la voix pour cette discussion" data-tip="'+esc(voiceTip)+'">'+
     icon('AudioLines',15)+'<span class="voiceName">'+esc(voiceShort||'Voix')+'</span>'+icon('ChevronDown',13)+'</button>'
 }
@@ -91,7 +96,7 @@ function updateButtons(){
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
   for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
     const act=el.dataset.act
-    if(act==='toggleAutoSpeak'||act==='voiceMenu')el.disabled=!!s.offline||!!s.sending
+    if(['toggleAutoSpeak','voiceMenu','voiceRouteMenu'].includes(act))el.disabled=!!s.offline||!!s.sending
     else el.disabled=!!s.sending||locked()&&!['transfer','follow'].includes(act)
   }
   $('.composer').classList.toggle('writing',Boolean($('#msg').value||editor.files.length))
@@ -447,15 +452,31 @@ async function delegate(){
   })
 }
 
-async function toggleAutoSpeak(){
-  const owner=agent(s.f?.agent)
-  if(!owner||s.offline)return
-  const next=!owner.auto_speak
-  const saved=await api.agentVoice({id:owner.id,autoSpeak:next})
-  owner.auto_speak=saved?.auto_speak??(next?1:0)
-  controls()
-  if(!next)await go('stop')
-  toast(next?'Lecture automatique activée : les phrases pendant le travail, puis la réponse.':'Lecture automatique désactivée pour cette discussion.')
+async function setFollow(mode){
+  const f=s.f
+  if(!f||s.offline)return
+  dismiss()
+  await changeFollow(f.id,mode)
+  if(mode!=='stop')stopVoice()
+  toast(mode==='stop'?'Écoute arrêtée sur cet appareil.':
+    mode==='also'?'Cette conversation sera aussi lue sur cet appareil.':'Écoute transférée sur cet appareil.')
+}
+function toggleAutoSpeak(){
+  return setFollow(follows(s.f?.id)?'stop':defaultFollowMode(s.prefs?.voiceFollowDefault))
+}
+function openVoiceRouteMenu(_id,el){
+  if(!el||!s.f)return
+  if($('#popup')?.trigger===el){dismiss();return}
+  const action=(mode,sign,label,tip)=>button('setFollow',sign,label,tip,'fill',mode)
+  const menu=popup(el,
+    action('transfer','ArrowRightLeft','Transférer l’écoute ici','Lire les nouvelles réponses sur cet appareil et arrêter l’écoute sur les autres.')+
+    action('also','Volume2','Écouter aussi sur cet appareil','Lire les nouvelles réponses ici et sur les appareils qui suivent déjà cette conversation.')+
+    (follows(s.f.id)?action('stop','VolumeX','Arrêter l’écoute ici','Garder les autres appareils comme ils sont.'):'')+
+    (followBlocked()?button('resumeFollow','Play','Reprendre l’écoute','Autoriser le navigateur à lire le rapport en attente.','fill'):''),
+    'voiceMenu')
+  el.setAttribute('aria-expanded','true')
+  menu.reposition=()=>placeAbove(menu,el)
+  placeAbove(menu,el)
 }
 function placeAbove(menu,anchor){
   const r=anchor.getBoundingClientRect()
@@ -520,7 +541,7 @@ function mobileComposerTools(_id,el){
 export function startComposer(){
   window.addEventListener('resize',size)
   register({
-    save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceMenu:openVoiceMenu,mobileComposerTools,
+    save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceRouteMenu:openVoiceRouteMenu,setFollow,resumeFollow,voiceMenu:openVoiceMenu,mobileComposerTools,
     mobilePicker:()=>go('picker','',$('#mobileComposerTools')),
     mobileVoice:()=>openVoiceMenu('',$('#mobileComposerTools')),
     async attach(){

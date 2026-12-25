@@ -7,6 +7,7 @@ import { History,passageReader } from './history.mjs'
 import { conclusion } from './story.mjs'
 import { fork,startConversation,nameBranch,references } from './branches.mjs'
 import { Waiting } from './waiting.mjs'
+import { VoiceFollow } from './voice-follow.mjs'
 
 export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
 export function requireThat(condition,message) {
@@ -106,6 +107,7 @@ export class Store {
     this.history=new History(this)
     this.waiting=new Waiting(this)
     installCustody(this)
+    this.voiceFollow=new VoiceFollow(this)
     this.migrateV3()
     this.db.exec('PRAGMA user_version=3')
   }
@@ -817,7 +819,7 @@ export class Store {
     const lease=custody(this,f.agent)
     const turn=around&&messages.find(m=>m.id===around)?.meta?.turn
     const point=turn&&passageReader(this.db)(id,turn)
-    return {...f,messages,jobs,waiting:this.waiting.list(id),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+    return {...f,messages,jobs,voiceManaged:this.voiceFollow.managed(id),waiting:this.waiting.list(id),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
       hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
       hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
   }

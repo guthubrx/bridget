@@ -40,6 +40,7 @@ function safeSettings(value={}) {
   }
   if(typeof value.briefLevel==='string')o.briefLevel=normalizeBriefLevel(value.briefLevel)
   if(typeof value.briefModel==='string')o.briefModel=normalizeBriefModel(value.briefModel)
+  if(['transfer','also'].includes(value.voiceFollowDefault))o.voiceFollowDefault=value.voiceFollowDefault
   if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
@@ -405,6 +406,11 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       const nextEffective=String(saved.voice||'').trim()||globalVoice
       if(prevEffective!==nextEffective)await local.clearAudioCache(id)
       return saved
+    },
+    voiceFollow:q=>{
+      const state=s.voiceFollow.request(q)
+      if(q.action==='set')emit({type:'incoming',thread:q.thread})
+      return state
     },
     voicePrefs:async({voice,speed,briefLevel,briefModel,project:projectId,projectBriefDisabled}={})=>{
       const current=s.pref('prefs')||{}
