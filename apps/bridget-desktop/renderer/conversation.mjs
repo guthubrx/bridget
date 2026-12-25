@@ -15,6 +15,7 @@ import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
 import { startSelection } from './selection.mjs'
 import { newPhrases,wholeNotes } from './narration.mjs'
 import { outboxRows,changeOutbox } from './outbox.mjs'
+import { stopFollowPlayback } from './follow-voice.mjs'
 
 export { prose }
 
@@ -57,7 +58,7 @@ function collectPhrases(f){
   if(!keys.length)return
   const found=newPhrases(f,keys,echo,toldPhrases)
   while(toldPhrases.size>4000)toldPhrases.delete(toldPhrases.values().next().value)
-  if(!agent(f.agent)?.auto_speak||s.settingsOpen)return
+  if(f.voiceManaged||!agent(f.agent)?.auto_speak||s.settingsOpen)return
   for(const p of found)if(!muted.has(p.request))queue.push({id:p.message,thread:f.id,phrase:p})
   // Si la voix a pris du retard, rester près de ce que fait l'agent.
   while(queue.filter(item=>item.phrase).length>MAX_WAITING)queue.splice(queue.findIndex(item=>item.phrase),1)
@@ -93,6 +94,7 @@ function playNext(){
 function maybePrepareBrief(){
   const f=s.f
   if(!f||s.offline||f.hasNewer||!api.prepareBrief)return
+  if(f.voiceManaged&&(preparing?.auto||player?.auto||queue.length))stopVoice()
   collectPhrases(f)
   let last=null
   for(let i=f.messages.length-1;i>=0;i--){
@@ -108,7 +110,7 @@ function maybePrepareBrief(){
   seenLastAssistant.set(f.id,Math.max(prev||0,last.id))
   const owner=agent(f.agent)
   const reply=takeSpokenReply(f)
-  if(reply&&owner?.auto_speak&&!s.settingsOpen){
+  if(reply&&!f.voiceManaged&&owner?.auto_speak&&!s.settingsOpen){
     queueReply(reply)
     return
   }
@@ -851,12 +853,12 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
   if(!m)return
   // Une lecture demandée à la main remplace celles qui attendaient.
   if(auto)releaseVoice()
-  else stopVoice()
+  else {stopVoice();stopFollowPlayback()}
   if(phrase)selection=phrase.text.slice(0,20000)
   audioNotices.delete(m.id)
   const level=activeBriefLevel()
   const requestedSource=selection?'selection':full?'body':activeVersion(m)?'summary':undefined
-  const request={id:m.id,mode:!selection&&!full&&level!=='complet'&&!activeVersion(m)?'brief':'full',phrase}
+  const request={id:m.id,auto,mode:!selection&&!full&&level!=='complet'&&!activeVersion(m)?'brief':'full',phrase}
   preparing=request
   renderConversation()
   let voice
@@ -890,7 +892,7 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
       const firstBuf=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
       if(preparing!==request||s.f?.id!==m.thread){ctx.close().catch(()=>{});return}
       const current={
-        kind:'webaudio',id:request.id,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',
+        kind:'webaudio',id:request.id,auto,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',
         segment,total,ctx,buffers:new Map([[segment,firstBuf]]),loading:new Map(),scheduled:new Map(),
         nextToSchedule:segment,cursorTime:ctx.currentTime+0.01,seekSegment:-1,seekOffset:0,
         paused:false,ended:false,timer:null,attempt:null
@@ -908,7 +910,7 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
   if(player||preparing&&preparing!==request)return
   const {audio,url}=buildHtmlAudio(voice)
   preparing=null
-  player={kind:'html',id:request.id,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
+  player={kind:'html',id:request.id,auto,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
   renderConversation()
   if(segment+1<total)prefetchAhead(player,segment+1)
   if(player?.audio===audio)await playVoice(player,{auto})

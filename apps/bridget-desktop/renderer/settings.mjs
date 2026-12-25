@@ -235,6 +235,7 @@ function generation(host){
     gauge+
     modelField+
     projectToggle+
+    select('voiceFollowDefault','Action du haut-parleur',[['transfer','Transférer l’écoute ici'],['also','Écouter aussi sur cet appareil']],prefs.voiceFollowDefault||'transfer')+
     '<div class="voices">'+voiceField+'</div>'+
     '<label class="speed">Vitesse de lecture <input type="range" min="125" max="260" step="5" name="speed" value="'+esc(prefs.speed||175)+'"><output></output></label>'+
     ollamaBlock+
