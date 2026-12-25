@@ -567,7 +567,7 @@ test('les conversations existantes héritent du même projet de groupe entre deu
   await archive.import({project:workspace.id,addresses:[ids.a]})
   const original=threadOf('a')
   s.draft(original.id,original.version,{text:'Conserver',files:[]})
-  const root=randomUUID(),subgroup=randomUUID()
+  const root=randomUUID(),subgroup='twinz-dir-d3d'
   const setGroup=db.prepare(`UPDATE ${prefix}threads SET payload_json=? WHERE thread_id=?`)
   setGroup.run(JSON.stringify({group:{id:root,name:'Twinz'}}),'a')
   setGroup.run(JSON.stringify({group:{id:subgroup,name:'Twinz / D3D'}}),'b')
@@ -593,6 +593,40 @@ test('les conversations existantes héritent du même projet de groupe entre deu
   await drain(sync)
   assert.notEqual(effective(b),bp)
   assert.equal(s.must('business_projects',effective(b)).name,'Autre projet')
+})
+
+test('les fiches existantes changent de projet pendant la pause de copie',async t=>{
+  let free=50*1024**3,published=0
+  const {s,sync,archive,db,ids,threadOf}=sample(t,{available:()=>free,notify:()=>published++})
+  await archive.import({project:s.project('/premier').id,addresses:[ids.a]})
+  await archive.import({project:s.project('/second').id,addresses:[ids.b]})
+  const a=threadOf('a'),b=threadOf('b')
+  s.draft(b.id,b.version,{text:'Conserver',files:[]})
+  const counts=()=>['agents','threads','turns','messages','jobs'].map(table=>s.one('SELECT count(*) n FROM '+table).n)
+  const before=counts(),root=randomUUID()
+  const setGroup=db.prepare(`UPDATE ${prefix}threads SET payload_json=? WHERE thread_id=?`)
+  setGroup.run(JSON.stringify({group:{id:root,name:'Twinz'}}),'a')
+  setGroup.run(JSON.stringify({group:{id:'twinz-dir-d3d',name:'Twinz / D3D'}}),'b')
+  free=1*1024**3
+  await sync.control('start')
+  await sync.tick(true)
+  assert.match(sync.status().error,/en pause/)
+  assert.equal(s.desktopThreadProject(a)?.group_id,root)
+  const prior=s.desktopThreadProject(b)
+  assert.equal(prior?.group_id,root)
+  assert.equal(archive.confirmsProject(prior),true)
+  assert.deepEqual(counts(),before)
+  assert.equal(threadOf('b').draft.text,'Conserver')
+
+  // Une modification du groupe reste visible même pendant la même pause.
+  const beforeNotification=published
+  setGroup.run(JSON.stringify({}),'b')
+  await sync.tick(true)
+  assert.match(sync.status().error,/en pause/)
+  assert.equal(s.desktopThreadProject(b),null)
+  assert.equal(archive.confirmsProject(prior),false)
+  assert.ok(published>beforeNotification)
+  assert.deepEqual(counts(),before)
 })
 
 test('la synchro continue suit les déplacements de groupe et épingles T3 sans écraser les libellés manuels',async t=>{

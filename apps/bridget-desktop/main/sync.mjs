@@ -174,6 +174,8 @@ export class ArchiveSync {
     const rows=ids?.length===0?[]:await this.archive.catalog(reader,null,{ids,known:this.entries,groupRoots})
     const replacing=ids?new Set(ids):null
     if(this.stopped||this.mode!=='on')return
+    // Ce rattachement léger reste possible quand le disque suspend la copie.
+    const projectsChanged=this.archive.syncImportedProjects(rows)
     const visible=new Set(rows.map(r=>r.thread_id))
     for(const [id,entry] of this.entries){
       if(!index.has(id)||(!replacing||replacing.has(id))&&!visible.has(id)){
@@ -235,6 +237,7 @@ export class ArchiveSync {
     this.checked=Date.now()
     this.version=version
     this.error=''
+    if(projectsChanged)this.notify()
   }
   async target(entry){
     if(!entry.target){
