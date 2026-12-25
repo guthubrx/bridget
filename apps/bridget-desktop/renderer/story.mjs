@@ -31,12 +31,12 @@ export const imageStrip=images=>images?.length?'<div class="msgThumbs storyThumb
 export function storyHtml(blocks,options){
   return '<div class="story">'+storyParts(blocks,options).map(([,html])=>html).join('')+'</div>'
 }
-export function storyParts(blocks,{key,live=false,openStates,detail,fullProse=prose}){
+export function storyParts(blocks,{key,live=false,openStates,detail,voice,fullProse=prose}){
   const lastWork=live&&blocks.at(-1)?.type==='work'?blocks.at(-1):null
   const render=b=>{
     const id=key+'-'+b.id
     const enter=live?fresh(id):''
-    if(b.type==='say')return '<div class="storySay responseText gk-prose'+enter+'" data-gk-prose="true"'+(b.time?' data-tip="'+esc(time(b.time,true))+'"':'')+'>'+fullProse(withoutRelay(b.text))+'</div>'
+    if(b.type==='say')return '<div class="storySay responseText gk-prose'+enter+'" data-gk-prose="true"'+(b.time?' data-tip="'+esc(time(b.time,true))+'"':'')+'>'+fullProse(withoutRelay(b.text))+(voice?.(b)||'')+'</div>'
     const main=order.find(k=>b.counts[k]===Math.max(...Object.values(b.counts)))||'tool'
     const running=b===lastWork
     const open=openStates?.has('work-'+id)?' open':''

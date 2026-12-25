@@ -224,6 +224,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .story{display:flex;flex-direction:column;gap:13px;min-width:0}
 .liveActivity .liveHead{margin-top:3px}
 .storySay{margin:0;min-width:0}
+.storyVoice.answerActions{margin-top:6px}
 .storyWork{min-width:0;color:var(--muted);font-size:13px}
 .transcript .storyOps>summary{display:inline-flex;align-items:center;gap:9px;min-height:26px;font-weight:500;color:var(--muted);max-width:100%}
 .transcript .storyOps>summary>span{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

@@ -13,6 +13,8 @@ const requestsSentHere=new Map()
 export function takeSentRequest(thread,request){
   return Boolean(request)&&requestsSentHere.get(request)===thread&&requestsSentHere.delete(request)
 }
+// Demandes parties de cette fenêtre dont la réponse n'est pas encore arrivée.
+export const sentRequests=thread=>[...requestsSentHere].filter(([,to])=>to===thread).map(([key])=>key)
 const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','attachIncoming','intervene','decision','fork','held'])
 function remember(name,data){
   if(name==='tree')for(const a of data.agents)generations.set(a.id,a.generation||0)

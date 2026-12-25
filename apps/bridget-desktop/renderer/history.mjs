@@ -274,11 +274,11 @@ function wireGroups(host,id,turn){
     if(box.open)load()
   }
 }
-export function wiredSteps(host,f,{openStates,afterStory}={}){
+export function wiredSteps(host,f,{openStates,afterStory,voice}={}){
   for(const live of all('[data-live-story]',host)){
     const m=f.messages.find(v=>v.id===Number(live.dataset.liveStory))
     if(!m)continue
-    updateRows($('.story',live),storyParts(m.meta.story||[],{key:'t'+m.id,live:m.meta.status==='running',openStates}))
+    updateRows($('.story',live),storyParts(m.meta.story||[],{key:'t'+m.id,live:m.meta.status==='running',openStates,voice}))
     const timer=$('[data-since]',live)
     if(timer)timer.textContent=timer.dataset.sincePrefix+duration(Math.max(0,Date.now()-Number(timer.dataset.since)))
     if(m.meta.turn)wireGroups(live,f.id,m.meta.turn)
