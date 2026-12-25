@@ -113,6 +113,10 @@ pub struct BridgetMessage {
         deserialize_with = "deserialize_present_reason"
     )]
     pub cross_project_reason: Option<String>,
+    /// Contexte du fil importé, présenté par le Bureau. Le daemon vérifie
+    /// l'origine humaine et le lien natif avant d'en tenir compte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_thread: Option<DesktopThreadContext>,
     /// UUID court pour déduplication et quarantaine.
     pub id: String,
     /// Identifiant opaque de l'expéditeur. Il sert exclusivement au routage.
@@ -174,6 +178,14 @@ pub struct BridgetMessage {
     pub thread_notice: Option<ThreadNotice>,
 }
 
+/// Groupe du fil importé depuis la source locale du Bureau.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopThreadContext {
+    pub thread_id: String,
+    pub group_id: String,
+}
+
 /// Métadonnée d'une sollicitation de fil (session 102) : le destinataire lit
 /// lui-même les nouveautés ; l'alerte ne porte ni historique ni titre.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +228,7 @@ impl BridgetMessage {
             .collect::<String>();
         BridgetMessage {
             cross_project_reason: None,
+            desktop_thread: None,
             id,
             from: from.into(),
             from_display_name: None,

@@ -2,6 +2,7 @@
 // Le navigateur voit l’avancement mais n’ouvre jamais la source du poste.
 import { lstatSync,statfsSync } from 'node:fs'
 import { SourceReader } from './source-reader.mjs'
+import { groupProjectRoots, importedProject } from './archive.mjs'
 import { followJournal } from './checkpoint.mjs'
 import { writable } from './custody.mjs'
 import { requireThat } from './store.mjs'
@@ -164,9 +165,13 @@ export class ArchiveSync {
       this.checked=now
       return
     }
-    const index=new Map((await reader.index()).map(r=>[r.thread_id,r.updated_at+'|'+r.project_id+'|'+(r.groupName||'')+'|'+(r.pin?'1':'0')+'|'+(r.title||'')]))
+    const source=await reader.index()
+    const groupRoots=groupProjectRoots(source)
+    const index=new Map(source.map(r=>[r.thread_id,JSON.stringify([
+      r.updated_at,r.project_id,r.groupName,r.pin,r.title,importedProject(r,groupRoots)
+    ])]))
     const ids=this.index&&!reset?[...index.keys()].filter(id=>this.index.get(id)!==index.get(id)):undefined
-    const rows=ids?.length===0?[]:await this.archive.catalog(reader,null,{ids,known:this.entries})
+    const rows=ids?.length===0?[]:await this.archive.catalog(reader,null,{ids,known:this.entries,groupRoots})
     const replacing=ids?new Set(ids):null
     if(this.stopped||this.mode!=='on')return
     const visible=new Set(rows.map(r=>r.thread_id))
@@ -235,7 +240,7 @@ export class ArchiveSync {
     if(!entry.target){
       entry.target=await this.archive.syncTarget(entry.row)
       this.dirty=true
-    }else if(this.s.syncAgentLabelFromT3(entry.target.f.agent,entry.row.group,!!entry.row.pin,{threadId:entry.target.f.id,title:entry.row.hasTitle?entry.row.title:null})){
+    }else if(this.s.syncAgentLabelFromT3(entry.target.f.agent,entry.row.group,!!entry.row.pin,{threadId:entry.target.f.id,title:entry.row.hasTitle?entry.row.title:null,groupProject:entry.row.groupProject})){
       this.dirty=true
     }
     writable(this.s,entry.target.f.agent)

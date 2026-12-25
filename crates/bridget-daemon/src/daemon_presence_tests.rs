@@ -27350,3 +27350,74 @@ fn bridget_desktop_est_atteste_par_sa_presence_jamais_par_le_message() {
     st.presences.get_mut("instance-1").unwrap().agent_type = "claude".into();
     assert!(!sent_by_desktop_operator(&st, &message));
 }
+
+#[test]
+fn spec306_desktop_project_accepts_only_the_authenticated_operator_and_exact_t3_thread() {
+    let (mut st, config) = state_with_registered_agent("desktop-project");
+    let (writer, _peer) = control_socket("desktop-project");
+    st.connections.insert("conn-1".into(), writer);
+    let agent = st.conn_names["conn-1"].clone();
+    let thread_id = "mcp:launch:essai-projet";
+    let target = crate::t3code::stable_uuid(thread_id);
+    assert!(matches!(
+        handle_register_with_channel(
+            "conn-t3",
+            2,
+            "claude".into(),
+            target.clone(),
+            Some("essai".into()),
+            Some("t3code".into()),
+            ChannelReport::Known("unix".into()),
+            Some(PresenceMode::Cli),
+            None,
+            Some("macOS".into()),
+            Some("instance-t3".into()),
+            None,
+            false,
+            Some(false),
+            &mut st,
+            false,
+        ),
+        DaemonToWrapper::Registered { .. }
+    ));
+    let (writer, _target_peer) = control_socket("desktop-project-target");
+    st.connections.insert("conn-t3".into(), writer);
+    st.t3_thread_bindings
+        .insert("conn-t3".into(), Some(thread_id.into()));
+    st.client_negotiations.insert(
+        "conn-1".into(),
+        NegotiatedClient {
+            version: CLIENT_CONTRACT_VERSION,
+            issuer_scope: crate::communication::issuer_scope("essai-projet"),
+            capabilities: vec![ClientCapability::DesktopThreadProjectV1],
+        },
+    );
+    let mut message = bridget_core::BridgetMessage::new(agent, &target, "Continue");
+    message.reply = true;
+    let context = bridget_core::DesktopThreadContext {
+        thread_id: thread_id.into(),
+        group_id: uuid::Uuid::new_v4().to_string(),
+    };
+    assert!(!desktop_thread_scope(
+        &st, "conn-1", &message, &target, &context
+    ));
+    let p = st.presences.get_mut("instance-1").unwrap();
+    p.transport = "operator".into();
+    p.agent_type = "operator".into();
+    p.mode = Some(PresenceMode::Cli);
+    p.host = "essai".into();
+    assert!(desktop_thread_scope(
+        &st, "conn-1", &message, &target, &context
+    ));
+    let mut moved = context.clone();
+    moved.thread_id.push('2');
+    assert!(!desktop_thread_scope(
+        &st, "conn-1", &message, &target, &moved
+    ));
+    st.presences.get_mut("instance-t3").unwrap().host = "ailleurs".into();
+    assert!(!desktop_thread_scope(
+        &st, "conn-1", &message, &target, &context
+    ));
+    drop(st);
+    let _ = std::fs::remove_file(config.db_path);
+}

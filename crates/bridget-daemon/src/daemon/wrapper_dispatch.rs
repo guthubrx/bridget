@@ -1098,6 +1098,7 @@ pub(super) fn on_client_hello(
                     | ClientCapability::HumanLineageCancelV1
                     | ClientCapability::HumanLineageComposeV1
                     | ClientCapability::CommunicationProjectsV1
+                    | ClientCapability::DesktopThreadProjectV1
                     | ClientCapability::Lookup
                     | ClientCapability::ExecutionControlV1
                     | ClientCapability::ProjectRoundPolicyV1

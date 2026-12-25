@@ -342,10 +342,11 @@ const nearby=new Map()
 async function contactScope(a,project,fresh=false){
   if(a.kind!=='contact')return
   // Déjà vérifié dans ce projet : ne pas faire attendre chaque envoi.
-  if(!fresh&&Date.now()-(nearby.get(project+a.address)||0)<10*60000)return
-  const to=(await api.directory({id:project,all:true})).find(v=>v.address===a.address)
+  const thread=s.f?.id,cacheKey=project+thread+a.address
+  if(!fresh&&Date.now()-(nearby.get(cacheKey)||0)<10*60000)return
+  const to=(await api.directory({id:project,all:true,thread})).find(v=>v.address===a.address)
   if(!to)throw Error('Cet agent n’est plus annoncé. Le brouillon reste ici. Vérifiez le répertoire Bridget.')
-  if(!to.external){nearby.set(project+a.address,Date.now());return}
+  if(!to.external){nearby.set(cacheKey,Date.now());return}
   return new Promise(resolve=>{
     const d=dialog('Écrire dans un autre projet',
       '<form class="stack"><strong>'+esc(a.name)+'</strong>'+note(to.projectHost+' · '+to.root)+
@@ -369,7 +370,8 @@ async function send(){
   try{
     if(localDraft()){
       const field=$('#msg')
-      await stageOutbox({...f,version:ed.version,generation:ed.generation},field.value.trim())
+      await stageOutbox({...f,version:ed.version,generation:ed.generation,
+        businessProject:agent(f.target)?.business_project||null},field.value.trim())
       ed.local=outboxDraft(ed.id)
       field.value=''
       updateButtons()

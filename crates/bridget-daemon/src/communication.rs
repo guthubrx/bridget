@@ -290,6 +290,11 @@ pub(crate) fn canonical_send(
         bytes.extend_from_slice(b"bridget/cross-project/v1\0");
         canonical_field(&mut bytes, reason.as_bytes());
     }
+    if let Some(thread) = &message.desktop_thread {
+        bytes.extend_from_slice(b"bridget/desktop-thread/v1\0");
+        canonical_field(&mut bytes, thread.thread_id.as_bytes());
+        canonical_field(&mut bytes, thread.group_id.as_bytes());
+    }
     bytes
 }
 

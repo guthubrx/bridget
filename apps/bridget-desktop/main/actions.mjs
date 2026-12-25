@@ -80,8 +80,9 @@ function compose(text,agent,context,parts,refs='') {
 }
 
 export class Actions {
-  constructor({store,bridge,workspace,local,emit,stationLabel='Ce poste'}) {
+  constructor({store,bridge,workspace,archive,local,emit,stationLabel='Ce poste'}) {
     this.stationLabel=stationLabel
+    this.archive=archive
     this.store=store;this.bridge=bridge;this.workspace=workspace;this.local=local;this.emit=emit
     this.running=new Map();this.checks=new Map();this.decisions=new Set();this.journals=new Map();this.releasing=new Set()
   }
@@ -91,10 +92,13 @@ export class Actions {
     if(closed.has(job.phase)&&job.kind!=='delegate'&&job.kind!=='message')setImmediate(()=>this.release(job.thread))
     return job
   }
-  async queueOffline({key,thread,target,text}){
+  async queueOffline({key,thread,target,text,businessProject=null}){
     const {store}=this
     requireThat(uuid(key)&&typeof text==='string'&&text.trim()&&text.length<=150000,'Ce message doit contenir du texte.')
-    const digest=createHash('sha256').update(JSON.stringify([thread,target,text])).digest('hex')
+    requireThat(businessProject===null||uuid(businessProject),'Projet du message incorrect.')
+    const digest=createHash('sha256').update(JSON.stringify(
+      businessProject===null?[thread,target,text]:[thread,target,text,businessProject]
+    )).digest('hex')
     const receipt=()=>({accepted:true,key,thread})
     const recorded=()=>{
       const previous=store.one('SELECT digest FROM offline_receipts WHERE id=?',key)
@@ -105,23 +109,27 @@ export class Actions {
     const destination=()=>{
       const f=store.getThread(thread)
       requireThat(!f.archived&&target===f.target,'Vérifiez la conversation et son destinataire.')
-      return runtime(store,f)
+      return {...runtime(store,f),desktop:store.desktopThreadProject(f)}
     }
     if(recorded())return receipt()
-    const {agent,project}=destination()
+    const {agent,project,desktop}=destination()
     if(agent.kind==='contact'){
       const to=(await this.bridge.directory(project,true)).find(row=>row.address===agent.address)
       if(recorded())return receipt()
-      if(!to||to.external)return {accepted:false,key,thread,requiresReview:true}
+      if(!to||(to.external&&(!desktop||desktop.business_project!==businessProject||this.archive?.confirmsProject(desktop)===false))){
+        return {accepted:false,key,thread,requiresReview:true}
+      }
     }
     const accepted=store.transaction(()=>{
       if(recorded())return false
-      destination()
+      const fresh=destination()
+      if(fresh.agent.address!==agent.address||fresh.desktop?.business_project!==desktop?.business_project)return null
       requireThat(!store.job(key),'Un envoi existe déjà sous ce reçu.')
-      store.waiting.add({id:key,thread,target,text:text.trim(),files:[],refs:[]})
+      store.waiting.add({id:key,thread,target,text:text.trim(),files:[],refs:[],businessProject})
       store.run('INSERT INTO offline_receipts(id,digest) VALUES(?,?)',key,digest)
       return true
     })
+    if(accepted===null)return {accepted:false,key,thread,requiresReview:true}
     if(accepted){
       this.emit({type:'text',thread})
       this.release(thread)
@@ -136,6 +144,7 @@ export class Actions {
     const read=()=>{const row=store.getThread(q.thread);return held?{...row,handoff:null}:row}
     const f=read()
     const {agent,project,options,prefs}=runtime(store,f)
+    const desktop=store.desktopThreadProject(f)
     const delegating=q.delegate===true
     const opts=delegating?{...prefs.runtime,...project.settings.runtime,...q.options}:options
     if(project.settings.readOnly)opts.access='read'
@@ -183,7 +192,10 @@ export class Actions {
         requireThat(Buffer.byteLength(body)<=65536,'Le message est trop long. Réduisez le texte ou les pièces.')
         payload.call='bridget_send'
         payload.args={to:agent.address,body,reply:true,reply_timeout:3600,id:key,issued_at:now()}
-        if(recipient.external){
+        if(recipient.external&&desktop&&!q.scope&&(!held||held.business_project===desktop.business_project)){
+          const {thread_id,group_id}=desktop
+          payload.args.desktop_thread={thread_id,group_id}
+        }else if(recipient.external){
           requireThat(recipient.root&&recipient.projectHost,'Le projet de cet agent est inconnu. Vérifiez le répertoire avant d’écrire.')
           requireThat(q.scope,'Cet agent travaille dans un autre projet. Vérifiez le dossier et indiquez le motif de cet envoi.')
           const {address,root,projectHost,reason}=q.scope
@@ -241,7 +253,22 @@ export class Actions {
     const fresh=read()
     requireThat(f.handoff===fresh.handoff&&JSON.stringify(f.kairn)===JSON.stringify(fresh.kairn),'Le contexte a changé. Vérifiez le destinataire et la tâche liée avant d’envoyer.')
     const current=runtime(store,fresh)
-    requireThat(JSON.stringify(current)===JSON.stringify({agent,project,prefs,options}),'Les réglages ont changé. Vérifiez le destinataire.')
+    if(kind==='message'){
+      requireThat(current.agent.id===agent.id&&current.agent.kind===agent.kind&&current.agent.address===agent.address,
+        'Le destinataire a changé pendant la préparation. Vérifiez la conversation. Votre brouillon est conservé.')
+      if(payload.args.desktop_thread){
+        requireThat(JSON.stringify(store.desktopThreadProject(fresh))===JSON.stringify(desktop)&&
+          this.archive?.confirmsProject(desktop)!==false,
+          'Le Bureau ne peut plus confirmer le projet du fil. Actualisez la conversation. Votre brouillon est conservé.')
+      }
+      requireThat(current.agent.mandate===agent.mandate&&current.project.id===project.id&&
+        current.project.root===project.root&&current.project.common===project.common&&current.project.identity===project.identity&&
+        current.project.business_project===project.business_project&&enabled(store,current.project,'bridget'),
+        'Les consignes ou le projet du message ont changé. Relisez le brouillon avant d’envoyer.')
+    }else{
+      requireThat(JSON.stringify(current)===JSON.stringify({agent,project,prefs,options}),
+        'Les paramètres d’exécution ont changé. Vérifiez les réglages de la conversation. Votre brouillon est conservé.')
+    }
     store.begin({key,thread:f.id,kind,payload,text,version:q.version,consume:!delegating&&!held,files,refs,held:held?.id})
     requireThat(store.claim(key),'Demande déjà transmise.')
     this.emit({type:'job',thread:f.id,key,phase:'emitted'})

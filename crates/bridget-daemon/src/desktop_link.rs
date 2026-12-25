@@ -219,6 +219,7 @@ fn allowed(name: &str, a: &Value) -> bool {
                     "in_reply_to",
                     "intent",
                     "cross_project_reason",
+                    "desktop_thread",
                 ],
             ) && a["to"]
                 .as_str()
@@ -311,13 +312,22 @@ fn commands(
             continue;
         }
         let result = if allowed(&action, &args) {
-            crate::mcp::execute_tool_at_with_scope(
-                agent,
-                instance,
-                &action,
-                args.as_object().ok_or("Format invalide.")?,
-                socket,
-            )
+            if action == "bridget_send" && args.get("desktop_thread").is_some() {
+                crate::mcp::execute_desktop_send(
+                    agent,
+                    instance,
+                    args.as_object().ok_or("Format invalide.")?,
+                    socket,
+                )
+            } else {
+                crate::mcp::execute_tool_at_with_scope(
+                    agent,
+                    instance,
+                    &action,
+                    args.as_object().ok_or("Format invalide.")?,
+                    socket,
+                )
+            }
         } else {
             Err(ClientError::InvalidParams(
                 "Action non autorisée ou cible incomplète.".into(),

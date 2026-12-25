@@ -38,6 +38,7 @@ export async function stageOutbox(f,text){
     const key=scope(f.id),state=read(key)
     if(state.rows.length>=20)throw Error('Vingt messages sont déjà sur cet appareil.')
     const row={key:crypto.randomUUID(),thread:f.id,target:f.target,generation:f.generation,text,attempted:false}
+    if(f.businessProject)row.businessProject=f.businessProject
     state.rows.push(row)
     state.draft={text:'',version:f.version,generation:f.generation,target:f.target}
     write(key,state)
@@ -68,8 +69,8 @@ export async function drainOutbox(send,onChange,canSend){
             if(!row||row.review)return null
             row.attempted=true
             write(key,state)
-            const {key:id,thread,target,generation,text}=row
-            return {key:id,thread,target,generation,text}
+            const {key:id,thread,target,generation,text,businessProject}=row
+            return {key:id,thread,target,generation,text,businessProject}
           })
           if(!request)break
           onChange()

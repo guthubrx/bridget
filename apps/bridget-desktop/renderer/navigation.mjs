@@ -710,15 +710,17 @@ export async function profile(host,id){
   const a=agent(id)
   if(!a)throw Error('Ce profil ne figure plus dans le projet.')
   const p=project(a.project)
+  const bp=businessProject(a.business_project)
+  const context=bp&&bp.name!==p.name?'Projet '+bp.name+' · Répertoire '+p.name:p.name
   const transfer=canTransfer()?button('transfer','ArrowRightLeft',transferText(a),'Consulter la passation et les dossiers autorisés.','outlined',a.id):''
   if(moving(a)){
-    host.innerHTML='<div class="stack profile"><h2>'+esc(a.name)+'</h2>'+note(p.name+' · '+labels[a.kind])+
+    host.innerHTML='<div class="stack profile"><h2>'+esc(a.name)+'</h2>'+note(context+' · '+labels[a.kind])+
       (a.mandate?'<h3>Rôle et consignes</h3><div class="copyable">'+esc(a.mandate)+'</div>':'')+
       (a.groupId?note(path(group(a.groupId))):'')+note('Cette copie est en lecture seule.')+transfer+'</div>'
     return
   }
   let opts={...a.options}
-  host.innerHTML='<form class="stack profile"><div class="line">'+avatar(a)+'<div class="grow"><h2>'+esc(a.name)+'</h2><small>'+esc(p.name)+' · '+esc(labels[a.kind])+'</small></div></div>'+
+  host.innerHTML='<form class="stack profile"><div class="line">'+avatar(a)+'<div class="grow"><h2>'+esc(a.name)+'</h2><small>'+esc(context)+' · '+esc(labels[a.kind])+'</small></div></div>'+
     basicFields(p,a)+(a.kind==='auto'?lifetime(a):note(describe(a.kind)))+
     (a.kind==='contact'?'':'<div id="agentDefaults" class="stack"></div>')+
     '<div class="line end formEnd">'+button('profileReset','','Annuler','Reprendre les valeurs enregistrées.','outlined',a.id)+submit('Enregistrer la fiche')+'</div></form>'+transfer

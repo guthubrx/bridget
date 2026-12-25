@@ -217,6 +217,7 @@ pub enum ClientCapability {
     /// Consultation humaine récente ; distincte de l'ordre technique145.
     HumanThreadViewRecentV1,
     CommunicationProjectsV1,
+    DesktopThreadProjectV1,
     SendIdempotent,
     /// Dépôt silencieux251 ; doit être négocié avant toute émission.
     SendInformationV1,

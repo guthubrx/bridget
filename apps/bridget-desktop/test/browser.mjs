@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, realpathSync, readFileSync } from 'node:fs'
 import { isolated } from './daemon.mjs'
 import { join,resolve } from 'node:path'
 import { stations } from './stations.mjs'
-import { attachSample,visibleHistory,visibleUpdate,visibleSearch } from './archive-sample.mjs'
+import { attachSample,visibleHistory,visibleUpdate,visibleSearch,visibleProject } from './archive-sample.mjs'
 import { strict as assert } from 'node:assert'
 import { chromium } from 'playwright-core'
 import { listen } from '../main/server.mjs'
@@ -560,6 +560,7 @@ try{
   await importedJourney(page,source,readings,output)
   await visibleHistory(page,owner,source,()=>capture('web-13-historique'))
   await visibleSearch(page,owner,result=>capture(result?'web-15-resultat':'web-14-recherche'))
+  await visibleProject(page,owner,source,after=>output&&evidence(page,output,after?'web-projet-apres':'web-projet-avant'))
   await owner.call('syncControl',{action:'pause'})
   const {devices}=await call('devices')
   disconnecting=true
