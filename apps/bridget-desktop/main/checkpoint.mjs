@@ -17,6 +17,16 @@ if(workerData?.job==='bureau-recopie'){
   }finally{db.close()}
 }
 
+// Un lecteur peut consulter le journal pendant une recopie passive. Laisser
+// d'abord finir les recopies courtes. L’entretien tolère une attente plus longue.
+export async function waitForCheckpoint(pending,milliseconds=50){
+  let timer
+  try{
+    const expired=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),milliseconds)})
+    return await Promise.race([pending.then(()=>true),expired])
+  }finally{clearTimeout(timer)}
+}
+
 export function followJournal(db){
   // NOOP existe depuis 3.51.0. La correction SQLite des recopies concurrentes
   // exige 3.51.3 ou une version plus récente. Sinon conserver le réglage natif.

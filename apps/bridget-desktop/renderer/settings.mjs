@@ -360,11 +360,11 @@ async function execution(host){
       'Aucun agent ne peut démarrer tant que l’accès complet n’est pas autorisé. Un seul accord vaut pour tous les projets de ce poste.')+'</small></div>'+
     (!s.launch?launchNote():button('launchAccess','ShieldOff','Retirer l’accès','Bridget Desktop ne pourra plus lancer d’agent sur ce poste.','outlined small','off'))+'</div>'+
     select('scope','Appliquer aux nouvelles missions',[['all','Tous les projets'],...(p?[['project',p.name]]:[])],p?'project':'all')+
-    note('Un agent peut avoir ses propres valeurs dans sa fiche. Le choix au-dessus de la saisie ne s’applique qu’au prochain envoi.')+
+    note('La fiche de l’agent peut modifier ces réglages. Le choix dans le fil vaut pour le prochain envoi.')+
     '<div class="stack defaults"></div>'+
-    head('Entretien automatique du stockage','Vos conversations, messages, pièces jointes et résumés vocaux sont toujours conservés intégralement. Seules les sorties techniques volumineuses et les traces internes des sous-agents terminés sont nettoyées passé ce délai.')+
+    head('Entretien automatique du stockage','Le Bureau conserve vos messages, vos réponses, vos pièces jointes et vos résumés vocaux. Le délai concerne les sorties volumineuses des outils et les journaux intermédiaires des missions terminées.')+
     '<div class="stack retentionBlock">'+
-      select('retentionDays','Ménage automatique des sous-agents terminés',[
+      select('retentionDays','Durée de conservation des détails techniques',[
         ['1','24 heures'],['7','7 jours (recommandé)'],['30','30 jours']
       ],retentionVal)+
       '<div class="retentionStatus" role="status">'+waiting('Lecture de l’état du stockage')+'</div>'+
@@ -384,8 +384,9 @@ async function execution(host){
       if(st.freelistBytes>64*1024)parts.push('espace interne réutilisable : '+humanBytes(st.freelistBytes))
       const cacheTotal=(st.cacheFiles?.agentNames||0)+(st.cacheFiles?.agentPids||0)
       if(cacheTotal>0)parts.push(cacheTotal.toLocaleString('fr-FR')+' marqueurs locaux d’agents')
-      const last=st.lastRun?'Dernier entretien le '+stamp(st.lastRun.ranAt)+' ('+humanMs(st.lastRun.durationMs)+').':'Aucun entretien exécuté récemment.'
-      retentionStatusBox.innerHTML=note(parts.join(' · ')+'. '+last)
+      const last=st.lastRun?'Dernier passage le '+stamp(st.lastRun.ranAt)+' ('+humanMs(st.lastRun.durationMs)+').':'Aucun entretien exécuté récemment.'
+      const deferred=st.lastRun?.cacheDeferred?' Le nettoyage des marqueurs locaux a été reporté.':''
+      retentionStatusBox.innerHTML=note(parts.join(' · ')+'. '+last+deferred)
     }catch(e){
       if(retentionStatusBox.isConnected)retentionStatusBox.innerHTML=errorHtml(e)
     }
@@ -401,17 +402,20 @@ async function execution(host){
   }
   runBtn.onclick=async()=>{
     runBtn.disabled=true
+    runBtn.lastChild.textContent='Entretien en cours…'
     try{
       const res=await api.storageMaintenance({action:'run',retentionDays:Number(retentionSelect.value)})
       const r=res?.lastRun
       await refreshStorageView()
-      if(res?.skipped==='transfer_active')toast('Un transfert d’agent est en cours : l’entretien reprendra dès sa fin.')
+      if(res?.skipped==='transfer_active')toast('Entretien interrompu. Relancez-le après le transfert de l’agent.')
+      else if(!r)toast('Résultat indisponible. Vérifiez la date du dernier passage avant de relancer.',true)
       else{
         const cleaned=(r?.expiredSteps||0)+(r?.compactedDelegateJobs||0)+(r?.purgedAgentNames||0)+(r?.purgedAgentPids||0)
-        toast(cleaned>0?'Entretien terminé : '+cleaned.toLocaleString('fr-FR')+' éléments anciens nettoyés.':'Entretien terminé : le stockage est déjà propre.')
+        const result=cleaned===0?'Aucun élément retiré.':cleaned===1?'Un élément retiré.':cleaned.toLocaleString('fr-FR')+' éléments retirés.'
+        toast(result+(r.morePending?' Suite au prochain passage.':''))
       }
     }catch(e){fail(e)}
-    finally{runBtn.disabled=false}
+    finally{runBtn.disabled=false;runBtn.lastChild.textContent='Nettoyer maintenant'}
   }
   async function draw(){
     const scope=scopeSelect.value

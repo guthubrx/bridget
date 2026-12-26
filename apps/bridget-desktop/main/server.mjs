@@ -21,6 +21,7 @@ import { anchorScope,localReferences,verifiedLinks } from './anchors.mjs'
 import { accountManager } from './accounts.mjs'
 import { checkOverview,readIsolated,accountRequest as localAccounts } from './overview.mjs'
 import { ArchiveSync } from './sync.mjs'
+import { waitForCheckpoint } from './checkpoint.mjs'
 import { connectPeers, stationId, PEER_SAFE_EVENTS } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 import { Tracer } from './tracer.mjs'
@@ -114,7 +115,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
   try{
     let transfer
     service=desktopService({dir,binary,cli,env,emit,stationLabel:label,tracer,cacheRoot:effectiveCacheRoot,
-      isTransferActive:()=>Boolean(transfer?.pending?.size),
+      isTransferActive:()=>Boolean(transfer?.pending?.size),isClosing:()=>closing,checkpoint:()=>sync?.checkpoint,
       pick:async()=>local.getStore()?.files||(local.getStore()?.folder?[await service.browse(local.getStore().folder)]:[]),
       confirm:async()=>local.getStore()?.confirmed===true})
     navigation=new BrowserHub({id,roots:()=>service.store.all('SELECT root,name FROM projects'),
@@ -157,9 +158,11 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       let checkpointWaitMs=0,rpcError=null
       try{
         const {name,params}=q
-        if(readsJournal.has(name)&&sync?.checkpoint){
+        const copy=readsJournal.has(name)&&sync?.checkpoint
+        if(copy){
           const cw=performance.now()
-          await sync.checkpoint
+          await waitForCheckpoint(copy)
+          requireThat(!closing,'Ce poste se ferme. Rouvrez le Bureau pour reprendre la lecture.')
           checkpointWaitMs=performance.now()-cw
         }
         const result=await guardCommand(service.store,q,()=>{
@@ -254,7 +257,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         requireThat(from===id||canLink(sender),'Ce poste ne peut pas consulter les rattachements.')
         if(q.action==='anchorScope'){
           const scope=()=>anchorScope(service.store.db,q.nonce)
-          return sync?.checkpoint?sync.checkpoint.then(scope):scope()
+          return sync?.checkpoint?waitForCheckpoint(sync.checkpoint).then(scope):scope()
         }
         checkAnchors(q.refs)
         if(!q.refs.length)return []
@@ -266,7 +269,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         const previous=[...resolving.values()].at(-1)
         const promise=(async()=>{
           if(previous)await previous.catch(()=>{})
-          if(sync?.checkpoint)await sync.checkpoint
+          if(sync?.checkpoint)await waitForCheckpoint(sync.checkpoint)
           const links=await readIsolated('anchors',q.refs,dir,journalMemo)
           return links.map((link,i)=>({id:q.refs[i].id,link}))
         })().finally(()=>resolving.delete(selection))
@@ -522,7 +525,9 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     if(config.autoRetention!==false){
       const runIdle=()=>{
         if(closing||active>0||sync?.checkpoint||transfer?.pending?.size||!service?.store?.db?.isOpen)return
-        try{runRetention(service.store,{cacheRoot:effectiveCacheRoot,isTransferActive:()=>Boolean(transfer?.pending?.size),tracer})}catch{/* Entretien silencieux en arrière-plan. */}
+        runRetention(service.store,{cacheRoot:effectiveCacheRoot,isClosing:()=>closing,checkpoint:()=>sync?.checkpoint,
+          isTransferActive:()=>Boolean(transfer?.pending?.size),tracer})
+          .catch(()=>{/* Une interruption conserve la position du passage précédent. */})
       }
       retentionTimer=setTimeout(runIdle,25000)
       retentionTimer.unref?.()

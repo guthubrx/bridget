@@ -302,7 +302,7 @@ test('rétention SQLite, exclusions B10, transfert parcel intact et protection d
   const beforeStatus=storageStatus(store,{cacheRoot})
   assert.equal(beforeStatus.eligibleDelegateJobs,1)
 
-  const result=runRetention(store,{days:7,cacheRoot,manual:true})
+  const result=await runRetention(store,{days:7,cacheRoot,manual:true})
   assert.equal(result.lastRun.expiredSteps,1,'Seule step-heavy doit expirer (les 3 étapes protégées B10 et la récente restent intactes)')
   assert.equal(result.lastRun.compactedDelegateJobs,1)
   assert.equal(result.lastRun.purgedAgentPids,1)

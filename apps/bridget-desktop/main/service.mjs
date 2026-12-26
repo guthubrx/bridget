@@ -50,7 +50,7 @@ function safeSettings(value={}) {
   if(typeof value.briefModel==='string')o.briefModel=normalizeBriefModel(value.briefModel)
   if(['transfer','also'].includes(value.voiceFollowDefault))o.voiceFollowDefault=value.voiceFollowDefault
   if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
-  if(value.retentionDays!=null)o.retentionDays=normalizeRetentionDays(value.retentionDays)
+  if(value.retentionDays!==undefined)o.retentionDays=normalizeRetentionDays(value.retentionDays)
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
   if(value.savedModels)o.savedModels=value.savedModels.filter(v=>typeof v==='string').slice(0,40)
@@ -85,7 +85,7 @@ export function permission(job,id,choice,shown) {
   return {...h,kind:'permission',choice}
 }
 
-export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabel,tracer=null,cacheRoot,isTransferActive=null}) {
+export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabel,tracer=null,cacheRoot,isTransferActive=null,isClosing,checkpoint}) {
   const s=new Store(join(dir,'desktop.db'))
   const workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,binary})
@@ -421,8 +421,12 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     input:({id,terminal,...data})=>workspace.input(project(id),terminal,data),
     settings:async({prefs})=>{
-      const prevVoice=String((s.pref('prefs')||{}).voice||'').trim()
-      const saved=s.setPref('prefs',safeSettings(prefs))
+      const previous=s.pref('prefs')||{}
+      const prevVoice=String(previous.voice||'').trim()
+      // Une fenêtre antérieure peut ignorer ce réglage. Seul un choix
+      // explicite peut raccourcir la protection des résultats techniques.
+      const saved=s.setPref('prefs',safeSettings({...prefs,
+        retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays}))
       disconnect()
       if(String(saved.voice||'').trim()!==prevVoice){
         const inherited=s.all("SELECT id FROM agents WHERE COALESCE(voice,'')=''").map(r=>r.id)
@@ -536,11 +540,8 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     storageMaintenance:({action='status',retentionDays,resetCursor=false}={})=>{
       requireThat(['status','run'].includes(action),'Action de maintenance inconnue.')
       if(action==='status')return storageStatus(s,{cacheRoot})
-      if(retentionDays!==undefined){
-        const current=s.pref('prefs')||{}
-        s.setPref('prefs',{...current,retentionDays:normalizeRetentionDays(retentionDays)})
-      }
-      return runRetention(s,{days:retentionDays,cacheRoot,manual:true,resetCursor:Boolean(resetCursor),isTransferActive,tracer})
+      return runRetention(s,{days:retentionDays,cacheRoot,manual:true,resetCursor:Boolean(resetCursor),
+        isTransferActive,isClosing:()=>stopping||isClosing?.(),checkpoint,tracer})
     },
     agentVoice:async({id,voice,autoSpeak}={})=>{
       const prev=s.must('agents',id)
