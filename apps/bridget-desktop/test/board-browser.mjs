@@ -15,7 +15,7 @@ const errors=[]
 let browser,step='préparation'
 async function seed(post,names,common){
   await post.open()
-  const s=post.store,p=s.project(post.dir)
+  const s=post.store,p=s.project(post.dir,post.dir,'Atelier')
   const label=s.label({name:'Atelier'})
   return names.map((name,i)=>{
     const a=s.agent(p.id,{name,kind:'local'})
@@ -48,6 +48,35 @@ try{
   await page.goto(base+'#fil='+pilot.id)
   await page.waitForSelector('article[data-message]')
   await page.fill('#msg',txt(pilot))
+  step='résultat d’un entretien limité'
+  const previousSize=page.viewportSize()
+  await page.setViewportSize({width:1440,height:1100})
+  desk.store.transaction(()=>{
+    for(let i=1;i<=251;i++)desk.store.history.saveStep(pilot.id,'entretien',{
+      ref:String(i),position:i,time:Date.now(),kind:'command',status:'completed',label:'Lecture',detail:{output:'Lu'}
+    })
+  })
+  await page.evaluate(async()=>(await import('./ui.mjs')).go('settings','execution'))
+  await page.locator('[data-run-retention]').click()
+  await page.waitForSelector('#toast:visible')
+  const result=await page.innerText('#toast')
+  assert.equal(desk.store.pref('retention:last').morePending,true)
+  assert.ok(await page.locator('.sk-body:has(.retentionBlock)').evaluate(n=>n.scrollTop===0&&n.scrollWidth===n.clientWidth))
+  assert.ok(await page.locator('[data-settings-tab=apparence] span').evaluateAll(nodes=>nodes.length>0&&nodes.every(n=>n.scrollWidth<=n.clientWidth)))
+  if(process.env.DESKTOP_EVIDENCE){
+    const {evidence}=await import('./evidence.mjs')
+    await page.mouse.move(2,2)
+    await evidence(page,process.env.DESKTOP_EVIDENCE,'screen-entretien')
+  }
+  assert.match(result,/prochain passage/)
+  await page.locator('[data-run-retention]').click()
+  await page.waitForFunction(()=>document.querySelector('#toast').innerText==='Aucun élément retiré.')
+  assert.equal(desk.store.pref('retention:last').morePending,false)
+  assert.equal(await page.innerText('[data-run-retention]'),'Nettoyer maintenant')
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('[data-run-retention]',{state:'hidden'})
+  await page.setViewportSize(previousSize)
+  assert.equal(await input(),txt(pilot))
   step='glisser depuis le groupe'
   const actor=(item)=>page.locator('[data-actor="'+item.agent+'"]').first()
   await page.waitForSelector('.actorRow')

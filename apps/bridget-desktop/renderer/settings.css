@@ -2,6 +2,7 @@
 #desktop .sk-modal{font-family:InterLocal,system-ui,sans-serif;letter-spacing:-.012em;border-radius:16px;box-shadow:0 20px 82px #0e132b42;border:var(--line)}
 #desktop .sk-nav{background:var(--rail)}
 #desktop .sk-nav-title{font-size:16px;letter-spacing:-.03em}
+#desktop [data-settings-tab="apparence"] .sk-nav-badge{max-width:52%;font-family:inherit;font-size:11px}
 #desktop .sk-head h2,#desktop .sk-head-title{font-size:19px;letter-spacing:-.03em}
 #desktop .sk-body{padding:21px 24px;overflow-x:hidden;user-select:text;scrollbar-width:thin}
 .preferences{font-size:13px;gap:17px}
@@ -93,7 +94,8 @@
   .sayRow{grid-template-columns:minmax(0,1fr) 98px auto;gap:6px}
 }
 .launchSetting .bt{flex:none}
-.launchSetting+*{margin-top:4px}
+.preferences:has(>.retentionBlock){gap:12px}
+.preferences .retentionBlock,.preferences:has(>.retentionBlock) .defaults{gap:10px}
 
 .silenioPane{gap:12px}
 .silenioCard{border:var(--line);border-radius:11px;padding:11px 14px;background:var(--panel);gap:8px}

@@ -699,6 +699,11 @@ test('un autre poste peut entrer et consulter le suivi pendant la recopie du jou
     assert.equal((await b.call('health')).id,b.id)
     assert.equal((await a.call('syncStatus',{},b.id)).mode,'off')
     assert.ok((await a.call('changes',{},b.id)).revision)
+    const list=a.call('tree',{},b.id)
+    const found=await Promise.race([Promise.all([list,read]),wait(700,null)])
+    assert.ok(found,'La liste et le fil doivent rester accessibles avant la fin de la recopie')
+    assert.ok(found[0].agents.some(agent=>agent.id===person.id))
+    assert.equal(found[1].id,f.id)
     assert.equal(b.store.writes.size,0)
   }finally{finished=true;copy.resolve()}
   const result=await read
