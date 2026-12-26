@@ -324,3 +324,13 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
  .ovEfficiency label.ef-ctrl-lbl:has(select){grid-column:span 2;display:grid;grid-template-columns:subgrid}
  .ovEfficiency select.ua-select{max-width:100%;width:100%}
 }
+
+.ovCurrentAccounts{padding:14px;border:var(--line);border-radius:12px;background:var(--panel)}
+.ovNowList{display:grid;margin-top:8px}
+.ovNowRow{display:grid;grid-template-columns:1fr 1fr 2fr auto;align-items:center;gap:8px 14px;padding:10px 0;border-top:var(--line);overflow-wrap:anywhere}
+.ovNowEmail{color:var(--text);user-select:text}
+@container overview (max-width:740px){
+ .ovNowRow{grid-template-columns:minmax(0,1fr) auto}
+ .ovNowEmail{grid-column:1/-1;grid-row:2}
+ .ovNowRow .ovQuiet{grid-column:1/-1}
+}

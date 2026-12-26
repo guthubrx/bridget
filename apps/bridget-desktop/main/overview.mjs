@@ -299,15 +299,16 @@ export function activeAssignments(db){
       json_extract(r.metadata,'$.decision.machine_id') AS machine,
       json_extract(d.payload,'$.remote_placement.machine_id') AS placed,
       json_extract(d.payload,'$.request.agent_type') AS agent
-    FROM native_delegations d JOIN auto_admission_receipts r
+    FROM native_delegations d LEFT JOIN auto_admission_receipts r
       ON d.task_id=r.task_id AND d.request_id=r.request_id AND r.owner=json_extract(d.payload,'$.owner')
     WHERE json_extract(d.payload,'$.state')='working'
       AND json_extract(d.payload,'$.quota_hold') IS NULL
       AND json_extract(d.payload,'$.completed_at') IS NULL
     GROUP BY d.task_id HAVING count(*)=1
-  ) SELECT engine,machine,connection,count(*) AS total FROM running
-    WHERE connection=agent AND (placed IS NULL OR placed=machine)
-    GROUP BY engine,machine,connection`).all()
+  ) SELECT engine,coalesce(placed,machine) AS station,
+    CASE WHEN connection=agent AND (placed IS NULL OR placed=machine) THEN connection END AS confirmed,
+    count(*) AS total FROM running GROUP BY engine,station,confirmed`).all()
+    .map(r=>({engine:r.engine,machine:r.station,connection:r.confirmed,total:r.total}))
 }
 
 function readAssignments(path){
@@ -409,7 +410,23 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false,status,as
       fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits,...identity,
       ...(connections?{placements:connections(r,identity.email)}:{})}
   })
-  return {accounts,now,routing:quotaRouting(data),...(connections?{placementsAvailable:true}:{})}
+  const activity={}
+  if(connections&&assignments){
+    // Afficher les missions non attribuables sans exposer de clé de connexion.
+    const known=new Map()
+    for(const a of accounts)for(const m of a.placements){
+      if(!m.running)continue
+      const key=JSON.stringify([a.engine,m.id])
+      known.set(key,(known.get(key)||0)+m.running)
+    }
+    const totals=Map.groupBy(assignments,a=>JSON.stringify([a.engine,a.machine]))
+    activity.unidentified=[...totals].flatMap(([key,rows])=>{
+      const total=rows.reduce((n,r)=>n+count(r.total),0)-(known.get(key)||0)
+      const {engine,machine}=rows[0]
+      return total>0?[{engine:clean(engine),machine:machineId(machine)?machine:'',total}]:[]
+    })
+  }
+  return {accounts,now,routing:quotaRouting(data),...activity,...(connections?{placementsAvailable:true}:{})}
 }
 function privateFile(path){
   const st=lstatSync(path)

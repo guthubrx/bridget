@@ -551,11 +551,13 @@ test('Seuls les reçus uniques des missions en cours désignent un compte par po
   add('c','result_available','mac')
   add('d','working','mac',true)
   const rows=activeAssignments(db)
-  assert.equal(rows.length,1)
-  assert.equal(rows[0].total,1)
+  assert.equal(rows.length,2)
+  assert.equal(rows.find(r=>r.connection).total,1)
   const status={known_machines:['mac'],connections:[{engine:'codex',machine_id:'mac',connection_id:'profil',
     account_email:'studio@example.test',auth_state:'authenticated'}]}
   const data={subscriptions:[{engine:'codex',account_email:'studio@example.test',windows:[]}]}
   assert.equal(publicLimits(data,now,true,status,rows).accounts[0].placements[0].running,1)
+  assert.deepEqual(publicLimits(data,now,true,status,rows).unidentified,[{engine:'codex',machine:'autre',total:1}])
+  assert.equal(publicLimits(data,now,false,status,rows).unidentified,undefined)
   assert.equal(publicLimits(data,now,false,status,rows).accounts[0].placements,undefined)
 })

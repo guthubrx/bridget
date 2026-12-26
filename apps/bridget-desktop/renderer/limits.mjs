@@ -148,15 +148,35 @@ function accountButton(r,m,action){
   return button('accountLogin',connect?'Plus':'ArrowRightLeft',connect?'Connecter':name,title,'small outlined',
     JSON.stringify({engine:r.engine,email:r.email,machine:m.id,action}),'',title)
 }
+function currentAccounts(report){
+  const at=new Date(report.now*1000).toLocaleTimeString('fr-FR')
+  const rows=[]
+  for(const a of report.accounts)for(const m of a.placements||[]){
+    if(m.running>0)rows.push({machine:m.id,engine:a.engine,email:a.email,total:m.running})
+  }
+  rows.push(...(report.unidentified||[]))
+  rows.sort((a,b)=>labelOfMachine(a.machine).localeCompare(labelOfMachine(b.machine),'fr')||
+    labelOfEngine(a.engine).localeCompare(labelOfEngine(b.engine),'fr'))
+  const content=rows.length?'<div class="ovNowList">'+rows.map(r=>
+    '<div class="ovNowRow"><strong>'+esc(labelOfMachine(r.machine))+'</strong><span>'+
+    esc(r.engine?labelOfEngine(r.engine):'Fournisseur inconnu')+'</span><strong class="ovNowEmail">'+
+    esc(r.email||'Compte non identifié')+'</strong><span class="ovQuiet">'+plural(r.total,'mission','missions')+'</span></div>'
+  ).join('')+'</div>':note(Array.isArray(report.unidentified)?'Aucune mission en cours sur le parc.':'Activité des comptes indisponible.')
+  return '<div class="ovTop"><h3>Comptes utilisés en ce moment</h3><span class="ovQuiet">Relevé à '+esc(at)+'</span></div>'+content
+}
+
+function activityLabel(running){
+  return running>0?
+        '<strong class="ovRunning">'+plural(running,'mission en cours','missions en cours')+'</strong>':
+        '<span class="ovQuiet">'+(running===0?'Aucune mission repérée':'Activité non vérifiée')+'</span>'
+}
 function showPlacements(r){
   if(!r?.placements?.length)return null
   const names={offline:'Hors ligne',unavailable:'Connexion indisponible',missing:'Non installé',unknown:'État non vérifié'}
   const replace=r.placements.filter(m=>m.replace)
   return '<ul class="ovAccountStations" aria-label="Connexions par machine">'+r.placements.map(m=>
     '<li><span>'+esc(labelOfMachine(m.id))+'</span>'+(m.state==='connected'?
-      '<span class="ovAccountOnline">Connecté</span>'+(m.running>0?
-        '<strong class="ovRunning">'+plural(m.running,'mission en cours','missions en cours')+'</strong>':
-        '<span class="ovQuiet">'+(m.running===0?'Aucune mission repérée':'Activité non vérifiée')+'</span>'):m.state==='connect'?accountButton(r,m,'connecter'):
+      '<span class="ovAccountOnline">Connecté</span>'+'<span data-running="'+esc(m.id)+'">'+activityLabel(m.running)+'</span>':m.state==='connect'?accountButton(r,m,'connecter'):
       m.state==='locked'?button('accountUnlock','LockKeyhole','Déverrouiller','Le trousseau de '+labelOfMachine(m.id)+' est verrouillé.','small outlined',m.id,'','Déverrouiller '+labelOfMachine(m.id)):
       '<span class="ovQuiet">'+esc(names[m.state]||names.unknown)+'</span>')+'</li>').join('')+'</ul>'+
     (replace.length?'<details class="ovAccountChange"><summary>Changer de compte</summary><p class="ovQuiet">Ces boutons remplacent la connexion sur le poste choisi. Pour privilégier un compte, utilisez le réglage de répartition du fournisseur.</p><div class="ovFlex">'+
@@ -271,15 +291,17 @@ async function drawLimits({put,area,active,refresh,tabs}){
     (p?'<div class="ovIntro"><h2>Quota restant</h2>'+note(subtitle)+'</div>':''):
     empty('Aucune connexion pour cette sélection','Vérifiez les réglages du projet, le modèle et la machine.'))+
     (accounts.length&&!shown.length?empty('Aucun quota communiqué','Actualisez les relevés ou vérifiez les connexions par machine.'):'')+
-    (manageAccounts&&shown.length?'<div class="ovConnectionsNotice ovQuiet" role="status">Vérification des connexions par machine…</div>':'')+
+    (manageAccounts?'<div class="ovConnectionsNotice" role="status">Recherche des comptes utilisés…</div>':'')+
     blocks.join('')+(withoutReading?'<div class="ovQuiet">'+esc(plural(withoutReading,'entrée sans relevé','entrées sans relevé'))+'</div>':'')+
     (p?'<section class="ovDrafts" hidden></section>'+projectSummary(p,entries):'')
-  if(manageAccounts&&shown.length){
+  if(manageAccounts){
     const notice=$('.ovConnectionsNotice',host)
     try{
       const report=await go('readReport',{limits:true,connections:true,refresh})
       if(!active())return
       if(report.placementsAvailable!==true)throw Error('Connexions indisponibles.')
+      notice.className='ovCurrentAccounts'
+      notice.innerHTML=currentAccounts(report)
       const statuses=Map.groupBy(report.accounts,placementKey)
       for(const field of host.querySelectorAll('[data-placement]')){
         const row=accounts[Number(field.dataset.placement)]
@@ -302,7 +324,34 @@ async function drawLimits({put,area,active,refresh,tabs}){
         }
         await go('accountLogin',matches[0].dataset.id)
       }
-      notice.remove()
+      // Réactualiser le relevé sans refermer les détails ni déplacer la lecture.
+      const poll=async()=>{
+        if(!active()||!notice.isConnected)return
+        if(!document.hidden){
+          try{
+            const next=await go('readReport',{limits:true,connections:true,refresh:true})
+            if(!active()||!notice.isConnected)return
+            if(!next.placementsAvailable)throw Error()
+            notice.innerHTML=currentAccounts(next)
+            const latest=Map.groupBy(next.accounts,placementKey)
+            for(const field of host.querySelectorAll('[data-placement]')){
+              const match=latest.get(placementKey(accounts[Number(field.dataset.placement)]))
+              const positions=match?.length===1?match[0].placements:[]
+              for(const line of field.querySelectorAll('[data-running]')){
+                const m=positions?.find(p=>p.id===line.dataset.running)
+                line.innerHTML=activityLabel(m?.running)
+              }
+            }
+          }catch{
+            if(active()){
+              notice.textContent='Activité indisponible. Nouvelle vérification dans une minute.'
+              for(const line of host.querySelectorAll('[data-running]'))line.innerHTML=activityLabel()
+            }
+          }
+        }
+        if(active())setTimeout(poll,60000)
+      }
+      setTimeout(poll,60000)
     }catch{
       if(active())notice.textContent='Les connexions par machine ne répondent pas. Actualisez le relevé pour les vérifier.'
     }
