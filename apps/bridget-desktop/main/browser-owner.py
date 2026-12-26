@@ -181,6 +181,17 @@ def check(row, local):
 def read(query):
     if query.get('caller'):
         return caller()
+    if query.get('conversation'):
+        # Le service propriétaire du fil doit aussi détenir la base consultée
+        # et l'autre extrémité de cette connexion locale déjà établie.
+        pid, port, local = query['pid'], query['port'], query['local']
+        birth = identity(pid)[1]
+        base = str(HOME / '.t3/userdata/statev2.sqlite')
+        peer = f'127.0.0.1:{port}->127.0.0.1:{local}'
+        if not any(p == pid and n == peer for p, _, _, n in sockets('-p', str(pid), '-iTCP')):
+            return False
+        return (any(p == pid and n == base for p, _, _, n in sockets('-p', str(pid), base))
+                and identity(pid)[1] == birth)
     if 'row' in query:
         return check(query['row'], query.get('local'))
     return discover(query['roots'])

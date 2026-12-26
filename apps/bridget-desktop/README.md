@@ -11,7 +11,11 @@ Chaque agent a un poste qui conserve ses conversations et reçoit les modificati
 
 ## Suivre plusieurs agents
 
-Dans la colonne de gauche, le premier rang indique l'agent et son état. Le second situe son activité. Laissez le pointeur sur un agent ou sélectionnez sa ligne au clavier puis appuyez sur F2. L’aperçu indique les références du dossier et les demandes d’intégration dont la branche et le dépôt ont pu être vérifiés.
+Choisissez **Groupes** ou **Projets** dans la colonne de gauche. Un accès rapide sort le fil de la liste courante. Retirez-le des accès rapides pour le retrouver à sa place. Les autres classements restent utilisables dans la recherche. Le navigateur conserve la vue et les dossiers repliés pour chaque poste.
+
+Le cercle pointillé indique un travail en cours. L’horloge indique une attente. L’enveloppe confirme que le destinataire a reçu le message. La coche verte indique une réponse terminée. Laissez le pointeur sur l’état pour en lire le sens. Sur la ligne, F2 ouvre l’aperçu du dossier et des demandes d’intégration vérifiées. L’icône d’écran à côté de la recherche permet de changer de poste.
+
+Dans **Paramètres > Polices**, réglez séparément l’interface et les réponses, la saisie, le code et le terminal. L’interface démarre à 115 %. Le réglage est local à l’application ou au navigateur utilisé.
 
 - Choisissez **Ouvrir à droite** dans le menu de l’agent, ou ouvrez **Mosaïque** en haut de la conversation. Vous pouvez aussi glisser une conversation sur un bord pour partager la zone ou au centre pour ajouter un onglet. La fenêtre accepte quatre zones. Sur téléphone, elles se consultent une à une.
 - Faites glisser la séparation. Cliquez dans la zone voulue, utilisez Commande ou Contrôle et le chiffre de 1 à 4, ou Option et une flèche. Le champ de saisie appartient à la zone active. Le Bureau sauvegarde son brouillon avant de prendre un autre fil. Si une pièce ou un conflit l’en empêche, la saisie reste en place.
@@ -20,6 +24,18 @@ Dans la colonne de gauche, le premier rang indique l'agent et son état. Le seco
 - Le suivi vocal précise qui parle et attend la fin de la lecture précédente. Deux fenêtres du même site dans le même profil partagent le verrou de lecture. Si le navigateur ne propose pas ce verrou, seule la lecture manuelle est disponible. La dictée n’apparaît que si un module enregistré par `registerDictation` fournit le texte. Le Bureau n’enregistre aucun son et n’envoie pas le texte de lui-même.
 
 Dans **Paramètres > Projets**, choisissez un projet ou l’un de ses dossiers, un groupe, un libellé ou un agent. Choisissez une image, un pictogramme, des initiales ou un emoji. Retirez le choix pour retrouver celui du niveau supérieur. Les liaisons, la voix et les autorisations restent attachées au dossier concerné.
+
+## Intervenir pendant une réponse
+
+- Dans la mosaïque, cliquez dans la zone voulue. Les autres zones conservent leur mise en forme et leur position de lecture. Seule la zone active permet d’agir.
+- Le carré blanc dans le bouton rouge demande l’arrêt de la réponse identifiée sur ce poste. Confirmez le destinataire. Le bouton reste indisponible après la demande. Vérifiez le résultat dans le fil. Le brouillon et les messages en attente sont conservés.
+- Si vous écrivez pendant le travail, la flèche prépare la suite. **Envoyer maintenant** demande à l’agent de prendre en compte le texte déjà en attente. Certains moteurs ne le reçoivent qu’au tour suivant. Un message accompagné de fichiers attend la fin de la réponse. Si le Bureau ne peut pas confirmer la remise, vérifiez le reçu avant de poursuivre.
+
+## Joindre une capture ou un fichier
+
+Utilisez le trombone ou déposez les fichiers dans la saisie. Le Bureau accepte jusqu’à douze pièces de 32 Mio chacune. Pour un agent du réseau, seuls le texte, les consignes et les références doivent tenir dans les 64 Kio du message. Les petits extraits peuvent y figurer directement.
+
+L’original reste avec la conversation. Le poste confirmé de l’agent reçoit une copie privée en lecture seule pendant sept jours. La transmission entre deux postes demande une liaison autorisée. Sans poste vérifié ou si la protection du texte empêche de transmettre un original, le Bureau conserve la demande et indique la raison du refus. Le modèle local reçoit directement les formats pris en charge, dans la limite de 64 Mio d’images et 12 Mio de texte par message.
 
 ## Relire un fichier avec un agent
 
@@ -157,6 +173,7 @@ DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/history.mj
 DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/multipost.mjs
 node test/browser.mjs "$BUNDLE/Contents/Resources/bridget-desktop-link"
 node test/board-browser.mjs
+node test/piece-browser.mjs
 node test/code-browser.mjs
 DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/code-native.mjs
 # Facultatif, avec un modèle déjà installé

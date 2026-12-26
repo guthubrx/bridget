@@ -9,6 +9,7 @@ import { join, dirname, basename, isAbsolute, normalize } from 'node:path'
 import { homedir } from 'node:os'
 import { setImmediate as giveTime } from 'node:timers/promises'
 import { requireThat, uuid } from './store.mjs'
+import { recordedTurn as statusOf } from '../renderer/turn-states.mjs'
 import { bounded,storedLimit } from './workspace.mjs'
 import { run } from './system.mjs'
 import { custody,writable } from './custody.mjs'
@@ -17,7 +18,6 @@ const prefix='orchestration_v2_projection_'
 const list=v=>Array.isArray(v)?v:[]
 const date=v=>Date.parse(v)||0
 const name=(v,fallback='Conversation')=>String(v||'').replace(/\p{Cc}/gu,' ').trim().slice(0,175)||fallback
-const statusOf=v=>['failed','interrupted','cancelled','queued','pending','running','rolled_back'].includes(v)?v:'completed'
 const origin='t3'
 const closed=r=>r.completed_at&&['completed','interrupted','cancelled','failed','rolled_back'].includes(r.status)
 const reuseKey=(project,r)=>JSON.stringify([project.id,r.thread_id,r.run_id])

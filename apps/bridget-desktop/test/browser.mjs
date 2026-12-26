@@ -420,7 +420,7 @@ try{
   assert.ok(await page.locator('#msg').isEditable())
   await capture('web-07-coupure')
   await page.click('#mobileMenuBtn')
-  await page.click('#links [data-id=usage]')
+  await page.click('#usageLink [data-id=usage]')
   await page.waitForSelector('.ovAccount:has-text("Studio")')
   assert.match(await page.innerText('#overview'),/hors ligne/)
   assert.equal(await page.locator('#overview [data-act=fixDraft]').count(),0)

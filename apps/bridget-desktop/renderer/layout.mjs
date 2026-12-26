@@ -31,7 +31,7 @@ export function fit(){
   root.style.setProperty('--th',term+'px')
   $('#btnToggleNavrail').setAttribute('aria-expanded',String(!shrunk))
   $('#btnToggleNavrail').dataset.tip=shrunk?'Déplier les projets et les agents.':'Replier les projets en gardant les initiales des agents.'
-  $('#find').placeholder=flags.narrow?'Rechercher':'Agent ou échange'
+  $('#find').placeholder=flags.thin||parseFloat(root.ownerDocument.documentElement.style.fontSize)>120?'Rechercher':'Agent ou échange'
   for(const [id,n,lo,hi] of [['rightResize',right,290,maxPanel],['termResize',term,115,maxTerm],['sidebarResizer',shrunk?60:rail.largeurPx,60,360]]){
     const node=$('#'+id)
     node.setAttribute('aria-valuenow',n)
@@ -79,6 +79,7 @@ function resize(){
   }
   new ResizeObserver(fit).observe($('.foot'))
   window.addEventListener('resize',fit)
+  document.addEventListener('typography',fit)
 }
 
 export function mount(){
@@ -96,14 +97,12 @@ export function mount(){
   })
   $('.as-workspace-split').insertAdjacentHTML('afterend',
     '<main id="overview" tabindex="-1" hidden aria-labelledby="heading"></main>')
-  const station=document.createElement('div')
-  station.id='station'
-  $('#btnSettings').before(station)
+  $('.as-nav-stack').before(Object.assign(document.createElement('div'),{id:'links',className:'navStart'}))
   const settings=$('#btnSettings')
   settings.dataset.act='settings'
   settings.dataset.tip='Paramètres du bureau et du projet. ⌘ ,'
   settings.classList.remove('as-tip-side','rm-tip-side')
-  settings.before(Object.assign(document.createElement('div'),{id:'links'}))
+  settings.before(Object.assign(document.createElement('div'),{id:'usageLink'}))
   $('#sidebarResizer').tabIndex=0
   $('#sidebarResizer').dataset.tip='Largeur de la colonne des agents. Faites glisser ou utilisez les flèches.'
   s.rail=window.AppShellKit.creerControleurNavrail({racineCoque:$('#appShell'),poigneeRedimension:$('#sidebarResizer'),

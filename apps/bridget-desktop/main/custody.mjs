@@ -59,6 +59,8 @@ export function guardCommand(store,{name,params:q},execute){
     const row=store.waiting.one(q.id)
     agent=store.getThread(row.thread).agent
     writable(store,row.target)
+  }else if(name==='intervene'&&q.control!==undefined){
+    agent=store.getThread(q.thread).agent
   }else if(name==='intervene'||name==='decision'&&q.key){
     const job=store.job(q.key)
     if(job)agent=store.getThread(job.thread).agent

@@ -10,7 +10,7 @@ const remote=new Set([
   'tree','thread','list','findMessages','steps','story','shownImages','publication','resultCatalogue','stepDetail','receipt','inspect','context','piece',
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','startConversation','fork','held','queueOffline','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
-  'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',
+  'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','uploadPart','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess',
   'intervene','decision','decisionResult','confirm','advisors','rights','types','spawn','agent','group','ungroup','folders','project',
   'editProject','businessProject','assignBusinessProject','settings','attach','preview','readCode','writeCode','appendExcerpt','layouts','codeReceipt','folder','diff','pieceData','link',
@@ -49,6 +49,7 @@ export async function handleRemote(service,q,device=''){
       (uuid(params.device)?device+':'+params.device:null):device
     safeParams={...params,device:listener}
   }
+  if(name==='uploadPart')return service.commands.uploadPart(safeParams,device)
   const result=await service.commands[name](safeParams)
   if(name==='tree')return {...result,view:service.store?.pref(key)||{},remote:true}
   return result

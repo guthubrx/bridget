@@ -37,7 +37,7 @@ export function bridgeProblem(message,code='') {
     return 'Bridget n’a pas confirmé cette opération. Consultez le reçu et le journal avant de poursuivre.'
   return text
 }
-const localHost=hostname().split('.')[0]
+export const localHost=hostname().split('.')[0]
 const axes={engine:'engine',machine:'machine_id',account:'connection_id',model:'model',effort:'effort',service:'service_tier'}
 
 // Le relevé inclut des sous-plafonds indépendants. N'afficher pour un modèle
@@ -163,6 +163,8 @@ export function catalogue(raw,usage={}) {
   return rows.filter(Boolean)
 }
 
+export const projectRoots=p=>[p.root,p.common,p.common?.replace(/\/\.git$/,'')].filter(Boolean)
+
 export function projectAgents(entries,roots,host,all=false) {
   const unique=new Map()
   for(const a of list(entries)){
@@ -235,7 +237,7 @@ export function missionArgs({root,text,head,key,lifetime},options,models,policy=
       if(options.model)args.pin.model=options.model
     }
   }
-  requireThat(Buffer.byteLength(text,'utf8')<=65536,'La demande dépasse 64 Kio. Retirez une pièce ou réduisez le contexte.')
+  requireThat(Buffer.byteLength(text,'utf8')<=65536,'Le texte et le contexte dépassent 64 Kio. Raccourcissez le message ou les extraits. Vos pièces restent dans le fil.')
   return args
 }
 
@@ -455,8 +457,7 @@ export class Bridge {
     const saved=this.roster
     const rows=maxAge&&saved&&Date.now()-saved.time<maxAge?saved.rows:await this.read(p,['agents','--global','--json'])
     if(rows!==saved?.rows)this.roster={rows,time:Date.now()}
-    const roots=[p.root,p.common,p.common?.replace(/\/\.git$/,'')].filter(Boolean)
-    return projectAgents(rows,roots,localHost,all)
+    return projectAgents(rows,projectRoots(p),localHost,all)
   }
   async rights(p){
     this.assert(p)

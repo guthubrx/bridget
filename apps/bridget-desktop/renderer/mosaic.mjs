@@ -2,10 +2,11 @@ import { $,all,state as s,api,agent,icon,esc,button,dialog,register,go,doAction,
 import { startDocuments,attachDocuments,docSelector,documentRef,keepEdits } from './documents.mjs'
 import { stations,changeStation,readOnStation,beginView,viewEpoch } from './client.mjs'
 import { activeRef,activate,leaves,neighbour,parseBoard,place,remove,openThread,resize,same,selection,serializeBoard,single,token } from './board.mjs'
-import { caption,here,opened,checkTile,mountTiles,startTiles,tileEvent } from './tiles.mjs'
+import { caption,here,opened,checkTile,mountTiles,rememberTiles,startTiles,tileEvent } from './tiles.mjs'
+import { readingPage,rememberReading,restoreReading } from './reading.mjs'
 
 let board,root,chat,zoom=false,drag,painted='',pendingSeen=''
-const positions=new Map()
+let previousPane
 const scopes=()=>[
   ...(s.p?[[JSON.stringify([here(),'project',s.p.business_project||s.p.id]),s.businessProjects.find(p=>p.id===s.p.business_project)?.name||s.p.name]]:[]),
   ...s.labels.map(l=>[JSON.stringify([here(),'label',l.id]),'Libellé · '+l.name])
@@ -62,16 +63,19 @@ function tree(node,cells,path=''){
     button('tileZoom',zoom?'Minimize2':'Maximize2','',zoom?'Revoir toute la mosaïque.':'Agrandir cette zone.','',i)+'</div>'+
     (r.kind?'<div class="tileDocument" data-document="'+i+'"></div>':same(r,opened())?'':'<div class="tileRead" data-ref="'+esc(token(r))+'" role="button" tabindex="0" aria-label="Activer la zone '+(i+1)+'"><p class="note">Ouverture du fil…</p></div>')+'</section>'
 }
-function rememberPosition(){
+export function leavingPane(){
   const item=opened(),feed=$('.feed',chat)
-  if(!item||!feed?.clientHeight)return
-  positions.set(token(item),{offset:feed.scrollTop,end:feed.scrollHeight-feed.clientHeight-feed.scrollTop<35})
-  if(positions.size>64)positions.delete(positions.keys().next().value)
+  previousPane=item?{key:token(item),row:s.f}:null
+  if(item)rememberReading(token(item),feed,s.f.hasNewer)
 }
-export function leavingPane(){rememberPosition()}
+export function panePage(id){
+  const key=token({post:here(),id})
+  const reader=all('.tileRead',root).find(el=>el.dataset.ref===key)
+  if(reader)rememberTiles()
+  return readingPage(key)
+}
 export function restorePosition(){
-  const position=opened()&&positions.get(token(opened()))
-  if(position&&!position.end)$('.feed',chat).scrollTop=position.offset
+  if(opened())restoreReading(token(opened()),$('.feed',chat))
   markVisible()
 }
 export function markVisible(){
@@ -91,7 +95,10 @@ export function markVisible(){
 }
 function paint(){
   const split=many(board),signature=split?serializeBoard(board)+'/'+zoom:'simple'
+  const previous=previousPane
+  previousPane=null
   if(signature===painted)return
+  rememberTiles()
   const msg=$('#msg')
   const focused=msg&&document.activeElement===msg
   const scroll=$('.feed',chat).scrollTop
@@ -116,7 +123,7 @@ function paint(){
   if(focused&&msg.isConnected&&(!split||writer===board.focus)){msg.focus({preventScroll:true});msg.setSelectionRange(start,end)}
   $('.feed',chat).scrollTop=scroll
   for(const handle of all('.tileGrip',root))resizer(handle)
-  mountTiles(root,board)
+  mountTiles(root,board,previous)
   painted=signature
 }
 export function syncPanes(requested,restoring=false,priorId){
