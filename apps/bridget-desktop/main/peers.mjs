@@ -86,6 +86,9 @@ export async function connectPeers({config,dir,receive,admin}){
     let value
     if(op==='view'){
       requireThat(typeof device==='string'&&device.length<=80,'Appareil inconnu.')
+      if(body?.name==='silenioSetKey'||body?.name==='silenioClearKey'){
+        requireThat(config.peers.some(p=>p.id===from&&p.control===true),'Clé Silenio réservée au poste de contrôle.')
+      }
       value=await receive(body,from+':'+device)
     }else{
       requireThat(op==='admin','Opération non autorisée.')

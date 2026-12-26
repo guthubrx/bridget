@@ -255,7 +255,7 @@ test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
   // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
   const window=readFileSync(new URL('../preload.cjs',import.meta.url),'utf8').match(/const methods = \[([\s\S]*?)\]/)[1].match(/'(\w+)'/g).map(x=>x.slice(1,-1))
   assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','external','input',
-    'openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','savePiece','silenioClearKey','silenioSetKey','stations','subscription','terminal','transferInfo','version'])
+    'openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','savePiece','stations','subscription','terminal','transferInfo','version'])
   for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
     assert.equal(allowedRemote(name,{}),true,name)
   }
@@ -295,6 +295,28 @@ test('un service hors fenêtre conserve le même fil et arbitre deux éditeurs c
   const back=await startStation({dir,config})
   try{assert.equal((await call('thread',{id:f.id})).version,1)}
   finally{await back.stop()}
+})
+
+test('clé Silenio : appareil associé et origine du portail requis', async t=>{
+  const {post,pair,calls}=await portal(t)
+  const {cookie}=await pair()
+  for(const name of ['silenioSetKey','silenioClearKey']){
+    const body=JSON.stringify({name,params:name==='silenioSetKey'?{key:'fictive-uniquement'}:{}})
+    assert.equal((await post('api',body)).status,401)
+    assert.equal((await post('api',body,{cookie,origin:'https://autre.example'})).status,403)
+    assert.equal((await post('api',body,{cookie})).status,200)
+  }
+  assert.deepEqual(calls.map(c=>c.q.name),['silenioSetKey','silenioClearKey'])
+})
+
+test('un pair sans droit de contrôle ne peut pas gérer la clé Silenio',async t=>{
+  const [a,b]=await stations(t)
+  b.config.peers.find(p=>p.id===a.id).control=false
+  await a.open()
+  await b.open()
+  for(const name of ['silenioSetKey','silenioClearKey']){
+    await assert.rejects(a.call(name,{},b.id),/poste de contrôle/)
+  }
 })
 
 test('deux postes communiquent directement et refusent les commandes locales ou un second saut',async t=>{

@@ -1,6 +1,5 @@
 import { $, all, api, state as s, esc, icon, button, menuAction as item, register, go, popup, dismiss,
   dialog, closeDialog, select, check, note, errorHtml, waiting, toast, fail, clamp } from './ui.mjs'
-import { remote } from './client.mjs'
 
 const PROFILE_LABELS = { prudent: 'Prudent', equilibre: 'Équilibré', lisible: 'Lisible' }
 const MODE_LABELS = { jetons: 'Jetons réversibles', biffure: 'Biffure irréversible' }
@@ -400,25 +399,18 @@ export async function renderSilenioSettings(host) {
 
     let bodyHtml = ''
     if (activeTab === 'protection') {
-      const isRemote = remote()
-      const keyPrimary = !isRemote && !st.configured
-      const keyCard = isRemote
-        ? '<div class="silenioCard stack"><strong>Clé API locale</strong>' +
-          note(st.configured
-            ? 'Une clé API Silenio est enregistrée sur le poste propriétaire. Pour la remplacer ou la retirer, ouvrez l’application Bridget Desktop sur ce poste.'
-            : 'Aucune clé API enregistrée. Ouvrez l’application Bridget Desktop sur le poste propriétaire pour saisir la clé Silenio.') +
-          '</div>'
-        : editingKey
+      const keyPrimary = !st.configured
+      const keyCard = editingKey
           ? '<form class="silenioCard stack" data-silenio-key-form>' +
-            '<h3>Clé API locale</h3>' +
-            note('Créez une clé projet dans Silenio (onglet Accès API), puis collez-la ici. Elle reste stockée en accès privé (0600) sur ce poste.') +
+            '<h3>Clé API Silenio</h3>' +
+            note('Créez une clé projet dans Silenio (onglet Accès API), puis collez-la ici. Bridget la valide et la conserve sur le poste sélectionné.') +
             '<label class="field"><span>Clé API du projet Silenio</span><input type="password" name="apiKey" autocomplete="off" spellcheck="false" placeholder="Coller la clé API Silenio…" required minlength="8" maxlength="512"></label>' +
             '<div class="line wrap">' +
             '<button type="submit" class="bt ' + (keyPrimary ? 'primary' : 'outlined') + '">Valider la clé</button>' +
             (st.configured ? '<button type="button" class="bt outlined" data-silenio-key-cancel>Annuler</button>' : '') +
             '</div></form>'
           : '<div class="silenioCard line wrap away">' +
-            '<div><strong>Clé API locale enregistrée</strong><small>Clé stockée sur ce poste en accès privé. Elle n’est jamais réaffichée.</small></div>' +
+            '<div><strong>Clé API Silenio enregistrée</strong><small>Clé conservée sur le poste sélectionné. Elle n’est jamais réaffichée.</small></div>' +
             '<div class="line wrap">' +
             '<button type="button" class="bt small outlined" data-silenio-key-edit>Remplacer</button>' +
             '<button type="button" class="bt small outlined" data-silenio-key-clear>Retirer</button>' +
@@ -522,6 +514,7 @@ export async function renderSilenioSettings(host) {
         submitBtn.disabled = true
         try {
           const val = String(keyForm.elements.apiKey.value || '').trim()
+          keyForm.elements.apiKey.value = ''
           s.silenio = await api.silenioSetKey({ key: val })
           editingKey = false
           paint()
