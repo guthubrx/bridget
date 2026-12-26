@@ -1409,6 +1409,46 @@ pub(super) fn verify_machine_precheck(
     ))
 }
 
+fn joined_verifier_probe(
+    registry: &AgentRegistry,
+    host: &str,
+    origin: Option<&str>,
+    step: &AutoDelegateV2,
+    verify: &AutoDelegateV2,
+) -> Option<AutoDelegateV2> {
+    // Une cible imposée a déjà subi le contrôle statique. Elle peut disposer
+    // du commit via la source du parent. Ne jamais lever sa contrainte.
+    let mut probe = verify.clone();
+    align_delegation_machine_to_producer(&mut probe, host).ok()?;
+    // Sous le verrou de planification, consulter seulement le registre.
+    // La preuve Git définitive est obtenue lors de la jonction hors verrou.
+    registry
+        .select_project_mapping(
+            host,
+            step.project_id.as_deref(),
+            origin?,
+            std::path::Path::new(&step.cwd),
+        )
+        .ok()?;
+    Some(probe)
+}
+
+fn verify_join_precheck(
+    registry: &AgentRegistry,
+    host: &str,
+    origin: Option<&str>,
+    step: &AutoDelegateV2,
+    verify: &AutoDelegateV2,
+) -> Result<(), String> {
+    let Some(probe) = joined_verifier_probe(registry, host, origin, step, verify) else {
+        return Ok(());
+    };
+    super::native_delegation::preflight_auto_delegate_static(registry, host, &probe)
+        .map_err(|(_, message)| format!(
+            "Le vérificateur automatique suit la jonction Git sur {host}, même si les lots travaillent ailleurs. {message} Aucun lot de ce graphe n’a démarré."
+        ))
+}
+
 /// Conseil ajouté à un refus d'admission du vérificateur de convergence.
 fn verify_admission_failure_hint(
     code: &str,
@@ -3385,6 +3425,7 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
                 "merge_from_steps": s.merge_from_steps,
                 "git_join_only": s.git_join_only,
                 "joined_commit": s.joined_commit,
+                "joined_machine_id": s.joined_placement.as_ref().map(|p| &p.machine_id),
                 "blackboard_reads": s.blackboard_reads,
                 "blackboard_writes": s.blackboard_writes,
                 "state": s.state,
@@ -3909,9 +3950,22 @@ pub(super) fn handle_submit(
                 }
                 // Le vérificateur relit le commit là où il est produit : refuser dès
                 // maintenant plutôt qu'après le travail du producteur.
-                if let Err(msg) =
+                let placement_check = if s.git_join_only {
+                    // La jonction est exécutée par StepGitJoin sur le coordinateur.
+                    // La machine des lots ne prédit pas celle du vérificateur.
+                    verify_join_precheck(
+                        &st.registry,
+                        &st.host,
+                        super::origin_proof::host_for_owner(&st, &owner)
+                            .ok()
+                            .as_deref(),
+                        &producer,
+                        &conv.verify,
+                    )
+                } else {
                     verify_machine_precheck(&st.registry, &st.host, &producer, &conv.verify)
-                {
+                };
+                if let Err(msg) = placement_check {
                     return graph_failure(
                         "convergence_verify_machine_unavailable",
                         &format!(
@@ -4267,6 +4321,19 @@ pub(crate) fn build_graph_orchestration_hint(
     st: &DaemonState,
     graph: &NativeGraphRecord,
 ) -> Option<Value> {
+    for step in &graph.steps {
+        if step.git_join_only
+            && let Some(verify) = step.convergence.as_ref().map(|c| &c.verify)
+            && let Some(machine) = strict_producer_machine(verify)
+            && machine != st.host
+        {
+            return Some(json!({
+                "kind": "join_verifier_placement",
+                "step_id": step.step_id,
+                "advice": format!("La jonction Git se fait sur {}. Le vérificateur reste imposé sur {machine}. Avant de compter sur la vérification, contrôlez que la source du parent peut fournir le commit de jonction. Le placement des lots ne garantit pas sa présence sur {machine}.",st.host)
+            }));
+        }
+    }
     if graph.steps.len() == 1 {
         let active = st.delegation_store.active_graphs().unwrap_or_default();
         if let Some(hint) = map_hint::across(graph, &active) {
@@ -6852,6 +6919,44 @@ fn map_items_failure_summary(items: &[NativeGraphMapItemRecord]) -> String {
     }
 }
 
+fn joined_verification_error(step: &NativeGraphStepRecord) -> Option<String> {
+    let code = step
+        .error
+        .as_deref()?
+        .strip_prefix("convergence_verify_failed:")?
+        .split(':')
+        .next()?;
+    let sha = step.joined_commit.as_deref()?;
+    if !matches!(
+        code,
+        "workspace_base_unavailable" | "expected_base_commit_mismatch" | "base_commit_not_found"
+    ) || !is_valid_git_sha40(sha)
+        || step
+            .convergence_state
+            .as_ref()?
+            .last_producer_commit
+            .as_deref()
+            != Some(sha)
+    {
+        return None;
+    }
+    let host = &step.joined_placement.as_ref()?.machine_id;
+    let target = step
+        .convergence
+        .as_ref()
+        .and_then(|c| strict_producer_machine(&c.verify));
+    let advice = match target {
+        Some(machine) if machine != host => format!(
+            "Le vérificateur est imposé sur {machine}. Vérifiez que le dépôt source du parent peut fournir cette révision. Si la cible est obligatoire, conservez-la. Sinon, pour un futur graphe, laissez libres verify.machine_id et verify.pin.machine_id."
+        ),
+        _ => "Vérifiez la référence de jonction et la correspondance du projet sur cette machine."
+            .to_owned(),
+    };
+    Some(format!(
+        "convergence_verify_failed:{code}: vérifiez le commit de jonction {sha} sur {host}. {advice} Conservez les résultats des lots. Ne rejouez pas le graphe."
+    ))
+}
+
 fn projected_graph_step_detail(step: &NativeGraphStepRecord) -> Option<Value> {
     if step
         .error
@@ -6864,11 +6969,25 @@ fn projected_graph_step_detail(step: &NativeGraphStepRecord) -> Option<Value> {
             "next_action": super::native_delegation::WORKSPACE_TRUST_GUIDANCE,
         }));
     }
-    step.error_detail.clone()
+    let mut detail = step.error_detail.clone()?;
+    if detail["admission"]["state"] == "not_recorded"
+        && let Some(message) = joined_verification_error(step)
+    {
+        // La clé interne du vérificateur ne permet pas de reprendre le graphe.
+        detail["admission"]["recovery"] = json!(message);
+        if detail["recovery"].is_string() {
+            detail["recovery"] = json!(message);
+        }
+    }
+    Some(detail)
 }
 
 fn projected_graph_step_error(step: &NativeGraphStepRecord) -> Option<std::borrow::Cow<'_, str>> {
     let error = step.error.as_deref()?;
+    // Corriger aussi le conseil des anciens graphes sans réécrire leurs reçus.
+    if let Some(message) = joined_verification_error(step) {
+        return Some(message.into());
+    }
     // Les graphes terminés avant la correction gardent leur reçu d’origine.
     if error.starts_with("map_items_failed:")
         && let Some(map) = &step.map_state
@@ -13728,6 +13847,61 @@ mod tests {
                 .get("orchestration_hint")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn joined_verification_reports_the_recorded_host_without_replaying_or_rewriting() {
+        let mut step = review_step(2, false);
+        step.git_join_only = true;
+        let sha = "a".repeat(40);
+        step.joined_commit = Some(sha.clone());
+        step.joined_placement = Some(NativeGraphJoinedPlacement {
+            machine_id: "cartae".into(),
+            project_id: Some("private-project".into()),
+        });
+        step.convergence.as_mut().unwrap().verify.pin = Some(
+            serde_json::from_value(json!({
+                "machine_id":"macbook-m1","strict":true,"reason":"captures sur le poste réservé"
+            }))
+            .unwrap(),
+        );
+        step.state = "failed".into();
+        let original = "convergence_verify_failed:workspace_base_unavailable: ancien conseil";
+        step.error = Some(original.into());
+        step.error_detail = Some(json!({"admission":{"state":"not_recorded"}}));
+        let graph = graph332(vec![step.clone()]);
+        let (st, _config) =
+            super::super::presence_tests::state_with_registered_agent("join-placement");
+        let hint = build_graph_orchestration_hint(&st, &graph).unwrap();
+        assert_eq!(hint["kind"], "join_verifier_placement");
+        let view = graph_view(&graph);
+        let shown = &view["steps"][0];
+        assert_eq!(shown["joined_machine_id"], "cartae");
+        assert_eq!(shown["error_detail"]["admission"]["state"], "not_recorded");
+        let text = shown["error"].as_str().unwrap();
+        for part in [
+            "workspace_base_unavailable",
+            &sha,
+            "cartae",
+            "macbook-m1",
+            "Ne rejouez pas",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(!text.contains("private-project"));
+        assert_eq!(shown["error_detail"]["admission"]["recovery"], text);
+        assert_eq!(graph.steps[0].error.as_deref(), Some(original));
+        step.convergence_state
+            .as_mut()
+            .unwrap()
+            .last_producer_commit = Some("b".repeat(40));
+        assert_eq!(projected_graph_step_error(&step).unwrap(), original);
+        step.convergence_state
+            .as_mut()
+            .unwrap()
+            .last_producer_commit = Some(sha);
+        step.joined_placement = None;
+        assert_eq!(projected_graph_step_error(&step).unwrap(), original);
     }
 
     #[test]
@@ -21972,6 +22146,20 @@ mod tests {
             None
         );
         assert_eq!(joined_project_at(&registry, "other", &checkout, None), None);
+        let mut lots = sample_auto("lots");
+        lots.cwd = "/Users/moi/parix".into();
+        lots.machine_id = Some("macbook-m1".into());
+        let mut verify = sample_auto("verify");
+        let probe =
+            joined_verifier_probe(&registry, "cartae", Some("mac"), &lots, &verify).unwrap();
+        assert_eq!(probe.machine_id.as_deref(), Some("cartae"));
+        assert!(verify.machine_id.is_none());
+        assert!(
+            joined_verifier_probe(&registry, "cartae", Some("other"), &lots, &verify).is_none()
+        );
+        verify.machine_id = Some("macbook-m1".into());
+        assert!(joined_verifier_probe(&registry, "cartae", Some("mac"), &lots, &verify).is_none());
+        assert_eq!(verify.machine_id.as_deref(), Some("macbook-m1"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
