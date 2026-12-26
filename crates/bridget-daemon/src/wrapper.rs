@@ -5345,27 +5345,52 @@ fn replay_pending_child_requests(
     }
 }
 
-fn wait_disconnect_during_backoff(reader: &mut BufReader<UnixStream>, backoff_secs: u64) -> bool {
-    let backoff_deadline = Instant::now() + Duration::from_secs(backoff_secs);
-    while Instant::now() < backoff_deadline {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => {}
-            Ok(_) => {
-                if matches!(decode(line.trim()), Ok(DaemonToWrapper::Disconnect)) {
+// Le lecteur normal reste seul responsable des remises et de leurs accusés.
+// Une trame peut commencer dans BufReader et finir dans la socket. Examiner
+// seulement les lignes complètes, sans avancer le curseur de l'un ou de l'autre.
+fn wait_disconnect_during_backoff(reader: &BufReader<UnixStream>, backoff_secs: u64) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let deadline = Instant::now() + Duration::from_secs(backoff_secs);
+    let buffered = reader.buffer();
+    // Fenêtre bornée, indépendante du volume de messages et du nombre de tentatives.
+    let mut preview = vec![0_u8; buffered.len() + 256 * 1024];
+    preview[..buffered.len()].copy_from_slice(buffered);
+    let mut scanned = 0;
+    loop {
+        let tail = &mut preview[buffered.len()..];
+        // SAFETY: reader garde le descripteur ouvert et tail est un tampon
+        // inscriptible de la taille fournie. recv ne conserve pas le pointeur.
+        let n = unsafe {
+            libc::recv(
+                reader.get_ref().as_raw_fd(),
+                tail.as_mut_ptr().cast(),
+                tail.len(),
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        // Un retour court, y compris EAGAIN, ne retire rien de la socket.
+        let end = buffered.len() + n.max(0) as usize;
+        if end > scanned {
+            for line in preview[scanned..end].split_inclusive(|byte| *byte == b'\n') {
+                if !line.ends_with(b"\n") {
+                    break;
+                }
+                if matches!(
+                    serde_json::from_slice(line),
+                    Ok(DaemonToWrapper::Disconnect)
+                ) {
                     return true;
                 }
+                scanned += line.len();
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => {}
         }
-        thread::sleep(Duration::from_millis(50));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
     }
-    false
 }
 
 fn handle_deliver_execution_frame(
@@ -6005,7 +6030,7 @@ fn handle_workspace_repair_control(
 #[allow(clippy::too_many_arguments)]
 fn handle_provider_dead_relaunch(
     writer: &Arc<Mutex<Option<BufWriter<UnixStream>>>>,
-    reader: &mut BufReader<UnixStream>,
+    reader: &BufReader<UnixStream>,
     my_name: &str,
     transport: &mut Box<dyn ManagedSession>,
     idempotent_deliveries: &mut IdempotentDeliveryTracker,
@@ -6737,7 +6762,7 @@ fn launch_session_with_status(
     > = None;
     let mut last_repair_receipt_attempt = Instant::now();
 
-    loop {
+    'managed: loop {
         if last_repair_receipt_attempt.elapsed() >= Duration::from_millis(250) {
             if let (Some(status), Some(context)) =
                 (&workspace_repair_pending_receipt, &remote_result_context)
@@ -7215,13 +7240,15 @@ fn launch_session_with_status(
                 continue;
             }
         }
-        if !transport.is_alive() && workspace_repair_barrier.is_none() {
+        // Si le nouveau programme échoue lui aussi au démarrage, ne pas
+        // remettre les messages au transport mort entre deux tentatives.
+        while !transport.is_alive() && workspace_repair_barrier.is_none() {
             if !publish_resume_confirmation(&writer, transport.as_ref(), &mut session_resumed) {
-                break;
+                break 'managed;
             }
             if !handle_provider_dead_relaunch(
                 &writer,
-                &mut reader,
+                &reader,
                 &my_name,
                 &mut transport,
                 &mut idempotent_deliveries,
@@ -7256,9 +7283,8 @@ fn launch_session_with_status(
                 &mut last_provider_spawn,
                 &mut last_heartbeat,
             ) {
-                break;
+                break 'managed;
             }
-            continue;
         }
     }
     if transport.resume_confirmation()
