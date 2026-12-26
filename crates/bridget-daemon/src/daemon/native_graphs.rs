@@ -7905,14 +7905,8 @@ fn enrich_step_terminal_error(
     fallback: impl FnOnce() -> String,
 ) -> String {
     let raw = task.error.clone().unwrap_or_else(fallback);
-    if raw.contains("timeout ACP pour session/prompt") && !raw.contains("reply_timeout=") {
-        let eff_timeout = task
-            .reply_timeout
-            .map(|v| v.max(0) as u64)
-            .unwrap_or(task.definition.notify_timeout_secs);
-        if eff_timeout > 0 {
-            return format!("{raw} (budget reply_timeout={eff_timeout}s atteint)");
-        }
+    if let Some((code, message)) = task.acp_prompt_timeout() {
+        return format!("{message} ({code})");
     }
     if raw == "remote_execution_ended" {
         return "remote_execution_ended (processus enfant distant arrêté sur la machine worker ; commits et modifications du worktree conservés)".into();
@@ -21167,6 +21161,8 @@ mod tests {
         );
         prod.completed_at = Some(now);
         prod.reply_timeout = Some(7200);
+        prod.mission_issued_at = Some(now - 7200);
+        prod.mission_deadline_at = Some(now);
         prod.cleanup_done = false;
         prod.workspace_report_mission = None;
         prod.error = Some("livraison échouée: timeout ACP pour session/prompt".into());
@@ -21328,7 +21324,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap_or("")
-                .contains("(budget reply_timeout=7200s atteint)"),
+                .contains("7200 secondes est écoulé. (mission_reply_timeout)"),
             "l'erreur doit expliciter le budget reply_timeout atteint : {:?}",
             graph.steps[0].error
         );

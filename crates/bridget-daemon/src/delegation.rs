@@ -1430,6 +1430,46 @@ impl Task {
         )
     }
 
+    /// L'attente ACP peut expirer avant la mission. Seules les dates de cette
+    /// ronde font foi, jamais l'âge de la tâche ni l'accusé de l'avis au parent.
+    pub(crate) fn acp_prompt_timeout(&self) -> Option<(&'static str, String)> {
+        let raw = self.error.as_deref()?;
+        let cause = raw.strip_prefix("livraison échouée: ").unwrap_or(raw);
+        if self.state != "failed"
+            || !matches!(
+                cause,
+                "timeout ACP pour session/prompt"
+                    | "timeout ACP pour session/prompt:provider_output_unobserved"
+            )
+        {
+            return None;
+        }
+        let round = self.round_no();
+        let (code, mut message) = match (
+            self.mission_issued_at,
+            self.mission_deadline_at,
+            self.completed_at,
+        ) {
+            (Some(start), Some(end), Some(done)) if start > 0 && end > start && done >= end => (
+                "mission_reply_timeout",
+                format!(
+                    "Ronde {round} terminée sans réponse finale. Le délai de réponse de {} secondes est écoulé.",
+                    end - start
+                ),
+            ),
+            _ => (
+                "acp_prompt_timeout",
+                format!(
+                    "Ronde {round} terminée sans réponse finale. Le délai d’attente ACP a expiré. Les dates ne confirment pas que l’échéance de la ronde était atteinte."
+                ),
+            ),
+        };
+        if cause.ends_with(":provider_output_unobserved") {
+            message.push_str(" Aucune trame du fournisseur observée. La réception de la consigne et le début du travail restent inconnus.");
+        }
+        Some((code, message))
+    }
+
     pub fn round_no(&self) -> u32 {
         self.round.max(1)
     }

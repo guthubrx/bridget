@@ -171,6 +171,22 @@ class RulesTests(unittest.TestCase):
             self.assertEqual(evaluate(code, "bridget_send", facts=facts, **override)["verdict"], "send")
         self.assertEqual(evaluate(code, "bridget_thread", facts=facts)["verdict"], "send")
 
+    def test_acp_round_timeout_requires_deadline_and_preserved_evidence(self):
+        action = "bridget_task_status"
+        facts = ("deadline_confirmed", "task_closed", "proof_complete")
+        code = "mission_reply_timeout"
+        result = evaluate(code, action, facts=facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("ronde", result["next_action"])
+        for missing in facts:
+            partial = tuple(f for f in facts if f != missing)
+            self.assertEqual(evaluate(code, action, facts=partial)["verdict"], "send")
+        for override in (dict(blocking=True), dict(unexpected=True)):
+            self.assertEqual(evaluate(code, action, facts=facts, **override)["verdict"], "send")
+        uncertain = evaluate("acp_prompt_timeout", action, facts=facts)
+        self.assertEqual(uncertain["verdict"], "send")
+        self.assertIn("ronde", uncertain["guidance"])
+
     def test_keep_alive_ended_on_continue_requires_exact_evidence(self):
         code = "keep_alive_ended"
         facts = ("deadline_confirmed", "result_readable", "proof_complete")

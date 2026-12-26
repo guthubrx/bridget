@@ -23939,11 +23939,61 @@ fn native174_delai_transport_statut_failed_guide_sans_reouvrir() {
             "la projection ne modifie aucune tâche"
         );
     }
+    // La ronde courante a sa propre échéance. L'avis au parent ne prouve
+    // ni le début du travail ni le respect du délai par le fournisseur.
+    task.round = 8;
+    task.mission_issued_at = Some(1_798_274_559);
+    task.mission_deadline_at = Some(1_798_288_959);
+    task.reply_timeout = Some(14400);
+    task.delivery_acked = true;
+    for raw in [
+        "timeout ACP pour session/prompt",
+        "livraison échouée: timeout ACP pour session/prompt",
+    ] {
+        task.error = Some(raw.into());
+        for full in [false, true] {
+            for completed in [
+                None,
+                Some(1_798_288_958),
+                Some(1_798_288_959),
+                Some(1_798_288_960),
+            ] {
+                task.completed_at = completed;
+                let view = task_view(&task, None, full);
+                let due = completed.is_some_and(|at| at >= 1_798_288_959);
+                assert_eq!(
+                    view["error"],
+                    if due {
+                        "mission_reply_timeout"
+                    } else {
+                        "acp_prompt_timeout"
+                    }
+                );
+                assert_eq!(view["transport_error"], raw);
+                assert_eq!(view["completed_at"], json!(completed));
+                let message = view["error_message"].as_str().unwrap();
+                assert!(message.contains("Ronde 8") && !message.contains("livraison échouée"));
+                assert_eq!(message.contains("14400 secondes est écoulé"), due);
+                assert_eq!(task.error.as_deref(), Some(raw));
+            }
+        }
+    }
+    task.mission_deadline_at = None;
+    assert_eq!(task_view(&task, None, true)["error"], "acp_prompt_timeout");
+    task.mission_deadline_at = Some(1_798_288_959);
+    task.error = Some("livraison échouée: timeout ACP pour session/new".into());
+    assert_eq!(task_view(&task, None, true)["error"], json!(task.error));
     // Variante ACP silencieuse : doit guider vers le diagnostic, pas vers un délai plus long seul.
     task.error = Some(
         "livraison échouée: timeout ACP pour session/prompt:provider_output_unobserved".into(),
     );
     let silent = task_view(&task, None, true);
+    assert!(
+        silent["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("Aucune trame")
+    );
     assert!(
         silent["error_diagnostic"]
             .as_str()

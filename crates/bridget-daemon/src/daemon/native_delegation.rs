@@ -10221,6 +10221,18 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
                 "Diagnostiquez d’abord l’absence de retour du programme pour cette exécution. Une durée plus longue n’établit pas que le fournisseur reçoit la consigne ; ne relancez pas cette mission pour tester le lien."
             );
         }
+        if let Some((code, message)) = task.acp_prompt_timeout() {
+            view["error"] = json!(code);
+            view["error_message"] = json!(message);
+            view["transport_error"] = json!(task.error);
+            view["completed_at"] = json!(task.completed_at);
+            view["mission_issued_at"] = json!(task.mission_issued_at);
+            if code == "acp_prompt_timeout" && !unobserved {
+                view["future_mission_duration"] = json!(
+                    "Comparez les dates de la ronde avec le journal ACP avant de modifier reply_timeout. Ce délai ne prouve pas un échec de remise."
+                );
+            }
+        }
         view["error_recovery"] = if task.cleanup_done && workspace_report_ready(task) {
             let dirty_hint = task
                 .workspace
@@ -22270,10 +22282,17 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 {
                     let projected = task_view(&task, None, false);
                     let error = projected["error"].as_str().unwrap_or("failure");
-                    let description = projected["detail"]["limit_reset_at"].as_i64().map_or_else(
-                        || error.to_string(),
-                        |reset| format!("{error} (retour quota : {reset})"),
-                    );
+                    let description = if projected["transport_error"].is_string() {
+                        format!(
+                            "{} ({error})",
+                            projected["error_message"].as_str().unwrap_or(error)
+                        )
+                    } else {
+                        projected["detail"]["limit_reset_at"].as_i64().map_or_else(
+                            || error.to_string(),
+                            |reset| format!("{error} (retour quota : {reset})"),
+                        )
+                    };
                     let recovery = quota_questions::notice(&st, &task);
                     let provider_recovery = provider_error_recovery(error).unwrap_or("");
                     let mut notice = bridget_core::BridgetMessage::new(
