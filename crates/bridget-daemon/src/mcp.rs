@@ -895,7 +895,7 @@ fn is_transient_hot_reload_relink_error(name: &str, err: &ToolError) -> bool {
         ToolError::Technical {
             code: "daemon_unreachable",
             message,
-        } => name != "bridget_journal" || !journal_read_timeout("daemon_unreachable", message),
+        } => name != "bridget_journal" || !jsonl_read_timeout("daemon_unreachable", message),
         _ => false,
     }
 }
@@ -3504,7 +3504,7 @@ fn tool_result(payload: Value) -> Value {
 
 // Le transport peut expirer pendant l'ouverture ou pendant la lecture du flux.
 // Ne pas déduire une expiration d'un simple refus ou d'une fermeture du socket.
-fn journal_read_timeout(code: &str, message: &str) -> bool {
+fn jsonl_read_timeout(code: &str, message: &str) -> bool {
     matches!(code, "daemon_unreachable" | "journal_unavailable")
         && message == "réponse daemon indisponible : délai de lecture JSONL dépassé"
 }
@@ -3519,7 +3519,7 @@ fn technical_result(name: &str, code: &str, message: &str) -> Value {
     };
     if name == "bridget_journal" {
         let mut payload = json!({"status":"error","code":code,"message":text});
-        if journal_read_timeout(code, message) {
+        if jsonl_read_timeout(code, message) {
             payload["reason"] = json!("read_timeout");
             payload["recovery"] = json!(
                 "Consultez bridget_task_status avec le task_id de la mission. Le délai de lecture ne permet pas de conclure à son échec. Si l’équipier est actif, relisez sans to avec un tail plus petit ou avec from_seq égal au dernier next_seq reçu. Avant tout nouveau partage, vérifiez le reçu du précédent. Ne relancez pas la mission. Les autres travaux peuvent continuer selon leur état."
@@ -3531,7 +3531,16 @@ fn technical_result(name: &str, code: &str, message: &str) -> Value {
         }
         return tool_result(payload);
     }
-    if name == "bridget_thread" && journal_read_timeout(code, message) {
+    if name == "bridget_wake" && code == "daemon_unreachable" && jsonl_read_timeout(code, message) {
+        return tool_result(json!({
+            "status": "error",
+            "code": code,
+            "message": text,
+            "reason": "read_timeout",
+            "recovery": "Après reconnexion, relisez bridget_wake action=list. Comparez cible, cadence, libellé et surveillance. Pour une modification ou une annulation, vérifiez le schedule_id. Ne recréez rien en cas de doute. Une programmation retrouvée ne prouve pas sa remise. outcome_unknown indique une remise incertaine. Signalez toute ambiguïté persistante."
+        }));
+    }
+    if name == "bridget_thread" && jsonl_read_timeout(code, message) {
         let payload = json!({
             "status": "error",
             "code": code,

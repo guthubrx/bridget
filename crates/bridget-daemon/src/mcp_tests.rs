@@ -8493,6 +8493,52 @@ fn incident625_journal_sharing_and_full_read_timeout_are_not_retried() {
 }
 
 #[test]
+fn wake_jsonl_read_timeout_checks_schedule_without_repeating_mutations() {
+    let mut session = Session {
+        initialize_seen: true,
+        initialized: true,
+    };
+    let resolve = || {
+        Ok(crate::mcp_identity::ResolvedIdentity {
+            name: "caller".into(),
+            instance_id: "instance".into(),
+            delegated_origin: None,
+        })
+    };
+    let timeout = "réponse daemon indisponible : délai de lecture JSONL dépassé";
+    for action in ["schedule", "update", "cancel", "list"] {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"bridget_wake","arguments":{"action":action}}});
+        let calls = std::cell::Cell::new(0);
+        let response = dispatch_with_executor(&request, &mut session, &resolve, &|_, _, _| {
+            calls.set(calls.get() + 1);
+            Err(ToolError::Technical {
+                code: "daemon_unreachable",
+                message: timeout.into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        let result = &response["result"];
+        assert_eq!(result["isError"], true);
+        let payload = &result["structuredContent"];
+        assert_eq!(payload["code"], "daemon_unreachable");
+        assert_eq!(payload["message"], timeout);
+        assert_eq!(payload["reason"], "read_timeout");
+        let advice = payload["recovery"].as_str().unwrap();
+        assert!(advice.contains("action=list") && advice.contains("outcome_unknown"));
+        assert!(advice.contains("schedule_id") && advice.contains("Ne recréez"));
+    }
+    for (code, message) in [
+        ("daemon_unreachable", "connexion refusée"),
+        ("journal_unavailable", timeout),
+    ] {
+        let other = technical_result("bridget_wake", code, message);
+        assert!(!other.to_string().contains("outcome_unknown"));
+    }
+}
+
+#[test]
 fn thread_jsonl_read_timeout_provides_idempotent_recovery_guidance() {
     let response = technical_result(
         "bridget_thread",

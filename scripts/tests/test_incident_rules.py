@@ -40,6 +40,15 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_wake_timeout_keeps_uncertain_delivery_reportable(self):
+        for opts in ({}, {"recovered": True}, {"blocking": True}, {"unexpected": True}):
+            result = evaluate("daemon_unreachable", "bridget_wake", **opts)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("action=list", result["guidance"])
+            self.assertIn("outcome_unknown", result["guidance"])
+        other = evaluate("daemon_unreachable", "bridget_send")
+        self.assertNotIn("action=list", other.get("guidance") or "")
+
     def test_service_tier_mismatch_still_alerts(self):
         for action in ("bridget_auto_delegate", "bridget_delegate_graph"):
             result = evaluate("routing_candidate_unavailable", action, blocking=True)
