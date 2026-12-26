@@ -767,15 +767,20 @@ pub(super) fn sources(
     owner: &str,
     parent: &bridget_transport::protocol::ProviderPermissions,
     source: Option<bridget_transport::protocol::WorkerSourceBase>,
-    admitted: Option<&crate::delegation::Task>,
+    authority_task: Option<&crate::delegation::Task>,
 ) -> Result<Option<(String, Option<String>)>, String> {
     source_in_parent211(parent, source.as_ref())?;
     let operation = OriginProofOperation::Sources {
         parent: parent.clone(),
         source,
     };
-    let result = if let Some(task) = admitted {
-        if task.owner != owner || task.admitted_parent()? != Some(parent) {
+    if authority_task.is_some_and(|task| task.owner != owner) {
+        return Err("admission_authority_invalid".into());
+    }
+    let result = if let Some(task) = authority_task
+        && let Some(admitted) = task.admitted_parent()?
+    {
+        if admitted != parent {
             return Err("admission_authority_invalid".into());
         }
         let host = {
@@ -830,7 +835,14 @@ pub(super) fn sources(
         }
         Some(response)
     } else {
-        parent_operation(state, owner, parent, operation, Duration::from_secs(30))?
+        parent_operation(
+            state,
+            owner,
+            parent,
+            operation,
+            Duration::from_secs(30),
+            authority_task,
+        )?
     };
     match result {
         None => Ok(None),
@@ -880,6 +892,7 @@ pub(super) fn prepare_project(
             return_context: false,
         },
         budget,
+        None,
     )?
     .ok_or("origin_binding_unavailable")?;
     let OriginProofResult::ProjectPrepared {
@@ -952,6 +965,7 @@ pub(super) fn catalogue(
             blocked,
         },
         Duration::from_secs(30),
+        None,
     )?
     .ok_or("origin_binding_unavailable")?;
     match result {
@@ -971,12 +985,24 @@ fn parent_operation(
     parent: &bridget_transport::protocol::ProviderPermissions,
     operation: OriginProofOperation,
     budget: Duration,
+    interactive_task: Option<&crate::delegation::Task>,
 ) -> Result<Option<OriginProofResult>, String> {
     let binding = {
         let st = state.lock().recover_poison();
         // Le placement natif est une identité de worker ; le nom affiché
         // par le système peut être différent (par exemple backup / sysle2).
         let host = host_for_owner(&st, owner)?;
+        // Une coupure après le contrôle de session peut faire disparaître la route.
+        // Comparer sous le même verrou avant tout accès au disque du coordinateur.
+        if let Some(task) = interactive_task {
+            let placement = task
+                .remote_placement
+                .as_ref()
+                .ok_or("remote_placement_missing")?;
+            if host != placement.origin_host {
+                return Err("origin_binding_unavailable".into());
+            }
+        }
         if host == st.host {
             return Ok(None);
         }

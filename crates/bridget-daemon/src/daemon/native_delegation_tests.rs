@@ -20902,14 +20902,75 @@ fn native148_cut_after_admission_retains_exact_ids_and_frozen_model() {
 }
 
 #[test]
+fn interactive_release_lost_route_never_reads_coordinator_disk() {
+    let (st, config, mut task, _) = remote162_capture_fixture();
+    assert!(task.admitted_parent().unwrap().is_none());
+    let parent = continuation172_parent();
+    let proof = |st, task: &Task| {
+        super::super::origin_proof::sources(st, &task.owner, &parent, None, Some(task))
+    };
+    let origin = st.host.clone();
+    task.remote_placement.as_mut().unwrap().origin_host = origin.clone();
+    check_release_owner(&st, "conn-1", &task).unwrap();
+    let shared = Arc::new(Mutex::new(st));
+    assert_eq!(proof(&shared, &task).unwrap(), None);
+    {
+        let mut st = shared.lock().unwrap();
+        st.host = "coordinator".into();
+        assert_eq!(
+            super::super::origin_proof::host_for_owner(&st, &task.owner).unwrap(),
+            origin
+        );
+        st.router.unregister_by_conn("conn-1").unwrap();
+    }
+    assert_eq!(
+        proof(&shared, &task).unwrap_err(),
+        "origin_binding_unavailable"
+    );
+    drop(shared);
+    cleanup(&config);
+}
+
+#[test]
 fn native148_reincarnated_parent_requires_proof_and_reuses_the_same_task() {
     let (mut st, config, _rx, _reader) = fixture("new-instance");
     let first = handle_locked("conn-1", request("stable-new-instance"), &mut st).unwrap();
     let task_id = first["task_id"].as_str().unwrap().to_owned();
+    let task = st.delegation_store.get(&task_id).unwrap().unwrap();
+    check_release_owner(&st, "conn-1", &task).unwrap();
+    assert_eq!(
+        check_release_owner(&st, "conn-absente", &task).unwrap_err(),
+        "origin_binding_unavailable"
+    );
     let presence = st.presences.remove("instance-1").unwrap();
     st.presences.insert("instance-2".into(), presence);
     st.conn_instances
         .insert("conn-1".into(), "instance-2".into());
+    assert_eq!(
+        check_release_owner(&st, "conn-1", &task).unwrap_err(),
+        "permission_attestation_unavailable"
+    );
+    let status = |id: &str, st: &mut DaemonState| {
+        handle_locked(
+            "conn-1",
+            NativeDelegationRequest::Status { task_id: id.into() },
+            st,
+        )
+        .unwrap_err()
+    };
+    assert_eq!(status(&task_id, &mut st), "task_unavailable");
+    assert_eq!(
+        status(&Uuid::new_v4().to_string(), &mut st),
+        "task_unavailable"
+    );
+    assert_eq!(
+        st.delegation_store
+            .get(&task_id)
+            .unwrap()
+            .unwrap()
+            .owner_instance,
+        "instance-1"
+    );
     assert_eq!(
         handle_locked("conn-1", request("stable-new-instance"), &mut st).unwrap_err(),
         "task_unavailable"
