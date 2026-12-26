@@ -822,6 +822,7 @@ pub(crate) fn yield_inputs_for_connections(
                 .map(|e| e.manual_reset_expirations.clone())
                 .unwrap_or_default();
             crate::account_yield::AccountYieldInput {
+                ends_at: None,
                 account_key: acc.account_key,
                 account_label: acc.account_label,
                 account_email: acc.account_email,

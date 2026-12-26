@@ -99,7 +99,7 @@ function routing(engine){
       email.required=mode.value==='manual'
       email.parentElement.hidden=!email.required
       email.disabled=!email.required
-      $('[role=status]',form).textContent=mode.value!=='auto'&&!choices.length?'Connectez d’abord un compte.':({auto:'Bridget privilégie les quotas qui risquent de rester inutilisés avant la remise à zéro.',
+      $('[role=status]',form).textContent=mode.value!=='auto'&&!choices.length?'Connectez d’abord un compte.':({auto:'Bridget privilégie les quotas proches de leur remise à zéro. Un forfait résilié gagne en priorité pendant sa dernière semaine et passe en tête les 72 dernières heures si son quota le permet.',
         relay:'Bridget suit cet ordre en tenant compte des quotas disponibles sur cinq heures.',
         manual:'Choisissez le compte à privilégier. La machine et le modèle doivent rester compatibles.'})[mode.value]
     }

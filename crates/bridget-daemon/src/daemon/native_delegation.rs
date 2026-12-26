@@ -3988,6 +3988,7 @@ fn provider_quota_exhausted_refusal_detailed(
 
 /// Contexte léger d'arbitrage multi-comptes (Lot 2) et paliers qualité (Lot 3).
 struct RoutingYieldContext {
+    deadlines: HashMap<(String, String, String), Option<i64>>,
     /// Rang intra-fournisseur par `(engine, pool, connection_id)` (0 = meilleur compte sur ce pool).
     intra_ranks: HashMap<(String, String, String), usize>,
     /// Score « Zéro gâchis » (`0..=1000`) par `(engine, pool, connection_id)` pour l'arbitrage inter-fournisseurs.
@@ -4017,7 +4018,7 @@ fn build_routing_yield_context(
     plan: &RoutingAdmissionPlan,
     now: i64,
 ) -> Option<RoutingYieldContext> {
-    if plan.candidates.len() < 2 {
+    if plan.candidates.is_empty() {
         return None;
     }
     let (usage_cache_path, arb_path, db_path, profile_dirs) = {
@@ -4037,6 +4038,7 @@ fn build_routing_yield_context(
         (cache, arb, db, pdirs)
     };
 
+    let mut deadlines = HashMap::new();
     let mut intra_ranks = HashMap::new();
     let mut yield_scores = HashMap::new();
     let mut top_choices = Vec::new();
@@ -4070,22 +4072,18 @@ fn build_routing_yield_context(
         if has_multi_pool_free_model {
             cross_provider_enabled = true;
         }
-        let distinct_engines = by_engine.len();
+
         for (eng, conns) in by_engine {
             let pools = pools_by_engine
                 .get(&eng)
                 .map(Vec::as_slice)
                 .unwrap_or(&["default"]);
-            let multi_pool_free_model = request.model.is_none() && pools.len() >= 2;
-            if conns.len() < 2
-                && (!cross_provider_enabled || distinct_engines < 2)
-                && !multi_pool_free_model
-            {
-                continue;
-            }
             let res = crate::account_yield::routing_yield_for_connections(
                 cache_path, &arb_path, &eng, pools, &conns, now,
             );
+            for ((pool, cid), end) in res.deadlines {
+                deadlines.insert((eng.clone(), pool, cid), end);
+            }
             for ((pool, cid), rank) in res.intra_ranks {
                 intra_ranks.insert((eng.clone(), pool, cid), rank);
             }
@@ -4196,6 +4194,7 @@ fn build_routing_yield_context(
         return None;
     }
     Some(RoutingYieldContext {
+        deadlines,
         intra_ranks,
         yield_scores,
         cross_provider_enabled,
@@ -4385,7 +4384,7 @@ fn score_routing_candidates_with_yield(
             },
         );
     }
-    let has_available = machine_facts.values().any(|fact| fact.known_available);
+
     let imposed_machine = request.machine_id.as_deref().or_else(|| {
         plan.policy
             .machine_policies
@@ -4487,8 +4486,25 @@ fn score_routing_candidates_with_yield(
             },
         );
     }
+    let deadline = |cand: &crate::registry::RoutingCandidate| {
+        let ctx = yield_ctx?;
+        let engine = cand.engine.to_ascii_lowercase();
+        let pool = crate::account_yield::pool_for_model(&engine, Some(&cand.model));
+        ctx.deadlines
+            .get(&(engine, pool.to_string(), cand.connection_id.clone()))
+            .copied()
+    };
+    let has_available = plan.candidates.iter().any(|c| {
+        deadline(c) != Some(None)
+            && machine_facts
+                .get(&c.machine_id)
+                .is_some_and(|fact| fact.known_available)
+    });
     let mut ordered = Vec::with_capacity(plan.candidates.len());
     for (candidate, observation) in plan.candidates.drain(..).zip(plan.observations.drain(..)) {
+        if deadline(&candidate) == Some(None) {
+            continue;
+        }
         let machine = machine_facts
             .get(&candidate.machine_id)
             .ok_or("auto_admission_invalid")?;
@@ -4589,6 +4605,7 @@ fn score_routing_candidates_with_yield(
         };
         (
             tier_rank,
+            deadline(cand).flatten().unwrap_or(i64::MAX),
             near_exhausted_rank,
             affinity_rank,
             std::cmp::Reverse(effective_score),

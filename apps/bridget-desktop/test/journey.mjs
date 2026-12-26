@@ -115,19 +115,19 @@ export async function measures(owner,relay,p,ids){
     }
     if(limits){
       const observed=Math.floor(Date.now()/1000)-10
-      return {now:observed,...(connections?{placementsAvailable:true}:{}),routing:[
+      return {now:observed,...(connections?{placementsAvailable:true,unidentified:[]}:{}),routing:[
         {engine:'codex',family:'Codex',mode:'auto',account:0},
         {engine:'claude',family:'Claude',mode:'relay',account:null}
       ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',plan:source.plan||'Plus',resets:2,expirations:[observed+86400,observed+4*86400],machines:['atelier','maison'],fresh:true,
-        ...(connections?{placements:[{id:'atelier',state:'connected',replace:true},{id:'berges',state:'connect'},
-          {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'locked'},{id:'maison',state:'connected'}]}:{}),
+        ...(connections?{placements:[{id:'atelier',state:'connected',running:2,replace:true},{id:'berges',state:'connect'},
+          {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'locked'},{id:'maison',state:'connected',running:0}]}:{}),
         renewal:{at:renewalAt,cancelled:false},windows:[
           {i:0,label:'5h',percent:71,observed,resets:observed+5400,duration:18000},
           {i:1,label:'7j',percent:48,observed,resets:observed+5*86400,duration:604800,
             recentRate:0,projectionAt:observed}]},
         {engine:'codex',label:'Atelier',email:'atelier@example.test',plan:'Pro',price:200,currency:'$',machines:['maison'],fresh:true,
           ...(connections?{placements:[{id:'atelier',state:'connect'},{id:'berges',state:'connect'},{id:'cartae',state:'connect'},
-            {id:'ines',state:'offline'},{id:'ksstore',state:'offline'},{id:'maison',state:'connected'}]}:{}),
+            {id:'ines',state:'offline'},{id:'ksstore',state:'offline'},{id:'maison',state:'connected',running:1}]}:{}),
           windows:[{i:1,label:'5h',passed:true,observed:observed-30000,resets:observed-10000},{i:0,label:'7j',percent:75,observed,resets:observed+4*86400,duration:604800}]},
         {engine:'claude',label:'Production',machines:['maison'],fresh:true,exhausted:true,windows:[
           {i:0,label:'5h',percent:0,observed,resets:observed+400},
@@ -294,8 +294,15 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   assert.equal(await page.locator('.ovAccount').count(),3)
   const studio=page.locator('.ovAccount').filter({hasText:'studio@example.test'})
   assert.equal(await studio.locator('.ovQuotaName').innerText(),'studio@example.test')
-  assert.match(await studio.innerText(),/En tête · Codex/)
+  assert.match(await studio.innerText(),/Prioritaire pour Codex/)
   await studio.locator('.ovAccountStations').waitFor()
+  const live=page.locator('.ovNowRow')
+  assert.equal(await live.count(),2)
+  assert.match(await live.first().innerText(),/Mac de l’atelier\s+Codex\s+studio@example.test\s+2 missions/)
+  assert.match(await live.last().innerText(),/Poste maison\s+Codex\s+atelier@example.test\s+1 mission/)
+  await save('comptes-utilises')
+  assert.match(await studio.innerText(),/2 missions en cours/)
+  assert.match(await studio.innerText(),/Aucune mission repérée/)
   assert.match(await studio.locator('.ovAccountStations').innerText(),/Mac de l’atelier\nConnecté/)
   assert.match(await page.innerText('.ovBalances'),/Automatique · Zéro gâchis/)
   assert.match(await page.innerText('.ovBalances'),/Relais/)
@@ -422,9 +429,16 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await act('usageTab','limits')
   await studio.locator('.ovAccountStations').waitFor()
   await page.setViewportSize({width:390,height:844})
+  assert.ok(await live.evaluateAll(rows=>rows.length===2&&rows.every(row=>{
+    const rect=row.getBoundingClientRect()
+    return rect.top>=0&&rect.bottom<=innerHeight&&rect.left>=0&&rect.right<=innerWidth&&row.scrollWidth<=row.clientWidth
+  })))
+  await save('comptes-utilises-mobile')
+  // La liste des comptes utilisés précède les dates de chaque forfait.
+  await studio.locator('.ovQuotaWindow').first().evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}))
   assert.ok(await studio.locator('.ovResetDate').evaluateAll(nodes=>nodes.length===2&&nodes.every(el=>{
     const rect=el.getBoundingClientRect()
-    return rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
+    return rect.top>=0&&rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
   })))
   await save('unifie-09-parc-mobile')
   await studio.locator('.ovPace summary').first().click()
