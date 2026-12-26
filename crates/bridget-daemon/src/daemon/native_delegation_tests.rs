@@ -32827,6 +32827,10 @@ fn resume339_auto_retrouve_le_compte_et_le_modele_du_recu() {
         let dir = root.join("sessions").join(&task.child);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
+        crate::provider_program_compat::tests::attest_resume(
+            &task.definition.command,
+            &st.source_env,
+        );
     }
     request.resume_task_id = Some(source.into());
     request.request_id = "nouvelle339".into();

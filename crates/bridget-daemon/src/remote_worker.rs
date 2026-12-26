@@ -9037,7 +9037,7 @@ impl WorkerRuntime {
         let initial =
             self.inspect_candidate(&registry, request, &mapping, &cwd, &mut operation, None)?;
         self.read_view()
-            .check_resume_session(request, &initial.definition.protocol)?;
+            .check_resume_session(request, &initial.definition)?;
         if let Some((_, expected_definition, expected_permission)) = &routing {
             if initial.definition.digest != *expected_definition {
                 return Err(WorkerRefusal::DefinitionChanged);
@@ -9427,7 +9427,7 @@ impl WorkerRuntime {
             .finish()
             .map_err(|_| WorkerRefusal::PermissionsChanged)?;
         self.read_view()
-            .check_resume_session(request, &readiness.definition.protocol)?;
+            .check_resume_session(request, &readiness.definition)?;
         if request
             .resume
             .as_ref()

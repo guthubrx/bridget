@@ -5160,10 +5160,18 @@ fn spawn_managed_session_transport(
                 notify_timeout_secs: definition.notify_timeout_secs,
                 model: codex_model_from_args(&definition.args),
                 permissions: definition.permissions.clone(),
-                provider_observation: crate::provider_program_compat::runtime_observation(
-                    definition,
-                    &crate::lifecycle::source_environment(),
-                )?,
+                provider_observation: if resume_id.is_some() && repair.is_none() {
+                    Some(crate::provider_program_compat::resume_observation(
+                        &definition.command,
+                        definition.capabilities.observed.as_ref(),
+                        &crate::lifecycle::source_environment(),
+                    )?)
+                } else {
+                    crate::provider_program_compat::runtime_observation(
+                        definition,
+                        &crate::lifecycle::source_environment(),
+                    )?
+                },
                 thread_bootstrap: repair.map(|pair| pair.1).or(resume_id).map_or(
                     Default::default(),
                     |id| bridget_transport::codex_app_server::CodexThreadBootstrap::Resume {

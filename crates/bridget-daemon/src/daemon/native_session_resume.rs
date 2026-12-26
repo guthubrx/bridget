@@ -281,6 +281,14 @@ pub(super) fn check(
         if crate::native_session::load(&root, &old.child, &old.definition.protocol).is_none() {
             return Err("resume_session_missing".into());
         }
+        if target.protocol == "codex_app_server" {
+            crate::provider_program_compat::resume_observation(
+                &target.command,
+                target.capabilities.observed.as_ref(),
+                &st.source_env,
+            )
+            .map_err(|_| "resume_capability_unavailable")?;
+        }
     }
     Ok(Some(old))
 }

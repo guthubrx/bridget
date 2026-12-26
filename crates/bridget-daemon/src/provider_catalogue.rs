@@ -1722,10 +1722,21 @@ fn probe(
     }
     let automatic_contract =
         match crate::provider_program_compat::CheckedContract::needed(def, source) {
-            Ok(Some(digest)) => Some(check_program_schema(
-                directory, markers, def, source, &digest, stopping,
-            )?),
+            Ok(Some(digest)) => {
+                match check_program_schema(directory, markers, def, source, &digest, stopping) {
+                    Ok(contract) => Some(contract),
+                    // Un ancien programme peut servir le catalogue sans savoir
+                    // produire de schéma. Ne jamais ignorer un arrêt incertain.
+                    Err((CatalogueCause::ProtocolUnavailable, None))
+                        if def.capabilities.observed.is_none() =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             Ok(None) => None,
+            Err(_) if def.capabilities.observed.is_none() => None,
             Err(_) => return Err(plain(CatalogueCause::ProtocolUnavailable)),
         };
     #[cfg(test)]
@@ -1927,7 +1938,14 @@ fn probe(
     }
     if let (Some(contract), Some(initialize)) = (automatic_contract, contract_initialize) {
         let compatible = contract.is_compatible();
-        contract.publish(source, &initialize).map_err(|code| {
+        let publication = contract.publish(source, &initialize);
+        if def.capabilities.observed.is_none() && publication != Err("program_changed_during_check")
+        {
+            // Le catalogue ordinaire reste indépendant de la première preuve.
+            // La reprise relit le fichier privé et refuse toute preuve absente.
+            return result.map_err(plain);
+        }
+        publication.map_err(|code| {
             plain(match code {
                 "program_changed_during_check" => CatalogueCause::DefinitionChanged,
                 "program_protocol_incompatible" => CatalogueCause::ProtocolUnavailable,
@@ -2035,6 +2053,16 @@ mod program_schema221_tests {
     #[test]
     #[ignore = "programme Codex réel fourni explicitement, aucune inférence"]
     fn spec221_program_compat_real_schema_metadata_without_model() {
+        real_schema_metadata(false);
+    }
+
+    #[test]
+    #[ignore = "programme réel fourni explicitement, aucune inférence"]
+    fn resume339_real_schema_without_history() {
+        real_schema_metadata(true);
+    }
+
+    fn real_schema_metadata(first_observation: bool) {
         let command = std::env::var("BRIDGET_REAL_CODEX_PROGRAM").expect("programme explicite");
         let root = PathBuf::from(std::env::var_os("HOME").unwrap())
             .join(".cache")
@@ -2050,6 +2078,10 @@ mod program_schema221_tests {
         let registry=crate::registry::AgentRegistry::from_json(&json!({"agents":{"fixture":{"command":command,"protocol":"codex_app_server","args":["app-server"],"capabilities":{"execution_paths":["codex_app_server"],"observed":{"binary_path":command,"binary_version":"historical-fixture","binary_digest":"0".repeat(64),"contract_version":"old-fixture","operations":["interrupt","steer"]}}}}}).to_string(),"/tmp/real-program-compat.json").unwrap();
         let def = registry.get("fixture").unwrap();
         let original = def.clone();
+        let mut profile = def.clone();
+        if first_observation {
+            profile.capabilities.observed = None;
+        }
         let source = crate::lifecycle::SourceEnvironment::from([
             ("HOME".into(), root.as_os_str().to_os_string()),
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
@@ -2058,7 +2090,7 @@ mod program_schema221_tests {
         let result = probe(
             &directory,
             &markers,
-            def,
+            &profile,
             &source,
             b"synthetic-account-salt",
             &AtomicBool::new(false),
@@ -2083,6 +2115,12 @@ mod program_schema221_tests {
                 .contains(&bridget_transport::protocol::ProviderOperation::Steer)
         );
         assert_eq!(*def, original);
+        let first =
+            crate::provider_program_compat::resume_observation(&command, None, &source).unwrap();
+        assert_eq!(
+            first.operations,
+            vec![bridget_transport::protocol::ProviderOperation::Resume]
+        );
         assert!(markers.load("probe").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }

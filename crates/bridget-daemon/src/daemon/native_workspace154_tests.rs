@@ -2718,6 +2718,10 @@ fn resume339_worktree_conserve_repris_sans_creation_et_deplacement_refuse() {
     {
         let mut st = fixture.state.lock().unwrap();
         st.db_path = fixture.root.parent().unwrap().join("resume339.db");
+        crate::provider_program_compat::tests::attest_resume(
+            &source.definition.command,
+            &st.source_env,
+        );
         let lease = st.managed_spawns.remove(&source.task_id).unwrap().lease;
         st.fleet
             .register_connected(&lease, &lease.instance_id, unix_timestamp())
@@ -2782,6 +2786,10 @@ fn revision339_reconstitue_worktree_sur_branche_conservee() {
     {
         let mut st = fixture.state.lock().unwrap();
         st.db_path = fixture.root.parent().unwrap().join("resume339.db");
+        crate::provider_program_compat::tests::attest_resume(
+            &source.definition.command,
+            &st.source_env,
+        );
         let lease = st.managed_spawns.remove(&source.task_id).unwrap().lease;
         st.fleet
             .register_connected(&lease, &lease.instance_id, unix_timestamp())
