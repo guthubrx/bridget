@@ -15,7 +15,7 @@ const remote=new Set([
   'intervene','decision','decisionResult','confirm','advisors','rights','types','spawn','agent','group','ungroup','folders','project',
   'editProject','businessProject','assignBusinessProject','settings','attach','preview','folder','diff','pieceData','link',
   'archiveList','archiveImport','syncControl',
-  'silenioStatus','silenioSaveScope','silenioPreview','silenioForget','silenioRestoreMessage'
+  'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','silenioForget','silenioRestoreMessage'
 ])
 export const allowedRemote=name=>remote.has(name)
 // Appareils de tous les postes : seul le portail qui répond au navigateur les demande aux pairs.

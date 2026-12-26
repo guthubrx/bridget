@@ -9,7 +9,7 @@ import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
 import { SilenioClient, defaultSocketPath, resolveSilenioConfig, sanitizeScopeConfig, validateScopeKey } from '../main/silenio.mjs'
 import { desktopService } from '../main/service.mjs'
-import { allowedRemote } from '../main/network.mjs'
+import { allowedRemote, handleRemote } from '../main/network.mjs'
 
 function createMockSilenio({ apiKey = 'cle-locale-essai-silenio-001', version = '1.2.3' } = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'silenio-mock-'))
@@ -168,7 +168,14 @@ test('validation de clé, stockage 0600, non-exposition et catalogue', async () 
     await assert.rejects(() => client.setKey('mauvaise-cle-12345'), /refusée/i)
     assert.equal(client.hasKey(), false)
 
-    const after = await client.setKey(mock.apiKey)
+    const service = { commands: {
+      silenioSetKey: ({key}) => client.setKey(key),
+      silenioClearKey: () => client.clearKey()
+    } }
+    const web = (name, params = {}) => handleRemote(service, { name, params }, 'navigateur')
+    const after = await web('silenioSetKey', {key: mock.apiKey})
+    await assert.rejects(web('silenioSetKey', {key: 'cle-refusee-1234'}), /refusée/i)
+    assert.equal(client.readKey(), mock.apiKey)
     assert.equal(after.detected, true)
     assert.equal(after.configured, true)
     assert.equal(after.authorized, true)
@@ -179,7 +186,8 @@ test('validation de clé, stockage 0600, non-exposition et catalogue', async () 
     const st = lstatSync(join(dir, 'silenio.key'))
     assert.equal(st.mode & 0o777, 0o600)
 
-    const cleared = await client.clearKey()
+    const cleared = await web('silenioClearKey')
+    assert.equal(client.hasKey(), false)
     assert.equal(cleared.configured, false)
     assert.equal(cleared.authorized, false)
     store.close()
@@ -393,9 +401,8 @@ test('garde confidentialité : prepareBrief bloque le résumé vocal cloud sur u
     assert.equal(eff.level, 'complet')
     assert.equal(eff.silenioBlocked, true)
 
-    // Vérifie que silenioSetKey et silenioClearKey ne sont jamais exposées en RPC distant
-    assert.equal(allowedRemote('silenioSetKey'), false)
-    assert.equal(allowedRemote('silenioClearKey'), false)
+    assert.equal(allowedRemote('silenioSetKey'), true)
+    assert.equal(allowedRemote('silenioClearKey'), true)
     assert.equal(allowedRemote('silenioStatus'), true)
 
     await svc.close()
