@@ -9,7 +9,7 @@ import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { requireThat } from './store.mjs'
+import { requireThat } from './validation.mjs'
 import { bytes, readRequest, json, replyFailure, whileListening } from './network.mjs'
 
 export const stationId=id=>id!=='cle'&&typeof id==='string'&&/^[a-z0-9][a-z0-9-]{0,47}$/.test(id)
@@ -61,21 +61,28 @@ export function peerSettings(config,dir){
   const certFor=name=>personal(join(home,name+'.pem'))
   const identity={key:personal(join(home,'cle.pem')),cert:certFor(id),minVersion:'TLSv1.3'}
   const peers=new Map(),fingerprints=new Map()
-  for(const entry of config.peers){
+  // Un poste de présentation reste uniquement une destination. Ni son
+  // certificat ni son identifiant ne sont acceptés par notre serveur.
+  const auxiliary=dir+'.applications'
+  const extra=join(auxiliary,'postes.json')
+  const sources=!config.presentationOnly&&existsSync(extra)?JSON.parse(personal(extra)):[]
+  requireThat(Array.isArray(sources)&&sources.length<=20,'Liste de présentation incorrecte.')
+  for(const entry of [...config.peers,...sources]){
     const {id:name,label,origin}=entry
     requireThat(stationId(name)&&name!==id&&!peers.has(name)&&label,'Poste absent ou en double.')
     if(origin)requireThat(new URL(origin).origin===origin&&origin.startsWith('https://'),'Portail invalide.')
-    const cert=certFor(name)
+    const browserOnly=sources.includes(entry)
+    const cert=browserOnly?personal(join(auxiliary,name+'.pem')):certFor(name)
     const x=new X509Certificate(cert)
     requireThat((entry.fingerprint===undefined||entry.fingerprint===x.fingerprint256)&&
       x.checkHost(dns(name))&&!fingerprints.has(x.fingerprint256),'Identité de poste ambiguë.')
-    const peer={id:name,label,origin,cert,port:port(entry.port),host:address(entry.address),fp:x.fingerprint256}
+    const peer={id:name,label,origin,cert,browserOnly,port:port(entry.port),host:address(entry.address),fp:x.fingerprint256}
     peers.set(name,peer)
-    fingerprints.set(peer.fp,name)
+    if(!browserOnly)fingerprints.set(peer.fp,name)
   }
   return {identity,peers,fingerprints,inbound:port(config.port),host:address(bind)}
 }
-export async function connectPeers({config,dir,receive,admin,tracer=null}){
+export async function connectPeers({config,dir,receive,admin,pilot,tracer=null}){
   const {id}=config
   const {identity,peers,fingerprints,inbound,host}=peerSettings(config,dir)
   for(const peer of peers.values()){
@@ -89,7 +96,7 @@ export async function connectPeers({config,dir,receive,admin,tracer=null}){
   async function handle(req,res){
     const from=fingerprints.get(req.socket.getPeerCertificate().fingerprint256)
     requireThat(req.socket.authorized&&from,'Poste non associé.')
-    if(req.method==='GET'&&req.url==='/bureau/1/events'){
+    if(!config.presentationOnly&&req.method==='GET'&&req.url==='/bureau/1/events'){
       req.socket.setNoDelay?.(true)
       req.socket.setTimeout?.(0)
       res.writeHead(200,{'Content-Type':'application/x-ndjson','Cache-Control':'no-store'})
@@ -103,19 +110,23 @@ export async function connectPeers({config,dir,receive,admin,tracer=null}){
     requireThat(packet?.version===version&&packet.to===id&&packet.from===from,'Identité ou version du poste invalide.')
     const {op,body,device}=packet
     let value
-    if(op==='view'){
+    if(op==='pilot'){
+      requireThat(pilot&&body?.to===id,'Ce poste ne reçoit pas de commandes de navigation.')
+      value=await pilot(body.actor,body)
+    }else if(op==='view'){
+      requireThat(!config.presentationOnly||body?.name==='browser','Ce poste ne présente que des applications.')
       requireThat(typeof device==='string'&&device.length<=80,'Appareil inconnu.')
       if(body?.name==='silenioSetKey'||body?.name==='silenioClearKey'){
         requireThat(config.peers.some(p=>p.id===from&&p.control===true),'Clé Silenio réservée au poste de contrôle.')
       }
       value=await receive(body,from+':'+device)
     }else{
-      requireThat(op==='admin','Opération non autorisée.')
+      requireThat(!config.presentationOnly&&op==='admin','Opération non autorisée.')
       value=await admin(from,body)
     }
     json(res,200,{ok:true,value})
   }
-  const server=createServer({...identity,ca:[...peers.values()].map(peer=>peer.cert),requestCert:true,
+  const server=createServer({...identity,ca:[...peers.values()].filter(peer=>!peer.browserOnly).map(peer=>peer.cert),requestCert:true,
     rejectUnauthorized:true,requestTimeout:30000,headersTimeout:12000,handshakeTimeout:8000},
     whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))
   // Le poste peut ouvrir sa session avant que l’adresse privée soit disponible.
@@ -137,9 +148,11 @@ export async function connectPeers({config,dir,receive,admin,tracer=null}){
   async function invoke(to,op,body,device,readOnly=false){
     const peer=peers.get(to)
     requireThat(peer,'Poste non associé.')
+    requireThat(!config.presentationOnly&&(!peer.browserOnly||op==='pilot'||op==='view'&&body?.name==='browser'),
+      'Ce poste ne présente que des applications.')
     const data=JSON.stringify({version,from:id,to,op,device,body})
     requireThat(Buffer.byteLength(data)<=max,'Appel trop volumineux. Réduisez la taille de l’envoi.')
-    const selected=readOnly?{host:peer.host,port:peer.port,servername:dns(to),agent:peer.readAgent}:
+    const selected=readOnly||op==='view'&&body?.name==='browser'?{host:peer.host,port:peer.port,servername:dns(to),agent:peer.readAgent}:
       {...identity,ca:[peer.cert],host:peer.host,port:peer.port,servername:dns(to),agent:false,checkServerIdentity:peer.checkIdentity}
     const started=performance.now()
     return new Promise((resolve,reject)=>{
@@ -227,6 +240,7 @@ export async function connectPeers({config,dir,receive,admin,tracer=null}){
   function openPeerWatcher(to){
     const peer=peers.get(to)
     requireThat(peer,'Poste non associé.')
+    requireThat(!config.presentationOnly&&!peer.browserOnly,'Les événements de ce poste ne sont pas accessibles.')
     let watcher=peerWatchers.get(to)
     if(watcher)return watcher
     watcher={listeners:new Set(),req:null,rl:null,timer:null,active:false,gen:0,retryDelayMs:2000}
@@ -308,7 +322,9 @@ export async function connectPeers({config,dir,receive,admin,tracer=null}){
     }
   }
   return {
-    list:()=>[...peers.values()].map(({id,label,origin})=>({id,label,origin})),
+    list:()=>[...peers.values()].filter(p=>!p.browserOnly).map(({id,label,origin})=>({id,label,origin})),
+    presenters:()=>[...peers.values()].filter(p=>p.browserOnly).map(({id,label})=>({id,label})),
+    pilot:(to,body)=>invoke(to,'pilot',body),
     call:consult,
     notify,
     subscribeEvents,

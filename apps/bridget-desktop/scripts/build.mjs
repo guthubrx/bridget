@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, existsSync, cpSync,rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -39,6 +39,13 @@ for (const [name, expected] of Object.entries(releases)) {
 }
 
 const deps = join(root, 'node_modules')
+// Le navigateur partagé tourne dans le service du poste. La page du Bureau
+// ne reçoit ni pilote, ni bibliothèque réseau, ni accès au protocole.
+for(const name of ['playwright-core','ws','ipaddr.js']){
+  const dest=join(root,'main/vendor',name)
+  rmSync(dest,{recursive:true,force:true})
+  cpSync(join(deps,name),dest,{recursive:true,dereference:false,filter:p=>!p.includes('/types/')})
+}
 const assets = {
   'diff.js':'diff/dist/diff.min.js',
   'lucide.js': 'lucide/dist/umd/lucide.min.js',
@@ -58,8 +65,14 @@ const engine=readFileSync(join(deps,'mermaid/dist/mermaid.min.js'),'utf8')
 if(/<\/script/i.test(engine))throw Error('Le moteur contient une fin de balise inattendue.')
 const documentSource=readFileSync(join(root,'renderer/render.html'),'utf8').replace('<html lang=', '<html data-diagram lang=')
 writeFileSync(join(vendor,'diagram.html'),documentSource.replace('<!-- moteur de diagrammes -->',()=>'<script>\n'+engine+'\n</script>'))
+const panes=join(root,'renderer/direct.html')
+if(existsSync(panes)){
+  const lexer=readFileSync(join(deps,'es-module-lexer/dist/lexer.asm.js'),'utf8')
+  if(/<\/script/i.test(lexer))throw Error('Vérifier le lecteur de modules.')
+  writeFileSync(join(vendor,'direct.html'),readFileSync(panes,'utf8').replace('/* lecteur */',()=>lexer))
+}
 const notices = []
-for (const name of ['diff','mermaid','lucide','@fontsource-variable/inter','@lobehub/icons-static-svg','@xterm/xterm','@xterm/addon-fit','node-pty']) {
+for (const name of ['playwright-core','ws','ipaddr.js','es-module-lexer','diff','mermaid','lucide','@fontsource-variable/inter','@lobehub/icons-static-svg','@xterm/xterm','@xterm/addon-fit','node-pty']) {
   const pkg = join(deps, name)
   const lic = join(pkg, 'LICENSE')
   const meta = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))

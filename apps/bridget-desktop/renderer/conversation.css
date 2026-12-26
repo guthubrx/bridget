@@ -138,15 +138,16 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .minimapPreview{position:absolute;left:32px;z-index:15;max-width:260px;padding:6px 10px;border-radius:8px;background:var(--panel-2,var(--panel));border:1px solid var(--border-strong);color:var(--text-strong,var(--text));font-size:11.5px;line-height:1.4;box-shadow:var(--shadow);pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @container(max-width:640px){.timelineMinimap,.minimapPreview{display:none}}
 
-/* Compositeur enrichi (miniatures 56x56, jetons $skill / @fichier, autocompletion) */
+/* Compositeur enrichi (miniatures et retrait distincts, jetons $skill / @fichier, autocompletion) */
 .composer{position:relative}
 .composer.isDragOver{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
-.composerThumb{position:relative;width:56px;height:56px;border-radius:9px;overflow:hidden;border:1px solid var(--border-strong);background:var(--code-bg,var(--surface));display:grid;place-items:center;cursor:pointer;flex:none}
+.composerPicture{display:flex;align-items:center;gap:3px}
+.composerThumb{position:relative;width:64px;height:36px;border-radius:7px;padding:0;overflow:hidden;border:1px solid var(--border-strong);background:var(--code-bg,var(--surface));display:grid;place-items:center;cursor:pointer;flex:none}
 .composerThumb:hover{border-color:var(--accent)}
-.composerThumb img{width:100%;height:100%;object-fit:cover;display:block}
+.composerThumb img{width:100%;height:100%;min-height:0;min-width:0;object-fit:cover;display:block}
 .composerThumb .thumbFallback{color:var(--muted)}
-.composerThumb .thumbDetach{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:999px;border:1px solid #ffffff38;background:#000000b8;color:#fff;font-size:11px;line-height:1;display:grid;place-items:center;padding:0}
-.composerThumb .thumbDetach:hover{background:#000}
+.composerPicture .thumbDetach{width:28px;height:32px;border-radius:7px;border:0;background:transparent;color:var(--muted);font-size:18px;line-height:1;display:grid;place-items:center;padding:0;cursor:pointer}
+.composerPicture .thumbDetach:hover{background:var(--tint);color:var(--text)}
 .composerTokens{display:flex;flex-wrap:wrap;gap:5px}
 .composerTokens:not(:empty){padding:0 0 6px}
 .composerTokens .tokenDrop{border:0;background:transparent;color:inherit;padding:0 0 0 3px;font-size:12px;line-height:1;opacity:.75}

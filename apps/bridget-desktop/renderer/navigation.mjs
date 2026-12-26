@@ -495,7 +495,7 @@ function mobileWork(_id,el){
   if(!s.f||s.screen)return
   const action=(act,glyph,name,id)=>item(act,glyph,name,name,id)
   popup(el,action('agentUsage','ChartNoAxesCombined','Consommation de l’agent')+
-    (s.p?action('panel','Files','Fichiers du projet','files')+
+    (s.p?action('showBrowser','Globe','Navigateur')+action('panel','Files','Fichiers du projet','files')+
       action('panel','GitCompare','Modifications du projet','diff')+
       action('togglePanel','PanelRight',s.panel?'Fermer le volet':'Afficher le volet'):'')+
     action('theme',theme.etat().estSombre?'Sun':'Moon',theme.etat().estSombre?'Thème clair':'Thème sombre'))
@@ -525,7 +525,8 @@ export function header(){
     button('agentUsage','ChartNoAxesCombined','','Consommation liée à cet agent. Seules les mesures prouvées sur ce poste sont attribuées.')+
     button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
     tool('diff','GitCompare','Changements Git dans le dossier du Mac. Aucun changement de branche.')+
-    (remote()?sep:tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
+    (f?button('showBrowser','Globe','','Ouvrir les applications détectées sur les postes et le navigateur partagé. Glisser pour placer sa fenêtre.','browserTool','','draggable="true"','Navigateur'):'')+
+    (remote()?sep:tool('web','PanelRightOpen','Aperçu web local dans le volet du Mac.')+sep+
     button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':'')))+
     button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
     themeButton+(f&&browser?button('mobileWork','Ellipsis','','Fichiers, modifications, consommation et apparence.','moreWork',null,'aria-haspopup="true"','Autres outils'):'')+

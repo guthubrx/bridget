@@ -248,3 +248,74 @@ button.sourcePath:hover{box-shadow:inset 0 0 0 1px var(--accent)}
 .tileStrip .tileTab:has(.tileDropTab)>.tileDropTab{width:30px}
 .tileStrip .hasEdit::before{background:currentColor}
 .codeSnapshot{padding:12px;border:1px solid var(--border);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:46dvh;min-height:6em;font-size:13px;line-height:1.55}
+
+/* La page occupe l'espace restant. Les diagnostics gardent un accès au fil. */
+.browserHome{overflow:auto;overscroll-behavior:contain;padding:22px clamp(14px,4cqw,30px) 28px}
+.browserTitle,.browserBar,.browserSub,.browserModes,.appEntry,.appSuggestion,.issueEntry,.siteRow,.screenInput,.browserList h4,.appIssues summary{
+  display:flex;align-items:center;gap:8px;min-width:0}
+.browserTitle,.appSuggestion,.appEntry,.issueEntry{justify-content:space-between}
+.browserHome h3,.browserHome h4{margin:0;line-height:1.45;font-weight:625}
+.browserHome h3{font-size:17px}
+.browserModes{width:fit-content;padding:3px;gap:2px;background:var(--surface-2,var(--bg));border-radius:10px;border:1px solid var(--border);margin:12px 0}
+.browserModes .bt,.browserSub .bt,.browserBar .bt{min-height:30px}
+.browserModes [aria-pressed=true]{color:var(--accent);background:var(--tint)}
+.browserNotice,.appSuggestion{padding:9px 14px;color:var(--text);background:var(--tint);font-size:13px;overflow-wrap:anywhere;line-height:1.45}
+.browserNotice{max-height:28%;overflow:auto}
+.browserHome :is(.browserNotice,.appSuggestion){border-radius:9px}
+.browserNotice:empty,.appSuggestion:empty,.appIssues:empty,.cropError:empty,.screenInput[hidden]{display:none}
+.browserList section,.siteForm{padding:16px 0;border-bottom:1px solid var(--border)}
+.browserList h4{font-size:14px}
+.browserList p,.cropHelp,.cropSize{color:var(--muted);font-size:13px;margin:6px 0 0}
+.appEntry,.issueEntry{width:100%;height:36px;margin-top:8px;padding:4px 10px;border:1px solid var(--border);border-radius:9px;color:var(--text);background:transparent;font:inherit;text-align:left;cursor:pointer}
+.appEntry:hover,.issueEntry:hover,.appEntry:focus-visible{background:var(--tint);border-color:var(--accent)}
+.appEntry span,.issueEntry span,.appSuggestion span{flex:1;min-width:0;overflow-wrap:anywhere}
+.appEntry span,.issueEntry span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.appEntry code{font-size:13px;color:var(--muted);background:none;white-space:nowrap}
+.appEntry svg,.issueEntry svg{flex:none}
+.siteForm{padding-top:22px;border-bottom:0}
+.siteRow{flex-wrap:wrap;margin-top:12px}
+.siteRow input,.screenInput input{min-width:0;flex:1 1 124px}
+.siteRow select{max-width:100%;width:auto}
+.siteRow :is(input,select),.screenInput input{min-height:36px;font:inherit;padding:6px 10px;color:var(--text);border:1px solid var(--border);border-radius:8px;background:var(--canvas,var(--bg))}
+.browserBar,.browserSub,.screenInput{padding:6px 10px;flex:none;border-bottom:1px solid var(--border);gap:4px}
+.browserBar .openSite,.browserSub>span,.browserSub .bt span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.browserBar .openSite{flex:1;padding-left:4px;font-size:13px}
+.browserSub{background:var(--surface-2,var(--bg));font-size:12px;gap:9px;min-height:36px}
+.browserMode{margin-right:auto;border-left:1px solid var(--border);padding-left:9px;color:var(--muted)}
+.browserSub [data-browse=hand]{max-width:56%;min-width:0;font-size:13px;color:var(--accent);background:var(--tint)}
+.browserSub [data-browse=hand]:disabled{color:var(--muted);opacity:1;background:none}
+.browserViewport{min-width:0;min-height:60px;flex:1;overflow:hidden}
+.browserViewport iframe{display:block;width:100%;height:100%;border:0;background:white}
+.remotePage{display:flex;align-items:center;justify-content:center;overflow:auto;background:var(--surface-2,var(--bg))}
+.browserScreen{display:block;border:0;width:min(100%,calc(100cqh * var(--proportion,1.6)));min-width:0;max-width:100%;height:auto;cursor:default;outline-offset:-2px;user-select:none;touch-action:manipulation}
+.remotePage{container-type:size}
+.browserScreen.viewOnly{cursor:default;pointer-events:none}
+.screenInput{border-top:1px solid var(--border);border-bottom:0}
+.appIssues{max-height:36%;overflow:auto;overscroll-behavior:contain;border-top:1px solid var(--border);font-size:13px}
+.appIssues summary{position:sticky;top:0;padding:10px 14px;cursor:pointer;background:var(--surface-2,var(--bg));font-weight:600;list-style:none}
+.appIssues summary::after{content:'›';font-size:16px;margin-left:auto}
+.appIssues details[open] summary::after{transform:rotate(90deg)}
+.appIssues details>div{padding:0 12px 12px}
+.appIssues .issueEntry{padding:4px 10px;line-height:1.45;background:var(--canvas,var(--bg))}
+.appIssues .issueEntry:hover{background:var(--tint)}
+dialog.browserCrop{width:min(94vw,900px)}
+.cropWindow{display:grid;place-items:center;background:var(--surface-2,var(--bg));border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.cropWindow canvas{max-width:100%;max-height:52dvh;cursor:crosshair;touch-action:none}
+.cropError{color:var(--text);font-size:13px}
+.browserCrop .formEnd{flex-wrap:wrap}
+.browserCrop [data-attach]{white-space:normal;height:auto;min-height:36px;overflow-wrap:anywhere}
+@container document (max-width:440px){
+  .browserBar,.browserSub{padding:5px 7px;gap:3px}
+  .browserSub{flex-wrap:wrap;column-gap:6px}
+  .browserSub [data-browse=hand]{max-width:100%;margin-left:auto}
+  .browserSub .browserMode{padding-left:6px}
+  .siteRow input{flex-basis:100%}
+  .browserHome{padding:14px}
+}
+@container document (max-width:285px){
+  .browserBar .openSite,.browserSub .browserMode{display:none}
+  .browserBar{flex-wrap:wrap}
+  .browserModes .bt svg{display:none}
+  .browserModes,.screenInput{flex-wrap:wrap}
+  .appEntry{padding:4px 5px}
+}

@@ -1,4 +1,8 @@
-//! Façade MCP stdio. Le protocole daemon reste le seul transport métier.
+//! Façade MCP stdio. Le service authentifie les demandes métier.
+//! Le pilote du Bureau utilise ensuite un canal local sans exposition réseau.
+
+#[path = "mcp_browser.rs"]
+mod browser;
 
 use crate::artifact_types::{ARTIFACT_CONTRACT_VERSION, ArtifactPublicationV1, ArtifactReceiptV1};
 #[cfg(test)]
@@ -1169,6 +1173,12 @@ fn execute_tool_at_with_identity_once(
     if name == "bridget_tool_schema" {
         return execute_tool_schema(arguments);
     }
+    if name == "bridget_navigateur" && identity.delegated_origin.is_some() {
+        return Err(ToolError::Technical {
+            code: "delegated_tool_forbidden",
+            message: "Seul le titulaire de la page peut la piloter. Aucun geste envoyé. Demandez au titulaire de reprendre le contrôle. Vos autres tâches peuvent continuer.".into(),
+        });
+    }
     // Contrat156 : une preuve enfant est refusée avant toute connexion.
     // execute_queue conserve aussi sa garde pour les appels CLI/directs.
     if matches!(name, "bridget_queue" | "bridget_ask_user") && identity.delegated_origin.is_some() {
@@ -1641,6 +1651,7 @@ fn execute_tool_at_with_identity_once(
         "bridget_domain" => execute_domain(principal, instance_id, arguments, socket),
         "bridget_runtime" => execute_runtime(principal, instance_id, arguments, socket),
         "bridget_status" => execute_status(arguments, socket),
+        "bridget_navigateur" => browser::execute(principal, arguments, socket),
         "bridget_usage" => execute_usage(arguments),
         "bridget_control_status" => {
             execute_control_status(principal, instance_id, arguments, socket)
@@ -3737,6 +3748,7 @@ const COMPACT_MCP_TOOLS: &[&str] = &[
     "bridget_who",
     "bridget_status",
     "bridget_usage",
+    "bridget_navigateur",
     "bridget_read_commit_file",
     "bridget_read_artifact",
     "bridget_ledger",
@@ -3849,23 +3861,26 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
                 .to_owned()
         }
         "bridget_cancel" => {
-            "Annuler une admission avant création de tâche (kind=admission, id=request_id)."
+            "Avant création, annuler (kind=admission, id=request_id)."
                 .to_owned()
         }
+        "bridget_navigateur" => {
+            "Page confiée. read donne next pour serial. Aucune saisie privée.".to_owned()
+        }
         "bridget_usage" => {
-            "Lire les quotas restants par abonnement (0 jeton LLM consommé).".to_owned()
+            "Quotas par abonnement, 0 jeton.".to_owned()
         }
         "bridget_tool_schema" => {
-            "Schéma complet et documentation d'outils Bridget (names ou query, 0 jeton).".to_owned()
+            "Schémas (names ou query), 0 jeton.".to_owned()
         }
         "bridget_capabilities" => {
-            "Catalogue natif (compact par défaut ; machine_id, engine).".to_owned()
+            "Catalogue (machine_id, engine).".to_owned()
         }
         "bridget_journal" => {
-            "Journal actif ou conservé après arrêt (agent ou task_id). tail ou from_seq=next_seq, jamais ensemble. query filtre l’extrait. to envoie une copie.".to_owned()
+            "Journal agent ou task_id. tail ou from_seq=next_seq, jamais ensemble. Filtre query, copie to.".to_owned()
         }
         "bridget_ledger" => {
-            "Relire ses échanges (recent, search+query, read+id+target).".to_owned()
+            "Échanges (recent, search+query, read+id+target).".to_owned()
         }
         "bridget_wake" => {
             "Réveil schedule|list|update|cancel ; watch à 0 jeton.".to_owned()
@@ -3874,11 +3889,11 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
             "Fil (read|ack|catch_up|post|history|list|show|create|close).".to_owned()
         }
         "bridget_task_wait" => {
-            "Attendre la fin d'une ou plusieurs tâches natives (task_ids), sans polling ni annulation sur timeout."
+            "Attendre task_ids sans boucle. Le délai n’annule rien."
                 .to_owned()
         }
         "bridget_task_ack" => {
-            "Acquitter le résultat ou l'échec de tâches natives (task_ids) et annuler leurs avis en attente ; note facultative quality (bon|moyen|mauvais) et quality_reason."
+            "Acquitter task_ids et lever leurs avis. Facultatif, quality (bon|moyen|mauvais), quality_reason."
                 .to_owned()
         }
         "bridget_auto_delegate" => "Flotte (tier A|B|C).".to_owned(),
@@ -4808,6 +4823,7 @@ pub(crate) fn tools() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        browser::schema(),
         json!({
             "name": "bridget_usage",
             "description": "Lire les quotas restants par abonnement (0 jeton LLM consommé : sonde gratuite Codex + observations passives Claude ; signale honnêtement les fournisseurs non exposés). Option format='html' pour jauges HTML prêtes à afficher.",
