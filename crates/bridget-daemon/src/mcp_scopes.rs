@@ -248,7 +248,7 @@ pub(crate) const TOOL_SCOPES: &[ToolScope] = &[
         tool: "bridget_thread",
         base: Scope::WritesThreads,
         read_actions: &["list", "show", "history"],
-        own_state_actions: &["read", "ack"],
+        own_state_actions: &["read", "ack", "catch_up"],
     },
     ToolScope {
         tool: "bridget_wake",

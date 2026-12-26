@@ -95,12 +95,14 @@ fn spec147_members_v1_v2_migration_preserves_pages_receipts_operations_and_index
                 match &page {
                     ReadOutcome::Page {
                         page,
+                        current_last_seq,
                         receipt,
                         expires_at,
                         requested_limit,
                         ..
                     } => ReadOutcome::Page {
                         page: page.clone(),
+                        current_last_seq: *current_last_seq,
                         receipt: receipt.clone(),
                         expires_at: *expires_at,
                         requested_limit: *requested_limit,

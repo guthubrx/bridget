@@ -3317,6 +3317,7 @@ pub(super) fn on_thread_request(
         request.request,
         bridget_transport::protocol::ThreadAction::Post { .. }
             | bridget_transport::protocol::ThreadAction::Ack { .. }
+            | bridget_transport::protocol::ThreadAction::CatchUp { .. }
             | bridget_transport::protocol::ThreadAction::Close { .. }
     );
     let (result, controls) = {
