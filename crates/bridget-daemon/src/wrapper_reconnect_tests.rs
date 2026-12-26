@@ -4017,3 +4017,67 @@ fn revision339_rejet_sur_socket_rompue_reemis_avant_sortie() {
         }
     ));
 }
+
+#[test]
+fn persistent_backoff_preserves_deliveries_in_order_and_partial_frame() {
+    let (mut socket, peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut reader = BufReader::new(peer);
+    let frame = |body: &str| {
+        let message = bridget_core::BridgetMessage::new("source", "recipient", body);
+        encode(&DaemonToWrapper::Deliver {
+            message,
+            mid_turn_ok: None,
+        })
+        .unwrap()
+            + "\n"
+    };
+    let first = frame("avant");
+    let second = frame("après");
+    let cut = second.find('è').unwrap() + 1;
+    socket.write_all(first.as_bytes()).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), first.as_bytes());
+    socket.write_all(&second.as_bytes()[..cut]).unwrap();
+    assert!(!wait_disconnect_during_backoff(&reader, 1));
+    socket.write_all(&second.as_bytes()[cut..]).unwrap();
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut received = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut received).unwrap();
+    assert_eq!(received.len(), first.len() + second.len());
+    assert_eq!(received, (first + &second).as_bytes());
+}
+
+#[test]
+fn persistent_backoff_detects_disconnect_across_reader_and_socket() {
+    let (mut socket, peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut reader = BufReader::new(peer);
+    let ack = encode(&DaemonToWrapper::Ack {
+        id: "ack1".into(),
+        project_warnings: vec![],
+    })
+    .unwrap();
+    let stop = encode(&DaemonToWrapper::Disconnect).unwrap();
+    write!(socket, "{ack}\n{}", &stop[..4]).unwrap();
+    assert_eq!(reader.fill_buf().unwrap().len(), ack.len() + 5);
+    writeln!(socket, "{}", &stop[4..]).unwrap();
+    assert!(wait_disconnect_during_backoff(&reader, 1));
+}
+
+#[test]
+fn persistent_backoff_requires_a_complete_disconnect_frame() {
+    let (mut socket, peer) = UnixStream::pair().unwrap();
+    let reader = BufReader::new(peer);
+    let stop = encode(&DaemonToWrapper::Disconnect).unwrap();
+    let message = encode(&DaemonToWrapper::Nack {
+        id: "nack1".into(),
+        reason: stop.clone(),
+    })
+    .unwrap();
+    write!(socket, "{message}\n{stop}").unwrap();
+    assert!(!wait_disconnect_during_backoff(&reader, 0));
+    writeln!(socket).unwrap();
+    assert!(wait_disconnect_during_backoff(&reader, 0));
+}
