@@ -426,15 +426,20 @@ fn refusal_result(refusal: ThreadRefusal) -> Value {
             "Reçu inconnu pour ce fil et cette identité.",
             false,
         ),
-        ThreadRefusal::ReceiptObsolete => error(
-            "receipt_obsolete",
-            concat!(
-                "Relisez ce fil avec read, puis recopiez exactement le champ receipt dans ack. ",
-                "Le reçu fourni diffère du reçu courant et votre repère n’a pas avancé. ",
-                "Si le reçu exact est encore refusé, signalez le problème avec le fil et l’heure des appels.",
-            ),
-            false,
-        ),
+        ThreadRefusal::ReceiptObsolete { previous_tail } => {
+            let mismatch = if previous_tail {
+                "Les trois premiers groupes correspondent à la page en cours. Les deux derniers groupes correspondent au dernier reçu confirmé."
+            } else {
+                "Le reçu fourni diffère du reçu courant."
+            };
+            error(
+                "receipt_obsolete",
+                format!(
+                    "{mismatch} Votre repère n’a pas avancé. Relisez cette page avec read, puis recopiez exactement les cinq groupes du champ receipt de cette seule lecture dans ack. Vérifiez ensuite acked_seq. Si le reçu exact est encore refusé, signalez le fil et l’heure des appels."
+                ),
+                false,
+            )
+        }
         ThreadRefusal::CursorConflict => error(
             "cursor_conflict",
             "Le reçu ne part pas du repère confirmé courant.",

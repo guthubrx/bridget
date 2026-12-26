@@ -424,6 +424,78 @@ fn spec147_uuid_close_replays_across_case_without_second_commit() {
 }
 
 #[test]
+fn receipt_mixed_with_previous_tail_preserves_pending_page_and_post() {
+    let f = UuidFixture::new();
+    let post = |ack_receipt| ThreadAction::Post {
+        thread_id: UUID_T.into(),
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        body: "Une entrée".into(),
+        notify: ThreadNotify::Targets(vec![]),
+        reply_to_seq: None,
+        ack_receipt,
+        kind: None,
+        supersedes_seq: None,
+    };
+    let read = || {
+        f.run(
+            UUID_B,
+            ThreadAction::Read {
+                thread_id: UUID_T.into(),
+                limit: Some(1),
+            },
+        )
+        .0
+    };
+    let ack = |receipt: &str| {
+        f.run(
+            UUID_B,
+            ThreadAction::Ack {
+                thread_id: UUID_T.into(),
+                receipt: receipt.into(),
+            },
+        )
+        .0
+    };
+
+    assert_eq!(f.run(UUID_A, post(None)).0["status"], "posted");
+    assert_eq!(f.run(UUID_A, post(None)).0["status"], "posted");
+    let first = read();
+    let previous = first["receipt"].as_str().unwrap();
+    assert_eq!(ack(previous)["acked_seq"], 1);
+    let second = read();
+    let current = second["receipt"].as_str().unwrap();
+    let mixed = format!("{}{}", &current[..19], &previous[19..]);
+    for refusal in [ack(&mixed), f.run(UUID_B, post(Some(mixed.clone()))).0] {
+        assert_eq!(refusal["code"], "receipt_obsolete");
+        assert!(
+            refusal["detail"]
+                .as_str()
+                .unwrap()
+                .contains("deux derniers groupes")
+        );
+        for value in [previous, current, &mixed] {
+            assert!(!refusal.to_string().contains(value));
+        }
+    }
+    let view = f.store.thread_show(UUID_B, UUID_T).unwrap().unwrap();
+    assert_eq!(view.own.acked_seq, 1);
+    assert_eq!(view.thread.last_seq, 2);
+    assert_eq!(ack(previous)["status"], "already_acknowledged");
+    let other = ack(UUID_OP);
+    assert_eq!(other["code"], "receipt_obsolete");
+    assert!(
+        !other["detail"]
+            .as_str()
+            .unwrap()
+            .contains("deux derniers groupes")
+    );
+    let replayed = read();
+    assert_eq!(replayed["receipt"], current);
+    assert_eq!(replayed["notices"], json!(["pending_receipt_replayed"]));
+    assert_eq!(ack(current)["acked_seq"], 2);
+}
+
+#[test]
 fn spec147_uuid_ack_receipt_is_case_insensitive_but_invalid_stays_typed() {
     let f = UuidFixture::new();
     assert_eq!(f.post(false, vec![]).0["status"], "posted");
