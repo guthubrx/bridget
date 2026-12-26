@@ -134,7 +134,9 @@ fn probe(program: &str, engine: &str, deadline: Instant) -> (String, Option<Stri
     let nonblocking =
         // SAFETY: fcntl avec une commande à argument entier ne déréférence aucun pointeur.
         flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0;
-    let stop = deadline.min(Instant::now() + Duration::from_secs(2));
+    // Le lanceur Cursor peut dépasser 2 s à froid. Garder la limite commune.
+    let limit = Duration::from_secs(if engine == "cursor" { 4 } else { 2 });
+    let stop = deadline.min(Instant::now() + limit);
     let mut raw = Vec::new();
     let mut buffer = [0; 512];
     let mut eof = false;
@@ -368,6 +370,7 @@ fn report_with(
         };
         let recovery=match state.as_str() {
             "compatible"|"not_installed"=>"Ce contrôle ne garantit ni authentification ni accès aux modèles. Aucune installation ou mission n’a été lancée.".into(),
+            "probe_timeout"=>format!("Sur {host}, la version de {program} n’a pas été confirmée à temps. Vérifier la durée de --version puis relire bridget clients check. Si le délai se répète, signaler le poste et la durée. L’activation attend, les missions en cours continuent. Ne pas changer de compte ni installer de programme."),
             "probe_stop_unconfirmed"=>format!("Faire inspecter sur {host} l’identifiant initial PID/groupe {} de la sonde du programme {program}, sans supposer que ce PID désigne encore le même processus. Ne pas répéter automatiquement le contrôle, ne pas redémarrer de service et ne pas toucher aux missions métier. Après résolution et décision explicite, demander une nouvelle vérification par bridget updates check.",probe_pid.unwrap_or(0)),
             "outdated"=>format!("Souhaitez-vous autoriser la mise à jour officielle de {engine} sur {host} ? Demander cet accord avant toute modification du programme {program}. Conserver comptes, modèles et gestionnaire d’installation. Après accord, mettre à jour par le mécanisme officiel existant, exécuter bridget clients check, puis qualifier un lancement réel autorisé. Sans accord, conserver Bridget actif et ses missions ; ne pas basculer le candidat."),
             _=>format!("Faire vérifier le programme {program} et sa version sur {host}, puis exécuter bridget clients check. Ne pas installer, changer de compte ou modifier les droits pour masquer une cause inconnue. La bascule reste suspendue ; les missions actuelles continuent."),

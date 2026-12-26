@@ -122,6 +122,26 @@ class Updates179Tests(unittest.TestCase):
         updater.save(candidate=c, checked_at=int(update.time.time()))
         return updater, old, new
 
+    def test_mac_legacy_config_excludes_t3_from_checks_and_restarts(self):
+        worker = "com.bridget.worker.monordinateur"
+        with tempfile.TemporaryDirectory() as temp:
+            fixture, _, _ = self.fixture(Path(temp))
+            path = fixture.root / "update-host.json"
+            with patch.object(update.platform, "system", return_value="Darwin"):
+                for alias in ("t3", "com.bridget.t3"):
+                    config = {"host": "monordinateur", "services": [alias, worker]}
+                    update.atomic_json(path, config)
+                    updater = update.Updater(fixture.home, fixture.root)
+                    self.assertEqual(updater.services, [worker])
+                    self.assertEqual(update.private_json(path), config)
+                    with self.assertRaisesRegex(update.Refused, "update_service_invalid"):
+                        update.service_command("darwin", "restart", alias)
+                    with self.assertRaisesRegex(update.Refused, "update_service_invalid"):
+                        update.setup(fixture.home, fixture.root, "monordinateur", [alias, worker])
+                    update.atomic_json(path, dict(config, services=[alias]))
+                    with self.assertRaisesRegex(update.Refused, "update_service_invalid"):
+                        update.Updater(fixture.home, fixture.root)
+
     def test_background_sync_single_flight_and_error_visibility(self):
         with tempfile.TemporaryDirectory() as temp:
             updater, _, _ = self.fixture(Path(temp))

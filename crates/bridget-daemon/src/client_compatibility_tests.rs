@@ -81,6 +81,10 @@ fn spec209_numeric_versions_and_unknown_are_never_guessed() {
         let report = report_with(&registry(), "here", "here", |_, _| (state.into(), None)).unwrap();
         assert_eq!(report["verdict"], "client_check_unavailable");
         assert!(valid_report(&report, "here"));
+        if state == "probe_timeout" {
+            let advice = report["clients"][0]["recovery"].as_str().unwrap();
+            assert!(advice.contains("--version") && advice.contains("bridget clients check"));
+        }
         assert!(!report.to_string().contains("private"));
     }
     let report = report_with(&registry(), "here", "here", |_, _| {
@@ -260,6 +264,27 @@ fn spec308_client_compatibility_accepts_agy_version() {
     assert_eq!(parse_version("antigravity", b"bad"), None);
     assert!(triplet("1.5.13") >= triplet(minimum("antigravity")));
     assert!(triplet("1.4.9") < triplet(minimum("antigravity")));
+}
+
+#[test]
+fn cursor_slow_version_respects_the_shared_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("cursor-version-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("cursor-agent");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = --version ] || exit 9\nsleep 2.45\nprintf '2026.12.23-045d656\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let check = |budget| probe(path.to_str().unwrap(), "cursor", Instant::now() + budget);
+    let limited = check(Duration::from_millis(300));
+    let normal = check(Duration::from_secs(10));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(limited, ("probe_timeout".into(), None));
+    assert_eq!(normal, ("compatible".into(), Some("2026.12.23".into())));
 }
 
 #[test]
