@@ -1235,6 +1235,8 @@ def discrete_cargo_command(cargo_bin, cargo_args, env):
     run_env = dict(env)
     cpu_count = os.cpu_count() or 4
     jobs = max(1, min(2, cpu_count // 4))
+    if env.get("CARGO_BUILD_JOBS") == "1":
+        jobs = 1
     run_env["CARGO_BUILD_JOBS"] = str(jobs)
     prefix = []
     if sys.platform == "darwin":
@@ -1633,6 +1635,59 @@ print(json.dumps({
 """
 
 
+def local_build_host():
+    # Même identifiant que deploy-fleet, y compris si le nom réseau du Mac diffère.
+    try:
+        config = Path.home() / ".cache/bridget-core/update-host.json"
+        host = json.loads(config.read_text(encoding="utf-8")).get("host")
+        if isinstance(host, str) and host.strip():
+            return host.strip()
+    except (OSError, ValueError, AttributeError):
+        pass
+    return platform.node().split(".", 1)[0].lower()
+
+
+def local_build_role(host):
+    ok, state = call_bridget_heavy_work("status")
+    machines = state.get("machines", []) if ok and isinstance(state, dict) and state.get("configured") else []
+    role = next((m.get("role") for m in machines if m.get("machine_id") == host), None)
+    if role in ("excluded", "exclue"):
+        raise OSError(f"Poste {host} exclu des compilations. Choisissez un autre poste disponible.")
+    if host == "macbook-m1" and role not in ("ouverte", "open", "protégée", "protected"):
+        raise OSError("Disponibilité du M1 inconnue. Vérifiez bridget heavy-work status avant de relancer.")
+    return role
+
+
+def shared_mac_command(cmd, env):
+    """Limiter le parallélisme de Cargo sans modifier les arguments des tests."""
+    def bound(value, limit):
+        if value == "default":
+            return str(limit)
+        try:
+            count = int(value)
+        except ValueError:
+            return value  # Cargo signale lui-même les options invalides.
+        if count < 0:
+            count = max(1, (os.cpu_count() or 1) + count)
+        return str(min(count, limit))
+
+    limit = bound(env.get("CARGO_BUILD_JOBS", "4"), 4)
+    if not limit.isdigit() or int(limit) < 1:
+        raise OSError("CARGO_BUILD_JOBS invalide sur le Mac partagé.")
+    env["CARGO_BUILD_JOBS"] = limit
+    args = list(cmd)
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg in ("-j", "--jobs"):
+            if index + 1 < len(args):
+                args[index + 1] = bound(args[index + 1], int(limit))
+        elif arg.startswith(("-j", "--jobs=")):
+            prefix = next(p for p in ("--jobs=", "-j=", "-j") if arg.startswith(p))
+            args[index] = prefix + bound(arg[len(prefix):], int(limit))
+    return ["/usr/bin/nice", "-n", "19", *args]
+
+
 def check_calculation_stop():
     stop = Path.home() / "dot-calcul.stop"
     try:
@@ -1682,7 +1737,10 @@ import time
 from pathlib import Path
 
 RESULT_PREFIX = "BRIDGET_HEAVY_WORK_RESULT:"
-""" + inspect.getsource(check_calculation_stop) + inspect.getsource(calculation_slot) + r"""
+""" + "\n".join(inspect.getsource(fn) for fn in (
+    find_bridget_bin, call_bridget_heavy_work, local_build_host, local_build_role,
+    shared_mac_command, check_calculation_stop, calculation_slot,
+)) + r"""
 
 
 def sha256_file(path):
@@ -1836,6 +1894,10 @@ def main():
                     cmd = ["/usr/bin/caffeinate", "-i", *cmd]
                 run_cwd = str(src_dir)
 
+            if target == "macos-arm64":
+                if cfg.get("machine_id") == "macbook-m1" or local_build_host() == "macbook-m1":
+                    local_build_role("macbook-m1")
+                cmd = shared_mac_command(cmd, env)
             check_calculation_stop()
             t_compile = time.monotonic()
             with proc_lock:
@@ -2063,6 +2125,7 @@ def execute_remote_build(
             remote_cfg = f"{remote_work_dir}/config.json"
 
             cfg_payload = json.dumps({
+                "machine_id": machine_id,
                 "work_dir": remote_work_dir,
                 "archive_path": remote_archive,
                 "cache_dir": preflight["cache_dir"],
@@ -2227,6 +2290,11 @@ def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None):
 
 def _run_reserved_cargo(repo, cargo_args, discrete, lease_id):
     """Exécute Cargo localement avec entretien avant/après, mode discret éventuel et bail éventuel."""
+    local_host = local_build_host()
+    shared_mac = sys.platform == "darwin" and local_host == "macbook-m1"
+    if discrete is None or shared_mac:
+        role = local_build_role(local_host)
+        discrete = bool(discrete) or role not in ("ouverte", "open")
     try:
         build_root = configure_build_target(repo, cargo_args)
         root_identity = (build_root.stat().st_dev, build_root.stat().st_ino) if build_root else None
@@ -2259,9 +2327,11 @@ def _run_reserved_cargo(repo, cargo_args, discrete, lease_id):
         if discrete:
             cmd, run_env = discrete_cargo_command(cargo_bin, cargo_args, os.environ)
             log(f"Compilation locale en mode discret (CARGO_BUILD_JOBS={run_env['CARGO_BUILD_JOBS']})")
-            result = subprocess.run(cmd, cwd=repo, env=run_env, check=False)
         else:
-            result = subprocess.run([cargo_bin, *cargo_args], cwd=repo, check=False)
+            cmd, run_env = [cargo_bin, *cargo_args], dict(os.environ)
+        if shared_mac:
+            cmd = shared_mac_command(cmd, run_env)
+        result = subprocess.run(cmd, cwd=repo, env=run_env, check=False)
     finally:
         stop_renew.set()
         if renew_thread is not None:
@@ -2339,23 +2409,8 @@ def run_cargo_action(repo, raw_arguments, parser):
         if not ok_compat:
             log(f"Refus de compilation locale : {compat_err}")
             return 2
-        discrete = True
-        ok_status, status_payload = call_bridget_heavy_work("status")
-        if ok_status and isinstance(status_payload, dict) and status_payload.get("configured"):
-            local_host = platform.node().split(".", 1)[0]
-            for machine in status_payload.get("machines", []):
-                if machine.get("machine_id") == local_host:
-                    role = machine.get("role")
-                    if role == "excluded":
-                        log(
-                            f"Refus : la machine locale « {local_host} » a le rôle « exclue » dans la politique maître. "
-                            "Tout travail lourd local est interdit ; relancez sans --local ou avec --host <machine>."
-                        )
-                        return 2
-                    if role == "open":
-                        discrete = False
-                    break
-        return run_local_cargo(repo, cargo_args, discrete=discrete)
+        # Résoudre la politique dans le créneau local avant tout entretien.
+        return run_local_cargo(repo, cargo_args, discrete=None)
 
     # Cas 2 : décision via le daemon maître (ou repli sûr / --host sans daemon)
     owner_sha = canonical_owner_id(repo) or hashlib.sha256(owner_id(repo).encode()).hexdigest()
