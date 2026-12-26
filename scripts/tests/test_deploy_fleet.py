@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests unitaires pour scripts/deploy-fleet.py (sans SSH ni modification d'hôte)."""
+import fcntl
 import importlib.util
 import os
 import subprocess
@@ -53,6 +54,7 @@ class DeployFleetTests(unittest.TestCase):
         for start, kick, expected in (
             ("02-03:00:00", "echo 00:01 > \"$HOME/age\"", "reloaded"),
             ("02-03:00:00", "true", "stale"),
+            ("02-03:00:00", 'touch "$HOME/forbidden"', "reserved"),
             ("00:00", "echo appel-interdit > \"$HOME/age\"", "current"),
         ):
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
@@ -60,6 +62,8 @@ class DeployFleetTests(unittest.TestCase):
                 (home / ".local/bin").mkdir(parents=True)
                 (home / ".local/bin/bridget").write_text("programme")
                 (home / "age").write_text(start)
+                if expected == "reserved":
+                    (home / "dot-calcul.stop").touch()
                 fake = home / "outils"
                 fake.mkdir()
                 # Le numéro de processus change avec l'âge, comme après une vraie relance.
@@ -80,6 +84,10 @@ class DeployFleetTests(unittest.TestCase):
                     ["bash", "-c", script], capture_output=True, text=True, timeout=30,
                     env={"HOME": tmp, "PATH": f"{fake}:{os.environ['PATH']}"},
                 )
+                if expected == "reserved":
+                    self.assertFalse((home / "forbidden").exists())
+                    self.assertEqual(deploy_fleet.reload_stale_relays(runner)[0]["state"], expected)
+                    continue
                 self.assertEqual(
                     deploy_fleet.reload_stale_relays(runner),
                     [{"machine_id": "m", "state": expected, "relay": "com.bridget.federation.a"}],
@@ -204,6 +212,85 @@ class DeployFleetTests(unittest.TestCase):
                 preserve_existing_rollback=False,
                 is_master=False,
             )
+
+    def test_timed_reservations_before_copy_and_release_without_deleting_markers(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp):
+            home = Path(tmp)
+            root = home / ".cache/bridget-core"
+            root.mkdir(parents=True)
+            marker = home / ".local/share/bridget-ops/mainteneur/berges-reservee"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("4102444800|date|essai")
+            master = mock.Mock()
+
+            def run(script, timeout):
+                return subprocess.run(["sh"], input=script, text=True, capture_output=True, timeout=timeout)
+
+            master.run.side_effect = run
+            runner = mock.Mock(machine_id="berges")
+            runner.run.side_effect = run
+            with self.assertRaisesRegex(RuntimeError, "activation_reserved"):
+                deploy_fleet.check_reservations(runner, master)
+            runner.run.assert_not_called()
+            marker.write_text("1|date|terminé")
+            deploy_fleet.check_reservations(runner, master)
+            self.assertTrue(marker.exists())
+            self.assertFalse((home / "dss-tour.verrou").exists())
+            runner.machine_id = "macbook-m1"
+            guard = root / "m1-20261226-1333.guard"
+            guard.touch()
+            with self.assertRaisesRegex(RuntimeError, "activation_reserved"):
+                deploy_fleet.check_reservations(runner, master)
+            self.assertTrue(guard.exists())
+            guard.unlink()
+            deploy_fleet.check_reservations(runner, master)
+
+    def test_reservation_before_stop_and_during_preparation(self):
+        for case in ("panel", "broken", "busy", "invalid", "late"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                old = home / "old"
+                old.touch()
+                link = home / ".local/bin/bridget"
+                link.parent.mkdir(parents=True)
+                link.symlink_to(old)
+                panel = home / "dot-calcul.stop"
+                lock = home / "dss-tour.verrou"
+                manager = home / "systemctl"
+                manager.write_text('#!/bin/sh\necho "$@" >> "$HOME/calls"\n[ "$2" != restart ] || exit 1\n' +
+                                   ('if [ "$2" = stop ]; then touch "$HOME/dot-calcul.stop"; fi\n'
+                                    if case == "late" else ""))
+                manager.chmod(0o700)
+                if case == "panel":
+                    panel.touch()
+                if case == "broken":
+                    panel.symlink_to(home / "absent")
+                if case == "invalid":
+                    lock.symlink_to(old)
+                with (home / "owned").open("w") as owned:
+                    if case == "busy":
+                        os.link(owned.name, lock)
+                        fcntl.flock(owned, fcntl.LOCK_EX)
+                    script = deploy_fleet.build_activation_script(
+                        os_name="Linux", remote_bin=str(home / "new"), previous_bin=str(old),
+                        machine_id="berges", services=["bridget-worker-berges.service"], rollback_target=None,
+                        preserve_existing_rollback=False, is_master=False,
+                    )
+                    result = subprocess.run(
+                        ["sh"], input=script, text=True, capture_output=True, timeout=6,
+                        env=dict(os.environ, HOME=str(home), PATH=str(home) + ":" + os.environ["PATH"]))
+                self.assertIn("activation_reserved", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(link.resolve(), old)
+                self.assertFalse((home / ".cache/bridget-core/update-host-state.json").exists())
+                if case == "late":
+                    calls = (home / "calls").read_text()
+                    self.assertIn("start bridget-updates", calls)
+                    self.assertNotIn("restart", calls)
+                else:
+                    self.assertFalse((home / "calls").exists())
+                if case in ("panel", "broken", "late"):
+                    self.assertTrue(os.path.lexists(panel))
 
     def test_master_refusal_preserves_link_and_restores_watcher(self):
         with tempfile.TemporaryDirectory() as tmp:

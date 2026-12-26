@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
+import runpy
 import json
 import os
 from pathlib import Path
@@ -27,10 +29,12 @@ import re
 import secrets
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from typing import Any
 
 
@@ -432,6 +436,66 @@ def select_binary_for_host(
     return None
 
 
+# Le programme de mise à jour est autonome et embarqué dans le binaire.
+# Emporter la même garde dans les scripts envoyés aux postes sans dépôt.
+_update = runpy.run_path(str(Path(__file__).with_name("update.py")))
+RESERVATION_SCRIPT = """
+import atexit, contextlib, fcntl, os, platform, stat, sys
+from pathlib import Path
+class ActivationReserved(Exception):
+    pass
+
+""" + inspect.getsource(_update["activation_slot"]) + """
+slot = contextlib.ExitStack()
+atexit.register(slot.close)
+
+def guard(host, check=None, probe=False):
+    try:
+        if check is None:
+            return activation_slot(slot, Path.home(), host, probe)
+        check()
+    except ActivationReserved as exc:
+        print(f"activation_reserved: {exc}. Attendez la libération de ce poste puis reprenez "
+              "la même livraison. Ne retirez aucun marqueur. Les autres travaux peuvent continuer.",
+              file=sys.stderr)
+        sys.exit(26)
+"""
+
+
+def check_reservations(runner: HostRunner, master: HostRunner) -> None:
+    """Contrôle préalable sans création de fichier, y compris en simulation."""
+    if runner.machine_id == "berges":
+        marker = Path.home() / ".local/share/bridget-ops/mainteneur/berges-reservee"
+        try:
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                raise ValueError
+            expiry = int(marker.read_text().split("|", 1)[0])
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            raise RuntimeError("activation_reserved: réservation de Berges invérifiable") from None
+        else:
+            if expiry > time.time():
+                raise RuntimeError("activation_reserved: attendre la fin de la réservation de Berges")
+    if runner.machine_id == "macbook-m1":
+        # Le rôle « exclue » seul concerne les compilations, pas les mises à jour.
+        result = master.run("""python3 - <<'PY'
+from pathlib import Path
+import fnmatch
+root = Path.home() / ".cache/bridget-core"
+if any(fnmatch.fnmatch(p.name, "m1-*.guard") for p in root.iterdir()):
+    raise SystemExit(26)
+PY
+""", timeout=10)
+        if result.returncode:
+            raise RuntimeError("activation_reserved: vérifier la levée de la réservation M1 sur le coordinateur")
+    script = f"python3 - <<'PY'\n{RESERVATION_SCRIPT}\nguard({runner.machine_id!r}, probe=True)\nPY"
+    result = runner.run(script, timeout=10)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Réservation impossible à vérifier sur ce poste.")
+
+
 def build_activation_script(
     *,
     os_name: str,
@@ -448,12 +512,14 @@ def build_activation_script(
     build_name: str | None = None,
     expected_bin_sha: str | None = None,
     recovery_sha: str | None = None,
+    machine_id: str = "",
 ) -> str:
     """Construit le script distant atomique d'activation sous flock, avec Gate natif et rollback auto."""
     validated_services = [validate_service_name(svc) for svc in services]
     if any(is_excluded_service(svc) for svc in validated_services):
         raise ValueError("service exclu (T3) detecte dans la liste d'activation")
     payload = {
+        "machine_id": machine_id,
         "os_name": os_name,
         "remote_bin": remote_bin,
         "previous_bin": previous_bin,
@@ -504,6 +570,9 @@ build_name = cfg.get("build_name")
 expected_bin_sha = cfg.get("expected_bin_sha")
 recovery_sha = cfg.get("recovery_sha")
 
+{RESERVATION_SCRIPT}
+host = cfg["machine_id"]
+check_slot = guard(host)
 home = Path.home()
 cache = home / ".cache" / "bridget-core"
 cache.mkdir(parents=True, exist_ok=True)
@@ -751,6 +820,7 @@ def verify_services(expected_bin):
 # Restaurer uniquement la surveillance qui était active en cas de refus.
 import atexit
 switched = False
+watcher_stop_requested = False
 if os_name == "Linux":
     watcher_running = run_cmd(["systemctl", "--user", "is-active", "bridget-updates.service"]).returncode == 0
 else:
@@ -759,7 +829,7 @@ else:
 
 @atexit.register
 def restore_watcher():
-    if switched or not watcher_running:
+    if switched or not watcher_running or not watcher_stop_requested:
         return
     if os_name == "Linux":
         cmd = ["systemctl", "--user", "start", "bridget-updates.service"]
@@ -770,6 +840,8 @@ def restore_watcher():
 
 
 # 1. Arreter l'updater local avant de prendre le verrou exclusif.
+guard(host, check_slot)
+watcher_stop_requested = True
 if os_name == "Linux":
     run_cmd(["systemctl", "--user", "stop", "bridget-updates.service"], timeout=15)
 else:
@@ -790,6 +862,7 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
                 sys.exit(24)
             time.sleep(0.1)
 
+    guard(host, check_slot)
     qualify_recovery()
     refuse_unsafe_namespace()
     # 3. Drainage borne via le Gate natif (`bridget updates prepare <token>`) si disponible.
@@ -930,6 +1003,7 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
                 print("Démarrage de mission non confirmé. Attendre la confirmation du lancement avant de reprendre sur cette machine.", file=sys.stderr)
                 sys.exit(25)
             time.sleep(1)
+        guard(host, check_slot)
         data = {{}}
         if state_path.exists():
             data = json.loads(state_path.read_text(encoding="utf-8"))
@@ -1060,6 +1134,8 @@ def deploy_one_host(
     allow_active_restart: bool = False,
     macos_app_tar: Path | None = None,
     recovery_bin: Path | None = None,
+    *,
+    coordinator: HostRunner,
 ) -> dict[str, Any]:
     build_name = validate_build_name(build_name)
     home_dir = info["home"]
@@ -1088,6 +1164,7 @@ def deploy_one_host(
     }
     if os_name == "Darwin" and macos_app_tar is not None:
         plan["macos_app_bundle"] = f"{home_dir}/{MACOS_APP_DIR_REL}/{MACOS_APP_NAME}"
+    check_reservations(runner, coordinator)
     if dry_run:
         plan["status"] = "dry_run"
         return plan
@@ -1222,7 +1299,10 @@ PY
         runner.copy_file(macos_app_tar, macos_app_tar_remote, mode=0o600)
 
     # 4. Activation atomique sous flock + Gate natif + redémarrage + vérification + rollback auto.
+    if runner.machine_id in ("berges", "macbook-m1"):
+        check_reservations(runner, coordinator)
     activate_script = build_activation_script(
+        machine_id=runner.machine_id,
         os_name=os_name,
         remote_bin=remote_bin,
         previous_bin=previous_bin,
@@ -1380,7 +1460,8 @@ def parse_ssh_map(entries: list[str]) -> dict[str, str]:
 # Un relais entre machines garde son programme en mémoire : sans relance, un
 # correctif du relais reste sans effet (berges, 24/12/2026 : trois jours de retard).
 # Relancer seulement ceux partis avant l'installation, puis relire leur âge.
-RELAY_RELOAD_SCRIPT = r"""python3 - <<'PY'
+RELAY_RELOAD_SCRIPT = """python3 - <<'PY'
+""" + RESERVATION_SCRIPT + r"""
 import os, re, subprocess, time
 from pathlib import Path
 
@@ -1409,6 +1490,7 @@ def relays():
     return {pid: (service_of(pid), start) for pid, start in rows.items()}
 
 installed = os.stat(os.path.realpath(Path.home() / ".local/bin/bridget")).st_ctime
+relay_slot = None
 for pid, (svc, start) in relays().items():
     if start >= installed:
         print(f"RELAY:current:{svc or pid}")
@@ -1418,6 +1500,9 @@ for pid, (svc, start) in relays().items():
         continue
     cmd = (["systemctl", "--user", "restart", svc] if svc.endswith(".service")
            else ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{svc}"])
+    if relay_slot is None:
+        relay_slot = guard("")
+    guard("", relay_slot)
     failure = run(*cmd)
     fresh = False
     for _ in range(10):
@@ -1437,7 +1522,9 @@ def reload_stale_relays(runner: HostRunner) -> list[dict[str, str]]:
     except (OSError, subprocess.SubprocessError) as exc:
         return [{"machine_id": runner.machine_id, "state": "unknown", "relay": type(exc).__name__}]
     found = [line.split(":", 2) for line in res.stdout.splitlines() if line.startswith("RELAY:")]
-    if res.returncode != 0:
+    if res.returncode == 26:
+        found.append(["RELAY", "reserved", res.stderr.strip()])
+    elif res.returncode != 0:
         found.append(["RELAY", "unknown", f"contrôle interrompu, code {res.returncode}"])
     return [{"machine_id": runner.machine_id, "state": state, "relay": relay} for _, state, relay in found]
 
@@ -1618,6 +1705,7 @@ def main(argv: list[str] | None = None) -> int:
                 active_restart = mid == args.master and (mid == "cartae" or args.allow_active_restart)
                 deploy_kwargs: dict[str, Any] = {
                     "runner": runner,
+                    "coordinator": HostRunner(args.master, ssh_map.get(args.master, args.master), args.master == local_machine),
                     "info": info,
                     "src_binary": src,
                     "expected_sha": expected_sha,
@@ -1682,7 +1770,11 @@ def main(argv: list[str] | None = None) -> int:
             report["smoke"] = smoke_res
             smoke_ok = bool(smoke_res.get("ok"))
 
-    report["delivery_complete"] = full_run and smoke_ok
+    for relay in report.get("relays", []):
+        if relay["state"] == "reserved":
+            report["failed"].append({"machine_id": relay["machine_id"], "phase": "relay", "error": relay["relay"]})
+            phase_ok = False
+    report["delivery_complete"] = full_run and smoke_ok and phase_ok
     run_hook = args.post_delivery or bool(args.notify_waiting) or bool(args.notify_info)
     if report["delivery_complete"] and run_hook:
         import importlib.util as _ilu
@@ -1770,6 +1862,7 @@ def main(argv: list[str] | None = None) -> int:
                 "reloaded": "relancé avec la nouvelle version",
                 "current": "déjà à jour",
                 "stale": "RESTÉ ANCIEN, à relancer",
+                "reserved": "poste réservé, relance différée",
             }.get(relay["state"], "ÉTAT INCONNU, à vérifier")
             print(f"  RELAIS {relay['machine_id']} {relay['relay']} : {label}")
         if "smoke" in report:
