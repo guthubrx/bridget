@@ -40,6 +40,15 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_client_probe_timeout_guidance_is_scoped_and_never_filters(self):
+        for action in ("bridget updates status", "bridget clients check"):
+            for opts in ({}, {"blocking": True}, {"unexpected": True}, {"recovered": True}):
+                result = evaluate("probe_timeout", action, **opts)
+                self.assertEqual(result["verdict"], "send")
+                self.assertIn("bridget clients check", result.get("guidance") or "")
+        other = evaluate("probe_timeout", "bridget_wake")
+        self.assertNotIn("bridget clients check", other.get("guidance") or "")
+
     def test_resume_proof_missing_stays_reportable(self):
         result = evaluate("resume_capability_unavailable", "bridget_auto_delegate")
         self.assertEqual(result["verdict"], "send")

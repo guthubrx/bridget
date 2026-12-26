@@ -131,6 +131,8 @@ def load(path=CATALOG):
 
 
 def lookup(rules, code, action):
+    if code == "probe_timeout" and action in ("bridget updates status", "bridget clients check"):
+        action = action.replace(" ", "_")
     # Le registre remplace les espaces autour des deux-points par des soulignés.
     # Une cause seule ou assortie d'un autre diagnostic ne prouve pas cette étape.
     if re.fullmatch(

@@ -32,7 +32,7 @@ MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_BINARY = 512 * 1024 * 1024
 CHECK_INTERVAL = 6 * 3600
 SERVICES = {"linux": {"core": "bridget-core.service", "mobile": "bridget-mobile.service", "worker": "bridget-worker-cartae.service"},
-            "darwin": {"t3": "com.bridget.t3"}}
+            "darwin": {}}
 
 
 class Refused(Exception):
@@ -298,7 +298,7 @@ def service_name(system, service):
         return SERVICES[system][service]
     # Noms d'unités Bridget seulement, jamais un chemin ou une commande téléchargée.
     pattern = (r"bridget-(?:core|mobile|worker)(?:-[a-zA-Z0-9_-]{1,128})?\.service"
-               if system == "linux" else r"com\.bridget\.(?:t3|worker\.[a-zA-Z0-9_-]{1,128})")
+               if system == "linux" else r"com\.bridget\.worker\.[a-zA-Z0-9_-]{1,128}")
     if system not in SERVICES or not isinstance(service, str) or not re.fullmatch(pattern, service):
         raise Refused("update_service_invalid")
     return service
@@ -507,6 +507,12 @@ class Updater:
         services = config["services"]
         if not isinstance(services, list) or not services or len(set(services)) != len(services) or len(services) > 16 or any(not isinstance(s, str) for s in services):
             raise Refused("update_host_not_configured")
+        # Les anciens fichiers Mac incluaient T3. Comme le déployeur, exclure
+        # cette session du contrôle, de la bascule et du retour arrière.
+        if self.system == "darwin":
+            services = [s for s in services if s not in ("t3", "com.bridget.t3")]
+            if not services:
+                raise Refused("update_service_invalid")
         names = [service_name(self.system, service) for service in services]
         if len(set(names)) != len(names):
             raise Refused("update_service_invalid")
@@ -862,7 +868,7 @@ if __name__ == "__main__":
         messages = {
             "update_setup_watcher_busy": "Lire le reçu de maintenance puis attendre la fin du passage en cours. Le watcher possède encore son verrou ; ne pas retirer ce verrou.",
             "update_setup_conflict": "Conserver la configuration existante. Demander au responsable de cette machine quelle liste de services doit être suivie.",
-            "update_service_invalid": "Corriger le nom du service : seuls les services Bridget de cette machine sont admis.",
+            "update_service_invalid": "Vérifier la liste des services Bridget de cette machine. Sur Mac, indiquer uniquement les services com.bridget.worker du poste. T3 reste hors des mises à jour automatiques.",
             "update_activation_active": "Conserver les services actuels. Faire terminer la maintenance déjà enregistrée avant de modifier le raccord."
         }
         print(json.dumps({"status":"refused","code":code,"scope":"this_machine",
