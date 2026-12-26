@@ -16657,7 +16657,8 @@ fn admit_delegate(
                         .fresh_snapshot(now, ttl.min(10))
                         .cloned()
                         .unwrap_or_else(|| {
-                            crate::host_resources::HostResourceCollector::default().collect(now, None)
+                            crate::host_resources::HostResourceCollector::default()
+                                .collect(now, None)
                         });
                     sample.available_memory_percent.filter(|v| *v <= 100)
                 } else if let WorkspacePass::Remote { resources, .. } = pass {
