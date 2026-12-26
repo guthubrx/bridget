@@ -3017,8 +3017,8 @@ impl LinkWorker {
             return;
         }
         while self.queue.len() < QUEUE_BOUND {
-            match self.overflow.next() {
-                Ok(Some(frame)) => self.queue.push_back((frame, Instant::now())),
+            match self.overflow.next_with_wait() {
+                Ok(Some(entry)) => self.queue.push_back(entry),
                 Ok(None) => break,
                 Err(error) => {
                     error!(

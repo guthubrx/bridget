@@ -1852,6 +1852,49 @@ fn spec112_attente_en_file_ne_consomme_pas_le_budget_de_tour() {
     );
 }
 
+#[test]
+fn spec112_attente_sur_disque_preserve_le_tour_mais_pas_les_delais_absolus() {
+    let (mut worker, _peer) = worker099();
+    let now = unix_now();
+    let instance = stable_uuid("instance:test");
+    for id in ["valide", "reponse", "saga", "perime", "ancien"] {
+        let mut message = plain114(id);
+        message.deadline_at = Some(now - if id == "perime" { 3700 } else { 900 });
+        message.reply_timeout = (id == "reponse").then_some(60);
+        worker
+            .overflow
+            .defer(&DaemonToWrapper::DeliverIdempotent {
+                delivery_id: id.into(),
+                recipient_instance_id: instance.clone(),
+                delivery_generation: 1,
+                expires_at: if id == "saga" { 1 } else { now as i64 + 600 },
+                message,
+                execution: None,
+                mid_turn_ok: None,
+            })
+            .unwrap();
+    }
+    let path = worker
+        .state_path
+        .with_extension(format!("inbox-{instance}.sqlite"));
+    rusqlite::Connection::open(path).unwrap().execute(
+        "UPDATE inbox244 SET received_at=CASE WHEN message_id='ancien' THEN NULL ELSE unixepoch()-3600 END",
+        [],
+    ).unwrap();
+    worker.refill_deliveries();
+    assert_eq!(worker.queue.len(), 5);
+    for (frame, received) in &worker.queue {
+        let cause = worker.discard_cause(frame, *received, unix_now());
+        match delivery_message(frame).id.as_str() {
+            "valide" => assert!(cause.is_none()),
+            "reponse" => assert!(matches!(cause, Some(Discard::Expired("de réponse")))),
+            "saga" => assert!(matches!(cause, Some(Discard::Expired("de saga")))),
+            "perime" | "ancien" => assert!(matches!(cause, Some(Discard::Expired("de tour")))),
+            _ => panic!("remise inconnue"),
+        }
+    }
+}
+
 /// Une remise déjà périmée à sa réception n'est pas ressuscitée par le report.
 #[test]
 fn spec112_echeance_deja_passee_a_la_reception_reste_ecartee() {
