@@ -1339,34 +1339,35 @@ fn stale_proof_is_reread_but_other_refusals_stay_final() {
     use Reply::*;
     const STALE: Reply = Refuse("credential_mismatch");
     let identity = "26122200-0000-4000-8000-000000000001";
-    let long = Duration::from_secs(10);
-    // (réponses successives, échéance, code attendu, fin du message, essais attendus)
-    let cases: [(&[Reply], Duration, &str, &str, usize); 10] = [
-        (&[STALE, STALE, Accept], long, "", "", 3),
+    let threshold = Duration::from_millis(PROOF_REFRESH_DELAYS_MS[0]) + PROOF_REFRESH_MARGIN;
+    // (réponses successives, temps restant au refus, code attendu, fin du message, essais attendus)
+    type Case<'a> = (&'a [Reply], Option<Duration>, &'a str, &'a str, usize);
+    let cases: [Case<'_>; 12] = [
+        (&[STALE, STALE, Accept], None, "", "", 3),
         (
             &[STALE; 9],
-            long,
+            None,
             "auxiliary_identity_unproven",
             "credential_mismatch",
             4,
         ),
         (
             &[Refuse("instance_mismatch"), Accept],
-            long,
+            None,
             "auxiliary_identity_unproven",
             "instance_mismatch",
             1,
         ),
         (
             &[Refuse("primary_absent"), Accept],
-            long,
+            None,
             "auxiliary_identity_unproven",
             "primary_absent",
             1,
         ),
         (
             &[Refuse("primary_not_live"), Accept],
-            long,
+            None,
             "auxiliary_identity_unproven",
             "primary_not_live",
             1,
@@ -1374,24 +1375,39 @@ fn stale_proof_is_reread_but_other_refusals_stay_final() {
         // La cause du dernier essai est rendue, jamais remplacée par le premier refus.
         (
             &[STALE, Refuse("primary_absent"), Accept],
-            long,
+            None,
             "auxiliary_identity_unproven",
             "primary_absent",
             2,
         ),
-        (&[STALE, Update], long, "update_in_progress", "", 2),
-        (&[STALE, Close], long, "daemon_unreachable", "", 2),
+        (&[STALE, Update], None, "update_in_progress", "", 2),
+        (&[STALE, Close], None, "daemon_unreachable", "", 2),
         // Budget trop court pour attendre puis échanger : aucun nouvel essai.
         (
             &[STALE, Accept],
-            Duration::from_millis(45),
+            Some(Duration::from_millis(45)),
             "auxiliary_identity_unproven",
             "credential_mismatch",
             1,
         ),
-        (&[Accept], long, "", "", 1),
+        // Il faut strictement plus que l'attente et la marge pour recommencer.
+        (
+            &[STALE, Accept],
+            Some(threshold),
+            "auxiliary_identity_unproven",
+            "credential_mismatch",
+            1,
+        ),
+        (
+            &[STALE, Accept],
+            Some(threshold + Duration::from_nanos(1)),
+            "",
+            "",
+            2,
+        ),
+        (&[Accept], None, "", "", 1),
     ];
-    for (replies, budget, code, ending, expected) in cases {
+    for (replies, remaining, code, ending, expected) in cases {
         let path = crate::mcp_identity::mock_socket("stale-proof");
         let listener = UnixListener::bind(&path).unwrap();
         crate::mcp_identity::mock_private_identity(&path, identity, "instance-1");
@@ -1432,12 +1448,23 @@ fn stale_proof_is_reread_but_other_refusals_stay_final() {
             }
             proofs
         });
-        let mut connection =
-            DaemonConnection::connect_until(&path, Instant::now() + budget).unwrap();
-        let result = authenticate_auxiliary(&mut connection, identity, "instance-1", &path);
+        // Le transport réel a le temps de recevoir le refus même sous charge.
+        // Seule la décision de relire la preuve utilise l'instant simulé.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut connection = DaemonConnection::connect_until(&path, deadline).unwrap();
+        let result = match remaining {
+            Some(left) => authenticate_auxiliary_with_clock(
+                &mut connection,
+                identity,
+                "instance-1",
+                &path,
+                || deadline - left,
+            ),
+            None => authenticate_auxiliary(&mut connection, identity, "instance-1", &path),
+        };
         drop(connection);
         let proofs = server.join().unwrap();
-        assert_eq!(proofs.len(), expected, "{replies:?}");
+        assert_eq!(proofs.len(), expected, "{replies:?} {remaining:?}");
         assert!(
             proofs.windows(2).all(|pair| pair[0] != pair[1]),
             "chaque essai présente la preuve relue"
