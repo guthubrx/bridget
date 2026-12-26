@@ -3899,7 +3899,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
         "bridget_auto_delegate" => "Flotte (tier A|B|C).".to_owned(),
         "bridget_delegate" => "Déléguer (explicite).".to_owned(),
         "bridget_delegate_graph" => {
-            "DAG 1-16, tier A, map. git_join sur coordinateur.".to_owned()
+            "tier A, map. git_join + gate sur coordinateur.".to_owned()
         }
         _ => truncate_compact_description(raw, 128),
     }
@@ -5357,7 +5357,11 @@ mod compact318_tests {
             let hint = step[field]["description"].as_str().unwrap();
             assert!(hint.contains("coordinateur") && hint.contains("pin"));
         }
-        for token in ["tier A", "map", "git_join", "coordinateur"] {
+        let join = step["git_join_only"]["description"].as_str().unwrap();
+        for token in ["daemon_host", "gate", "ne soumettez pas", "verify"] {
+            assert!(join.contains(token), "conseil de placement sans {token}");
+        }
+        for token in ["tier A", "map", "git_join", "gate", "coordinateur"] {
             assert!(
                 graph_desc.contains(token),
                 "description sans {token}: {graph_desc}"

@@ -249,6 +249,15 @@ class RulesTests(unittest.TestCase):
             self.assertEqual(evaluate(code, "bridget_specialists", facts=facts, **override)["verdict"], "send")
         self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
 
+    def test_graph_join_missing_base_identifies_coordinator_without_replay(self):
+        for opts in ({}, {"blocking": True}, {"unexpected": True}, {"recovered": True}):
+            result = evaluate("workspace_base_unavailable", "bridget_delegate_graph", **opts)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("joined_machine_id", result["guidance"])
+            self.assertIn("joined_commit", result["guidance"])
+        other = evaluate("workspace_base_unavailable", "bridget_auto_delegate")
+        self.assertNotIn("joined_machine_id", other.get("guidance") or "")
+
     def test_workspace_base_unavailable_after_local_fetch_and_strict_replay(self):
         code = "workspace_base_unavailable"
         facts = ("commit_missing_locally", "not_recorded")

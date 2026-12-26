@@ -2354,7 +2354,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
             "pin":pin_schema.clone(),
             "owned_paths":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Motifs glob restreignant les chemins modifiables par cette étape parallèle."},
             "merge_from_steps":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Étapes amont de depends_on dont le coordinateur fusionne les commits dans son dépôt (git_join). Le pin de l’agent ne déplace pas la fusion. Le coordinateur doit pouvoir lire les commits distants par SSH."},
-            "git_join_only":{"type":"boolean","default":false,"description":"Si true, le coordinateur assemble les commits de merge_from_steps sans lancer de producteur, même avec un pin strict. Les contrôles gate et verify éventuels restent actifs."},
+            "git_join_only":{"type":"boolean","default":false,"description":"Le coordinateur (daemon_host de bridget_status) assemble les commits de merge_from_steps sans producteur et exécute la gate locale, même avec un pin strict. Si cet hôte est exclu, ne soumettez pas ce graphe. Un pin de verify sur un autre poste ne garantit pas l’accès au commit."},
             "blackboard_reads":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Clés du tableau noir du graphe injectées en lecture dans le prompt de l'étape."},
             "blackboard_writes":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Clés du tableau noir que cette étape est autorisée à publier via {\"blackboard\":{...}}."},
             "roadmap_ref":roadmap_ref_schema,
