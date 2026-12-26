@@ -3,6 +3,7 @@
 Bundled in the binary. No URL, service command or path is accepted from mobile.
 """
 import argparse
+import contextlib
 import plistlib
 import fcntl
 import hashlib
@@ -37,6 +38,50 @@ SERVICES = {"linux": {"core": "bridget-core.service", "mobile": "bridget-mobile.
 
 class Refused(Exception):
     pass
+
+
+class ActivationReserved(Exception):
+    """Report local, y compris si la réservation est impossible à vérifier."""
+
+
+def activation_slot(stack, home, host, probe=False):
+    """Garder le verrou de calcul jusqu'à la vérification ou au retour arrière."""
+    lock = home / "dss-tour.verrou"
+    marker = home / "dot-calcul.stop"
+    fd = None
+
+    def check():
+        try:
+            if fd is not None and not os.path.samestat(os.fstat(fd), lock.lstat()):
+                raise ActivationReserved("dss-tour.verrou remplacé")
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                return
+            raise ActivationReserved("dot-calcul.stop présent")
+        except OSError as exc:
+            raise ActivationReserved("réservation invérifiable") from exc
+
+    check()
+    if "berges" in (host.lower(), platform.node().split(".")[0].lower()):
+        try:
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                fd = os.open(lock, flags if probe else flags | os.O_CREAT, 0o600)
+            except FileNotFoundError:
+                if probe:
+                    return check
+                raise
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ActivationReserved("dss-tour.verrou invalide")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ActivationReserved("dss-tour.verrou occupé") from exc
+        except OSError as exc:
+            raise ActivationReserved("dss-tour.verrou invérifiable") from exc
+        check()
+    return check
 
 
 def version(value):
@@ -657,6 +702,15 @@ class Updater:
         self.activate(executable, v, manual)
 
     def activate(self, executable, v, manual=False):
+        try:
+            with contextlib.ExitStack() as stack:
+                check = activation_slot(stack, self.home, self.host)
+                self._activate(executable, v, manual, check)
+        except ActivationReserved as exc:
+            self.save(error=f"activation_reserved: {exc}. Attendre la libération de ce poste.")
+            self.report("waiting_idle", v)
+
+    def _activate(self, executable, v, manual, check):
         current = rpc(self.binary, "status")
         if not host_automatic(current, self.host) and not (manual and current.get("install_target") == v):
             self.report("disabled", v)
@@ -723,7 +777,9 @@ class Updater:
             current = rpc(self.binary, "status")
             if not host_automatic(current, self.host) and not (manual and current.get("install_target") == v):
                 return
+            check()
             self.report("installing", v)
+            check()
             self.save(rollback=str(old), activation={"token": token, "old": str(old), "new": str(executable), "version": v})
             switch_link(self.link, executable)
             switched = True

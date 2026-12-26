@@ -40,6 +40,12 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_restart_during_reservation_always_reported(self):
+        for opts in ({}, {"blocking": True}, {"recovered": True}):
+            result = evaluate("activation_pendant_reservation", "deploy-fleet", **opts)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("dot-calcul.stop", result["guidance"])
+
     def test_client_probe_timeout_guidance_is_scoped_and_never_filters(self):
         for action in ("bridget updates status", "bridget clients check"):
             for opts in ({}, {"blocking": True}, {"unexpected": True}, {"recovered": True}):

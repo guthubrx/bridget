@@ -1,3 +1,5 @@
+import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -318,6 +320,48 @@ class Updates179Tests(unittest.TestCase):
             download.assert_not_called()
             self.assertFalse(any(call.args[1] == "prepare" for call in rpc.call_args_list))
             self.assertEqual(updater.link.resolve(), old)
+
+    def test_berges_lock_through_verification_and_replacement_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            lock = home / "dss-tour.verrou"
+            with lock.open("w") as other:
+                with contextlib.ExitStack() as stack:
+                    check = update.activation_slot(stack, home, "berges")
+                    check()
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock.rename(home / "old")
+                    lock.touch()
+                    with self.assertRaisesRegex(update.ActivationReserved, "remplacé"):
+                        check()
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_reservation_defers_both_before_and_after_prepare(self):
+        for late in (False, True):
+            with self.subTest(late=late), tempfile.TemporaryDirectory() as temp:
+                updater, old, new = self.fixture(Path(temp))
+                panel = updater.home / "dot-calcul.stop"
+                if not late:
+                    panel.touch()
+                actions = []
+
+                def rpc(binary, action, *args, actions=actions, panel=panel):
+                    actions.append(action)
+                    if action == "prepare":
+                        panel.touch()
+                    return {"status": "ok", "automatic": True, "expires_at": update.time.time() + 180}
+
+                with patch.object(update, "rpc", side_effect=rpc), patch.object(update, "restart") as restart, \
+                     patch.object(update, "healthy", return_value=True):
+                    updater.activate(new, "0.6.0")
+                self.assertEqual("prepare" in actions, late)
+                self.assertEqual("finish" in actions, late)
+                restart.assert_not_called()
+                self.assertEqual(updater.link.resolve(), old)
+                self.assertEqual(updater.state["stage"], "waiting_idle")
+                self.assertIn("activation_reserved", updater.state["error"])
+                self.assertTrue(panel.exists())
 
     def test_active_mission_defers_and_does_not_restart_services(self):
         with tempfile.TemporaryDirectory() as temp:
