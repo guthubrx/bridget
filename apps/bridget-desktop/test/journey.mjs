@@ -429,9 +429,16 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await act('usageTab','limits')
   await studio.locator('.ovAccountStations').waitFor()
   await page.setViewportSize({width:390,height:844})
+  assert.ok(await live.evaluateAll(rows=>rows.length===2&&rows.every(row=>{
+    const rect=row.getBoundingClientRect()
+    return rect.top>=0&&rect.bottom<=innerHeight&&rect.left>=0&&rect.right<=innerWidth&&row.scrollWidth<=row.clientWidth
+  })))
+  await save('comptes-utilises-mobile')
+  // La liste des comptes utilisés précède les dates de chaque forfait.
+  await studio.locator('.ovQuotaWindow').first().evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}))
   assert.ok(await studio.locator('.ovResetDate').evaluateAll(nodes=>nodes.length===2&&nodes.every(el=>{
     const rect=el.getBoundingClientRect()
-    return rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
+    return rect.top>=0&&rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
   })))
   await save('unifie-09-parc-mobile')
   await studio.locator('.ovPace summary').first().click()
