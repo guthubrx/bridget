@@ -54,6 +54,20 @@ class RulesTests(unittest.TestCase):
         other = evaluate("daemon_unreachable", "bridget_send")
         self.assertNotIn("action=list", other.get("guidance") or "")
 
+    def test_wake_remote_probe_guides_without_suppressing_alerts(self):
+        for code in ("origin_proof_unavailable", "origin_worker_unavailable", "origin_proof_busy"):
+            with self.subTest(code=code):
+                for opts in ({}, {"blocking": True, "recovered": True}, {"unexpected": True, "recovered": True}):
+                    result = evaluate(code, "bridget_wake", **opts)
+                    self.assertEqual(result["verdict"], "send")
+                    self.assertIn("sans recréer", result.get("guidance") or "")
+                    self.assertIn("mêmes chemins", result["guidance"])
+                    self.assertIn("verrou", result["guidance"])
+                recovered = evaluate(code, "bridget_wake", recovered=True)
+                self.assertEqual(recovered["verdict"], "send" if code == "origin_proof_busy" else "false_positive")
+                other = evaluate(code, "bridget_send")
+                self.assertNotIn("mêmes chemins", other.get("guidance") or "")
+
     def test_service_tier_mismatch_still_alerts(self):
         for action in ("bridget_auto_delegate", "bridget_delegate_graph"):
             result = evaluate("routing_candidate_unavailable", action, blocking=True)
