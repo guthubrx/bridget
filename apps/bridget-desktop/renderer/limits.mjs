@@ -148,38 +148,59 @@ function accountButton(r,m,action){
   return button('accountLogin',connect?'Plus':'ArrowRightLeft',connect?'Connecter':name,title,'small outlined',
     JSON.stringify({engine:r.engine,email:r.email,machine:m.id,action}),'',title)
 }
-function currentAccounts(report){
-  const at=new Date(report.now*1000).toLocaleTimeString('fr-FR')
-  const rows=[]
-  for(const a of report.accounts)for(const m of a.placements||[]){
-    if(m.running>0)rows.push({machine:m.id,engine:a.engine,email:a.email,total:m.running})
+function forecastReason(route,choice,now){
+  const facts=[]
+  if(route.mode==='manual')facts.push(choice.pinned?'Votre choix manuel':'Compte de réserve')
+  if(route.mode==='relay')facts.push('Ordre de relais et quota disponible')
+  if(choice.ending>now){
+    const urgent=route.mode==='auto'&&choice.ending-now<=72*3600
+    facts.push((urgent?'Prioritaire avant la fin du forfait le ':'Fin du forfait le ')+quotaDate(choice.ending))
   }
-  rows.push(...(report.unidentified||[]))
-  rows.sort((a,b)=>labelOfMachine(a.machine).localeCompare(labelOfMachine(b.machine),'fr')||
-    labelOfEngine(a.engine).localeCompare(labelOfEngine(b.engine),'fr'))
-  const content=rows.length?'<div class="ovNowList">'+rows.map(r=>
-    '<div class="ovNowRow"><strong>'+esc(labelOfMachine(r.machine))+'</strong><span>'+
-    esc(r.engine?labelOfEngine(r.engine):'Fournisseur inconnu')+'</span><strong class="ovNowEmail">'+
-    esc(r.email||'Compte non identifié')+'</strong><span class="ovQuiet">'+plural(r.total,'mission','missions')+'</span></div>'
-  ).join('')+'</div>':note(Array.isArray(report.unidentified)?'Aucune mission en cours sur le parc.':'Activité des comptes indisponible.')
-  return '<div class="ovTop"><h3>Comptes utilisés en ce moment</h3><span class="ovQuiet">Relevé à '+esc(at)+'</span></div>'+content
+  if(choice.short!=null)facts.push(choice.short+' % restants sur 5 h')
+  if(choice.week!=null)facts.push(choice.week+' % restants sur 7 j')
+  if(choice.reset>now)facts.push('Remise à zéro le '+quotaDate(choice.reset))
+  return facts.join(' · ')||'Choix automatique du fournisseur'
 }
 
-function activityLabel(running){
-  return running>0?
-        '<strong class="ovRunning">'+plural(running,'mission en cours','missions en cours')+'</strong>':
-        '<span class="ovQuiet">'+(running===0?'Aucune mission repérée':'Activité non vérifiée')+'</span>'
+function forecast(report,engine){
+  const routes=(report.routing||[]).filter(r=>r.engine===engine)
+  const accounts=report.accounts
+  const machines=[...new Set(accounts.filter(a=>a.engine===engine).flatMap(a=>(a.placements||[]).map(m=>m.id)))]
+  const lines=routes.map(route=>{
+    const order=route.order||[]
+    const first=order.find(c=>c.account===route.account)
+    const email=first&&accounts[first.account]?.email
+    const family=routes.length>1||route.family!==labelOfEngine(engine)?'<strong>'+esc(route.family)+'</strong>':''
+    if(!email){
+      const anonymous=accounts.filter(a=>a.engine===engine&&!a.disabled)
+      const message=anonymous.length===1&&!anonymous[0].email&&route.anonymous?
+        'Seul compte disponible. Le fournisseur ne communique pas son adresse.':'Aucun compte confirmé pour cette sélection.'
+      return '<div class="ovForecastLine">'+family+note(message)+'</div>'
+    }
+    const byAccount=Map.groupBy(machines,id=>order.find(c=>accounts[c.account]?.placements?.some(m=>m.id===id&&m.state==='connected'))?.account)
+    const targets=[...byAccount].map(([index,ids])=>{
+      const name=index===first.account?'Ce compte':accounts[index]?.email||'Aucun compte confirmé'
+      return '<div><b>'+esc(name)+'</b> · '+esc(ids.map(labelOfMachine).join(', '))+'</div>'
+    })
+    return '<div class="ovForecastLine"><div class="ovFlex">'+family+'<strong class="ovForecastEmail">'+esc(email)+'</strong></div>'+
+      '<div>'+esc(forecastReason(route,first,report.now))+'</div>'+
+      (targets.length?'<div class="ovForecastMachines">'+targets.join('')+'</div>':'')+'</div>'
+  })
+  return '<h4>Prochaine mission</h4>'+(lines.join('')||note('Prévision indisponible pour ce fournisseur.'))+
+    '<div class="ovQuiet">Prévision à '+esc(new Date(report.now*1000).toLocaleTimeString('fr-FR'))+
+    '. Le projet, le modèle et les quotas disponibles à l’envoi peuvent modifier ce choix.</div>'
 }
+
 function showPlacements(r){
   if(!r?.placements?.length)return null
   const names={offline:'Hors ligne',unavailable:'Connexion indisponible',missing:'Non installé',unknown:'État non vérifié'}
   const replace=r.placements.filter(m=>m.replace)
   return '<ul class="ovAccountStations" aria-label="Connexions par machine">'+r.placements.map(m=>
     '<li><span>'+esc(labelOfMachine(m.id))+'</span>'+(m.state==='connected'?
-      '<span class="ovAccountOnline">Connecté</span>'+'<span data-running="'+esc(m.id)+'">'+activityLabel(m.running)+'</span>':m.state==='connect'?accountButton(r,m,'connecter'):
+      '<span class="ovAccountOnline">Connecté</span>':m.state==='connect'?accountButton(r,m,'connecter'):
       m.state==='locked'?button('accountUnlock','LockKeyhole','Déverrouiller','Le trousseau de '+labelOfMachine(m.id)+' est verrouillé.','small outlined',m.id,'','Déverrouiller '+labelOfMachine(m.id)):
       '<span class="ovQuiet">'+esc(names[m.state]||names.unknown)+'</span>')+'</li>').join('')+'</ul>'+
-    (replace.length?'<details class="ovAccountChange"><summary>Changer de compte</summary><p class="ovQuiet">Ces boutons remplacent la connexion sur le poste choisi. Pour privilégier un compte, utilisez le réglage de répartition du fournisseur.</p><div class="ovFlex">'+
+    (replace.length?'<details class="ovAccountChange"><summary>Remplacer une connexion sur un poste</summary><div class="ovFlex">'+
       replace.map(m=>accountButton(r,m,'changer')).join('')+'</div></details>':'')
 }
 
@@ -192,7 +213,7 @@ function balance(r,project,entries,now,preferred=[],placement=null){
   const reserve=placement!==null&&r.disabled?'':reserveInfo(r.exhausted&&!live?{...r,exhausted:false,stale:true}:r)
   const linked=entries.filter(e=>e.options.account&&r.connections?.some(c=>c.account===e.options.account&&
     (!e.options.machine||c.machine===e.options.machine)&&(!e.options.engine||e.options.engine===c.engine)))
-  const preference=preferred.length?'<div class="ovQuotaPriority"><span class="status" data-tip="Premier compte du classement du parc pour cette famille. Bridget vérifie les comptes compatibles à chaque envoi.">Prioritaire pour '+
+  const preference=preferred.length?'<div class="ovQuotaPriority"><span class="status" data-tip="Premier compte du classement du parc pour cette famille. Bridget vérifie les comptes compatibles à chaque envoi.">En tête · '+
     esc(preferred.join(' et '))+'</span></div>':''
   const detail=project&&r.connections?.length>1?connections(r):machines.length?'<div class="ovQuiet ovAccountReportedMachines">Connexions sur '+esc(machines.map(labelOfMachine).join(' · '))+'</div>':''
   const renewal=r.renewal
@@ -243,7 +264,7 @@ async function drawLimits({put,area,active,refresh,tabs}){
       (s.p?button('settings','Plug','Liaisons du projet','Voir les intégrations actives.','outlined','project'):'')
     return
   }
-  let accounts,entries=[],subtitle,projectRows,routing=[]
+  let accounts,entries=[],subtitle,projectRows,routing=[],snapshot
   try{
     if(p){
       const rows=await api.catalogue({id:p.id,force:refresh})
@@ -254,8 +275,9 @@ async function drawLimits({put,area,active,refresh,tabs}){
       entries=affected(p,rows)
       subtitle='Connexions annoncées pour ce projet. Une réserve partagée compte une seule fois.'
     }else{
-      const data=await go('readReport',{limits:true,refresh})
+      const data=await go('readReport',{limits:true,refresh:refresh||Boolean(accountOrigin())})
       if(!active())return
+      snapshot=data
       accounts=data.accounts
       routing=Array.isArray(data.routing)?data.routing:[]
       subtitle=routing.length?
@@ -278,11 +300,12 @@ async function drawLimits({put,area,active,refresh,tabs}){
     const mode=distinct.length===1?routingMode[distinct[0]]:
       modes.map(route=>route.family+' · '+routingMode[route.mode]).join(' / ')
     const display=({r,index})=>balance(r,p,entries,now,
-      modes.filter(route=>route.account===index).map(route=>route.family),manageAccounts?index:null)
+      manageAccounts?[]:modes.filter(route=>route.account===index).map(route=>route.family),manageAccounts?index:null)
     const missing=modes.filter(route=>!rows.some(({index})=>route.account===index))
     return '<section class="ovPool"><div class="ovTop"><h3>'+provider(id,22)+esc(labelOfEngine(id))+'<span class="ovCount">'+plural(rows.length,'compte')+'</span></h3>'+
-      (manageAccounts&&['codex','claude','antigravity','cursor'].includes(id)?button('accountPolicy','SlidersHorizontal',mode||'Répartition',subtitle,'small outlined',id):mode?'<span class="ovQuiet">'+esc(mode)+'</span>':'')+'</div>'+
-      (missing.length?'<div class="ovQuiet ovQuotaMissing">'+esc(missing.map(route=>route.family+
+      (manageAccounts&&['codex','claude','antigravity','cursor'].includes(id)?button('accountPolicy','SlidersHorizontal','Modifier le choix',subtitle,'small outlined',id):mode?'<span class="ovQuiet">'+esc(mode)+'</span>':'')+'</div>'+
+      (manageAccounts?'<div class="ovForecast" data-forecast="'+esc(id)+'"><div class="ovForecastMode">'+esc(mode||'Mode non communiqué')+'</div><div class="ovPrediction">'+forecast(snapshot,id)+'</div></div>':'')+
+      (!manageAccounts&&missing.length?'<div class="ovQuiet ovQuotaMissing">'+esc(missing.map(route=>route.family+
         (route.account===null?' · aucun compte en tête identifié':' · priorité sur un compte sans relevé')).join(' / '))+'</div>':'')+active.map(display).join('')+
       (other.length?'<details class="ovImpacted"><summary>'+plural(other.length,'connexion indisponible','connexions indisponibles')+'</summary>'+
         other.map(display).join('')+'</details>':'')+'</section>'
@@ -291,17 +314,18 @@ async function drawLimits({put,area,active,refresh,tabs}){
     (p?'<div class="ovIntro"><h2>Quota restant</h2>'+note(subtitle)+'</div>':''):
     empty('Aucune connexion pour cette sélection','Vérifiez les réglages du projet, le modèle et la machine.'))+
     (accounts.length&&!shown.length?empty('Aucun quota communiqué','Actualisez les relevés ou vérifiez les connexions par machine.'):'')+
-    (manageAccounts?'<div class="ovConnectionsNotice" role="status">Recherche des comptes utilisés…</div>':'')+
+    (manageAccounts&&shown.length?'<div class="ovConnectionsNotice ovQuiet" role="status">Vérification des connexions par machine…</div>':'')+
     blocks.join('')+(withoutReading?'<div class="ovQuiet">'+esc(plural(withoutReading,'entrée sans relevé','entrées sans relevé'))+'</div>':'')+
     (p?'<section class="ovDrafts" hidden></section>'+projectSummary(p,entries):'')
-  if(manageAccounts){
+  if(manageAccounts&&shown.length){
     const notice=$('.ovConnectionsNotice',host)
     try{
-      const report=await go('readReport',{limits:true,connections:true,refresh})
+      const report=await go('readReport',{limits:true,connections:true,refresh:true})
       if(!active())return
       if(report.placementsAvailable!==true)throw Error('Connexions indisponibles.')
-      notice.className='ovCurrentAccounts'
-      notice.innerHTML=currentAccounts(report)
+      for(const field of host.querySelectorAll('[data-forecast]')){
+        $('.ovPrediction',field).innerHTML=forecast(report,field.dataset.forecast)
+      }
       const statuses=Map.groupBy(report.accounts,placementKey)
       for(const field of host.querySelectorAll('[data-placement]')){
         const row=accounts[Number(field.dataset.placement)]
@@ -324,34 +348,7 @@ async function drawLimits({put,area,active,refresh,tabs}){
         }
         await go('accountLogin',matches[0].dataset.id)
       }
-      // Réactualiser le relevé sans refermer les détails ni déplacer la lecture.
-      const poll=async()=>{
-        if(!active()||!notice.isConnected)return
-        if(!document.hidden){
-          try{
-            const next=await go('readReport',{limits:true,connections:true,refresh:true})
-            if(!active()||!notice.isConnected)return
-            if(!next.placementsAvailable)throw Error()
-            notice.innerHTML=currentAccounts(next)
-            const latest=Map.groupBy(next.accounts,placementKey)
-            for(const field of host.querySelectorAll('[data-placement]')){
-              const match=latest.get(placementKey(accounts[Number(field.dataset.placement)]))
-              const positions=match?.length===1?match[0].placements:[]
-              for(const line of field.querySelectorAll('[data-running]')){
-                const m=positions?.find(p=>p.id===line.dataset.running)
-                line.innerHTML=activityLabel(m?.running)
-              }
-            }
-          }catch{
-            if(active()){
-              notice.textContent='Activité indisponible. Nouvelle vérification dans une minute.'
-              for(const line of host.querySelectorAll('[data-running]'))line.innerHTML=activityLabel()
-            }
-          }
-        }
-        if(active())setTimeout(poll,60000)
-      }
-      setTimeout(poll,60000)
+      notice.remove()
     }catch{
       if(active())notice.textContent='Les connexions par machine ne répondent pas. Actualisez le relevé pour les vérifier.'
     }

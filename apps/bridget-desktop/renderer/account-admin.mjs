@@ -78,10 +78,12 @@ function recharge(id){
   })
 }
 function routing(engine){
-  const title='Répartition · '+labelOfEngine(engine)
+  const title='Prochaine mission · '+labelOfEngine(engine)
   return load(title,{engine,op:'policy'},({policy,choices})=>{
     const order=[...new Set([...policy.order.filter(a=>choices.includes(a)),...choices])]
-    const form=formDialog(title,select('mode','Choix du compte',[['auto','Automatique · Zéro gâchis'],['relay','Relais'],['manual','Manuel']],policy.mode)+
+    const form=formDialog(title,
+      note('Zéro gâchis privilégie les quotas à consommer avant leur échéance. Relais suit votre ordre de préférence. Manuel privilégie une adresse.')+
+      select('mode','Choix du compte',[['auto','Automatique · Zéro gâchis'],['relay','Relais'],['manual','Manuel']],policy.mode)+
       select('email','Compte prioritaire',[['','Sélectionner une adresse'],...new Set(choices)],policy.pinned)+
       '<div class="stack relayOrder">'+order.map((a,i)=>select('priority'+i,'Priorité '+(i+1),choices,a)).join('')+'</div>'+
       '<p class="note" role="status"></p><strong>Tout le parc</strong>'+note(policy.machines.map(labelOfMachine).join(' · '))+
@@ -100,8 +102,8 @@ function routing(engine){
       email.parentElement.hidden=!email.required
       email.disabled=!email.required
       $('[role=status]',form).textContent=mode.value!=='auto'&&!choices.length?'Connectez d’abord un compte.':({auto:'Bridget privilégie les quotas proches de leur remise à zéro. Un forfait résilié gagne en priorité pendant sa dernière semaine et passe en tête les 72 dernières heures si son quota le permet.',
-        relay:'Bridget suit cet ordre en tenant compte des quotas disponibles sur cinq heures.',
-        manual:'Choisissez le compte à privilégier. La machine et le modèle doivent rester compatibles.'})[mode.value]
+        relay:'Si le quota sur cinq heures devient faible, Bridget peut passer au compte suivant.',
+        manual:'Cette adresse sera prioritaire sur les postes compatibles. Un autre compte peut servir si elle est indisponible.'})[mode.value]
     }
     mode.onchange()
   })

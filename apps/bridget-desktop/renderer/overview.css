@@ -209,7 +209,6 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 .ovAccountConnection:empty{display:none}
 .ovAccountStations{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:6px;list-style:none;padding:0;margin:0}
 .ovAccountStations li{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:4px 0 4px 8px;border-left:var(--line);font-size:12px;min-width:0;overflow-wrap:anywhere}
-.ovRunning{font-size:12px;color:var(--good)}
 .ovAccountOnline{display:inline-flex;align-items:center;gap:5px;color:var(--good);font-size:11px}
 .ovAccountOnline::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
 .ovAccountChange{margin-top:7px;font-size:12px;color:var(--muted)}
@@ -325,12 +324,12 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
  .ovEfficiency select.ua-select{max-width:100%;width:100%}
 }
 
-.ovCurrentAccounts{padding:14px;border:var(--line);border-radius:12px;background:var(--panel)}
-.ovNowList{display:grid;margin-top:8px}
-.ovNowRow{display:grid;grid-template-columns:1fr 1fr 2fr auto;align-items:center;gap:8px 14px;padding:10px 0;border-top:var(--line);overflow-wrap:anywhere}
-.ovNowEmail{color:var(--text);user-select:text}
-@container overview (max-width:740px){
- .ovNowRow{grid-template-columns:minmax(0,1fr) auto}
- .ovNowEmail{grid-column:1/-1;grid-row:2}
- .ovNowRow .ovQuiet{grid-column:1/-1}
+.ovForecast{border:var(--line);border-radius:12px;padding:14px 16px;overflow-wrap:anywhere}
+.ovForecastMode{float:right;font-size:12px;margin:2px 0 6px 12px}
+.ovForecast h4{font-size:15px;margin:0 0 8px}
+.ovForecastLine{clear:both;display:grid;gap:6px;border-top:var(--line);padding:10px 0}
+.ovForecastEmail{font-size:16px;user-select:text;min-width:0}
+.ovForecastMachines{display:grid;gap:3px;font-size:13px}
+@container overview (max-width:540px){
+ .ovForecastMode{float:none;margin:0 0 6px}
 }
