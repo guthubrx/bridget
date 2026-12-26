@@ -138,7 +138,9 @@ export async function visibleSearch(ui,post,capture){
   await group.click()
   await ui.locator('.as-nav-stack [data-act="foldGroup"][aria-expanded="false"]').filter({hasText:'Études'}).first().waitFor()
   await field.fill('Contrôle des plans')
-  await ui.locator('.as-nav-stack .hit').first().waitFor()
+  await ui.locator('.as-nav-stack [data-act=clear]').waitFor()
+  const results=ui.locator('.as-nav-stack .hit,.as-nav-stack .person')
+  assert.equal(await results.filter({hasText:'Contrôle des plans'}).count(),1,'Un fil retrouvé par son nom ne doit pas figurer une deuxième fois sous les agents.')
   const query='Message publié pendant'
   const {commands}=post.station.service
   const list=commands.list,requests=[]
@@ -168,7 +170,7 @@ export async function visibleSearch(ui,post,capture){
     await sent.promise
     await capture(false)
     assert.equal(await field.inputValue(),query)
-    assert.equal(await ui.locator('.as-nav-stack .hit').count(),0)
+    assert.equal(await results.count(),0)
   }finally{
     gate.resolve()
     clearTimeout(timeout)

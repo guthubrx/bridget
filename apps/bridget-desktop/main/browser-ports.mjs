@@ -31,6 +31,7 @@ function inspect(q,client){
   })
 }
 export const identifyCaller=client=>inspect({caller:true},client)
+export const ownsConversationSocket=(pid,port,local)=>inspect({conversation:true,pid,port,local})
 export class BrowserPorts{
   constructor(roots){this.roots=roots;this.items=new Map()}
   list(){

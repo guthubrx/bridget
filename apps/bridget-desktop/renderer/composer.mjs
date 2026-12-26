@@ -2,7 +2,7 @@ import {scanSecrets,guardText} from './secret-text.mjs'
 import {preceding} from './passage.mjs'
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
-import { browser,stations,current,uploadFile } from './client.mjs'
+import { browser,stations,current,uploadFile,remote } from './client.mjs'
 import { fit } from './layout.mjs'
 import { displayMachine } from './subscriptions.mjs'
 import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepareQuota,finishChoice } from './picker.mjs'
@@ -59,7 +59,7 @@ function size(){
 }
 function label(compact=false){
   const f=s.f,a=target(),opts=runtime()
-  if(a.kind==='local')return [a.id===f.agent?'':a.name,opts.localModel||'Choisir un modèle local'].filter(Boolean).join(' · ')
+  if(a.kind==='local')return [a.id===f.agent?'':a.name,opts.localModel||(compact?'Modèle local':'Choisir un modèle local')].filter(Boolean).join(' · ')
   if(a.kind==='contact')return a.name
   if(compact||a.id===f.agent){
     const now=modelChoice(opts)
@@ -93,16 +93,41 @@ const edConflict=()=>!!editor?.conflict
 const moved=()=>['retired','frozen'].includes(agent(s.f?.agent)?.custody)
 const locked=()=>!!s.offline||moved()
 const localDraft=()=>!!s.offline&&!moved()&&outboxReady()
+const stopping=new Set()
+async function stopTurn(id,el){
+  const {f}=s
+  if(locked()||s.sending||f?.control?.id!==id||f.control.requested||stopping.has(id))return
+  stopping.add(id)
+  if(el)el.disabled=true
+  try{
+    const result=await api.intervene({operation:'cancel',control:id,thread:f.id,generation:f.generation})
+    if(result?.requested&&s.f?.id===f.id)toast('Arrêt demandé. Le brouillon et les messages en attente sont conservés.')
+  }finally{
+    stopping.delete(id)
+    if(s.f?.id===f.id)await go('reload')
+  }
+}
 function updateButtons(){
   if(!editor)return
   const {f}=s
   const offlineText=localDraft()&&!editor.files.length&&!editor.refs.length&&!f.handoff
   const disabled=editor.attaching>0||locked()&&!offlineText||s.sending||edConflict()||target()?.kind!=='local'&&!enabled('bridget')||(!$('#msg').value.trim()&&!editor.files.length)
-  $('#send').disabled=disabled
+  const send=$('#send'),work=!locked()&&f.control
+  send.disabled=disabled
+  send.hidden=!!work&&!$('#msg').value.trim()&&!editor.files.length
+  const queued=(work||f.waiting?.length)&&!f.handoff&&!s.offline
+  send.dataset.tip=queued?'Mettre en attente après la réponse en cours. Entrée.':'Envoyer le message et les pièces au destinataire choisi. Entrée.'
+  send.setAttribute('aria-label',queued?'Mettre le message en attente':'Envoyer le message et les pièces au destinataire choisi')
+  const pending=work&&(work.requested||stopping.has(work.id))
+  paintBlock($('.turnStop'),work?button('stopTurn',pending?'Clock3':'Square','',
+    pending?'Arrêt demandé. La fin de la réponse reste à confirmer.':
+      'Arrêter cette réponse. La suite restera en attente et votre brouillon sera conservé.',
+    'stopTurn'+(pending?' stopping':''),work.id,'',pending?'Arrêt demandé':'Arrêter la réponse en cours'):'')
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
   for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
     const act=el.dataset.act
-    if(['toggleAutoSpeak','voiceMenu','voiceRouteMenu'].includes(act))el.disabled=!!s.offline||!!s.sending
+    if(act==='stopTurn')el.disabled=!!s.sending||!!pending
+    else if(['toggleAutoSpeak','voiceMenu','voiceRouteMenu'].includes(act))el.disabled=!!s.offline||!!s.sending
     else el.disabled=!!s.sending||locked()&&!['transfer','follow'].includes(act)
   }
   $('.composer').classList.toggle('writing',Boolean($('#msg').value||editor.files.length))
@@ -314,11 +339,11 @@ export function mountComposer(){
     return
   }
   host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="childRequests" aria-live="polite"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
-    '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier, coller une image)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre message reste dans le brouillon de ce fil jusqu’à l’envoi. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
-    '<div class="line footbar">'+button('attach','Paperclip','','Joindre une copie locale d’un fichier. Les messages Bridget acceptent du texte. Les images nécessitent un modèle local compatible.')+
+    '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre brouillon reste dans ce fil. Vous pouvez aussi coller une image. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
+    '<div class="line footbar">'+button('attach','Paperclip','','Joindre un fichier ou une photo de 32 Mio au maximum. Le poste du fil en conserve une copie.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
     '<span class="dictationSlot"></span><span class="voiceBar"></span><span class="silenioBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
-    button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
+    '<span class="turnStop"></span>'+button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
   const field=$('#msg')
   field.value=f.draft.text
   const ed={id:f.id,attaching:0,files:f.draft.files.slice(),refs:(f.draft.refs||[]).slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
@@ -376,9 +401,9 @@ export function mountComposer(){
     tokenHost:$('.composerTokens',host),
     projectId:f.project,
     api,
-    onFiles:blobs=>attachBatch(ed,async()=>{
+    onFiles:blobs=>attachBatch(ed,async progress=>{
       const files=[]
-      for(const {blob,name} of blobs)files.push(await uploadFile(f.project,blob,name))
+      for(const {blob,name} of blobs)files.push(await uploadFile(f.project,blob,name,progress))
       return files
     }),
     onTextMutated:changed,
@@ -495,12 +520,19 @@ async function resolveDraft(){
 }
 async function attachBatch(ed,load){
   if(!ed||ed!==editor||s.sending||s.offline||ed.conflict)throw Error('Ouvrez un fil actif pour joindre une pièce.')
+  const attached=$('.attachments'),progress=document.createElement('div')
+  progress.className='pieceProgress'
+  progress.setAttribute('role','status')
   ed.attaching++
   updateButtons()
   try{
-    const files=await load()
+    const files=await load((name,percent)=>{
+      if(ed!==editor)return
+      if(!progress.isConnected)attached.after(progress)
+      progress.textContent='Ajout de '+name+' · '+percent+' %'
+    })
     if(files.length)await addFiles(files,ed)
-  }finally{ed.attaching--;if(ed===editor)updateButtons()}
+  }finally{progress.remove();ed.attaching--;if(ed===editor)updateButtons()}
 }
 async function addFiles(files,ed=editor){
   if(!ed||ed!==editor||s.sending)throw Error('Ouvrez un fil actif avant de joindre les pièces.')
@@ -714,8 +746,9 @@ function mobileComposerTools(_id,el){
   popup(el,model+voice+mission)
 }
 export function startComposer(){
+  document.addEventListener('typography',size)
   document.addEventListener('dictation-change',()=>{editor?.speech?.stop();dictationControl()})
-  register({dictate,childRequest})
+  register({dictate,childRequest,stopTurn})
   window.addEventListener('resize',size)
   register({
     save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceRouteMenu:openVoiceRouteMenu,setFollow,resumeFollow,voiceMenu:openVoiceMenu,mobileComposerTools,
@@ -723,7 +756,7 @@ export function startComposer(){
     mobileVoice:()=>openVoiceMenu('',$('#mobileComposerTools')),
     async attach(){
       if(!editor)throw Error('Ouvrez une conversation pour joindre une pièce.')
-      await attachBatch(editor,()=>api.openFiles({id:s.p.id}))
+      await attachBatch(editor,progress=>remote()?api.openFiles({id:s.p.id},progress):api.openFiles({id:s.p.id}))
     },
     attachPiece:load=>attachBatch(editor,load),
     addFiles,

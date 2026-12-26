@@ -2,14 +2,14 @@ import { updateRows } from './feed.mjs'
 import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,closeDialog,note,stamp,
   duration,errorHtml,empty,waiting,fail } from './ui.mjs'
 import { stations } from './client.mjs'
+import {activeTurn,working} from './turn-states.mjs'
 import { loadStory,storyGroups,storyParts } from './story.mjs'
 import { readEnvelope } from './envelope.mjs'
 import { prose } from './prose.mjs'
 
-const overview={queued:'En attente',running:'Travail en cours',pending:'En attente',
+const overview={queued:'En attente',running:'Travail en cours',pending:'En attente',waiting:'En attente',preparing:'Préparation',starting:'Démarrage',
   cancelled:'Annulé',failed:'En échec',interrupted:'Interrompu',rolled_back:'Annulé dans la source'}
 const abnormalStatus=new Set(['cancelled','failed','interrupted','rolled_back'])
-const activeStatus=new Set(['running','queued','pending'])
 const kinds={thread_created:'Conversation créée',secret_request:'Demande de secret (contenu exclu)',command_execution:'Commande',file_change:'Fichier modifié',file_search:'Recherche de fichiers',dynamic_tool:'Outil',
   assistant_message:'Réflexion',reasoning:'Réflexion',thinking:'Réflexion',notification:'Notification',approval_request:'Autorisation',user_input_request:'Question',
   web_search:'Recherche web',handoff:'Passation',checkpoint:'État des fichiers',subagent:'Sous-agent',system_notice:'Information',
@@ -191,19 +191,20 @@ function findMessages(){
 }
 
 export function priorActivity(m,openStates){
-  if(!m.meta.steps&&!activeStatus.has(m.meta.status))return ''
+  if(!m.meta.steps&&!activeTurn(m.meta.status))return ''
   const {started,ended,status}=m.meta
   const key='journal-'+m.id
   const openAttr=openStates?.has(key)?' open':''
   const hint='Déplier les messages d’avancement et les opérations publiées. Les heures proviennent de l’historique conservé. Aucune commande ne sera relancée.'
-  if(activeStatus.has(status)&&!ended){
-    const running=status==='running'
+  if(activeTurn(status)&&!ended){
+    const running=working(status)
     const elapsed=overview[status]||'Travail en cours'
     const clock=running&&started?' data-since="'+Number(started)+'" data-since-prefix="Travail en cours · "':''
     return '<div class="liveActivity" data-live-story="'+m.id+'"><div class="story"></div>'+
       '<div class="liveHead"><span'+clock+'>'+esc(elapsed)+'</span><i></i><time>'+esc(stamp(started))+'</time></div></div>'
   }
-  const text=ended&&started&&ended>=started?'Travail effectué en '+duration(ended-started):
+  const text=abnormalStatus.has(status)?overview[status]+(ended&&started&&ended>=started?' · '+duration(ended-started):''):
+    ended&&started&&ended>=started?'Travail effectué en '+duration(ended-started):
     overview[status]||'Voir le travail'
   return '<details class="activity" data-journal="'+m.id+'" data-collapse="'+key+'"'+openAttr+'><summary data-tip="'+hint+'">'+icon('ChevronRight',14)+
     '<span>'+esc(text)+'</span><i></i><time>'+esc(stamp(ended||started))+'</time></summary><div class="activityBody"></div></details>'
@@ -278,7 +279,7 @@ export function wiredSteps(host,f,{openStates,afterStory,voice}={}){
   for(const live of all('[data-live-story]',host)){
     const m=f.messages.find(v=>v.id===Number(live.dataset.liveStory))
     if(!m)continue
-    updateRows($('.story',live),storyParts(m.meta.story||[],{key:'t'+m.id,live:m.meta.status==='running',openStates,voice}))
+    updateRows($('.story',live),storyParts(m.meta.story||[],{key:'t'+m.id,live:working(m.meta.status),openStates,voice}))
     const timer=$('[data-since]',live)
     if(timer)timer.textContent=timer.dataset.sincePrefix+duration(Math.max(0,Date.now()-Number(timer.dataset.since)))
     if(m.meta.turn)wireGroups(live,f.id,m.meta.turn)

@@ -2,6 +2,7 @@ import { $,all,state as s,esc,icon,button,hideHint,fail } from './ui.mjs'
 import { current,readOnStation,stations } from './client.mjs'
 import { engineName,effortName,provider } from './picker.mjs'
 import { projectOf } from './identity.mjs'
+import { threadActivity } from './sidebar-state.mjs'
 
 const cache=new Map()
 const line=(symbol,title,value)=>value?'<div>'+icon(symbol,15)+'<span>'+esc(title)+'</span><strong>'+esc(value)+'</strong></div>':''
@@ -28,7 +29,9 @@ const chip=r=>'<span class="prSymbol">'+icon('GitPullRequest',12)+'#'+r.number+'
 export function agentBody(tree,post,a,flags,when=''){
   const p=tree.projects.find(r=>r.id===a.project)
   const pub=linked(tree,p)&&active(post?.id,p.id)?.value?.links[0]
-  return '<span class="agentLines"><span class="agentFirst"><span class="nm">'+esc(a.name)+'</span><span class="agentFlags">'+flags+'</span></span>'+
+  const state=threadActivity(a,tree.jobs,s.offline||tree.offline)
+  const activity=state?'<span class="threadState '+state[2]+'" role="img" aria-label="'+esc(state[1])+'" data-tip="'+esc(state[1])+'">'+icon(state[0],16)+'</span>':''
+  return '<span class="agentLines"><span class="agentFirst"><span class="nm">'+esc(a.name)+'</span><span class="agentFlags">'+flags+'</span>'+activity+'</span>'+
     '<span class="agentLast"><span class="machine">'+icon(post?.local?'Laptop':'Monitor',12)+'<span>'+esc(post?.label||'Ce poste')+esc(when)+'</span></span>'+
     '<span class="prPlace">'+(pub?chip(pub):'')+'</span>'+meta(runtime(tree,a))+'</span></span>'
 }
@@ -125,6 +128,7 @@ export function previewAgents(nav,peer){
     box.setAttribute('aria-label','Aperçu de '+a.name)
     box.innerHTML='<header><strong>'+esc(a.name)+'</strong>'+button('closeAgentPreview','X','','Fermer l’aperçu')+'</header>'+
       line('Layers','Projet',projectOf(tree,a))+line('Folder','Dossier',p?.root||p?.name)+
+      line('Activity','Activité',threadActivity(a,tree.jobs,s.offline||tree.offline)?.[1])+
       line('Monitor','Poste du fil',post?.label||'Ce poste')+line('Cpu','Modèle choisi',model)+
       line('ListChecks','Kairn',task)+'<div class="pubDetails"></div>'
     el.querySelector('.person')?.setAttribute('aria-describedby',box.id)

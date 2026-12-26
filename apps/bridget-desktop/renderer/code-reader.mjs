@@ -129,7 +129,7 @@ export function createReader(entry,changed){
       if(initial){
         const index=lines.slice(0,first-1).reduce((total,str)=>total+str.length+1,0)
         input.setSelectionRange(index,index+lines[first-1].length)
-        input.scrollTop=Math.max(0,(first-4)*21)
+        input.scrollTop=Math.max(0,(first-4)*parseFloat(getComputedStyle(input).lineHeight))
       }
       input.focus()
     }

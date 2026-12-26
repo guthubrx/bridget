@@ -1,4 +1,5 @@
 import { $,state as s,api,esc,theme,icon,button,go,register,note,input,dialog,actForm,submit,fail,empty,errorHtml,webVisibility,toast } from './ui.mjs'
+import { terminalFonts } from './typography.mjs'
 import { fit,saveView } from './layout.mjs'
 import { header } from './navigation.mjs'
 import { current,remote } from './client.mjs'
@@ -30,9 +31,9 @@ async function file({host,t,p}){
     f.text!=null?'<pre class="fileText">'+esc(f.text)+'</pre>':note('Aperçu indisponible pour ce format de fichier.')
   host.innerHTML='<div><h2>'+esc(f.name)+'</h2>'+note(filename)+'</div>'+
     (!copy&&s.f&&f.text!=null?button('showFile','PanelsTopLeft','Ouvrir à côté','Afficher les lignes et les outils de modification dans une zone.','outlined',t.id,'draggable="true"'):'')+
-    (copy&&(f.large||!f.src&&f.text==null)?(button('savePiece','Download','Enregistrer une copie','Choisir où conserver une copie du fichier original.','outlined',t.id)):'')+
+    (copy?(button('savePiece','Download','Enregistrer une copie','Choisir où conserver une copie du fichier original.','outlined',t.id)):'')+
     (f.large&&f.text!=null?note('Aperçu du début du fichier. L’original complet est conservé.'):'')+
-    (s.f&&!s.f.archived&&!f.large&&(f.src||f.text!=null)?button('attachCopy','Paperclip','Joindre au brouillon','Conserver une copie avec le brouillon. Rien ne sera envoyé.','outlined',t.id):'')+content
+    (s.f&&!s.f.archived&&(copy||f.src||f.text!=null)?button('attachCopy','Paperclip','Joindre au brouillon','Conserver une copie avec le brouillon. Rien ne sera envoyé.','outlined',t.id):'')+content
 }
 async function diff({host,p}){
   const data=await api.diff({id:p.id})
@@ -141,7 +142,7 @@ async function terminal(){
   if(!entry){
     const mount=document.createElement('div')
     mount.className='console'
-    const term=new window.Terminal({fontFamily:'Menlo, Monaco, monospace',fontSize:12.5,lineHeight:1.3,theme:terminalTheme(),
+    const term=new window.Terminal({...terminalFonts(),lineHeight:1.3,theme:terminalTheme(),
       allowProposedApi:false,allowTransparency:false,cursorBlink:true,scrollback:5000,convertEol:false})
     const addon=new window.FitAddon.FitAddon()
     term.loadAddon(addon)
@@ -194,6 +195,15 @@ function native(e){
 export function startWorkspace(){
   document.addEventListener('native',event=>native(event.detail))
   document.addEventListener('appearance',()=>{for(const t of terminals.values())t.term.options.theme=terminalTheme()})
+  document.addEventListener('typography',()=>{
+    for(const entry of terminals.values()){
+      const {fontSize,fontFamily}=terminalFonts()
+      entry.term.options.fontFamily=fontFamily
+      entry.term.options.fontSize=fontSize
+      resizeTerminal(entry)
+    }
+    fit()
+  })
   document.addEventListener('bounds',bounds)
   window.addEventListener('focus',bounds)
   register({

@@ -1,6 +1,7 @@
 // Gestes sur les messages : répondre, citer, bifurquer, lire d'ici, question
 // annexe et messages en attente. Aucun de ces gestes ne lance un travail seul.
-import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done } from './ui.mjs'
+import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done,askDialog } from './ui.mjs'
+import {activeTurn} from './turn-states.mjs'
 import { prose,userProse } from './prose.mjs'
 
 const quoteLimit=4000
@@ -21,7 +22,7 @@ export function forkMark(f){
     (known?'<button type="button" class="textlink" data-act="openSource" data-tip="Ouvrir la réponse d’origine. Ce fil garde sa propre copie.">'+esc(from.name||from.title)+'</button>':'<span>'+esc(from.name||from.title)+'</span>')+
     '<time>'+esc(stamp(from.time))+'</time></div>'
 }
-const finished=m=>m.role==='assistant'&&!m.meta?.partial&&!['running','queued','pending'].includes(m.meta?.status)
+const finished=m=>m.role==='assistant'&&!m.meta?.partial&&!activeTurn(m.meta?.status)
 export function messageGestures(m){
   if(s.f?.archived||s.offline)return ''
   return button('replyTo','Reply','','Répondre à ce message. L’agent saura exactement lequel vous visez.','small',m.id)+
@@ -78,11 +79,13 @@ export function heldList(f){
   const rows=f?.waiting||[]
   if(!rows.length)return ''
   return '<section class="heldBox" aria-label="Messages en attente"><div class="heldHead">'+icon('Clock3',13)+'<span>En attente'+(rows.length>1?' · '+rows.length:'')+'</span>'+
-    '<small>'+(rows.some(r=>r.state==='unknown')?'À vérifier':rows[0].note?'En pause':'Lu à la prochaine pause de l’agent')+'</small></div>'+
+    '<small>'+(rows.some(r=>r.state==='unknown')?'À vérifier':rows[0].note||f.control?.requested?'En pause':f.control?'Après la réponse':'')+'</small></div>'+
     rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+'<p>'+esc(r.text||r.files.map(x=>x.name).join(', '))+'</p>'+heldNote(r)+'</div>'+
       '<div class="heldActions">'+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
-        button('heldNow','CornerDownLeft','Envoyer maintenant','L’agent le lit entre deux étapes. S’il ne peut pas, le message reste en attente.','small',r.id)+
+        (!f.control||f.control.now&&!f.control.requested&&!r.files.length?
+          button('heldNow','Zap','Envoyer maintenant','Transmettre cette consigne au travail en cours. Si le moteur doit attendre, le reçu le précise.','small',r.id):
+          '<small>'+(r.files.length?'Pièce jointe · après la réponse':f.control.requested?'Arrêt demandé':'Ce moteur attend la fin de la réponse')+'</small>')+
         button('heldEdit','Pencil','','Modifier ce message avant son envoi.','small',r.id):'')+
       button('heldRemove','X','','Retirer ce message. Son texte revient dans la saisie si elle est vide.','small',r.id)+'</div></div>').join('')+'</section>'
 }
@@ -213,10 +216,16 @@ export function startBranches(){
       await go('openRef',from.message)
     },
     async heldNow(id,el){
+      const f=s.f,row=f?.waiting?.find(r=>r.id===id)
+      if(!row||el?.disabled)return
       if(el)el.disabled=true
       try{
-        const r=await held(id,'now')
-        toast(r?.later?'L’agent le lira à sa prochaine pause.':r?.sent?'Message transmis à l’agent.':'Remise à vérifier. Rien n’est renvoyé.',r?.sent===false)
+        const expected={thread:f.id,target:f.target,control:f.control?.id??null,text:row.text}
+        if(row.target!==f.target&&!await askDialog('Confirmer le nouveau destinataire ?',
+          'Ce message était destiné à '+(agent(row.target)?.name||'un autre agent')+'. Il sera transmis à '+(agent(f.target)?.name||'l’agent actuel')+', avec ses éventuelles pièces jointes.','Envoyer'))return
+        if(s.f?.id!==f.id||s.f?.generation!==f.generation)return
+        const r=await held(id,'now',{expected})
+        toast(r?.later?'Le moteur a gardé ce message pour le tour suivant.':r?.sent?'Transmission demandée. La lecture reste à confirmer.':'Remise à vérifier. Rien n’est renvoyé.',r?.sent===false)
       }finally{if(el?.isConnected)el.disabled=false}
     },
     heldFirst:id=>held(id,'move',{before:s.f.waiting[0].id}),
@@ -224,7 +233,7 @@ export function startBranches(){
     async heldRemove(id){
       const row=s.f?.waiting?.find(r=>r.id===id),field=$('#msg')
       await held(id,'remove')
-      if(row?.text&&field&&!field.value.trim())await go('insert',row.text)
+      if(row?.text&&field&&field===$('#msg')&&!field.value.trim())await go('insert',row.text)
     }
   })
 }

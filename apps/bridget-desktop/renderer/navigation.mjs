@@ -5,7 +5,7 @@ import { emblem,loadMarks } from './project-marks.mjs'
 import { follows } from './follow-voice.mjs'
 import { peerTree,changeStation,beginView,viewEpoch } from './client.mjs'
 import { attentionJobs } from './worklist.mjs'
-import { $, all, api, state as s, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
+import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
   popup,dismiss, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote } from './client.mjs'
@@ -14,6 +14,7 @@ import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 import { silenioDetected } from './silenio-ui.mjs'
 import { updateRows,resetRows } from './feed.mjs'
+import { primaryGroups,threadActivity } from './sidebar-state.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
@@ -41,6 +42,27 @@ let selectionAnchor=null
 
 const hasLabels=()=>Array.isArray(s.labels)&&s.labels.length>0
 const activeNavMode=()=>navViewPref||(hasLabels()?'labels':'projects')
+const sidebarMemory=()=>storage('classement.'+(stations?.outboxOwner||'local')+'.'+(stationNow?.id||'ici'))
+// Les replis d'un navigateur ne modifient pas les préférences du poste consulté.
+let expanded={},folded=[]
+function readFolds(){
+  const saved=sidebarMemory().lire()
+  if(!saved||typeof saved!=='object')return
+  if(['labels','projects'].includes(saved.mode))navViewPref=saved.mode
+  if(typeof saved.quick==='boolean')quickOpen=saved.quick
+  if(typeof saved.snoozed==='boolean')snoozedOpen=saved.snoozed
+  if(typeof saved.ungrouped==='boolean')ungroupedOpen=saved.ungrouped
+  if(saved.expanded&&typeof saved.expanded==='object')expanded=Object.fromEntries(
+    Object.entries(saved.expanded).filter(([,v])=>typeof v==='boolean'))
+  if(Array.isArray(saved.folded))folded=saved.folded.filter(id=>typeof id==='string')
+}
+function saveFolds(){
+  try{
+    sidebarMemory().ecrire({mode:navViewPref,quick:quickOpen,snoozed:snoozedOpen,ungrouped:ungroupedOpen,
+      ...(remote()?{expanded,folded}:{})})
+  }catch{toast('Le navigateur ne peut pas conserver le classement après fermeture.',true)}
+}
+function showFolds(){saveFolds();navigation()}
 const agentLabelLinks=agentId=>(s.agentLabels||[]).filter(x=>x.agent===agentId)
 const agents=p=>s.agents.filter(a=>a.project===p.id)
 const labels={local:'Modèle sur ce Mac',auto:'Exécution par Bridget',contact:'Agent du répertoire Bridget'}
@@ -69,7 +91,11 @@ function agentTools(a,label){
   const archive=button('archiveAndFreeze','Archive','','Archiver le dernier fil. Une fois tous les fils archivés, l’agent sera gelé à la fin de ses travaux.','',a.latest)
   return '<span class="agentTools">'+(!s.offline&&!moving(a)?pin+(a.latest?snooze+archive:''):'')+contextButton('agent',a.id,a.name,label||'')+'</span>'
 }
-function federated(query,others=false){
+function describeState(tree,a){
+  const state=threadActivity(a,tree.jobs,s.offline||tree.offline)
+  return state?' aria-description="'+esc(state[1])+'"':''
+}
+function federated(query,others=false,listed=null){
   const q=fold(query),rows=[]
   for(const post of posts()){
     if(others&&post.id===stationNow?.id)continue
@@ -81,12 +107,12 @@ function federated(query,others=false){
       if(!here&&!s.offline)rows.push(button('reloadPeer','RefreshCw',post.label+(tree===null?' · Réessayer':' · Lecture…'),'Actualiser les agents de ce poste.','fill',post.id))
       continue
     }
-    const matches=tree.agents.filter(a=>!shelved(a)&&allowed(tree,here?stationNow:post,a)&&fold([a.name,a.mandate,post.label,projectOf(tree,a),...(tree.agentLabels||[]).filter(l=>l.agent===a.id).map(l=>tree.labels?.find(x=>x.id===l.label)?.name),...ancestry(tree,'agent',a.id).map(x=>x.name)].join(' ')).includes(q))
+    const matches=tree.agents.filter(a=>!shelved(a)&&allowed(tree,here?stationNow:post,a)&&(!q||fold([a.name,a.mandate,post.label,projectOf(tree,a),...(tree.agentLabels||[]).filter(l=>l.agent===a.id).map(l=>tree.labels?.find(x=>x.id===l.label)?.name),...ancestry(tree,'agent',a.id).map(x=>x.name)].join(' ')).includes(q)))
     for(const [name,list] of Map.groupBy(matches,a=>projectOf(tree,a))){
       rows.push('<div class="menuTitle">'+esc(name)+' · '+esc(post.label)+'</div>')
       for(const a of list){
-        if(here)rows.push(person(a,true))
-        else rows.push('<div class="aRow actorRow"'+rowData(post,a)+'><button class="person" data-act="visitPeer" aria-label="'+esc(a.name+' · '+post.label)+'" data-id="'+esc(JSON.stringify([post.id,a.id]))+'">'+emblem(tree,post,'agent',a.id,'UserRound')+agentBody(tree,post,a,(a.pilot?icon('Crown',15):'')+(a.hasDraft?icon('PencilLine',15):'')+(a.favorite?icon('Pin',15):''))+'</button></div>')
+        if(here){rows.push(person(a,true));if(a.latest)listed?.add(a.latest)}
+        else rows.push('<div class="aRow actorRow"'+rowData(post,a)+'><button class="person" data-act="visitPeer"'+describeState(tree,a)+' aria-label="'+esc(a.name+' · '+post.label)+'" data-id="'+esc(JSON.stringify([post.id,a.id]))+'">'+emblem(tree,post,'agent',a.id,'UserRound')+agentBody(tree,post,a,(a.pilot?icon('Crown',15):'')+(a.hasDraft?icon('PencilLine',15):'')+(a.favorite?icon('Pin',15):''))+'</button></div>')
       }
     }
   }
@@ -106,7 +132,7 @@ function filters(){
     const el=$('[data-act="scope"][data-id="'+key+'"]')
     if(!el)continue
     const hint=title+' · '+(key==='posts'?posts().find(p=>p.id===val)?.label:val||'')
-    el.dataset.tip=el.title=val?hint:'Filtrer par '+title.toLowerCase()
+    el.dataset.tip=el.title=val?hint:key==='posts'?'Filtrer par poste ou ouvrir un autre poste'+(stationNow?' · '+stationNow.label:''):'Filtrer par projet'
     el.setAttribute('aria-label',el.title)
     el.setAttribute('aria-pressed',String(!!val))
   }
@@ -115,7 +141,8 @@ function scope(key,el){
   const projects=key==='projects'
   const choices=projects?[...new Set([s,...peers.values()].filter(Boolean).flatMap(t=>t.agents.map(a=>projectOf(t,a))))].sort((a,b)=>a.localeCompare(b,'fr')).map(n=>[n,n]):posts().map(p=>[p.id,p.label])
   choices.unshift(['',projects?'Tous les projets':'Tous les postes'])
-  popup(el,choices.map(([id,n])=>item(projects?'filterProject':'filterStation',id===(projects?selectedProject:selectedStation)?'Check':projects?'Layers':'Monitor',n,'Filtrer la liste des agents.',id)).join(''))
+  popup(el,choices.map(([id,n])=>item(projects?'filterProject':'filterStation',id===(projects?selectedProject:selectedStation)?'Check':projects?'Layers':'Monitor',n,'Filtrer la liste des agents.',id)).join('')+
+    (!projects&&stations?'<hr>'+item('stations','Laptop','Ouvrir un poste…','Consulter ses conversations ou déconnecter cet appareil.'):''))
 }
 function person(a,short=false,opts={}){
   const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false,branches=!short}=opts
@@ -126,8 +153,7 @@ function person(a,short=false,opts={}){
   const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
   const tasks=jobs.filter(j=>j.kind==='delegate').concat(observed.filter(r=>!r.ended),
     (s.recent||[]).filter(j=>j.owner===a.id),observed.filter(r=>r.ended))
-  const active=jobs.find(j=>j.phase==='decision')||jobs.find(j=>j.kind!=='delegate')
-  const badge=(active?status(active):'')+(moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',15)+'</i>':'')
+  const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',15)+'</i>':''
   const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
   const role=advisorScope(a)
   const snoozed=isSnoozed(a)
@@ -139,11 +165,11 @@ function person(a,short=false,opts={}){
   const rowCls='aRow actorRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
   let result='<div class="'+rowCls+'"'+rowData(stationNow,a)+rightMenu('agent',a.id,parentLabel||'')+dndAttrs+'>'+
     '<button class="person" data-act="agent" data-id="'+a.id+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
-    ' aria-keyshortcuts="F2">'+
+    describeState(s,a)+' aria-keyshortcuts="F2">'+
     (isMulti?'<span class="multiCheck" aria-hidden="true">✓</span>':'')+
     (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':emblem(s,stationNow,'agent',a.id,'UserRound',parentLabel))+agentBody(s,stationNow,a,flags+badge,snoozed?' · '+formatSnoozeUntil(a.snoozedUntil):'')+'</button>'+agentTools(a,parentLabel)+'</div>'
   if(!short&&tasks.length){
-    const open=!(s.view.folded||[]).includes(a.id)
+    const open=!(remote()?folded:s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
       '" data-tip="Missions déléguées dans les conversations de cet agent. Ouvrir une ligne permet de lire son reçu et d’intervenir."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>!done(j)).length||'')+'</button></div>'+
       (open?'<div class="branch">'+tasks.map(j=>{
@@ -159,13 +185,13 @@ function person(a,short=false,opts={}){
 }
 // Une branche suit son agent d'origine. Sans lui, ou avec le seul filtre des
 // épinglés, elle reprend sa place ordinaire et ne disparaît jamais.
-const nested=a=>!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project&&!shelved(agent(a.parent))&&!isSnoozed(agent(a.parent))
+const nested=a=>!a.quick_access&&!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project&&!shelved(agent(a.parent))&&!isSnoozed(agent(a.parent))
 // Une conversation ouverte ici quitte la colonne une fois archivée. Elle reste
 // dans Conversations, avec le filtre Archives, et revient si on la rouvre.
 const isSnoozed=a=>Boolean(a?.latest&&Number(a?.snoozedUntil)>Date.now())
 const shelved=a=>!a.latest&&(Boolean(a.relation)||Boolean(a.hasArchived))
 const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b)&&!isSnoozed(b))
-const topAgents=()=>s.agents.filter(a=>!nested(a)&&!isSnoozed(a))
+const topAgents=()=>s.agents.filter(a=>!a.quick_access&&!nested(a)&&matchesPin(a))
 function matchesPin(a){return !shelved(a)&&!isSnoozed(a)&&(!onlyPinned||a.favorite)}
 function formatSnoozeUntil(ts){
   const d=new Date(Number(ts))
@@ -191,20 +217,20 @@ function computeSnoozePreset(preset,nowMs=Date.now()){
   }
   return 0
 }
-function labelBranch(lbl,depth=0){
-  const items=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},lbl.id)
+function labelBranch(lbl,tree,depth=0){
+  const items=containerItems(tree,lbl.id)
   const subIds=descendantsOf(s.labels,lbl.id)
-  const allAgents=s.agents.filter(a=>agentLabelLinks(a.id).some(x=>subIds.has(x.label))&&matchesPin(a))
+  const allAgents=tree.agents.filter(a=>a.root_order==null&&subIds.has(tree.primary.get(a.id)?.label))
   const total=allAgents.length
   if(onlyPinned&&!total)return ''
-  const open=remote()?(s.view.expanded?.['lbl:'+lbl.id]??!lbl.collapsed):!lbl.collapsed
+  const open=remote()?(expanded['lbl:'+lbl.id]??!lbl.collapsed):!lbl.collapsed
   const hasActive=allAgents.some(a=>s.jobs.some(j=>j.owner===a.id&&j.kind!=='delegate'))
   const childrenHtml=open?items.map(entry=>{
     if(entry.kind==='agent'){
       if(!matchesPin(entry.item))return ''
       return '<div class="treeNode">'+person(entry.item,false,{parentLabel:lbl.id,useBadge:true})+'</div>'
     }
-    const sub=labelBranch(entry.item,depth+1)
+    const sub=labelBranch(entry.item,tree,depth+1)
     return sub?'<div class="treeNode">'+sub+'</div>':''
   }).join(''):''
   const dndAttrs=!s.offline?' data-dnd-label="'+esc(lbl.id)+'" data-parent-label="'+esc(lbl.parent||'')+'" data-open="'+(open?'1':'0')+'"':''
@@ -221,10 +247,10 @@ function labelBranch(lbl,depth=0){
 function branch(p,g=null){
   const node=g||p
   const type=g?'group':'project'
-  const open=remote()?(s.view.expanded?.[node.id]??!node.collapsed):!node.collapsed
+  const open=remote()?(expanded[node.id]??!node.collapsed):!node.collapsed
   const name=g?path(g):p.name+' · '+p.root
   const children=s.groups.filter(v=>v.project===p.id&&v.parent===(g?.id||null))
-  const profiles=agents(p).filter(a=>!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
+  const profiles=agents(p).filter(a=>!a.quick_access&&!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
   if(onlyPinned&&!profiles.length&&!children.some(v=>branch(p,v)))return ''
   const childrenHtml=open?profiles.map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels()})+'</div>').join('')+
     children.map(v=>{const h=branch(p,v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
@@ -240,9 +266,9 @@ function businessProjectBranch(bp){
   const repos=s.projects.filter(p=>p.business_project===bp.id)
   if(!repos.length)return ''
 
-  const open=remote()?(s.view.expanded?.['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
+  const open=remote()?(expanded['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
   const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p)+'</div>').join(''):''
-  const total=repos.reduce((n,p)=>n+agents(p).filter(matchesPin).length,0)
+  const total=repos.reduce((n,p)=>n+agents(p).filter(a=>!a.quick_access&&matchesPin(a)).length,0)
   if(onlyPinned&&!total)return ''
   return '<div class="folder project bpFolder"><div class="gRow"'+rightMenu('bp',bp.id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires.">'+
@@ -280,9 +306,11 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
     task.started=true
     clearTimeout(task.timer)
     try{
-      const people=offset?'':federated(query)
+      const listed=new Set()
+      const people=offset?'':federated(query,false,listed)
       if(changed&&people)draw(panel,people+waiting('Recherche dans les conversations…'))
       const page=selectedStation&&stationNow?.id!==selectedStation?{rows:[],previous:null,next:null}:await api.list({query,archived:null,offset})
+      if(listed.size)page.rows=page.rows.filter(f=>!listed.has(f.id))
       if(selectedProject||listening||onlyPinned)page.rows=page.rows.filter(f=>agent(f.agent)&&allowed(s,stationNow,agent(f.agent)))
       if(!current())return
       const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(f=>hit(f)).join(''):
@@ -341,11 +369,10 @@ export function navigation(){
     shownQuery=''
     shownOffset=0
     const mode=activeNavMode()
-    const showControls=hasLabels()||s.projects.length>1
+    const showControls=hasLabels()||s.projects.length>1||mode==='labels'
     const controlsHtml=showControls?'<div class="navControls"><div class="navSeg" role="group" aria-label="Mode d’organisation">'+
-      '<button type="button" data-act="navView" data-id="labels" aria-pressed="'+(mode==='labels')+'">Dossiers</button>'+
+      '<button type="button" data-act="navView" data-id="labels" aria-pressed="'+(mode==='labels')+'" data-tip="Une ligne par fil. Les accès rapides passent en premier, puis vos groupes.">Groupes</button>'+
       '<button type="button" data-act="navView" data-id="projects" aria-pressed="'+(mode==='projects')+'">Projets</button></div></div>':''
-    const startHtml=s.projects.length&&!s.offline?'<div class="navStart">'+button('startConversation','SquarePen','Nouvelle conversation','Choisir un projet et écrire au modèle de votre choix.','fill outlined')+'</div>':''
     const multiHtml=!s.offline&&selectedIds.size>=2?'<div class="multiBar"><div class="multiHead"><span>'+selectedIds.size+' fils sélectionnés</span>'+
       '<button type="button" class="bt ico miniClose" data-act="clearMulti" aria-label="Effacer la sélection">'+icon('X',13)+'</button></div>'+
       '<div class="multiActions"><button type="button" class="multiBtn" data-act="multiMove">Déplacer ▾</button>'+
@@ -354,7 +381,7 @@ export function navigation(){
     const quickAgents=s.agents.filter(a=>a.quick_access&&matchesPin(a)).sort((a,b)=>(a.quick_access_order||0)-(b.quick_access_order||0))
     const quickHtml=quickAgents.length?'<div class="quickSection"><div class="gRow quickHead"><button class="fold" aria-expanded="'+quickOpen+'" data-act="foldQuick">'+
       '<i class="arrow"></i><span class="nm">Accès rapides</span></button><span class="folderCount">'+quickAgents.length+'</span></div>'+
-      (quickOpen?quickAgents.map(a=>person(a,true,{inQuick:true,useBadge:hasLabels()})).join(''):'')+'</div>':''
+      (quickOpen?quickAgents.map(a=>person(a,false,{inQuick:true,useBadge:hasLabels()})).join(''):'')+'</div>':''
     const snoozedThreads=snoozed.filter(f=>agent(f.agent)&&allowed(s,stationNow,{...agent(f.agent),latest:f.id}))
     const snoozedHtml=snoozedThreads.length?'<div class="snoozeSection"><div class="gRow snoozeHead"><button class="fold" aria-expanded="'+snoozedOpen+'" data-act="foldSnoozed" data-tip="Fils mis en veille temporaire. Les retours non bloquants restent silencieux.">'+
       '<i class="arrow"></i>'+icon('Clock3',14)+'<span class="nm">En veille</span></button><span class="folderCount">'+snoozedThreads.length+'</span></div>'+
@@ -372,22 +399,24 @@ export function navigation(){
       button('undoArchive','Undo2','Annuler','Rouvrir ce fil.', 'small outlined',undoArchiveState.threadId)+'</div>':''
 
     const bodyParts=[]
-    if(mode==='labels'&&hasLabels()){
-      const rootItems=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},null)
+    if(mode==='labels'){
+      const primary=primaryGroups(s.labels,s.agentLabels)
+      const roots=topAgents()
+      const tree={labels:s.labels,agents:roots,primary,agentLabels:roots.filter(a=>a.root_order==null&&primary.has(a.id)).map(a=>primary.get(a.id))}
+      const rootItems=containerItems(tree,null)
       for(const entry of rootItems){
-        if(entry.kind==='label')bodyParts.push(['lbl:'+entry.item.id,labelBranch(entry.item,0)])
+        if(entry.kind==='label')bodyParts.push(['lbl:'+entry.item.id,labelBranch(entry.item,tree)])
         else if(matchesPin(entry.item))bodyParts.push(['root-ag:'+entry.item.id,person(entry.item,false,{parentLabel:null,useBadge:true})])
       }
       if(!s.offline)bodyParts.push(['root-tail','<div class="rootTailDrop" data-root-tail="1"></div>'])
-      const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
-      const unclassified=topAgents().filter(a=>!labelled.has(a.id)&&a.root_order==null&&matchesPin(a))
-      const isUngrOpen=ungroupedOpen===null?(labelled.size===0&&unclassified.length>0):ungroupedOpen
+      const unclassified=roots.filter(a=>!primary.has(a.id)&&a.root_order==null)
+      const isUngrOpen=ungroupedOpen??!primary.size
       if(unclassified.length){
         const byRepo=Map.groupBy(unclassified,a=>a.project)
         const ungrBody=isUngrOpen?[...byRepo.entries()].map(([pid,rows])=>{
           const p=project(pid)
           return '<div class="treeNode"><div class="ungrRepo"><strong>'+esc(p?.name||'Projet')+'</strong><span class="folderCount">'+rows.length+'</span></div>'+
-            rows.map(a=>person(a,true,{useBadge:true,inUngrouped:true,branches:true})).join('')+'</div>'
+            rows.map(a=>person(a,false,{useBadge:true,inUngrouped:true})).join('')+'</div>'
         }).join(''):''
         bodyParts.push(['unclassified','<div class="ungrSection"><div class="gRow"'+(!s.offline?' data-unclassify-drop="1"':'')+'><button class="fold" aria-expanded="'+isUngrOpen+'" data-act="foldUngrouped">'+
           '<i class="arrow"></i><span class="nm">Non classés</span></button><span class="folderCount">'+unclassified.length+'</span></div>'+
@@ -413,7 +442,7 @@ export function navigation(){
       (scoped?button('resetScope','X','','Effacer les filtres.','small'):'')+'</div>'
     let changed=false
     if(scoped){
-      changed=draw(nav(),startHtml+toggles+(federated('')||note('Aucun agent pour ces filtres.')))
+      changed=draw(nav(),toggles+(federated('')||note('Aucun agent pour ces filtres.')))
     }else{
       const panel=nav()
       if(navDirectDraw){
@@ -423,7 +452,6 @@ export function navigation(){
         navDirectDraw=false
       }
       const parts=[
-        ['nav-start',startHtml],
         ['nav-undo',undoHtml],
         ['nav-toggles',toggles],
         ['nav-controls',controlsHtml],
@@ -440,18 +468,18 @@ export function navigation(){
         changed=true
       }
     }
-    nav().scrollTop=scroll
+    if(nav().scrollTop!==scroll)nav().scrollTop=scroll
     if(changed&&!scoped&&!s.offline&&mode==='labels'&&hasLabels()){
       attachSidebarDnd(nav(),{
         state:s,selectedIds,selectedFrom,visibleOrder:visibleAgentOrder,
         onSpringOpen:async lid=>{
           const l=label(lid)
-          if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+lid]=true;navigation();return}
+          if(remote()){expanded['lbl:'+lid]=true;showFolds();return}
           if(l&&l.collapsed){await api.label({data:{id:lid,collapsed:false}});await go('refresh')}
         },
         onUnclassify:async ids=>{
           await api.reorderTree({unclassify:true,moving:ids.map(id=>({kind:'agent',id}))})
-          ungroupedOpen=true
+          ungroupedOpen=true;saveFolds()
           selectedIds.clear();selectedFrom.clear()
           await go('refresh')
           toast(ids.length>1?ids.length+' fils déplacés dans Non classés.':'Fil déplacé dans Non classés.')
@@ -461,7 +489,7 @@ export function navigation(){
           const ordered=computeInsertList(existing,movingRefs,anchorRef,pos)
           await api.reorderTree({parent,moving:movingRefs,order:ordered,removeFromLabel,copy})
           if(parent){
-            if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+parent]=true}
+            if(remote()){expanded['lbl:'+parent]=true;saveFolds()}
             else{const l=label(parent);if(l?.collapsed)await api.label({data:{id:parent,collapsed:false}})}
           }
           await go('refresh')
@@ -471,26 +499,28 @@ export function navigation(){
   }
   const unseen=s.alerts.filter(a=>!a.seen).length
   const available=s.p!=null
-  const link=(name,symbol,label,tip,n)=>button('panel',symbol,label,label+'. '+tip,s.panel?.type===name&&!s.screen?'isOn':'',name)
-    .replace('</button>',n?'<span class="linkCount">'+n+'</span></button>':'</button>')
-  const station=$('#station')
-  if(station&&stationNow)draw(station,button('stations',s.offline?'WifiOff':'Monitor',stationNow.label+(s.offline?' · Hors ligne':''),'Poste qui conserve vos conversations. Ouvrir un autre poste sans déplacer les agents.','fill')
-    .replace('</button>','<span class="gap"></span>'+icon('ChevronsUpDown',13)+'</button>'))
-  const aux=(enabled('kairn')?link('kairn','Compass','Kairn','Voir la tâche du fil et consulter la mémoire de ce projet. Une liaison se confirme avant tout partage.'):'')+
-    (enabled('iris')?link('iris','GitPullRequest','Iris','Lire l’état du dossier et de sa livraison dans Iris. Aucune publication.'):'')+
-    (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget','Retrouver un agent du projet ou d’un autre dossier, consulter les messages à classer.'):'')+
-    (s.alerts.length?link('alerts','Bell','Notifications','Décisions, réponses et incidents enregistrés par le bureau.',unseen):'')
-  const entry=(id,symbol,name,help,n)=>button('destination',symbol,name,help,'fill destination',id,
-    id===s.screen?'aria-current="page"':'').replace('</button>',n?'<span class="needCount">'+n+'</span></button>':'</button>')
+  const badge=(html,n,css)=>n?html.replace('</button>','<span aria-hidden="true" class="'+css+'">'+n+'</span></button>'):html
+  const link=(name,symbol,label,tip,n)=>badge(button('panel',symbol,'',label+'. '+tip,
+    s.panel?.type===name&&!s.screen?'isOn':'',name,'',label+(n?' ('+n+')':'')),n,'linkCount')
   const known=s.pendingIssues&&Date.now()-s.pendingIssues.at<45000&&!s.offline
   const pending=attentionJobs(s.jobs).length+(known?s.pendingIssues.count:0)
-  draw($('#links'),(aux?'<div class="supportLinks" aria-label="Outils du projet">'+aux+'</div>':'')+
-    (available||s.screen?button(s.screen?'returnToWork':'history','MessagesSquare','Conversations',
-      s.screen?'Revenir au travail et au brouillon.':'Retrouver les fils, les favoris et les archives de tous les projets.','fill destination'):'')+
+  const entry=(id,symbol,name,help,n)=>badge(button('destination',symbol,'',name+'. '+help,'destination',id,
+    id===s.screen?'aria-current="page"':'',name+(n?' ('+n+')':'')),n,'needCount')
+  draw($('#links'),(s.projects.length&&!s.offline?button('startConversation','SquarePen','Nouveau',
+      'Nouvelle conversation. Un nouveau fil sera créé dans le projet choisi.','outlined compose','','','Nouvelle conversation'):'')+
+    (available||s.screen?button(s.screen?'returnToWork':'history','MessagesSquare','',
+      s.screen?'Revenir au travail et au brouillon.':'Conversations. Retrouver les fils, les favoris et les archives de tous les projets.',
+      '','','','Conversations'):'')+
     entry('attention','Inbox','À traiter',known?'Demandes et blocages relevés sur ce poste et dans le service.':
       'Le nombre indique les demandes du poste. Ouvrir pour vérifier aussi les brouillons et les signalements.',pending)+
     entry('activity','Network','Activité','Retrouver une mission, ses dépendances et la machine qui travaille. Consulter les incidents.')+
-    entry('usage','ChartNoAxesCombined','Consommation','Jetons mesurés par Bridget, coût estimé et abonnements partagés. Ouvre tous les projets.'))
+    (s.alerts.length?link('alerts','Bell','Notifications','Décisions, réponses et incidents enregistrés par le bureau.',unseen):'')+
+    (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget','Retrouver un agent ou les messages à classer.'):'')+
+    (enabled('kairn')?link('kairn','Compass','Kairn','Voir la tâche du fil et consulter la mémoire de ce projet. Une liaison se confirme avant tout partage.'):'')+
+    (enabled('iris')?link('iris','GitPullRequest','Iris','Lire l’état du dossier et de sa livraison dans Iris. Aucune publication.'):''))
+  draw($('#usageLink'),button('destination','ChartNoAxesCombined','Consommation',
+    'Consommation. Jetons, coût estimé et abonnements partagés de tous les projets.','destination','usage',
+    s.screen==='usage'?'aria-current="page"':''))
 }
 function mobileWork(_id,el){
   if((!s.f&&!s.p)||s.screen)return
@@ -593,14 +623,14 @@ async function context(value,el,event){
   }
   const move=a&&canTransfer()?item('transfer','ArrowRightLeft',transferText(a),'Déplacer les fils, les pièces et les brouillons. La session et le dossier restent sur leur machine.',id):''
   if(type==='agent'&&a&&moving(a))html=head(a.name)+
-    (!moving(a)&&!s.offline?item('openLabelsMenu','Tags','Libellés…','Choisir un ou plusieurs dossiers pour cet agent (façon Gmail).',id+':'+ctxLabel):'')+
+    (!moving(a)&&!s.offline?item('openLabelsMenu','Tags','Libellés…','Retrouver cet agent par un ou plusieurs noms de groupe.',id+':'+ctxLabel):'')+
     item('profile','Contact','Voir la fiche','Consulter le rôle et les consignes.',id)+move+
     item('history','History','Ses conversations','Retrouver ses fils et ses archives.',id)+
     (moving(a)?'':item('new','MessageSquarePlus','Nouveau fil','Conversation vide sans créer un autre agent.',id))+
     (!moving(a)&&!s.offline?'<hr>'+item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
       (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):''):'')
   else if(type==='agent'&&a)html=head(a.name)+move+
-    item('openLabelsMenu','Tags','Libellés…','Choisir un ou plusieurs dossiers pour cet agent (façon Gmail).',id+':'+ctxLabel)+
+    item('openLabelsMenu','Tags','Libellés…','Retrouver cet agent par un ou plusieurs noms de groupe.',id+':'+ctxLabel)+
     (a.latest&&s.f&&a.latest!==s.f.id?item('placeAside','PanelsTopLeft','Ouvrir à droite','Garder le fil actuel en vue et ouvrir cet agent à côté.',a.latest):'')+
     item('profile','Contact','Modifier la fiche','Nom, consignes, groupe et réglages par défaut de cet agent.',id)+
     (api.archiveList&&a.kind==='contact'?item('agentArchive','History','Retrouver son historique','Chercher l’identité exacte de ce contact dans les archives locales.',id):'')+
@@ -657,7 +687,7 @@ function openLabelDialog(parentId='',assignIds=[],existing=null){
         await api.setAgentLabels(v.moveMode?{agents:assignIds,replace:[row.id],manual:true}:{agents:assignIds,add:[row.id],manual:true})
         selectedIds.clear()
       }
-      navViewPref='labels'
+      navViewPref='labels';saveFolds()
       await go('refresh')
       toast(existing?'Dossier mis à jour.':'Dossier « '+row.name+' » créé.')
     })
@@ -668,7 +698,7 @@ function openLabelsDialog(agentIds){
   const sorted=s.labels.slice().sort((a,b)=>labelPath(s.labels,a.id).localeCompare(labelPath(s.labels,b.id),'fr'))
   const d=dialog(list.length>1?'Libellés · '+list.length+' fils':'Libellés · '+list[0].name,
     '<div class="stack">'+
-    (sorted.length?note('Cochez un ou plusieurs dossiers (façon Gmail). Aucune conversation n’est supprimée.'):empty('Aucun dossier global','Créez un premier dossier pour classer vos agents librement.'))+
+    (sorted.length?note('Un fil apparaît une seule fois dans la colonne. Ses autres groupes restent disponibles dans la recherche.'):empty('Aucun dossier global','Créez un premier dossier pour classer vos agents librement.'))+
     '<div class="historyHits">'+sorted.map(l=>{
       const cnt=list.filter(a=>agentLabelLinks(a.id).some(x=>x.label===l.id)).length
       const checked=cnt===list.length,indet=cnt>0&&cnt<list.length
@@ -752,34 +782,37 @@ function groupForm(p,parent,g){
       await go('refresh')
     })
 }
-export async function reveal(p,id,agentId=null){
-  if(remote()){
-    s.view.expanded??={}
-    s.view.expanded[p.id]=true
-    for(let g=group(id);g;g=group(g.parent))s.view.expanded[g.id]=true
-    if(agentId){
-      const links=agentLabelLinks(agentId)
-      if(links.length){
-        for(const x of links){
-          for(let l=label(x.label);l;l=label(l.parent))s.view.expanded['lbl:'+l.id]=true
-        }
-      }else if(hasLabels())ungroupedOpen=true
+export async function reveal(p,id,agentId=null,removedQuick=null){
+  // La liste affichée précède le prochain rafraîchissement. Lors du retrait
+  // d'un raccourci, retrouver la branche telle qu'elle sera après le geste.
+  const after=key=>removedQuick?.has(key)?{...agent(key),quick_access:false}:agent(key)
+  let a=agentId&&after(agentId)
+  if(a&&isSnoozed(a)){snoozedOpen=true;saveFolds();return}
+  const seen=new Set()
+  while(a&&nested(a)&&!seen.has(a.id)){seen.add(a.id);a=after(a.parent)}
+  if(a?.quick_access){quickOpen=true;saveFolds();return}
+  if(a&&activeNavMode()==='labels'){
+    const first=a.root_order==null&&primaryGroups(s.labels,s.agentLabels).get(a.id)
+    if(!first&&a.root_order==null)ungroupedOpen=true
+    for(let l=first&&label(first.label);l;l=label(l.parent)){
+      if(remote())expanded['lbl:'+l.id]=true
+      else if(l.collapsed)await api.label({data:{id:l.id,collapsed:false}})
     }
+    saveFolds()
     return
   }
-  if(p.collapsed)await api.editProject({id:p.id,collapsed:false})
-  for(let parent=group(id);parent;parent=group(parent.parent)){
-    if(parent.collapsed)await api.group({project:p.id,data:{id:parent.id,collapsed:false}})
+  const bp=p.business_project&&businessProject(p.business_project)
+  if(remote()){
+    if(bp)expanded['bp:'+bp.id]=true
+    expanded[p.id]=true
+    for(let g=group(a?a.groupId:id);g;g=group(g.parent))expanded[g.id]=true
+    saveFolds()
+    return
   }
-  if(agentId&&hasLabels()){
-    const links=agentLabelLinks(agentId)
-    if(links.length){
-      for(const x of links){
-        for(let l=label(x.label);l;l=label(l.parent)){
-          if(l.collapsed)await api.label({data:{id:l.id,collapsed:false}})
-        }
-      }
-    }else if(agent(agentId)?.root_order==null)ungroupedOpen=true
+  if(bp?.collapsed)await api.businessProject({data:{id:bp.id,collapsed:false}})
+  if(p.collapsed)await api.editProject({id:p.id,collapsed:false})
+  for(let parent=group(a?a.groupId:id);parent;parent=group(parent.parent)){
+    if(parent.collapsed)await api.group({project:p.id,data:{id:parent.id,collapsed:false}})
   }
 }
 function basicFields(p,a){
@@ -822,7 +855,7 @@ function startMenu(el){
 async function startIn(id){
   dismiss()
   await go('save')
-  const label=s.p?.id===id?agentLabelLinks(s.f?.agent)[0]?.label:null
+  const label=s.p?.id===id?primaryGroups(s.labels,s.agentLabels).get(s.f?.agent)?.label:null
   const f=await api.startConversation({project:id,label})
   await go('refresh')
   await go('open',{id:f.id})
@@ -1077,12 +1110,13 @@ async function openAgent(id,force){
   }finally{creating=false}
 }
 
-function foldHere(row){
-  s.view.expanded??={}
-  s.view.expanded[row.id]=!(s.view.expanded[row.id]??!row.collapsed)
-  navigation()
+function foldHere(row,prefix=''){
+  const key=prefix+row.id
+  expanded[key]=!(expanded[key]??!row.collapsed)
+  showFolds()
 }
 export function startNavigation(){
+  readFolds()
   preview=previewAgents(nav(),id=>peers.get(id))
   register({mobileWork,closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
@@ -1165,10 +1199,10 @@ export function startNavigation(){
       return openAgent(id,false)
     },
     new:id=>openAgent(id,true),
-    navView:mode=>{navViewPref=mode;selectedIds.clear();navigation()},
+    navView:mode=>{navViewPref=mode;selectedIds.clear();showFolds()},
     togglePinFilter:()=>{onlyPinned=!onlyPinned;navigation()},
-    foldQuick:()=>{quickOpen=!quickOpen;navigation()},
-    foldSnoozed:()=>{snoozedOpen=!snoozedOpen;navigation()},
+    foldQuick:()=>{quickOpen=!quickOpen;showFolds()},
+    foldSnoozed:()=>{snoozedOpen=!snoozedOpen;showFolds()},
     snoozeMenu:id=>openSnoozeDialog(id),
     async wakeSnooze(id){
       await edit(id,{snoozedUntil:0})
@@ -1184,10 +1218,8 @@ export function startNavigation(){
       if(!f?.serverFreeze?.notice)toast(f?.serverFreeze?.synced&&f?.serverFreeze?.dormant===false?'Fil rouvert et agent réactivé.':'Fil rouvert.')
     },
     foldUngrouped:()=>{
-      const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
-      const cur=ungroupedOpen===null?(labelled.size===0):ungroupedOpen
-      ungroupedOpen=!cur
-      navigation()
+      ungroupedOpen=!(ungroupedOpen??!primaryGroups(s.labels,s.agentLabels).size)
+      showFolds()
     },
     clearMulti:()=>{selectedIds.clear();selectedFrom.clear();navigation()},
     multiMove:(_id,el)=>openBatchPicker('move',el),
@@ -1216,7 +1248,14 @@ export function startNavigation(){
     },
     async batchQuick(){
       const list=[...selectedIds].map(agent).filter(Boolean)
-      await api.setQuickAccess({agents:list.map(a=>a.id),value:!list.every(a=>a.quick_access)})
+      const value=!list.every(a=>a.quick_access)
+      await api.setQuickAccess({agents:list.map(a=>a.id),value})
+      if(value){quickOpen=true;saveFolds()}
+      else{
+        const removed=new Set(list.map(a=>a.id))
+        for(const a of list)await reveal(project(a.project),a.groupId,a.id,removed)
+      }
+      selectedIds.clear();selectedFrom.clear()
       await go('refresh')
     },
     openLabelsMenu(val){
@@ -1235,13 +1274,15 @@ export function startNavigation(){
     async toggleQuickAccess(id){
       const a=agent(id)
       await api.setQuickAccess({agents:[id],value:!a.quick_access})
+      if(a.quick_access)await reveal(project(a.project),a.groupId,a.id,new Set([id]))
+      else{quickOpen=true;saveFolds()}
       await go('refresh')
       toast(a.quick_access?'Retiré des accès rapides.':'Ajouté aux accès rapides.')
     },
     async foldLabel(id){
       const l=label(id)
       if(!l)return
-      if(remote()){s.view.expanded??={};s.view.expanded['lbl:'+id]=!(s.view.expanded['lbl:'+id]??!l.collapsed);navigation();return}
+      if(remote())return foldHere(l,'lbl:')
       await api.label({data:{id,collapsed:!l.collapsed}})
       await go('refresh')
     },
@@ -1255,7 +1296,7 @@ export function startNavigation(){
     async foldBusinessProject(id){
       const bp=businessProject(id)
       if(!bp)return
-      if(remote()){s.view.expanded??={};s.view.expanded['bp:'+id]=!(s.view.expanded['bp:'+id]??!bp.collapsed);navigation();return}
+      if(remote())return foldHere(bp,'bp:')
       await api.businessProject({data:{id,collapsed:!bp.collapsed}})
       await go('refresh')
     },
@@ -1273,7 +1314,12 @@ export function startNavigation(){
     },
     async foldGroup(id){const g=group(id);if(remote())return foldHere(g);await api.group({project:g.project,data:{id,collapsed:!g.collapsed}});await go('refresh')},
     async foldProject(id){if(remote())return foldHere(project(id));await api.editProject({id,collapsed:!project(id).collapsed});await go('refresh')},
-    foldTasks(id){const ids=new Set(s.view.folded||[]);if(ids.has(id))ids.delete(id);else ids.add(id);s.view.folded=[...ids];navigation();return saveView()},
+    foldTasks(id){
+      const ids=new Set(remote()?folded:s.view.folded||[])
+      if(ids.has(id))ids.delete(id);else ids.add(id)
+      if(remote()){folded=[...ids];return showFolds()}
+      s.view.folded=[...ids];navigation();return saveView()
+    },
     newGroup(id){const [p,g]=id.split(':');groupForm(project(p),g)},
     editGroup(id){const g=group(id);groupForm(project(g.project),g.parent,g)},
     ungroup(id){

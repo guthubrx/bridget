@@ -114,7 +114,9 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   const bridge=new Bridge({store:s,binary,cli,env,emit:msg=>{
     if(msg.type==='refresh-job')actions.inspect(msg.key).catch(()=>{})
     else if(msg.type==='incoming'&&msg.key){
-      actions.afterResult(s.job(msg.key))
+      const job=s.job(msg.key)
+      actions.afterResult(job)
+      if(job?.kind==='message')actions.release(job.thread)
       safeEmit({...msg,type:'job',phase:'finished'})
     }else if(msg.type==='incoming'&&msg.thread){
       actions.restoreThreadPending(msg.thread).catch(()=>{})
@@ -138,7 +140,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   }
   const thread=(id,before,around)=>{
     const row=s.thread(id,before,around)
-    return {...row,choice:choiceOf(row),jobs:row.jobs.map(publicJob),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
+    return {...row,control:actions.control(row),choice:choiceOf(row),jobs:row.jobs.map(publicJob),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){
@@ -371,15 +373,20 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     context:({id,...opts})=>recentContext(s,id,opts),
     send:q=>{
       checkChoice(q.thread,q.expectedChoice)
-      return actions.send({...q,options:runtimeFields(q.options)},false)
+      return actions.send({...q,held:null,options:runtimeFields(q.options)},false)
     },
     receipt:({key})=>publicJob(s.job(key)),
     inspect:async({key})=>publicJob(await actions.inspect(key)),
-    intervene:async({key,operation,args})=>{
+    intervene:async({key,operation,args,thread:threadId,control})=>{
       if(operation==='cancel'&&!await confirm('Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt'))return null
+      if(control!==undefined){
+        requireThat(operation==='cancel'&&uuid(threadId)&&!key,'Action inconnue pour cette réponse.')
+        return actions.stop(threadId,control)
+      }
       if(operation==='respond'&&args?.decision==='accept'&&!await confirm('Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser'))return null
       return publicJob(await actions.intervene(key,operation,args))
     },
+    uploadPart:(q,device='desktop')=>workspace.uploadPart(project(q.id),q,device),
     upload:({id,name,data})=>{
       requireThat(typeof data==='string'&&data.length<=16*1024*1024&&/^[A-Za-z0-9+/]*={0,2}$/.test(data),'Contenu de la pièce invalide.')
       const bytes=Buffer.from(data,'base64')
@@ -409,7 +416,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       return workspace.writeCode(project(q.id),q,permitted)
     },
     codeReceipt:({id,path,request})=>workspace.fileWrites.status(id,path,request),
-    pieceData:({id,file})=>workspace.pieceData(project(id),file),
+    pieceData:({id,file,offset})=>workspace.pieceData(project(id),file,offset),
     folders:({path}={})=>workspace.folders(path),
     decisionResult:({id})=>results.get(id)||null,
     piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),
@@ -601,6 +608,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     async close(){
       await closeTerminals()
       stopping=true
+      workspace.uploads.close()
       bridge.close();local.close()
       s.close()
     },

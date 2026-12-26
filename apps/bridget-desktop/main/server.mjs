@@ -146,7 +146,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         return navigation.handle(q.params,device||'desktop')
       }
       // Le dernier poste contrôle lui-même la destination, y compris derrière le portail.
-      if(modifying.has(q.name)||['seen','upload','view','decision','voiceFollow','layouts'].includes(q.name))
+      if(modifying.has(q.name)||['seen','upload','uploadPart','view','decision','voiceFollow','layouts'].includes(q.name))
         requireThat(q.params._expectedStation===id,'Poste non confirmé. Actualisez le Bureau avant de continuer.')
       if(Object.hasOwn(q.params,'_expectedStation')){
         const {_expectedStation,...params}=q.params
@@ -282,6 +282,10 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       // commande au nom du propriétaire ni d'associer un nouveau navigateur.
       else if(q.action!=='retirement'&&q.action!=='discard')
         requireThat(control||sender?.receiveTransfers===true,'Ce poste n’est pas autorisé pour le transfert. Vérifiez le contrôle sur la machine d’arrivée.')
+      if(q.action==='receivePiece'){
+        requireThat(q.to===id&&sender,'Mauvais poste de destination pour cette pièce.')
+        return service.workspace.delivery.receive(from,q)
+      }
       if(q.action==='control'){
         requireThat(transferCommands.includes(q.name),'Commande inconnue.')
         return transfer.command(q.name,q.params)
@@ -305,6 +309,11 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     }
     try{vault=await vaultHost({dir,config,manage,notify:()=>emit({type:'vault-request'})})}
     catch{vaultIssue=true}
+    service.workspace.delivery.send=(to,q)=>{
+      requireThat(mesh&&to!==id&&config.peers?.some(p=>p.id===to&&!p.browserOnly&&(p.control||p.receiveTransfers)),
+        'Ce poste n’est pas associé pour le transfert de pièces. Vérifiez la machine de l’agent dans le Bureau.')
+      return mesh.manage(to,{...q,to,action:'receivePiece'})
+    }
     transfer=new Transfer({service,dir,config,mesh,changed})
     for(const name of transferCommands)service.commands[name]=params=>transfer.command(name,params)
     function manage(station,q,allowed){
@@ -387,7 +396,10 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       }
       return rpc({...q,station:undefined},!!device,device)
     }
-    sync=new ArchiveSync({archive:service.archive,dir,notify:()=>emit({type:'incoming'})})
+    sync=new ArchiveSync({archive:service.archive,dir,notify:()=>{
+      emit({type:'incoming'})
+      if(service.store.db.isOpen)service.actions.resumeWaiting(true)
+    }})
     Object.assign(service.commands,{
       syncStatus:()=>sync.status(),
       syncControl:({action})=>sync.control(action),
@@ -525,6 +537,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     if(config.autoRetention!==false){
       const runIdle=()=>{
         if(closing||active>0||sync?.checkpoint||transfer?.pending?.size||!service?.store?.db?.isOpen)return
+        service.workspace.delivery.clean().catch(()=>{})
         runRetention(service.store,{cacheRoot:effectiveCacheRoot,isClosing:()=>closing,checkpoint:()=>sync?.checkpoint,
           isTransferActive:()=>Boolean(transfer?.pending?.size),tracer})
           .catch(()=>{/* Une interruption conserve la position du passage précédent. */})

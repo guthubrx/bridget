@@ -1,6 +1,6 @@
 import {runway} from './buffer.mjs'
 import {address} from './passage.mjs'
-import { browser,current as post,limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
+import { browser,current as post,picture,limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
 import { mountResults,publications,startResults } from './results.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
@@ -25,7 +25,6 @@ import { assistantSilenioBadge, assistantSilenioWarning, userSilenioBadge } from
 export { prose }
 
 const versions=new Map()
-const imageCache=new Map()
 const streamTimers=new Map()
 const audioNotices=new Map()
 const preparedBriefs=new Set()
@@ -141,15 +140,9 @@ const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload.name||''
 
 const pendingImages=new Map()
 export async function loadImageSrc(projectId,fileId){
-  const key=projectId+':'+fileId
-  if(imageCache.has(key))return imageCache.get(key)
+  const key=JSON.stringify([post?.id,projectId,fileId])
   if(pendingImages.has(key))return pendingImages.get(key)
-  const pending=api.piece({id:projectId,file:fileId}).then(res=>{
-    if(!res?.src)return null
-    if(imageCache.size>=60)imageCache.delete(imageCache.keys().next().value)
-    imageCache.set(key,res.src)
-    return res.src
-  }).catch(()=>null).finally(()=>pendingImages.delete(key))
+  const pending=picture(projectId,fileId).catch(()=>null).finally(()=>pendingImages.delete(key))
   pendingImages.set(key,pending)
   return pending
 }
@@ -335,7 +328,7 @@ function active(j){
     j.details.reason||j.details.error||j.details.quota||''
   const intervention=j.phase==='decision'
   const canInspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
-  const canCancel=!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending
+  const canCancel=!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending&&s.f?.control?.id!==j.key
   const show=j.kind==='delegate'?'Sous-agent · ':''
   const problem=['failed','refused','unknown','paused','decision'].includes(j.phase)
   return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+
@@ -393,7 +386,7 @@ function display(m){
   return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
-    '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Transmis pendant le travail':'Sera lu à la prochaine pause')+'</small>':'')+
+    '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Consigne envoyée':'En file pour le prochain tour')+'</small>':'')+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
 wakeNote(j)+priorActivity(m,openStates)+
@@ -453,10 +446,10 @@ export function renderConversation({end=false,earlier=false}={}){
   mountMinimap($('.chat'),host)
   keepOpen(host)
   if(player)wirePlayer()
-  if(earlier)host.scrollTop=host.scrollHeight-old+previous
-  else if(end||near)host.scrollTop=host.scrollHeight
-  else if(anchor?.isConnected)host.scrollTop+=anchor.getBoundingClientRect().top-offset
-  else host.scrollTop=previous
+  // Réaffecter scrollTop, même à valeur identique, peut casser un geste en cours.
+  const next=earlier?host.scrollHeight-old+previous:end||near?Math.max(0,host.scrollHeight-host.clientHeight):
+    anchor?.isConnected?host.scrollTop+anchor.getBoundingClientRect().top-offset:previous
+  if(Math.abs(host.scrollTop-next)>.5)host.scrollTop=next
   maybePrepareBrief()
   refreshAside().catch(()=>{})
 }

@@ -15,6 +15,7 @@ export function mountMinimap(chatHost, feedHost) {
   if (!chatHost || !feedHost) return
   let rail = chatHost.querySelector('.timelineMinimap')
   let preview = chatHost.querySelector('.minimapPreview')
+  feedHost._releaseMinimap?.()
   const items = [...feedHost.querySelectorAll('.transcript > .mine, .transcript > article[data-message]')]
   if (items.length < MIN_ITEMS) {
     rail?.remove()
@@ -41,25 +42,33 @@ export function mountMinimap(chatHost, feedHost) {
   for (let i = 0; i < Math.min(items.length, MAX_TICKS); i++) {
     picked.push(items[Math.min(items.length - 1, Math.floor(i * step))])
   }
-  rail.innerHTML = picked.map((node, idx) => {
+  const html = picked.map((node, idx) => {
     const mine = node.classList.contains('mine')
     const label = excerpt(node)
     return '<button type="button" class="mmTick' + (mine ? ' isMine' : '') + '" data-mm-idx="' + idx +
       '" data-mm-tip="' + esc(label) + '" aria-label="' + esc(label) + '"></button>'
   }).join('')
+  if (rail._content !== html) {
+    rail.innerHTML = html
+    rail._content = html
+    preview.hidden = true
+  }
 
   const ticks = [...rail.querySelectorAll('.mmTick')]
-  let active = -1
+  let active = ticks.findIndex(node => node.classList.contains('active'))
   let raf = 0
 
   function syncActive() {
     raf = 0
     if (!feedHost.isConnected || !ticks.length) return
-    const top = feedHost.scrollTop + feedHost.clientHeight * 0.25
+    // Les deux positions sont dans le même repère, même en mosaïque.
+    const top = feedHost.getBoundingClientRect().top + feedHost.clientHeight * 0.25
     let best = 0
-    for (let i = 0; i < picked.length; i++) {
-      if (picked[i].offsetTop <= top) best = i
-      else break
+    let high = picked.length
+    while (best + 1 < high) {
+      const mid = (best + high) >> 1
+      if (picked[mid].getBoundingClientRect().top <= top) best = mid
+      else high = mid
     }
     if (best !== active) {
       if (active >= 0 && ticks[active]) ticks[active].classList.remove('active')
@@ -68,9 +77,13 @@ export function mountMinimap(chatHost, feedHost) {
     }
   }
 
-  if (feedHost._mmScroll) feedHost.removeEventListener('scroll', feedHost._mmScroll)
-  feedHost._mmScroll = () => { if (!raf) raf = requestAnimationFrame(syncActive) }
-  feedHost.addEventListener('scroll', feedHost._mmScroll, { passive: true })
+  const onScroll = () => { if (!raf) raf = requestAnimationFrame(syncActive) }
+  feedHost.addEventListener('scroll', onScroll, { passive: true })
+  feedHost._releaseMinimap = () => {
+    feedHost.removeEventListener('scroll', onScroll)
+    if (raf) cancelAnimationFrame(raf)
+    delete feedHost._releaseMinimap
+  }
   syncActive()
 
   rail.onmouseover = e => {

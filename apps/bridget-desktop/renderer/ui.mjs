@@ -208,7 +208,8 @@ let hintTimeout,hintFor
 export function hideHint(){
   clearTimeout(hintTimeout)
   hintFor=null
-  $('#hint').hidden=true
+  const hint=$('#hint')
+  if(!hint.hidden)hint.hidden=true
 }
 function showHint(el){
   hideHint()

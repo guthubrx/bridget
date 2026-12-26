@@ -1,3 +1,4 @@
+import { fontSettings } from './typography.mjs'
 import { projectsPane } from './project-marks.mjs'
 import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
   input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique } from './ui.mjs'
@@ -616,6 +617,7 @@ function settings(id='',node){
   const appearance=window.ThemeKit.creerSectionApparence(theme,{groupe:'Bureau',ordre:2,description:'Choisir les thèmes clair et sombre et la présentation des icônes.'})
   let sections=[
     section('general','Général','Bureau','gear',1,['liens','dossiers','ouverture','survol','liaisons'],general),appearance,
+    section('fonts','Polices','Bureau','book',2.5,['taille','lecture','caractères','texte','code','terminal','zoom','saisie'],fontSettings),
     ...(stations?[section('devices','Appareils','Bureau','key',5,
       ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],devices),
       section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),

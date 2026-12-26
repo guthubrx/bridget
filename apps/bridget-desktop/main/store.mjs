@@ -26,7 +26,7 @@ const decode = row => {
   if ('snoozed_until' in result || 'latestSnoozedUntil' in result) {
     result.snoozedUntil=Number(row.snoozed_until??row.latestSnoozedUntil??0)||0
   }
-  for(const key of ['lastChoice','options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn','forkedFrom']) {
+  for(const key of ['lastActivity','lastChoice','options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn','forkedFrom']) {
     if(typeof row[key]==='string') result[key]=JSON.parse(row[key])
   }
   return result
@@ -149,6 +149,8 @@ export class Store {
       this.db.exec('ALTER TABLE projects ADD COLUMN business_project TEXT REFERENCES business_projects')
     if(!hasCol('waiting','business_project'))
       this.db.exec('ALTER TABLE waiting ADD COLUMN business_project TEXT')
+    if(!hasCol('waiting','wait_turn'))
+      this.db.exec('ALTER TABLE waiting ADD COLUMN wait_turn TEXT')
 
     if(!hasCol('agents','manual_label_override'))
       this.db.exec('ALTER TABLE agents ADD COLUMN manual_label_override INTEGER NOT NULL DEFAULT 0')
@@ -745,6 +747,11 @@ export class Store {
       agents:this.all(`SELECT a.*,COALESCE(t3.project,p.business_project) business_project,
         COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,f.id AS latest,f.snoozed_until AS latestSnoozedUntil,
         json_extract(f.kairn,'$.item') lastItem,
+        (SELECT json_object('role',m.role,'status',json_extract(m.meta,'$.status'),
+          'ended',json_extract(m.meta,'$.ended'),'partial',json_extract(m.meta,'$.partial'),
+          'inherited',json_extract(m.meta,'$.inherited'),'jobPhase',j.phase,'result',j.result IS NOT NULL)
+          FROM messages m LEFT JOIN jobs j ON j.key=m.job AND j.thread=m.thread
+          WHERE m.thread=f.id ORDER BY m.time DESC,m.id DESC LIMIT 1) lastActivity,
         CASE WHEN f.target=a.id THEN json_patch('{}',json_object('model',json_extract(f.options,'$.model'),
           'engine',json_extract(f.options,'$.engine'),'effort',json_extract(f.options,'$.effort'))) END lastChoice,
         EXISTS(SELECT 1 FROM threads t WHERE t.agent=a.id AND archived=1) AS hasArchived,

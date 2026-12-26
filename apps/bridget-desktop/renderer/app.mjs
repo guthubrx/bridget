@@ -1,3 +1,5 @@
+import {activeTurn} from './turn-states.mjs'
+import { startTypography } from './typography.mjs'
 import {startDiffusion,sharing} from './diffusion.mjs'
 import {startVault,vaultNotice} from './vault-ui.mjs'
 import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
@@ -19,7 +21,7 @@ import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateT
 import { createReceiptReader } from './checks.mjs'
 import { openOutbox,drainOutbox } from './outbox.mjs'
 import { keepEdits } from './documents.mjs'
-import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,tileEvent } from './mosaic.mjs'
+import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,panePage,tileEvent } from './mosaic.mjs'
 import { startFollowVoice } from './follow-voice.mjs'
 
 let refreshEpoch=0, reloadEpoch=0
@@ -55,9 +57,14 @@ async function refresh({keepRevision=false}={}){
 async function reload({resetDraft=false,end=false,background=false}={}){
   const before=s.f,epoch=viewEpoch,token=++reloadEpoch
   if(!before)return refresh()
-  const f=await api.thread({id:before.id})
+  // Une actualisation peut commencer après le clic mais avant le changement
+  // du fil à l'écran. Elle partage alors le même numéro de navigation.
+  const stale=()=>before!==s.f||epoch!==viewEpoch||token!==reloadEpoch&&!resetDraft
+  let f
+  try{f=await api.thread({id:before.id})}
+  catch(error){if(stale())return;throw error}
+  if(stale())return
   if(f?.id!==before.id||current?.id&&current.id!==f.hostStation)throw Error('Impossible de confirmer le poste de cette conversation.')
-  if(epoch!==viewEpoch||token!==reloadEpoch&&!resetDraft)return
   if(before.generation!==f.generation){
     s.streams.clear()
   }else if(before.hasNewer&&!end&&!resetDraft){
@@ -84,7 +91,7 @@ async function reload({resetDraft=false,end=false,background=false}={}){
   if(resetDraft)mountComposer()
   else reconcileDraft(f)
   await refresh()
-  if(epoch!==viewEpoch||s.f?.id!==f.id)return
+  if(epoch!==viewEpoch||s.f!==f)return
   renderConversation({end})
   markVisible()
   if(!background||changed||f.jobs.some(j=>j.task&&done(j)&&!before.jobs.some(k=>k.key===j.key&&done(k))))prepareWork()
@@ -99,7 +106,7 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
   const ticket=beginView()
   await go('save')
   if(ticket!==viewEpoch||s.sending)return
-  const f=id?await api.thread({id,...(link||passage?{around:link?.message||passage||null}:{})}):null
+  const f=id?await api.thread({id,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
   if(ticket!==viewEpoch)return
   if(id&&(!f||f.id!==id||current?.id&&current.id!==f.hostStation))throw Error('Ce fil ne correspond plus au poste choisi.')
   if(link&&(!f||f.offline||f.id!==link.thread||f.agent!==link.agent||f.archived||f.custody!=='active'||
@@ -112,7 +119,7 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
   // Un passage retrouvé dans les messages peut appartenir à un agent caché
   // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
   const found=f&&(link||$('#find').value.trim())&&agent(f.agent)
-  if(found&&next)await reveal(next,found.groupId)
+  if(found&&next)await reveal(next,found.groupId,found.id)
   if(ticket!==viewEpoch)return
   // Une frappe ou un dépôt peut arriver pendant la lecture du fil suivant.
   await go('save')
@@ -242,7 +249,7 @@ function poll(){
       schedulePoll(document.hidden?30000:15000)
       return
     }
-    const live=s.f?.messages.some(m=>['running','queued','pending'].includes(m.meta?.status))||s.f?.jobs.some(j=>!done(j)&&Date.now()-j.started<10*60000)
+    const live=s.f?.messages.some(m=>activeTurn(m.meta?.status))||s.f?.jobs.some(j=>!done(j)&&Date.now()-j.started<10*60000)
     schedulePoll(document.hidden?6000:live?700:2500)
     return
   }
@@ -301,6 +308,7 @@ async function incoming(e){
   else document.dispatchEvent(new CustomEvent('native',{detail:e}))
 }
 async function start(){
+  startTypography()
   setAsker(askDialog)
   await initialize()
   if(browser)openOutbox(stations?.outboxOwner,current?.id)

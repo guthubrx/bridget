@@ -6,12 +6,12 @@
 .panelContent .line .hit,.panelContent .bar .hit{flex:1}
 .panelContent h2,.panelContent h3{margin:0}
 .panelContent h2+p,.panelContent h3+p{margin-top:5px!important}
-.panelContent .stack .line>h2{font-size:16px}
-.panelContent .ava{width:33px;height:33px;font-size:13px;border-radius:10px}
+.panelContent .stack .line>h2{font-size:1rem}
+.panelContent .ava{width:33px;height:33px;font-size:.8125rem;border-radius:10px}
 .panelContent .formEnd{position:sticky;bottom:-22px;background:var(--panel);padding:10px 0 15px;border-top:var(--line)}
 .tab .bt>span{max-width:180px}
 .fileList{display:grid;min-width:0;gap:2px;grid-template-columns:100%}
-.fileList .fileRow{min-width:0;max-width:100%;font-size:13px;font-weight:450}
+.fileList .fileRow{min-width:0;max-width:100%;font-size:.8125rem;font-weight:450}
 .fileRow[data-act=folder] svg{color:var(--accent)}
 .fileRow svg{color:var(--muted)}
 .pic,.lightbox img{max-width:100%;border-radius:8px;display:block;margin:auto;border:var(--line);padding:0;overflow:hidden}
@@ -24,14 +24,14 @@
 .webPage{height:100%;gap:0;overflow:hidden}
 .webControls{padding:7px;gap:3px;border-bottom:var(--line)}
 .webControls label>span{display:none}
-.webControls .field input{font-size:12px;padding:4px 8px;min-height:31px}
+.webControls .field input{font-size:.75rem;padding:4px 8px;min-height:31px}
 .webControls .bt.ico{width:25px;height:28px}
-#desktop .webControls .primary{font-size:12px;padding:0 9px;min-width:0;height:30px}
+#desktop .webControls .primary{font-size:.75rem;padding:0 9px;min-width:0;height:30px}
 .webMount{min-height:40px;flex:1;display:grid;place-items:center}
 #terminal{background:var(--panel);height:var(--th,220px);flex:none}
 .terminalBar{padding:3px 9px 5px 15px;border-bottom:var(--line);flex:none;height:38px;gap:5px}
 .terminalBar small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.terminalBar strong{font-size:12.5px}
+.terminalBar strong{font-size:.78125rem}
 .terminalBar .ico{width:27px;height:27px}
 /* L’ajustement du terminal calcule les colonnes sur toute la boîte de montage. */
 .console{flex:1;min-width:0;min-height:0;margin:9px 10px 6px 15px;overflow:hidden;letter-spacing:normal}
@@ -41,7 +41,7 @@
 
 .sourceBlock>*+*,.record>*+*{margin-top:7px}
 .sourceBlock>p,.sourceBlock>div{white-space:pre-wrap;overflow-wrap:anywhere}
-.sourceBlock li,.sourceBlock p{user-select:text;font-size:13px}
+.sourceBlock li,.sourceBlock p{user-select:text;font-size:.8125rem}
 .segment{background:var(--surface);border:var(--line);border-radius:11px;padding:4px;gap:3px}
 .segment .bt{flex:1}
 #desktop .segment .isOn{background:var(--panel);box-shadow:0 1px 5px #0000000c}
@@ -54,9 +54,9 @@
 .record[open] summary::after{transform:rotate(225deg)}
 .record[open] summary{color:var(--accent);margin-bottom:10px}
 .record .bt{max-width:100%}
-.record time{font-weight:450;font-size:11px}
+.record time{font-weight:450;font-size:.6875rem}
 .record img{max-width:100%}
-.receiptState .status{font-size:12px;margin-bottom:8px;padding:3px 8px}
+.receiptState .status{font-size:.75rem;margin-bottom:8px;padding:3px 8px}
 .receiptState .problem{margin-top:10px}
 .summaryBox,.askSection{padding:14px;background:var(--surface);border:var(--line);border-radius:10px}
 .summaryBox p{max-height:180px;overflow:auto}
@@ -71,13 +71,13 @@
 .promptFields legend{font-weight:600}
 .answerOption{display:flex;align-items:start;gap:8px;margin-top:8px;padding:9px 5px;cursor:pointer}
 .answerOption:has(input:checked){background:var(--tint);border-radius:8px}
-.answerOption span{font-size:13px;font-weight:550}
+.answerOption span{font-size:.8125rem;font-weight:550}
 .answerOption small{font-weight:425}
 .promptFields textarea{margin-top:8px}
-.prompt kbd{font-size:13px;font-weight:620;padding:2px 6px;border-radius:4px;border:var(--line)}
+.prompt kbd{font-size:.8125rem;font-weight:620;padding:2px 6px;border-radius:4px;border:var(--line)}
 .located{outline:2px solid var(--accent-border);outline-offset:8px;border-radius:10px}
 @container(max-width:345px){
-  .segment .bt{font-size:11px}
+  .segment .bt{font-size:.6875rem}
   .segment .bt svg{display:none}
 }
 
@@ -87,7 +87,7 @@
 .desktopModal.proofWindow{width:min(1080px,94vw)}
 .proofWindow .modalBody{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
 .proofView{min-height:0;max-height:calc(100dvh - 238px);overflow:auto;border-radius:8px;overscroll-behavior:contain}
-.proofView pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font-size:13px}
+.proofView pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font-size:.8125rem}
 .proofImage{display:block;width:100%;padding:0;background:var(--surface);cursor:zoom-in}
 .proofImage img{display:block;max-width:100%;max-height:calc(100dvh - 238px);margin:auto}
 .proofImage.actual{width:max-content;min-width:100%;cursor:zoom-out}

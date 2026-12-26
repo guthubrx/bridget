@@ -147,7 +147,7 @@ export async function measures(owner,relay,p,ids){
 export async function journey(page,owner,ids,output,source,verifyConnection,verifyMachines){
   const before=await owner.call('thread',{id:ids.f})
   const draft=await page.inputValue('#msg')
-  const side=id=>page.click('#links [data-id="'+id+'"]')
+  const side=id=>page.click('.as-sidebar [data-act="destination"][data-id="'+id+'"]')
   const act=(name,id)=>page.locator('[data-act="'+name+'"]'+(id?'[data-id="'+id+'"]':'')).first().click()
   const save=async name=>{
     await page.mouse.move(1,1)
@@ -264,10 +264,11 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await page.waitForSelector('#right .missionReceipt')
   const modelFits=()=>page.locator('.route').evaluate(route=>{
     const cut=x=>x.clientWidth&&x.scrollWidth>x.clientWidth+1
-    return ![route,...route.querySelectorAll('span:not(.routeShort)')].some(cut)
+    return ![route,...route.querySelectorAll('span')].some(cut)
   })
-  for(const width of [1220,1366,1420]){
+  for(const width of [1220,1230,1310,1366,1420]){
     await page.setViewportSize({width,height:900})
+    await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))))
     assert.ok(await modelFits(),'Le modèle reste lisible à '+width+' px avec le reçu ouvert.')
   }
   await save('unifie-06-travail')

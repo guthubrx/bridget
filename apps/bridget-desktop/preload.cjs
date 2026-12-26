@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 const methods = [
  'transferInfo','prepareTransfer','commitTransfer','resumeTransfer','abortTransfer',
- 'stations','vault','vaultOpen','displayPosts','devices','deviceCode','devicePolicy','deviceRevoke','changes','upload','overview','subscription',
+ 'stations','vault','vaultOpen','displayPosts','devices','deviceCode','devicePolicy','deviceRevoke','changes','upload','uploadPart','overview','subscription',
  'findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','fork','held','archiveList','archiveImport','syncControl','syncStatus','savePiece',
  'tree','project','editProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess','businessProject','assignBusinessProject','agent','newThread','startConversation','thread','list','editThread','draft','changeTarget','back',
  'send','receipt','inspect','intervene','context','openFiles','attach','preview','readCode','writeCode','appendExcerpt','browser','layouts','codeReceipt','piece','pieceData','folder','folders','diff','terminal','input',

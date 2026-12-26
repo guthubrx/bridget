@@ -8,28 +8,31 @@ import { spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
+import { PieceUploads,checkFilename } from './piece-uploads.mjs'
+import { storedLimit,downloadSize,fileCount } from '../renderer/piece-limits.mjs'
+import { PieceDelivery } from './piece-delivery.mjs'
+export {storedLimit}
 
 const pty=()=>createRequire(import.meta.url)('node-pty')
 const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif'}
 const outside=path=>path==='..'||path.startsWith('..'+sep)||isAbsolute(path)
 const fileLimit=12*1024*1024
-// Le stockage d'un original et l'envoi à un moteur ont des limites distinctes.
-// Une pièce de 32 Mio tient dans une ligne de transfert de 48 Mio après encodage.
-export const storedLimit=32*1024*1024
 const decoder=new TextDecoder('utf-8',{fatal:true})
 function asText(data){
   if(data.includes(0))return null
   try{return decoder.decode(data)}catch{return null}
 }
-export async function bounded(path,limit=fileLimit) {
+export async function bounded(path,limit=fileLimit,slice) {
   const fd=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
   try {
     const info=await fd.stat()
-    requireThat(info.isFile()&&info.size<=limit,'Cette pièce doit être un fichier ordinaire de moins de '+Math.ceil(limit/1024/1024)+' Mio.')
-    const data=Buffer.alloc(info.size)
+    requireThat(info.isFile()&&info.size<=limit,'Choisissez un fichier ordinaire de '+Math.ceil(limit/1024/1024)+' Mio au maximum.')
+    if(slice)requireThat(slice.total===info.size&&Number.isSafeInteger(slice.at)&&slice.at>=0&&slice.at<=info.size,
+      'Cette pièce est incomplète ou la position demandée est invalide.')
+    const data=Buffer.alloc(slice?Math.min(downloadSize,info.size-slice.at):info.size)
     let pos=0
     while(pos<data.length){
-      const {bytesRead}=await fd.read(data,pos,data.length-pos,pos)
+      const {bytesRead}=await fd.read(data,pos,data.length-pos,pos+(slice?.at||0))
       if(!bytesRead)break
       pos+=bytesRead
     }
@@ -60,7 +63,10 @@ export function git(cwd,args) {
     '-c','core.quotePath=false',...args],{cwd,env:{...environment(),GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'}})
 }
 export class Workspace {
-  constructor(store,dir){this.store=store;this.dir=dir;this.terminals=new Map()}
+  constructor(store,dir){
+    this.store=store;this.dir=dir;this.terminals=new Map()
+    this.delivery=new PieceDelivery(join(dirname(dir),'remises'),this.uploads)
+  }
   async project(folder,{importName}={}){
     let root,present=true
     try{
@@ -132,13 +138,16 @@ export class Workspace {
   async attach(p,path,fromProject=false){
     const file=fromProject?await this.inside(p,path):path
     requireThat((await lstat(file)).isFile(),'Choisissez un fichier ordinaire.')
-    const bytes=await bounded(file)
+    const bytes=await bounded(file,storedLimit)
     return this.saveBytes(p,basename(file),bytes)
   }
+  uploads=new PieceUploads()
+  uploadPart(p,q,device){
+    return this.uploads.receive(device,p.id,q,(name,bytes)=>this.saveBytes(p,name,bytes))
+  }
   async saveBytes(p,name,bytes,source){
-    requireThat(typeof name==='string'&&name.length>0&&name.length<=512&&basename(name)===name&&!/[\p{Cc}\\]/u.test(name),'Nom de pièce invalide.')
-    requireThat(Buffer.isBuffer(bytes)&&bytes.length<=(source?storedLimit:fileLimit),
-      source?'L’original dépasse 32 Mio.':'Cette pièce dépasse 12 Mio.')
+    checkFilename(name)
+    requireThat(Buffer.isBuffer(bytes)&&bytes.length<=storedLimit,'Cette pièce dépasse 32 Mio.')
     const id=randomUUID(),size=bytes.length
     const mime=imageTypes[extname(name).toLowerCase()]||(asText(bytes)===null?'application/octet-stream':'text/plain')
     await mkdir(this.dir,{recursive:true,mode:0o700})
@@ -164,16 +173,21 @@ export class Workspace {
     const file=this.file(p,id)
     if(infoOnly)return {name:file.name,size:file.size,mime:file.mime}
     if(file.size>fileLimit){
+      if(file.mime!=='text/plain')return {name:file.name,size:file.size,mime:file.mime,large:true}
       const bytes=await bounded(join(this.dir,id),storedLimit)
       requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
-      const text=file.mime==='text/plain'?asText(bytes)?.slice(0,128*1024):undefined
+      const text=asText(bytes)?.slice(0,128*1024)
       return {name:file.name,size:file.size,mime:file.mime,text,large:true}
     }
     return describe(file.name,await bounded(join(this.dir,id)))
   }
   // Contenu d'origine, pour l'enregistrer depuis un navigateur.
-  async pieceData(p,id){
+  async pieceData(p,id,offset){
     const file=this.file(p,id)
+    if(offset!==undefined){
+      const bytes=await bounded(join(this.dir,id),storedLimit,{at:offset,total:file.size})
+      return {offset,size:file.size,name:file.name,mime:file.mime,data:bytes.toString('base64')}
+    }
     const bytes=await bounded(join(this.dir,id),storedLimit)
     requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
     return {name:file.name,mime:file.mime,data:bytes.toString('base64')}
@@ -195,24 +209,54 @@ export class Workspace {
     requireThat((await lstat(full)).isDirectory()&&[homedir(),'/Volumes'].some(r=>full===r||!outside(relative(r,full))),'Ce dossier n’est pas accessible depuis Bridget Desktop.')
     return full
   }
-  async content(p,files,local) {
-    requireThat(Array.isArray(files)&&files.length<=12,'Joignez au plus douze pièces.')
+  async content(p,files,local,{masked=false,room=64000}={}) {
+    requireThat(Array.isArray(files)&&files.length<=fileCount,'Joignez au plus douze pièces.')
     const out=[]
-    let size=0
+    let textSize=0,images=0
     for(const entry of files) {
       const f=this.file(p,entry.id)
-      size+=f.size
-      requireThat(size<=(local?fileLimit:64000),local?'Les pièces dépassent 12 Mio.':'Bridget reçoit du texte dans la limite de 64 Ko. Réduisez les pièces.')
-      requireThat(f.mime==='text/plain'||(local&&f.mime.startsWith('image/')),
-        local?'Le modèle local reçoit du texte ou des images.':'Le canal de message Bridget reçoit du texte. La pièce reste sur le poste du fil.')
-      if(f.mime==='text/plain')out.push({name:f.name,text:asText(await bounded(join(this.dir,f.id)))})
+      const text=f.mime==='text/plain'
+      if(!local&&(!text||f.size+Buffer.byteLength(f.name)+128>room)){
+        requireThat(!masked,'« '+f.name+' » ne peut pas être masquée par Silenio. Joignez un extrait de texte à protéger. Rien n’a été envoyé.')
+        out.push({name:f.name,source:f})
+        continue
+      }
+      if(!text){
+        requireThat(local&&f.mime.startsWith('image/'),'Le modèle local reçoit du texte ou des images. Vérifiez « '+f.name+' ».')
+        requireThat(!masked,'Silenio ne masque pas les images. Retirez « '+f.name+' » pour conserver la protection locale.')
+        images+=f.size
+        requireThat(images<=2*storedLimit,'Les images dépassent 64 Mio pour le modèle local. Répartissez-les entre plusieurs messages.')
+        continue
+      }
+      textSize+=f.size
+      requireThat(textSize<=fileLimit,'Les pièces de texte dépassent 12 Mio pour le modèle local.')
+      const bytes=await bounded(join(this.dir,f.id))
+      const value=asText(bytes)
+      requireThat(bytes.length===f.size&&value!==null,'La copie de « '+f.name+' » est incomplète. Joignez de nouveau la pièce.')
+      out.push({name:f.name,text:value})
+      room-=f.size+Buffer.byteLength(f.name)+128
     }
     return out
+  }
+  async deliverParts(parts,host,permitted) {
+    for(const piece of parts){
+      if(!piece.source)continue
+      const f=piece.source
+      try{
+        const bytes=await bounded(join(this.dir,f.id),storedLimit)
+        requireThat(bytes.length===f.size,'Copie incomplète. Joignez de nouveau la pièce.')
+        const {path}=await this.delivery.deliver(host,f.name,bytes,permitted)
+        piece.reference={nom:f.name,chemin:path,octets:f.size}
+      }catch(error){
+        const reason=error.syscall?'Vérifiez la copie et l’espace libre sur le poste.':error.message
+        throw Error('« '+f.name+' » reste dans le fil. '+reason+' Aucun message envoyé.')
+      }
+    }
   }
   async imageData(files) {
     return Promise.all(files.filter(f=>f.mime.startsWith('image/')).map(async f=>{
       requireThat(uuid(f.id),'Pièce invalide.')
-      return (await bounded(join(this.dir,f.id))).toString('base64')
+      return (await bounded(join(this.dir,f.id),storedLimit)).toString('base64')
     }))
   }
   terminal(p,cols,rows,emit) {
