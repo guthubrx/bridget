@@ -46,6 +46,16 @@ class RulesTests(unittest.TestCase):
             self.assertEqual(result["verdict"], "send")
             self.assertIn("authorized_service_tiers", result["guidance"])
 
+    def test_resume_and_continue_do_not_remove_real_blockers(self):
+        for code, action, hint in (
+            ("expected_base_commit_mismatch", "bridget_auto_delegate", "HEAD actuel"),
+            ("permission_not_inherited", "bridget_task_continue", "changement de fournisseur"),
+        ):
+            for flags in ({}, {"blocking": True}, {"unexpected": True}):
+                result = evaluate(code, action, **flags)
+                self.assertEqual(result["verdict"], "send")
+                self.assertIn(hint, result["guidance"])
+
     def test_graph_escalation_requires_confirmed_correction(self):
         code, action = "routing_candidate_unavailable", "bridget_delegate_graph"
         facts = ("escalation_effort_explicit", "effort_not_exposed", "corrected")
@@ -454,7 +464,7 @@ class RulesTests(unittest.TestCase):
             )
             self.assertTrue(res["catalog_unavailable"])
             self.assertEqual(res["verdict"], "send")
-        sample = next(iter(catalog.load().values()))
+        sample = next(row for row in catalog.load().values() if row["requires"])
         for entries in [
             [sample, sample],
             [dict(sample, action="*")],

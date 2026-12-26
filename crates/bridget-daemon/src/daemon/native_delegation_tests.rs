@@ -708,6 +708,8 @@ fn spec174_base_mismatch_guide_sans_changer_le_refus() {
     assert_eq!(result["status"], "refused");
     assert_eq!(result["code"], "expected_base_commit_mismatch");
     let recovery = result["detail"]["recovery"].as_str().unwrap();
+    assert!(recovery.contains("resume_task_id"));
+    assert!(recovery.contains("HEAD actuel"));
     assert!(recovery.contains("même SHA complet"));
     assert!(recovery.contains("nouvelle request_id"));
     assert!(recovery.contains("si une tâche existe, suivez-la"));
@@ -15261,6 +15263,19 @@ fn native151_boite_phases_absentes_orphelines_et_accusees() {
 }
 
 #[test]
+fn reprise_status_service_tier_only_when_admitted() {
+    let (mut st, config, _rx, _reader) = fixture("tier-view");
+    let mut task = tache_151(&mut st, "tier");
+    for full in [false, true] {
+        task.service_tier = None;
+        assert!(task_view(&task, None, full).get("service_tier").is_none());
+        task.service_tier = Some("priority".into());
+        assert_eq!(task_view(&task, None, full)["service_tier"], "priority");
+    }
+    cleanup(&config);
+}
+
+#[test]
 fn native151_vue_table_et_detail() {
     let (mut st, config, _rx, _reader) = fixture("vue-table");
     let mut task = tache_151(&mut st, "vue");
@@ -15926,6 +15941,13 @@ pub(super) fn continuation172_parent() -> bridget_transport::protocol::ProviderP
 
 #[test]
 fn spec172_continuation_parent_turn_renewal_preserves_permission_ceiling() {
+    let guidance = failure("permission_not_inherited");
+    assert!(
+        guidance["detail"]["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("changement de fournisseur")
+    );
     let frozen = continuation172_parent();
     let mut current = frozen.clone();
     current.run_id = "run:851".into();
