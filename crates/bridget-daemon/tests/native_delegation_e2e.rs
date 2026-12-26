@@ -1,5 +1,7 @@
 //! Session148 : vrai daemon/superviseur/wrapper, fournisseur Claude/GLM fermé.
 //! Aucun T3, secret utilisateur, réseau fournisseur ou modèle réel.
+#[path = "support/native_group.rs"]
+mod native_group;
 #[path = "fixtures/remote_worker_162.rs"]
 mod remote_worker_162;
 #[allow(dead_code)]
@@ -11,8 +13,7 @@ use bridget_daemon::desired_state::{DesiredStateStore, path_for_daemon_db};
 use bridget_daemon::fleet::{FleetConfig, FleetSupervisor, SpawnOrder, SpawnSubmission};
 use bridget_daemon::idempotency::IdempotencyStore;
 use bridget_daemon::managed_process::{
-    BootstrapReady, ManagedMarker, ManagedMarkerStore, group_exists, process_birth, signal_group,
-    wait_group_gone,
+    BootstrapReady, ManagedMarker, ManagedMarkerStore, group_exists, process_birth, wait_group_gone,
 };
 use bridget_transport::protocol::{NativeDelegationRequest, SpawnOwnership, SpawnPosture};
 use bridget_transport::{DaemonToWrapper, WrapperToDaemon};
@@ -326,53 +327,11 @@ impl Fixture {
         self.native_groups.push(marker.clone());
         marker
     }
-    fn await_native_group_gone(pgid: u32) {
-        let gone =
-            wait_group_gone(pgid, Duration::from_secs(6), Duration::from_millis(20)).unwrap();
-        if !thread::panicking() {
-            assert!(gone, "groupe natif isolé encore présent : {pgid}");
-        }
-    }
     fn stop_native_groups(&mut self) {
-        for marker in &self.native_groups {
-            // Le marqueur était lu pendant que cette fixture possédait l'enfant.
-            // Une naissance différente interdit tout signal au PID réutilisé.
-            if !group_exists(marker.pgid).unwrap_or(false) {
-                continue;
-            }
-            let Some(birth) = process_birth(marker.pgid).ok() else {
-                // Le leader peut finir avant ses descendants. Ne pas leur
-                // envoyer de signal sans naissance attestée ; attendre leur EOF.
-                Self::await_native_group_gone(marker.pgid);
-                continue;
-            };
-            if birth != marker.birth {
-                continue;
-            }
-            let observed = Command::new("/bin/ps")
-                .args(["-ww", "-p", &marker.pgid.to_string(), "-o", "command="])
-                .output()
-                .unwrap();
-            let command = String::from_utf8_lossy(&observed.stdout);
-            match process_birth(marker.pgid).ok() {
-                Some(birth) if birth == marker.birth => {}
-                None => {
-                    Self::await_native_group_gone(marker.pgid);
-                    continue;
-                }
-                Some(_) => continue,
-            }
-            // Un processus qui finit perd sa ligne de commande : Linux affiche
-            // alors `[bridget]`. Ne rien lui signaler, attendre sa fin.
-            if command.trim().is_empty() || command.starts_with('[') {
-                Self::await_native_group_gone(marker.pgid);
-                continue;
-            }
-            assert!(fixture_binary201(&command));
-            assert!(!command.to_lowercase().contains("firefox"));
-            signal_group(marker.pgid, libc::SIGTERM).unwrap();
-            Self::await_native_group_gone(marker.pgid);
-        }
+        native_group::stop(
+            &self.native_groups,
+            &["BRIDGET_TEST_OLD_BINARY", "BRIDGET_TEST_NEW_BINARY"],
+        );
     }
     fn human_grant(&self) {
         let (mut master, mut slave) = (-1, -1);
