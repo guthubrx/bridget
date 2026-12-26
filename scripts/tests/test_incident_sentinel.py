@@ -940,6 +940,76 @@ class IncidentSentinelTests(unittest.TestCase):
         con.execute("UPDATE idempotency_records SET state='terminal',public_result_kind='accepted'")
         self.assertFalse(alerts(now=1200, state="idle"))
 
+    def test_silent_interproject_recovery_needs_both_receipts_and_no_other_request(self):
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)")
+        old, new = "mcp-123-12345678-1", "mcp-123-12345680-3"
+        reports = [
+            f"Envoi {old} au pilote X refusé avec cross_project_reason_required (a vers b). "
+            f"Nouvel envoi motivé {new} admis. Résolu, aucune intervention demandée.",
+            f"Mission af12bc34. Refus déterministe cross_project_reason_required pour {old} "
+            "du projet a vers le pilote X du projet b. Nouvelle demande avec motif admise en file. "
+            "Aucun blocage restant.",
+        ]
+        con.execute("INSERT INTO ledger VALUES ('report', 150, 'src', 'maint', '')")
+        con.execute("INSERT INTO ledger VALUES (?, 110, 'src', 'dst', 'texte')", (new,))
+
+        def alerts(body=reports[0], now=200, state="busy"):
+            con.execute("UPDATE ledger SET body=? WHERE id='report'", (body,))
+            live = {"dst": {"state": state}}
+            return [r["key"] for r in sentinel.detect_silent_maintainer_reports(
+                con, "maint", now, window_secs=100, stuck_secs=120, live_agents=live)]
+
+        def field(value):
+            return len(value).to_bytes(8, "big") + value
+
+        def envelope(key, ts):
+            return (b"bridget/client-send/v1\0" + field(b"scope") + field(key.encode()) +
+                    field(b"dst") + field(b"texte") + b"controls" + field(ts.to_bytes(8, "big")))
+
+        alert = ["silent_report:report"]
+        self.assertEqual(alerts(), alert)
+        con.execute("""INSERT INTO idempotency_records VALUES
+                    ('scope','send',?,?,'terminal','rejected','cross_project_reason_required',NULL,100,999),
+                    ('scope','send',?,?,'dispatching',NULL,NULL,NULL,110,999)""",
+                    (old, envelope(old, 100), new, envelope(new, 110) + b"bridget/cross-project/v1\0" + field(b"motif")))
+        self.assertEqual(alerts(), alert)
+        msg = {"id": new, "from": "src", "to": "dst", "body": "texte", "reply": False,
+               "cross_project_reason": "motif", "_delivery_mode": "queued_peer_busy"}
+        con.execute("""INSERT INTO send_deliveries VALUES
+                    (1,'d','scope','send',?,'inst',1,'dispatching',999,?,'dst',0,NULL)""",
+                    (new, json.dumps(msg)))
+        for report in reports:
+            self.assertEqual(alerts(report), [])
+            self.assertEqual(alerts(report, state="idle"), alert)
+            self.assertEqual(alerts(report, now=251), alert)
+            self.assertEqual(alerts(report + " Mais un envoi est bloqué."), alert)
+        self.assertEqual(alerts(reports[0].replace(new, old)), alert)
+        con.execute("UPDATE send_deliveries SET phase='acked',acked_at=160")
+        self.assertEqual(alerts(), alert)
+        con.execute("UPDATE idempotency_records SET state='terminal',public_result_kind='accepted' "
+                    "WHERE idempotency_key=?", (new,))
+        self.assertEqual(alerts(state="idle"), [])
+        for change in (
+            "UPDATE ledger SET sender='other' WHERE id='report'",
+            "UPDATE ledger SET body='autre' WHERE target='dst'",
+            "UPDATE send_deliveries SET phase='indeterminate'",
+            "UPDATE send_deliveries SET message_bytes='{}'",
+            "UPDATE idempotency_records SET public_result_category='autre'",
+            "UPDATE idempotency_records SET canonical_bytes=X'00' WHERE issued_at=100",
+            "UPDATE idempotency_records SET issuer_scope='other' WHERE issued_at=100",
+            "INSERT INTO ledger SELECT * FROM ledger WHERE target='dst'",
+            "DROP TABLE idempotency_records",
+        ):
+            with self.subTest(change=change):
+                con.execute("SAVEPOINT change")
+                con.execute(change)
+                self.assertEqual(alerts(), alert)
+                con.execute("ROLLBACK TO change")
+                con.execute("RELEASE change")
+
     def test_silent_read_recovery_requires_matching_member_and_no_other_problem(self):
         con = create_fixture_db(":memory:")
         self.addCleanup(con.close)
