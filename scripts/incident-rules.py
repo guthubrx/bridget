@@ -67,6 +67,8 @@ FACTS = (
     "corrected_send_confirmed",
     "thread_receipt_differs",
     "thread_ack_confirmed",
+    "thread_history_position_only",
+    "thread_cursor_matches_last_ack",
     "commit_missing_locally",
     "source_head_unresolved",
 )
