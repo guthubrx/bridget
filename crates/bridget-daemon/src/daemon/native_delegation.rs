@@ -13303,7 +13303,7 @@ fn remote_parent_proof(
     state: &Arc<Mutex<DaemonState>>,
     owner: &str,
     parent: &bridget_transport::protocol::ProviderPermissions,
-    admitted: Option<&Task>,
+    authority_task: Option<&Task>,
 ) -> Result<String, String> {
     use bridget_transport::protocol::*;
     let source = {
@@ -13348,7 +13348,7 @@ fn remote_parent_proof(
         Ok(permission_digest)
     } else {
         if let Some((digest, error)) =
-            super::origin_proof::sources(state, owner, parent, None, admitted)?
+            super::origin_proof::sources(state, owner, parent, None, authority_task)?
         {
             if error.is_some() {
                 return Err("remote_parent_proof_invalid".into());
@@ -14957,7 +14957,7 @@ fn start_remote_task_with(
             _ => return Err("permission_attestation_unavailable".into()),
         }
     };
-    remote_parent_proof(state, &owner, parent, admitted.then_some(&authority_task))?;
+    remote_parent_proof(state, &owner, parent, Some(&authority_task))?;
     let permit = {
         let st = state.lock().recover_poison();
         let task = st
