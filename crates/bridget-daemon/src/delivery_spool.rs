@@ -3,6 +3,7 @@ use bridget_transport::protocol::DaemonToWrapper;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub(crate) fn private_connection(path: &Path) -> Result<Connection, String> {
     let parent = path.parent().ok_or("spool_parent_missing")?;
@@ -125,6 +126,15 @@ impl DeliverySpool {
         if foreign {
             return Err("spool_instance_changed".into());
         }
+        // Les anciennes lignes restent sans horodatage : aucun délai inventé.
+        let dated: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox244') WHERE name='received_at')",
+            [], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !dated {
+            conn.execute("ALTER TABLE inbox244 ADD COLUMN received_at INTEGER", [])
+                .map_err(|e| e.to_string())?;
+        }
         Ok(Self {
             conn,
             instance: instance.into(),
@@ -179,7 +189,7 @@ impl DeliverySpool {
         }
         self.conn
             .execute(
-                "INSERT INTO inbox244(delivery_id,instance,message_id,frame) VALUES(?1,?2,?3,?4)",
+                "INSERT INTO inbox244(delivery_id,instance,message_id,frame,received_at) VALUES(?1,?2,?3,?4,unixepoch())",
                 params![delivery_id, self.instance, message.id, bytes],
             )
             .map_err(|e| e.to_string())?;
@@ -192,16 +202,22 @@ impl DeliverySpool {
         Ok(())
     }
     pub(crate) fn next(&mut self) -> Result<Option<DaemonToWrapper>, String> {
+        self.next_with_wait().map(|row| row.map(|(frame, _)| frame))
+    }
+
+    // Conserver la première réception, même après reconnexion. La file mémoire
+    // impute déjà cette attente au délai de réponse, jamais au budget du tour.
+    pub(crate) fn next_with_wait(&mut self) -> Result<Option<(DaemonToWrapper, Instant)>, String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        let first: Option<(i64, usize)> = tx
+        let first: Option<(i64, usize, u64)> = tx
             .query_row(
-                "SELECT seq,length(frame) FROM inbox244 ORDER BY seq LIMIT 1",
+                "SELECT seq,length(frame),max(0,unixepoch()-coalesce(received_at,unixepoch())) FROM inbox244 ORDER BY seq LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some((seq, len)) = first else {
+        let Some((seq, len, waited)) = first else {
             return Ok(None);
         };
         if len >= bridget_transport::jsonl::MAX_DAEMON_FRAME_BYTES {
@@ -217,12 +233,15 @@ impl DeliverySpool {
         {
             return Err("spool_instance_changed".into());
         }
+        let received = Instant::now()
+            .checked_sub(Duration::from_secs(waited))
+            .ok_or("spool_wait_out_of_range")?;
         // Avant Seen seulement. Si le processus s'arrête ensuite, le maître
         // reprend la même remise ; les reçus existants interdisent un doublon.
         tx.execute("DELETE FROM inbox244 WHERE seq=?1", [seq])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(Some(frame))
+        Ok(Some((frame, received)))
     }
 }
 
@@ -261,6 +280,35 @@ mod tests {
             mid_turn_ok: None,
         }
     }
+    #[test]
+    fn spool_wait_survives_reopen_and_replay_without_changing_deadlines() {
+        let root = std::env::temp_dir().join(format!("spool-wait-{}", uuid::Uuid::new_v4()));
+        let path = root.join("queue.sqlite");
+        let mut original = frame("wait");
+        if let DaemonToWrapper::DeliverIdempotent { message, .. } = &mut original {
+            message.deadline_at = Some(150);
+            message.reply_timeout = Some(60);
+        }
+        let spool = DeliverySpool::open(&path, "instance").unwrap();
+        spool.defer(&original).unwrap();
+        spool
+            .conn
+            .execute("UPDATE inbox244 SET received_at=unixepoch()-3600", [])
+            .unwrap();
+        drop(spool);
+        let mut spool = DeliverySpool::open(&path, "instance").unwrap();
+        spool.defer(&original).unwrap();
+        let (actual, received) = spool.next_with_wait().unwrap().unwrap();
+        assert!(received.elapsed() >= Duration::from_secs(3600));
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+        assert!(!spool.has_pending());
+        drop(spool);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn spec253_replay_metadata_never_increases_mid_turn_authority() {
         let root = std::env::temp_dir().join(format!("spool253-{}", uuid::Uuid::new_v4()));
