@@ -68,3 +68,15 @@ test('la règle de façade est idempotente et réversible, sans toucher aux autr
   assert.throws(()=>transform(base+base))
   assert.throws(()=>transform(updated.replace('GET HEAD','POST'),true))
 })
+
+test('un lien autorisé conserve le fil et le poste sur le portail associé',()=>{
+  const source=readFileSync(new URL('../renderer/portal-entry.js',import.meta.url),'utf8')
+  const link='#fil=exemple-1&poste=atelier&message=231&vue=usage'
+  for(const [hash,kept] of [[link,true],['#fil=liste',true],[link+'&poste=test',false],[link+'&bt=exemple',false],['#fil=test&compte=exemple',false]]){
+    const window={},location={pathname:'/bureau/',search:'',hash}
+    const history={replaceState(){location.hash=''}}
+    runInNewContext(source,{URLSearchParams,window,history,location})
+    assert.equal(location.hash,kept?hash:'')
+    assert.equal(window.bridgetAccountTarget,undefined)
+  }
+})

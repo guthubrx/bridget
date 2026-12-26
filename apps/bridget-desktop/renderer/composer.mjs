@@ -1,3 +1,4 @@
+import {scanSecrets,guardText} from './secret-text.mjs'
 import {preceding} from './passage.mjs'
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
@@ -240,6 +241,16 @@ export function controls(){
 function changed(){
   const ed=editor
   ed?.speech?.stop()
+  const msg=$('#msg')
+  const value=scanSecrets(msg.value)
+  if(value.text!==msg.value){
+    msg.value=value.text
+    ed?.rich?.refreshTokens()
+    toast('Valeur masquée. Pour l’utiliser, ouvrez le coffre avec /secret.')
+  }else if(/(?:^|\s)\/secret[ \t]*$/u.test(msg.value)){
+    msg.value=msg.value.replace(/\/secret[ \t]*$/u,'')
+    queueMicrotask(()=>{if(ed===editor&&msg.isConnected)doAction('vault')})
+  }
   if(localDraft()){
     try{
       keepOutboxDraft({...s.f,version:ed.version,generation:ed.generation},$('#msg').value)
@@ -371,6 +382,7 @@ export function mountComposer(){
       return files
     }),
     onTextMutated:changed,
+    onSecret:values=>doAction('vault',values),
     onOpenImage:(fileId,name)=>openImageLightbox(f.project,fileId,name),
     onError:fail,
   })
@@ -390,7 +402,7 @@ export function mountComposer(){
         e.preventDefault()
         if(recalled==null)original=field.value
         recalled=prior.id
-        field.value=prior.body
+        field.value=scanSecrets(prior.body).text
         field.setSelectionRange(0,0);updateButtons();size()
         return
       }
@@ -527,6 +539,7 @@ async function contactScope(a,project,fresh=false){
 async function send(){
   editor?.speech?.stop()
   if(!editor||s.sending||$('#send').disabled)return
+  guardText($('#msg').value)
   const ed=editor,f=s.f
   s.sending=true
   updateButtons()
@@ -537,6 +550,7 @@ async function send(){
         businessProject:agent(f.target)?.business_project||null},field.value.trim())
       ed.local=outboxDraft(ed.id)
       field.value=''
+      ed.rich?.refreshTokens()
       updateButtons()
       size()
       await go('paintOutbox',true)
@@ -545,14 +559,16 @@ async function send(){
     await save()
     if(s.f?.id!==ed.id)throw Error('La conversation a changé avant l’envoi.')
     const key=crypto.randomUUID(),field=$('#msg'),text=field.value
+    guardText(text)
     const expectedChoice=s.f.choice
     const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope})
     // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
     await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
     field.value=''
+    ed.rich?.refreshTokens()
     size()
     const giveBack=async()=>{
-      if(s.f?.id===f.id&&field.isConnected&&!field.value){field.value=text;size()}
+      if(s.f?.id===f.id&&field.isConnected&&!field.value){field.value=text;ed.rich?.refreshTokens();size()}
       await go('hideSending')
     }
     try{

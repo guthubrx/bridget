@@ -319,3 +319,94 @@ dialog.browserCrop{width:min(94vw,900px)}
   .browserModes,.screenInput{flex-wrap:wrap}
   .appEntry{padding:4px 5px}
 }
+
+/* Le coffre suit les commandes et les dialogues de la fenêtre. */
+.vaultTool.needsReply{position:relative}
+.vaultTool.needsReply:after{content:"";position:absolute;inset:2px 2px auto auto;width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--panel)}
+.protectedToken,.vaultSuccess,.vaultKind,.vaultPair{display:inline-flex;align-items:center;gap:7px;border-radius:8px;background:var(--tint);padding:7px 10px;color:var(--text);font-weight:550;line-height:1.55}
+.protectedToken,.vaultKind{padding:3px 8px;font-size:12px}
+.protectedToken{gap:4px}
+.vaultDialog .modalBody{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.vaultDialog .modalBody>:empty{display:none}
+.vaultDialog .stack{min-width:0;gap:13px}
+.vaultDialog .note,.vaultDialog .problem{margin:0;line-height:1.55}
+.vaultDialog .vaultSuccess{font-size:14px}
+.vaultBanner{padding-block:0 14px;border-bottom:var(--line)}
+.vaultLine{gap:8px}
+.vaultLine>:last-child:not(:only-child),.vaultLine>.primary{margin-inline-start:auto}
+.vaultLine strong{overflow-wrap:anywhere}
+.vaultLine strong,.vaultDialog .detail{font-size:13px}
+.vaultDialog .vaultPair{font:600 19px/1.6 var(--mono);letter-spacing:.08em;justify-content:center;user-select:text}
+.vaultDialog code{user-select:text;white-space:nowrap;font-family:var(--mono)}
+.vaultReview,.vaultDivider,.vaultAlerts{display:grid;gap:12px}
+.vaultReview{background:var(--tint);border-radius:11px;padding:13px}
+.vaultReview h3,.vaultDivider h3{margin:0;font-size:14px}
+.vaultDivider{border-top:var(--line);padding-top:12px}
+.vaultDivider>.bt{color:var(--text);justify-self:center}
+.vaultChoice{display:flex;width:100%;padding:10px;justify-content:flex-start;gap:10px;text-align:left;height:auto}
+.vaultChoice svg{color:var(--muted);flex:none}
+.vaultChoice span,.vaultDialog .detail strong{white-space:normal;overflow-wrap:anywhere}
+.vaultDialog .detail{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:9px 0;border-bottom:var(--line)}
+.vaultDialog .detail span{color:var(--muted)}
+.vaultDialog .detail strong{max-width:70%;text-align:right;user-select:text}
+.vaultResults{overflow:auto;max-height:min(34dvh,310px);overscroll-behavior:contain}
+.vaultResults .note{padding:12px 0}
+.vaultBody[aria-busy=true]{cursor:progress;opacity:.76}
+.vaultDialog .field:focus-within>span{color:var(--text);font-weight:600}
+.vaultReview .vaultLine small{color:var(--text-2)}
+.vaultReview code{font-size:13px;font-weight:550}
+.vaultReview button{min-height:32px}
+.vaultDialog .modalBody{scrollbar-color:var(--border) transparent;scrollbar-width:thin}
+@media (max-width:359px){
+ .browser #appShell .as-topbar #tools:has(.moreWork) .bt.vaultTool:not(.needsReply){display:none}
+}
+@media (max-width:620px){
+ .browser #appShell .as-topbar #tools:has(.moreWork) .bt:is(.browserTool,.mosaicTool){display:none}
+ .vaultLine>.bt span,.vaultDivider>.bt span{white-space:normal}
+ .vaultDivider>.bt{height:auto;min-height:36px}
+}
+@media (max-width:415px){
+ .browser #appShell .as-topbar #tools:has(.moreWork):has(.vaultLock) .bt.vaultTool:not(.needsReply){display:none}
+ .vaultDialog .vaultLine{gap:6px}
+ .vaultDialog .vaultBody>.vaultLine:has([data-v=save]){display:grid;grid-template-columns:1fr;gap:10px}
+ .vaultDialog .vaultBody>.vaultLine:has([data-v=save]) .bt{margin:0;min-height:36px;justify-content:center}
+}
+
+
+/* Protection dès le chargement. Seule la surface explicitement dessinée
+   ci-dessous est visible, y compris si un autre dialogue tente de s'ouvrir. */
+html[data-diffusion] body>:not(#desktop),
+html[data-diffusion] #desktop>:not(#diffusion),
+html[data-diffusion] #desktop>:not(#diffusion) *{visibility:hidden!important;pointer-events:none!important}
+html[data-diffusion] #desktop dialog:not(#diffusion),html[data-diffusion] #desktop dialog:not(#diffusion)::backdrop{display:none!important}
+#diffusion{color:var(--text);background:var(--panel);border:0;width:100vw;max-width:none;height:100dvh;max-height:none;inset:0;padding:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;overflow:hidden}
+#diffusion::backdrop{background:var(--panel)}
+#diffusion header,#diffusion footer,.broadcastKicker,#shareTitle,.broadcastBlank{display:flex;align-items:center;gap:12px}
+#diffusion header,#diffusion footer{min-height:56px;padding:11px 22px;gap:9px;justify-content:space-between;flex-wrap:wrap}
+#diffusion header{border-bottom:var(--line)}
+#diffusion footer{border-top:var(--line);padding-block:16px}
+#diffusion footer p,.broadcastBlank p{font-size:13px;font-weight:550;margin:0}
+#diffusion footer small,.broadcastBlank p{color:var(--muted)}
+#shareTitle{font-size:16px;margin-right:auto}
+#shareTitle svg,.broadcastKicker svg,.broadcastBlank svg{color:var(--accent)}
+.broadcastLog{overflow:auto;overscroll-behavior:contain;padding:22px max(5vw,calc(50vw - 380px)) 38px}
+.broadcastKicker{font-size:14px;font-weight:600;gap:10px;padding-block:4px 18px;border-bottom:var(--line)}
+.broadcastPhase{background:var(--tint);padding:3px 9px;border-radius:20px;font-size:12px}
+.broadcastLog article{max-width:83%;margin:24px 0}
+.broadcastLog strong{font-size:14px}
+.broadcastLog p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;margin:6px 0 0}
+.broadcastLog .fromMe{background:var(--surface);padding:15px 19px;border-radius:16px 16px 3px 16px;margin-left:auto;max-width:72%}
+.broadcastBlank{flex-direction:column;justify-content:center;height:80%;text-align:center}
+.broadcastBlank strong{font-size:20px}
+.abstractText{display:grid;gap:10px;padding:12px 0 4px;filter:blur(3px)}
+.abstractText i{display:block;width:94%;height:8px;border-radius:10px;background:color-mix(in srgb,var(--muted) 32%,transparent)}
+.abstractText i:nth-child(2){width:78%}
+.abstractText i:last-child{width:53%}
+body:not(.browser) #diffusion header{padding-left:88px}
+@media (max-width:620px){
+ #diffusion header,#diffusion footer{padding:10px 14px;gap:6px}
+ #diffusion [data-share=lock] span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ #diffusion [data-share=lock]{padding:4px 7px;gap:0}
+ #diffusion .bt{font-size:12px}
+ #shareTitle{font-size:14px;gap:6px}
+}

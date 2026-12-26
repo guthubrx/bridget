@@ -1,3 +1,4 @@
+import {vaultButtons} from './vault-ui.mjs'
 import { agentBody,rowData,previewAgents } from './agent-peek.mjs'
 import { ancestry, projectOf } from './identity.mjs'
 import { emblem,loadMarks } from './project-marks.mjs'
@@ -492,16 +493,18 @@ export function navigation(){
     entry('usage','ChartNoAxesCombined','Consommation','Jetons mesurés par Bridget, coût estimé et abonnements partagés. Ouvre tous les projets.'))
 }
 function mobileWork(_id,el){
-  if(!s.f||s.screen)return
+  if((!s.f&&!s.p)||s.screen)return
   const action=(act,glyph,name,id)=>item(act,glyph,name,name,id)
-  popup(el,action('agentUsage','ChartNoAxesCombined','Consommation de l’agent')+
-    (s.p?action('showBrowser','Globe','Navigateur')+action('panel','Files','Fichiers du projet','files')+
+  popup(el,(s.f?action('agentUsage','ChartNoAxesCombined','Consommation de l’agent')+
+    action('mosaic','PanelsTopLeft','Mosaïque'):'')+
+    (vaultButtons()&&!$('#tools .vaultTool')?.offsetWidth?action('vault','KeyRound','Coffre'):'')+
+    (s.p?(s.f?action('showBrowser','Globe','Navigateur'):'')+action('panel','Files','Fichiers du projet','files')+
       action('panel','GitCompare','Modifications du projet','diff')+
       action('togglePanel','PanelRight',s.panel?'Fermer le volet':'Afficher le volet'):'')+
     action('theme',theme.etat().estSombre?'Sun':'Moon',theme.etat().estSombre?'Thème clair':'Thème sombre'))
 }
 export function header(){
-  const themeButton=button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
+  const themeButton=vaultButtons()+button('diffusion','ScreenShare','','Diffusion. Masquer les conversations, les outils et les données privées avant de partager cet écran.','shareTool','','','Diffusion')+button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
   if(s.screen){
     draw($('#heading'),'<strong class="screenTitle">'+esc(s.screenTitle)+'</strong>')
     draw($('#tools'),button('returnToWork','MessagesSquare',s.f?'Revenir au fil':'Revenir au bureau',
@@ -529,7 +532,7 @@ export function header(){
     (remote()?sep:tool('web','PanelRightOpen','Aperçu web local dans le volet du Mac.')+sep+
     button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':'')))+
     button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
-    themeButton+(f&&browser?button('mobileWork','Ellipsis','','Fichiers, modifications, consommation et apparence.','moreWork',null,'aria-haspopup="true"','Autres outils'):'')+
+    themeButton+((f||s.p)&&browser?button('mobileWork','Ellipsis','',f?'Fichiers, modifications, consommation et apparence.':'Fichiers, modifications et apparence.','moreWork',null,'aria-haspopup="true"','Autres outils'):'')+
     (f&&!f.archived?button('mobileComposerTools','SlidersHorizontal','','Options de ce fil. Modèle, voix et délégation.','mobileComposerTools',null,
       'id="mobileComposerTools" data-popup="true" aria-haspopup="true"'+(s.offline?' disabled':'')):''))
 }

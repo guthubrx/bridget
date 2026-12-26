@@ -25,7 +25,7 @@ export async function evidence(page,output,name){
         return new URL(asset.pathname.slice(8),root).href
       return asset.href
     }
-    const clone=document.documentElement.cloneNode(true)
+    const clone=document.implementation.createHTMLDocument().importNode(document.documentElement,true)
     clone.querySelectorAll('script,meta[http-equiv]').forEach(n=>n.remove())
     clone.querySelectorAll('link[href]').forEach(link=>link.href=local(link.getAttribute('href')))
     clone.querySelectorAll('img[src]').forEach(img=>img.src=local(img.getAttribute('src')))
@@ -33,7 +33,8 @@ export async function evidence(page,output,name){
       const original=document.querySelectorAll(selector)
       clone.querySelectorAll(selector).forEach((el,i)=>{
         const src=original[i]
-        if(el.tagName==='TEXTAREA')el.textContent=src.value
+        if(src.type==='password')el.removeAttribute('value')
+        else if(el.tagName==='TEXTAREA')el.textContent=src.value
         else if(el.tagName==='SELECT'){
           Array.from(el.options).forEach((opt,n)=>opt.toggleAttribute('selected',n===src.selectedIndex))
         }else{el.setAttribute('value',src.value);el.toggleAttribute('checked',src.checked)}

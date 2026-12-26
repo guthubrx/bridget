@@ -1,3 +1,4 @@
+import {guardText} from '../renderer/secret-text.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { chmodSync, lstatSync, mkdirSync, existsSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
@@ -835,6 +836,7 @@ export class Store {
     return this.getThread(id)
   }
   draft(id,version,draft){
+    guardText(draft?.text)
     draft={files:[],...draft}
     requireThat(typeof draft.text==='string' && draft.text.length<=150000 && Array.isArray(draft.files) && draft.files.length<=12,'Brouillon trop volumineux.')
     const change=this.run('UPDATE threads SET draft=?, version=version+1 WHERE id=? AND version=?',json(draft),id,version)

@@ -1,3 +1,5 @@
+import {startDiffusion,sharing} from './diffusion.mjs'
+import {startVault,vaultNotice} from './vault-ui.mjs'
 import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
 import { initialize,beginView,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
@@ -274,6 +276,8 @@ function changed(e){
   },100)
 }
 async function incoming(e){
+  if(e?.type==='vault-request')return vaultNotice()
+  if(sharing()&&['shortcut','open-thread'].includes(e?.type))return
   tileEvent(e)
   if(e?.type==='stream-disconnected'){schedulePoll(120);return}
   if(e?.station&&current?.id&&e.station!==current.id)return
@@ -317,6 +321,8 @@ async function start(){
     await go('save')
     if(turn===viewEpoch&&!s.sending)changeStation(id)
   },open:q=>selectView(typeof q==='string'?{id:q}:q),home:home=>selectView({home})})
+  startVault()
+  await startDiffusion()
   startPicker()
   startComposer()
   startConversation()

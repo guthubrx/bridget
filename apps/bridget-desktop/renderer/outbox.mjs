@@ -1,3 +1,4 @@
+import {guardText} from './secret-text.mjs'
 // Seul le navigateur associé qui a préparé un message conserve sa copie.
 // Le poste décide de sa remise avec les règles ordinaires du fil.
 let prefix=null
@@ -22,6 +23,7 @@ function write(key,state){
 export const outboxRows=thread=>prefix?read(scope(thread)).rows:[]
 export const outboxDraft=thread=>prefix?read(scope(thread)).draft:null
 export function keepOutboxDraft(f,text){
+  guardText(text)
   const key=scope(f.id),state=read(key)
   state.draft={text,version:f.version,generation:f.generation,target:f.target}
   write(key,state)
@@ -34,6 +36,7 @@ export function clearOutboxDraft(thread,expected){
   write(key,state)
 }
 export async function stageOutbox(f,text){
+  guardText(text)
   return lock(()=>{
     const key=scope(f.id),state=read(key)
     if(state.rows.length>=20)throw Error('Vingt messages sont déjà sur cet appareil.')
@@ -46,6 +49,7 @@ export async function stageOutbox(f,text){
   })
 }
 export async function changeOutbox(thread,id,text){
+  guardText(text)
   return lock(()=>{
     const key=scope(thread),state=read(key)
     const row=state.rows.find(item=>item.key===id)

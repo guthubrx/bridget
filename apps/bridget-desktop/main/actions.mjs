@@ -1,3 +1,4 @@
+import {guardText} from '../renderer/secret-text.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { requireThat, uuid } from './store.mjs'
 import { enabled, missionArgs, respondArgs, taskProgress } from './bridge.mjs'
@@ -173,6 +174,7 @@ export class Actions {
     return job
   }
   async queueOffline({key,thread,target,text,businessProject=null}){
+    guardText(text)
     const {store}=this
     requireThat(uuid(key)&&typeof text==='string'&&text.trim()&&text.length<=150000,'Ce message doit contenir du texte.')
     requireThat(businessProject===null||uuid(businessProject),'Projet du message incorrect.')
@@ -217,6 +219,7 @@ export class Actions {
     return receipt()
   }
   async send(q,wait=true,again=false){
+    guardText(q.text)
     const {store}=this
     // Un message mis en attente suit les réglages de la conversation. Un extrait
     // en préparation dans la saisie reste réservé au message suivant.
@@ -793,6 +796,8 @@ export class Actions {
     return latest
   }
   async intervene(key,operation,args={}){
+    guardText(args.text)
+    guardText(args.answer)
     const j=this.store.job(key)
     requireThat(j&&!closed.has(j.phase),'La demande est déjà close.')
     const p=this.store.must('projects',j.project)

@@ -65,7 +65,7 @@ export function peerSettings(config,dir){
   // certificat ni son identifiant ne sont acceptés par notre serveur.
   const auxiliary=dir+'.applications'
   const extra=join(auxiliary,'postes.json')
-  const sources=!config.presentationOnly&&existsSync(extra)?JSON.parse(personal(extra)):[]
+  const sources=!config.receiverOnly&&!config.dispatchOnly&&!config.presentationOnly&&existsSync(extra)?JSON.parse(personal(extra)):[]
   requireThat(Array.isArray(sources)&&sources.length<=20,'Liste de présentation incorrecte.')
   for(const entry of [...config.peers,...sources]){
     const {id:name,label,origin}=entry
@@ -96,6 +96,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
   async function handle(req,res){
     const from=fingerprints.get(req.socket.getPeerCertificate().fingerprint256)
     requireThat(req.socket.authorized&&from,'Poste non associé.')
+    requireThat(!config.receiverOnly||req.method==='POST'&&req.url==='/bureau/1', 'Liaison de remise uniquement.')
     if(!config.presentationOnly&&req.method==='GET'&&req.url==='/bureau/1/events'){
       req.socket.setNoDelay?.(true)
       req.socket.setTimeout?.(0)
@@ -109,6 +110,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
     const packet=await readRequest(req,max)
     requireThat(packet?.version===version&&packet.to===id&&packet.from===from,'Identité ou version du poste invalide.')
     const {op,body,device}=packet
+    requireThat(!config.receiverOnly||op==='admin'&&body?.action==='vaultDeliver','Liaison de remise uniquement.')
     let value
     if(op==='pilot'){
       requireThat(pilot&&body?.to===id,'Ce poste ne reçoit pas de commandes de navigation.')
@@ -144,10 +146,11 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
   function retry(){
     pending=listen().catch(()=>{if(!closing)timer=setTimeout(retry,30000)})
   }
-  await listen()
-  async function invoke(to,op,body,device,readOnly=false){
+  if(!config.dispatchOnly)await listen()
+  async function invoke(to,op,body,device,readOnly=false,allowed){
     const peer=peers.get(to)
     requireThat(peer,'Poste non associé.')
+    requireThat(!config.receiverOnly&&(!config.dispatchOnly||op==='admin'&&body?.action==='vaultDeliver'),'Envoi non autorisé.')
     requireThat(!config.presentationOnly&&(!peer.browserOnly||op==='pilot'||op==='view'&&body?.name==='browser'),
       'Ce poste ne présente que des applications.')
     const data=JSON.stringify({version,from:id,to,op,device,body})
@@ -175,16 +178,25 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
       const opening=setTimeout(()=>req.destroy(),5000)
       req.on('socket',socket=>{
         reused=Boolean(req.reusedSocket||socket.authorized&&!socket.connecting)
-        if(reused)clearTimeout(opening)
-        else socket.once('secureConnect',()=>clearTimeout(opening))
+        const connected=()=>{
+          clearTimeout(opening)
+          if(!allowed)return
+          // Une révocation pendant la négociation interdit toute écriture.
+          try{
+            if(socket.authorized&&allowed()&&!req.destroyed)return req.end(data)
+          }catch{}
+          req.destroy(Error(offline))
+        }
+        if(reused)connected()
+        else socket.once('secureConnect',connected)
       })
       req.on('close',()=>clearTimeout(opening))
       req.on('error',error=>{
         const certificate=error.message===unverified||/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER/.test(error.code||'')
         doneError(Object.assign(Error(certificate?unverified:offline),{temporary:transient.has(error.code)}))
       })
-      req.setTimeout(op==='admin'&&!['anchorScope','anchors','measures'].includes(body?.action)?3600000:body?.name==='changes'?6000:readOnly&&reused?15000:125000,()=>req.destroy())
-      req.end(data)
+      req.setTimeout(op==='admin'&&['vault','vaultDeliver'].includes(body?.action)?45000:op==='admin'&&!['anchorScope','anchors','measures'].includes(body?.action)?3600000:body?.name==='changes'?6000:readOnly&&reused?15000:125000,()=>req.destroy())
+      if(!allowed)req.end(data)
     })
   }
   // Copies de consultation en mémoire, bornées pour tout le poste, cloisonnées
@@ -240,7 +252,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
   function openPeerWatcher(to){
     const peer=peers.get(to)
     requireThat(peer,'Poste non associé.')
-    requireThat(!config.presentationOnly&&!peer.browserOnly,'Les événements de ce poste ne sont pas accessibles.')
+    requireThat(!config.receiverOnly&&!config.dispatchOnly&&!config.presentationOnly&&!peer.browserOnly,'Les événements de ce poste ne sont pas accessibles.')
     let watcher=peerWatchers.get(to)
     if(watcher)return watcher
     watcher={listeners:new Set(),req:null,rl:null,timer:null,active:false,gen:0,retryDelayMs:2000}
@@ -329,7 +341,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
     notify,
     subscribeEvents,
     forget:device=>{for(const [k,v] of copies)if(v.device===device)remove(k)},
-    manage:(to,body)=>invoke(to,'admin',body,undefined,body?.action==='measures'||body?.action==='anchorScope'||body?.action==='anchors'||body?.action==='list'),
+    manage:(to,body,allowed)=>invoke(to,'admin',body,undefined,body?.action==='measures'||body?.action==='anchorScope'||body?.action==='anchors'||body?.action==='list',allowed),
     incoming:()=>server.listening,
     async close(){
       closing=true
