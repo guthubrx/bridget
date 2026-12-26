@@ -173,16 +173,37 @@ pub(super) fn preflight_auto_delegate_static(
             Ok(())
         }
         Err(code) if code.starts_with("routing_candidate_unavailable:") => {
+            let filters = admission_filters(request);
+            let req_model = filters.model.as_deref().unwrap_or("(non précisé)");
+            let req_engine = filters.engine.as_deref().unwrap_or("(auto)");
+            if code == "routing_candidate_unavailable:catalogue_no_match"
+                && let Some(tier) = request.service_tier.as_deref()
+            {
+                let mut relaxed = filters.clone();
+                relaxed.service_tier = None;
+                if registry
+                    .select_routing_candidates(&coordinator, &relaxed)
+                    .is_ok_and(|avail| !avail.is_empty())
+                {
+                    let tier_label = if bridget_transport::provider_catalogue::catalogue_token(tier)
+                    {
+                        tier
+                    } else {
+                        "(invalide)"
+                    };
+                    return Err((
+                        code.clone(),
+                        format!(
+                            "Niveau de service non autorisé dans le catalogue actif (engine={req_engine}, model={req_model}, service_tier={tier_label}, code={code}). La combinaison moteur/modèle existe, mais authorized_service_tiers n'autorise pas ce niveau dans les profils actifs. Consultez bridget_capabilities (fleet.connection_catalogues) ou demandez au responsable Bridget de l'activer."
+                        ),
+                    ));
+                }
+            }
             let mut detail = String::new();
             if code == "routing_candidate_unavailable:catalogue_axis_model" {
-                let relaxed = RoutingCandidateFilters {
-                    service_tier: request.service_tier.clone(),
-                    engine: request.engine.clone(),
-                    model: None,
-                    machine_id: request.machine_id.clone(),
-                    connection_id: request.connection_id.clone(),
-                    effort: None,
-                };
+                let mut relaxed = filters.clone();
+                relaxed.model = None;
+                relaxed.effort = None;
                 if let Ok(avail) = registry.select_routing_candidates(&coordinator, &relaxed) {
                     let models: Vec<String> = avail
                         .into_iter()
@@ -199,8 +220,6 @@ pub(super) fn preflight_auto_delegate_static(
                     }
                 }
             }
-            let req_model = request.model.as_deref().unwrap_or("(non précisé)");
-            let req_engine = request.engine.as_deref().unwrap_or("(auto)");
             Err((
                 code.clone(),
                 format!(
@@ -272,24 +291,8 @@ fn neutral_context_admissible(
     Ok(())
 }
 
-fn routing_admission_plan(
-    registry: &AgentRegistry,
-    coordinator_machine_id: &str,
-    request: &AutoDelegateV2,
-) -> Result<RoutingAdmissionPlan, String> {
-    let policy = registry
-        .routing_policy()
-        .filter(|policy| policy.enabled)
-        .cloned()
-        .ok_or("routing_policy_unavailable")?;
-    if let Some(ref pin) = request.pin {
-        pin.validate()
-            .map_err(|_| "auto_admission_invalid:pin_invalid".to_string())?;
-    }
-    if request.context.is_some() && request.service_tier.is_some() {
-        return Err("neutral_context_options_invalid".into());
-    }
-    let filters = RoutingCandidateFilters {
+fn admission_filters(request: &AutoDelegateV2) -> RoutingCandidateFilters {
+    RoutingCandidateFilters {
         service_tier: request.service_tier.clone(),
         engine: request
             .pin
@@ -309,7 +312,27 @@ fn routing_admission_plan(
             .or_else(|| request.machine_id.clone()),
         connection_id: request.connection_id.clone(),
         effort: request.effort.clone(),
-    };
+    }
+}
+
+fn routing_admission_plan(
+    registry: &AgentRegistry,
+    coordinator_machine_id: &str,
+    request: &AutoDelegateV2,
+) -> Result<RoutingAdmissionPlan, String> {
+    let policy = registry
+        .routing_policy()
+        .filter(|policy| policy.enabled)
+        .cloned()
+        .ok_or("routing_policy_unavailable")?;
+    if let Some(ref pin) = request.pin {
+        pin.validate()
+            .map_err(|_| "auto_admission_invalid:pin_invalid".to_string())?;
+    }
+    if request.context.is_some() && request.service_tier.is_some() {
+        return Err("neutral_context_options_invalid".into());
+    }
+    let filters = admission_filters(request);
     let mut annotated_candidates = registry
         .select_routing_candidates(coordinator_machine_id, &filters)?
         .into_iter()
@@ -8128,7 +8151,7 @@ fn failure(code: &str) -> Value {
             "detail":{"message":message,"stage":"catalogue_selection",
                 "cause":"no_active_declared_combination","scope":"this_admission",
                 "verification":"Ce fait local décrit le catalogue, la politique de la machine coordinatrice et les contraintes à cet instant, avant toute sonde de cette tentative. Il ne prouve ni refus du modèle par le fournisseur, ni problème d’abonnement, de compte ou d’installation, ni état actuel.",
-                "recovery":"Lisez bridget_capabilities puis fleet.options en conservant machine_id, engine, connection_id, model et effort demandés. Vérifiez aussi les contraintes de la politique coordinatrice : une option déclarée peut être exclue par ces contraintes. Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; une demande en attente ou d’issue inconnue ne permet aucun remplacement. Après correction du catalogue ou de la politique sans changement de l’enveloppe, un rejeu strict exige not_recorded et la fin confirmée de tout appel concurrent. Un reçu déjà conservé garde son canon et son propre parcours.",
+                "recovery":"Lisez bridget_capabilities puis fleet.options en conservant machine_id, engine, connection_id, model, effort et service_tier demandés (pour service_tier, vérifiez aussi authorized_service_tiers dans fleet.connection_catalogues). Vérifiez aussi les contraintes de la politique coordinatrice : une option déclarée peut être exclue par ces contraintes. Ne changez aucun axe imposé pour contourner le refus. Consultez detail.admission et suivez toute tâche connue ; une demande en attente ou d’issue inconnue ne permet aucun remplacement. Après correction du catalogue ou de la politique sans changement de l’enveloppe, un rejeu strict exige not_recorded et la fin confirmée de tout appel concurrent. Un reçu déjà conservé garde son canon et son propre parcours.",
                 "human_action":"Si la combinaison autorisée manque, demandez au responsable Bridget de vérifier sa déclaration, son activation et sa qualification sur la machine prévue. Si une contrainte doit changer, demandez à l’utilisateur laquelle ; ne changez pas de compte, de modèle, de droits ou de machine automatiquement. Conservez request_id et tous les paramètres tant que le sort de la demande n’est pas établi."}});
     }
 
@@ -15603,6 +15626,83 @@ mod catalogue212_tests {
             recovery.contains("tier=A") && recovery.contains("S, C"),
             "{recovery}"
         );
+    }
+
+    #[test]
+    fn inc20261226_preflight_static_names_unauthorized_service_tier_explicitly() {
+        let (shared, config, _rx, _reader, mut request, _root) =
+            super::tests::routing168_fixture(1);
+        request.pin = Some(serde_json::from_value(json!({
+            "engine":"codex","model":"m000","strict":true,"reason":"Vérification du niveau de service"
+        })).unwrap());
+        request.service_tier = Some("priority".into());
+        let reg = shared.lock().unwrap().registry.clone();
+        let (code, detail) =
+            preflight_auto_delegate_static(&reg, "local", &request).expect_err("priority absent");
+        assert_eq!(code, "routing_candidate_unavailable:catalogue_no_match");
+        assert!(
+            detail.contains("model=m000")
+                && detail.contains("service_tier=priority")
+                && detail.contains("authorized_service_tiers"),
+            "{detail}"
+        );
+        request.pin.as_mut().unwrap().model = Some("absent".into());
+        let (_, detail) = preflight_auto_delegate_static(&reg, "local", &request).unwrap_err();
+        assert!(!detail.contains("authorized_service_tiers"), "{detail}");
+        request.pin.as_mut().unwrap().model = Some("m000".into());
+        // Sans service_tier, la même combinaison passe le pré-contrôle.
+        request.service_tier = None;
+        preflight_auto_delegate_static(&reg, "local", &request).expect("sans service_tier");
+        // Le refus AutoV2 générique cite aussi authorized_service_tiers dans recovery.
+        let generic = failure("routing_candidate_unavailable:catalogue_no_match");
+        assert!(
+            generic["detail"]["recovery"]
+                .as_str()
+                .is_some_and(|r| r.contains("authorized_service_tiers")),
+            "{generic}"
+        );
+        drop(shared);
+        super::tests::cleanup(&config);
+    }
+
+    #[test]
+    fn inc20261226_persistent_and_priority_are_independent() {
+        let (shared, config, _rx, _reader, mut request, root) = super::tests::routing168_fixture(1);
+        let path = root.join("routing168.json");
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let caps = &mut value["agents"]["native-test"]["capabilities"]["models"]["m000"];
+        caps["efforts"] = json!(["low", "high", "persistent"]);
+        caps["service_tiers"] = json!(["priority"]);
+        let row = &mut value["routing_policy"]["model_catalog"]["main"][0];
+        row["supported_efforts"] = json!(["low", "high", "persistent"]);
+        row["service_tiers"] = json!(["priority"]);
+        std::fs::write(&path, value.to_string()).unwrap();
+        let reg = AgentRegistry::load_from_path(path).unwrap();
+        for effort in [None, Some("persistent")] {
+            for tier in [None, Some("priority")] {
+                request.effort = effort.map(str::to_owned);
+                request.service_tier = tier.map(str::to_owned);
+                preflight_auto_delegate_static(&reg, "local", &request).unwrap();
+                let pinned = reg
+                    .clone()
+                    .pin_delegation_model("native-test", "m000", effort)
+                    .unwrap()
+                    .pin_delegation_service_tier("native-test", "m000", tier)
+                    .unwrap();
+                let args = &pinned.get("native-test").unwrap().args;
+                assert_eq!(
+                    args.iter()
+                        .any(|a| a == r#"model_reasoning_effort="persistent""#),
+                    effort.is_some()
+                );
+                assert_eq!(
+                    args.iter().any(|a| a == r#"service_tier="priority""#),
+                    tier.is_some()
+                );
+            }
+        }
+        drop(shared);
+        super::tests::cleanup(&config);
     }
 
     #[test]

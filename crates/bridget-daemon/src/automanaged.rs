@@ -392,11 +392,26 @@ pub(crate) fn merge_discovered_models_into_registry_value(
                         .and_then(|v| v.get("efforts"))
                         .and_then(Value::as_array)
                         .is_none_or(Vec::is_empty);
-                if !cap_models.contains_key(&item.model) || needs_efforts {
+                if !cap_models.contains_key(&item.model) {
                     cap_models.insert(
                         item.model.clone(),
                         json!({ "efforts": item.supported_efforts }),
                     );
+                    touched = true;
+                } else if needs_efforts {
+                    // Mettre à jour `efforts` sur place sans écraser d'autres clés
+                    // explicites de la définition (notamment `service_tiers`).
+                    if let Some(obj) = cap_models
+                        .get_mut(&item.model)
+                        .and_then(Value::as_object_mut)
+                    {
+                        obj.insert("efforts".to_string(), json!(item.supported_efforts));
+                    } else {
+                        cap_models.insert(
+                            item.model.clone(),
+                            json!({ "efforts": item.supported_efforts }),
+                        );
+                    }
                     touched = true;
                 }
             }
@@ -2242,6 +2257,68 @@ mod tests {
             .unwrap();
         assert_eq!(fable["supported_efforts"], json!(["low", "medium", "high"]));
         assert_eq!(reg["routing_policy"]["revision"], json!(11));
+    }
+
+    #[test]
+    fn inc20261226_automanaged_backfill_preserves_explicit_service_tiers() {
+        let mut reg = json!({
+            "agents": {
+                "codex-berges": {
+                    "capabilities": {
+                        "models": {
+                            "gpt-6.3-astra": {
+                                "efforts": [],
+                                "service_tiers": ["priority"]
+                            }
+                        }
+                    }
+                }
+            },
+            "routing_policy": {
+                "revision": 42,
+                "connections": [
+                    {"connection_id": "codex-berges", "engine": "codex", "agent_type": "codex-berges", "enabled": true}
+                ],
+                "model_catalog": {
+                    "codex-berges": [
+                        {
+                            "model": "gpt-6.3-astra",
+                            "supported_efforts": [],
+                            "default_effort": null,
+                            "service_tiers": ["priority"],
+                            "provenance": "codex_model_list",
+                            "observed_at": 100
+                        }
+                    ]
+                }
+            }
+        });
+        let mut by_conn = BTreeMap::new();
+        by_conn.insert(
+            "codex-berges".to_string(),
+            vec![DiscoveredModel {
+                model: "gpt-6.3-astra".into(),
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: Some("medium".into()),
+            }],
+        );
+        let added = merge_discovered_models_into_registry_value(&mut reg, &by_conn);
+        assert_eq!(added["codex-berges"], vec!["gpt-6.3-astra"]);
+        assert_eq!(
+            reg.pointer("/agents/codex-berges/capabilities/models/gpt-6.3-astra/efforts")
+                .unwrap(),
+            &json!(["low", "medium", "high"])
+        );
+        assert_eq!(
+            reg.pointer("/agents/codex-berges/capabilities/models/gpt-6.3-astra/service_tiers")
+                .unwrap(),
+            &json!(["priority"])
+        );
+        assert_eq!(
+            reg.pointer("/routing_policy/model_catalog/codex-berges/0/service_tiers")
+                .unwrap(),
+            &json!(["priority"])
+        );
     }
 
     #[test]

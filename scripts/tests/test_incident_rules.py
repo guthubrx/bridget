@@ -40,6 +40,12 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_service_tier_mismatch_still_alerts(self):
+        for action in ("bridget_auto_delegate", "bridget_delegate_graph"):
+            result = evaluate("routing_candidate_unavailable", action, blocking=True)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("authorized_service_tiers", result["guidance"])
+
     def test_graph_escalation_requires_confirmed_correction(self):
         code, action = "routing_candidate_unavailable", "bridget_delegate_graph"
         facts = ("escalation_effort_explicit", "effort_not_exposed", "corrected")
