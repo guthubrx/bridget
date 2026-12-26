@@ -69,6 +69,83 @@ class HeavyWork312Tests(unittest.TestCase):
             fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertEqual(lock.read_text(), "conserver")
 
+    def test_local_m1_uses_fleet_name_and_refuses_exclusion_even_for_tests(self):
+        config = self.root / ".cache/bridget-core/update-host.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"host":"macbook-m1"}')
+        status = {"configured": True, "machines": [{"machine_id": "macbook-m1", "role": "exclue"}]}
+        with patch.object(Path, "home", return_value=self.root), \
+             patch.object(sys, "platform", "darwin"), \
+             patch.object(build.platform, "node", return_value="macbook-pro-de-moi.home"), \
+             patch.object(build, "call_bridget_heavy_work", return_value=(True, status)), \
+             patch.object(build, "configure_build_target", return_value=None), \
+             patch.object(build, "maintain_build_caches", return_value=[]), \
+             patch.object(build.subprocess, "run") as run:
+            self.assertEqual(build.run_local_cargo(self.root, ["test"]), 2)
+            run.assert_not_called()
+            status["machines"][0]["role"] = "ouverte"
+            run.return_value.returncode = 0
+            self.assertEqual(build.run_local_cargo(self.root, ["check", "-j8"]), 0)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[:3], ["/usr/bin/nice", "-n", "19"])
+            self.assertEqual(cmd[-1], "-j4")
+
+    def test_shared_mac_bounds_jobs_and_keeps_stricter_limits(self):
+        for args, limit, expected in (
+            (["-j", "9"], "10", ["-j", "4"]),
+            (["--jobs=8"], "2", ["--jobs=2"]),
+            (["--jobs", "1"], "6", ["--jobs", "1"]),
+            (["-j=10"], "4", ["-j=4"]),
+            (["-j2", "--", "-j9"], "4", ["-j2", "--", "-j9"]),
+        ):
+            with self.subTest(args=args):
+                env = {"CARGO_BUILD_JOBS": limit}
+                cmd = build.shared_mac_command(["cargo", "test", *args], env)
+                self.assertEqual(cmd[3:], ["cargo", "test", *expected])
+                self.assertLessEqual(int(env["CARGO_BUILD_JOBS"]), min(int(limit), 4))
+
+    def test_guardian_limits_mac_child_without_building(self):
+        guardian = self.root / "guardian.py"
+        guardian.write_text(build.REMOTE_GUARDIAN_SCRIPT)
+        cfg = self.root / "cfg.json"
+        cfg.write_text(json.dumps({
+            "work_dir": str(self.root), "archive_path": "unused",
+            "cache_dir": str(self.root / "cache"), "archive_sha256": "0" * 64,
+            "owner_sha": "a" * 40, "build_id": "1234567890ab", "target": "macos-arm64",
+            "cargo_args": ["build"], "custom_command": [sys.executable, "-c",
+                "import os; print(os.getpriority(os.PRIO_PROCESS, 0), os.getenv('CARGO_BUILD_JOBS'), "
+                "file=open('observed', 'w'))"],
+        }))
+        env = {**os.environ, "HOME": str(self.root), "CARGO_BUILD_JOBS": "12"}
+        with subprocess.Popen([sys.executable, str(guardian), str(cfg)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, env=env) as proc:
+            proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0, proc.stdout.read())
+        self.assertEqual((self.root / "observed").read_text().strip(), "19 4")
+
+    def test_guardian_checks_m1_exclusion_after_acquiring_lock(self):
+        guardian = self.root / "guardian.py"
+        guardian.write_text(build.REMOTE_GUARDIAN_SCRIPT)
+        cfg = self.root / "cfg.json"
+        marker = self.root / "started"
+        cfg.write_text(json.dumps({
+            "work_dir": str(self.root), "archive_path": "unused",
+            "cache_dir": str(self.root / "cache"), "archive_sha256": "0" * 64,
+            "owner_sha": "a" * 40, "build_id": "1234567890ab", "target": "macos-arm64",
+            "machine_id": "macbook-m1", "cargo_args": ["build"],
+            "custom_command": ["touch", str(marker)],
+        }))
+        cli = self.root / "bridget"
+        cli.write_text("#!/bin/sh\necho '{\"configured\":true,\"machines\":["
+                       "{\"machine_id\":\"macbook-m1\",\"role\":\"exclue\"}]}'\n")
+        cli.chmod(0o700)
+        env = {**os.environ, "HOME": str(self.root), "BRIDGET_BIN": str(cli)}
+        with subprocess.Popen([sys.executable, str(guardian), str(cfg)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, env=env) as proc:
+            proc.wait(timeout=5)
+            self.assertIn("macbook-m1 exclu", proc.stdout.read())
+        self.assertFalse(marker.exists())
+
     def test_remote_guardian_respects_stop_file(self):
         (self.root / "dot-calcul.stop").touch()
         guardian = self.root / "guardian.py"
