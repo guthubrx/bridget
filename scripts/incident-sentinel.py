@@ -783,6 +783,35 @@ def _short_wait_verified(
     return set(deliveries) == {row["delivery_id"] for row in rows}
 
 
+# Une mention d'erreur de recopie peut conclure un échange. Le texte doit
+# se limiter au bilan de lecture, sans autre demande, et le reçu doit concorder.
+_READ_RECOVERY_RE = re.compile(
+    r"(?:inc-\d{8}-[0-9a-f]{8} *: *)?(?:merci pour l['’]autopsie, )?"
+    r"erreur de recopie (?:des (?:deux derniers |[a-z]+ )?groupes )?du (?:receipt|reçu) not[eé]e\. "
+    rf"reprise (?:d[eé]j[àa] )?effectu[eé]e et v[eé]rifi[eé]e sur (?P<thread>{_UUID_RE.pattern})"
+    r"(?: avec le (?:receipt|reçu) exact(?: en entier)?)? *: *"
+    r"acked_seq(?: atteint)? *= *(?P<seq>[1-9][0-9]{0,17}) \(status=acknowledged\)\. "
+    r"clos(?: c[oô]t[eé] [\w-]+)?\.?",
+    re.I,
+)
+
+
+def _read_recovery_verified(con: sqlite3.Connection, report: sqlite3.Row, body: str) -> bool:
+    match = _READ_RECOVERY_RE.fullmatch(body)
+    if not match:
+        return False
+    try:
+        row = con.execute(
+            "SELECT acked_seq, last_ack_through_seq FROM discussion_members "
+            "WHERE thread_id = ? AND agent_id = ?",
+            (match["thread"].lower(), report["sender"]),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    seq = int(match["seq"])
+    return row is not None and row[0] == row[1] == seq
+
+
 def detect_silent_maintainer_reports(
     con: sqlite3.Connection,
     maintainer_id: str | None,
@@ -847,6 +876,8 @@ def detect_silent_maintainer_reports(
         if _IN_FLIGHT_RE.search(body):
             if _short_wait_verified(con, row, body, now, stuck_secs, live_agents):
                 continue
+        elif row["recent_maint_contact"] and _read_recovery_verified(con, row, body):
+            continue
         # 3) Un avis purement informatif (ex. "Info Kairn : deploye en prod" ou
         #    reponse normale a un echange recent initie par le mainteneur) sans aucun
         #    marqueur d'incident/erreur respecte le contrat intent=information (0 reveil).
