@@ -1144,12 +1144,11 @@ fn spawn_managed(control: &mut Peer, root: &Path, name: &str, command_id: &str, 
     ));
 }
 
-fn wait_named_agents(socket: &Path, expected: &[String], stopped: &[String]) {
+fn wait_named_agents(observer: &mut Peer, expected: &[String], stopped: &[String]) {
     let deadline = Instant::now() + Duration::from_secs(15);
-    let mut control = Peer::register(socket, "persistence-observer");
     loop {
-        control.send(&WrapperToDaemon::ListAgents);
-        let agents = match control.recv() {
+        observer.send(&WrapperToDaemon::ListAgents);
+        let agents = match observer.recv() {
             DaemonToWrapper::AgentList { agents } => agents,
             other => panic!("annuaire de persistance inattendu: {other:?}"),
         };
@@ -1497,8 +1496,9 @@ fn sc005_sc006_persistance_arrets_cooperatifs_et_reconciliation_sigkill() {
             false,
         );
     }
-    wait_named_agents(&daemon.socket, &persistent, &[]);
-    wait_named_agents(&daemon.socket, &ephemeral, &[]);
+    let mut observer = Peer::register(&daemon.socket, "persistence-observer");
+    wait_named_agents(&mut observer, &persistent, &[]);
+    wait_named_agents(&mut observer, &ephemeral, &[]);
 
     let mut cooperative_pgids = Vec::new();
     for cycle in 0..CYCLES {
@@ -1521,7 +1521,8 @@ fn sc005_sc006_persistance_arrets_cooperatifs_et_reconciliation_sigkill() {
         wait_groups_gone(&pgids);
 
         daemon = DaemonProcess::start(&root, false, false);
-        wait_named_agents(&daemon.socket, &persistent, &ephemeral);
+        observer = Peer::register(&daemon.socket, "persistence-observer");
+        wait_named_agents(&mut observer, &persistent, &ephemeral);
     }
 
     let pre_crash_pgids = marker_pgids(&root, &persistent);
@@ -1534,7 +1535,8 @@ fn sc005_sc006_persistance_arrets_cooperatifs_et_reconciliation_sigkill() {
     );
     daemon = DaemonProcess::start(&root, false, false);
     wait_groups_gone(&pre_crash_pgids);
-    wait_named_agents(&daemon.socket, &persistent, &ephemeral);
+    observer = Peer::register(&daemon.socket, "persistence-observer");
+    wait_named_agents(&mut observer, &persistent, &ephemeral);
     let post_crash_pgids = marker_pgids(&root, &persistent);
     assert!(
         post_crash_pgids
@@ -1549,7 +1551,8 @@ fn sc005_sc006_persistance_arrets_cooperatifs_et_reconciliation_sigkill() {
     }
     daemon.stop();
     daemon = DaemonProcess::start(&root, false, false);
-    wait_named_agents(&daemon.socket, &[], &persistent);
+    observer = Peer::register(&daemon.socket, "persistence-observer");
+    wait_named_agents(&mut observer, &[], &persistent);
 
     eprintln!(
         "SC-005/SC-006 009: cycles={CYCLES}, persistants={persistent:?}, éphémères={ephemeral:?}, pgid_coopératifs={cooperative_pgids:?}, pgid_avant_sigkill={pre_crash_pgids:?}, pgid_après_reprise={post_crash_pgids:?}"
@@ -1704,7 +1707,8 @@ fn TEMOIN_persistant_tue_redevient_joignable_sans_redemarrer_le_daemon() {
     let name = "essai-persist-relaunch".to_string();
     let mut control = Peer::register(&daemon.socket, "persist-orderer");
     spawn_managed(&mut control, &root, &name, "persist-relaunch-1", true);
-    wait_named_agents(&daemon.socket, &[name.clone()], &[]);
+    let mut observer = Peer::register(&daemon.socket, "persistence-observer");
+    wait_named_agents(&mut observer, std::slice::from_ref(&name), &[]);
 
     // Preuve de joignabilité AVANT le kill — sinon l'oracle passe sur une projection vide.
     let mut sender = Peer::register(&daemon.socket, "persist-sender");
@@ -1734,7 +1738,7 @@ fn TEMOIN_persistant_tue_redevient_joignable_sans_redemarrer_le_daemon() {
         thread::sleep(Duration::from_millis(50));
     }
 
-    wait_named_agents(&daemon.socket, &[name.clone()], &[]);
+    wait_named_agents(&mut observer, std::slice::from_ref(&name), &[]);
     let after = send_tracked(&mut sender, &name, "APRES-KILL");
     assert_eq!(
         receive_replies(&mut sender, &[after]),
@@ -1793,7 +1797,8 @@ fn TEMOIN_abandon_apres_N_tentatives_est_nomme() {
     let name = "essai-persist-abandon".to_string();
     let mut control = Peer::register(&daemon.socket, "abandon-orderer");
     spawn_managed(&mut control, &root, &name, "persist-abandon-1", true);
-    wait_named_agents(&daemon.socket, &[name.clone()], &[]);
+    let mut observer = Peer::register(&daemon.socket, "abandon-observer");
+    wait_named_agents(&mut observer, std::slice::from_ref(&name), &[]);
 
     let mut sender = Peer::register(&daemon.socket, "abandon-sender");
     let before = send_tracked(&mut sender, &name, "AVANT-ABANDON");
@@ -1811,8 +1816,8 @@ fn TEMOIN_abandon_apres_N_tentatives_est_nomme() {
     // Le daemon conserve l'entrée en state=stopped après Unregister — ne pas
     // exiger la disparition du roster. La propriété mesurée : plus joignable.
     let gone_deadline = Instant::now() + Duration::from_secs(30);
+    // Une réinscription par sondage peut précéder la fermeture de la connexion précédente.
     loop {
-        let mut observer = Peer::register(&daemon.socket, "abandon-observer");
         observer.send(&WrapperToDaemon::ListAgents);
         let agents = match observer.recv() {
             DaemonToWrapper::AgentList { agents } => agents,
