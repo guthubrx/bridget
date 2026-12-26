@@ -13,7 +13,7 @@ const remote=new Set([
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess',
   'intervene','decision','decisionResult','confirm','advisors','rights','types','spawn','agent','group','ungroup','folders','project',
-  'editProject','businessProject','assignBusinessProject','settings','attach','preview','folder','diff','pieceData','link',
+  'editProject','businessProject','assignBusinessProject','settings','attach','preview','readCode','writeCode','appendExcerpt','codeReceipt','folder','diff','pieceData','link',
   'archiveList','archiveImport','syncControl',
   'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','silenioForget','silenioRestoreMessage',
   'diagnostics','storageMaintenance'

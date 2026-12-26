@@ -16,6 +16,7 @@ import { startBranches } from './branches.mjs'
 import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
 import { createReceiptReader } from './checks.mjs'
 import { openOutbox,drainOutbox } from './outbox.mjs'
+import { keepEdits } from './documents.mjs'
 import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,tileEvent } from './mosaic.mjs'
 import { startFollowVoice } from './follow-voice.mjs'
 
@@ -92,6 +93,7 @@ async function reload({resetDraft=false,end=false,background=false}={}){
 }
 async function selectView({id,index,home,link,keepReturn,receipt,passage,restoring=false,layout}){
   if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
+  if(!id)keepEdits(null)
   const ticket=beginView()
   await go('save')
   if(ticket!==viewEpoch||s.sending)return
@@ -113,6 +115,8 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
   // Une frappe ou un dépôt peut arriver pendant la lecture du fil suivant.
   await go('save')
   if(ticket!==viewEpoch||s.sending)return
+  if(layout||!id)keepEdits(layout||null)
+  const priorId=s.f?.id
   latestDraft(f)
   leavingPane()
   // Un lien ouvre le passage vérifié. Retirer le reçu précédent avant de
@@ -134,7 +138,7 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
   clearEditor()
   s.p=next||null
   s.f=f
-  syncPanes(layout,restoring)
+  syncPanes(layout,restoring,priorId)
   availability(f?.offline||s.offline)
   s.termFull=false
   s.wide=false
@@ -277,6 +281,7 @@ async function incoming(e){
   if(e.type==='closing'){
     s.stopping=true
     try{
+      keepEdits(null)
       await go('save')
       await saveView()
       await api.closeReady()

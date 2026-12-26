@@ -21,6 +21,16 @@ Dans la colonne de gauche, le premier rang indique l'agent et son état. Le seco
 
 Dans **Paramètres > Projets**, choisissez un projet ou l’un de ses dossiers, un groupe, un libellé ou un agent. Choisissez une image, un pictogramme, des initiales ou un emoji. Retirez le choix pour retrouver celui du niveau supérieur. Les liaisons, la voix et les autorisations restent attachées au dossier concerné.
 
+## Relire un fichier avec un agent
+
+Cliquez sur le chemin cité dans une réponse. Le Bureau ouvre le fichier sur le poste du projet et sélectionne la ligne indiquée. Vous pouvez aussi ouvrir à côté les changements Git ou un texte du volet Fichiers. Cliquez sur un numéro de ligne puis faites Maj + clic sur le dernier. **Citer** ajoute la sélection au brouillon ouvert. Glissez ce bouton vers une autre conversation pour lui destiner l’extrait. Vous pouvez le relire avant l’envoi.
+
+**Modifier** puis **Comparer** montre ce qui changera. L’enregistrement nécessite l’autorisation du poste et du projet. Les modifications restent dans cette fenêtre tant que vous n’enregistrez pas. Un arrêt brutal ou la fermeture forcée d’un onglet mobile peut les perdre. La lecture rapide est limitée aux textes UTF-8 de 512 Kio maximum, hors liens et chemins cachés. Le poste a besoin de Python 3 et d’un système de fichiers qui permet d’échanger deux noms de manière atomique.
+
+Un conflit ouvre la comparaison avec le fichier actuel. **Reprendre** conserve votre texte et vous laisse l’ajuster. Seul **Enregistrer** le publie. Après une coupure, utilisez **Vérifier** pour relire le reçu sur le poste. Si deux programmes modifient le fichier pendant son remplacement, ouvrez **Copies** dans le fichier, même à distance. Le Bureau propose les copies conservées dans le même dossier, en lecture seule. Rouvrez le fichier depuis le poste responsable après un transfert. Un programme qui gardait le fichier ouvert doit le rouvrir après remplacement pour écrire dans la version actuelle.
+
+Un bloc Mermaid complet propose **Diagramme**. Un bloc HTML propose **Aperçu**, puis **Activer** pour démarrer la page isolée. Évitez les sources inconnues. Le cadre empêche les accès au Bureau et les requêtes vers des ressources externes. Un calcul trop long peut encore ralentir la fenêtre.
+
 ## Retrouver un travail et sa consommation
 
 - **À traiter** regroupe les questions, les autorisations, les interventions signalées par le service et les brouillons pour lesquels un blocage de compte a été constaté. Vérifier le projet et la mission sur le reçu avant de décider. Les décisions réservées au propriétaire restent disponibles sur son Mac.
@@ -147,6 +157,8 @@ DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/history.mj
 DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/multipost.mjs
 node test/browser.mjs "$BUNDLE/Contents/Resources/bridget-desktop-link"
 node test/board-browser.mjs
+node test/code-browser.mjs
+DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/code-native.mjs
 # Facultatif, avec un modèle déjà installé
 DESKTOP_TEST_LOCAL="qwen2.5:7b" DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" npm run e2e
 ```

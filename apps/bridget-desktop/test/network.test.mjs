@@ -570,7 +570,12 @@ test('un favori survit à la première association sans élargir le droit de lec
   const cookie=response.headers.get('set-cookie').split(';')[0]
   const inbox=await request(target,{},{cookie})
   assert.equal(inbox.status,200)
-  assert.ok(inbox.headers.get('content-security-policy').includes("frame-src 'none'"))
+  const policy=inbox.headers.get('content-security-policy')
+  assert.match(policy,/frame-src https:\/\/[^/]+\/bureau\/render\.html https:\/\/[^/]+\/bureau\/vendor\/diagram\.html(?:;|$)/)
+  assert.match(policy,/script-src 'self';/)
+  const preview=await request('render.html',{},{cookie})
+  assert.match(preview.headers.get('content-security-policy'),/^sandbox allow-scripts; default-src 'none'/)
+  assert.doesNotMatch(preview.headers.get('content-security-policy'),/allow-same-origin|allow-popups/)
   assert.match(await inbox.text(),/portal-entry\.js/)
   assert.equal((await request('index.html?view=energy',{},{cookie})).status,404)
   assert.equal((await post('api?view=energy','{}',{cookie})).status,404)
@@ -581,7 +586,7 @@ test('un autre portail ne donne pas accès aux outils de gestion',async t=>{
   const {cookie}=await pair()
   assert.equal((await request('vendor/service-controls.mjs',{},{cookie})).status,404)
   const auth=await request('?view=settings',{},{cookie})
-  assert.match(await auth.text(),/frame-src 'none'/)
+  assert.match(await auth.text(),/frame-src https:\/\/[^/]+\/bureau\/render\.html https:\/\/[^/]+\/bureau\/vendor\/diagram\.html;/)
 })
 
 test('un poste ancien ne renvoie pas une erreur technique de lecture',async t=>{

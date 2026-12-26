@@ -40,6 +40,7 @@ for (const [name, expected] of Object.entries(releases)) {
 
 const deps = join(root, 'node_modules')
 const assets = {
+  'diff.js':'diff/dist/diff.min.js',
   'lucide.js': 'lucide/dist/umd/lucide.min.js',
   'inter.woff2':'@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
   'inter-ext.woff2':'@fontsource-variable/inter/files/inter-latin-ext-wght-normal.woff2',
@@ -51,8 +52,14 @@ for (const [name, path] of Object.entries(assets)) copyFileSync(join(deps,path),
 for (const icon of ['openai','claude-color','gemini-color','antigravity-color','cursor','ollama','qwen-color','mistral-color']) {
   copyFileSync(join(deps,'@lobehub/icons-static-svg/icons', icon + '.svg'), join(vendor,icon+'.svg'))
 }
+// La bibliothèque s'exécute dans le même cadre opaque que le diagramme.
+// La page principale ne donne aucun droit de script supplémentaire au document.
+const engine=readFileSync(join(deps,'mermaid/dist/mermaid.min.js'),'utf8')
+if(/<\/script/i.test(engine))throw Error('Le moteur contient une fin de balise inattendue.')
+const documentSource=readFileSync(join(root,'renderer/render.html'),'utf8').replace('<html lang=', '<html data-diagram lang=')
+writeFileSync(join(vendor,'diagram.html'),documentSource.replace('<!-- moteur de diagrammes -->',()=>'<script>\n'+engine+'\n</script>'))
 const notices = []
-for (const name of ['lucide','@fontsource-variable/inter','@lobehub/icons-static-svg','@xterm/xterm','@xterm/addon-fit','node-pty']) {
+for (const name of ['diff','mermaid','lucide','@fontsource-variable/inter','@lobehub/icons-static-svg','@xterm/xterm','@xterm/addon-fit','node-pty']) {
   const pkg = join(deps, name)
   const lic = join(pkg, 'LICENSE')
   const meta = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))

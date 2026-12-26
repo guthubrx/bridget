@@ -5,7 +5,8 @@ import { requireThat } from './store.mjs'
 
 const locked='Transfert en cours ou terminé. Cette copie est en lecture seule.'
 const stale='Le poste responsable a changé. Actualisez le fil avant de poursuivre.'
-const threadCommands=new Set(['editThread','draft','changeTarget','back','link','silenioForget'])
+const byId=new Set(['editThread','draft','appendExcerpt','changeTarget','back','link'])
+const byThread=new Set(['send','queueOffline','fork','attachIncoming','silenioForget','writeCode'])
 const context=new AsyncLocalStorage()
 
 export function installCustody(store){
@@ -52,7 +53,8 @@ export function guardCommand(store,{name,params:q},execute){
   let agent
   if(name==='agent')agent=q.data?.id
   else if(name==='newThread')agent=q.agent
-  else if(name==='send'||name==='queueOffline'||name==='fork'||name==='attachIncoming'||threadCommands.has(name))agent=store.getThread(q.thread||q.id).agent
+  else if(byId.has(name))agent=store.getThread(q.id).agent
+  else if(byThread.has(name))agent=store.getThread(q.thread).agent
   else if(name==='held'){
     const row=store.waiting.one(q.id)
     agent=store.getThread(row.thread).agent

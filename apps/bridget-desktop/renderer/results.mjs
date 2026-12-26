@@ -151,6 +151,15 @@ function show(host,data,ref,speak){
     host.append(note)
   }
   const bar=tools(host,ref,text?()=>text:null,speak,data.html)
+  if(scripted&&host.closest('[data-message]')){
+    const control=document.createElement('button')
+    control.type='button'
+    control.className='bt small'
+    control.textContent='Aperçu interactif'
+    control.draggable=true
+    Object.assign(control.dataset,{act:'showRender',render:'html',publication:'true',tip:'Voir la source dans une zone et choisir si elle doit s’exécuter.'})
+    bar.append(control)
+  }
   const expand=action(bar,'Agrandir',()=>{
     const d=dialog(data.title,'','resultWindow')
     const area=$('.modalBody',d)

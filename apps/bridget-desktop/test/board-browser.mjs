@@ -1,64 +1,8 @@
 // Deux postes réels isolés et un navigateur vierge, sans identifiant personnel.
 import assert from 'node:assert/strict'
-import { createServer as createHttpsServer } from 'node:https'
-import { request as httpRequest } from 'node:http'
-import { join } from 'node:path'
-import { readFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
-import { once } from 'node:events'
+import { makeTlsCert, startHttpsFront, pairBrowser } from './portal-fixture.mjs'
 import { chromium } from 'playwright-core'
 import { stations } from './stations.mjs'
-
-function makeTlsCert(dir) {
-  const key = join(dir, 'tls.key'), cert = join(dir, 'tls.crt')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-nodes', '-keyout', key, '-out', cert, '-days', '1',
-    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost'
-  ], { stdio: 'ignore' })
-  return { key: readFileSync(key), cert: readFileSync(cert) }
-}
-
-async function startHttpsFront(tlsOpts, getBackendPort) {
-  const srv = createHttpsServer(tlsOpts, (req, res) => {
-    const upstream = httpRequest({
-      host: '127.0.0.1',
-      port: getBackendPort(),
-      method: req.method,
-      path: req.url,
-      headers: req.headers
-    }, upRes => {
-      res.writeHead(upRes.statusCode, upRes.headers)
-      upRes.on('error',()=>res.destroy())
-      upRes.pipe(res)
-    })
-    upstream.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end() })
-    res.on('close',()=>upstream.destroy())
-    req.pipe(upstream)
-  })
-  srv.listen(0, '127.0.0.1')
-  await once(srv, 'listening')
-  return srv
-}
-
-async function pairBrowser(browser, env) {
-  const { code } = await env.station.invoke({ name: 'deviceCode', params: {} }, 'setup')
-  const context = await browser.newContext({
-    viewport: { width: 1440, height: 900 },
-    deviceScaleFactor: 1,
-    ignoreHTTPSErrors: true
-  })
-  const page = await context.newPage()
-  await page.goto(env.base, { waitUntil: 'domcontentloaded' })
-  await page.fill('input[name="name"]', 'Contrôle du bureau')
-  await page.fill('input[name="code"]', code)
-  await Promise.all([
-    page.waitForURL(u => u.pathname.endsWith('/bureau/') && !u.pathname.endsWith('/pair')),
-    page.click('button[type="submit"]')
-  ])
-  return { context, page }
-}
-
 
 const cleanup=[]
 const [desk,relay]=await stations({after:fn=>cleanup.push(fn)},['atelier','portable'])

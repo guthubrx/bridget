@@ -284,7 +284,14 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
     if(!type||! /^(?:vendor\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(file))throw new Problem(404,'Ressource introuvable.')
     let data=await readFile(join(renderer,file)).catch(()=>null)
     if(!data)throw new Problem(404,'Ressource introuvable.')
-    if(file==='index.html')data=data.toString().replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
+    if(file==='render.html'||file==='vendor/diagram.html'){
+      res.removeHeader('X-Frame-Options')
+      res.setHeader('Referrer-Policy','no-referrer')
+      res.setHeader('Content-Security-Policy',"sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
+    }
+    const frames='frame-src '+origin+base+'render.html '+origin+base+'vendor/diagram.html'
+    if(file==='index.html')res.setHeader('Content-Security-Policy',policy+'; '+frames)
+    if(file==='index.html')data=data.toString().replace("frame-src 'self'",frames).replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
       .replace('</head>',appManifest+redirect+(shared?'<link rel="stylesheet" href="vendor/service-styles.css">':'')+'</head>')
     send(res,type,data)
   }

@@ -1,3 +1,4 @@
+import { FileWrites,readCode } from './code-file.mjs'
 import { constants } from 'node:fs'
 import { realpath, readdir, stat, lstat, open, mkdir, writeFile, rm } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep, isAbsolute, extname } from 'node:path'
@@ -102,9 +103,10 @@ export class Workspace {
   async diff(p){
     const status=await git(p.root,['status','--short','--branch','--untracked-files=normal'])
     const opts=['diff','--no-ext-diff','--no-textconv','--no-color']
-    const working=await git(p.root,opts)
-    const staged=await git(p.root,[...opts,'--cached'])
-    return {status,text:[staged&&'Index\n'+staged,working&&'Dossier de travail\n'+working].filter(Boolean).join('\n\n')}
+    const visible=['--','.',':(exclude,glob)**/.*',':(exclude,glob)**/.*/**']
+    const working=await git(p.root,[...opts,...visible])
+    const staged=await git(p.root,[...opts,'--cached',...visible])
+    return {project:p.name,status,text:[staged&&'Index\n'+staged,working&&'Dossier de travail\n'+working].filter(Boolean).join('\n\n')}
   }
   async inside(p,path=''){
     requireThat(typeof path==='string'&&!isAbsolute(path)&&!path.split(sep).includes('.git'),'Chemin non autorisé.')
@@ -119,6 +121,9 @@ export class Workspace {
       .map(x=>({path:join(sub,x.name),name:x.name,directory:x.isDirectory()}))
       .sort((a,b)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name,'fr',{numeric:true}))
   }
+  fileWrites=new FileWrites()
+  async readCode(p,path,variant){return readCode(this.store,p,path,variant)}
+  async writeCode(p,q,permitted){return this.fileWrites.write(this.store,p,q,permitted)}
   async preview(p,path){
     const full=await this.inside(p,path)
     const name=basename(full)

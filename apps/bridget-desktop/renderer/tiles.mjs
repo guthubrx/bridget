@@ -11,6 +11,8 @@ export const here=()=>current?.id||''
 export const opened=()=>s.f?{post:here(),id:s.f.id}:null
 const source=id=>stations?.stations.find(p=>p.id===id)?.label||id
 export function caption(r){
+  if(r.kind)return {label:r.kind==='file'?r.path.split('/').pop():r.kind==='diff'?'Changements Git':r.kind==='mermaid'?'Diagramme':'Aperçu HTML',
+    post:source(r.post),title:r.path||''}
   const f=same(opened(),r)?s.f:null
   const known=r.post===here()&&(agent(f?.agent)||s.agents.find(a=>a.latest===r.id))
   const previous=panels.get(token(r))
@@ -71,6 +73,7 @@ async function read(entry){
     entry.title=row.title
     labelViews(entry.root,key,entry.label,entry.title)
     paint(entry,summary(row,entry.label))
+    entry.dest=row.archived||row.offline||row.custody!=='active'?null:{id:row.id,target:row.target,version:row.version,generation:row.generation,choice:row.choice}
     entry.ok=true
   }catch{
     if(panels.get(key)!==entry||seq!==entry.seq)return
@@ -84,6 +87,10 @@ async function read(entry){
     entry.running=false
     if(panels.get(key)===entry&&entry.seq!==seq)schedule(entry)
   }
+}
+export function destination(r){
+  const panel=panels.get(token(r))
+  return panel?.ok?panel.dest:null
 }
 export function checkTile(key){const entry=panels.get(key);if(entry)schedule(entry,0)}
 export function tileEvent(e){
@@ -101,7 +108,7 @@ export function tileEvent(e){
   }
 }
 export function mountTiles(root,board){
-  const shown=board?leaves(board).map(selection).filter(r=>!same(r,opened())):[]
+  const shown=board?leaves(board).map(selection).filter(r=>!r.kind&&!same(r,opened())):[]
   const wanted=new Set(shown.map(token))
   for(const [key,item] of panels)if(!wanted.has(key)){
     clearTimeout(item.timer)
