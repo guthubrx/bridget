@@ -40,6 +40,11 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_resume_proof_missing_stays_reportable(self):
+        result = evaluate("resume_capability_unavailable", "bridget_auto_delegate")
+        self.assertEqual(result["verdict"], "send")
+        self.assertIn("preuve de reprise", result["guidance"])
+
     def test_wake_timeout_keeps_uncertain_delivery_reportable(self):
         for opts in ({}, {"recovered": True}, {"blocking": True}, {"unexpected": True}):
             result = evaluate("daemon_unreachable", "bridget_wake", **opts)

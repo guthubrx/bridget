@@ -359,3 +359,45 @@ fn spec221_program_compat_optional_unknown_schema_and_unreadable_parent_are_unav
     }
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn resume339_first_observation_requires_current_program_proof() {
+    let (home, source) = fixture();
+    let program = home.join("codex");
+    fs::write(&program, b"program").unwrap();
+    let mut def = baseline(&program);
+    def.capabilities.observed = None;
+    let digest = program_digest(&program).unwrap();
+    assert_eq!(CheckedContract::needed(&def, &source), Ok(Some(digest)));
+    let resume = || resume_observation(&def.command, None, &source);
+    assert_eq!(resume(), Err("program_upgrade_check_pending"));
+    let mut missing = checked(&program);
+    missing.operations.clear();
+    missing.publish(&source, &hello()).unwrap();
+    assert_eq!(resume(), Err("resume_capability_unavailable"));
+    checked(&program).publish(&source, &hello()).unwrap();
+    assert_eq!(CheckedContract::needed(&def, &source), Ok(None));
+    assert_eq!(
+        resume().unwrap().operations,
+        vec![ProviderOperation::Resume]
+    );
+    let historical = baseline(&program);
+    assert_eq!(
+        resume_observation(
+            &def.command,
+            historical.capabilities.observed.as_ref(),
+            &source
+        ),
+        Err("resume_capability_unavailable")
+    );
+    fs::write(&program, b"changed").unwrap();
+    assert_eq!(resume(), Err("program_upgrade_check_pending"));
+    assert_eq!(runtime_observation(&def, &source), Ok(None));
+    fs::remove_dir_all(home).unwrap();
+}
+
+pub(crate) fn attest_resume(program: &str, source: &SourceEnvironment) {
+    checked(Path::new(program))
+        .publish(source, &hello())
+        .unwrap();
+}

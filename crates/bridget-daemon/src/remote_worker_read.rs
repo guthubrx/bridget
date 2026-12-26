@@ -460,17 +460,27 @@ impl WorkerReadView<'_> {
     pub(super) fn check_resume_session(
         &self,
         request: &WorkerPrepare,
-        protocol: &str,
+        definition: &ResolvedAgentDefinition,
     ) -> Result<(), WorkerRefusal> {
-        if let Some(resume) = &request.resume
-            && crate::native_session::load(
-                &self.config.state_root.join("sessions"),
-                &resume.child_id,
-                protocol,
-            )
-            .is_none()
+        let Some(resume) = &request.resume else {
+            return Ok(());
+        };
+        if crate::native_session::load(
+            &self.config.state_root.join("sessions"),
+            &resume.child_id,
+            &definition.protocol,
+        )
+        .is_none()
         {
             return Err(WorkerRefusal::ResumeSessionMissing);
+        }
+        if definition.protocol == "codex_app_server" {
+            crate::provider_program_compat::resume_observation(
+                &definition.command,
+                definition.capabilities.observed.as_ref(),
+                self.source,
+            )
+            .map_err(|_| WorkerRefusal::CapabilityRequired)?;
         }
         Ok(())
     }
@@ -548,7 +558,7 @@ impl WorkerReadView<'_> {
     ) -> Result<AgentRegistry, WorkerRefusal> {
         *workspace_report = None;
         if before_release {
-            self.check_resume_session(&prepared.request, &prepared.prepared.definition.protocol)?;
+            self.check_resume_session(&prepared.request, &prepared.prepared.definition)?;
         }
         let mut operation = if before_release {
             crate::native_permissions::PermissionReadOperation::default()

@@ -6402,6 +6402,7 @@ fn resume339_session(st: &DaemonState, task: &Task) {
         .join(&task.child);
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("codex_provider_thread"), "thread-339").unwrap();
+    crate::provider_program_compat::tests::attest_resume(&task.definition.command, &st.source_env);
 }
 
 #[test]

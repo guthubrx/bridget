@@ -340,14 +340,23 @@ pub(crate) fn runtime_observation(
     let Some(old) = def.capabilities.observed.as_ref() else {
         return Ok(None);
     };
-    let digest = program_digest(Path::new(&def.command))?;
+    historical_observation(&def.command, &def.protocol, old, source).map(Some)
+}
+
+fn historical_observation(
+    command: &str,
+    protocol: &str,
+    old: &ProviderObservation,
+    source: &SourceEnvironment,
+) -> Result<ProviderObservation, &'static str> {
+    let digest = program_digest(Path::new(command))?;
     if digest == old.binary_digest {
-        return Ok(Some(old.clone()));
+        return Ok(old.clone());
     }
-    if def.protocol != "codex_app_server" {
+    if protocol != "codex_app_server" {
         return Err("program_protocol_unverified");
     }
-    let checked = read_proof(source, &def.command, &digest)?;
+    let checked = read_proof(source, command, &digest)?;
     let mut value = old.clone();
     value.binary_digest = digest;
     value.binary_version = checked.binary_version;
@@ -355,7 +364,37 @@ pub(crate) fn runtime_observation(
     value
         .operations
         .retain(|op| checked.operations.contains(op));
-    Ok(Some(value))
+    Ok(value)
+}
+
+/// Une reprise explicite peut utiliser la première preuve du collecteur.
+/// Si le profil contient déjà une observation, elle reste le plafond.
+pub(crate) fn resume_observation(
+    command: &str,
+    old: Option<&ProviderObservation>,
+    source: &SourceEnvironment,
+) -> Result<ProviderObservation, &'static str> {
+    let proof = if let Some(old) = old {
+        historical_observation(command, "codex_app_server", old, source)?
+    } else {
+        let digest = program_digest(Path::new(command))?;
+        let checked = read_proof(source, command, &digest)?;
+        ProviderObservation {
+            binary_path: command.into(),
+            binary_version: checked.binary_version,
+            contract_version: format!("{}:{}", checked.contract, digest),
+            binary_digest: digest,
+            operations: checked
+                .operations
+                .into_iter()
+                .filter(|op| *op == ProviderOperation::Resume)
+                .collect(),
+        }
+    };
+    proof
+        .supports(ProviderOperation::Resume)
+        .then_some(proof)
+        .ok_or("resume_capability_unavailable")
 }
 
 impl CheckedContract {
@@ -366,11 +405,13 @@ impl CheckedContract {
         def: &crate::registry::AgentDefinition,
         source: &SourceEnvironment,
     ) -> Result<Option<String>, &'static str> {
-        let Some(old) = def.capabilities.observed.as_ref() else {
-            return Ok(None);
-        };
         let digest = program_digest(Path::new(&def.command))?;
-        if digest == old.binary_digest {
+        if def
+            .capabilities
+            .observed
+            .as_ref()
+            .is_some_and(|old| digest == old.binary_digest)
+        {
             return Ok(None);
         }
         match read_proof(source, &def.command, &digest) {
@@ -732,7 +773,7 @@ fn accepts(root: &Value, s: &Value, v: &Value, depth: u8) -> bool {
 
 #[cfg(test)]
 #[path = "provider_program_compat_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "native_session_live_tests.rs"]

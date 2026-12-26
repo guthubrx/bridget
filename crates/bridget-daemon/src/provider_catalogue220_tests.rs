@@ -13,8 +13,9 @@ fn fixture(
     crate::lifecycle::SourceEnvironment,
 ) {
     let program = root.join("codex");
-    std::fs::write(&program,r#"#!/usr/bin/python3
+    std::fs::write(&program,r#"#!/usr/bin/python3 -B
 import socket,sys,json,os,base64,hashlib,struct,signal,time
+if 'generate-json-schema' in sys.argv: sys.exit(1)
 path=sys.argv[sys.argv.index('--listen')+1].removeprefix('unix://')
 hold=os.environ.get('BRIDGET220_SCENARIO')=='hold_stop'
 if hold:signal.signal(signal.SIGTERM,lambda *args:None)

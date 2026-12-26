@@ -10522,6 +10522,15 @@ fn worker162_prepare_worktree_rejoue_et_rapport_preserve_modifications() {
         "thread-339",
     )
     .unwrap();
+    assert_eq!(
+        runtime.prepare(&successor, &resume).unwrap_err(),
+        WorkerRefusal::CapabilityRequired
+    );
+    assert!(!runtime.store.workspace_path(&successor).exists());
+    crate::provider_program_compat::tests::attest_resume(
+        &prepared.definition.command,
+        &runtime.source,
+    );
     runtime.store.collect(worker_now()).unwrap();
     let mut wrong = resume.clone();
     wrong

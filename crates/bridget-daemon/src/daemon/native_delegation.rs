@@ -6600,6 +6600,7 @@ fn auto_terminal_refusal_code(code: &str) -> Option<&str> {
             | "resume_task_active"
             | "resume_workspace_missing"
             | "resume_session_missing"
+            | "resume_capability_unavailable"
             | "resume_route_unavailable"
             | "neutral_context_unavailable_on_machine"
     ) {
@@ -13625,6 +13626,9 @@ fn delegate_remote_with_routing(
     )
     .map_err(|e| match e {
         WorkerRefusal::ResumeSessionMissing => "resume_session_missing".into(),
+        WorkerRefusal::CapabilityRequired if prepare.resume.is_some() => {
+            "resume_capability_unavailable".into()
+        }
         WorkerRefusal::ResumeWorkspaceMissing => session_resume::WORKSPACE.into(),
         WorkerRefusal::PlacementMismatch
             if prepare

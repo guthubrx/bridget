@@ -304,6 +304,11 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "La tâche ou une autre reprise de cette conversation reste active ou son arrêt est incertain. Conservez les clés. Utilisez bridget_task_continue uniquement si continuable est vrai et que cette suite est autorisée.",
             Some("resume_task_id"),
         ),
+        "resume_capability_unavailable" => (
+            "Conservez la tâche source et sa clé. Faites vérifier la capacité de reprise sur le poste d’origine.",
+            "La préparation de cette reprise a été refusée avant le lancement. Bridget ne peut pas confirmer la capacité requise. Vérifiez le reçu et la preuve du programme installé avant tout nouvel essai. Les autres missions peuvent continuer.",
+            Some("resume_task_id"),
+        ),
         "resume_session_missing" => (
             "Vérifiez la disponibilité de la session sur la machine de la tâche close.",
             "La session du moteur est absente ou sa reprise ne peut être confirmée. Après vérification du reçu et de l'arrêt, créez une mission ordinaire en joignant le résumé dont vous disposez à sa consigne.",
