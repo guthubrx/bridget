@@ -96,6 +96,16 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(evaluate(code, action, facts=facts, unexpected=True)["verdict"], "send")
         self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
 
+    def test_missing_options_keep_the_alert_and_distinguish_admission_from_task(self):
+        code = "model_options_observation_unavailable"
+        for key, action, hint in (
+            (code, "bridget_auto_delegate", "même clé"),
+            ("remote_start_failed:" + code, "bridget_task_status", "l’arrêt"),
+        ):
+            result = evaluate(key, action)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn(hint, result["guidance"])
+
     def test_launcher_update_needs_exact_evidence_without_blockage(self):
         action = "bridget_auto_delegate"
         code = "routing_connection_changed"

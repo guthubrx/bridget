@@ -249,6 +249,34 @@ impl CatalogueService {
         *sequence = sequence.saturating_add(1);
         latest.insert(value.connection_id.clone(), (generation, *sequence, value));
     }
+    // Pendant une sonde périodique inchangée, ne pas remplacer un relevé
+    // exploitable par un état vide. Ne rien republier : le maître conserve
+    // les deux échéances initiales et la sonde publie aussi ses échecs.
+    fn begin_refresh(
+        &self,
+        generation: u64,
+        sequence: &mut u64,
+        connection: &str,
+        digest: &str,
+        stamp: &str,
+        previous: Option<&Entry>,
+    ) {
+        if previous.is_some_and(|entry| {
+            entry.success
+                && entry.generation == generation
+                && entry.stamp == stamp
+                && entry.account_nonce.is_some()
+                && entry.checked.elapsed() < Duration::from_secs(CATALOGUE_TTL_SECS)
+        }) {
+            return;
+        }
+        self.publish(
+            generation,
+            sequence,
+            observation(connection, digest, CatalogueState::Refreshing, None),
+        );
+    }
+
     fn confirm_probe_stopped(&self) {
         self.latest
             .lock()
@@ -441,15 +469,13 @@ impl CatalogueService {
                 if !due {
                     continue;
                 }
-                self.publish(
+                self.begin_refresh(
                     generation,
                     &mut sequence,
-                    observation(
-                        &connection.connection_id,
-                        &resolved.digest,
-                        CatalogueState::Refreshing,
-                        None,
-                    ),
+                    &connection.connection_id,
+                    &resolved.digest,
+                    &stamp,
+                    entries.get(&connection.connection_id).filter(|_| is_codex),
                 );
                 let outcome = if is_claude {
                     probe_claude(def, &source, &salt, self.stopping.as_ref())

@@ -9031,15 +9031,7 @@ fn remote_start_error_message(error: &str) -> Option<&'static str> {
         }
         _ => {}
     }
-    if matches!(
-        error.strip_prefix("remote_start_failed:").unwrap_or(error),
-        "model_options_account_changed"
-            | "model_options_observation_unavailable"
-            | "model_options_not_announced"
-            | "model_options_not_permitted"
-            | "model_options_account_unidentified"
-            | "model_options_account_unverified"
-    ) {
+    if model_option_check_failed(error.strip_prefix("remote_start_failed:").unwrap_or(error)) {
         return Some(
             "Conserver cette tâche et sa clé, puis vérifier le compte prévu, le profil autorisé et l'observation actuelle de cette connexion sur ce serveur. Le choix demandé n'est plus confirmé ; un nouveau nonce ne prouve pas à lui seul un changement de compte. Demander au responsable Bridget le contrôle manquant avant toute nouvelle admission ; aucune reconnexion, substitution ou relance automatique. Ce refus concerne cette tâche ; les autres travaux autorisés suivent leur propre état.",
         );
@@ -13813,6 +13805,18 @@ fn delegate_remote_with_routing(
     remote_admission_outcome(state, &task_id, outcome)
 }
 
+fn model_option_check_failed(code: &str) -> bool {
+    matches!(
+        code,
+        "model_options_account_changed"
+            | "model_options_observation_unavailable"
+            | "model_options_not_announced"
+            | "model_options_not_permitted"
+            | "model_options_account_unidentified"
+            | "model_options_account_unverified"
+    )
+}
+
 fn origin_check_lost(code: &str) -> bool {
     matches!(
         code,
@@ -13839,9 +13843,14 @@ fn remote_admission_outcome(
         // L’admission et la clé sont déjà durables. Rendre leur reçu avec
         // l’erreur de démarrage, comme au rejeu ; aucun nouveau lancement.
         let commit_view_failed = code.starts_with("remote_commit_view_prepare:");
-        // Contrôle d'origine perdu avant tout lancement (redémarrage de Bridget) :
-        // rien ne reprendra cette tâche, la laisser en file ferait attendre sans fin.
-        let never_launched = origin_check_lost(&code)
+        // Sans commande émise, ni le contrôle d’origine ni celui des options
+        // ne planifient un nouvel essai. Ne pas conclure après un lancement
+        // ou pendant une récupération déjà engagée.
+        let option_refused = model_option_check_failed(&code)
+            && task.state == "queued"
+            && task.service_tier.is_some()
+            && task.start_recovery.is_none();
+        let never_launched = (origin_check_lost(&code) || option_refused)
             && task.launch_issued_at.is_none()
             && task.child_instance.is_none();
         if remote_spawn_quota_limit(&code).is_some()

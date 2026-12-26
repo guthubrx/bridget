@@ -504,6 +504,75 @@ fn spec220_rpc_timeout_and_unknown_method_are_bounded() {
     );
 }
 #[test]
+fn periodic_refresh_preserves_only_the_same_observation_without_extending_it() {
+    let service = CatalogueService {
+        generation: Arc::new(AtomicU64::new(0)),
+        token: Arc::new(Mutex::new(String::new())),
+        enabled: Arc::new(AtomicBool::new(false)),
+        stopping: Arc::new(AtomicBool::new(false)),
+        latest: Arc::new(Mutex::new(BTreeMap::new())),
+    };
+    service.activate("first");
+    let g = service.generation.load(Ordering::Acquire);
+    let digest = "a".repeat(64);
+    let mut seq = 0;
+    let mut entry = Entry {
+        generation: g,
+        stamp: "unchanged".into(),
+        checked: Instant::now() - REFRESH,
+        success: true,
+        account_key: Some("account".into()),
+        account_nonce: Some("scope".into()),
+    };
+    service.begin_refresh(g, &mut seq, "main", &digest, &entry.stamp, None);
+    assert_eq!(service.snapshots()[0].2.state, CatalogueState::Refreshing);
+    let mut old = observation("main", &digest, CatalogueState::Observed, None);
+    old.observed_at -= REFRESH.as_secs() as i64;
+    old.account_scope.clone_from(&entry.account_nonce);
+    old.models.push(CatalogueModel {
+        model: "example".into(),
+        supported_efforts: vec!["high".into()],
+        default_effort: None,
+        service_tiers: vec!["priority".into()],
+        default_service_tier: None,
+        service_tiers_unavailable: false,
+    });
+    service.publish(g, &mut seq, old.clone());
+    let before = service.snapshots();
+    service.begin_refresh(g, &mut seq, "main", &digest, "unchanged", Some(&entry));
+    assert_eq!(service.snapshots(), before);
+    service.publish(
+        g,
+        &mut seq,
+        observation(
+            "main",
+            &digest,
+            CatalogueState::Unavailable,
+            Some(CatalogueCause::TimedOut),
+        ),
+    );
+    assert_eq!(service.snapshots()[0].2.state, CatalogueState::Unavailable);
+    for change in ["stamp", "generation", "expired", "failed", "identity"] {
+        entry.generation = g;
+        entry.success = true;
+        entry.checked = Instant::now() - REFRESH;
+        entry.account_nonce = Some("scope".into());
+        let mut stamp = "unchanged";
+        match change {
+            "stamp" => stamp = "new",
+            "generation" => entry.generation = g - 1,
+            "expired" => entry.checked -= Duration::from_secs(CATALOGUE_TTL_SECS),
+            "failed" => entry.success = false,
+            "identity" => entry.account_nonce = None,
+            _ => unreachable!(),
+        }
+        service.publish(g, &mut seq, old.clone());
+        service.begin_refresh(g, &mut seq, "main", &digest, stamp, Some(&entry));
+        assert_eq!(service.snapshots()[0].2.state, CatalogueState::Refreshing);
+    }
+}
+
+#[test]
 fn spec220_generation_fences_old_snapshots_and_private_paths_reject_links() {
     let service = CatalogueService {
         generation: Arc::new(AtomicU64::new(0)),

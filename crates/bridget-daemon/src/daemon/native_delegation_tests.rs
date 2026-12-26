@@ -432,6 +432,42 @@ fn spec269_refus_avant_lease_conserve_sans_inventer_un_rapport_git() {
 }
 
 #[test]
+fn option_refusal_ends_only_a_never_launched_queue_entry() {
+    for (launched, child, expected) in [
+        (false, false, "failed"),
+        (true, false, "queued"),
+        (false, true, "queued"),
+    ] {
+        let (state, config, mut task, _parent, _child) = native160_mission(false);
+        task.state = "queued".into();
+        task.service_tier = Some("priority".into());
+        task.launch_issued_at = launched.then(unix_timestamp);
+        task.child_instance = child.then(|| uuid::Uuid::new_v4().to_string());
+        task.mission_issued_at = None;
+        task.workspace = None;
+        task.completed_at = None;
+        state.lock().unwrap().delegation_store.save(&task).unwrap();
+        let code = "model_options_observation_unavailable";
+        let view = remote_admission_outcome(&state, &task.task_id, Err(code.into())).unwrap();
+        assert_eq!(view["status"], expected);
+        let saved = state
+            .lock()
+            .unwrap()
+            .delegation_store
+            .get(&task.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.completed_at.is_some(), expected == "failed");
+        assert_eq!(saved.launch_issued_at, task.launch_issued_at);
+        assert_eq!(saved.child_instance, task.child_instance);
+        assert!(saved.mission_issued_at.is_none());
+        assert_eq!(saved.error, Some(format!("remote_start_failed:{code}")));
+        drop(state);
+        cleanup(&config);
+    }
+}
+
+#[test]
 fn spec269_refus_flotte_avant_start_termine_la_demande_sans_mission() {
     let (state, config, mut task, _parent, _child) = native160_mission(false);
     task.state = "queued".into();
