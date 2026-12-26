@@ -940,6 +940,45 @@ class IncidentSentinelTests(unittest.TestCase):
         con.execute("UPDATE idempotency_records SET state='terminal',public_result_kind='accepted'")
         self.assertFalse(alerts(now=1200, state="idle"))
 
+    def test_silent_read_recovery_requires_matching_member_and_no_other_problem(self):
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.execute("CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)")
+        con.execute("INSERT INTO ledger VALUES ('reply', 190, 'src', 'maint', '')")
+        con.execute("INSERT INTO ledger VALUES ('contact', 100, 'maint', 'src', '')")
+        thread = "aaaaaaaa-1111-2222-3333-444444444444"
+        body = (
+            "inc-20261226-00000000 : merci pour l'autopsie, erreur de recopie des deux derniers "
+            f"groupes du receipt notee. Reprise deja effectuee et verifiee sur {thread} avec "
+            "le receipt exact en entier : acked_seq atteint = 8406 (status=acknowledged). Clos cote Relief."
+        )
+
+        def alerts(text=body):
+            con.execute("UPDATE ledger SET body=? WHERE id='reply'", (text,))
+            return [r["key"] for r in sentinel.detect_silent_maintainer_reports(con, "maint", 200)]
+
+        alert = ["silent_report:reply"]
+        self.assertEqual(alerts(), alert)
+        con.execute("CREATE TABLE discussion_members (thread_id, agent_id, acked_seq, last_ack_through_seq)")
+        con.execute("INSERT INTO discussion_members VALUES (?, 'src', 8342, 8342)", (thread,))
+        con.execute("INSERT INTO discussion_members VALUES (?, 'other', 8406, 8406)", (thread,))
+        self.assertEqual(alerts(), alert)
+        con.execute("UPDATE discussion_members SET acked_seq=8406 WHERE agent_id='src'")
+        self.assertEqual(alerts(), alert)
+        con.execute("UPDATE discussion_members SET last_ack_through_seq=8406 WHERE agent_id='src'")
+        self.assertEqual(alerts(), [])
+        self.assertEqual(alerts(body.replace("deja effectuee et verifiee", "déjà effectuée et vérifiée")), [])
+        for text in (
+            body + " Un envoi reste bloqué.", body + " Peux-tu vérifier ?",
+            body.replace(thread, "b" + thread[1:]), body.replace("8406", "8407"),
+            body.replace("Clos", "Pas clos"), body.replace("acknowledged", "pending"),
+            body.replace("merci", "autre panne, merci"),
+        ):
+            self.assertEqual(alerts(text), alert, text)
+        con.execute("DELETE FROM ledger WHERE id='contact'")
+        self.assertEqual(alerts(), alert)
+
     def test_silent_wait_needs_the_exact_ack_and_no_other_problem(self):
         now = 1_797_409_540
         sent = now - 265
