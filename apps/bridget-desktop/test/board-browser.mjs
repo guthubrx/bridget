@@ -31,6 +31,17 @@ async function seed(post,names,common){
 try{
   const [pilot,lead,check,backup]=await seed(desk,['Pilote','Réalisation','Contrôle','Renfort'])
   const [other]=await seed(relay,['Portable'],pilot.id)
+  const secondFolder=desk.store.label({name:'Autre classement'})
+  // La branche retrouve le dossier de son parent, même si sa propre
+  // étiquette est différente et si le dossier a été refermé entre-temps.
+  desk.store.run('UPDATE agents SET parent=?,relation=? WHERE id=?',lead.agent,'side',check.agent)
+  desk.store.setAgentLabels({agents:[check.agent],replace:[secondFolder.id],manual:true})
+  desk.store.setAgentLabels({agents:[pilot.agent,lead.agent],add:[secondFolder.id]})
+  desk.store.setQuickAccess({agents:[pilot.agent],value:true})
+  desk.store.message(lead.id,'assistant','Contrôle achevé.',{meta:{status:'completed',ended:Date.now()}})
+  for(let n=0;n<10;n++)desk.store.message(pilot.id,'assistant','## Étape '+n+'\n\n**Validé** avec [le plan](/plan.md).')
+  desk.store.message(pilot.id,'assistant','## Bilan\n\n'+('Point vérifié. '.repeat(165))+
+    '\n\n| Point | État |\n| --- | --- |\n| Pente | Conforme |\n\n```js\nconst limite = 2\n```\n\n**Fin du relevé**')
   browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
   const {context,page}=await pairBrowser(browser,{station:relay.station,base})
   page.setDefaultTimeout(7500)
@@ -47,7 +58,96 @@ try{
   step='démarrage'
   await page.goto(base+'#fil='+pilot.id)
   await page.waitForSelector('article[data-message]')
+  step='un emplacement par fil, groupes et projets mémorisés dans le navigateur'
+  const localRow=row=>page.locator('.as-nav-stack [data-actor="'+row.agent+'"]')
+  const toggle=page.locator('[data-act=foldLabel][data-id="'+secondFolder.id+'"]')
+  const quick=page.locator('[data-act=foldQuick]')
+  const mode=id=>page.locator('[data-act=navView][data-id="'+id+'"]')
+  const one=async()=>{
+    assert.equal(await localRow(pilot).count(),1)
+    assert.equal(await localRow(lead).count(),1)
+    assert.equal(await localRow(lead).locator('.threadState.ok').getAttribute('aria-label'),'Réponse terminée')
+  }
+  await one()
+  await toggle.click()
+  await quick.click()
+  assert.equal(await localRow(pilot).count(),0)
+  await mode('projects').click()
+  assert.equal(await localRow(pilot).count(),0)
+  await page.reload()
+  await page.waitForSelector('article[data-message]')
+  assert.equal(await mode('projects').getAttribute('aria-pressed'),'true')
+  assert.equal(await quick.getAttribute('aria-expanded'),'false')
+  await quick.click()
+  await one()
+  await mode('labels').click()
+  assert.equal(await toggle.getAttribute('aria-expanded'),'false')
+  assert.equal(desk.store.must('labels',secondFolder.id).collapsed,false)
+  await toggle.click()
+  await one()
+  await localRow(pilot).locator('.person').click({button:'right'})
+  await page.locator('#popup [data-act=toggleQuickAccess]').click()
+  await page.waitForSelector('[data-act=foldQuick]',{state:'detached'})
+  await one()
+  step='retirer le raccourci d’une branche après repli du dossier parent'
+  assert.equal(await localRow(check).count(),1)
+  await localRow(check).locator('.person').click({button:'right'})
+  await page.locator('#popup [data-act=toggleQuickAccess]').click()
+  await page.waitForSelector('.quickSection [data-actor="'+check.agent+'"]')
+  const parentFolder=page.locator('[data-act=foldLabel]').filter({hasText:'Atelier'})
+  await parentFolder.click()
+  assert.equal(await localRow(lead).count(),0)
+  await localRow(check).locator('.person').click({button:'right'})
+  await page.locator('#popup [data-act=toggleQuickAccess]').click()
+  await page.waitForSelector('[data-act=foldQuick]',{state:'detached'})
+  assert.equal(await parentFolder.getAttribute('aria-expanded'),'true')
+  assert.equal(await localRow(check).count(),1)
+  await one()
+  await page.fill('#find','Autre classement')
+  await page.waitForSelector('.as-nav-stack [data-act=clear]')
+  await one()
+  await page.locator('.as-nav-stack [data-act=clear]').click()
+  await page.waitForSelector('[data-act=foldLabel]')
+  assert.equal(await page.locator('#station').count(),0)
+  assert.ok(await page.locator('.as-sidebar-bottom').evaluate(el=>el.clientHeight<70))
+  assert.ok(await page.locator('#usageLink [data-id=usage]').isVisible())
+  await page.locator('[data-act=scope][data-id=posts]').click()
+  assert.ok(await page.locator('#popup [data-act=stations]').isVisible())
+  await page.keyboard.press('Escape')
   await page.fill('#msg',txt(pilot))
+  step='quatre polices distinctes, mémorisées au rechargement'
+  const size=key=>page.locator('.fontChoice[data-font='+key+'] select[data-size]')
+  const font=key=>page.locator('.fontChoice[data-font='+key+'] select:not([data-size])')
+  const fonts=async()=>{
+    await page.click('#btnSettings')
+    await page.locator('.sk-nav').getByText('Polices',{exact:true}).click()
+    await size('ui').waitFor()
+  }
+  await fonts()
+  assert.equal(await size('ui').inputValue(),'115')
+  await font('ui').selectOption('system-ui')
+  await size('ui').selectOption('150')
+  await size('prompt').selectOption('19')
+  await size('code').selectOption('16')
+  await size('terminal').selectOption('18')
+  await page.keyboard.press('Escape')
+  const currentFonts=()=>page.evaluate(async()=>[
+    getComputedStyle(document.documentElement).fontSize,
+    getComputedStyle(document.querySelector('#msg')).fontSize,
+    getComputedStyle(document.querySelector('.gk-codeblock pre code')).fontSize,
+    (await import('./typography.mjs')).terminalFonts().fontSize
+  ])
+  await page.waitForSelector('.gk-codeblock pre code')
+  assert.deepEqual(await currentFonts(),['24px','19px','16px',18])
+  await page.reload()
+  await page.waitForSelector('.gk-codeblock pre code')
+  assert.deepEqual(await currentFonts(),['24px','19px','16px',18])
+  assert.equal(await input(),txt(pilot))
+  await fonts()
+  assert.equal(await font('ui').inputValue(),'system-ui')
+  for(const name of ['ui','prompt','code','terminal'])await page.click('.fontChoice[data-font='+name+'] [data-reset]')
+  await page.keyboard.press('Escape')
+  assert.deepEqual(await currentFonts(),['18.4px','17px','14px',14])
   step='résultat d’un entretien limité'
   const previousSize=page.viewportSize()
   await page.setViewportSize({width:1440,height:1100})
@@ -58,7 +158,7 @@ try{
   })
   await page.evaluate(async()=>(await import('./ui.mjs')).go('settings','execution'))
   await page.locator('[data-run-retention]').click()
-  await page.waitForSelector('#toast:visible')
+  await page.locator('#toast').filter({hasText:'prochain passage'}).waitFor()
   const result=await page.innerText('#toast')
   assert.equal(desk.store.pref('retention:last').morePending,true)
   assert.ok(await page.locator('.sk-body:has(.retentionBlock)').evaluate(n=>n.scrollTop===0&&n.scrollWidth===n.clientWidth))
@@ -86,6 +186,28 @@ try{
   await active(lead)
   assert.equal(await input(),'')
   await page.fill('#msg',txt(lead))
+  step='lecture de toute la page, y compris après un clic dans une réponse mise en forme'
+  const passive=page.locator('.tileRead .tileHistory')
+  await passive.locator('table').waitFor()
+  assert.equal(await passive.locator('.tileLine').count(),13)
+  assert.equal(await passive.locator('button,[data-act]').count(),0)
+  assert.match(await passive.locator('strong').last().innerText(),/Fin du relevé/)
+  assert.equal(await passive.locator('h2').count(),11)
+  assert.match(await passive.locator('pre').innerText(),/const limite/)
+  const anchor=page.locator('h2').filter({hasText:'Étape 5'})
+  await anchor.evaluate(el=>el.scrollIntoView({block:'start'}))
+  const atTop=()=>anchor.evaluate(el=>el.getBoundingClientRect().top-el.closest('.feed,.tileHistory').getBoundingClientRect().top)
+  const y=await atTop()
+  await anchor.click()
+  await active(pilot)
+  assert.ok(Math.abs((await atTop())-y)<3)
+  assert.equal(await input(),txt(pilot))
+  await passive.locator('.tileLine').last().click()
+  await active(lead)
+  assert.ok(Math.abs((await atTop())-y)<3)
+  assert.equal(await input(),txt(lead))
+  assert.equal(await page.locator('#msg').count(),1)
+  await passive.evaluate(el=>{el.scrollTop=el.scrollHeight})
   step='déplacer la séparation et prendre le focus'
   const grip=page.locator('.tileGrip').first()
   await grip.press('ArrowLeft')
@@ -220,6 +342,40 @@ try{
     }finally{window.fetch=get;unblock()}
   },{first,last,until})
   assert.equal(await race(lead.id,0),pilot.id)
+  assert.equal(await input(),txt(pilot))
+  step='une actualisation commencée durant le changement de fil ne remplace ni le texte ni la cible'
+  const afterReload=await page.evaluate(async next=>{
+    const {go,state}=await import('./ui.mjs')
+    const raw=window.fetch,previous=state.f.id
+    const target=Promise.withResolvers(),old=Promise.withResolvers()
+    const continueOpen=Promise.withResolvers(),continueRead=Promise.withResolvers()
+    let armed=false
+    window.fetch=async (url,options)=>{
+      const q=typeof options?.body==='string'&&url==='./api'?JSON.parse(options.body):null
+      const response=await raw(url,options)
+      if(q?.name==='thread'){
+        if(q.params.id===next&&!armed){target.resolve();await continueOpen.promise}
+        if(q.params.id===previous&&armed){armed=false;old.resolve();await continueRead.promise}
+      }
+      return response
+    }
+    const reached=d=>Promise.race([d.promise,new Promise((_,reject)=>setTimeout(()=>reject(Error('lecture attendue')),3500))])
+    try{
+      const open=go('open',next)
+      await reached(target)
+      armed=true
+      const read=go('reload',{background:true})
+      await reached(old)
+      continueOpen.resolve();await open
+      continueRead.resolve();await read
+      return {id:state.f.id,agent:state.f.agent}
+    }finally{window.fetch=raw;continueOpen.resolve();continueRead.resolve()}
+  },lead.id)
+  assert.deepEqual(afterReload,{id:lead.id,agent:lead.agent})
+  await active(lead)
+  assert.equal(await input(),txt(lead))
+  await page.evaluate(async id=>(await import('./ui.mjs')).go('open',id),pilot.id)
+  await active(pilot)
   assert.equal(await input(),txt(pilot))
   step='retour au même fil pendant la relecture d’une version antérieure'
   const raceDraft=await page.evaluate(async()=>{

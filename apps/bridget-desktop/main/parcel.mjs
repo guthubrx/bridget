@@ -206,7 +206,7 @@ function addProfile(s,p,meta,r){
 async function addPiece(s,p,dir,r,statements){
   requireThat(uuid(r.id)&&basename(r.name)===line(r.name,512)&&!r.name.includes('\\')&&typeof r.mime==='string',bad)
   const data=Buffer.from(r.data,'base64')
-  requireThat(data.length===r.size&&data.length<=(r.source?storedLimit:12*1024*1024)&&data.toString('base64')===r.data,bad)
+  requireThat(data.length===r.size&&data.length<=storedLimit&&data.toString('base64')===r.data,bad)
   await writeFile(join(dir,r.id),data,{mode:0o600,flag:'wx',flush:true})
   insert(s,'files',{...r,project:p},statements)
   if(r.source)insert(s,'file_sources',{project:p,file:r.id,source:line(r.source,300)},statements)

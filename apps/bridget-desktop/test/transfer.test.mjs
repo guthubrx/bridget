@@ -47,14 +47,16 @@ async function setup(t){
   return {a,b,alice,f,file,key,older,plan,draft,cut}
 }
 
-test('un original importé de plus de 12 Mio se conserve, se transfère et se copie sans autoriser son envoi',async t=>{
+test('un original de plus de 12 Mio se conserve et se transfère sans être injecté comme texte dans le modèle local',async t=>{
   const {a,b,f,plan}=await setup(t)
   const w=a.station.service.workspace
   const data=Buffer.alloc(13*1024*1024,'a')
   data.write('fin',data.length-3)
-  await assert.rejects(w.saveBytes(a.p,'texte.txt',data),/12 Mio/)
+  const attached=await w.saveBytes(a.p,'copie.txt',data)
+  assert.equal(attached.size,data.length)
+  await assert.rejects(w.saveBytes(a.p,'texte.txt',Buffer.alloc(32*1024*1024+1)),/32 Mio/)
   const file=await w.saveBytes(a.p,'texte.txt',data,'t3:historique')
-  a.store.message(f.id,'user','Annexe',{files:[file]})
+  a.store.message(f.id,'user','Annexe',{files:[file,attached]})
   const preview=await w.piece(a.p,file.id)
   assert.ok(preview.large&&preview.text.length<data.length)
   await assert.rejects(w.content(a.p,[file],true),/12 Mio/)
@@ -62,6 +64,7 @@ test('un original importé de plus de 12 Mio se conserve, se transfère et se co
   assert.equal((await a.call('commitTransfer',plan)).status,'done')
   const destination=join(b.dir,'original.txt')
   const dir=b.station.service.workspace.dir
+  assert.ok(readFileSync(join(dir,attached.id)).equals(data))
   await exportPiece(dir,file.id,data.length,destination)
   assert.ok(readFileSync(destination).equals(data))
   await assert.rejects(exportPiece(dir,file.id,data.length,destination),/existe déjà/)

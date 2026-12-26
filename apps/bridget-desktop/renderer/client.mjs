@@ -1,4 +1,5 @@
 import {guardText} from './secret-text.mjs'
+import {storedLimit,partSize,downloadSize,fileCount,fileHint} from './piece-limits.mjs'
 // Une seule interface. L'adresse réseau et les certificats des postes restent
 // dans le service. Un changement de poste ouvre une nouvelle vue sans rejouer.
 // L’identifiant HTML desktop est également exposé par le navigateur.
@@ -59,9 +60,56 @@ const questions=(name,p)=>name==='spawn'?['Lancer cet agent dans Bridget ?',(p.d
   name==='intervene'&&p.operation==='respond'&&p.args?.decision==='accept'?['Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser']:null
 let ask=async()=>false
 export const setAsker=fn=>{ask=fn}
+async function original(id,file){
+  const initial=current,station=current&&!current.local?current.id:'',parts=[]
+  let piece,offset=0,size
+  do{
+    const row=await call('pieceData',scoped('pieceData',{id,file,offset}),station)
+    if(current!==initial)throw Error('Le poste actif a changé. Rouvrez la pièce.')
+    const bytes=Uint8Array.fromBase64?Uint8Array.fromBase64(row.data):Uint8Array.from(atob(row.data),c=>c.charCodeAt(0))
+    // Les postes précédents renvoient le fichier entier à la première demande.
+    if(!piece){piece=row;size=row.size??bytes.length}
+    if(!Number.isSafeInteger(size)||size>storedLimit||size<0||row.name!==piece.name||row.mime!==piece.mime||
+      (row.offset??0)!==offset||(row.size??bytes.length)!==size||
+      bytes.length!==(row.offset===undefined?size:Math.min(size-offset,downloadSize)))throw Error('Pièce incomplète. Relancez le téléchargement.')
+    parts.push(bytes)
+    offset+=bytes.length
+  }while(offset<size)
+  return {name:piece.name,blob:new Blob(parts,{type:piece.mime||'application/octet-stream'})}
+}
+// Conserver les miniatures sans garder plusieurs dizaines de grandes images
+// en base64. Les liens ne sont valables que dans cette fenêtre.
+const previews=new Map()
+let previewBytes=0
+const pictureKey=(id,file)=>JSON.stringify([current?.id,id,file])
+function rememberImage(key,blob){
+  if(!/^image\/(png|jpeg|gif|webp)$/.test(blob.type))return null
+  if(previews.has(key))return previews.get(key).src
+  while(previews.size>=60||previewBytes+blob.size>2*storedLimit){
+    const [old,entry]=previews.entries().next().value
+    URL.revokeObjectURL(entry.src)
+    previewBytes-=entry.size
+    previews.delete(old)
+  }
+  const src=URL.createObjectURL(blob)
+  previews.set(key,{size:blob.size,src})
+  previewBytes+=blob.size
+  return src
+}
+export async function picture(id,file){
+  const key=pictureKey(id,file)
+  const cached=previews.get(key)
+  if(cached){
+    previews.delete(key)
+    previews.set(key,cached)
+    return cached.src
+  }
+  const {blob}=await original(id,file)
+  return rememberImage(key,blob)
+}
 async function save({id,file}){
-  const piece=await call('pieceData',{id,file},current&&!current.local?current.id:'')
-  const url=URL.createObjectURL(new Blob([Uint8Array.from(atob(piece.data),c=>c.charCodeAt(0))],{type:piece.mime||'application/octet-stream'}))
+  const piece=await original(id,file)
+  const url=URL.createObjectURL(piece.blob)
   const link=document.createElement('a')
   link.href=url;link.download=piece.name
   document.body.append(link);link.click();link.remove()
@@ -148,22 +196,50 @@ export async function initialize(){
   document.body.classList.toggle('browser',browser)
   document.body.classList.toggle('remote',remote())
 }
-export async function uploadFile(id,file,name=file.name){
-  if(readOnly||file.size>12*1024*1024)throw Error('Vérifiez la connexion et la taille de la pièce (12 Mio au maximum).')
-  const initial=current
-  const station=current?.local?'':current?.id||''
-  if(browser)return post('upload',file,{'Content-Type':'application/octet-stream',
-    'X-Filename':encodeURIComponent(name),'X-Project':id,'X-Station':station,'X-Host':current?.id||''})
-  const data=await new Promise((ok,fail)=>{
+function encoded(blob){
+  return new Promise((ok,fail)=>{
     const reader=new FileReader()
     reader.onload=()=>ok(reader.result.split(',')[1])
     reader.onerror=()=>fail(Error('Impossible de lire la pièce.'))
-    reader.readAsDataURL(file)
+    reader.readAsDataURL(blob)
   })
-  if(initial!==current||readOnly)throw Error('Le poste actif a changé. Vérifiez le fil avant de joindre la pièce.')
+}
+export async function uploadFile(id,file,name=file.name,progress){
+  if(file.size>storedLimit)throw Error(fileHint)
+  const initial=current,station=current?.local?'':current?.id||''
+  function check(){
+    if(initial!==current||readOnly)throw Error('Le poste actif n’est plus disponible. Vérifiez le fil avant de joindre la pièce.')
+  }
+  check()
+  if(file.size>partSize){
+    if(!crypto.subtle)throw Error('Ouvrez le Bureau en HTTPS ou dans l’application pour vérifier les grandes pièces.')
+    const transfer=crypto.randomUUID(),total=file.size
+    progress?.(name,0)
+    const source=await file.arrayBuffer()
+    const hash=await crypto.subtle.digest('SHA-256',source)
+    const digest=Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('')
+    for(let at=0;at<total;at+=partSize){
+      const next=Math.min(total,at+partSize)
+      const data=await encoded(new Blob([new Uint8Array(source,at,next-at)]))
+      check()
+      const row=await call('uploadPart',scoped('uploadPart',{id,name,transfer,total,at,digest,data}),station)
+      check()
+      if(next===total&&row?.id&&row.size===total&&row.name===name){
+        if(row.mime?.startsWith('image/'))rememberImage(pictureKey(id,row.id),new Blob([source],{type:row.mime}))
+        return row
+      }
+      if(next===total||row?.offset!==next)throw Error('Transfert incomplet. Joignez de nouveau cette pièce.')
+      progress?.(name,Math.floor(next*100/total))
+    }
+    throw Error('Aucune pièce reçue.')
+  }
+  if(browser)return post('upload',file,{'Content-Type':'application/octet-stream',
+    'X-Filename':encodeURIComponent(name),'X-Project':id,'X-Station':station,'X-Host':current?.id||''})
+  const data=await encoded(file)
+  check()
   return call('upload',scoped('upload',{id,name,data}),station)
 }
-function upload({id}){
+function upload({id},progress){
   return new Promise((resolve,reject)=>{
     const input=document.createElement('input')
     input.type='file'
@@ -172,9 +248,9 @@ function upload({id}){
     input.onchange=async()=>{
       try{
         const list=Array.from(input.files)
-        if(list.length>12||list.some(f=>f.size>12*1024*1024))throw Error('Choisissez au plus douze pièces de 12 Mio chacune.')
+        if(list.length>fileCount||list.some(f=>f.size>storedLimit))throw Error(fileHint)
         const files=[]
-        for(const file of list)files.push(await uploadFile(id,file))
+        for(const file of list)files.push(await uploadFile(id,file,file.name,progress))
         resolve(files)
       }catch(error){reject(error)}
     }
@@ -339,9 +415,10 @@ export const client=new Proxy({},{
       if(forbidden.has(name))return denied
       if(deviceCommands.has(name))return (args={})=>call(name,args)
       return async(args={})=>{
-        const question=questions(name,args)
+        const station=current,params=scoped(name,args),question=questions(name,args)
         if(question&&!await ask(...question))return null
-        return remember(name,await call(name,{...scoped(name,args),...(question?{confirmed:true}:{})},current&&!current.local?current.id:''))
+        if(question&&station?.id!==current?.id)throw Error('Le poste a changé. Aucune commande transmise.')
+        return remember(name,await call(name,{...params,...(question?{confirmed:true}:{})},station&&!station.local?station.id:''))
       }
     }
     return async(args={})=>remember(name,await call(name,scoped(name,args),current&&!current.local?current.id:''))
