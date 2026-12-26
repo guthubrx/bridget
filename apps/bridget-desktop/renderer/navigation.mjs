@@ -9,6 +9,7 @@ import { browser,stations,current as stationNow,remote } from './client.mjs'
 import { moving,canTransfer,transferText } from './transfer.mjs'
 import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
+import { silenioDetected } from './silenio-ui.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
@@ -535,6 +536,9 @@ async function context(value,el,event){
       item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
   }
   if(['agent','group','project','bp','label'].includes(type))html=(html||'')+item('chooseMark','Shapes','Choisir une icône','Personnaliser ou rétablir l’héritage.',value)
+  if(silenioDetected()&&['agent','group','project','bp','label','thread'].includes(type)&&!s.offline){
+    html=(html||'')+item('silenioScope','ShieldCheck','Protection Silenio…','Régler ou hériter la protection Silenio pour cet élément.',type+':'+id)
+  }
   if(html)popup(el,html,'',pos)
 }
 function openLabelDialog(parentId='',assignIds=[],existing=null){

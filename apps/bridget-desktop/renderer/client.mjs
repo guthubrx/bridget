@@ -16,7 +16,7 @@ export function takeSentRequest(thread,request){
 }
 // Demandes parties de cette fenêtre dont la réponse n'est pas encore arrivée.
 export const sentRequests=thread=>[...requestsSentHere].filter(([,to])=>to===thread).map(([key])=>key)
-const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','attachIncoming','intervene','decision','fork','held'])
+const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','attachIncoming','intervene','decision','fork','held','silenioForget','silenioRestoreMessage','silenioSaveScope'])
 function remember(name,data){
   if(name==='tree')for(const a of data.agents)generations.set(a.id,a.generation||0)
   if(name==='thread'||name==='newThread'){
@@ -29,7 +29,8 @@ function remember(name,data){
 }
 function scoped(name,params){
   if(!critical.has(name)||params.generation!=null)return params
-  const owner=name==='agent'?params.data?.id:name==='newThread'?params.agent:name==='transform'?messages.get(params.id):
+  const owner=name==='agent'?params.data?.id:name==='newThread'?params.agent:name==='transform'||name==='silenioRestoreMessage'?messages.get(params.id):
+    name==='silenioSaveScope'?(typeof params.scope==='string'&&params.scope.startsWith('agent:')?params.scope.slice(6):typeof params.scope==='string'&&params.scope.startsWith('thread:')?threads.get(params.scope.slice(7)):null):
     name==='intervene'||name==='decision'?jobs.get(params.key):threads.get(params.thread||params.id)
   return generations.has(owner)?{...params,generation:generations.get(owner)}:params
 }

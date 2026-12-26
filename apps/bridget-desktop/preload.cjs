@@ -7,6 +7,7 @@ const methods = [
  'send','receipt','inspect','intervene','context','openFiles','attach','preview','piece','pieceData','folder','folders','diff','terminal','input',
  'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','advisors','types','spawn','connect','questions',
  'decision','decisionResult','confirm','models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','items','link','knowledge','searchKnowledge','suggest','source','iris',
+ 'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','silenioForget','silenioRestoreMessage',
  'page','pageBounds','external','closeReady','copy','ready','version'
 ]
 const data=Object.fromEntries(methods.map(name=>[name,async(params={})=>{

@@ -5,7 +5,7 @@ import { requireThat } from './store.mjs'
 
 const locked='Transfert en cours ou terminé. Cette copie est en lecture seule.'
 const stale='Le poste responsable a changé. Actualisez le fil avant de poursuivre.'
-const threadCommands=new Set(['editThread','draft','changeTarget','back','link'])
+const threadCommands=new Set(['editThread','draft','changeTarget','back','link','silenioForget'])
 const context=new AsyncLocalStorage()
 
 export function installCustody(store){
@@ -60,9 +60,12 @@ export function guardCommand(store,{name,params:q},execute){
   }else if(name==='intervene'||name==='decision'&&q.key){
     const job=store.job(q.key)
     if(job)agent=store.getThread(job.thread).agent
-  }else if(name==='transform'){
+  }else if(name==='transform'||name==='silenioRestoreMessage'){
     const message=store.must('messages',q.id)
     agent=store.getThread(message.thread).agent
+  }else if(name==='silenioSaveScope'&&typeof q.scope==='string'){
+    if(q.scope.startsWith('agent:'))agent=q.scope.slice('agent:'.length)
+    else if(q.scope.startsWith('thread:'))agent=store.getThread(q.scope.slice('thread:'.length)).agent
   }
   if(name==='changeTarget')writable(store,q.target)
   if(name==='send'||name==='queueOffline')writable(store,store.getThread(q.thread).target)

@@ -19,6 +19,7 @@ import { startSelection } from './selection.mjs'
 import { newPhrases,wholeNotes } from './narration.mjs'
 import { outboxRows,changeOutbox } from './outbox.mjs'
 import { stopFollowPlayback } from './follow-voice.mjs'
+import { assistantSilenioBadge, assistantSilenioWarning, userSilenioBadge } from './silenio-ui.mjs'
 
 export { prose }
 
@@ -319,10 +320,11 @@ function assistant(m,j,receipt=j){
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
     (receipt?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
-    '<span class="gap"></span>'+linkButton(m)+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
+    '<span class="gap"></span>'+assistantSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     messageGestures(m)+
     '<time class="msgTime" data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time>'+
     '</div>'+(fallbackNotice?'<div class="audioFallback" role="status">'+icon('Info',14)+'<span>'+esc(fallbackNotice)+'</span></div>':'')+
+    assistantSilenioWarning(m)+
     '</div></article>'
 }
 function active(j){
@@ -390,7 +392,7 @@ function display(m){
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
     '<div class="mineActions">'+(m.meta?.during?'<small>'+(m.meta.during==='now'?'Transmis pendant le travail':'Sera lu à la prochaine pause')+'</small>':'')+
-    linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
+    userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
 wakeNote(j)+priorActivity(m,openStates)+
     (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')

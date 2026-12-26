@@ -99,6 +99,8 @@ export class Store {
         state TEXT NOT NULL DEFAULT 'held' CHECK(state IN ('held','sending','unknown')), note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS by_waiting ON waiting(thread,position);
       CREATE TABLE IF NOT EXISTS offline_receipts(id TEXT PRIMARY KEY, digest TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS silenio_scopes(scope TEXT PRIMARY KEY, config TEXT NOT NULL, updated INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS silenio_threads(thread TEXT PRIMARY KEY REFERENCES threads ON DELETE CASCADE, handle TEXT NOT NULL, mode TEXT NOT NULL, updated INTEGER NOT NULL);
       UPDATE waiting SET state='unknown',note='Le bureau s’est arrêté pendant l’envoi. Vérifiez la conversation avant de renvoyer.' WHERE state='sending';
       UPDATE jobs SET phase='failed',ended=unixepoch()*1000,details='{"error":"Réponse interrompue sur ce poste. Votre question reste dans le fil."}' WHERE kind='local' AND phase IN ('working','emitted');
       UPDATE jobs SET phase='unknown' WHERE phase='emitted';
@@ -261,6 +263,55 @@ export class Store {
     return this.run("INSERT OR IGNORE INTO pronunciations(key,word,spoken,source,updated) VALUES(?,?,?,'auto',?)",key,word,spoken,Date.now()).changes>0
   }
   removePronunciation(key){return this.run('DELETE FROM pronunciations WHERE key=?',key).changes>0}
+  silenioScopes(){
+    const out={}
+    for(const row of this.all('SELECT scope,config FROM silenio_scopes ORDER BY scope')){
+      try{out[row.scope]=JSON.parse(row.config)}catch{/* Ignorer une entrée corrompue. */}
+    }
+    return out
+  }
+  getSilenioScope(scope){
+    const row=this.one('SELECT config FROM silenio_scopes WHERE scope=?',scope)
+    if(!row)return null
+    try{return JSON.parse(row.config)}catch{return null}
+  }
+  setSilenioScope(scope,config){
+    if(!config){
+      this.run('DELETE FROM silenio_scopes WHERE scope=?',scope)
+      return null
+    }
+    this.run('INSERT OR REPLACE INTO silenio_scopes(scope,config,updated) VALUES(?,?,?)',scope,json(config),Date.now())
+    return config
+  }
+  getSilenioThread(thread){
+    return this.one('SELECT thread,handle,mode,updated FROM silenio_threads WHERE thread=?',thread)||null
+  }
+  setSilenioThread(thread,handle,mode='jetons'){
+    this.run('INSERT OR REPLACE INTO silenio_threads(thread,handle,mode,updated) VALUES(?,?,?,?)',thread,handle,mode,Date.now())
+    return this.getSilenioThread(thread)
+  }
+  deleteSilenioThread(thread){
+    return this.run('DELETE FROM silenio_threads WHERE thread=?',thread).changes>0
+  }
+  updateMessageSilenioRestore(messageId,{body=null,raw=null,error=null}={}){
+    return this.transaction(()=>{
+      const m=this.one('SELECT * FROM messages WHERE id=?',messageId)
+      if(!m)return null
+      const meta={...m.meta}
+      if(body!==null){
+        meta.silenioRestored=true
+        if(raw!==null&&raw!==body)meta.silenioMasked=raw
+        delete meta.silenioRestoreError
+        this.run('UPDATE messages SET body=?,summary=NULL,meta=? WHERE id=?',body,json(meta),messageId)
+        this.run('DELETE FROM search WHERE rowid=?',messageId)
+        if(meta.copied==null)this.run('INSERT INTO search(rowid,thread,body) VALUES(?,?,?)',messageId,m.thread,body)
+      }else if(error){
+        meta.silenioRestoreError=String(error).slice(0,400)
+        this.run('UPDATE messages SET meta=? WHERE id=?',json(meta),messageId)
+      }
+      return this.one('SELECT * FROM messages WHERE id=?',messageId)
+    })
+  }
   project(root,common=root,name=basename(root)||root){
     const previous=this.one('SELECT * FROM projects WHERE root=?',root)
     if(previous) {
@@ -374,6 +425,7 @@ export class Store {
       }
       this.run('UPDATE labels SET parent=? WHERE parent=?',row.parent,id)
       this.run('DELETE FROM agent_labels WHERE label=?',id)
+      this.run('DELETE FROM silenio_scopes WHERE scope=?','label:'+id)
       this.run('DELETE FROM labels WHERE id=?',id)
     })
   }
@@ -626,6 +678,7 @@ export class Store {
     this.transaction(()=>{
       this.run('UPDATE agents SET groupId=? WHERE groupId=?',g.parent,id)
       this.run('UPDATE groups_local SET parent=? WHERE parent=?',g.parent,id)
+      this.run('DELETE FROM silenio_scopes WHERE scope=?','group:'+id)
       this.run('DELETE FROM groups_local WHERE id=?',id)
     })
   }
@@ -737,7 +790,7 @@ export class Store {
     // La demande d'origine décide de l'ordre. Une réponse arrivée en retard ne
     // franchit donc pas la limite posée lors de la passation.
     if(thread.handoff!=null)return []
-    return this.all(`SELECT m.role,m.body FROM messages m JOIN jobs j ON m.job=j.key
+    return this.all(`SELECT m.role,m.body,m.meta FROM messages m JOIN jobs j ON m.job=j.key
       WHERE m.thread=?1 AND j.thread=?1 AND j.kind IN ('local','mission')
         AND json_extract(j.payload,'$.target')=?2
         AND j.rowid>=COALESCE((SELECT rowid FROM jobs
@@ -823,12 +876,13 @@ export class Store {
     const lease=custody(this,f.agent)
     const turn=around&&messages.find(m=>m.id===around)?.meta?.turn
     const point=turn&&passageReader(this.db)(id,turn)
-    return {...f,messages,jobs,voiceManaged:this.voiceFollow.managed(id),waiting:this.waiting.list(id),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+    const silenioThread=this.getSilenioThread(id)
+    return {...f,messages,jobs,voiceManaged:this.voiceFollow.managed(id),waiting:this.waiting.list(id),silenioActiveHandle:Boolean(silenioThread?.handle),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
       hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
       hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
   }
   job(key){return this.one('SELECT * FROM jobs WHERE key=?',key)}
-  begin({key,thread,kind,payload,text,version,consume=true,files=[],refs=[],held=null}){
+  begin({key,thread,kind,payload,text,version,consume=true,files=[],refs=[],held=null,meta={}}){
     return this.transaction(()=>{
       requireThat(uuid(key) && !this.job(key),'Cette demande est déjà enregistrée.')
       const f=this.getThread(thread)
@@ -844,7 +898,7 @@ export class Store {
         AND phase IN ('prepared','emitted','accepted','working','decision','paused') LIMIT 1`,thread),'Un autre envoi vient de commencer dans cette conversation. Votre texte est conservé.')
       const t=Date.now()
       this.run('INSERT INTO jobs(key,thread,project,kind,phase,payload,started) VALUES(?,?,?,?,?,?,?)',key,thread,f.project,kind,'prepared',json(payload),t)
-      this.message(thread,'user',text,{job:key,files,time:t,meta:{target:payload.target,...(refs.length?{refs}:{})}})
+      this.message(thread,'user',text,{job:key,files,time:t,meta:{target:payload.target,...(refs.length?{refs}:{}),...meta}})
       if(held)requireThat(this.run("DELETE FROM waiting WHERE id=? AND state='sending'",held).changes===1,'Ce message n’est plus en attente.')
       if(consume) {
         this.draft(thread,version,empty())
