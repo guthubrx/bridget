@@ -138,8 +138,8 @@ fn result(kind: &str, bytes: &[u8], folder: &Path) -> Result<Value, ToolError> {
             let controls = obj["controls"].as_array().ok_or_else(uncertain)?;
             if controls.len() > 60
                 || controls.iter().any(|c| {
-                    !c.as_object().is_some_and(|f| f.len() == 3)
-                        || !c["name"].as_str().is_some_and(|s| s.len() <= 1024)
+                    c.as_object().is_none_or(|f| f.len() != 3)
+                        || c["name"].as_str().is_none_or(|s| s.len() > 1024)
                         || !c["x"].as_i64().is_some_and(|x| (0..1280).contains(&x))
                         || !c["y"].as_i64().is_some_and(|y| (0..800).contains(&y))
                 })
