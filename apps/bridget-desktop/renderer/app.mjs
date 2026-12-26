@@ -1,6 +1,6 @@
 import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
-import { initialize,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker } from './client.mjs'
+import { initialize,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
 import { mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
@@ -31,11 +31,19 @@ function availability(time){
   if(s.offline)dismissInterruptedRead()
   else lastContact=Date.now()
 }
-async function refresh(){
+function syncMainPane(){
+  s.panes??=new Map()
+  if(s.f?.id)s.panes.set('main',s.f.id)
+  else s.panes.delete('main')
+}
+async function refresh({keepRevision=false}={}){
   const rev=++refreshEpoch
+  const prevRevision=s.revision
   const {view:_view,...tree}=await api.tree()
   if(rev!==refreshEpoch)return
   Object.assign(s,tree)
+  if(keepRevision&&prevRevision)s.revision=prevRevision
+  syncMainPane()
   availability(s.f?.offline||tree.offline)
   s.p=project(s.p?.id)||null
   for(const p of s.projects)if(!enabled('bridget',p)){s.children.delete(p.id);observed.delete(p.id)}
@@ -73,6 +81,7 @@ async function reload({resetDraft=false,end=false,background=false}={}){
     }))
   if(changed)invalidateThreadReports(f.id)
   s.f=f
+  syncMainPane()
   availability(f.offline)
   if(resetDraft)mountComposer()
   else reconcileDraft(f)
@@ -124,6 +133,7 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
   clearEditor()
   s.p=next||null
   s.f=f
+  syncMainPane()
   availability(f?.offline||s.offline)
   s.termFull=false
   s.wide=false
@@ -189,10 +199,16 @@ function connect(p){
   api.connect({id:p.id}).then(r=>s.online.set(p.id,r.connected)).catch(e=>s.online.set(p.id,e.message)).finally(()=>checking.delete(p.id))
 }
 const readReceipts=createReceiptReader()
+let pollTimer=null
+function schedulePoll(ms){
+  clearTimeout(pollTimer)
+  if(!s.stopping)pollTimer=setTimeout(poll,Math.max(50,ms))
+}
 function poll(){
+  clearTimeout(pollTimer)
   if(s.stopping)return
   if(limitedUntil>Date.now()){
-    setTimeout(poll,limitedUntil-Date.now())
+    schedulePoll(limitedUntil-Date.now())
     return
   }
   refreshChildren()
@@ -216,9 +232,13 @@ function poll(){
       header()
       if(s.screen&&s.screen!=='tools')doAction('paintOverview',{top:$('#overview').scrollTop})
     })
-    // Plus souvent quand un travail affiché avance ou qu'une réponse est attendue.
+    // Tant que le flux temps réel SSE est actif et le poste en ligne, espacer le filet de sécurité à 15 s.
+    if(browser&&streamLive()&&!s.offline){
+      schedulePoll(document.hidden?30000:15000)
+      return
+    }
     const live=s.f?.messages.some(m=>['running','queued','pending'].includes(m.meta?.status))||s.f?.jobs.some(j=>!done(j)&&Date.now()-j.started<10*60000)
-    setTimeout(poll,document.hidden?6000:live?700:2500)
+    schedulePoll(document.hidden?6000:live?700:2500)
     return
   }
   const jobs=s.jobs.filter(j=>j.kind!=='local'&&enabled('bridget',project(j.project))&&j.phase!=='emitted')
@@ -227,18 +247,28 @@ function poll(){
     try{await api.inspect({key:j.key});s.online.set(j.project,true)}
     catch(e){s.online.set(j.project,e.message);return false}
   }).catch(fail)
-  if(!s.stopping)setTimeout(poll,jobs.length?5500:11000)
+  schedulePoll(jobs.length?5500:11000)
 }
-let scheduled
+let scheduled,pendingReloadThread=false
+function touchesOpenPane(threadId){
+  if(!threadId)return true
+  if(s.f?.id===threadId)return true
+  if(s.panes)for(const id of s.panes.values())if(id===threadId)return true
+  return false
+}
 function changed(e){
   if(s.stopping)return
-  if(e.type==='job'&&done(e))s.streams.delete(e.key)
+  if(e?.type==='job'&&done(e))s.streams.delete(e.key)
+  if(!s.f||touchesOpenPane(e?.thread))pendingReloadThread=true
   clearTimeout(scheduled)
   scheduled=setTimeout(()=>{
     if(s.stopping)return
     if(s.sending){changed(e);return}
+    const needThread=pendingReloadThread||!s.f
+    pendingReloadThread=false
     const pending=JSON.stringify(s.jobs),wasOffline=!!s.offline
-    reload({background:true}).then(()=>{
+    const step=needThread?reload({background:true}):refresh({keepRevision:true})
+    step.then(()=>{
       const retry=wasOffline&&!s.offline&&s.screen&&s.screen!=='tools'
       const live=s.screen==='attention'||s.screen==='activity'&&s.activity.tab==='missions'
       if(!s.settingsOpen&&!$('#modal')&&!$('#popup')&&(retry||live&&pending!==JSON.stringify(s.jobs)))
@@ -247,7 +277,9 @@ function changed(e){
   },100)
 }
 async function incoming(e){
-  if(current&&!current.local&&!['closing','shortcut','service-ready','confirmed','terminal','terminal-exit','url'].includes(e.type))return
+  if(e?.type==='stream-disconnected'){schedulePoll(120);return}
+  if(e?.station&&current?.id&&e.station!==current.id)return
+  if(!browser&&current&&!current.local&&!e?.station&&!['closing','shortcut','service-ready','confirmed','terminal','terminal-exit','url'].includes(e.type))return
   if(e.type==='closing'){
     s.stopping=true
     try{
@@ -260,7 +292,7 @@ async function incoming(e){
     if(['files','diff'].includes(e.action))doAction('panel',e.action)
     else doAction(e.action)
   }else if(e.type==='chunk')chunk(e)
-  else if(['job','incoming','text','remote-change','service-ready'].includes(e.type))changed(e)
+  else if(['job','incoming','text','remote-change','changed','service-ready'].includes(e.type))changed(e)
   else if(e.type==='open-thread')await go('open',e.id)
   else if(e.type==='issue')fail(e.message)
   else document.dispatchEvent(new CustomEvent('native',{detail:e}))
@@ -343,7 +375,7 @@ async function start(){
   }
   await api.ready()
   startFollowVoice()
-  setTimeout(poll,1200)
+  schedulePoll(1200)
 }
 start().catch(e=>{
   console.error(e)

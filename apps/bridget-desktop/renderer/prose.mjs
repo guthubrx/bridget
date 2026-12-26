@@ -304,10 +304,40 @@ function renderBlocks(text, opts) {
   return out.join('')
 }
 
+const PROSE_CACHE_MAX = 600
+const proseCache = new Map()
+let proseHits = 0, proseMisses = 0
+
+export function proseCacheStats() {
+  return { size: proseCache.size, hits: proseHits, misses: proseMisses }
+}
+
+export function clearProseCache() {
+  proseCache.clear()
+  proseHits = 0
+  proseMisses = 0
+}
+
 export function prose(text, opts = {}) {
   const raw = String(text ?? '')
   if (raw.length > 160000) return '<div class="verbatim">' + esc(raw) + '</div>'
-  return renderBlocks(raw, opts)
+  if (raw.length > 32000) {
+    proseMisses++
+    return renderBlocks(raw, opts)
+  }
+  const cacheKey = (opts?.hasFiles ? '1:' : '0:') + raw
+  const hit = proseCache.get(cacheKey)
+  if (hit !== undefined) {
+    proseHits++
+    proseCache.delete(cacheKey)
+    proseCache.set(cacheKey, hit)
+    return hit
+  }
+  proseMisses++
+  const rendered = renderBlocks(raw, opts)
+  if (proseCache.size >= PROSE_CACHE_MAX) proseCache.delete(proseCache.keys().next().value)
+  proseCache.set(cacheKey, rendered)
+  return rendered
 }
 
 export function userProse(text, files = []) {

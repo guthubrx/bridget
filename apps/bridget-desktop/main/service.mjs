@@ -10,6 +10,7 @@ import { normalizeBriefLevel, normalizeBriefModel } from './spoken-brief.mjs'
 import { Actions, recentContext } from './actions.mjs'
 import { Links,suggest } from './links.mjs'
 import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.mjs'
+import { normalizeRetentionDays, runRetention, storageStatus } from './retention.mjs'
 
 const withoutIdentity=({identity:_identity,...row})=>row
 function publicJob(job){
@@ -43,6 +44,7 @@ function safeSettings(value={}) {
   if(typeof value.briefModel==='string')o.briefModel=normalizeBriefModel(value.briefModel)
   if(['transfer','also'].includes(value.voiceFollowDefault))o.voiceFollowDefault=value.voiceFollowDefault
   if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
+  if(value.retentionDays!=null)o.retentionDays=normalizeRetentionDays(value.retentionDays)
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
   if(value.savedModels)o.savedModels=value.savedModels.filter(v=>typeof v==='string').slice(0,40)
@@ -77,7 +79,7 @@ export function permission(job,id,choice,shown) {
   return {...h,kind:'permission',choice}
 }
 
-export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabel}) {
+export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabel,tracer=null,cacheRoot,isTransferActive=null}) {
   const s=new Store(join(dir,'desktop.db'))
   const workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,binary})
@@ -97,7 +99,12 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   const local=new Local(workspace,{cli,env,audioCacheDir:join(dir,'audio-cache'),isSilenioProtected,isSilenioLocalMasked})
   const links=new Links(s)
   let stopping=false,prompt=null,preparing=null,draining=null
-  const safeEmit=msg=>{if(!stopping) emit(msg)}
+  const safeEmit=msg=>{
+    if(stopping)return
+    if(msg.type==='chunk'&&msg.key)tracer?.markJobChunk?.(msg.key)
+    else if(msg.type==='job'&&msg.key)tracer?.markJobPhase?.(msg.key,msg.phase)
+    emit(msg)
+  }
   const bridge=new Bridge({store:s,binary,cli,env,emit:msg=>{
     if(msg.type==='refresh-job')actions.inspect(msg.key).catch(()=>{})
     else if(msg.type==='incoming'&&msg.key){
@@ -108,7 +115,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       safeEmit(msg)
     }else safeEmit(msg)
   }})
-  const actions=new Actions({store:s,bridge,workspace,archive,local,silenio,emit:safeEmit,stationLabel})
+  const actions=new Actions({store:s,bridge,workspace,archive,local,silenio,tracer,emit:safeEmit,stationLabel})
   setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
   const project=id=>s.must('projects',id)
   // Après une demi-heure sans travail, Bridget arrête le programme de l'agent.
@@ -447,6 +454,17 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     silenioPreview:({thread,text})=>silenio.previewForThread(thread,text),
     silenioForget:({thread})=>silenio.forgetThread(thread),
     silenioRestoreMessage:({id})=>actions.restoreMessage(Number(id)),
+    diagnostics:({key=null,limit=60}={})=>tracer?tracer.snapshot({key,limit}):
+      {station:stationLabel||'local',now:Date.now(),summary:{rpcCount:0,rpcP50Ms:0,rpcP95Ms:0,peerCount:0,peerP50Ms:0,slowestRecent:[]},job:null,recent:[]},
+    storageMaintenance:({action='status',retentionDays,resetCursor=false}={})=>{
+      requireThat(['status','run'].includes(action),'Action de maintenance inconnue.')
+      if(action==='status')return storageStatus(s,{cacheRoot})
+      if(retentionDays!==undefined){
+        const current=s.pref('prefs')||{}
+        s.setPref('prefs',{...current,retentionDays:normalizeRetentionDays(retentionDays)})
+      }
+      return runRetention(s,{days:retentionDays,cacheRoot,manual:true,resetCursor:Boolean(resetCursor),isTransferActive,tracer})
+    },
     agentVoice:async({id,voice,autoSpeak}={})=>{
       const prev=s.must('agents',id)
       const globalVoice=String((s.pref('prefs')||{}).voice||'').trim()

@@ -17,12 +17,19 @@ import { anchorScope,localReferences,verifiedLinks } from './anchors.mjs'
 import { accountManager } from './accounts.mjs'
 import { checkOverview,readIsolated,accountRequest as localAccounts } from './overview.mjs'
 import { ArchiveSync } from './sync.mjs'
-import { connectPeers, stationId } from './peers.mjs'
+import { connectPeers, stationId, PEER_SAFE_EVENTS } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
+import { Tracer } from './tracer.mjs'
+import { defaultSystemCacheRoot, isStandardProfileDir, runRetention } from './retention.mjs'
 
 const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','startConversation','draft','changeTarget','back',
   'send','fork','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
   'silenioSetKey','silenioClearKey','silenioSaveScope','silenioForget','silenioRestoreMessage'])
+const threadFieldByCommand=new Map([
+  ['send','thread'],['held','thread'],['queueOffline','thread'],['attachIncoming','thread'],
+  ['draft','id'],['editThread','id'],['changeTarget','id'],['back','id'],['link','id'],['fork','id']
+])
+const MAX_STREAMS_PER_DEVICE=6
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
 // le statut et les notifications restent disponibles, sans différer un envoi.
@@ -43,69 +50,124 @@ function configOf(dir){
   const config=JSON.parse(readFileSync(file,'utf8'))
   return {...config,retirements:verifiedRetirements(dir,config)}
 }
-export async function startStation({dir,config=configOf(dir),binary,cli,env,network,measure,accountRequest=localAccounts}){
+export async function startStation({dir,config=configOf(dir),binary,cli,env,network,measure,accountRequest=localAccounts,cacheRoot}){
   const {id,label,portal}=config
   requireThat(stationId(id)&&typeof label==='string','Nom de poste invalide.')
+  const effectiveCacheRoot=cacheRoot??config.cacheRoot??(isStandardProfileDir(dir)?defaultSystemCacheRoot():join(dir,'cache'))
   const release=exclusive(dir)
-  const streams=new Set(),servers=[]
+  const tracer=new Tracer({dir,station:id})
+  const streams=new Set(),localListeners=new Set(),portalClosers=new Set(),deviceClosers=new Map(),servers=[]
   const local=new AsyncLocalStorage()
-  let service,closing=false,revision=randomUUID(),timer,mesh,sync,active=0
+  let service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,mesh,sync,active=0
   const stop=async()=>{
     if(closing)return
     closing=true
     clearTimeout(timer)
+    clearTimeout(retentionTimer)
+    clearInterval(retentionInterval)
     await sync?.close()
-    for(const res of streams)res.end()
-    await Promise.all(servers.map(server=>new Promise(resolve=>{if(server.listening)server.close(resolve);else resolve()})))
+    for(const close of Array.from(portalClosers))close(true)
+    for(const res of streams){try{res.end();res.destroy()}catch{/* fermé */}}
     await mesh?.close()
+    await Promise.all(servers.map(server=>new Promise(resolve=>{
+      if(!server.listening){resolve();return}
+      server.closeIdleConnections?.()
+      const killTimer=setTimeout(()=>server.closeAllConnections?.(),1500)
+      killTimer.unref?.()
+      server.close(()=>{clearTimeout(killTimer);resolve()})
+    })))
     await service?.close()
     release()
   }
-  function changed(){
+  function broadcastPortal(payload){
+    if(!PEER_SAFE_EVENTS.has(payload?.type))return
+    if(localListeners.size){
+      for(const fn of localListeners){
+        try{fn(payload)}catch{/* Isoler chaque abonné SSE. */}
+      }
+    }
+    mesh?.notify?.(payload)
+  }
+  function changed(definiteThread){
     revision=randomUUID()
+    broadcastPortal({type:'changed',station:id,revision,...(definiteThread?{thread:definiteThread}:{})})
   }
   function emit(data){
-    if(['job','incoming','text','confirmed','issue'].includes(data.type))changed()
-    if(!streams.size)return
-    const event=JSON.stringify(data)+'\n'
-    for(const stream of streams){
-      if(stream.writableLength>4*1024*1024)stream.destroy()
-      else stream.write(event)
+    if(['job','incoming','text','confirmed','issue'].includes(data.type))revision=randomUUID()
+    const payload={...data,station:data.station||id,...(data.revision?{}:{revision})}
+    if(streams.size){
+      const event=JSON.stringify(data)+'\n'
+      for(const stream of streams){
+        if(stream.writableLength>4*1024*1024)stream.destroy()
+        else stream.write(event)
+      }
     }
+    broadcastPortal(payload)
   }
   try{
-    service=desktopService({dir,binary,cli,env,emit,stationLabel:label,pick:async()=>local.getStore()?.files||(local.getStore()?.folder?[await service.browse(local.getStore().folder)]:[]),
+    let transfer
+    service=desktopService({dir,binary,cli,env,emit,stationLabel:label,tracer,cacheRoot:effectiveCacheRoot,
+      isTransferActive:()=>Boolean(transfer?.pending?.size),
+      pick:async()=>local.getStore()?.files||(local.getStore()?.folder?[await service.browse(local.getStore().folder)]:[]),
       confirm:async()=>local.getStore()?.confirmed===true})
     const devices=new Devices(service.store)
-    devices.onRevoke=device=>mesh?.forget(device)
+    devices.onRevoke=device=>{
+      mesh?.forget(device)
+      const closers=deviceClosers.get(device)
+      if(closers){
+        deviceClosers.delete(device)
+        for(const close of Array.from(closers))close(true)
+      }
+    }
     const list=()=>[{id,label,local:true,origin:portal?.origin},...mesh?.list()||[]]
     const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version
     const info=()=>({id,label,version,stations:list(),initial:config.initial,incoming:mesh?.incoming?.(),
       measurements:!!config.measurements,tools:config.tools===true&&portal?.requireSSO===true,
       toolsOrigin:list().find(p=>p.id===config.measurements)?.origin})
+    const knownRpcNames=new Set(['stations','subscription','overview'])
     const rpc=async (q,remote,device)=>{
       checkRequest(q)
       active++
+      const started=performance.now()
+      let checkpointWaitMs=0,rpcError=null
       try{
         const {name,params}=q
-        if(readsJournal.has(name)&&sync?.checkpoint)await sync.checkpoint
+        if(readsJournal.has(name)&&sync?.checkpoint){
+          const cw=performance.now()
+          await sync.checkpoint
+          checkpointWaitMs=performance.now()-cw
+        }
         const result=await guardCommand(service.store,q,()=>{
           if(remote)return local.run({confirmed:params.confirmed===true,folder:name==='project'?params.path:undefined},()=>handleRemote(service,q,device))
           requireThat(Object.hasOwn(service.commands,name),'Action inconnue sur ce poste.')
           return local.run(q.meta,()=>service.commands[name](params))
         })
-        if(modifying.has(name)){
-          changed()
-          if(remote)emit({type:'remote-change',thread:params.thread||params.id})
+        if(modifying.has(name)||name==='storageMaintenance'&&params?.action==='run'){
+          const threadKey=threadFieldByCommand.get(name)
+          const definiteThread=threadKey&&typeof params?.[threadKey]==='string'?params[threadKey]:undefined
+          changed(definiteThread)
+          if(remote&&streams.size){
+            const event=JSON.stringify({type:'remote-change',...(definiteThread?{thread:definiteThread}:{})})+'\n'
+            for(const stream of streams){
+              if(stream.writableLength>4*1024*1024)stream.destroy()
+              else stream.write(event)
+            }
+          }
         }
         if(name==='tree')return {...result,station:{id,label,version},revision}
         if(name==='thread'&&result.origin&&result.messages.some(m=>['running','queued','pending'].includes(m.meta?.status)))sync?.follow()
         if(name==='send'&&result?.thread)sync?.follow(45000)
         if(name==='thread'&&sync?.opening(result))return {...result,recovering:true}
         return result
-      }finally{active--}
+      }catch(e){
+        rpcError=e
+        throw e
+      }finally{
+        active--
+        for(const k of Object.keys(service.commands))knownRpcNames.add(k)
+        tracer.recordRpc({name:q?.name,allowedNames:knownRpcNames,remote,durationMs:performance.now()-started,checkpointWaitMs,error:rpcError})
+      }
     }
-    let transfer
     const reports=new Map()
     const subscription=accountManager(accountRequest)
     const resolving=new Map()
@@ -205,7 +267,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       return transfer.receive(from,q)
     }
     if(network||config.peers?.length)mesh=await (network||connectPeers)({config,dir,service,receive:(q,d)=>rpc(q,true,d),
-      admin:administration,changed,emit})
+      admin:administration,changed,emit,tracer})
     transfer=new Transfer({service,dir,config,mesh,changed})
     for(const name of transferCommands)service.commands[name]=params=>transfer.command(name,params)
     function manage(station,q){
@@ -301,8 +363,44 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       health:()=>({...info(),busy:!!service.busy()||!!transfer.pending.size||active>1}),
       windowClosed:()=>service.closeTerminals()
     })
+    function subscribePortal({deviceId,station:target='',send,close}){
+      const wanted=target||id
+      const isLocal=wanted===id
+      if(!isLocal){
+        requireThat(list().some(p=>p.id===wanted&&!p.local),'Poste inconnu.')
+        requireThat(typeof mesh?.subscribeEvents==='function','Flux du poste distant indisponible.')
+      }
+      portalClosers.add(close)
+      if(deviceId){
+        let set=deviceClosers.get(deviceId)
+        if(!set){set=new Set();deviceClosers.set(deviceId,set)}
+        while(set.size>=MAX_STREAMS_PER_DEVICE){
+          const oldest=set.values().next().value
+          set.delete(oldest)
+          oldest(false)
+        }
+        set.add(close)
+      }
+      let unsubInner
+      if(isLocal){
+        localListeners.add(send)
+        send({type:'service-ready',station:id,revision})
+        unsubInner=()=>localListeners.delete(send)
+      }else{
+        unsubInner=mesh.subscribeEvents(wanted,send)
+      }
+      return ()=>{
+        portalClosers.delete(close)
+        if(deviceId){
+          const set=deviceClosers.get(deviceId)
+          set?.delete(close)
+          if(set&&!set.size)deviceClosers.delete(deviceId)
+        }
+        unsubInner?.()
+      }
+    }
     if(portal){
-      const web=createPortal({...portal,label,devices,invoke,tools:config.tools===true&&portal.requireSSO===true})
+      const web=createPortal({...portal,label,devices,invoke,subscribe:subscribePortal,tools:config.tools===true&&portal.requireSSO===true})
       servers.push(web)
       await listen(web,portal.port,'127.0.0.1')
     }
@@ -344,10 +442,21 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         try{await service.commands.inspect({key:j.key})}
         catch{return false}
       }).catch(()=>{})
-      timer=setTimeout(inspect,jobs.length?5500:16000)
+      const fast=jobs.some(j=>['emitted','accepted','working','decision'].includes(j.phase))
+      timer=setTimeout(inspect,fast?1500:jobs.length?4500:16000)
     }
     inspect()
-    return {service,sync,stop,invoke,portal:servers.length>1?servers[0]:null}
+    if(config.autoRetention!==false){
+      const runIdle=()=>{
+        if(closing||active>0||sync?.checkpoint||transfer?.pending?.size||!service?.store?.db?.isOpen)return
+        try{runRetention(service.store,{cacheRoot:effectiveCacheRoot,isTransferActive:()=>Boolean(transfer?.pending?.size),tracer})}catch{/* Entretien silencieux en arrière-plan. */}
+      }
+      retentionTimer=setTimeout(runIdle,25000)
+      retentionTimer.unref?.()
+      retentionInterval=setInterval(runIdle,6*3600*1000)
+      retentionInterval.unref?.()
+    }
+    return {service,sync,stop,invoke,emit,tracer,portal:servers.length>1?servers[0]:null}
   }catch(error){await stop();throw error}
 }
 

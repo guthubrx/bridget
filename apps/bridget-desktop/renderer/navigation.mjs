@@ -10,15 +10,20 @@ import { moving,canTransfer,transferText } from './transfer.mjs'
 import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 import { silenioDetected } from './silenio-ui.mjs'
+import { updateRows,resetRows } from './feed.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
 // en remplaçant le bouton. Conserver chaque zone tant qu’elle reste identique.
 const rendered=new WeakMap()
+let navDirectDraw=false
+let lastNavPartsSig=''
 function draw(host,html){
   if(rendered.get(host)===html)return false
+  resetRows(host)
   host.innerHTML=html
   rendered.set(host,html)
+  if(host===nav()){navDirectDraw=true;lastNavPartsSig=''}
   return true
 }
 let navViewPref=null // 'labels' | 'projects' | null (auto)
@@ -316,15 +321,14 @@ export function navigation(){
       '<i class="arrow"></i><span class="nm">Accès rapides</span></button><span class="folderCount">'+quickAgents.length+'</span></div>'+
       (quickOpen?quickAgents.map(a=>person(a,true,{inQuick:true,useBadge:hasLabels()})).join(''):'')+'</div>':''
 
-    let bodyHtml=''
+    const bodyParts=[]
     if(mode==='labels'&&hasLabels()){
       const rootItems=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},null)
-      bodyHtml=rootItems.map(entry=>{
-        if(entry.kind==='label')return labelBranch(entry.item,0)
-        if(!matchesPin(entry.item))return ''
-        return person(entry.item,false,{parentLabel:null,useBadge:true})
-      }).join('')
-      if(!s.offline)bodyHtml+='<div class="rootTailDrop" data-root-tail="1"></div>'
+      for(const entry of rootItems){
+        if(entry.kind==='label')bodyParts.push(['lbl:'+entry.item.id,labelBranch(entry.item,0)])
+        else if(matchesPin(entry.item))bodyParts.push(['root-ag:'+entry.item.id,person(entry.item,false,{parentLabel:null,useBadge:true})])
+      }
+      if(!s.offline)bodyParts.push(['root-tail','<div class="rootTailDrop" data-root-tail="1"></div>'])
       const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
       const unclassified=topAgents().filter(a=>!labelled.has(a.id)&&a.root_order==null&&matchesPin(a))
       const isUngrOpen=ungroupedOpen===null?(labelled.size===0&&unclassified.length>0):ungroupedOpen
@@ -335,27 +339,55 @@ export function navigation(){
           return '<div class="treeNode"><div class="ungrRepo"><strong>'+esc(p?.name||'Projet')+'</strong><span class="folderCount">'+rows.length+'</span></div>'+
             rows.map(a=>person(a,true,{useBadge:true,inUngrouped:true,branches:true})).join('')+'</div>'
         }).join(''):''
-        bodyHtml+='<div class="ungrSection"><div class="gRow"'+(!s.offline?' data-unclassify-drop="1"':'')+'><button class="fold" aria-expanded="'+isUngrOpen+'" data-act="foldUngrouped">'+
+        bodyParts.push(['unclassified','<div class="ungrSection"><div class="gRow"'+(!s.offline?' data-unclassify-drop="1"':'')+'><button class="fold" aria-expanded="'+isUngrOpen+'" data-act="foldUngrouped">'+
           '<i class="arrow"></i><span class="nm">Non classés</span></button><span class="folderCount">'+unclassified.length+'</span></div>'+
-          (isUngrOpen?'<div class="treeBranch">'+ungrBody+'</div>':'')+'</div>'
+          (isUngrOpen?'<div class="treeBranch">'+ungrBody+'</div>':'')+'</div>'])
       }
-      if(!s.offline)bodyHtml+=button('newLabel','FolderPlus','Nouveau dossier','Créer un dossier global à la racine.','fill navTool','')
+      if(!s.offline)bodyParts.push(['new-label-btn',button('newLabel','FolderPlus','Nouveau dossier','Créer un dossier global à la racine.','fill navTool','')])
+      bodyParts.push(['federated-others',federated('',true)])
     }else{
       const bps=s.businessProjects||[]
       const covered=new Set()
-      bodyHtml=bps.map(bp=>{
+      for(const bp of bps){
         for(const p of s.projects)if(p.business_project===bp.id)covered.add(p.id)
-        return businessProjectBranch(bp)
-      }).join('')+s.projects.filter(p=>!covered.has(p.id)).map(p=>branch(p)).join('')+federated('',true)+
-        (s.projects.length>1?button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool'):'')+
-        button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur ce poste. Les documents restent à cet emplacement.','fill navTool')
+        bodyParts.push(['bp:'+bp.id,businessProjectBranch(bp)])
+      }
+      for(const p of s.projects)if(!covered.has(p.id))bodyParts.push(['proj:'+p.id,branch(p)])
+      bodyParts.push(['federated-others',federated('',true)])
+      if(s.projects.length>1)bodyParts.push(['manage-bp-btn',button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool')])
+      bodyParts.push(['open-proj-btn',button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur ce poste. Les documents restent à cet emplacement.','fill navTool')])
     }
-    if(mode==='labels')bodyHtml+=federated('',true)
     const scoped=selectedProject||selectedStation||listening
     const toggles='<div class="navShort">'+button('togglePinFilter','Pin','Épinglés','Limiter aux agents épinglés.','small','','aria-pressed="'+onlyPinned+'"')+
       button('filterVoice','Headphones','En écoute','Filtrer les fils suivis ici.','small','','aria-pressed="'+listening+'"')+
       (scoped?button('resetScope','X','','Effacer les filtres.','small'):'')+'</div>'
-    const changed=draw(nav(),startHtml+toggles+(scoped?(federated('')||note('Aucun agent pour ces filtres.')):controlsHtml+multiHtml+quickHtml+bodyHtml))
+    let changed=false
+    if(scoped){
+      changed=draw(nav(),startHtml+toggles+(federated('')||note('Aucun agent pour ces filtres.')))
+    }else{
+      const panel=nav()
+      if(navDirectDraw){
+        panel.replaceChildren()
+        resetRows(panel)
+        rendered.delete(panel)
+        navDirectDraw=false
+      }
+      const parts=[
+        ['nav-start',startHtml],
+        ['nav-toggles',toggles],
+        ['nav-controls',controlsHtml],
+        ['nav-multi',multiHtml],
+        ['nav-quick',quickHtml],
+        ...bodyParts
+      ]
+      const sig=parts.map(([k,v])=>k+'='+v).join('\n')
+      if(sig!==lastNavPartsSig){
+        lastNavPartsSig=sig
+        rendered.delete(panel)
+        updateRows(panel,parts)
+        changed=true
+      }
+    }
     nav().scrollTop=scroll
     if(changed&&!scoped&&!s.offline&&mode==='labels'&&hasLabels()){
       attachSidebarDnd(nav(),{

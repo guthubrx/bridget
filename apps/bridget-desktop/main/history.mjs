@@ -181,6 +181,9 @@ export class History {
     // Une page peut parcourir plusieurs champs. La taille est bornée aussi
     // pour les outils qui ont produit un seul très grand bloc de texte.
     const data=unpack(row.detail)
+    if(data?.expired===true){
+      return {notice:String(data.notice||'Sortie technique brute purgée automatiquement selon votre règle de conservation.'),expired:true,next:null}
+    }
     let skip=offsetOf(offset),left=maxPart,more=false
     const part={}
     for(const [key,value] of Object.entries(data)){

@@ -56,19 +56,21 @@ async function nativeConfirmation(request,description){
     for(const el of all('[data-key]',info))el.onclick=e=>{if(e.isTrusted)decide(el.dataset.key)}
   }catch(e){if(d.isConnected)info.innerHTML=errorHtml(e);else fail(e)}
 }
-// Sans flux d'événements, relire l'issue. Aucune décision n'est renvoyée.
+// Sans flux d'événements, relire l'issue. Dès qu'un événement SSE/natif confirmed arrive, sortir aussitôt.
 async function settle(prompt){
-  for(let i=0;i<120&&confirming===prompt;i++){
+  for(let i=0;i<120&&confirming===prompt&&!prompt.resolved;i++){
     const result=await api.decisionResult({id:prompt.id}).catch(()=>null)
+    if(prompt.resolved)return
     if(result)return confirmed({type:'confirmed',id:prompt.id,...result})
     await new Promise(next=>setTimeout(next,500))
   }
-  if(confirming===prompt)prompt.info.innerHTML=errorHtml('L’issue n’est pas encore connue. Rouvrez cette fenêtre pour vérifier avant de recommencer.')
+  if(confirming===prompt&&!prompt.resolved)prompt.info.innerHTML=errorHtml('L’issue n’est pas encore connue. Rouvrez cette fenêtre pour vérifier avant de recommencer.')
 }
 function confirmed(e){
   if(e.type!=='confirmed'||e.id!==confirming?.id)return
   const prompt=confirming
   prompt.sent=true
+  prompt.resolved=true
   if(e.exitCode===125){
     closeDialog()
     return toast('Décision annulée avant envoi.')
@@ -173,11 +175,50 @@ function details(j){
     (!done(j)&&j.task?'<div class="line wrap">'+(j.child?button('guide','MessageCircle','Intervenir','Donner une précision au sous-agent chargé de cette mission.','small outlined',j.key):'')+
     button('cancelWork','Square','Arrêter','Demander un arrêt explicite puis attendre son reçu.','small danger',j.key)+'</div>':'')
 }
+function formatTimingMs(ms){
+  if(!Number.isFinite(ms)||ms<0)return ''
+  if(ms<0.5)return '< 1 ms'
+  if(ms<1000)return Math.round(ms)+' ms'
+  return (ms/1000).toFixed(ms<10000?2:1).replace('.',',')+' s'
+}
+function renderRayonX(j,diag){
+  const live=diag?.job
+  const stationName=diag?.station&&displayMachine(diag.station)||current?.label||'Ce poste'
+  const summary=diag?.summary
+  if(!live){
+    const observedMs=j.ended&&j.started?Math.max(0,j.ended-j.started):null
+    return '<div class="rayonxBody">'+
+      note('Ce travail est antérieur à l’ouverture actuelle du service sur '+stationName+'. Les repères enregistrés du reçu restent disponibles.')+
+      row('Poste du fil',stationName)+
+      (observedMs!=null?row('Durée totale observée',formatTimingMs(observedMs)):'')+
+      (summary?.rpcCount>0?row('Réactivité actuelle du poste',formatTimingMs(summary.rpcP50Ms)+' (médiane)'):'')+
+      '</div>'
+  }
+  return '<div class="rayonxBody">'+
+    row('Poste mesuré',stationName)+
+    (live.admissionMs!=null?row('Admission par le service',formatTimingMs(live.admissionMs)):'')+
+    (live.ttftMs!=null?row('Délai avant premier retour',formatTimingMs(live.ttftMs)):'')+
+    (live.totalMs!=null?row('Durée totale mesurée',formatTimingMs(live.totalMs)):'')+
+    (live.chunkCount>0?row('Morceaux reçus en direct',String(live.chunkCount)):'')+
+    (live.inspectCount>0?row('Contrôles de reçu',live.inspectCount+(live.lastInspectMs?' · dernier en '+formatTimingMs(live.lastInspectMs):'')):'')+
+    (summary?.rpcCount>0?row('Commandes locales (médiane)',formatTimingMs(summary.rpcP50Ms)+' · P95 '+formatTimingMs(summary.rpcP95Ms)):'')+
+    (summary?.peerCount>0?row('Liaison inter-postes (médiane)',formatTimingMs(summary.peerP50Ms)):'')+
+    '</div>'
+}
 async function receipts({host,t,p,f}){
-  const j=await api.receipt({key:t.id})
+  const [j,diag]=await Promise.all([
+    api.receipt({key:t.id}),
+    api.diagnostics?.({key:t.id,limit:20}).catch(()=>null)
+  ])
   if(!j||j.thread!==f?.id||j.project!==p.id)throw Error('Ouvrez le fil auquel appartient ce reçu.')
+  const rayonx='<details class="record rayonxBox"><summary>'+icon('Activity',15)+'<span>Rayon X : délais et étapes</span></summary>'+
+    renderRayonX(j,diag)+'</details>'
   host.innerHTML=heading('Reçu du travail','Actualiser les données enregistrées. Utilisez Vérifier pour interroger Bridget.')+
-    permissions(j)+'<div class="questionList"></div>'+details(j)+workLink(j)
+    permissions(j)+'<div class="questionList"></div>'+details(j)+rayonx+workLink(j)
+  const rxDetails=$('.rayonxBox',host)
+  if(rxDetails)rxDetails.addEventListener('toggle',()=>{
+    if(rxDetails.open)rxDetails.scrollIntoView({block:'nearest',behavior:'smooth'})
+  })
   const permission=async el=>{
     const r=j.details.pending[Number(el.dataset.id)]
     const h=list(j.details.human).find(v=>v.request===r.request_id)

@@ -178,15 +178,89 @@ export function changeStation(id,thread){
   location.reload()
 }
 let readOnly=false
+let sseHealthy=false,sseLastSeen=0
+export function streamLive(){
+  if(!browser)return Boolean(current?.local)
+  return sseHealthy&&Date.now()-sseLastSeen<45000
+}
 export function setReadOnly(value){
   readOnly=Boolean(value)
   document.body.classList.toggle('offline',readOnly)
 }
 const unavailable=async()=>{throw Error('Poste hors ligne. Aucune action transmise.')}
+function listenWebEvents(onEvent){
+  if(typeof EventSource!=='function'||typeof onEvent!=='function')return ()=>{}
+  let es=null,timer=null,stopped=false,backoff=1200
+  const clear=()=>{
+    clearTimeout(timer)
+    timer=null
+    if(es){
+      es.onopen=es.onmessage=es.onerror=null
+      es.close()
+      es=null
+    }
+  }
+  const scheduleReconnect=()=>{
+    if(stopped||loggingOut)return
+    clearTimeout(timer)
+    const waitMs=backoff
+    backoff=Math.min(20000,Math.round(backoff*1.8))
+    timer=setTimeout(()=>{if(!document.hidden)connect()},waitMs)
+  }
+  const connect=()=>{
+    if(stopped||loggingOut)return
+    clear()
+    const target=current&&!current.local?'?station='+encodeURIComponent(current.id):''
+    try{es=new EventSource('./events'+target,{withCredentials:true})}
+    catch{sseHealthy=false;scheduleReconnect();return}
+    es.onopen=()=>{
+      backoff=1200
+      if(!current||current.local){
+        sseHealthy=true
+        sseLastSeen=Date.now()
+      }
+    }
+    es.onmessage=ev=>{
+      let data
+      try{data=JSON.parse(ev.data)}catch{return}
+      if(data?.type==='peer-stream-down'){
+        if(!current?.local&&data.station===current?.id){
+          const wasHealthy=sseHealthy
+          sseHealthy=false
+          if(wasHealthy)onEvent({type:'stream-disconnected'})
+        }
+        return
+      }
+      if(!data?.station||!current?.id||data.station===current.id){
+        sseHealthy=true
+        sseLastSeen=Date.now()
+      }
+      onEvent(data)
+    }
+    es.onerror=()=>{
+      const wasHealthy=sseHealthy
+      sseHealthy=false
+      clear()
+      if(wasHealthy)onEvent({type:'stream-disconnected'})
+      scheduleReconnect()
+    }
+  }
+  const onVisible=()=>{
+    if(!stopped&&!document.hidden&&!es)connect()
+  }
+  document.addEventListener('visibilitychange',onVisible)
+  connect()
+  return ()=>{
+    stopped=true
+    sseHealthy=false
+    document.removeEventListener('visibilitychange',onVisible)
+    clear()
+  }
+}
 const web={
   copy:({text})=>navigator.clipboard.writeText(text),version:async()=>stations?.version,
   external:async({url})=>window.open(safeURL(url),'_blank','noopener,noreferrer'),
-  ready:async()=>{},listen:()=>()=>{},pageBounds:async()=>{},
+  ready:async()=>{},listen:listenWebEvents,pageBounds:async()=>{},
   page:async({url})=>{if(url)await web.external({url})}
 }
 export const client=new Proxy({},{

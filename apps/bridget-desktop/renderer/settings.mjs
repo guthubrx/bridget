@@ -310,17 +310,108 @@ function notices(){
     }}
 }
 
+function humanBytes(bytes){
+  const n=Number(bytes)||0
+  if(n>=1024**3)return (n/1024**3).toFixed(2).replace('.',',')+' Gio'
+  if(n>=1024**2)return (n/1024**2).toFixed(1).replace('.',',')+' Mio'
+  if(n>=1024)return Math.round(n/1024)+' Kio'
+  return n+' octets'
+}
+function humanMs(ms){
+  const n=Number(ms)
+  if(!Number.isFinite(n)||n<0)return '< 1 ms'
+  if(n<0.5)return '< 1 ms'
+  if(n<1000)return Math.round(n)+' ms'
+  return (n/1000).toFixed(1).replace('.',',')+' s'
+}
+const HUMAN_RPC_NAMES={
+  tree:'Lecture des dossiers',thread:'Ouverture de conversation',list:'Recherche dans les conversations',
+  send:'Envoi de message',draft:'Sauvegarde de brouillon',seen:'Marquage de lecture',
+  overview:'Relevé de consommation',inspect:'Vérification de mission',receipt:'Lecture de reçu',
+  subagents:'Suivi des sous-agents',directory:'Consultation du répertoire',catalogue:'Catalogue des modèles',
+  steps:'Lecture des étapes',stepDetail:'Détail d’étape',story:'Récit d’exécution',
+  storageMaintenance:'Entretien du stockage',diagnostics:'Diagnostic Rayon X',
+  settings:'Enregistrement des paramètres',editProject:'Réglages du projet',editThread:'Modification du fil',
+  reorderTree:'Classement des dossiers',setAgentLabels:'Classement par libellés',speak:'Synthèse vocale',
+  stations:'Identification des postes',changes:'Contrôle de synchronisation',voices:'Catalogue des voix',
+  models:'Modèles locaux',briefModels:'Modèles de résumé vocal',advisors:'Rôles de conseiller',
+  alertsRead:'Lecture des notifications',hasTerminal:'État du terminal',health:'État du service',
+  devices:'Appareils associés',deviceCode:'Code d’association',devicePolicy:'Durées d’accès navigateur',
+  deviceRevoke:'Retrait d’appareil',syncStatus:'État de la synchronisation',syncControl:'Commande de synchronisation',
+  connect:'Liaison au service Bridget',rights:'Vérification des droits',questions:'Questions en attente',
+  inbox:'Messages à classer',prepareBrief:'Préparation de résumé vocal',voicePrefs:'Préférences vocales',
+  agentVoice:'Voix de l’agent',pronunciations:'Dictionnaire de prononciation',iris:'État de livraison Iris',
+  items:'Tâches Kairn',knowledge:'Mémoire Kairn',newThread:'Création de fil',startConversation:'Nouvelle conversation',
+  agent:'Fiche d’agent',label:'Mise à jour de dossier',project:'Ouverture de répertoire'
+}
+function humanRpcName(name,kind){
+  if(kind==='peer')return 'Liaison avec le poste '+displayMachine(name||'distant')
+  return HUMAN_RPC_NAMES[name]||'Commande locale du bureau'
+}
+
 async function execution(host){
   const p=s.p
+  const retentionVal=String([1,7,30].includes(Number(s.prefs.retentionDays))?Number(s.prefs.retentionDays):7)
   host.innerHTML='<div class="linkSetting launchSetting"><div><strong>Lancer des agents depuis Bridget Desktop</strong><small>'+
     (s.launch?'Accès complet autorisé sur ce poste, pour tous les projets. Les agents travaillent sans demander d’autorisation.':
       'Aucun agent ne peut démarrer tant que l’accès complet n’est pas autorisé. Un seul accord vaut pour tous les projets de ce poste.')+'</small></div>'+
     (!s.launch?launchNote():button('launchAccess','ShieldOff','Retirer l’accès','Bridget Desktop ne pourra plus lancer d’agent sur ce poste.','outlined small','off'))+'</div>'+
     select('scope','Appliquer aux nouvelles missions',[['all','Tous les projets'],...(p?[['project',p.name]]:[])],p?'project':'all')+
     note('Un agent peut avoir ses propres valeurs dans sa fiche. Le choix au-dessus de la saisie ne s’applique qu’au prochain envoi.')+
-    '<div class="stack defaults"></div>'
+    '<div class="stack defaults"></div>'+
+    head('Entretien automatique du stockage','Vos conversations, messages, pièces jointes et résumés vocaux sont toujours conservés intégralement. Seules les sorties techniques volumineuses et les traces internes des sous-agents terminés sont nettoyées passé ce délai.')+
+    '<div class="stack retentionBlock">'+
+      select('retentionDays','Ménage automatique des sous-agents terminés',[
+        ['1','24 heures'],['7','7 jours (recommandé)'],['30','30 jours']
+      ],retentionVal)+
+      '<div class="retentionStatus" role="status">'+waiting('Lecture de l’état du stockage')+'</div>'+
+      '<div class="line wrap"><button type="button" class="bt outlined" data-run-retention>'+icon('Sparkles',15)+'Nettoyer maintenant</button></div>'+
+    '</div>'
+  const scopeSelect=$('select[name="scope"]',host)
+  const retentionSelect=$('select[name="retentionDays"]',host)
+  const retentionStatusBox=$('.retentionStatus',host)
+  const runBtn=$('[data-run-retention]',host)
+  async function refreshStorageView(){
+    if(!api.storageMaintenance||!retentionStatusBox.isConnected)return
+    try{
+      const st=await api.storageMaintenance({action:'status'})
+      if(!retentionStatusBox.isConnected)return
+      const parts=['Base locale : '+humanBytes(st.dbBytes)]
+      if(st.walBytes>64*1024)parts.push('journal actif : '+humanBytes(st.walBytes))
+      if(st.freelistBytes>64*1024)parts.push('espace interne réutilisable : '+humanBytes(st.freelistBytes))
+      const cacheTotal=(st.cacheFiles?.agentNames||0)+(st.cacheFiles?.agentPids||0)
+      if(cacheTotal>0)parts.push(cacheTotal.toLocaleString('fr-FR')+' marqueurs locaux d’agents')
+      const last=st.lastRun?'Dernier entretien le '+stamp(st.lastRun.ranAt)+' ('+humanMs(st.lastRun.durationMs)+').':'Aucun entretien exécuté récemment.'
+      retentionStatusBox.innerHTML=note(parts.join(' · ')+'. '+last)
+    }catch(e){
+      if(retentionStatusBox.isConnected)retentionStatusBox.innerHTML=errorHtml(e)
+    }
+  }
+  retentionSelect.onchange=async()=>{
+    retentionSelect.disabled=true
+    try{
+      await write({retentionDays:Number(retentionSelect.value)})
+      await refreshStorageView()
+      toast('Durée de conservation enregistrée.')
+    }catch(e){fail(e)}
+    finally{retentionSelect.disabled=false}
+  }
+  runBtn.onclick=async()=>{
+    runBtn.disabled=true
+    try{
+      const res=await api.storageMaintenance({action:'run',retentionDays:Number(retentionSelect.value)})
+      const r=res?.lastRun
+      await refreshStorageView()
+      if(res?.skipped==='transfer_active')toast('Un transfert d’agent est en cours : l’entretien reprendra dès sa fin.')
+      else{
+        const cleaned=(r?.expiredSteps||0)+(r?.compactedDelegateJobs||0)+(r?.purgedAgentNames||0)+(r?.purgedAgentPids||0)
+        toast(cleaned>0?'Entretien terminé : '+cleaned.toLocaleString('fr-FR')+' éléments anciens nettoyés.':'Entretien terminé : le stockage est déjà propre.')
+      }
+    }catch(e){fail(e)}
+    finally{runBtn.disabled=false}
+  }
   async function draw(){
-    const scope=$('select',host).value
+    const scope=scopeSelect.value
     const global=scope==='all'
     await go('defaultsEditor',{host:$('.defaults',host),options:(global?s.prefs.runtime:s.p?.settings.runtime)||{},
       base:global?{}:s.prefs.runtime||{},project:p?{...s.p,settings:global?{bridget:enabled('bridget')}:s.p.settings}:null,
@@ -334,8 +425,8 @@ async function execution(host){
         toast('Choix par défaut enregistré.')
       }})
   }
-  $('select',host).onchange=()=>draw().catch(fail)
-  await draw()
+  scopeSelect.onchange=()=>draw().catch(fail)
+  await Promise.all([draw(),refreshStorageView()])
 }
 async function accountView(host,machines=false,force=false){
   const destination=button('settingsOverview',machines?'Server':'Gauge',machines?'Voir le parc':'Gérer les abonnements',
@@ -524,7 +615,7 @@ function settings(id=''){
     section('silenio','Silenio','Bureau','shield',4,['silenio','confidentialité','protection','masquage','dictionnaires','exceptions','clé','api'],renderSilenioSettings,silenioDetected),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
-    section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser'],execution),
+    section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser','rétention','ménage','stockage','purge'],execution),
     section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
     section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
     ...(stations?.tools||stations?.toolsOrigin?[section('service','Gestion du service','Bridget','sliders',22,
@@ -534,9 +625,38 @@ function settings(id=''){
           button('settingsOverview','ListChecks','Vérifications','Incidents et actions à effectuer.','outlined','actions')+
           button('settingsOverview','MessagesSquare','Mes demandes au support','Consulter les réponses ou signaler un problème.','outlined','incidents')+'</div>'
       })]:[]),
-    section('about','À propos','Bridget','info',30,['version','données','stockage'],async host=>{
-      host.innerHTML='<h3>Bridget Desktop '+esc(await api.version())+'</h3>'+
-        note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')
+    section('about','À propos','Bridget','info',30,['version','données','stockage','rayon x','latence','performance','délais'],async host=>{
+      const [ver,diag,st]=await Promise.all([
+        api.version(),
+        api.diagnostics?.({limit:15}).catch(()=>null),
+        api.storageMaintenance?.({action:'status'}).catch(()=>null)
+      ])
+      const sum=diag?.summary
+      const perfRows=[]
+      if(sum?.rpcCount>0){
+        perfRows.push('<div class="detail"><span>Commandes locales (médiane / P95)</span><strong>'+humanMs(sum.rpcP50Ms)+' / '+humanMs(sum.rpcP95Ms)+'</strong></div>')
+      }
+      if(sum?.peerCount>0){
+        perfRows.push('<div class="detail"><span>Liaisons inter-postes (médiane)</span><strong>'+humanMs(sum.peerP50Ms)+'</strong></div>')
+      }
+      if(st?.dbBytes>0){
+        perfRows.push('<div class="detail"><span>Stockage local des conversations</span><strong>'+humanBytes(st.dbBytes)+(st.retentionDays?' · ménage à '+st.retentionDays+(st.retentionDays>1?' jours':' jour'):'')+'</strong></div>')
+      }
+      const slowByLabel=new Map()
+      for(const item of sum?.slowestRecent||[]){
+        if(!(item.durationMs>=2))continue
+        const label=humanRpcName(item.name,item.kind)
+        if(!slowByLabel.has(label)||item.durationMs>slowByLabel.get(label))slowByLabel.set(label,item.durationMs)
+      }
+      const slow=[...slowByLabel.entries()].sort((a,b)=>b[1]-a[1]).slice(0,4)
+      const slowHtml=slow.length?'<div class="stack"><h3>Opérations récentes les plus longues</h3><div>'+
+        slow.map(([label,ms])=>'<div class="detail"><span>'+esc(label)+'</span><strong>'+humanMs(ms)+'</strong></div>').join('')+
+        '</div></div>':''
+      host.innerHTML='<h3>Bridget Desktop '+esc(ver)+'</h3>'+
+        note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')+
+        (perfRows.length?'<div class="stack"><h3>Rayon X du poste</h3><div>'+perfRows.join('')+'</div></div>':
+          note('Aucune mesure enregistrée pour le moment sur ce poste.'))+
+        slowHtml
     })
   ]
   s.settings?.detruire()
