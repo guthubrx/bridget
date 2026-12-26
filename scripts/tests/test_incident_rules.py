@@ -52,6 +52,21 @@ class RulesTests(unittest.TestCase):
         for flag in ("blocking", "unexpected"):
             self.assertEqual(evaluate(code, action, facts=facts, **{flag: True})["verdict"], "send")
 
+    def test_history_position_is_not_an_ack(self):
+        code = "thread_cursor_regressed"
+        action = "bridget_thread"
+        facts = ("thread_history_position_only", "thread_cursor_matches_last_ack")
+        for partial in ((), facts[:1], facts[1:]):
+            result = evaluate(code, action, facts=partial)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("own_acked_seq", result["guidance"])
+        result = evaluate(code, action, facts=facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("history", result["next_action"])
+        for flag in ("blocking", "unexpected"):
+            self.assertEqual(evaluate(code, action, facts=facts, **{flag: True})["verdict"], "send")
+        self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
+
     def test_thread_receipt_requires_proven_mismatch_and_successful_ack(self):
         code = "receipt_obsolete"
         action = "bridget_thread"
