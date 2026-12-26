@@ -1,15 +1,14 @@
 //! Session156 : parent attesté → daemon → wrapper natif → fournisseur fermé.
 //! Réemploi local du motif native_delegation_e2e ; aucun réseau/modèle réel.
+#[path = "support/native_group.rs"]
+mod native_group;
 #[allow(dead_code)]
 #[path = "support/idempotent.rs"]
 mod support;
 use bridget_core::{BridgetMessage, MessageIntent};
 use bridget_daemon::desired_state::{DesiredStateStore, path_for_daemon_db};
 use bridget_daemon::idempotency::IdempotencyStore;
-use bridget_daemon::managed_process::{
-    ManagedMarker, ManagedMarkerStore, group_exists, process_birth, process_matches_live,
-    signal_group, wait_group_gone,
-};
+use bridget_daemon::managed_process::{ManagedMarker, ManagedMarkerStore};
 use bridget_transport::protocol::{
     CLIENT_CONTRACT_VERSION, ClientCapability, ConnectionRole, IdempotencyIssue,
     NativeDelegationRequest, PresenceMode, ProviderPermissions, SpawnPosture,
@@ -201,55 +200,6 @@ impl Fixture {
         self.native_groups.push(marker.clone());
         marker
     }
-    fn await_native_group_gone(pgid: u32) {
-        let gone =
-            wait_group_gone(pgid, Duration::from_secs(6), Duration::from_millis(20)).unwrap();
-        if !thread::panicking() {
-            assert!(gone, "groupe natif isolé encore présent : {pgid}");
-        }
-    }
-    fn stop_native_groups(&mut self) {
-        for marker in &self.native_groups {
-            // Le marqueur était lu pendant que cette fixture possédait l'enfant.
-            // Une naissance différente interdit tout signal au PID réutilisé.
-            if !group_exists(marker.pgid).unwrap_or(false) {
-                continue;
-            }
-            let Some(birth) = process_birth(marker.pgid).ok() else {
-                // Le leader peut finir avant ses descendants. Ne pas leur
-                // envoyer de signal sans naissance attestée ; attendre leur EOF.
-                Self::await_native_group_gone(marker.pgid);
-                continue;
-            };
-            if birth != marker.birth {
-                continue;
-            }
-            let observed = Command::new("/bin/ps")
-                .args(["-ww", "-p", &marker.pgid.to_string(), "-o", "command="])
-                .output()
-                .unwrap();
-            let command = String::from_utf8_lossy(&observed.stdout);
-            match process_birth(marker.pgid).ok() {
-                Some(birth) if birth == marker.birth => {}
-                None => {
-                    Self::await_native_group_gone(marker.pgid);
-                    continue;
-                }
-                Some(_) => continue,
-            }
-            // Le leader peut avoir fini pendant ps. Un zombie conserve sa
-            // naissance mais perd sa commande. Exiger la disparition du groupe
-            // sans lui envoyer de signal dans ce cas.
-            if !process_matches_live(marker.pgid, marker.birth).unwrap() {
-                Self::await_native_group_gone(marker.pgid);
-                continue;
-            }
-            assert!(command.contains(env!("CARGO_BIN_EXE_bridget")));
-            assert!(!command.to_lowercase().contains("firefox"));
-            signal_group(marker.pgid, libc::SIGTERM).unwrap();
-            Self::await_native_group_gone(marker.pgid);
-        }
-    }
     fn human_grant(&self) {
         let (mut master, mut slave) = (-1, -1);
         assert_eq!(
@@ -330,7 +280,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.stop();
-        self.stop_native_groups();
+        native_group::stop(&self.native_groups, &[]);
         if !thread::panicking() {
             fs::remove_dir_all(&self.root).unwrap();
         }
