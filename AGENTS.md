@@ -90,6 +90,14 @@ correctif livré. Cette consigne permanente a été donnée le 24 octobre 2026.
 
 ## Builds : entretien automatique obligatoire
 
+Sur Berges et le Mac M1, la présence de `$HOME/dot-calcul.stop` interdit
+tout nouveau départ, même local. Laisser finir les travaux en cours.
+Sur Berges, prendre aussi le verrou exclusif non bloquant
+`/home/moi/dss-tour.verrou` et le garder pendant la compilation.
+Pour Docker, appliquer ces contrôles sur l’hôte avant de créer le conteneur,
+avec `flock -n` et une seconde vérification de la réservation sous verrou.
+Ne jamais retirer le fichier de réservation ni remplacer le verrou.
+
 Pour toute compilation ou test Cargo de Bridget, utiliser `make build`,
 `make release`, `make test` ou `python3 scripts/build.py cargo ...`, y compris
 les tests filtrés. Ne pas lancer Cargo directement : cela contourne le nettoyage.

@@ -2,8 +2,10 @@
 """Cargo avec entretien avant et après exécution ; jamais de cargo clean global."""
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -1631,7 +1633,40 @@ print(json.dumps({
 """
 
 
+def check_calculation_stop():
+    stop = Path.home() / "dot-calcul.stop"
+    try:
+        stop.lstat()
+    except FileNotFoundError:
+        return
+    raise OSError(f"Poste réservé ({stop}). Attendez sa libération avant de relancer.")
+
+
+@contextlib.contextmanager
+def calculation_slot():
+    """Le verrou commun précède le verrou du cache et reste pris pendant Cargo."""
+    check_calculation_stop()
+    if platform.node().split(".")[0].lower() != "berges":
+        yield
+        return
+    path = Path.home() / "dss-tour.verrou"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Verrou de calcul invalide ({path}).")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise OSError(f"Calcul en cours ({path}). Attendez la libération de Berges.") from error
+        check_calculation_stop()
+        yield
+    finally:
+        os.close(fd)
+
+
 REMOTE_GUARDIAN_SCRIPT = r"""#!/usr/bin/env python3
+import contextlib
+import stat
 import fcntl
 import hashlib
 import json
@@ -1647,6 +1682,7 @@ import time
 from pathlib import Path
 
 RESULT_PREFIX = "BRIDGET_HEAVY_WORK_RESULT:"
+""" + inspect.getsource(check_calculation_stop) + inspect.getsource(calculation_slot) + r"""
 
 
 def sha256_file(path):
@@ -1744,6 +1780,7 @@ def main():
         "maintenance_warnings": [],
     }
     try:
+        check_calculation_stop()
         t0 = time.monotonic()
         if not custom_command:
             actual_archive_sha = sha256_file(archive_path)
@@ -1772,7 +1809,7 @@ def main():
 
         lock_path = cache_dir / ".heavy-work.lock"
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(lock_fd, "r+") as lock_file:
+        with os.fdopen(lock_fd, "r+") as lock_file, calculation_slot():
             t_lock = time.monotonic()
             fcntl.flock(lock_file, fcntl.LOCK_EX)
             phase_times["lock_wait_s"] = round(time.monotonic() - t_lock, 2)
@@ -1799,6 +1836,7 @@ def main():
                     cmd = ["/usr/bin/caffeinate", "-i", *cmd]
                 run_cwd = str(src_dir)
 
+            check_calculation_stop()
             t_compile = time.monotonic()
             with proc_lock:
                 if aborted_reason[0]:
@@ -2177,6 +2215,17 @@ def execute_remote_build(
 
 
 def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None):
+    try:
+        with calculation_slot():
+            return _run_reserved_cargo(repo, cargo_args, discrete, lease_id)
+    except OSError as error:
+        log(f"Compilation locale impossible : {error}")
+        return 2
+    finally:
+        _release_lease_safely(lease_id)
+
+
+def _run_reserved_cargo(repo, cargo_args, discrete, lease_id):
     """Exécute Cargo localement avec entretien avant/après, mode discret éventuel et bail éventuel."""
     try:
         build_root = configure_build_target(repo, cargo_args)
@@ -2198,6 +2247,7 @@ def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None):
             log(f"Cette compilation n’a pas été lancée : {error}. Rétablissez le volume et sa configuration ; aucun repli.")
             return 2
 
+    check_calculation_stop()
     stop_renew = threading.Event()
     renew_thread = None
     if lease_id:
@@ -2216,7 +2266,6 @@ def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None):
         stop_renew.set()
         if renew_thread is not None:
             renew_thread.join(timeout=2)
-        _release_lease_safely(lease_id)
 
     if result.returncode == 0 and sys.platform == "darwin" and is_release_build_command(cargo_args):
         target_dir_raw = None
