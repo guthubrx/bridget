@@ -263,7 +263,7 @@ const quotaPools={
   cursor:{default:'Cursor'}
 }
 
-function quotaRouting(data){
+function quotaRouting(data,accounts,now){
   const groups=Map.groupBy(list(data.arbitrage).filter(r=>r&&Object.hasOwn(quotaPools,r.engine)&&
     Object.hasOwn(quotaPools[r.engine],r.pool)&&['auto','relay','manual'].includes(r.mode)),r=>r.engine+'/'+r.pool)
   return [...groups.values()].flatMap(rows=>{
@@ -276,7 +276,27 @@ function quotaRouting(data){
       data.subscriptions.flatMap((s,i)=>s.engine===row.engine&&(s.account_email||s.account_id||s.id)===winner.account_key&&
         s.logged_in!==false?[i]:[]):[]
     const index=matches.length===1?matches[0]:null
-    return [{engine:row.engine,family:quotaPools[row.engine][row.pool],mode:row.mode,account:index}]
+    const route={engine:row.engine,family:quotaPools[row.engine][row.pool],mode:row.mode,account:index}
+    if(!accounts)return [route]
+    // Conserver l’ordre du moteur. Ne jamais envoyer de clé de connexion ou de motif libre.
+    route.order=[]
+    for(const entry of row.ranking){
+      if(!entry?.eligible||!entry.enabled||!entry.logged_in||!entry.account_key)continue
+      const matches=accounts.flatMap((a,i)=>a.engine===row.engine&&a.email&&
+        a.email.toLowerCase()===entry.account_key.toLowerCase()&&!a.disabled?[i]:[])
+      if(matches.length!==1)continue
+      const account=matches[0]
+      if(entry.subscription_cancelled&&entry.renewal_at>0&&entry.renewal_at<=now)continue
+      if(row.mode==='auto'&&!accounts[account].hasCredits&&
+        (entry.remaining_5h_percent===0||entry.remaining_7d_percent===0))continue
+      const percent=v=>Number.isInteger(v)&&v>=0&&v<=100?v:null
+      route.order.push({account,short:percent(entry.remaining_5h_percent),week:percent(entry.remaining_7d_percent),
+        reset:count(entry.next_reset_7d_at),ending:entry.subscription_cancelled?count(entry.renewal_at):0,
+        pinned:row.mode==='manual'&&entry.reason?.startsWith('Compte épinglé')===true})
+    }
+    if(index!==null&&!accounts[index].email)route.anonymous=true
+    if(route.order[0]?.account!==index)route.account=null
+    return [route]
   })
 }
 
@@ -291,38 +311,7 @@ export function machineOnline(data,status,id){
   if(probes.length)return probes.some(c=>c.auth_state!=='machine_unreachable')
   return list(data?.machines).find(m=>m?.machine_id===id)?.online
 }
-// Ne publier que les décomptes. Une connexion ouverte ne prouve aucune affectation.
-export function activeAssignments(db){
-  return db.prepare(`WITH running AS (
-    SELECT d.task_id, json_extract(r.metadata,'$.decision.engine') AS engine,
-      json_extract(r.metadata,'$.decision.connection_id') AS connection,
-      json_extract(r.metadata,'$.decision.machine_id') AS machine,
-      json_extract(d.payload,'$.remote_placement.machine_id') AS placed,
-      json_extract(d.payload,'$.request.agent_type') AS agent
-    FROM native_delegations d LEFT JOIN auto_admission_receipts r
-      ON d.task_id=r.task_id AND d.request_id=r.request_id AND r.owner=json_extract(d.payload,'$.owner')
-    WHERE json_extract(d.payload,'$.state')='working'
-      AND json_extract(d.payload,'$.quota_hold') IS NULL
-      AND json_extract(d.payload,'$.completed_at') IS NULL
-    GROUP BY d.task_id HAVING count(*)=1
-  ) SELECT engine,coalesce(placed,machine) AS station,
-    CASE WHEN placed IS NULL OR placed=machine THEN connection END AS confirmed,agent,
-    count(*) AS total FROM running GROUP BY engine,station,confirmed,agent`).all()
-    .map(r=>({engine:r.engine,machine:r.station,connection:r.confirmed,agent:r.agent,total:r.total}))
-}
-
-function readAssignments(path){
-  let db
-  try{
-    const file=join(path,'bridget.db')
-    privateFile(file)
-    db=new DatabaseSync(file,{readOnly:true,allowExtension:false})
-    db.exec('PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;PRAGMA busy_timeout=1000')
-    return activeAssignments(db)
-  }catch{return null}finally{db?.close()}
-}
-
-function connectionView(data,status,assignments){
+function connectionView(data,status){
   if(!Array.isArray(status?.known_machines)||!Array.isArray(status.connections))return null
   const machines=[...new Set(status.known_machines.filter(machineId))]
   if(!machines.length||machines.length>100||status.connections.length>5000)return null
@@ -339,17 +328,7 @@ function connectionView(data,status,assignments){
       const connected=matching.filter(c=>c.auth_state==='authenticated')
       if(online.get(id)===false)return {id,state:'offline'}
       if(current.length&&current.every(c=>c.auth_state==='binary_missing'))return {id,state:'missing'}
-      if(connected.length){
-        const result={id,state:'connected',replace:actionable}
-        if(assignments&&email&&subscriptionKeys.get(accountKey(r.engine,email))?.length===1){
-          const owns=(c,key)=>c.connection_id===key||list(c.covered_connections).includes(key)
-          result.running=assignments.filter(a=>a.engine===r.engine&&a.machine===id&&a.connection&&
-            connected.some(c=>owns(c,a.connection)&&a.agent&&(a.agent===a.connection||a.agent===c.agent_type))&&
-            !current.some(c=>!matching.includes(c)&&owns(c,a.connection)))
-            .reduce((n,a)=>n+count(a.total),0)
-        }
-        return result
-      }
+      if(connected.length)return {id,state:'connected',replace:actionable}
       const locked=rows=>rows.some(c=>c.auth_state==='keychain_locked')
       if(locked(matching))return {id,state:'locked'}
       const canPrepare=current.some(c=>!c.managed&&typeof c.connection_id==='string'&&
@@ -360,7 +339,7 @@ function connectionView(data,status,assignments){
   }
 }
 
-export function publicLimits(data,now=seconds(),withAccountEmail=false,status,assignments){
+export function publicLimits(data,now=seconds(),withAccountEmail=false,status){
   requireThat(Array.isArray(data?.subscriptions)&&data.subscriptions.length<=1000,'Quotas indisponibles.')
   if(withAccountEmail){
     // Un ancien relevé déconnecté ne constitue pas un second abonnement.
@@ -369,7 +348,7 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false,status,as
     data={...data,subscriptions:data.subscriptions.filter(s=>s.logged_in!==false||typeof s.account_email!=='string'||
       !active.has(accountKey(s.engine,s.account_email)))}
   }
-  const connections=withAccountEmail?connectionView(data,status,assignments):null
+  const connections=withAccountEmail?connectionView(data,status):null
   const accounts=data.subscriptions.map(r=>{
     const listed=list(r.machines)
     const machines=[...new Set((listed.length?listed:[r.machine_id]).map(m=>clean(m)).filter(Boolean))]
@@ -411,23 +390,7 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false,status,as
       fresh:r.logged_in===true&&!stale,empty,hasCredits,exhausted:empty&&!hasCredits,...identity,
       ...(connections?{placements:connections(r,identity.email)}:{})}
   })
-  const activity={}
-  if(connections&&assignments){
-    // Afficher les missions non attribuables sans exposer de clé de connexion.
-    const known=new Map()
-    for(const a of accounts)for(const m of a.placements){
-      if(!m.running)continue
-      const key=JSON.stringify([a.engine,m.id])
-      known.set(key,(known.get(key)||0)+m.running)
-    }
-    const totals=Map.groupBy(assignments,a=>JSON.stringify([a.engine,a.machine]))
-    activity.unidentified=[...totals].flatMap(([key,rows])=>{
-      const total=rows.reduce((n,r)=>n+count(r.total),0)-(known.get(key)||0)
-      const {engine,machine}=rows[0]
-      return total>0?[{engine:clean(engine),machine:machineId(machine)?machine:'',total}]:[]
-    })
-  }
-  return {accounts,now,routing:quotaRouting(data),...activity,...(connections?{placementsAvailable:true}:{})}
+  return {accounts,now,routing:quotaRouting(data,withAccountEmail?accounts:null,now),...(connections?{placementsAvailable:true}:{})}
 }
 function privateFile(path){
   const st=lstatSync(path)
@@ -478,7 +441,7 @@ async function obtain(settings){
     // L'état des comptes interroge chaque machine et ralentit sur un serveur chargé.
     const [data,status]=await Promise.all([consoleRead(path,'usage',undefined,30000),
       args.connections&&withAccountEmail?consoleRead(path,'status',undefined,30000):null])
-    return publicLimits(data,seconds(),withAccountEmail,status,status?readAssignments(path):null)
+    return publicLimits(data,seconds(),withAccountEmail,status)
   }
   let analytics
   if(kind==='measures'){

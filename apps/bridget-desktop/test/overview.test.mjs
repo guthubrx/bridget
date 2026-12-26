@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
-import { activeAssignments,readMeasures,fleetStatus,publicLimits,readIsolated } from '../main/overview.mjs'
+import { readMeasures,fleetStatus,publicLimits,readIsolated } from '../main/overview.mjs'
 import { readAnchors } from '../main/anchors.mjs'
 
 const now=Date.UTC(2027,0,1)/1000+3600
@@ -536,50 +536,12 @@ test('les recharges du forfait distinguent le zéro mesuré du zéro par défaut
   assert.deepEqual(bank.expirations,[now+50,now+100])
 })
 
-test('Seuls les reçus uniques des missions en cours désignent un compte par poste',t=>{
-  const db=core(t)
-  const add=(id,state,machine,duplicate=false)=>{
-    db.prepare('INSERT INTO native_delegations VALUES (?,?,?,?)').run(id,'instance',id,JSON.stringify({
-      owner,state,remote_placement:{machine_id:machine},request:{agent_type:'profil'}}))
-    const receipt=()=>db.prepare('INSERT INTO auto_admission_receipts VALUES (?,?,?,?)').run(id,owner,id,
-      JSON.stringify({decision:{engine:'codex',connection_id:'profil',machine_id:'mac'}}))
-    receipt()
-    if(duplicate)receipt()
-  }
-  add('a','working','mac')
-  add('b','working','autre')
-  add('c','result_available','mac')
-  add('d','working','mac',true)
-  const rows=activeAssignments(db)
-  assert.equal(rows.length,2)
-  assert.equal(rows.find(r=>r.connection).total,1)
-  const status={known_machines:['mac'],connections:[{engine:'codex',machine_id:'mac',connection_id:'profil',
-    account_email:'studio@example.test',auth_state:'authenticated'}]}
-  const data={subscriptions:[{engine:'codex',account_email:'studio@example.test',windows:[]}]}
-  assert.equal(publicLimits(data,now,true,status,rows).accounts[0].placements[0].running,1)
-  assert.deepEqual(publicLimits(data,now,true,status,rows).unidentified,[{engine:'codex',machine:'autre',total:1}])
-  assert.equal(publicLimits(data,now,false,status,rows).unidentified,undefined)
-  assert.equal(publicLimits(data,now,false,status,rows).accounts[0].placements,undefined)
-})
-
-test('Une connexion par défaut peut porter un autre nom que le type de la mission',t=>{
-  const db=core(t)
-  for(const engine of ['antigravity','codex','claude','cursor']){
-    const connection=engine+'-serveur'
-    const email='prive@example.test'
-    db.prepare('INSERT INTO native_delegations VALUES (?,?,?,?)').run(engine,'instance',engine,
-      JSON.stringify({owner,state:'working',remote_placement:{machine_id:'serveur'},request:{agent_type:engine}}))
-    db.prepare('INSERT INTO auto_admission_receipts VALUES (?,?,?,?)').run(engine,owner,engine,
-      JSON.stringify({decision:{engine,connection_id:connection,machine_id:'serveur'}}))
-    const data={subscriptions:[{engine,account_email:email,windows:[]},{engine,account_email:'autre@example.test',windows:[]}]}
-    const profile={engine,machine_id:'serveur',connection_id:connection,agent_type:engine,account_email:email,auth_state:'authenticated'}
-    const status={known_machines:['serveur'],connections:[profile,{...profile,connection_id:'autre',account_email:'autre@example.test'}]}
-    const activity=()=>publicLimits(data,now,true,status,activeAssignments(db)).accounts.map(a=>a.placements[0].running)
-    assert.deepEqual(activity(),[1,0])
-    profile.agent_type='profil différent'
-    assert.deepEqual(activity(),[0,0])
-    profile.agent_type=engine
-    status.connections[1].covered_connections=[connection]
-    assert.deepEqual(activity(),[0,0])
-  }
+test('La prévision suit le classement de chaque famille et exclut une fin atteinte et un quota nul',()=>{
+  const subscriptions=['a','b','c'].map(k=>({account_email:k+'@example.test',engine:'antigravity',logged_in:true}))
+  const choice=(i,rest={})=>({account_key:subscriptions[i].account_email,logged_in:true,enabled:true,eligible:true,...rest})
+  const ranking=[choice(1,{is_recommended:true,subscription_cancelled:true,renewal_at:now+60}),choice(0),choice(2,{remaining_5h_percent:0})]
+  const data={subscriptions,arbitrage:[{engine:'antigravity',pool:'gemini',mode:'auto',ranking,recommended_account_key:ranking[0].account_key}]}
+  assert.deepEqual(publicLimits(data,now,true).routing[0].order.map(c=>c.account),[1,0])
+  assert.equal(publicLimits(data,now+60,true).routing[0].account,null)
+  assert.equal(publicLimits(data,now,false).routing[0].order,undefined)
 })

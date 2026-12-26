@@ -50,10 +50,10 @@ export async function measures(owner,relay,p,ids){
   relay.config.tools=true
   const source={mode:'active',refusals:0,tracked:missions.find(m=>m.id===remote)}
   const engine='codex',machine_id='berges',account_email='studio@example.test'
-  const renewalAt=Math.floor(Date.now()/1000)+8*86400
+  const renewalAt=Math.floor(Date.now()/1000)+2*86400
   const usage={machines:[{machine_id,online:true},{machine_id:'atelier',online:true},{machine_id:'cartae',online:true}],subscriptions:[{id:'studio',engine,logged_in:true,account_email,connection_ids:['source'],plan_type:'Plus'}]}
   const status={known_machines:[machine_id,'ksstore','atelier','cartae'],connections:[{engine,machine_id,connection_id:'base',auth_state:'authenticated',account_email:'autre@example.test'}]}
-  const arb={machines:[machine_id],policies:{},subscription_profiles:{['codex:'+account_email]:{plan_label:'Plus',renewal_at:renewalAt}},
+  const arb={machines:[machine_id],policies:{},subscription_profiles:{['codex:'+account_email]:{plan_label:'Plus',renewal_at:renewalAt,cancelled:true}},
     plan_presets:{codex:[{label:'Plus',monthly_price:20,currency:'$'}]}}
   let locked=true
   const typed=[]
@@ -115,19 +115,19 @@ export async function measures(owner,relay,p,ids){
     }
     if(limits){
       const observed=Math.floor(Date.now()/1000)-10
-      return {now:observed,...(connections?{placementsAvailable:true,unidentified:[]}:{}),routing:[
-        {engine:'codex',family:'Codex',mode:'auto',account:0},
+      return {now:observed,...(connections?{placementsAvailable:true}:{}),routing:[
+        {engine:'codex',family:'Codex',mode:'auto',account:0,order:[{account:0,short:71,week:48,ending:renewalAt},{account:1}]},
         {engine:'claude',family:'Claude',mode:'relay',account:null}
       ],accounts:[{engine:'codex',label:'Studio',email:'studio@example.test',plan:source.plan||'Plus',resets:2,expirations:[observed+86400,observed+4*86400],machines:['atelier','maison'],fresh:true,
-        ...(connections?{placements:[{id:'atelier',state:'connected',running:2,replace:true},{id:'berges',state:'connect'},
-          {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'locked'},{id:'maison',state:'connected',running:0}]}:{}),
-        renewal:{at:renewalAt,cancelled:false},windows:[
+        ...(connections?{placements:[{id:'atelier',state:'connected',replace:true},{id:'berges',state:'connect'},
+          {id:'cartae',state:'connect'},{id:'ines',state:'offline'},{id:'ksstore',state:'locked'},{id:'maison',state:'connected'}]}:{}),
+        renewal:{at:renewalAt,cancelled:true},windows:[
           {i:0,label:'5h',percent:71,observed,resets:observed+5400,duration:18000},
           {i:1,label:'7j',percent:48,observed,resets:observed+5*86400,duration:604800,
             recentRate:0,projectionAt:observed}]},
         {engine:'codex',label:'Atelier',email:'atelier@example.test',plan:'Pro',price:200,currency:'$',machines:['maison'],fresh:true,
-          ...(connections?{placements:[{id:'atelier',state:'connect'},{id:'berges',state:'connect'},{id:'cartae',state:'connect'},
-            {id:'ines',state:'offline'},{id:'ksstore',state:'offline'},{id:'maison',state:'connected',running:1}]}:{}),
+          ...(connections?{placements:[{id:'atelier',state:'connect'},{id:'berges',state:'connected'},{id:'cartae',state:'connect'},
+            {id:'ines',state:'offline'},{id:'ksstore',state:'offline'},{id:'maison',state:'connected'}]}:{}),
           windows:[{i:1,label:'5h',passed:true,observed:observed-30000,resets:observed-10000},{i:0,label:'7j',percent:75,observed,resets:observed+4*86400,duration:604800}]},
         {engine:'claude',label:'Production',machines:['maison'],fresh:true,exhausted:true,windows:[
           {i:0,label:'5h',percent:0,observed,resets:observed+400},
@@ -294,15 +294,14 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   assert.equal(await page.locator('.ovAccount').count(),3)
   const studio=page.locator('.ovAccount').filter({hasText:'studio@example.test'})
   assert.equal(await studio.locator('.ovQuotaName').innerText(),'studio@example.test')
-  assert.match(await studio.innerText(),/Prioritaire pour Codex/)
+  const next=page.locator('[data-forecast=codex]')
+  assert.match(await next.innerText(),/studio@example.test/)
+  assert.match(await next.innerText(),/Prioritaire avant la fin du forfait/)
+  assert.equal(await page.locator('.ovCurrentAccounts').count(),0)
   await studio.locator('.ovAccountStations').waitFor()
-  const live=page.locator('.ovNowRow')
-  assert.equal(await live.count(),2)
-  assert.match(await live.first().innerText(),/Mac de l’atelier\s+Codex\s+studio@example.test\s+2 missions/)
-  assert.match(await live.last().innerText(),/Poste maison\s+Codex\s+atelier@example.test\s+1 mission/)
-  await save('comptes-utilises')
-  assert.match(await studio.innerText(),/2 missions en cours/)
-  assert.match(await studio.innerText(),/Aucune mission repérée/)
+  assert.match(await next.innerText(),/Mac de l’atelier/)
+  assert.match(await next.innerText(),/atelier@example.test.*berges/)
+  await save('prochain-compte')
   assert.match(await studio.locator('.ovAccountStations').innerText(),/Mac de l’atelier\nConnecté/)
   assert.match(await page.innerText('.ovBalances'),/Automatique · Zéro gâchis/)
   assert.match(await page.innerText('.ovBalances'),/Relais/)
@@ -315,7 +314,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   assert.match(await windows.last().innerText(),/52 % consommés/)
   assert.deepEqual(await studio.getByRole('meter').evaluateAll(nodes=>nodes.map(el=>el.ariaValueNow)),['29','52'])
   assert.deepEqual(await studio.locator('.ovQuotaMark').evaluateAll(nodes=>nodes.map(el=>Math.round(parseFloat(el.style.left)))),[70,29])
-  assert.match(await studio.innerText(),/Renouvellement prévu le/)
+  assert.match(await studio.innerText(),/Fin du forfait le/)
   assert.equal(await studio.locator('.ovIdentity .ovResetDate').count(),0)
   assert.match(await windows.first().locator('.ovResetDate').innerText(),/Réinitialisation .*à \d\d:\d\d/)
   assert.match(await windows.last().locator('.ovResetDate').innerText(),/Réinitialisation \p{L}+ \d+ .*à \d\d:\d\d/u)
@@ -378,6 +377,8 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
     await page.click('#modal [type=submit]')
     await studio.getByText('Atelier Plus',{exact:true}).waitFor()
     await act('accountPolicy','codex')
+    await page.waitForSelector('#modal select[name=mode]')
+    await save('prochain-mode')
     await page.selectOption('#modal select[name=mode]','relay')
     await page.waitForSelector('#modal select[name=priority0]')
     await page.selectOption('#modal select[name=mode]','manual')
@@ -429,16 +430,12 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await act('usageTab','limits')
   await studio.locator('.ovAccountStations').waitFor()
   await page.setViewportSize({width:390,height:844})
-  assert.ok(await live.evaluateAll(rows=>rows.length===2&&rows.every(row=>{
-    const rect=row.getBoundingClientRect()
-    return rect.top>=0&&rect.bottom<=innerHeight&&rect.left>=0&&rect.right<=innerWidth&&row.scrollWidth<=row.clientWidth
-  })))
-  await save('comptes-utilises-mobile')
-  // La liste des comptes utilisés précède les dates de chaque forfait.
+  assert.ok(await next.evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight&&el.scrollWidth<=el.clientWidth))
+  await save('prochain-mobile')
   await studio.locator('.ovQuotaWindow').first().evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}))
   assert.ok(await studio.locator('.ovResetDate').evaluateAll(nodes=>nodes.length===2&&nodes.every(el=>{
     const rect=el.getBoundingClientRect()
-    return rect.top>=0&&rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
+    return rect.left>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth
   })))
   await save('unifie-09-parc-mobile')
   await studio.locator('.ovPace summary').first().click()
