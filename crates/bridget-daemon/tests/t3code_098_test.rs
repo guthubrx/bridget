@@ -333,7 +333,7 @@ fn spec098_pont_expose_remet_repond_renouvelle_et_retire() {
     assert_eq!(harness.cli_log().matches("session issue").count(), 1);
 
     // US2 : chaque fil vivant est un agent `t3code | cli` du type du fournisseur.
-    let _serve = harness.serve();
+    let mut bridge = harness.serve();
     let agents = harness.wait_t3_agents(1, Duration::from_secs(10));
     let alpha = &agents[0];
     assert_eq!(alpha.agent_type, "claude");
@@ -498,6 +498,11 @@ fn spec098_pont_expose_remet_repond_renouvelle_et_retire() {
     );
     harness.wait_t3_agents(0, Duration::from_secs(10));
 
+    // Avec --no-service, le test possède le pont. Encore actif, il peut
+    // recevoir un 401 pendant le retrait et renouveler la session révoquée.
+    fixture::signal_test_group(&mut bridge.0, libc::SIGTERM);
+    fixture::wait_child(&mut bridge.0, Duration::from_secs(5));
+
     // Retrait : session révoquée, état effacé, second retrait inoffensif.
     let output = harness.run(&["t3", "uninstall"]);
     assert!(
@@ -510,7 +515,8 @@ fn spec098_pont_expose_remet_repond_renouvelle_et_retire() {
         &fs::read_to_string(harness.root.join("t3home/fake-sessions.json")).unwrap(),
     )
     .unwrap();
-    assert!(sessions.is_empty(), "sessions restantes : {sessions:?}");
+    assert_eq!(sessions.len(), 0, "sessions restantes après retrait");
+    assert_eq!(harness.cli_log().matches("session issue").count(), 2);
     let output = harness.run(&["t3", "uninstall"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("rien à retirer"));
