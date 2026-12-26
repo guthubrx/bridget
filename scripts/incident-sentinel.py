@@ -812,6 +812,87 @@ def _read_recovery_verified(con: sqlite3.Connection, report: sqlite3.Row, body: 
     return row is not None and row[0] == row[1] == seq
 
 
+# Le texte borne les bilans sans demande résiduelle. Les preuves viennent du registre des envois.
+_SEND_KEY = r"mcp-\d+-[0-9a-f]+-\d+"
+_CROSS_RECOVERY_RE = re.compile(
+    rf"(?:envoi (?P<initial>{_SEND_KEY}) au pilote [\w-]+ refusé avec cross_project_reason_required "
+    rf"\([\w.-]+ vers [\w.-]+\)\. nouvel envoi motivé (?P<corrected>{_SEND_KEY}) admis\. "
+    r"résolu, aucune intervention demandée|"
+    rf"(?:mission [0-9a-f-]+\. )?refus déterministe cross_project_reason_required pour (?P<prior>{_SEND_KEY}) "
+    r"du projet [\w.-]+ vers le pilote [\w-]+ du projet [\w.-]+\. "
+    r"nouvelle demande avec motif admise en file\. aucun blocage restant)\.?",
+    re.I,
+)
+
+
+def _cross_recovery_verified(con, report, match, now, stuck_secs, live_agents):
+    """Refus définitif sans remise, suivi du même envoi motivé, avec nouvelle clé."""
+    old = match["initial"] or match["prior"]
+    if report["ts"] > now:
+        return False
+    # Sans clé de correction citée, même processus et une seule remise candidate.
+    pattern = match["corrected"] or old.rsplit("-", 2)[0] + "-*"
+    try:
+        # Chercher depuis les messages de cet auteur, pas dans toutes les clés du parc.
+        rows = con.execute("""
+            SELECT l.target, l.body, d.message_bytes, d.phase, d.acked_at, d.expires_at,
+                   i.issuer_scope, i.idempotency_key, i.state, i.public_result_kind, i.issued_at,
+                   i.canonical_bytes, prev.canonical_bytes AS original, prev.issued_at AS refused_at
+            FROM ledger l
+            JOIN send_deliveries d ON d.idempotency_key=l.id AND d.recipient_agent=l.target
+            JOIN idempotency_records i USING (issuer_scope, operation_kind, idempotency_key)
+            JOIN idempotency_records prev ON prev.issuer_scope=i.issuer_scope
+              AND prev.operation_kind='send' AND prev.idempotency_key=:old
+            WHERE l.sender=:sender AND l.ts BETWEEN :since AND :reported
+              AND l.id GLOB :pattern AND l.id<>:report AND d.operation_kind='send'
+              AND prev.state='terminal' AND prev.public_result_kind='rejected'
+              AND prev.public_result_category='cross_project_reason_required'
+              AND prev.issued_at<=i.issued_at AND i.issued_at<=l.ts AND i.expires_at>:now
+              AND NOT EXISTS (SELECT 1 FROM send_deliveries p WHERE p.issuer_scope=i.issuer_scope
+                              AND p.operation_kind='send' AND p.idempotency_key=:old)
+            LIMIT 2
+        """, dict(old=old, sender=report["sender"], report=report["id"], reported=report["ts"],
+                  since=report["ts"] - stuck_secs, now=now, pattern=pattern)).fetchall()
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        msg = json.loads(row["message_bytes"])
+        if not (isinstance(msg, dict) and msg.get("reply") is False
+                and msg.get("from") == report["sender"] and msg.get("to") == row["target"]
+                and msg.get("id") == row["idempotency_key"] and msg.get("body") == row["body"]
+                and isinstance(msg.get("cross_project_reason"), str) and msg["cross_project_reason"].strip()):
+            return False
+
+        # canonical_send v1 : comparer les octets opaques entre la clé et la date.
+        # Aucun décodage du contenu. Tout changement de format conserve l'alerte.
+        def field(value):
+            return len(value).to_bytes(8, "big") + value
+
+        def prefix(key):
+            return b"bridget/client-send/v1\0" + field(row["issuer_scope"].encode()) + field(key.encode())
+
+        original = row["original"]
+        stamp = field(row["refused_at"].to_bytes(8, "big"))
+        if not (original.startswith(prefix(old) + field(row["target"].encode()) + field(row["body"].encode()))
+                and original.endswith(stamp)):
+            return False
+        expected = (prefix(row["idempotency_key"]) + original[len(prefix(old)):-len(stamp)]
+                    + field(row["issued_at"].to_bytes(8, "big")) + b"bridget/cross-project/v1\0"
+                    + field(msg["cross_project_reason"].encode()))
+        if row["canonical_bytes"] != expected:
+            return False
+        if row["phase"] == "acked":
+            return (row["state"] == "terminal" and row["public_result_kind"] == "accepted"
+                    and row["issued_at"] <= row["acked_at"] <= now
+                    and row["acked_at"] - row["issued_at"] < stuck_secs)
+        return (row["phase"] == row["state"] == "dispatching" and row["acked_at"] is None
+                and row["public_result_kind"] is None and row["expires_at"] > now
+                and now - row["issued_at"] < stuck_secs and msg.get("_delivery_mode") == "queued_peer_busy"
+                and (live_agents or {}).get(row["target"], {}).get("state") in ACTIVE_BUSY_STATES)
+    except (sqlite3.Error, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+        return False
+
+
 def detect_silent_maintainer_reports(
     con: sqlite3.Connection,
     maintainer_id: str | None,
@@ -864,7 +945,8 @@ def detect_silent_maintainer_reports(
     anomalies: list[dict[str, Any]] = []
     for row in rows:
         body = " ".join(str(row["body"] or "").strip().split())
-        if not body or (row["ts"] < since and not _IN_FLIGHT_RE.search(body)):
+        recovery = _CROSS_RECOVERY_RE.fullmatch(body)
+        if not body or (row["ts"] < since and not recovery and not _IN_FLIGHT_RE.search(body)):
             continue
         msg_id = str(row["id"])
         # 1) Les reponses automatiques du pont T3 (t3code::reply_id "t3-<uuid>" ou
@@ -873,7 +955,10 @@ def detect_silent_maintainer_reports(
         if _T3_RELAY_REPLY_ID_RE.match(msg_id) or body.startswith(_T3_RELAY_PREFIX):
             continue
         # 2) Une remise peut être acquittée ou encore attendre la fin du tour.
-        if _IN_FLIGHT_RE.search(body):
+        if recovery:
+            if _cross_recovery_verified(con, row, recovery, now, stuck_secs, live_agents):
+                continue
+        elif _IN_FLIGHT_RE.search(body):
             if _short_wait_verified(con, row, body, now, stuck_secs, live_agents):
                 continue
         elif row["recent_maint_contact"] and _read_recovery_verified(con, row, body):
