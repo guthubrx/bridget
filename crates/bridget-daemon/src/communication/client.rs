@@ -1555,6 +1555,16 @@ pub(crate) fn authenticate_auxiliary(
     instance_id: &str,
     socket: &Path,
 ) -> Result<(), ClientError> {
+    authenticate_auxiliary_with_clock(connection, identity, instance_id, socket, Instant::now)
+}
+
+fn authenticate_auxiliary_with_clock(
+    connection: &mut DaemonConnection,
+    identity: &str,
+    instance_id: &str,
+    socket: &Path,
+    now: impl Fn() -> Instant,
+) -> Result<(), ClientError> {
     let mut delays = PROOF_REFRESH_DELAYS_MS.iter();
     loop {
         let registration =
@@ -1569,9 +1579,7 @@ pub(crate) fn authenticate_auxiliary(
             DaemonToWrapper::Nack { reason, .. } => reason,
             other => return unexpected_response(other),
         };
-        let remaining = connection
-            .deadline
-            .saturating_duration_since(Instant::now());
+        let remaining = connection.deadline.saturating_duration_since(now());
         match delays.next().map(|ms| Duration::from_millis(*ms)) {
             Some(delay)
                 if reason == STALE_PROOF_REFUSAL && remaining > delay + PROOF_REFRESH_MARGIN =>
