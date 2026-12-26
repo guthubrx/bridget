@@ -8,8 +8,8 @@
 //! mentions : seules les cibles structurées comptent.
 
 use crate::store::threads::{
-    AckOutcome, AddMembers, CloseThread, CreateThread, HistoryOutcome, NotifySpec, PostEntry,
-    ReadOutcome, ReadRequest, ThreadLimits, ThreadRefusal, ThreadTxOutcome, WakeRow,
+    AckOutcome, AddMembers, CatchUpOutcome, CloseThread, CreateThread, HistoryOutcome, NotifySpec,
+    PostEntry, ReadOutcome, ReadRequest, ThreadLimits, ThreadRefusal, ThreadTxOutcome, WakeRow,
 };
 use crate::store::{Store, StoreError};
 use bridget_transport::protocol::{
@@ -440,6 +440,13 @@ fn refusal_result(refusal: ThreadRefusal) -> Value {
             "Le reçu ne part pas du repère confirmé courant.",
             false,
         ),
+        ThreadRefusal::CatchUpBehindCursor { acked_seq } => error(
+            "cursor_already_ahead",
+            format!(
+                "Votre repère confirmé ({acked_seq}) dépasse déjà to_seq : catch_up avance uniquement le repère et ne recule jamais. Utilisez action=history avec from_seq/to_seq pour relire d'anciens messages sans déplacer le repère, ou omettez to_seq pour rattraper jusqu'au dernier message du fil. Ce refus concerne uniquement cette demande ; les autres fils et travaux continuent normalement."
+            ),
+            false,
+        ),
         ThreadRefusal::RangeUnavailable => error(
             "range_unavailable",
             "to_seq dépasse la dernière entrée du fil.",
@@ -674,6 +681,7 @@ pub(crate) fn handle_with_change(
         ),
         ThreadAction::Read { thread_id, limit } => read(store, actor, &thread_id, limit, now),
         ThreadAction::Ack { thread_id, receipt } => ack(store, actor, &thread_id, &receipt),
+        ThreadAction::CatchUp { thread_id, to_seq } => catch_up(store, actor, &thread_id, to_seq),
         ThreadAction::History {
             thread_id,
             from_seq,
@@ -919,7 +927,7 @@ fn show(
             })
         })
         .collect();
-    Ok(json!({
+    let mut shown = json!({
         "status": "shown",
         "thread_id": view.thread.thread_id,
         "title": view.thread.title,
@@ -931,7 +939,15 @@ fn show(
         "members": members,
         "own_acked_seq": view.own.acked_seq,
         "own_wake": wake_json(view.own_wake),
-    }))
+    });
+    let lag = view.thread.last_seq.saturating_sub(view.own.acked_seq);
+    if lag > u64::from(PAGE_MAX) {
+        shown["next_action"] = json!(format!(
+            "Votre repère de lecture ({}) accuse {} messages de retard sur le fil ({}). Si vous n'avez pas besoin de relire tout l'historique page par page, utilisez bridget_thread action=catch_up (sans to_seq pour rejoindre {}, ou avec to_seq pour repartir d'une séquence précise puis reprendre read et ack).",
+            view.own.acked_seq, lag, view.thread.last_seq, view.thread.last_seq
+        ));
+    }
+    Ok(shown)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1114,29 +1130,35 @@ fn read(
         ReadOutcome::Refused(refusal) => Err(refusal_result(refusal)),
         ReadOutcome::Page {
             page,
+            current_last_seq,
             receipt,
             expires_at,
             requested_limit,
             replayed,
         } => {
-            let notices = if replayed {
-                vec!["pending_receipt_replayed"]
-            } else {
-                Vec::new()
-            };
+            let mut notices = Vec::new();
+            if replayed {
+                notices.push("pending_receipt_replayed");
+            }
             let base_seq = page.base_seq;
-            Ok(page_json(
-                "read",
-                &thread_id,
-                page,
-                json!({
-                    "base_seq": base_seq,
-                    "receipt": receipt,
-                    "expires_at": expires_at,
-                    "requested_limit": requested_limit,
-                }),
-                notices,
-            ))
+            let remaining = current_last_seq
+                .max(page.snapshot_seq)
+                .saturating_sub(page.through_seq);
+            let mut extra = json!({
+                "base_seq": base_seq,
+                "receipt": receipt,
+                "expires_at": expires_at,
+                "requested_limit": requested_limit,
+            });
+            if remaining > u64::from(PAGE_MAX) {
+                notices.push("large_cursor_lag");
+                extra["lag_entries"] = json!(remaining);
+                extra["next_action"] = json!(format!(
+                    "Après cette page (jusqu'à {}), il reste encore {} messages non lus sur le fil (dernier message : {}). Si vous n'avez pas besoin de relire tout l'historique page par page (ex. ajout tardif ou rattrapage déjà fait via history), utilisez bridget_thread action=catch_up (sans to_seq pour rejoindre {}, ou avec to_seq pour sauter à une séquence précise puis reprendre read et ack).",
+                    page.through_seq, remaining, current_last_seq, current_last_seq
+                ));
+            }
+            Ok(page_json("read", &thread_id, page, extra, notices))
         }
     }
 }
@@ -1162,6 +1184,59 @@ fn ack(store: &Store, actor: &str, thread_id: &str, receipt: &str) -> Result<Val
             "own_wake": wake_json(wake),
         })),
         AckOutcome::Refused(refusal) => Err(refusal_result(refusal)),
+    }
+}
+
+fn catch_up(
+    store: &Store,
+    actor: &str,
+    thread_id: &str,
+    to_seq: Option<u64>,
+) -> Result<Value, Value> {
+    let thread_id = require_uuid(thread_id, "thread_id")?;
+    if to_seq == Some(0) {
+        return Err(error(
+            "invalid_request",
+            "to_seq doit être strictement positif (omettez to_seq pour rejoindre le dernier message du fil). Ce refus concerne uniquement cette demande ; les autres fils et travaux continuent normalement.",
+            false,
+        ));
+    }
+    match store
+        .thread_catch_up(actor, &thread_id, to_seq)
+        .map_err(storage_error)?
+    {
+        CatchUpOutcome::CaughtUp {
+            previous_acked_seq,
+            acked_seq,
+            skipped_count,
+            last_seq,
+            cleared_pending_receipt,
+            wake,
+        } => Ok(json!({
+            "status": "caught_up",
+            "thread_id": thread_id,
+            "previous_acked_seq": previous_acked_seq,
+            "acked_seq": acked_seq,
+            "skipped_count": skipped_count,
+            "last_seq": last_seq,
+            "cleared_pending_receipt": cleared_pending_receipt,
+            "own_wake": wake_json(wake),
+        })),
+        CatchUpOutcome::AlreadyCaughtUp {
+            acked_seq,
+            last_seq,
+            wake,
+        } => Ok(json!({
+            "status": "already_caught_up",
+            "thread_id": thread_id,
+            "previous_acked_seq": acked_seq,
+            "acked_seq": acked_seq,
+            "skipped_count": 0,
+            "last_seq": last_seq,
+            "cleared_pending_receipt": false,
+            "own_wake": wake_json(wake),
+        })),
+        CatchUpOutcome::Refused(refusal) => Err(refusal_result(refusal)),
     }
 }
 

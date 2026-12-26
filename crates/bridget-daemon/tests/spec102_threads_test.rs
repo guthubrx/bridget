@@ -2487,7 +2487,8 @@ fn spec102_v33_parite_cli_mcp() {
         .iter()
         .find(|t| t["name"] == "bridget_thread")
         .expect("outil bridget_thread au catalogue");
-    // Ensemble exact : session147 a ajouté `add_members` (commit 82f4abeb).
+    // Ensemble exact : session147 a ajouté `add_members` (commit 82f4abeb),
+    // inc-20261226-eabfd38b a ajouté `catch_up`.
     let actions = thread_tool["inputSchema"]["properties"]["action"]["enum"]
         .as_array()
         .unwrap()
@@ -2504,6 +2505,7 @@ fn spec102_v33_parite_cli_mcp() {
             "post",
             "read",
             "ack",
+            "catch_up",
             "history",
             "close"
         ]

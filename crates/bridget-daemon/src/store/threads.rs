@@ -65,6 +65,7 @@ pub(crate) enum ThreadRefusal {
     ReceiptInvalid,
     ReceiptObsolete,
     CursorConflict,
+    CatchUpBehindCursor { acked_seq: u64 },
     RangeUnavailable,
 }
 
@@ -191,6 +192,7 @@ pub(crate) struct Page {
 pub(crate) enum ReadOutcome {
     Page {
         page: Page,
+        current_last_seq: u64,
         receipt: Option<String>,
         expires_at: Option<i64>,
         requested_limit: u32,
@@ -207,6 +209,24 @@ pub(crate) enum AckOutcome {
     },
     AlreadyAcknowledged {
         acked_seq: u64,
+        wake: Option<WakeRow>,
+    },
+    Refused(ThreadRefusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CatchUpOutcome {
+    CaughtUp {
+        previous_acked_seq: u64,
+        acked_seq: u64,
+        skipped_count: u64,
+        last_seq: u64,
+        cleared_pending_receipt: bool,
+        wake: Option<WakeRow>,
+    },
+    AlreadyCaughtUp {
+        acked_seq: u64,
+        last_seq: u64,
         wake: Option<WakeRow>,
     },
     Refused(ThreadRefusal),
@@ -1565,6 +1585,7 @@ impl Store {
         if let Some((receipt, base_seq, through_seq, snapshot_seq, expires_at, requested_limit)) =
             active
             && expires_at > now
+            && u64_of(base_seq) == member.acked_seq
         {
             // Reçu actif : exactement la même plage, sans nouveau reçu.
             let entries = read_range(
@@ -1584,6 +1605,7 @@ impl Store {
                     snapshot_seq: u64_of(snapshot_seq),
                     has_more: through_seq < snapshot_seq,
                 },
+                current_last_seq: thread.last_seq,
                 receipt: Some(receipt),
                 expires_at: Some(expires_at),
                 requested_limit: requested_limit.clamp(1, i64::from(u32::MAX)) as u32,
@@ -1610,6 +1632,7 @@ impl Store {
                     snapshot_seq,
                     has_more: false,
                 },
+                current_last_seq: thread.last_seq,
                 receipt: None,
                 expires_at: None,
                 requested_limit: limit,
@@ -1642,6 +1665,7 @@ impl Store {
                 snapshot_seq,
                 has_more: through_seq < snapshot_seq,
             },
+            current_last_seq: thread.last_seq,
             receipt: Some(receipt_id.to_string()),
             expires_at: Some(expires_at),
             requested_limit: limit,
@@ -1674,6 +1698,95 @@ impl Store {
             AckApplied::Refused(refusal) => AckOutcome::Refused(refusal),
         };
         Ok(outcome)
+    }
+
+    /// Avancement explicite et monotone du curseur d'un membre vers `to_seq`
+    /// (ou `last_seq` par défaut), sans relire tout l'historique page par page.
+    pub(crate) fn thread_catch_up(
+        &self,
+        actor: &str,
+        thread_id: &str,
+        to_seq: Option<u64>,
+    ) -> Result<CatchUpOutcome, StoreError> {
+        let tx = self.conn.unchecked_transaction().map_err(sql)?;
+        let (thread, member) = match load_thread_for_member(&tx, thread_id, actor)? {
+            Ok(found) => found,
+            Err(refusal) => return Ok(CatchUpOutcome::Refused(refusal)),
+        };
+        let target_seq = to_seq.unwrap_or(thread.last_seq);
+        if target_seq > thread.last_seq {
+            return Ok(CatchUpOutcome::Refused(ThreadRefusal::RangeUnavailable));
+        }
+        if target_seq < member.acked_seq {
+            return Ok(CatchUpOutcome::Refused(
+                ThreadRefusal::CatchUpBehindCursor {
+                    acked_seq: member.acked_seq,
+                },
+            ));
+        }
+        if target_seq == member.acked_seq {
+            // Nettoyage défensif d'un éventuel reçu orphelin d'un ancien curseur.
+            tx.execute(
+                "DELETE FROM thread_reads WHERE thread_id = ?1 AND agent_id = ?2 AND base_seq != ?3",
+                params![thread_id, actor, member.acked_seq as i64],
+            )
+            .map_err(sql)?;
+            tx.execute(
+                "UPDATE thread_wakes
+                 SET state = 'satisfied_by_read', reason = NULL
+                 WHERE thread_id = ?1 AND agent_id = ?2
+                   AND pending_seq <= ?3
+                   AND active_through_seq IS NULL
+                   AND state IN ('pending', 'refused', 'outcome_unknown', 'dispatched')",
+                params![thread_id, actor, target_seq as i64],
+            )
+            .map_err(sql)?;
+            let wake = load_wake(&tx, thread_id, actor)?;
+            tx.commit().map_err(sql)?;
+            return Ok(CatchUpOutcome::AlreadyCaughtUp {
+                acked_seq: member.acked_seq,
+                last_seq: thread.last_seq,
+                wake,
+            });
+        }
+        let previous_acked_seq = member.acked_seq;
+        let skipped_count = target_seq - previous_acked_seq;
+        tx.execute(
+            "UPDATE discussion_members
+             SET acked_seq = ?1, last_ack_receipt = NULL, last_ack_through_seq = ?1
+             WHERE thread_id = ?2 AND agent_id = ?3",
+            params![target_seq as i64, thread_id, actor],
+        )
+        .map_err(sql)?;
+        let deleted_receipts = tx
+            .execute(
+                "DELETE FROM thread_reads WHERE thread_id = ?1 AND agent_id = ?2",
+                params![thread_id, actor],
+            )
+            .map_err(sql)?;
+        // Même règle que apply_ack : les sollicitations couvertes par target_seq
+        // sont satisfaites ; une remise déjà en vol ou une mention supérieure
+        // reste intacte.
+        tx.execute(
+            "UPDATE thread_wakes
+             SET state = 'satisfied_by_read', reason = NULL
+             WHERE thread_id = ?1 AND agent_id = ?2
+               AND pending_seq <= ?3
+               AND active_through_seq IS NULL
+               AND state IN ('pending', 'refused', 'outcome_unknown', 'dispatched')",
+            params![thread_id, actor, target_seq as i64],
+        )
+        .map_err(sql)?;
+        let wake = load_wake(&tx, thread_id, actor)?;
+        tx.commit().map_err(sql)?;
+        Ok(CatchUpOutcome::CaughtUp {
+            previous_acked_seq,
+            acked_seq: target_seq,
+            skipped_count,
+            last_seq: thread.last_seq,
+            cleared_pending_receipt: deleted_receipts > 0,
+            wake,
+        })
     }
 
     /// Relecture explicite d'une plage, sans reçu ni déplacement du curseur.

@@ -1139,3 +1139,498 @@ fn spec102_v22_version_inconnue_refusee_avant_toute_lecture() {
     assert_eq!(outcome.result["code"], "invalid_request");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn inc20261226_catch_up_unblocks_lagging_member_and_guards_stale_receipts() {
+    struct TestDir;
+    impl Directory for TestDir {
+        fn known_agent(&self, _: &str) -> bool {
+            true
+        }
+        fn member_facts(&self, _: &str) -> MemberFacts {
+            MemberFacts::default()
+        }
+    }
+    let f = UuidFixture::new();
+    let late = "14700000-eeee-4eee-8eee-00000000000e";
+    let outsider = "14700000-ffff-4fff-8fff-00000000000f";
+    let call = |actor: &str, action: ThreadAction, now: i64| {
+        handle(
+            &f.store,
+            &TestDir,
+            actor,
+            ThreadRequest {
+                version: 1,
+                cross_project_reason: None,
+                request: action,
+            },
+            now,
+        )
+        .result
+    };
+
+    // Seed 220 entries (> PAGE_MAX = 200) before adding the late member.
+    {
+        let conn = f.store.connection();
+        for seq in 1..=220i64 {
+            conn.execute(
+                "INSERT INTO discussion_entries(thread_id,seq,message_id,author_id,body,created_at,notify_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![
+                    UUID_T,
+                    seq,
+                    format!("msg-{seq}"),
+                    UUID_A,
+                    format!("note {seq}"),
+                    100 + seq,
+                    r#"{"mode":"none","targets":[]}"#,
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE discussion_threads SET last_seq = 220, body_bytes = 2200 WHERE thread_id = ?1",
+            [UUID_T],
+        )
+        .unwrap();
+    }
+
+    // Late member starts at acked_seq = 0 (spec147 preserved).
+    let added = call(
+        UUID_A,
+        ThreadAction::AddMembers {
+            thread_id: UUID_T.into(),
+            members: vec![late.into()],
+            operation_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+        },
+        400,
+    );
+    assert_eq!(added["status"], "members_added", "{added}");
+
+    // show surfaces next_action when lag > PAGE_MAX.
+    let shown = call(
+        late,
+        ThreadAction::Show {
+            thread_id: UUID_T.into(),
+        },
+        401,
+    );
+    assert_eq!(shown["own_acked_seq"], 0);
+    assert!(
+        shown["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("catch_up")),
+        "{shown}"
+    );
+
+    // First read (limit=10) leaves 210 unread entries -> large_cursor_lag notice + next_action.
+    let page1 = call(
+        late,
+        ThreadAction::Read {
+            thread_id: UUID_T.into(),
+            limit: Some(10),
+        },
+        402,
+    );
+    assert_eq!(page1["status"], "read", "{page1}");
+    assert_eq!(page1["base_seq"], 0);
+    assert_eq!(page1["through_seq"], 10);
+    assert_eq!(page1["lag_entries"], 210);
+    assert_eq!(page1["notices"], json!(["large_cursor_lag"]));
+    assert!(
+        page1["next_action"]
+            .as_str()
+            .is_some_and(|s| s.contains("catch_up")),
+        "{page1}"
+    );
+
+    // Replaying read before ack surfaces both pending_receipt_replayed and large_cursor_lag.
+    let replayed = call(
+        late,
+        ThreadAction::Read {
+            thread_id: UUID_T.into(),
+            limit: Some(10),
+        },
+        403,
+    );
+    assert_eq!(
+        replayed["notices"],
+        json!(["pending_receipt_replayed", "large_cursor_lag"])
+    );
+
+    // Add a pending wake at seq 218 (> 215) to verify catch_up(215) does NOT falsely satisfy it.
+    f.store
+        .connection()
+        .execute(
+            "INSERT INTO thread_wakes(thread_id,agent_id,pending_seq,state)
+             VALUES(?1,?2,218,'pending')",
+            rusqlite::params![UUID_T, late],
+        )
+        .unwrap();
+
+    // catch_up to 215 clears the stale pending receipt (0..10) and leaves 216..220 unread.
+    let cu1 = call(
+        late,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: Some(215),
+        },
+        404,
+    );
+    assert_eq!(cu1["status"], "caught_up", "{cu1}");
+    assert_eq!(cu1["previous_acked_seq"], 0);
+    assert_eq!(cu1["acked_seq"], 215);
+    assert_eq!(cu1["skipped_count"], 215);
+    assert_eq!(cu1["last_seq"], 220);
+    assert_eq!(cu1["cleared_pending_receipt"], true);
+    assert_eq!(cu1["own_wake"]["state"], "pending");
+
+    // Next read starts cleanly at base_seq=215..220 with NO replay and NO large_cursor_lag.
+    let page2 = call(
+        late,
+        ThreadAction::Read {
+            thread_id: UUID_T.into(),
+            limit: Some(10),
+        },
+        405,
+    );
+    assert_eq!(page2["status"], "read", "{page2}");
+    assert_eq!(page2["base_seq"], 215);
+    assert_eq!(page2["through_seq"], 220);
+    assert_eq!(page2["has_more"], false);
+    assert_eq!(page2["notices"], json!([]));
+    assert!(page2.get("next_action").is_none());
+
+    // catch_up without to_seq jumps to last_seq (220), clears the 215..220 receipt, and satisfies wake 218.
+    let cu2 = call(
+        late,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: None,
+        },
+        406,
+    );
+    assert_eq!(cu2["status"], "caught_up", "{cu2}");
+    assert_eq!(cu2["previous_acked_seq"], 215);
+    assert_eq!(cu2["acked_seq"], 220);
+    assert_eq!(cu2["skipped_count"], 5);
+    assert_eq!(cu2["cleared_pending_receipt"], true);
+    assert_eq!(cu2["own_wake"]["state"], "satisfied_by_read");
+
+    // Idempotent second call at same position.
+    let cu_again = call(
+        late,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: None,
+        },
+        407,
+    );
+    assert_eq!(cu_again["status"], "already_caught_up", "{cu_again}");
+    assert_eq!(cu_again["acked_seq"], 220);
+    assert_eq!(cu_again["skipped_count"], 0);
+
+    // Monotonicity & bounds refusals.
+    let backwards = call(
+        late,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: Some(100),
+        },
+        408,
+    );
+    assert_eq!(backwards["code"], "cursor_already_ahead", "{backwards}");
+    assert_eq!(backwards["retryable"], false);
+    assert!(
+        backwards["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("history")),
+        "{backwards}"
+    );
+
+    let past_end = call(
+        late,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: Some(221),
+        },
+        409,
+    );
+    assert_eq!(past_end["code"], "range_unavailable", "{past_end}");
+
+    let zero = call(
+        late,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: Some(0),
+        },
+        410,
+    );
+    assert_eq!(zero["code"], "invalid_request", "{zero}");
+
+    let non_member = call(
+        outsider,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: None,
+        },
+        411,
+    );
+    assert_eq!(non_member["code"], "thread_unavailable", "{non_member}");
+
+    // An in_flight wake (active_through_seq IS NOT NULL) is never clobbered by catch_up.
+    f.store
+        .connection()
+        .execute(
+            "INSERT INTO thread_wakes(thread_id,agent_id,pending_seq,active_through_seq,state)
+             VALUES(?1,?2,220,220,'in_flight')",
+            rusqlite::params![UUID_T, UUID_B],
+        )
+        .unwrap();
+    let cu_b = call(
+        UUID_B,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: None,
+        },
+        412,
+    );
+    assert_eq!(cu_b["status"], "caught_up", "{cu_b}");
+    assert_eq!(cu_b["acked_seq"], 220);
+    assert_eq!(cu_b["own_wake"]["state"], "in_flight");
+
+    // Defense-in-depth: an orphan thread_reads row whose base_seq != member.acked_seq is never replayed.
+    f.store
+        .connection()
+        .execute(
+            "INSERT INTO thread_reads(thread_id,agent_id,receipt_id,base_seq,through_seq,snapshot_seq,expires_at,requested_limit)
+             VALUES(?1,?2,?3,10,20,220,999999,10)",
+            rusqlite::params![UUID_T, late, uuid::Uuid::new_v4().hyphenated().to_string()],
+        )
+        .unwrap();
+    let fresh_read = call(
+        late,
+        ThreadAction::Read {
+            thread_id: UUID_T.into(),
+            limit: Some(10),
+        },
+        413,
+    );
+    assert_eq!(fresh_read["status"], "read", "{fresh_read}");
+    assert_eq!(fresh_read["base_seq"], 220);
+    assert_eq!(fresh_read["through_seq"], 220);
+    assert_eq!(fresh_read["entries"], json!([]));
+    assert_eq!(fresh_read["notices"], json!([]));
+}
+
+#[test]
+fn inc20261226_catch_up_edge_cases_empty_closed_stale_snapshot_old_ack_and_isolation() {
+    struct TestDir;
+    impl Directory for TestDir {
+        fn known_agent(&self, _: &str) -> bool {
+            true
+        }
+        fn member_facts(&self, _: &str) -> MemberFacts {
+            MemberFacts::default()
+        }
+    }
+    let f = UuidFixture::new();
+    let call = |actor: &str, action: ThreadAction, now: i64| {
+        handle(
+            &f.store,
+            &TestDir,
+            actor,
+            ThreadRequest {
+                version: 1,
+                cross_project_reason: None,
+                request: action,
+            },
+            now,
+        )
+        .result
+    };
+
+    // 1. Fil vide (last_seq = 0) : catch_up sans to_seq -> already_caught_up ; to_seq=1 -> range_unavailable.
+    let empty_cu = call(
+        UUID_A,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: None,
+        },
+        10,
+    );
+    assert_eq!(empty_cu["status"], "already_caught_up", "{empty_cu}");
+    assert_eq!(empty_cu["acked_seq"], 0);
+    assert_eq!(empty_cu["last_seq"], 0);
+
+    let empty_past = call(
+        UUID_A,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: Some(1),
+        },
+        11,
+    );
+    assert_eq!(empty_past["code"], "range_unavailable", "{empty_past}");
+
+    // 2. Rejeu d'un ancien reçu dont snapshot_seq (5) < current_last_seq (220) :
+    // snapshot_seq - through_seq == 0 mais current_last_seq - through_seq == 215 > 200 -> large_cursor_lag !
+    {
+        let conn = f.store.connection();
+        for seq in 1..=5i64 {
+            conn.execute(
+                "INSERT INTO discussion_entries(thread_id,seq,message_id,author_id,body,created_at,notify_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![
+                    UUID_T,
+                    seq,
+                    format!("edge-{seq}"),
+                    UUID_A,
+                    format!("corps {seq}"),
+                    100 + seq,
+                    r#"{"mode":"none","targets":[]}"#,
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE discussion_threads SET last_seq = 5, body_bytes = 50 WHERE thread_id = ?1",
+            [UUID_T],
+        )
+        .unwrap();
+    }
+    let r1 = call(
+        UUID_A,
+        ThreadAction::Read {
+            thread_id: UUID_T.into(),
+            limit: Some(10),
+        },
+        20,
+    );
+    let receipt_a = r1["receipt"].as_str().unwrap().to_string();
+    let ack_a = call(
+        UUID_A,
+        ThreadAction::Ack {
+            thread_id: UUID_T.into(),
+            receipt: receipt_a.clone(),
+        },
+        21,
+    );
+    assert_eq!(ack_a["status"], "acknowledged");
+    // B obtient un reçu figé à snapshot_seq = 5 (base=0, through=5).
+    let r_b1 = call(
+        UUID_B,
+        ThreadAction::Read {
+            thread_id: UUID_T.into(),
+            limit: Some(10),
+        },
+        22,
+    );
+    assert_eq!(r_b1["through_seq"], 5);
+    assert_eq!(r_b1["snapshot_seq"], 5);
+    assert_eq!(r_b1["notices"], json!([]));
+
+    // Le fil grandit ensuite jusqu'à 220 avant l'expiration du reçu de B.
+    {
+        let conn = f.store.connection();
+        for seq in 6..=220i64 {
+            conn.execute(
+                "INSERT INTO discussion_entries(thread_id,seq,message_id,author_id,body,created_at,notify_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![
+                    UUID_T,
+                    seq,
+                    format!("edge-{seq}"),
+                    UUID_A,
+                    format!("corps {seq}"),
+                    100 + seq,
+                    r#"{"mode":"none","targets":[]}"#,
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE discussion_threads SET last_seq = 220, body_bytes = 2200 WHERE thread_id = ?1",
+            [UUID_T],
+        )
+        .unwrap();
+    }
+    let r_b_replay = call(
+        UUID_B,
+        ThreadAction::Read {
+            thread_id: UUID_T.into(),
+            limit: Some(10),
+        },
+        23,
+    );
+    assert_eq!(
+        r_b_replay["notices"],
+        json!(["pending_receipt_replayed", "large_cursor_lag"]),
+        "{r_b_replay}"
+    );
+    assert_eq!(r_b_replay["lag_entries"], 215);
+
+    // 3. Isolation multi-membres + invalidation d'un ancien reçu acké (last_ack_receipt = NULL) :
+    // A rattrape à 220 ; B garde son acked_seq=0 et son reçu actif ; rejouer receipt_a est refusé.
+    let cu_a = call(
+        UUID_A,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: None,
+        },
+        24,
+    );
+    assert_eq!(cu_a["status"], "caught_up", "{cu_a}");
+    assert_eq!(cu_a["acked_seq"], 220);
+
+    let old_ack_a = call(
+        UUID_A,
+        ThreadAction::Ack {
+            thread_id: UUID_T.into(),
+            receipt: receipt_a,
+        },
+        25,
+    );
+    assert_eq!(old_ack_a["code"], "receipt_invalid", "{old_ack_a}");
+
+    let shown_b = call(
+        UUID_B,
+        ThreadAction::Show {
+            thread_id: UUID_T.into(),
+        },
+        26,
+    );
+    assert_eq!(shown_b["own_acked_seq"], 0);
+
+    // 4. Fil clos avec wake 'cancelled' : catch_up reste autorisé et laisse 'cancelled' intact.
+    f.store
+        .connection()
+        .execute(
+            "INSERT INTO thread_wakes(thread_id,agent_id,pending_seq,state)
+             VALUES(?1,?2,200,'pending')",
+            rusqlite::params![UUID_T, UUID_B],
+        )
+        .unwrap();
+    let closed = call(
+        UUID_A,
+        ThreadAction::Close {
+            thread_id: UUID_T.into(),
+            operation_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+        },
+        27,
+    );
+    assert_eq!(closed["status"], "closed", "{closed}");
+
+    let cu_b_closed = call(
+        UUID_B,
+        ThreadAction::CatchUp {
+            thread_id: UUID_T.into(),
+            to_seq: None,
+        },
+        28,
+    );
+    assert_eq!(cu_b_closed["status"], "caught_up", "{cu_b_closed}");
+    assert_eq!(cu_b_closed["acked_seq"], 220);
+    assert_eq!(cu_b_closed["cleared_pending_receipt"], true);
+    assert_eq!(cu_b_closed["own_wake"]["state"], "cancelled");
+}

@@ -396,6 +396,17 @@ fn spec102_v33_cli_thread_flags_stricts_et_formes_exactes() {
         ThreadAction::Ack { .. }
     ));
     assert!(matches!(
+        parse_thread_args(&args(&["catch-up", T]), &resolver).unwrap(),
+        ThreadAction::CatchUp { to_seq: None, .. }
+    ));
+    assert!(matches!(
+        parse_thread_args(&args(&["catch-up", T, "--to-seq", "42"]), &resolver).unwrap(),
+        ThreadAction::CatchUp {
+            to_seq: Some(42),
+            ..
+        }
+    ));
+    assert!(matches!(
         parse_thread_args(
             &args(&["history", T, "--from-seq", "2", "--to-seq", "9"]),
             &resolver
@@ -434,6 +445,9 @@ fn spec102_v33_cli_thread_flags_stricts_et_formes_exactes() {
         vec!["show"],
         vec!["show", T, "extra"],
         vec!["ack", T],
+        vec!["catch-up"],
+        vec!["catch-up", T, "--to-seq", "0"],
+        vec!["catch-up", T, "--from-seq", "1"],
         vec!["read", T, "--limit", "abc"],
         vec!["history", T, "--", "texte"],
         vec!["close", T],

@@ -2781,14 +2781,21 @@ fn spec147_thread_catalogue_explains_ack_then_same_read() {
     let description = tool["description"].as_str().unwrap();
     assert!(description.contains("même read sur le même thread_id"));
     assert!(description.contains("history, qui ne fait pas avancer le repère"));
-    for bound in ["from_seq", "to_seq"] {
-        assert!(
-            tool["inputSchema"]["properties"][bound]["description"]
-                .as_str()
-                .unwrap()
-                .contains("history uniquement")
-        );
-    }
+    assert!(
+        tool["inputSchema"]["properties"]["from_seq"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("history uniquement")
+    );
+    let to_seq_desc = tool["inputSchema"]["properties"]["to_seq"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        to_seq_desc.contains("history")
+            && to_seq_desc.contains("catch_up")
+            && to_seq_desc.contains("ne pas utiliser pour paginer read"),
+        "description to_seq inattendue: {to_seq_desc}"
+    );
 }
 
 #[test]
@@ -4401,6 +4408,7 @@ fn mcp158_discovery_chaque_action_de_fil() {
             "history",
             "read",
             "ack",
+            "catch_up",
             "create",
             "add_members",
             "post",
@@ -4408,7 +4416,7 @@ fn mcp158_discovery_chaque_action_de_fil() {
         ] {
             let scope_result = json!({"version":1,"caller_read_only":true});
             reply_caller_scope(&listener, scope_result);
-            if ["list", "show", "history", "read", "ack"].contains(&action) {
+            if ["list", "show", "history", "read", "ack", "catch_up"].contains(&action) {
                 let (stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
@@ -4467,6 +4475,7 @@ fn mcp158_discovery_chaque_action_de_fil() {
         "history",
         "read",
         "ack",
+        "catch_up",
         "create",
         "add_members",
         "post",
@@ -4484,7 +4493,7 @@ fn mcp158_discovery_chaque_action_de_fil() {
             arguments.as_object().unwrap(),
             &socket,
         );
-        if ["list", "show", "history", "read", "ack"].contains(&action) {
+        if ["list", "show", "history", "read", "ack", "catch_up"].contains(&action) {
             assert_eq!(result.unwrap()["action"], action);
         } else {
             assert!(
@@ -8074,7 +8083,7 @@ fn hot_reload_relink_backoff_covers_only_readonly_tools_and_transient_causes() {
             "bridget_thread action={action} doit bénéficier du relink lecture seule"
         );
     }
-    for action in ["post", "create", "ack", "add_members", "close"] {
+    for action in ["post", "create", "ack", "catch_up", "add_members", "close"] {
         let mut args = serde_json::Map::new();
         args.insert("action".into(), json!(action));
         assert!(

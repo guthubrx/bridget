@@ -1469,13 +1469,14 @@ const THREAD_USAGE: &str = "usage :\n  \
   bridget thread post THREAD (--silent | --notify UUID|NOM [--notify …] | --all) --id UUID [--kind history|action|blocker|decision] [--supersedes N] [--reply-to N] [--ack RECU] [--cross-project-reason MOTIF] -- TEXTE\n  \
   bridget thread read THREAD [--limit N]\n  \
   bridget thread ack THREAD RECU\n  \
+  bridget thread catch-up THREAD [--to-seq N]\n  \
   bridget thread history THREAD [--from-seq N] [--to-seq N] [--limit N]\n  \
   bridget thread close THREAD --id UUID\n\n\
 Un dépôt --silent ne réveille personne ; --notify vise des membres, --all tous les autres membres.\n\
 Un fil hors projet exige --cross-project-reason MOTIF pour tous ses lecteurs, même avec --silent.\n\
 Recevoir une alerte n'est pas lire ; lire (read) n'est pas confirmer (ack) : confirmer chaque page reçue.\n\
 Après lecture complète et ack, refaire le même read sur le même fil jusqu'à has_more=false.\n\
---from-seq et --to-seq sont réservés à history ; history ne fait pas avancer le repère de lecture.\n\
+--from-seq est réservé à history, qui ne fait pas avancer le repère de lecture ; --to-seq sert à history et catch-up.\n\
 --id est une clé de rejeu à préparer avant l'appel (uuidgen) et à réutiliser à l'identique après une coupure.\n\
 Sorties JSON ; code de sortie 0 succès, 2 validation ou refus, 1 panne technique.";
 
@@ -2247,6 +2248,7 @@ fn parse_thread_args(
             "--cross-project-reason",
         ],
         "read" => &["--limit"],
+        "catch-up" => &["--to-seq"],
         "history" => &["--from-seq", "--to-seq", "--limit"],
         "close" => &["--id"],
         other => return Err(format!("thread : sous-commande inconnue « {other} »")),
@@ -2260,7 +2262,7 @@ fn parse_thread_args(
         if !allowed.contains(used) {
             if subcommand == "read" && matches!(*used, "--from-seq" | "--to-seq") {
                 return Err(format!(
-                    "thread read : option {used} non admise ; après lecture complète puis ack, refaire le même read sur le même fil. Ces bornes sont réservées à history, qui ne fait pas avancer le repère."
+                    "thread read : option {used} non admise ; après lecture complète puis ack, refaire le même read sur le même fil (ou utiliser catch-up [--to-seq N] en cas de retard important). --from-seq est réservé à history, qui ne fait pas avancer le repère."
                 ));
             }
             return Err(format!("thread {subcommand} : option {used} non admise"));
@@ -2373,6 +2375,10 @@ fn parse_thread_args(
         "ack" => ThreadAction::Ack {
             thread_id: positional(0, "THREAD")?,
             receipt: positional(1, "RECU")?,
+        },
+        "catch-up" => ThreadAction::CatchUp {
+            thread_id: positional(0, "THREAD")?,
+            to_seq: thread_positive(&parsed, "--to-seq")?,
         },
         "history" => ThreadAction::History {
             thread_id: positional(0, "THREAD")?,

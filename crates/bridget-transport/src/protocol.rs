@@ -6476,6 +6476,11 @@ pub enum ThreadAction {
         thread_id: String,
         receipt: String,
     },
+    CatchUp {
+        thread_id: String,
+        #[serde(default)]
+        to_seq: Option<u64>,
+    },
     History {
         thread_id: String,
         #[serde(default)]
@@ -6501,6 +6506,7 @@ impl ThreadAction {
             Self::Post { .. } => "post",
             Self::Read { .. } => "read",
             Self::Ack { .. } => "ack",
+            Self::CatchUp { .. } => "catch_up",
             Self::History { .. } => "history",
             Self::Close { .. } => "close",
         }
@@ -6509,7 +6515,8 @@ impl ThreadAction {
 
 /// Résultat versionné : `result` porte un discriminant fermé `status`
 /// (created/listed/shown/posted/read/history/acknowledged/
-/// already_acknowledged/closed/members_added/no_change/error), identique pour CLI et MCP.
+/// already_acknowledged/caught_up/already_caught_up/closed/members_added/
+/// no_change/error), identique pour CLI et MCP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadResult {

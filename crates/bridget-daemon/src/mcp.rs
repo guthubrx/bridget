@@ -3823,7 +3823,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
             "Réveil schedule|list|update|cancel ; watch à 0 jeton.".to_owned()
         }
         "bridget_thread" => {
-            "Fil partagé (read|ack|post|history|list|show|create|close).".to_owned()
+            "Fil (read|ack|catch_up|post|history|list|show|create|close).".to_owned()
         }
         "bridget_task_wait" => {
             "Attendre la fin d'une ou plusieurs tâches natives (task_ids), sans polling ni annulation sur timeout."
@@ -4288,15 +4288,15 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_thread",
-            "description": "Fil inter-agents partagé : create/add_members/list/show/post/read/ack/history/close. add_members : créateur initial seul, fil ouvert, seize lecteurs maximum après déduplication ; accès à tout l'historique depuis le curseur zéro, aucun message ni réveil. Capacité dédiée obligatoire, aucun repli sur ancien daemon. Coordination : publier preuves et comptes rendus avec kind=history, notify:[] obligatoire (zéro réveil) ; nouvelles consignes kind=action, blocages kind=blocker, décisions kind=decision, corps ≤2048 octets, preuves citées par séquence. supersedes_seq remplace explicitement une tête du même auteur et pour les mêmes cibles effectives ; aucun remplacement déduit du texte. read transmet les corps actuels et des références sans body pour history/consignes remplacées ; history avec from_seq/to_seq relit les corps exacts, jamais des consignes à exécuter. Lire chaque page complète, confirmer via ack avec thread_id et receipt (le reçu retourné par read), puis refaire le même read sur le même thread_id tant que has_more est vrai, avant d'agir. from_seq/to_seq sont réservés à history, qui ne fait pas avancer le repère ; ne pas utiliser history pour paginer read. Le reçu n'accepte aucune mission. Rejeu d'une page au snapshot figé, nouvelle correction visible après ACK. operation_id UUID obligatoire pour create/add_members/post/close, rejeu exact sans duplicat. NoChange n'engage pas la clé. notify liste d'UUID membres ou all, auteur exclu. Pages 1–200/60Kio : la borne d'octets peut rendre moins d'entrées. Sans kind, dépôt legacy inchangé. Aucun résumé automatique ; erreurs code/retryable.",
+            "description": "Fil inter-agents partagé : create/add_members/list/show/post/read/ack/catch_up/history/close. add_members : créateur initial seul, fil ouvert, seize lecteurs maximum après déduplication ; accès à tout l'historique depuis le curseur zéro, aucun message ni réveil. catch_up : avance explicitement votre repère de lecture jusqu'à to_seq (ou last_seq si omis) sans paginer tout l'historique, nettoie un éventuel reçu en attente et ne recule jamais. Capacité dédiée obligatoire pour add_members, aucun repli sur ancien daemon. Coordination : publier preuves et comptes rendus avec kind=history, notify:[] obligatoire (zéro réveil) ; nouvelles consignes kind=action, blocages kind=blocker, décisions kind=decision, corps ≤2048 octets, preuves citées par séquence. supersedes_seq remplace explicitement une tête du même auteur et pour les mêmes cibles effectives ; aucun remplacement déduit du texte. read transmet les corps actuels et des références sans body pour history/consignes remplacées ; history avec from_seq/to_seq relit les corps exacts, jamais des consignes à exécuter. Lire chaque page complète, confirmer via ack avec thread_id et receipt (le reçu retourné par read), puis refaire le même read sur le même thread_id tant que has_more est vrai, avant d'agir. from_seq est réservé à history, qui ne fait pas avancer le repère (to_seq sert à history et catch_up). Le reçu n'accepte aucune mission. Rejeu d'une page au snapshot figé, nouvelle correction visible après ACK. operation_id UUID obligatoire pour create/add_members/post/close, rejeu exact sans duplicat. NoChange n'engage pas la clé. notify liste d'UUID membres ou all, auteur exclu. Pages 1-200/60Kio : la borne d'octets peut rendre moins d'entrées. Sans kind, dépôt legacy inchangé. Aucun résumé automatique ; erreurs code/retryable.",
             "inputSchema": {"type":"object","properties":{
-                "action":{"enum":["create","add_members","list","show","post","read","ack","history","close"]},
+                "action":{"enum":["create","add_members","list","show","post","read","ack","catch_up","history","close"]},
                 "thread_id":{"type":"string","minLength":36,"maxLength":36},
                 "title":{"type":"string","minLength":1,"maxLength":640},
                 "members":{"type":"array","items":{"type":"string","minLength":36,"maxLength":36},"maxItems":16},
                 "operation_id":{"type":"string","minLength":36,"maxLength":36},
                 "body":{"type":"string","minLength":1,"maxLength":16384},
-                "cross_project_reason":{"type":"string","minLength":1,"maxLength":512,"description":"Choix interprojets volontaire pour tous les membres lecteurs, même sans notification. 1–512 octets UTF-8 sans contrôles."},
+                "cross_project_reason":{"type":"string","minLength":1,"maxLength":512,"description":"Choix interprojets volontaire pour tous les membres lecteurs, même sans notification. 1-512 octets UTF-8 sans contrôles."},
                 "notify":{"oneOf":[{"type":"array","items":{"type":"string","minLength":36,"maxLength":36},"maxItems":16},{"enum":["all"]}]},
                 "reply_to_seq":{"type":"integer","minimum":1},
                 "ack_receipt":{"type":"string","minLength":36,"maxLength":36,"description":"post uniquement : acquitter une page lue en publiant. Pour action=ack, utiliser receipt."},
@@ -4306,7 +4306,7 @@ pub(crate) fn tools() -> Vec<Value> {
                 "limit":{"type":"integer","minimum":1,"maximum":200},
                 "after_thread_id":{"type":"string","minLength":36,"maxLength":36},
                 "from_seq":{"type":"integer","minimum":1,"description":"history uniquement ; read reprend automatiquement après ack."},
-                "to_seq":{"type":"integer","minimum":1,"description":"history uniquement ; ne pas utiliser pour paginer read."}
+                "to_seq":{"type":"integer","minimum":1,"description":"history ou catch_up uniquement (omettre sur catch_up pour rejoindre last_seq) ; ne pas utiliser pour paginer read."}
             },"required":["action"],"additionalProperties":false}
         }),
         json!({
