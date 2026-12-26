@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 const methods = [
  'transferInfo','prepareTransfer','commitTransfer','resumeTransfer','abortTransfer',
- 'stations','displayPosts','devices','deviceCode','devicePolicy','deviceRevoke','changes','upload','overview','subscription',
+ 'stations','vault','vaultOpen','displayPosts','devices','deviceCode','devicePolicy','deviceRevoke','changes','upload','overview','subscription',
  'findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','fork','held','archiveList','archiveImport','syncControl','syncStatus','savePiece',
  'tree','project','editProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess','businessProject','assignBusinessProject','agent','newThread','startConversation','thread','list','editThread','draft','changeTarget','back',
  'send','receipt','inspect','intervene','context','openFiles','attach','preview','readCode','writeCode','appendExcerpt','browser','layouts','codeReceipt','piece','pieceData','folder','folders','diff','terminal','input',
@@ -9,7 +9,7 @@ const methods = [
  'decision','decisionResult','confirm','models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','items','link','knowledge','searchKnowledge','suggest','source','iris',
  'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','silenioForget','silenioRestoreMessage',
  'diagnostics','storageMaintenance',
- 'page','pageBounds','external','closeReady','copy','ready','version'
+ 'page','pageBounds','diffusion','external','closeReady','copy','ready','version'
 ]
 const data=Object.fromEntries(methods.map(name=>[name,async(params={})=>{
   const result=await ipcRenderer.invoke('desktop:call',name,params)

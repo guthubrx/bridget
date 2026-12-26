@@ -1,3 +1,4 @@
+import {guardText} from './secret-text.mjs'
 // Une seule interface. L'adresse réseau et les certificats des postes restent
 // dans le service. Un changement de poste ouvre une nouvelle vue sans rejouer.
 // L’identifiant HTML desktop est également exposé par le navigateur.
@@ -46,7 +47,7 @@ function scoped(name,params){
   return generations.has(owner)?{...params,generation:generations.get(owner)}:params
 }
 const localOnly=new Set(['stations','devices','deviceCode','devicePolicy','deviceRevoke','ready','copy','version','closeReady','listen',
-  'pageBounds','page','external','savePiece'])
+  'pageBounds','page','external','savePiece','diffusion'])
 // Le terminal s'ouvre seulement dans l'application du poste.
 const forbidden=new Set(['input','terminal'])
 // Le portail qui a ouvert la page gère les appareils de tous les postes.
@@ -118,6 +119,8 @@ async function post(path,body,headers,reading=false,retry=false,limitedWrite=fal
   return result.value
 }
 function call(name,params={},station=''){
+  if(['draft','appendExcerpt','queueOffline','send'].includes(name))guardText(params.text)
+  if(name==='intervene'){guardText(params.args?.text);guardText(params.args?.answer)}
   // La clé de l’envoi reste dans la fenêtre émettrice, même si le reçu tarde.
   if(name==='send'&&params.key&&params.thread){
     requestsSentHere.set(params.key,params.thread)
@@ -128,6 +131,12 @@ function call(name,params={},station=''){
     post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
       retry||name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op),
       retry,['queueOffline','voiceFollow'].includes(name))
+}
+// La destination du coffre ne suit jamais une tuile ni un changement de conversation.
+export async function vaultRequest(packet,pick=false){
+  if(!stations?.vault)throw Error('Le coffre n’est pas disponible depuis ce poste.')
+  if(pick&&(browser||!stations.vault.local))throw Error('Ouvrez le fichier sur le Mac propriétaire.')
+  return call(pick?'vaultOpen':'vault',{owner:stations.vault.id,packet})
 }
 export async function initialize(){
   stations=await call('stations')

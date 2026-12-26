@@ -41,7 +41,8 @@ export async function pairBrowser(browser, env) {
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
-    ignoreHTTPSErrors: true
+    ignoreHTTPSErrors: true,
+    ...(env.principal?{extraHTTPHeaders:{'x-authenticated-sub':env.principal}}:{})
   })
   const page = await context.newPage()
   await page.goto(env.base, { waitUntil: 'domcontentloaded' })

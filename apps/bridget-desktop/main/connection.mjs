@@ -59,6 +59,11 @@ export function connectWindow({dir,emit,pick,confirm}){
       return true
     }
     const meta={}
+    if(name==='vaultOpen'){
+      const [file]=await pick('vault')
+      if(!file)throw Error('Aucun fichier sélectionné. Votre coffre reste fermé.')
+      return forward('vault',params,{vaultFile:file})
+    }
     if(name==='project'||name==='openFiles')meta.files=await pick(name==='project'?'directory':'files')
     const question=name==='spawn'?['Lancer cet agent dans Bridget ?',params.data.name+' travaillera en lecture dans le projet choisi.','Lancer']:
       name==='intervene'&&params.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']:
@@ -102,6 +107,6 @@ export function connectWindow({dir,emit,pick,confirm}){
       clearTimeout(reconnect)
       events?.close()
       stream?.destroy()
-      forward('windowClosed').catch(()=>{})
+      return forward('windowClosed').catch(()=>{})
     }}
 }

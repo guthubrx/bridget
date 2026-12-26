@@ -1,3 +1,4 @@
+import {marker,scanSecrets} from './secret-text.mjs'
 import { esc } from './escape.mjs'
 
 const CUBE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>'
@@ -96,7 +97,7 @@ export function renderAttachmentStrip(files, fallbackButton) {
   }).join('')
 }
 
-export function attachRichComposer({ field, composerEl, tokenHost, projectId, api, onFiles, onTextMutated, onOpenImage, onError }) {
+export function attachRichComposer({ field, composerEl, tokenHost, projectId, api, onFiles, onTextMutated, onOpenImage, onError, onSecret }) {
   let composing = false
   let menuEl = null
   let activeTrigger = null
@@ -114,8 +115,9 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
   function renderTokens() {
     if (!tokenHost) return
     const { skills, files } = extractComposerTokens(field.value)
-    if (!skills.length && !files.length) { tokenHost.innerHTML = ''; return }
-    tokenHost.innerHTML =
+    const hidden=field.value.includes(marker)
+    if (!hidden && !skills.length && !files.length) { tokenHost.innerHTML = ''; return }
+    tokenHost.innerHTML = (hidden?'<span class="protectedToken" data-tip="Seule cette mention figurera dans le message. Le coffre remet la valeur séparément.">Secret masqué<button type="button" class="tokenDrop" data-drop-token="'+marker+'" aria-label="Retirer la mention">×</button></span>':'')+
       skills.map(s => '<span class="gk-chip-skill">' + CUBE_SVG + esc(s) +
         '<button type="button" class="tokenDrop" data-drop-token="$' + esc(s) + '" aria-label="Retirer $' + esc(s) + '">×</button></span>').join('') +
       files.map(f => '<span class="gk-chip-file">' + FILE_SVG + esc(f) +
@@ -201,8 +203,36 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
   field.addEventListener('click', () => { if (!composing) refreshMenu() })
   field.addEventListener('blur', () => { setTimeout(closeMenu, 120) })
 
+  function isolate(e,data) {
+    if(!data||e.defaultPrevented)return false
+    const a=field.selectionStart,b=field.selectionEnd
+    const chunk=scanSecrets(data)
+    const inserted=field.value.slice(0,a)+data+field.value.slice(b)
+    const scanned=scanSecrets(inserted)
+    if(chunk.text===data&&scanned.text===inserted)return false
+    e.preventDefault()
+    if(inserted.length>field.maxLength){
+      onError(Error('Texte trop long. Collez une seule valeur à la fois.'))
+      return true
+    }
+    const match=scanned.text!==inserted?scanned:chunk
+    if(match.many){
+      onError(Error('Trop de valeurs confidentielles. Isolez celle à utiliser avec /secret.'))
+      return true
+    }
+    const cut=match===chunk?field.value.slice(0,a)+match.text+field.value.slice(b):match.text
+    field.value=cut
+    const cursor=Math.max(0,cut.length-(inserted.length-a-data.length))
+    field.setSelectionRange(cursor,cursor)
+    renderTokens()
+    onTextMutated()
+    closeMenu()
+    onSecret?.(match.values)
+    return true
+  }
   field.addEventListener('paste', e => {
     if (field.readOnly) return
+    if(isolate(e,e.clipboardData?.getData('text/plain')))return
     const items = [...(e.clipboardData?.items || [])]
     const imageBlobs = items.filter(it => it.kind === 'file' && it.type.startsWith('image/')).map(it => it.getAsFile()).filter(Boolean)
     if (imageBlobs.length) {
@@ -232,6 +262,7 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
   composerEl.addEventListener('drop', e => {
     composerEl.classList.remove('isDragOver')
     if (field.readOnly) return
+    if(isolate(e,e.dataTransfer?.getData('text/plain')))return
     const dropped = [...(e.dataTransfer?.files || [])]
     if (dropped.length) {
       e.preventDefault()

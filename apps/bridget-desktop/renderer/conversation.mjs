@@ -79,6 +79,7 @@ function queueReply(m){
   playNext()
 }
 function playNext(){
+  if(document.documentElement.hasAttribute('data-diffusion')){queue=[];return}
   if(followBusy()||preparing||player&&!finished(player))return
   const next=queue.shift()
   if(!next){
@@ -989,7 +990,7 @@ async function intervene(key,operation,args){
   await go('reload')
 }
 export function startConversation(){
-  connectVoice(()=>Boolean(preparing||player&&(player.resuming||player.suspending||!finished(player)&&!isPlayerPaused(player))),playNext)
+  connectVoice(()=>Boolean(document.documentElement.hasAttribute("data-diffusion")||preparing||player&&(player.resuming||player.suspending||!finished(player)&&!isPlayerPaused(player))),playNext)
   startResults()
   startSelection(speakMessage)
   // Ne pas reconstruire le fil ni replier un outil pour actualiser la durée.

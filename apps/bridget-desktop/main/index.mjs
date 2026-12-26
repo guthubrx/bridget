@@ -46,7 +46,7 @@ const lockdown=s=>{
   s.on('will-download',event=>event.preventDefault())
 }
 function webPanel(win,emit) {
-  let view=null
+  let view=null,hidden=false
   const restricted=session.fromPartition('bridget-web')
   lockdown(restricted)
   restricted.webRequest.onBeforeRequest((req,next)=>{
@@ -69,6 +69,7 @@ function webPanel(win,emit) {
       view.setVisible(false)
       win.contentView.addChildView(view)
       const content=view.webContents
+      content.setAudioMuted(hidden)
       content.setWindowOpenHandler(()=>({action:'deny'}))
       content.on('will-navigate',(e,destination)=>{try{cleanUrl(destination)}catch{e.preventDefault()}})
       content.on('did-navigate',(_e,destination)=>emit({type:'url',url:destination}))
@@ -86,11 +87,15 @@ function webPanel(win,emit) {
   const pageBounds=({x,y,width,height,visible})=>{
     if(!view)return
     const [w,h]=win.getContentSize()
-    const valid=visible&&[x,y,width,height].every(Number.isFinite)&&x>=0&&y>=0&&width>0&&height>0&&x+width<=w+1&&y+height<=h+1
+    const valid=!hidden&&visible&&[x,y,width,height].every(Number.isFinite)&&x>=0&&y>=0&&width>0&&height>0&&x+width<=w+1&&y+height<=h+1
     if(valid)view.setBounds({x:Math.round(x),y:Math.round(y),width:Math.floor(width),height:Math.floor(height)})
     view.setVisible(Boolean(valid))
   }
-  return {page,pageBounds,close}
+  return {page,pageBounds,close,mask(enabled){
+    hidden=enabled
+    if(hidden)view?.setVisible(false)
+    if(view)view.webContents.setAudioMuted(hidden)
+  }}
 }
 
 function desktopMenu(emit) {
@@ -135,7 +140,8 @@ function openDesktop(){
       n.show()
     }
   }
-  const pick=async kind=>(await dialog.showOpenDialog(win,{properties:kind==='directory'?['openDirectory']:['openFile','multiSelections'],
+  const pick=async kind=>kind==='vault'?(await dialog.showOpenDialog(win,{properties:['openFile'],
+    title:'Ouvrir mon coffre KeePassXC',filters:[{name:'Coffre KeePassXC',extensions:['kdbx']}]})).filePaths:(await dialog.showOpenDialog(win,{properties:kind==='directory'?['openDirectory']:['openFile','multiSelections'],
     title:kind==='directory'?'Ouvrir un projet':'Joindre au message'})).filePaths
   const confirm=async(message,detail,action)=>(await dialog.showMessageBox(win,{message,detail,buttons:['Annuler',action],defaultId:0,cancelId:0,
     type:'question',noLink:true})).response===1
@@ -166,6 +172,12 @@ function openDesktop(){
     setImmediate(()=>{if(!win.isDestroyed())win.close()})
   }
   const methods={...service.commands,ready:()=>{ready=true},copy:({text})=>{if(typeof text==='string'&&text.length<=1000000)clipboard.writeText(text)},version:()=>app.getVersion(),page:web.page,pageBounds:web.pageBounds,
+    diffusion:({enabled})=>{
+      const hidden=enabled===true
+      web.mask(hidden)
+      win.webContents.setAudioMuted(hidden)
+      if(hidden)win.webContents.focus()
+    },
     async savePiece({id,file}){
       const request={id,file,infoOnly:true}
       const item=await (shared?service.call('piece',request):service.commands.piece(request))
@@ -190,6 +202,9 @@ function openDesktop(){
     catch(e){return {ok:false,error:String(e.message||'La commande a échoué.').slice(0,2000)}}
   })
   desktopMenu(emit)
+  const closeVault=()=>{if(shared)service.call('vaultClosed').catch(()=>{})}
+  win.webContents.on('render-process-gone',closeVault)
+  win.webContents.on('did-start-navigation',event=>{if(ready&&event.isMainFrame&&!event.isSameDocument)closeVault()})
   win.webContents.on('will-navigate',(event,url)=>{
     if(url!==entry||closing)return event.preventDefault()
     ready=false

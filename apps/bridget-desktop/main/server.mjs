@@ -1,5 +1,6 @@
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
+import { vaultHost } from './vault-host.mjs'
 import { BrowserHub } from './browser.mjs'
 import { allowPilots } from './browser-agent.mjs'
 import { randomUUID } from 'node:crypto'
@@ -61,13 +62,14 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
   const tracer=new Tracer({dir,station:id})
   const streams=new Set(),localListeners=new Set(),portalClosers=new Set(),deviceClosers=new Map(),servers=[]
   const local=new AsyncLocalStorage()
-  let navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,mesh,sync,active=0
+  let vault,vaultIssue=false,navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,mesh,sync,active=0
   const stop=async()=>{
     if(closing)return
     closing=true
     clearTimeout(timer)
     clearTimeout(retentionTimer)
     clearInterval(retentionInterval)
+    await vault?.close()
     await sync?.close()
     for(const close of Array.from(portalClosers))close(true)
     for(const res of streams){try{res.end();res.destroy()}catch{/* fermé */}}
@@ -120,6 +122,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     const devices=new Devices(service.store)
     devices.onRevoke=device=>{
       mesh?.forget(device)
+      vault?.forget(device)
       navigation.forget(device).catch(()=>{})
       for(const to of [...mesh?.list()||[],...mesh?.presenters?.()||[]])
         mesh.call(to.id,{name:'browser',params:{_expectedStation:to.id,action:'disconnect'}},device).catch(()=>{})
@@ -131,7 +134,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     }
     const list=()=>[{id,label,local:true,origin:portal?.origin},...mesh?.list()||[]]
     const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version
-    const info=()=>({id,label,version,stations:list(),presenters:mesh?.presenters?.()||[],initial:config.initial,incoming:mesh?.incoming?.(),
+    const info=()=>({id,label,version,stations:list(),vault:vault?.info,vaultIssue,presenters:mesh?.presenters?.()||[],initial:config.initial,incoming:mesh?.incoming?.(),
       measurements:!!config.measurements,tools:config.tools===true&&portal?.requireSSO===true,
       toolsOrigin:list().find(p=>p.id===config.measurements)?.origin})
     const knownRpcNames=new Set(['stations','subscription','overview'])
@@ -199,6 +202,10 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       requireThat(q&&typeof q==='object','Opération inconnue.')
       const sender=config.peers?.find(p=>p.id===from)
       const control=from===id||sender?.control===true
+      if(q.action==='vault'||q.action==='vaultDeliver'){
+        requireThat(vault,'Le coffre est indisponible sur ce poste.')
+        return vault.admin(from,q)
+      }
       if(q.action==='subscription'){
         requireThat(control&&id===config.measurements&&config.tools===true&&portal?.requireSSO===true&&
           (from===id||!q.device),'Gestion réservée au poste de contrôle.')
@@ -293,12 +300,14 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     if(isStandardProfileDir(dir)||resolve(dir)===join(homedir(),'.local/share/bridget-desktop/profil')){
       driver=await allowPilots({id,navigation,mesh})
     }
+    try{vault=await vaultHost({dir,config,manage,notify:()=>emit({type:'vault-request'})})}
+    catch{vaultIssue=true}
     transfer=new Transfer({service,dir,config,mesh,changed})
     for(const name of transferCommands)service.commands[name]=params=>transfer.command(name,params)
-    function manage(station,q){
+    function manage(station,q,allowed){
       if(!station||station===id)return administration(id,q)
       requireThat(mesh,'Poste non associé.')
-      return mesh.manage(station,q)
+      return mesh.manage(station,q,allowed)
     }
     // Seule l'entrée utilisateur orchestre les deux consultations. Le pair
     // sollicité ne redirige jamais l'appel vers un autre poste.
@@ -350,7 +359,11 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     }
     function invoke(q,device){
       checkRequest(q)
-      if(q.name==='stations')return {...info(),...(device?{outboxOwner:device}:{})}
+      if(q.name==='stations')return {...info(),...(device?{vault:config.tools===true&&portal?.requireSSO===true&&vault?{...vault.info,local:false}:undefined}:{}),...(device?{outboxOwner:device}:{})}
+      if(q.name==='vault'){
+        requireThat(vault,'Le coffre du Bureau est indisponible sur ce poste.')
+        return vault.invoke(q,device)
+      }
       if(q.name==='subscription'){
         requireThat(stationId(config.measurements)&&(!device||config.tools===true&&portal?.requireSSO===true&&id===config.measurements),
           'Ouvrez le bureau de gestion avec un appareil associé.')
@@ -391,8 +404,9 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       devicePolicy:({station,value})=>manage(station,{action:'policy',value}),
       deviceCode:({station})=>manage(station,{action:'issue'}),
       deviceRevoke:({station,id})=>manage(station,{action:'revoke',id}),
-      health:()=>({...info(),pilotReady:!!driver,busy:!!navigation.sessions.size||!!service.busy()||!!transfer.pending.size||active>1}),
-      windowClosed:()=>service.closeTerminals()
+      health:()=>({...info(),pilotReady:!!driver,busy:!!vault?.busy||!!navigation.sessions.size||!!service.busy()||!!transfer.pending.size||active>1}),
+      windowClosed:()=>{vault?.forget();return service.closeTerminals()},
+      vaultClosed:()=>{vault?.forget();return true}
     })
     function observePosts(requested,primary,send){
       // Une zone secondaire ne transporte ni contenu ni autorisation. Le client
