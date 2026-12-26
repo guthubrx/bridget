@@ -964,23 +964,28 @@ fn orphelins_zombies_ramasses_apres_delai_et_vivants_epargnes() {
         return;
     }
     remote_drain::arm().unwrap();
-    // Le shell lance un orphelin court et un orphelin long, puis se termine.
-    let output = Command::new("/bin/sh")
-        .args(["-c", "true </dev/null >/dev/null 2>&1 & echo $!; sleep 30 </dev/null >/dev/null 2>&1 & echo $!"])
+    // Garder les deux enfants vivants jusqu’à leur adoption. Sinon le shell
+    // peut récolter le premier avant de quitter et le test perd son zombie.
+    let mut shell = Command::new("/bin/sh")
+        .args(["-c", "exec 3<&0; cat <&3 >/dev/null 2>&1 & echo $!; sleep 30 </dev/null >/dev/null 2>&1 3<&- & echo $!"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .output()
+        .spawn()
         .unwrap();
+    let gate = shell.stdin.take().unwrap();
+    let output = shell.wait_with_output().unwrap();
+    assert!(output.status.success());
     let pids: Vec<u32> = String::from_utf8(output.stdout)
         .unwrap()
         .split_whitespace()
         .map(|pid| pid.parse().unwrap())
         .collect();
     let (dead, alive) = (pids[0], pids[1]);
+    let (birth, live) = process_snapshot(dead).unwrap();
+    assert!(live);
+    drop(gate);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while process_snapshot(dead)
-        .map(|(_, live)| live)
-        .unwrap_or(false)
-    {
+    while process_snapshot(dead).unwrap().1 {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
@@ -991,6 +996,7 @@ fn orphelins_zombies_ramasses_apres_delai_et_vivants_epargnes() {
         remote_drain::reap_stale_zombies(&mut seen, start, Duration::from_secs(60)).unwrap(),
         0
     );
+    assert_eq!(seen.get(&(dead, birth)), Some(&start));
     assert!(fs::metadata(format!("/proc/{dead}")).is_ok());
     // Après le délai : seul le zombie est récolté, l'orphelin vivant reste.
     let later = start + Duration::from_secs(61);

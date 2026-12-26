@@ -7,7 +7,8 @@ use bridget_core::{BridgetMessage, MessageIntent};
 use bridget_daemon::desired_state::{DesiredStateStore, path_for_daemon_db};
 use bridget_daemon::idempotency::IdempotencyStore;
 use bridget_daemon::managed_process::{
-    ManagedMarker, ManagedMarkerStore, group_exists, process_birth, signal_group, wait_group_gone,
+    ManagedMarker, ManagedMarkerStore, group_exists, process_birth, process_matches_live,
+    signal_group, wait_group_gone,
 };
 use bridget_transport::protocol::{
     CLIENT_CONTRACT_VERSION, ClientCapability, ConnectionRole, IdempotencyIssue,
@@ -107,6 +108,8 @@ impl Fixture {
         for relative in ["", "state", "provider", "tmp", "bin", ".git"] {
             support::private_dir(&root.join(relative)).unwrap();
         }
+        // Donner au parent et à la mission le même chemin réel, y compris via /tmp sur Mac.
+        let root = root.canonicalize().unwrap();
         let script = if codex {
             provider_codex156()
         } else {
@@ -233,6 +236,13 @@ impl Fixture {
                     continue;
                 }
                 Some(_) => continue,
+            }
+            // Le leader peut avoir fini pendant ps. Un zombie conserve sa
+            // naissance mais perd sa commande. Exiger la disparition du groupe
+            // sans lui envoyer de signal dans ce cas.
+            if !process_matches_live(marker.pgid, marker.birth).unwrap() {
+                Self::await_native_group_gone(marker.pgid);
+                continue;
             }
             assert!(command.contains(env!("CARGO_BIN_EXE_bridget")));
             assert!(!command.to_lowercase().contains("firefox"));
