@@ -8479,7 +8479,7 @@ fn failure(code: &str) -> Value {
         )),
         "permission_not_inherited" => Some((
             "Les droits actuels du parent ne correspondent pas aux droits figés pour cette opération.",
-            "Vérifiez l'identité du parent, son projet, son dossier et sa politique actuelle par rapport à la demande admise. Conservez la tâche et la clé de requête ; ne changez pas de compte ou d'identité pour contourner ce refus.",
+            "Vérifiez l'identité du parent, son projet, son dossier et sa politique actuelle par rapport à la demande admise. Pour continuer une tâche distante, le fournisseur, le moteur et la politique du parent doivent rester identiques. Un changement de fournisseur peut bloquer la ronde suivante même dans le même fil et le même dossier. Conservez la tâche et la clé de requête ; ne changez pas de compte ou d'identité pour contourner ce refus.",
             "Si les droits ou le périmètre ont changé volontairement, demandez à l'utilisateur quelle autorisation doit s'appliquer avant de poursuivre.",
         )),
         "remote_permissions:DefinitionChanged" => Some((
@@ -8548,7 +8548,7 @@ fn failure(code: &str) -> Value {
     }
     if code == "expected_base_commit_mismatch" {
         let message = "La base résolue ne correspond pas au commit exact demandé.";
-        let recovery = "Dans cwd, sur la machine du parent, comparez expected_base_commit au commit résolu de workspace.base_ref (HEAD si absent ; HEAD en shared). Pour une revue figée en worktree, utilisez le même SHA complet dans workspace.base_ref et expected_base_commit afin que les mouvements de main ne changent pas la base. Ne changez pas la version à examiner pour faire passer le contrôle. Vérifiez le sort de la demande initiale : si une tâche existe, suivez-la. Un changement de paramètres exige une nouvelle request_id, seulement après confirmation que la demande précédente n’a créé aucune tâche ; un rejeu strict conserve sa clé et ses paramètres et ne rouvre pas un refus enregistré.";
+        let recovery = "Avec resume_task_id en worktree, comparez expected_base_commit au HEAD actuel de cwd chez le parent (git rev-parse HEAD), même si workspace.base_ref est renseigné. Le dossier conservé garde sa propre base. Sans reprise, vérifiez HEAD en shared ou la référence du worktree. Pour une nouvelle revue figée en worktree, utilisez le même SHA complet dans workspace.base_ref et expected_base_commit afin que les mouvements de main ne changent pas la base. Ne changez pas la version à examiner pour faire passer le contrôle. Vérifiez le sort de la demande initiale : si une tâche existe, suivez-la. Un changement de paramètres exige une nouvelle request_id, seulement après confirmation que la demande précédente n’a créé aucune tâche ; un rejeu strict conserve sa clé et ses paramètres et ne rouvre pas un refus enregistré.";
         return json!({"status":"refused","code":code,"message":message,"detail":{"message":message,"recovery":recovery}});
     }
     if code == "workspace_base_unavailable" || code.starts_with("workspace_base_unavailable:") {
@@ -9619,6 +9619,9 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         "result_bytes":body.map(str::len),
         "detail":(workspace_report_ready(task) && matches!(task.state.as_str(),"result_available"|"failed")).then(|| json!({"tool":"bridget_task_status","task_id":task.task_id})),
         "mailbox":mailbox});
+    if let Some(tier) = &task.service_tier {
+        view["service_tier"] = json!(tier);
+    }
     if requests_neutral_context(&task.request) {
         // Le lancement échoue plutôt que d'ajouter du contexte : ce fait décrit la
         // consigne figée, la déclaration du modèle ne prouverait rien.
