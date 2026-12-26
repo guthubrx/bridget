@@ -736,19 +736,17 @@ struct RemoteFixture {
 
 impl RemoteFixture {
     fn new() -> Self {
-        Self::with_candidate_probe(false)
+        Self::with_options(0, false)
     }
     fn new_with_candidate_probe() -> Self {
-        Self::with_candidate_probe(true)
+        Self::with_options(1, false)
     }
     fn new_with_candidate_probe_v2() -> Self {
-        Self::with_probe_version(2)
+        Self::with_options(2, false)
     }
-    fn with_candidate_probe(candidate_probe: bool) -> Self {
-        Self::with_probe_version(if candidate_probe { 1 } else { 0 })
-    }
-    fn with_probe_version(probe_version: u8) -> Self {
-        let fixture = Fixture::new_with_provider(60, false, Some(PROVIDER), false);
+    fn with_options(probe_version: u8, attest_resume: bool) -> Self {
+        let fixture =
+            Fixture::new_with_observation(60, false, Some(PROVIDER), false, attest_resume);
         let root = &fixture.root;
         // Épingler uniquement Git depuis le runner, sans hériter tout son PATH.
         // Le worker garde son environnement privé et la garde réelle >= 2.44.
@@ -1531,7 +1529,8 @@ fn worker163_probe_groupe_huit_profils_sans_prepare_ni_lancement() {
 
 #[test]
 fn revision5_worker_redemarre_entre_prepare_et_start_sans_lancement() {
-    let mut f = RemoteFixture::new();
+    // La préparation doit réussir avant que le redémarrage invalide son jeton.
+    let mut f = RemoteFixture::with_options(0, true);
     let mut control = f.start_worker();
     let child_id = uuid::Uuid::new_v4().to_string();
     let dir = f.worker_state.join("sessions").join(&child_id);
@@ -2032,7 +2031,7 @@ fn real_master_case(case: &str) {
     let reprise = case.starts_with("resume339");
     let shared = case.ends_with("-shared");
     let manuel = case.contains("-manuel");
-    let mut f = RemoteFixture::new();
+    let mut f = RemoteFixture::with_options(0, reprise);
     let socket = support::socket(&f.fixture.root);
     let mut probe = support::Client::connect(&socket);
     probe.send(WrapperToDaemon::DaemonIdentityRequest);
@@ -2104,16 +2103,6 @@ fn real_master_case(case: &str) {
     }
     let path = f.fixture.root.join("state/agents.json");
     let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    if reprise {
-        let command = registry["agents"]["fake-codex"]["command"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let digest = format!("{:x}", Sha256::digest(fs::read(&command).unwrap()));
-        registry["agents"]["fake-codex"]["capabilities"]["observed"] = json!({"binary_path":command,
-            "binary_version":"fixture339","binary_digest":digest,"contract_version":"codex-app-server-fixture-v1",
-            "operations":["resume"]});
-    }
     registry["machines"]["cartae162"]["mappings"]["project162"]["source_host"] = json!(host);
     registry["machines"]["cartae162"]["mappings"]["project162"]["source_root"] = json!(origin);
     if worktree_base.is_some() {
