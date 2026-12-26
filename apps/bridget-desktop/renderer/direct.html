@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline' blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Application du projet</title>
+</head>
+<body>
+<script type="module">
+/* lecteur */
+async function application(port,base,path){
+  for(const name of ['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','WebTransport','Worker','SharedWorker','open']){
+    try{Object.defineProperty(window,name,{value:undefined,configurable:false,writable:false})}catch{}
+  }
+  const origin='http://localhost:'+base
+  let address=origin+path
+  const send=port.postMessage.bind(port)
+  const pending=new Map(),sockets=new Map()
+  let counter=0
+  function ask(command){
+    if(pending.size>=80)return Promise.reject(Error('Trop de ressources. Essayez le mode partagé.'))
+    const n=++counter
+    return new Promise((resolve,reject)=>{
+      pending.set(n,{resolve,reject})
+      send({n,...command})
+    })
+  }
+  function report(kind,value){
+    send({event:'issue',kind,value:String(value||'').slice(0,1000)})
+  }
+  window.addEventListener('error',e=>report('error',e.message||'Ressource non chargée.'))
+  window.addEventListener('unhandledrejection',e=>report('error',e.reason?.message||'Erreur du script.'))
+  console.error=(...args)=>report('console',args.filter(a=>typeof a==='string'||a instanceof Error).join(' '))
+  function relative(input,from=address){
+    const value=new URL(input,from)
+    if(['127.0.0.1','[::1]'].includes(value.hostname))value.hostname='localhost'
+    if(value.username||value.password||value.origin!==origin)throw Error('Adresse hors de l’application.')
+    return value.pathname+value.search
+  }
+  const bytes=b64=>Uint8Array.from(atob(b64),c=>c.charCodeAt(0))
+  const encode=data=>{
+    const row=new Uint8Array(data)
+    if(row.length>720*1024)throw Error('Envoi trop volumineux.')
+    let raw=''
+    for(let i=0;i<row.length;i+=16000)raw+=String.fromCharCode(...row.subarray(i,i+16000))
+    return btoa(raw)
+  }
+  const object=(value,type)=>URL.createObjectURL(new Blob([value],{type}))
+  async function load(input,options={},depth=0){
+    const path=relative(input)
+    if(depth>4)throw Error('Trop de redirections.')
+    const method=String(options.method||'GET').toUpperCase()
+    const headers=new Headers(options.headers)
+    const result=await ask({action:'resource',path,method,type:headers.get('content-type'),accept:headers.get('accept'),data:options.data})
+    if(result.location&&result.status>=300&&result.status<400&&['GET','HEAD'].includes(method))return load(result.location,options,depth+1)
+    if(result.status>=400)report('network',result.status+' '+method+' '+path)
+    const data=method==='HEAD'||[204,205,304].includes(result.status)?null:bytes(result.data)
+    const response=new Response(data,{status:result.status,headers:{'content-type':result.type}})
+    Object.defineProperty(response,'url',{value:origin+path})
+    return response
+  }
+  window.fetch=async (input,params={})=>{
+    const url=input instanceof Request?input.url:input
+    const req=new Request(input instanceof Request?input:origin+relative(url),params)
+    const data=req.body?encode(await req.arrayBuffer()):''
+    if(req.signal?.aborted)throw req.signal.reason
+    const response=await load(req.url,{method:req.method,headers:req.headers,data})
+    if(req.signal?.aborted)throw req.signal.reason
+    return response
+  }
+  class Events extends EventTarget{
+    fire(e){this.dispatchEvent(e);if(typeof this['on'+e.type]==='function')this['on'+e.type](e)}
+  }
+  class Http extends Events{
+    readyState=0
+    headers=new Headers()
+    open(method,path){this.method=method;this.path=path;this.headers=new Headers();this.state(1)}
+    state(n){this.readyState=n;this.fire(new Event('readystatechange'))}
+    abort(){this.signal?.abort()}
+    setRequestHeader(k,v){this.headers.set(k,v)}
+    getResponseHeader(k){return this.responseHeaders?.get(k)||null}
+    getAllResponseHeaders(){return [...this.responseHeaders].map(([k,v])=>k+': '+v+'\r\n').join('')}
+    async send(body){
+      const abort=this.signal=new AbortController()
+      try{
+        const r=await fetch(this.path,{method:this.method,headers:this.headers,body,signal:abort.signal})
+        this.status=r.status;this.responseHeaders=r.headers;this.responseURL=r.url
+        this.state(2)
+        this.response=this.responseType==='arraybuffer'?await r.arrayBuffer():this.responseType==='blob'?await r.blob():
+          this.responseType==='json'?await r.json():this.responseText=await r.text()
+        this.state(4);this.fire(new Event('load'))
+      }catch{this.status=0;this.state(4);this.fire(new Event(abort.signal.aborted?'abort':'error'))}
+      this.fire(new Event('loadend'))
+    }
+  }
+  window.XMLHttpRequest=Http
+  class LiveSocket extends Events{
+    readyState=0
+    protocol=''
+    binaryType='blob'
+    bufferedAmount=0
+    work=Promise.resolve()
+    constructor(url,protocols=[]){
+      super()
+      this.url=String(url)
+      const path=relative(this.url.replace(/^ws:/,'http:'))
+      const id=this.id=crypto.randomUUID()
+      sockets.set(id,this)
+      ask({action:'socket',socket:id,path,protocols:typeof protocols==='string'?[protocols]:protocols}).catch(()=>this.failed())
+    }
+    failed(){
+      if(this.readyState===3)return
+      this.fire(new Event('error'))
+      this.receive({event:'close',code:1006})
+    }
+    send(value){
+      if(this.readyState!==1)throw Error('La connexion n’est pas ouverte.')
+      this.work=this.work.then(async()=>{
+        const binary=typeof value!=='string'
+        const data=binary?encode(value instanceof Blob?await value.arrayBuffer():value):value
+        return ask({action:'write',socket:this.id,binary,data})
+      }).catch(()=>this.failed())
+    }
+    close(){this.readyState=2;ask({action:'end',socket:this.id}).catch(()=>this.failed())}
+    receive(update){
+      if(update.event==='open'){
+        this.protocol=update.protocol;this.readyState=1;this.fire(new Event('open'))
+      }else if(update.event==='message'){
+        const data=!update.binary?update.data:this.binaryType==='arraybuffer'?bytes(update.data).buffer:new Blob([bytes(update.data)])
+        this.fire(new MessageEvent('message',{data,origin}))
+      }else{
+        this.readyState=3;sockets.delete(this.id);this.fire(new CloseEvent('close',{code:update.code||1006}))
+      }
+    }
+  }
+  Object.assign(LiveSocket,{CONNECTING:0,OPEN:1,CLOSING:2,CLOSED:3})
+  Object.assign(LiveSocket.prototype,{CONNECTING:0,OPEN:1,CLOSING:2,CLOSED:3})
+  window.WebSocket=LiveSocket
+  const media=new Map()
+  function asset(input,from){
+    if(/^(?:blob:|data:|#)/.test(input))return input
+    const key=relative(input,from)
+    if(!media.has(key))media.set(key,load(key).then(async r=>object(await r.arrayBuffer(),r.headers.get('content-type'))))
+    return media.get(key)
+  }
+  async function style(source,from){
+    for(const match of [...source.matchAll(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi)]){
+      try{source=source.replace(match[0],'url("'+await asset(match[1],from)+'")')}catch{}
+    }
+    return source
+  }
+  const modules=new Map()
+  let cycle=0
+  // Générer la carte en une passe autorise les importations circulaires.
+  async function build(roots){
+    await init()
+    const version='projet-'+(++cycle)+'-'
+    const imports={}
+    const tasks=[]
+    const add=(url,src)=>{
+      if(modules.has(url))return modules.get(url)
+      if(modules.size>=650)throw Error('De nombreux modules sont nécessaires. Utilisez le mode partagé.')
+      const key=version+modules.size
+      modules.set(url,key)
+      tasks.push(async()=>{
+        let code=src??await (await load(url)).text()
+        const [refs]=parse(code)
+        for(const ref of refs.reverse()){
+          const {start:s,end:e,type,specifier:n,importStart,dynamicStart}=ref
+          if(type==='import-meta')code=code.slice(0,s)+'({url:'+JSON.stringify(url)+'})'+code.slice(e)
+          else if(typeof n==='string'){
+            const name=add(origin+relative(n,url))
+            code=code.slice(0,s)+(type==='dynamic'?JSON.stringify(name):name)+code.slice(e)
+          }else if(type==='dynamic')code=code.slice(0,importStart)+'__bridgetImport.bind(null,'+JSON.stringify(url)+')'+code.slice(dynamicStart)
+        }
+        imports[key]=object(code,'text/javascript')
+      })
+      return key
+    }
+    const names=roots.map(r=>add(r.url,r.code))
+    for(;tasks.length;)await Promise.all(tasks.splice(0,6).map(fn=>fn()))
+    if(Object.keys(imports).length){
+      const map=document.createElement('script')
+      map.type='importmap';map.textContent=JSON.stringify({imports})
+      document.head.append(map)
+    }
+    for(const key of names)await import(key)
+  }
+  let loading=Promise.resolve()
+  window.__bridgetImport=(from,url)=>{
+    const target=origin+relative(url,from)
+    loading=loading.then(()=>build([{url:target}])).catch(error=>{report('error',error.message);throw error})
+    return loading.then(()=>import(modules.get(target)))
+  }
+  port.onmessage=({data})=>{
+    if(data.event==='socket')return sockets.get(data.update.socket)?.receive(data.update)
+    if(data.event==='capture')return capture().then(src=>send({event:'image',src}),()=>send({event:'image'}))
+    const row=pending.get(data.n)
+    if(!row)return
+    pending.delete(data.n)
+    if(data.error)row.reject(Error(data.error))
+    else row.resolve(data.value)
+  }
+  window.addEventListener('click',e=>{
+    const link=e.target.closest?.('a[href]')
+    if(!link||e.defaultPrevented||link.getAttribute('href').startsWith('#'))return
+    e.preventDefault()
+    try{send({event:'navigate',path:relative(link.getAttribute('href'))})}
+    catch{report('network','Lien externe. Utilisez le mode partagé.')}
+  })
+  async function capture(){
+    const w=innerWidth,h=innerHeight
+    if(!w||!h||w*h>8000000)throw Error()
+    const root=document.body.cloneNode(true)
+    const nodes=[document.body,...document.body.querySelectorAll('*')]
+    const copies=[root,...root.querySelectorAll('*')]
+    if(nodes.length>4000)throw Error()
+    nodes.forEach((source,i)=>{
+      const copy=copies[i]
+      if(/^(?:SCRIPT|STYLE|LINK|IFRAME|OBJECT|EMBED|VIDEO|AUDIO|INPUT|TEXTAREA)$/.test(copy.tagName)){copy.remove();return}
+      const rules=getComputedStyle(source)
+      for(const field of rules)copy.style.setProperty(field,rules.getPropertyValue(field))
+      for(const attr of [...copy.attributes])if(/^on/i.test(attr.name))copy.removeAttribute(attr.name)
+      if(source.tagName==='CANVAS'){
+        const img=document.createElement('img');img.src=source.toDataURL();img.style.cssText=copy.style.cssText;copy.replaceWith(img)
+      }
+    })
+    root.style.position='absolute';root.style.top=-scrollY+'px';root.style.left=-scrollX+'px'
+    const raw='<svg xmlns="http://www.w3.org/2000/svg" width="'+w+'" height="'+h+'"><foreignObject width="100%" height="100%">'+new XMLSerializer().serializeToString(root)+'</foreignObject></svg>'
+    if(raw.length>16000000)throw Error()
+    const img=new Image()
+    img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(raw)
+    await img.decode()
+    const canvas=document.createElement('canvas')
+    canvas.width=w;canvas.height=h
+    const ctx=canvas.getContext('2d')
+    ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);ctx.drawImage(img,0,0)
+    return canvas.toDataURL('image/png')
+  }
+  const page=await load(path)
+  if(!page.ok||!page.headers.get('content-type')?.includes('html'))throw Error('Page HTML introuvable. Vérifiez le chemin.')
+  address=page.url
+  const doc=new DOMParser().parseFromString(await page.text(),'text/html')
+  const scripts=Array.from(doc.querySelectorAll('script'))
+  for(const node of doc.querySelectorAll('script,base,iframe,object,embed,meta[http-equiv],link:not([rel=stylesheet])'))node.remove()
+  const assets=Array.from(doc.querySelectorAll('link[rel=stylesheet],style,[src],[style]'))
+  const update=async el=>{
+    try{
+      el.removeAttribute('srcset')
+      if(el.tagName==='LINK'){
+        const r=await load(el.getAttribute('href'))
+        const css=document.createElement('style');css.textContent=await style(await r.text(),r.url)
+        el.replaceWith(css)
+      }else if(el.tagName==='STYLE')el.textContent=await style(el.textContent,address)
+      else{
+        if(el.hasAttribute('style'))el.setAttribute('style',await style(el.getAttribute('style'),address))
+        if(el.hasAttribute('src'))el.src=await asset(el.getAttribute('src'),address)
+      }
+    }catch{report('network','Ressource indisponible.')}
+  }
+  for(;assets.length;)await Promise.all(assets.splice(0,5).map(update))
+  for(const node of [...doc.head.children])document.head.append(document.importNode(node,true))
+  document.body.replaceWith(document.importNode(doc.body,true))
+  const mutations=new MutationObserver(changes=>{
+    for(const m of changes){
+      const nodes=m.type==='attributes'?[m.target]:Array.from(m.addedNodes).flatMap(n=>n.nodeType===1?[n,...n.querySelectorAll('img[src]')]:[])
+      for(const node of nodes)if(node.tagName==='IMG'&&node.hasAttribute('src')&&!/^(?:blob|data):/.test(node.src))update(node)
+    }
+  })
+  mutations.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['src']})
+  const roots=[]
+  for(const script of scripts){
+    const src=script.getAttribute('src')
+    if(script.type==='module'){
+      roots.push(src?{url:origin+relative(src)}:{url:address+'#module'+roots.length,code:script.textContent})
+    }else if(!script.type||/javascript/.test(script.type)){
+      const js=document.createElement('script')
+      js.textContent=src?await (await load(src)).text():script.textContent
+      document.body.append(js)
+    }
+  }
+  await build(roots)
+  document.dispatchEvent(new Event('DOMContentLoaded'))
+  window.dispatchEvent(new Event('load'))
+  send({event:'ready'})
+}
+addEventListener('message',function start(e){
+  if(e.source!==parent||e.data?.type!=='application'||e.ports.length!==1)return
+  removeEventListener('message',start)
+  const port=e.ports[0]
+  application(port,e.data.base,e.data.path).catch(error=>port.postMessage({event:'fault',value:String(error.message||'')}))
+})
+</script>
+</body>
+</html>

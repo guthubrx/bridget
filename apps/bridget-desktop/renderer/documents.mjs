@@ -3,6 +3,7 @@ import { stations,documentAction } from './client.mjs'
 import { here,opened,checkTile,destination,caption } from './tiles.mjs'
 import { same,token,leaves,selection,lookup } from './board.mjs'
 import { locationOf,safeRelative } from './code-text.mjs'
+import { createBrowser } from './browser-tile.mjs'
 import { createReader } from './code-reader.mjs'
 import { createPreview } from './code-preview.mjs'
 
@@ -38,6 +39,7 @@ export function attachDocuments(root,b){
       const entry={ref,station,node}
       items.set(key,entry)
       if(['file','diff'].includes(ref.kind))createReader(entry,updated)
+      else if(ref.kind==='browser')createBrowser(entry)
       else createPreview(entry)
     }
     const entry=items.get(key)
@@ -56,6 +58,7 @@ export function documentRef(el){
   const action=el.dataset.act
   if(!s.f||!s.p)throw Error('Ouvrez une conversation pour placer ce document à côté.')
   const base={post:here(),id:s.p.id,thread:s.f.id}
+  if(action==='showBrowser')return {...opened(),kind:'browser'}
   if(action==='showDiff')return {...base,kind:'diff'}
   if(action==='showRender'){
     const message=Number(el.closest('[data-message]')?.dataset.message)
@@ -73,7 +76,7 @@ export function documentRef(el){
   if(!pos)throw Error('Ce chemin ne se trouve pas dans le projet du fil. Ouvrez le dossier correspondant.')
   return {...base,kind:'file',...pos}
 }
-export const docSelector='[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true]'
+export const docSelector='[data-act=showBrowser],[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true]'
 function docEntry(el){return [...items.values()].find(d=>d.node.contains(el))}
 export function startDocuments(root,layout,display,open){
   const show=async(_,el)=>{
@@ -83,6 +86,7 @@ export function startDocuments(root,layout,display,open){
     if(layout()!==b)return
     const slot=lookup(b,ref)
     await open(ref,slot?.index??b.focus,slot||leaves(b).length>=4?'center':'right')
+    if(ref.kind==='browser'&&el.dataset.id)items.get(token(ref))?.suggest?.(el.dataset.id)
     if(ref.line)items.get(token(ref))?.reveal?.(ref.line)
   }
   const cite=async(text,r)=>{
@@ -108,7 +112,7 @@ export function startDocuments(root,layout,display,open){
     }
   }
   register({
-    sourcePath:show,showFile:show,showDiff:show,showRender:show,
+    showBrowser:show,sourcePath:show,showFile:show,showDiff:show,showRender:show,
     codeAction:(id,el)=>docEntry(el)?.action?.(id),
     citeHere:text=>cite(text,opened())
   })
@@ -118,7 +122,7 @@ export function startDocuments(root,layout,display,open){
     clear()
     if(!e.target.closest('[data-excerpt]'))return
     try{
-      const text=docEntry(e.target)?.quote?.()
+      const text=docEntry(e.target)?.quote?.(e.target)
       if(!text)return e.preventDefault()
       drag={text,b:layout()}
       e.dataTransfer.effectAllowed='copy'

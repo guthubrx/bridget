@@ -19,7 +19,7 @@ const ref=r=>{
     if(r.thread!==undefined)check(typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
     return {...item,kind,path:r.path,line:r.line,...(r.thread?{thread:r.thread}:{})}
   }
-  if(kind==='diff')return {...item,kind}
+  if(kind==='diff'||kind==='browser')return {...item,kind}
   check(['html','mermaid'].includes(kind)&&Number.isSafeInteger(r.message)&&r.message>0)
   if(kind==='html'&&Number.isSafeInteger(r.event)&&r.event>0)return {...item,kind,message:r.message,event:r.event}
   check(Number.isSafeInteger(r.block)&&r.block>=0&&r.block<1000)

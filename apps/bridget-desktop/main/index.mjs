@@ -1,3 +1,4 @@
+import { BrowserHub } from './browser.mjs'
 import { app, clipboard, BrowserWindow, ipcMain, dialog, Menu, Notification, shell, WebContentsView, session } from 'electron'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -142,6 +143,11 @@ function openDesktop(){
   const shared=existsSync(configuration(dir))||existsSync(retirementDirectory(dir))
   const release=shared?null:exclusive(dir)
   service=shared?connectWindow({dir,emit,pick,confirm}):desktopService({dir,binary,emit,pick,confirm})
+  if(!shared){
+    const localBrowser=new BrowserHub({id:'local',roots:()=>service.store.all('SELECT root,name FROM projects')})
+    service.commands.browser=q=>localBrowser.handle({...q,_expectedStation:'local'},'desktop')
+    app.once('before-quit',()=>{localBrowser.close().catch(()=>{})})
+  }
   const closeReady=async({error})=>{
     if(!closing||ending)return
     if(error){closing=false;return}
@@ -189,7 +195,7 @@ function openDesktop(){
     ready=false
     web.close()
   })
-  const previews=new Set(['about:srcdoc','about:blank',...['render.html','vendor/diagram.html'].map(path=>new URL(path,entry).href)])
+  const previews=new Set(['about:srcdoc','about:blank',...['render.html','vendor/diagram.html','vendor/direct.html'].map(path=>new URL(path,entry).href)])
   win.webContents.on('will-frame-navigate',event=>{
     if(!event.isMainFrame&&!previews.has(event.url))event.preventDefault()
   })

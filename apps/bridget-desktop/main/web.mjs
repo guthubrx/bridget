@@ -264,10 +264,14 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
         res.writeHead(303,{'Set-Cookie':cookie+'=; Max-Age=0'+scope,Location:base})
         return res.end()
       }
-      await limit('appels',id,600)
       let q
-      if(path==='api')q=await readRequest(req)
+      if(path==='api'){
+        q=await readRequest(req)
+        if(q?.name==='browser')await limit('navigation',id,4800)
+        else await limit('appels',id,600)
+      }
       else if(path==='upload'){
+        await limit('appels',id,600)
         if(headers['content-type']!=='application/octet-stream')throw new Problem(415,'Pièce attendue.')
         const content=await bytes(req,12*1024*1024)
         q={name:'upload',params:{id:headers['x-project'],...(headers['x-host']?{_expectedStation:headers['x-host']}:{}),name:decodeURIComponent(headers['x-filename']||''),data:content.toString('base64')},
@@ -284,12 +288,18 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
     if(!type||! /^(?:vendor\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(file))throw new Problem(404,'Ressource introuvable.')
     let data=await readFile(join(renderer,file)).catch(()=>null)
     if(!data)throw new Problem(404,'Ressource introuvable.')
+    if(file==='direct.html')throw new Problem(404,'Page introuvable.')
+    if(file==='vendor/direct.html'){
+      res.removeHeader('X-Frame-Options')
+      res.setHeader('Referrer-Policy','no-referrer')
+      res.setHeader('Content-Security-Policy',"sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline' blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
+    }
     if(file==='render.html'||file==='vendor/diagram.html'){
       res.removeHeader('X-Frame-Options')
       res.setHeader('Referrer-Policy','no-referrer')
       res.setHeader('Content-Security-Policy',"sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
     }
-    const frames='frame-src '+origin+base+'render.html '+origin+base+'vendor/diagram.html'
+    const frames='frame-src '+origin+base+'render.html '+origin+base+'vendor/diagram.html '+origin+base+'vendor/direct.html'
     if(file==='index.html')res.setHeader('Content-Security-Policy',policy+'; '+frames)
     if(file==='index.html')data=data.toString().replace("frame-src 'self'",frames).replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
       .replace('</head>',appManifest+redirect+(shared?'<link rel="stylesheet" href="vendor/service-styles.css">':'')+'</head>')

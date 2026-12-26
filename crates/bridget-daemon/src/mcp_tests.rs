@@ -2474,13 +2474,13 @@ fn matrice_fr009_couvre_les_quinze_cas() {
                 let tools = responses.last().unwrap()["result"]["tools"]
                     .as_array()
                     .unwrap();
-                // 37 outils en novembre ; +4 voulus : graphes (bridget_delegate_graph,
-                // bridget_graph_status, bridget_graph_cancel) et bridget_usage (342).
+                // Les deux derniers ajouts sont la lecture du schéma et la navigation confiée.
                 for name in [
                     "bridget_delegate_graph",
                     "bridget_graph_status",
                     "bridget_graph_cancel",
                     "bridget_usage",
+                    "bridget_navigateur",
                 ] {
                     assert!(
                         tools.iter().any(|tool| tool["name"] == name),
@@ -2488,7 +2488,7 @@ fn matrice_fr009_couvre_les_quinze_cas() {
                         case["name"]
                     );
                 }
-                assert_eq!(tools.len(), 42, "{}", case["name"])
+                assert_eq!(tools.len(), 43, "{}", case["name"])
             }
             "tools_twice" => assert_eq!(responses[1]["result"], responses[2]["result"]),
             "ping" => assert_eq!(responses.last().unwrap()["result"], json!({})),
@@ -2839,6 +2839,7 @@ fn catalogue_mcp_expose_exactement_les_quatre_verbes_du_greffe() {
         "bridget_send",
         "bridget_specialists",
         "bridget_status",
+        "bridget_navigateur",
         "bridget_thread",
         "bridget_usage",
         "bridget_wake",
@@ -8911,4 +8912,52 @@ fn spec347_schema_local_sans_resolution_distante() {
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["matches"][0]["name"], "bridget_wake");
     assert!(body["matches"][0]["inputSchema"]["properties"].is_object());
+}
+
+#[test]
+fn spec350_navigation_exige_le_titulaire_et_ne_rejoue_aucun_geste() {
+    let name = "bridget_navigateur";
+    let args =
+        json!({"post":"poste","command":"89000000-0000-4000-8000-000000000350","kind":"read"});
+    let args = args.as_object().unwrap();
+    assert_eq!(
+        crate::mcp_scopes::scope_of(name, args),
+        Some(crate::mcp_scopes::Scope::Sends)
+    );
+    assert!(!is_readonly_hot_reload_relink_tool(name, args));
+    let socket = test_socket("nav350");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = crate::mcp_identity::ResolvedIdentity {
+        name: "89000000-0000-4000-8000-000000000351".into(),
+        instance_id: "test350".into(),
+        delegated_origin: Some(bridget_core::DelegatedOrigin {
+            provider: "test".into(),
+            child_ref: "delegue".into(),
+        }),
+    };
+    assert!(matches!(
+        execute_tool_at_with_identity(&child, name, args, &socket),
+        Err(ToolError::Technical {
+            code: "delegated_tool_forbidden",
+            ..
+        })
+    ));
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+    let handle = thread::spawn(move || {
+        reply_caller_scope(&listener, json!({"version":1,"caller_read_only":true}))
+    });
+    let result = execute_tool_at_with_scope(&child.name, &child.instance_id, name, args, &socket);
+    handle.join().unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(ToolError::Technical {
+                code: "capability_denied",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }

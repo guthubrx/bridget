@@ -20,14 +20,13 @@ function remember(next){
 function restore(){
   try{return parseBoard(sessionStorage.getItem(storageKey()))}catch{return null}
 }
-function views(){
+function legacyViews(){
   try{
     const rows=JSON.parse(localStorage.getItem(storageKey())||'[]')
     return Array.isArray(rows)?rows.filter(r=>typeof r?.label==='string'&&r.label.length<=60&&typeof r.scope==='string'&&parseBoard(r.content)).slice(0,40):[]
   }catch{return []}
 }
-function save(rows){
-  if(rows.length>40)throw Error('Retirez une disposition avant d’en conserver une autre.')
+function keepLocal(rows){
   try{localStorage.setItem(storageKey(),JSON.stringify(rows))}catch{throw Error('Cet appareil ne peut pas enregistrer la disposition.')}
 }
 const many=b=>!!b&&(!b.root.tabs||b.root.tabs.length>1)
@@ -194,7 +193,9 @@ function choose(index=board?.focus,side='right',initial){
   const context=board
   const choices=[['right','À droite'],['bottom','En dessous'],['left','À gauche'],['top','Au-dessus'],['center','Nouvel onglet']]
   const list=leaves(board)
-  const saved=views(),within=scopes()
+  const within=scopes(),post=here()
+  const saved=legacyViews().map(r=>({...r,local:true}))
+  let revision,storing=false
   const modal=dialog('Mosaïque','<div class="stack">'+
     '<div class="chooseSplit">'+select('position','Ouvrir',choices,side)+
     (list.length>1?select('zone','Dans la zone',list.map((leaf,i)=>[i,(i+1)+' · '+caption(selection(leaf)).label]),index):'')+'</div>'+
@@ -209,7 +210,7 @@ function choose(index=board?.focus,side='right',initial){
   const group=$('.tileChoices',modal)
   const position=$('[name=position]',modal),target=$('[name=zone]',modal)
   const zone=()=>target?Number(target.value):index
-  const check=()=>{if(context!==board||!modal.isConnected)throw Error('Le bureau a changé. Rouvrez la mosaïque.')}
+  const check=()=>{if(context!==board||post!==here()||!modal.isConnected)throw Error('Le bureau a changé. Rouvrez la mosaïque.')}
   const chooseRow=(r,label,detail)=>{
     const row=document.createElement('button')
     row.type='button'
@@ -269,32 +270,51 @@ function choose(index=board?.focus,side='right',initial){
       if(!scope)continue
       const row=document.createElement('div')
       row.className='line'
-      row.innerHTML='<button class="tileChoice">'+icon('PanelsTopLeft')+'<span><b>'+esc(item.label)+'</b><small>'+esc(scope)+'</small></span></button>'+
+      row.innerHTML='<button class="tileChoice">'+icon('PanelsTopLeft')+'<span><b>'+esc(item.label)+'</b><small>'+esc(scope)+(item.local?' · Sur cet appareil':'')+'</small></span></button>'+
         '<button class="bt ico" aria-label="Retirer '+esc(item.label)+'" data-tip="Retirer la disposition, garder les fils.">'+icon('Trash2')+'</button>'
       $('button',row).onclick=()=>{check();zoom=false;display(parseBoard(item.content)).catch(fail)}
-      $('button:last-child',row).onclick=()=>{
-        check()
+      $('button:last-child',row).onclick=async()=>{
+        if(storing)return
+        storing=true
         try{
-          save(views().filter(r=>r.scope!==item.scope||r.label!==item.label||r.content!==item.content))
+          check()
+          if(item.local)keepLocal(legacyViews().filter(r=>r.scope!==item.scope||r.label!==item.label||r.content!==item.content))
+          else{
+            const next=await api.layouts({action:'remove',revision,...item})
+            check()
+            revision=next.revision
+          }
           saved.splice(saved.indexOf(item),1);renderSaved()
-        }catch(e){fail(e)}
+        }catch(e){fail(e)}finally{storing=false}
       }
       savedHost.append(row)
     }
   }
   renderSaved()
   const form=$('form',modal)
-  if(form)form.onsubmit=e=>{
+  const loaded=api.layouts().then(data=>{
+    if(!modal.isConnected||context!==board||here()!==post)return
+    revision=data.revision
+    saved.unshift(...data.rows.filter(r=>parseBoard(r.content)))
+    renderSaved()
+    if(saved.some(r=>within.some(([id])=>id===r.scope)))$('.layouts',modal).open=true
+  }).catch(()=>{
+    if(modal.isConnected)savedHost.insertAdjacentHTML('beforeend','<small>Dispositions du poste indisponibles. Vérifiez sa connexion.</small>')
+  })
+  if(form)form.onsubmit=async e=>{
     e.preventDefault()
+    if(storing)return
+    storing=true
     try{
+      await loaded
       check()
+      if(revision===undefined)throw Error('Vérifiez la liaison avec le poste avant d’enregistrer.')
       const fields=new FormData(form),scope=fields.get('scope'),label=String(fields.get('label')).trim()
       if(!label||!within.some(([id])=>id===scope))throw Error('Choisissez le projet et donnez un nom à cette disposition.')
-      const rows=views()
-      if(rows.some(r=>r.scope===scope&&fold(r.label)===fold(label)))throw Error('Ce nom existe déjà. Choisissez un autre nom.')
-      save([{scope,label,content:serializeBoard(board)},...rows])
-      closeDialog();toast('Disposition enregistrée.')
-    }catch(error){fail(error)}
+      if(saved.some(r=>!r.local&&r.scope===scope&&fold(r.label)===fold(label)))throw Error('Ce nom existe déjà. Choisissez un autre nom.')
+      await api.layouts({action:'add',revision,scope,label,content:serializeBoard(board)})
+      if(modal.isConnected){closeDialog();toast('Disposition enregistrée sur le poste du projet.')}
+    }catch(error){fail(error)}finally{storing=false}
   }
 }
 function setDrop(e){

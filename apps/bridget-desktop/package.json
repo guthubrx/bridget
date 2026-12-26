@@ -1,7 +1,7 @@
 {
   "name": "bridget-desktop",
   "productName": "Bridget Desktop",
-  "version": "1.4.68",
+  "version": "1.4.69",
   "description": "Conversations, missions et outils du poste",
   "private": true,
   "license": "UNLICENSED",
@@ -13,7 +13,7 @@
   "scripts": {
     "assets": "node scripts/build.mjs",
     "start": "npm run assets && electron .",
-    "lint": "oxlint --deny-warnings main renderer scripts test preload.cjs --ignore-pattern 'renderer/vendor/**'",
+    "lint": "oxlint --deny-warnings main renderer scripts test preload.cjs --ignore-pattern 'renderer/vendor/**' --ignore-pattern 'main/vendor/**'",
     "test": "node --test test/*.test.mjs",
     "e2e": "node test/desktop.mjs",
     "build": "npm run assets && node scripts/package.mjs",
@@ -29,9 +29,12 @@
     "@xterm/xterm": "6.0.0",
     "diff": "10.0.1",
     "electron": "44.12.2",
+    "es-module-lexer": "3.0.6",
+    "ipaddr.js": "2.5.0",
     "lucide": "1.94.0",
     "mermaid": "13.0.0",
     "oxlint": "1.98.0",
-    "playwright-core": "1.66.1"
+    "playwright-core": "1.66.1",
+    "ws": "8.23.4"
   }
 }

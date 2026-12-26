@@ -254,7 +254,7 @@ test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
     assert.equal(allowedRemote(name,{}),true,name)
   // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
   const window=readFileSync(new URL('../preload.cjs',import.meta.url),'utf8').match(/const methods = \[([\s\S]*?)\]/)[1].match(/'(\w+)'/g).map(x=>x.slice(1,-1))
-  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','displayPosts','external','input',
+  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','browser','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','displayPosts','external','input',
     'openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','savePiece','stations','subscription','terminal','transferInfo','version'])
   for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
     assert.equal(allowedRemote(name,{}),true,name)
@@ -571,8 +571,13 @@ test('un favori survit à la première association sans élargir le droit de lec
   const inbox=await request(target,{},{cookie})
   assert.equal(inbox.status,200)
   const policy=inbox.headers.get('content-security-policy')
-  assert.match(policy,/frame-src https:\/\/[^/]+\/bureau\/render\.html https:\/\/[^/]+\/bureau\/vendor\/diagram\.html(?:;|$)/)
+  assert.match(policy,/frame-src https:\/\/[^/]+\/bureau\/render\.html https:\/\/[^/]+\/bureau\/vendor\/diagram\.html https:\/\/[^/]+\/bureau\/vendor\/direct\.html(?:;|$)/)
   assert.match(policy,/script-src 'self';/)
+  const direct=await request('vendor/direct.html',{},{cookie})
+  assert.equal(direct.status,200)
+  const isolation=direct.headers.get('content-security-policy')
+  assert.match(isolation,/^sandbox allow-scripts; default-src 'none'/)
+  assert.doesNotMatch(isolation,/allow-same-origin|allow-popups|connect-src|unsafe-eval/)
   const preview=await request('render.html',{},{cookie})
   assert.match(preview.headers.get('content-security-policy'),/^sandbox allow-scripts; default-src 'none'/)
   assert.doesNotMatch(preview.headers.get('content-security-policy'),/allow-same-origin|allow-popups/)
@@ -586,7 +591,7 @@ test('un autre portail ne donne pas accès aux outils de gestion',async t=>{
   const {cookie}=await pair()
   assert.equal((await request('vendor/service-controls.mjs',{},{cookie})).status,404)
   const auth=await request('?view=settings',{},{cookie})
-  assert.match(await auth.text(),/frame-src https:\/\/[^/]+\/bureau\/render\.html https:\/\/[^/]+\/bureau\/vendor\/diagram\.html;/)
+  assert.match(await auth.text(),/frame-src https:\/\/[^/]+\/bureau\/render\.html https:\/\/[^/]+\/bureau\/vendor\/diagram\.html https:\/\/[^/]+\/bureau\/vendor\/direct\.html;/)
 })
 
 test('un poste ancien ne renvoie pas une erreur technique de lecture',async t=>{

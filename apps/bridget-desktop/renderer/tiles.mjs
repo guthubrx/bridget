@@ -11,7 +11,7 @@ export const here=()=>current?.id||''
 export const opened=()=>s.f?{post:here(),id:s.f.id}:null
 const source=id=>stations?.stations.find(p=>p.id===id)?.label||id
 export function caption(r){
-  if(r.kind)return {label:r.kind==='file'?r.path.split('/').pop():r.kind==='diff'?'Changements Git':r.kind==='mermaid'?'Diagramme':'Aperçu HTML',
+  if(r.kind)return {label:r.kind==='browser'?'Navigateur':r.kind==='file'?r.path.split('/').pop():r.kind==='diff'?'Changements Git':r.kind==='mermaid'?'Diagramme':'Aperçu HTML',
     post:source(r.post),title:r.path||''}
   const f=same(opened(),r)?s.f:null
   const known=r.post===here()&&(agent(f?.agent)||s.agents.find(a=>a.latest===r.id))

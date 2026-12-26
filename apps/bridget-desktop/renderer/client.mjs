@@ -141,6 +141,7 @@ export async function initialize(){
 }
 export async function uploadFile(id,file,name=file.name){
   if(readOnly||file.size>12*1024*1024)throw Error('Vérifiez la connexion et la taille de la pièce (12 Mio au maximum).')
+  const initial=current
   const station=current?.local?'':current?.id||''
   if(browser)return post('upload',file,{'Content-Type':'application/octet-stream',
     'X-Filename':encodeURIComponent(name),'X-Project':id,'X-Station':station,'X-Host':current?.id||''})
@@ -150,6 +151,7 @@ export async function uploadFile(id,file,name=file.name){
     reader.onerror=()=>fail(Error('Impossible de lire la pièce.'))
     reader.readAsDataURL(file)
   })
+  if(initial!==current||readOnly)throw Error('Le poste actif a changé. Vérifiez le fil avant de joindre la pièce.')
   return call('upload',scoped('upload',{id,name,data}),station)
 }
 function upload({id}){
@@ -359,6 +361,16 @@ export function documentAction(id,name,params){
 export function followOnStation(id,name,params){
   if(name!=='speak'&&(name!=='voiceFollow'||!['poll','claim'].includes(params.action)))throw Error('Demande de lecture inconnue.')
   return onStation(id,name,params)
+}
+// Les postes de présentation n'acceptent ni conversation ni document.
+export function applicationPosts(){
+  return stations?[...stations.stations,...(stations.presenters||[])]:[{id:'local',label:'Ce Mac',local:true}]
+}
+export function browserAction(id,params){
+  if(readOnly&&params.action!=='close')throw Error('Poste hors ligne. Rétablissez la liaison avant de naviguer.')
+  const peer=applicationPosts().find(p=>p.id===id)
+  if(!peer)throw Error('Le poste de navigation n’est plus associé.')
+  return call('browser',{...params,_expectedStation:id},peer.local?'':id)
 }
 function onStation(id,name,params){
   if(!stations&&!id)return call(name,params)

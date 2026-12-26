@@ -9,10 +9,8 @@ import { fork,startConversation,nameBranch,references } from './branches.mjs'
 import { Waiting } from './waiting.mjs'
 import { VoiceFollow } from './voice-follow.mjs'
 
-export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
-export function requireThat(condition,message) {
-  if (!condition) throw Error(message)
-}
+import { uuid,requireThat } from './validation.mjs'
+export { uuid,requireThat }
 export function line(value, max=180) {
   requireThat(typeof value==='string' && value.trim() && !/\p{Cc}/u.test(value) && value.length<=max,'Nom manquant, trop long ou invalide.')
   return value.trim()

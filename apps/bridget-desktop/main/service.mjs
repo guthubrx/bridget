@@ -1,3 +1,4 @@
+import { layouts } from './layouts.mjs'
 import { readMarks,updateMark,markPicture } from './marks.mjs'
 import { createHash,randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -430,6 +431,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       return saved
     },
     view:values=>s.setPref('view',values),
+    layouts:q=>layouts(s,q),
     inbox:({id})=>s.inbox(id),
     attachIncoming:({id,message,thread})=>{
       s.attachIncoming(id,message,thread)

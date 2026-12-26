@@ -1,4 +1,7 @@
 import { createServer } from 'node:http'
+import { homedir } from 'node:os'
+import { BrowserHub } from './browser.mjs'
+import { allowPilots } from './browser-agent.mjs'
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { lstatSync, readFileSync, rmSync, chmodSync } from 'node:fs'
@@ -58,7 +61,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
   const tracer=new Tracer({dir,station:id})
   const streams=new Set(),localListeners=new Set(),portalClosers=new Set(),deviceClosers=new Map(),servers=[]
   const local=new AsyncLocalStorage()
-  let service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,mesh,sync,active=0
+  let navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,mesh,sync,active=0
   const stop=async()=>{
     if(closing)return
     closing=true
@@ -68,6 +71,8 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     await sync?.close()
     for(const close of Array.from(portalClosers))close(true)
     for(const res of streams){try{res.end();res.destroy()}catch{/* fermé */}}
+    await driver?.close()
+    await navigation?.close()
     await mesh?.close()
     await Promise.all(servers.map(server=>new Promise(resolve=>{
       if(!server.listening){resolve();return}
@@ -110,9 +115,14 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       isTransferActive:()=>Boolean(transfer?.pending?.size),
       pick:async()=>local.getStore()?.files||(local.getStore()?.folder?[await service.browse(local.getStore().folder)]:[]),
       confirm:async()=>local.getStore()?.confirmed===true})
+    navigation=new BrowserHub({id,roots:()=>service.store.all('SELECT root,name FROM projects'),
+      banned:[portal?.origin,...(config.peers||[]).map(p=>p.origin)].filter(Boolean).map(s=>new URL(s).hostname)})
     const devices=new Devices(service.store)
     devices.onRevoke=device=>{
       mesh?.forget(device)
+      navigation.forget(device).catch(()=>{})
+      for(const to of [...mesh?.list()||[],...mesh?.presenters?.()||[]])
+        mesh.call(to.id,{name:'browser',params:{_expectedStation:to.id,action:'disconnect'}},device).catch(()=>{})
       const closers=deviceClosers.get(device)
       if(closers){
         deviceClosers.delete(device)
@@ -121,14 +131,18 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     }
     const list=()=>[{id,label,local:true,origin:portal?.origin},...mesh?.list()||[]]
     const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version
-    const info=()=>({id,label,version,stations:list(),initial:config.initial,incoming:mesh?.incoming?.(),
+    const info=()=>({id,label,version,stations:list(),presenters:mesh?.presenters?.()||[],initial:config.initial,incoming:mesh?.incoming?.(),
       measurements:!!config.measurements,tools:config.tools===true&&portal?.requireSSO===true,
       toolsOrigin:list().find(p=>p.id===config.measurements)?.origin})
     const knownRpcNames=new Set(['stations','subscription','overview'])
     const rpc=async (q,remote,device)=>{
       checkRequest(q)
+      if(q.name==='browser'){
+        requireThat(!q.station,'Une seule liaison par demande.')
+        return navigation.handle(q.params,device||'desktop')
+      }
       // Le dernier poste contrôle lui-même la destination, y compris derrière le portail.
-      if(modifying.has(q.name)||['seen','upload','view','decision','voiceFollow'].includes(q.name))
+      if(modifying.has(q.name)||['seen','upload','view','decision','voiceFollow','layouts'].includes(q.name))
         requireThat(q.params._expectedStation===id,'Poste non confirmé. Actualisez le Bureau avant de continuer.')
       if(Object.hasOwn(q.params,'_expectedStation')){
         const {_expectedStation,...params}=q.params
@@ -274,8 +288,11 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       }
       return transfer.receive(from,q)
     }
-    if(network||config.peers?.length)mesh=await (network||connectPeers)({config,dir,service,receive:(q,d)=>rpc(q,true,d),
-      admin:administration,changed,emit,tracer})
+    if(network||config.peers?.length||lstatSync(dir+'.applications/postes.json',{throwIfNoEntry:false}))mesh=await (network||connectPeers)({config,dir,service,receive:(q,d)=>rpc(q,true,d),
+      admin:administration,pilot:(actor,q)=>navigation.pilot(actor,q),changed,emit,tracer})
+    if(isStandardProfileDir(dir)||resolve(dir)===join(homedir(),'.local/share/bridget-desktop/profil')){
+      driver=await allowPilots({id,navigation,mesh})
+    }
     transfer=new Transfer({service,dir,config,mesh,changed})
     for(const name of transferCommands)service.commands[name]=params=>transfer.command(name,params)
     function manage(station,q){
@@ -374,7 +391,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       devicePolicy:({station,value})=>manage(station,{action:'policy',value}),
       deviceCode:({station})=>manage(station,{action:'issue'}),
       deviceRevoke:({station,id})=>manage(station,{action:'revoke',id}),
-      health:()=>({...info(),busy:!!service.busy()||!!transfer.pending.size||active>1}),
+      health:()=>({...info(),pilotReady:!!driver,busy:!!navigation.sessions.size||!!service.busy()||!!transfer.pending.size||active>1}),
       windowClosed:()=>service.closeTerminals()
     })
     function observePosts(requested,primary,send){

@@ -96,6 +96,13 @@ function pathLink(label,path) {
     '" data-tip="Ouvrir le fichier du projet à côté du fil ou le glisser dans une zone. '+esc(path)+'">'+FILE_SVG+esc(label)+'</button>'
 }
 
+function applicationLink(url,label=url){
+  const found=/^http:\/\/(?:localhost|127\.0\.0\.1):(\d{1,5})(\/[^\s#?]*)?$/i.exec(url)
+  if(!found||Number(found[1])>65535)return ''
+  return '<button type="button" class="urlLink" data-act="showBrowser" draggable="true" data-id="'+esc(found[1]+(found[2]||'/'))+
+    '" data-tip="Retrouver cette application sur les postes associés. Choisir le poste avant d’ouvrir.">'+esc(label)+'</button>'
+}
+
 export function renderInline(text, { hasFiles = false } = {}) {
   const input = String(text ?? '')
   if (input.length > 30000) return esc(input)
@@ -107,7 +114,7 @@ export function renderInline(text, { hasFiles = false } = {}) {
   }
 
   // 1. Protéger d'abord le code inline (permet `code` dans **gras** ou *italique*)
-  let work = input.replace(/`([^`\n]+)`/g, (_, code) => stash(isFile(code)&&!/\.(?:sqlite\d*|db|zip|bin|so|dll|dmg|app|mp[34]|mov|gif|webp|png|pdf|jpe?g)$/i.test(code)?pathLink(code,code):'<code>' + esc(code) + '</code>'))
+  let work = input.replace(/`([^`\n]+)`/g, (_, code) => stash(applicationLink(code)||(isFile(code)&&!/\.(?:sqlite\d*|db|zip|bin|so|dll|dmg|app|mp[34]|mov|gif|webp|png|pdf|jpe?g)$/i.test(code)?pathLink(code,code):'<code>' + esc(code) + '</code>')))
 
   // 2. Nettoyer ou transformer les références internes t3-context://
   work = work.replace(/!\[([^\]\n]{1,180})\]\(t3-context:\/\/v1\/image\/[^)\s]+\)/g, (_, label) =>
@@ -117,7 +124,7 @@ export function renderInline(text, { hasFiles = false } = {}) {
 
   // 3. Liens Markdown sûrs (https?:// et file://)
   work = work.replace(/\[([^\]\n]{1,250})\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
-    stash('<button type="button" class="urlLink" data-act="link" data-id="' + esc(url) +
+    stash(applicationLink(url,label)||'<button type="button" class="urlLink" data-act="link" data-id="' + esc(url) +
       '" data-tip="Ouvrir cette adresse selon le réglage de liens. ' + esc(url) + '">' +
       renderInlineInner(label, slots) + '</button>'))
   work = work.replace(/\[([^\]\n]{1,250})\]\((?:<([^<>\r\n]{1,2048})>|([^)\s]{1,2048}))\)/g, (original,label,angled,plain) => {
@@ -126,6 +133,12 @@ export function renderInline(text, { hasFiles = false } = {}) {
     return original
   })
 
+  work=work.replace(/(^|[\s([{«])http:\/\/(?:localhost|127\.0\.0\.1):\d{1,5}(?:\/[^\s?#)\]}»<>'"]*)?(?=$|[\s)\]}»,])/gi,
+    original=>{
+      const url=original.trimStart().replace(/^[([{«]/,'')
+      const link=applicationLink(url)
+      return link?original.slice(0,original.length-url.length)+stash(link):original
+    })
   // 4. Mentions de compétences ($be-ambitious, $my-specify-all)
   work = work.replace(/(^|[\s([{"'«])\$([a-z][a-z0-9-]{2,40})\b/g, (_, prefix, skill) =>
     prefix + stash('<span class="gk-chip-skill">' + CUBE_SVG + esc(skill) + '</span>'))

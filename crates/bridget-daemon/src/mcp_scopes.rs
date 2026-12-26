@@ -196,6 +196,13 @@ pub(crate) const TOOL_SCOPES: &[ToolScope] = &[
         read_actions: &[],
         own_state_actions: &[],
     },
+    // Même la lecture utilise une autorisation de pilotage et avance le numéro du geste.
+    ToolScope {
+        tool: "bridget_navigateur",
+        base: Scope::Sends,
+        read_actions: &[],
+        own_state_actions: &[],
+    },
     ToolScope {
         tool: "bridget_usage",
         base: Scope::Reads,

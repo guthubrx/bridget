@@ -86,9 +86,9 @@ export function renderAttachmentStrip(files, fallbackButton) {
   if (!files?.length) return ''
   return files.map(f => {
     if (String(f.mime || '').startsWith('image/')) {
-      return '<div class="composerThumb" role="button" tabindex="0" data-img-file="' + esc(f.id) +
+      return '<div class="composerPicture"><button type="button" class="composerThumb" data-img-file="' + esc(f.id) +
         '" data-img-name="' + esc(f.name) + '" data-tip="Agrandir ' + esc(f.name) + '" aria-label="Agrandir ' + esc(f.name) + '">' +
-        '<span class="thumbFallback">' + IMG_SVG + '</span>' +
+        '<span class="thumbFallback">' + IMG_SVG + '</span></button>' +
         '<button type="button" class="thumbDetach" data-act="detach" data-id="' + esc(f.id) +
         '" aria-label="Retirer ' + esc(f.name) + '" title="Retirer">×</button></div>'
     }
@@ -250,7 +250,7 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
       return
     }
     const thumb = e.target.closest('.composerThumb[data-img-file]')
-    if (thumb && !e.target.closest('.thumbDetach')) {
+    if (thumb) {
       onOpenImage(thumb.dataset.imgFile, thumb.dataset.imgName || 'Image')
     }
   })
