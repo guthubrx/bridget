@@ -1,5 +1,6 @@
 """Tests Python 3.9+ pour la spécification 312 (Lot 1a — travaux lourds hors poste)."""
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -25,6 +26,66 @@ class HeavyWork312Tests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="bridget-hw312-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
+
+    def test_reserved_host_refuses_before_work_and_releases_lease(self):
+        stop = self.root / "dot-calcul.stop"
+        stop.touch()
+        with patch.object(Path, "home", return_value=self.root), \
+             patch.object(build, "maintain_build_caches") as clean, \
+             patch.object(build, "_release_lease_safely") as release, \
+             patch.object(build.subprocess, "run") as run:
+            code = build.run_local_cargo(self.root, ["test"], lease_id="bail")
+        self.assertEqual(code, 2)
+        clean.assert_not_called()
+        run.assert_not_called()
+        release.assert_called_once_with("bail")
+        self.assertTrue(stop.is_file())
+
+    def test_berges_respects_common_lock_and_rechecks_after_maintenance(self):
+        lock = self.root / "dss-tour.verrou"
+        lock.write_text("conserver")
+        stop = self.root / "dot-calcul.stop"
+        with patch.object(Path, "home", return_value=self.root), \
+             patch.object(build.platform, "node", return_value="Berges.local"), \
+             patch.object(build, "configure_build_target", return_value=None), \
+             patch.object(build, "maintain_build_caches", return_value=[]) as clean, \
+             patch.object(build.subprocess, "run") as run, lock.open() as peer:
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(build.run_local_cargo(self.root, ["build"]), 2)
+            fcntl.flock(peer, fcntl.LOCK_UN)
+            clean.side_effect = lambda *_: stop.touch() or []
+            self.assertEqual(build.run_local_cargo(self.root, ["build"]), 2)
+            run.assert_not_called()
+            stop.unlink()
+            clean.side_effect = None
+
+            def check_lock(*args, **kwargs):
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return subprocess.CompletedProcess(args, 17)
+
+            run.side_effect = check_lock
+            self.assertEqual(build.run_local_cargo(self.root, ["build"]), 17)
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(lock.read_text(), "conserver")
+
+    def test_remote_guardian_respects_stop_file(self):
+        (self.root / "dot-calcul.stop").touch()
+        guardian = self.root / "guardian.py"
+        guardian.write_text(build.REMOTE_GUARDIAN_SCRIPT)
+        cfg = self.root / "cfg.json"
+        marker = self.root / "started"
+        cfg.write_text(json.dumps({
+            "work_dir": str(self.root), "archive_path": "unused",
+            "cache_dir": str(self.root / "cache"), "archive_sha256": "0" * 64,
+            "owner_sha": "a" * 40, "build_id": "1234567890ab", "target": "macos-arm64",
+            "cargo_args": ["build"], "custom_command": ["touch", str(marker)],
+        }))
+        with subprocess.Popen([sys.executable, str(guardian), str(cfg)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, env={**os.environ, "HOME": str(self.root)}) as proc:
+            proc.wait(timeout=5)
+            self.assertIn("dot-calcul.stop", proc.stdout.read())
+        self.assertFalse(marker.exists())
 
     def _init_git_repo_with_remote(self):
         bare = self.root / "remote.git"
