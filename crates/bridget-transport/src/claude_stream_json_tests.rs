@@ -3116,3 +3116,320 @@ for line in sys.stdin: pass
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn claude_idle_compact_fires_once_at_rest_and_serializes_with_concurrent_deliver() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("bridget-idle-compact-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let log_file = root.join("inputs.log");
+    let fake = root.join("fake-claude.sh");
+    let script = format!(
+        r#"#!/bin/sh
+echo '{{"type":"system","subtype":"init","session_id":"sess-347","model":"claude-sonnet-4-6"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *"/compact"*)
+      sleep 0.15
+      echo '{{"type":"result","subtype":"success","is_error":false,"result":"Compacted","usage":{{"input_tokens":100,"output_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":2000}}}}'
+      ;;
+    *)
+      echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"reponse-utilisateur"}}],"usage":{{"input_tokens":2000,"output_tokens":40,"cache_creation_input_tokens":10000,"cache_read_input_tokens":40000}}}}}}'
+      echo '{{"type":"result","subtype":"success","is_error":false,"result":"reponse-utilisateur","terminal_reason":"completed","usage":{{"input_tokens":2000,"output_tokens":40,"cache_creation_input_tokens":10000,"cache_read_input_tokens":40000}}}}'
+      ;;
+  esac
+done
+"#,
+        log = log_file.display()
+    );
+    fs::write(&fake, script).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut opts = options();
+    opts.command = fake.to_string_lossy().into_owned();
+    opts.notify_timeout_secs = 10;
+    let policy = IdleCompactionPolicy {
+        threshold_tokens: 48_000,
+        idle_after: Duration::from_millis(120),
+        max_cache_window: Duration::from_secs(5),
+        timeout: Duration::from_secs(3),
+    };
+    let mut transport =
+        ClaudeStreamJsonTransport::spawn_with_idle_compaction_policy(opts, policy).unwrap();
+    transport.set_dormant_probe(Arc::new(|| false));
+
+    // 1er tour utilisateur : 2 000 + 10 000 + 40 000 = 52 000 jetons >= 48 000.
+    let mut m1 = message("premier tour");
+    m1.id = "msg-1".into();
+    transport.deliver(&m1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut first_done = false;
+    while Instant::now() < deadline && !first_done {
+        for ev in transport.drain_events() {
+            if matches!(
+                ev.kind,
+                ManagedEventKind::TurnFinished {
+                    ref message,
+                    terminal: crate::ManagedTerminal::Completed,
+                    ..
+                } if message.id == "msg-1"
+            ) {
+                first_done = true;
+            }
+        }
+        if !first_done {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    assert!(first_done, "le 1er tour doit se terminer normalement");
+
+    // Attendre que /compact démarre au repos (~120 ms), puis livrer un 2e tour PENDANT le sleep 150 ms de /compact.
+    let compact_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < compact_deadline {
+        if fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .contains("/compact")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let logged_mid = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        logged_mid.contains("/compact"),
+        "la compaction au repos doit être envoyée : {logged_mid}"
+    );
+
+    let mut m2 = message("second tour pendant compact");
+    m2.id = "msg-2".into();
+    transport.deliver(&m2).unwrap();
+
+    let mut finished_ids = Vec::new();
+    let mut second_response = String::new();
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline2 && !finished_ids.contains(&"msg-2".to_string()) {
+        for ev in transport.drain_events() {
+            if let ManagedEventKind::TurnFinished {
+                message,
+                response,
+                terminal: crate::ManagedTerminal::Completed,
+            } = ev.kind
+            {
+                if message.id == "msg-2" {
+                    second_response = response;
+                }
+                finished_ids.push(message.id);
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        finished_ids,
+        vec!["msg-2".to_string()],
+        "aucun TurnFinished fantôme ne doit être émis pour /compact"
+    );
+    assert_eq!(
+        second_response, "reponse-utilisateur",
+        "la trame result de /compact ne doit pas clôturer le 2e tour prématurément"
+    );
+
+    // Vérifier qu'un seul /compact a été émis avant la fenêtre suivante.
+    let final_log = fs::read_to_string(&log_file).unwrap_or_default();
+    let compact_count = final_log.lines().filter(|l| l.contains("/compact")).count();
+    assert_eq!(compact_count, 1, "un seul /compact par période de repos");
+
+    transport.stop();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn claude_idle_compact_timeout_interrompt_sans_perdre_message_en_file() {
+    let root = std::env::temp_dir().join(format!(
+        "bridget-claude-idle-compact-timeout-{}-{}",
+        std::process::id(),
+        FIXTURE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let log_file = root.join("stdin.log");
+    let fake = root.join("fake-claude");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"s-compact-timeout","model":"claude-sonnet-4-6"}}'
+in_compact=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *"/compact"*)
+      in_compact=1
+      ;;
+    *'"subtype":"interrupt"'*)
+      if [ "$in_compact" = "1" ]; then
+        in_compact=0
+        printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"bridget-idle-compact-abort"}}}}'
+        printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","result":"aborted"}}'
+      fi
+      ;;
+    *)
+      printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"reponse-apres-timeout"}}],"usage":{{"input_tokens":2000,"output_tokens":40,"cache_creation_input_tokens":10000,"cache_read_input_tokens":40000}}}}}}'
+      printf '%s\n' '{{"type":"result","is_error":false,"terminal_reason":"completed","result":"reponse-apres-timeout","usage":{{"input_tokens":2000,"output_tokens":40,"cache_creation_input_tokens":10000,"cache_read_input_tokens":40000}}}}'
+      ;;
+  esac
+done
+"#,
+        log = log_file.display()
+    );
+    fs::write(&fake, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut opts = options();
+    opts.command = fake.to_string_lossy().into_owned();
+    opts.notify_timeout_secs = 10;
+    let policy = IdleCompactionPolicy {
+        threshold_tokens: 48_000,
+        idle_after: Duration::from_millis(80),
+        max_cache_window: Duration::from_secs(5),
+        timeout: Duration::from_millis(200),
+    };
+    let mut transport =
+        ClaudeStreamJsonTransport::spawn_with_idle_compaction_policy(opts, policy).unwrap();
+    transport.set_dormant_probe(Arc::new(|| false));
+
+    let mut m1 = message("premier tour");
+    m1.id = "msg-timeout-1".into();
+    transport.deliver(&m1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut first_done = false;
+    while Instant::now() < deadline && !first_done {
+        for ev in transport.drain_events() {
+            if matches!(
+                ev.kind,
+                ManagedEventKind::TurnFinished {
+                    ref message,
+                    terminal: crate::ManagedTerminal::Completed,
+                    ..
+                } if message.id == "msg-timeout-1"
+            ) {
+                first_done = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(first_done);
+
+    let compact_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < compact_deadline {
+        if fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .contains("/compact")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut m2 = message("message en file pendant expiration compact");
+    m2.id = "msg-timeout-2".into();
+    transport.deliver(&m2).unwrap();
+
+    let mut second_done = false;
+    let mut rejected = false;
+    let deadline2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline2 && !second_done {
+        for ev in transport.drain_events() {
+            match ev.kind {
+                ManagedEventKind::DeliveryRejected { ref message_id, .. }
+                    if message_id == "msg-timeout-2" =>
+                {
+                    rejected = true;
+                }
+                ManagedEventKind::TurnFinished {
+                    ref message,
+                    ref response,
+                    terminal: crate::ManagedTerminal::Completed,
+                } if message.id == "msg-timeout-2" => {
+                    assert_eq!(response, "reponse-apres-timeout");
+                    second_done = true;
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!rejected, "le message en file ne doit pas être rejeté");
+    assert!(
+        second_done,
+        "le message en file doit aboutir après interruption propre de /compact"
+    );
+    transport.stop();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn claude_idle_compact_ignore_agent_dormant() {
+    let root = std::env::temp_dir().join(format!(
+        "bridget-claude-idle-compact-dormant-{}-{}",
+        std::process::id(),
+        FIXTURE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let log_file = root.join("stdin.log");
+    let fake = root.join("fake-claude");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"s-compact-dormant","model":"claude-sonnet-4-6"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}],"usage":{{"input_tokens":2000,"output_tokens":20,"cache_creation_input_tokens":10000,"cache_read_input_tokens":45000}}}}}}'
+  printf '%s\n' '{{"type":"result","is_error":false,"terminal_reason":"completed","result":"ok","usage":{{"input_tokens":2000,"output_tokens":20,"cache_creation_input_tokens":10000,"cache_read_input_tokens":45000}}}}'
+done
+"#,
+        log = log_file.display()
+    );
+    fs::write(&fake, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut opts = options();
+    opts.command = fake.to_string_lossy().into_owned();
+    opts.notify_timeout_secs = 10;
+    let policy = IdleCompactionPolicy {
+        threshold_tokens: 48_000,
+        idle_after: Duration::from_millis(80),
+        max_cache_window: Duration::from_secs(3),
+        timeout: Duration::from_secs(2),
+    };
+    let mut transport =
+        ClaudeStreamJsonTransport::spawn_with_idle_compaction_policy(opts, policy).unwrap();
+    transport.set_dormant_probe(Arc::new(|| true));
+
+    let mut m1 = message("gros tour avant gel");
+    m1.id = "msg-dormant-1".into();
+    transport.deliver(&m1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut done = false;
+    while Instant::now() < deadline && !done {
+        for ev in transport.drain_events() {
+            if matches!(ev.kind, ManagedEventKind::TurnFinished { ref message, .. } if message.id == "msg-dormant-1")
+            {
+                done = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(done);
+    thread::sleep(Duration::from_millis(220));
+    let logged = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !logged.contains("/compact"),
+        "un agent dormant (0 jeton) ne doit jamais lancer /compact : {logged}"
+    );
+    transport.stop();
+    let _ = fs::remove_dir_all(&root);
+}

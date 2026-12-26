@@ -54,6 +54,29 @@ export function assemble(dest,binary){
   })
   return {version:version(app),destination:dest}
 }
+// Sur Mac, cp -c peut retomber sur une copie intégrale. Un seul processus
+// clone les fichiers un à un et échoue avant toute rotation si APFS refuse.
+function cloneOnMac(src,dest){
+  const script=`import ctypes, os, stat, sys
+clone = ctypes.CDLL(None, use_errno=True).clonefile
+def copy_item(src, dest):
+    mode = os.lstat(src).st_mode
+    if stat.S_ISDIR(mode):
+        os.mkdir(dest, 0o700)
+        with os.scandir(src) as entries:
+            for entry in entries:
+                copy_item(entry.path, os.path.join(dest, entry.name))
+    elif not stat.S_ISREG(mode):
+        raise SystemExit("special")
+    elif clone(os.fsencode(src), os.fsencode(dest), 1):
+        raise SystemExit(os.strerror(ctypes.get_errno()))
+copy_item(sys.argv[1], sys.argv[2])`
+  try{execFileSync('/usr/bin/python3',['-c',script,src,dest],{stdio:'pipe'})}
+  catch(error){
+    if(error.stderr?.toString().trim()==='special')throw Error('Fichier spécial ou lien symbolique refusé dans la copie.')
+    throw Error('Clone de la sauvegarde impossible. Utilisez un dossier privé sur le même volume APFS que le profil.',{cause:error})
+  }
+}
 export function saveProfile(dir,dest,{requireClone=false}={}){
   folder(dir)
   requireThat(!resolve(dest).startsWith(resolve(dir)+'/'),'Enregistrez la sauvegarde hors du profil.')
@@ -78,13 +101,9 @@ export function saveProfile(dir,dest,{requireClone=false}={}){
         for(const name of ['desktop.db','pieces','transferts','retraits','pairs','poste.json']){
           const src=name==='retraits'&&outside?outside:join(dir,name)
           if(!lstatSync(src,{throwIfNoEntry:false}))continue
-          if(name==='desktop.db'&&requireClone){
-            // Le drapeau Node n'est pas implémenté par toutes les versions de libuv sur Mac.
-            // clonefile renvoie une erreur sans retomber sur une copie intégrale.
-            try{execFileSync('/usr/bin/python3',['-c',
-              'import ctypes, os, sys\nclone = ctypes.CDLL(None, use_errno=True).clonefile\nif clone(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0):\n    raise SystemExit(os.strerror(ctypes.get_errno()))',
-              src,join(temp,name)],{stdio:'pipe'})}
-            catch(error){throw Error('Clone de la base impossible. Utilisez un dossier privé sur le même volume APFS que le profil.',{cause:error})}
+          if(requireClone&&(name==='desktop.db'||name==='pieces')){
+            requireThat(process.platform==='darwin','Le clonage de cette sauvegarde requiert APFS sur Mac.')
+            cloneOnMac(src,join(temp,name))
           }else cpSync(src,join(temp,name),{recursive:true,filter:onlyRegular,mode:constants.COPYFILE_FICLONE})
         }
         const check=new DatabaseSync(join(temp,'desktop.db'),{readOnly:true})

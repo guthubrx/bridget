@@ -495,12 +495,14 @@ where
                         initialize_seen: true,
                         initialized: true,
                     };
-                    let response = dispatch_with_executor(
-                        &request,
-                        &mut tool_session,
-                        resolve_identity,
-                        execute,
-                    );
+                    let resolve_call = || {
+                        if request["params"]["name"] == "bridget_tool_schema" {
+                            return crate::mcp_identity::local_catalogue_reader();
+                        }
+                        resolve_identity()
+                    };
+                    let response =
+                        dispatch_with_executor(&request, &mut tool_session, &resolve_call, execute);
                     let cancelled_call = call.finish();
                     if !cancelled_call && let Some(response) = response {
                         if write_shared_response(&output, &response).is_ok() {
@@ -906,6 +908,9 @@ fn execute_tool(
     let arguments = arguments
         .as_object()
         .ok_or_else(|| ToolError::InvalidParams("arguments d'outil invalides".to_string()))?;
+    if name == "bridget_tool_schema" {
+        return execute_tool_schema(arguments);
+    }
     let socket = crate::daemon::DaemonConfig::default().socket_path;
     let mut outcome = execute_tool_at_with_identity(identity, name, arguments, &socket);
     if is_readonly_hot_reload_relink_tool(name, arguments) {
@@ -1161,6 +1166,9 @@ fn execute_tool_at_with_identity_once(
     // Aucun nom inconnu ne déclenche d'inscription ni de requête auxiliaire.
     let scope = crate::mcp_scopes::scope_of(name, arguments)
         .ok_or_else(|| ToolError::InvalidParams("outil inconnu".into()))?;
+    if name == "bridget_tool_schema" {
+        return execute_tool_schema(arguments);
+    }
     // Contrat156 : une preuve enfant est refusée avant toute connexion.
     // execute_queue conserve aussi sa garde pour les appels CLI/directs.
     if matches!(name, "bridget_queue" | "bridget_ask_user") && identity.delegated_origin.is_some() {
@@ -1343,7 +1351,34 @@ fn execute_tool_at_with_identity_once(
             use bridget_transport::protocol::{
                 WAKE_CONTRACT_VERSION, WakeAction, WakeCadence, WakeRequest, WakeTarget,
             };
-            let action: WakeAction = serde_json::from_value(Value::Object(arguments.clone()))
+            let mut normalized_args = arguments.clone();
+            if normalized_args.get("action").and_then(Value::as_str) == Some("schedule")
+                && let Some(watch_obj) = normalized_args
+                    .get_mut("watch")
+                    .and_then(Value::as_object_mut)
+                && !watch_obj.contains_key("auto_cancel_when_idle")
+            {
+                let has_explicit_ids = watch_obj
+                    .get("task_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+                    || watch_obj
+                        .get("graph_ids")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty());
+                let has_missions = watch_obj
+                    .get("missions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_paths = watch_obj
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
+                if has_explicit_ids && !has_missions && !has_paths {
+                    watch_obj.insert("auto_cancel_when_idle".into(), json!(true));
+                }
+            }
+            let action: WakeAction = serde_json::from_value(Value::Object(normalized_args))
                 .map_err(|error| ToolError::InvalidParams(format!("wake : {error}")))?;
             match &action {
                 WakeAction::Schedule {
@@ -3698,6 +3733,7 @@ const COMPACT_MCP_TOOLS: &[&str] = &[
     "bridget_ledger",
     "bridget_wake",
     "bridget_thread",
+    "bridget_tool_schema",
 ];
 
 // Champs compacts des fils partagés (10 sur 17, budget ACP <= 500 octets et <= 12
@@ -3809,6 +3845,9 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
         }
         "bridget_usage" => {
             "Lire les quotas restants par abonnement (0 jeton LLM consommé).".to_owned()
+        }
+        "bridget_tool_schema" => {
+            "Schéma complet et documentation d'outils Bridget (names ou query, 0 jeton).".to_owned()
         }
         "bridget_capabilities" => {
             "Catalogue natif (compact par défaut ; machine_id, engine).".to_owned()
@@ -4019,9 +4058,209 @@ pub(crate) fn compact_discovery_tools(catalogue: Vec<Value>) -> Vec<Value> {
     out
 }
 
-fn compact_schemas_requested() -> bool {
-    std::env::var("BRIDGET_MCP_COMPACT_SCHEMAS")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscoverySchemaMode {
+    AcpCompact,
+    StandardCompact,
+    Full,
+}
+
+pub(crate) fn requested_schema_mode() -> DiscoverySchemaMode {
+    let raw = std::env::var("BRIDGET_MCP_COMPACT_SCHEMAS").ok();
+    let full_override = std::env::var("BRIDGET_MCP_FULL_SCHEMAS")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    match raw.as_deref() {
+        // Priorité absolue à Antigravity ACP (falaise <= 500 octets/outil).
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("acp") => {
+            DiscoverySchemaMode::AcpCompact
+        }
+        Some(v)
+            if !full_override
+                && (v == "2"
+                    || v.eq_ignore_ascii_case("standard")
+                    || v.eq_ignore_ascii_case("all")) =>
+        {
+            DiscoverySchemaMode::StandardCompact
+        }
+        _ => DiscoverySchemaMode::Full,
+    }
+}
+
+fn standard_compact_property_schema(schema: &Value) -> Value {
+    let mut base = compact_property_schema(schema);
+    if let (Some(dst), Some(src)) = (base.as_object_mut(), schema.as_object())
+        && let Some(en) = src.get("enum")
+    {
+        dst.insert("enum".into(), en.clone());
+    }
+    base
+}
+
+/// Même ensemble de commandes, champs obligatoires, énumérations et annotations.
+pub(crate) fn standard_compact_discovery_tools(mut catalogue: Vec<Value>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(catalogue.len());
+    for tool in &mut catalogue {
+        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        if let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) {
+            flatten_top_level_schema_for_discovery(schema);
+        }
+        let desc = compact_tool_description(
+            &name,
+            tool.get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let mut props = serde_json::Map::new();
+        if let Some(src_props) = tool
+            .pointer("/inputSchema/properties")
+            .and_then(Value::as_object)
+        {
+            for (field, val) in src_props {
+                let mut compact = standard_compact_property_schema(val);
+                if let Some(hint) = compact_field_hint(&name, field)
+                    && let Some(obj) = compact.as_object_mut()
+                {
+                    obj.insert("description".into(), json!(hint));
+                }
+                props.insert(field.clone(), compact);
+            }
+        }
+        let mut schema = serde_json::Map::new();
+        schema.insert("type".into(), json!("object"));
+        schema.insert("properties".into(), Value::Object(props));
+        if let Some(req) = tool
+            .pointer("/inputSchema/required")
+            .and_then(Value::as_array)
+            && !req.is_empty()
+        {
+            schema.insert("required".into(), Value::Array(req.clone()));
+        }
+        if let Some(add) = tool.pointer("/inputSchema/additionalProperties") {
+            schema.insert("additionalProperties".into(), add.clone());
+        }
+        let mut entry = json!({
+            "name": name,
+            "description": desc,
+            "inputSchema": Value::Object(schema),
+        });
+        if let Some(annotations) = tool.get("annotations") {
+            entry["annotations"] = annotations.clone();
+        }
+        out.push(entry);
+    }
+    out
+}
+
+pub(crate) fn full_discovery_tools() -> Vec<Value> {
+    let mut catalogue = tools();
+    for tool in &mut catalogue {
+        let schema = tool["inputSchema"].as_object_mut().expect("schéma objet");
+        flatten_top_level_schema_for_discovery(schema);
+    }
+    catalogue
+}
+
+fn execute_tool_schema(arguments: &serde_json::Map<String, Value>) -> Result<Value, ToolError> {
+    reject_unknown_arguments(arguments, &["query", "names", "include_schema"])?;
+    let query = match arguments.get("query") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(q)) if q.len() <= 128 => Some(q.trim().to_lowercase()),
+        _ => {
+            return Err(ToolError::InvalidParams(
+                "tool_schema : query doit être une chaîne d'au plus 128 octets".into(),
+            ));
+        }
+    };
+    let names = match arguments.get("names") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if !arr.is_empty() && arr.len() <= 8 => {
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str().filter(|s| !s.is_empty() && s.len() <= 128) else {
+                    return Err(ToolError::InvalidParams(
+                        "tool_schema : chaque élément de names doit être un nom d'outil non vide"
+                            .into(),
+                    ));
+                };
+                list.push(s.to_owned());
+            }
+            Some(list)
+        }
+        Some(_) => {
+            return Err(ToolError::InvalidParams(
+                "tool_schema : names doit contenir entre 1 et 8 noms d'outils".into(),
+            ));
+        }
+    };
+    let explicit_include = match arguments.get("include_schema") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Err(ToolError::InvalidParams(
+                "tool_schema : include_schema doit être un booléen".into(),
+            ));
+        }
+    };
+    let catalogue = full_discovery_tools();
+    let total = catalogue.len();
+    let filtered: Vec<Value> = catalogue
+        .into_iter()
+        .filter(|tool| {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                return false;
+            };
+            if let Some(ref wanted) = names {
+                return wanted.iter().any(|w| w == name);
+            }
+            if let Some(ref q) = query
+                && !q.is_empty()
+            {
+                let desc = tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                return name.to_lowercase().contains(q) || desc.to_lowercase().contains(q);
+            }
+            true
+        })
+        .collect();
+    let include_schema = explicit_include.unwrap_or_else(|| names.is_some() || filtered.len() <= 5);
+    let matches: Vec<Value> = filtered
+        .into_iter()
+        .map(|tool| {
+            let name = tool["name"].as_str().unwrap_or("").to_owned();
+            let raw_desc = tool["description"].as_str().unwrap_or("");
+            let summary = compact_tool_description(&name, raw_desc);
+            let required = tool
+                .pointer("/inputSchema/required")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            if include_schema {
+                json!({
+                    "name": name,
+                    "summary": summary,
+                    "description": raw_desc,
+                    "required": required,
+                    "inputSchema": tool["inputSchema"],
+                    "annotations": tool.get("annotations").cloned().unwrap_or(Value::Null),
+                })
+            } else {
+                json!({
+                    "name": name,
+                    "summary": summary,
+                    "required": required,
+                })
+            }
+        })
+        .collect();
+    Ok(json!({
+        "version": 1,
+        "total_tools": total,
+        "include_schema": include_schema,
+        "matches": matches,
+    }))
 }
 
 // Certains clients et API fournisseurs (notamment OpenAI / Codex) exigent un
@@ -4153,15 +4392,11 @@ fn flatten_top_level_schema_for_discovery(schema: &mut serde_json::Map<String, V
 }
 
 fn discovery_tools() -> Vec<Value> {
-    let mut catalogue = tools();
-    if compact_schemas_requested() {
-        return compact_discovery_tools(catalogue);
+    match requested_schema_mode() {
+        DiscoverySchemaMode::AcpCompact => compact_discovery_tools(tools()),
+        DiscoverySchemaMode::StandardCompact => standard_compact_discovery_tools(tools()),
+        DiscoverySchemaMode::Full => full_discovery_tools(),
     }
-    for tool in &mut catalogue {
-        let schema = tool["inputSchema"].as_object_mut().expect("schéma objet");
-        flatten_top_level_schema_for_discovery(schema);
-    }
-    catalogue
 }
 
 // Exemption lot 9 : fonction de données (liste d'outils), sa longueur n'est pas de la logique.
@@ -4356,7 +4591,7 @@ pub(crate) fn tools() -> Vec<Value> {
                     "stale_after_secs":{"type":"integer","minimum":60,"maximum":86400,"default":600,"description":"Durée maximale (s) sans progression mission ni changement fichier avant réveil pour inactivité."},
                     "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Double détente : réveil de secours périodique si aucun réveil depuis ce délai (s), même si tout progresse."},
                     "wake_on_path_change":{"type":"boolean","default":false,"description":"false (défaut) : un fichier qui bouge prouve le progrès (0 jeton). true : réveille dès qu'un chemin change (marqueur/jalon)."},
-                    "auto_cancel_when_idle":{"type":"boolean","default":false,"description":"Annule automatiquement ce réveil à 0 jeton une fois toutes les missions/graphes clos et acquittés."},
+                    "auto_cancel_when_idle":{"type":"boolean","description":"Annule le rappel quand tous les résultats ont été remis ou acquittés. Activé par défaut pour une liste de missions ou graphes sans chemin ni suivi global."},
                     "auto_recover_technical":{"type":"boolean","default":false,"description":"Tolère les attentes quota automatiques sans fausse alerte d'inactivité et qualifie les pannes techniques avant démarrage."}
                 },"additionalProperties":false},
                 "schedule_id":{"type":"string","minLength":36,"maxLength":36}
@@ -4567,12 +4802,27 @@ pub(crate) fn tools() -> Vec<Value> {
         json!({
             "name": "bridget_usage",
             "description": "Lire les quotas restants par abonnement (0 jeton LLM consommé : sonde gratuite Codex + observations passives Claude ; signale honnêtement les fournisseurs non exposés). Option format='html' pour jauges HTML prêtes à afficher.",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "provider": { "type": "string", "minLength": 1, "maxLength": 40 },
                     "refresh": { "type": "boolean" },
                     "format": { "enum": ["json", "html"] }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "bridget_tool_schema",
+            "description": "Lire à la demande (0 jeton démon, lecture locale pure) l'annuaire complet des outils MCP Bridget ou le schéma canonique détaillé d'un à huit outils par nom exact (names) ou mot-clé (query).",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "names": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+                    "include_schema": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }

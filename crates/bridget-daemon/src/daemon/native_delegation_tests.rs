@@ -33061,3 +33061,213 @@ fn le_nom_de_conseiller_vient_du_registre_jamais_de_l_agent() {
     drop(st);
     cleanup(&config);
 }
+
+fn mission_watch_347(task: &Task, schedule_id: &str) -> crate::wake_schedules::WakeSchedule {
+    use crate::wake_schedules::WakeSchedule;
+    use bridget_transport::protocol::{WakeCadence, WakeTarget, WakeWatchSpec};
+    WakeSchedule {
+        schedule_id: schedule_id.to_owned(),
+        owner: task.owner.clone(),
+        owner_project: None,
+        owner_native: None,
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval { seconds: 60 },
+        label: "surveillance mission".into(),
+        anchor_at: 0,
+        next_at: 1_798_000_200,
+        timezone: "UTC:0".into(),
+        next_calendar_date: None,
+        previous_calendar_date: None,
+        occurrence: None,
+        cancelled_at: None,
+        probe: None,
+        watch: Some(WakeWatchSpec {
+            missions: false,
+            task_ids: vec![task.task_id.clone()],
+            graph_ids: Vec::new(),
+            paths: Vec::new(),
+            host: None,
+            stale_after_secs: None,
+            fallback_after_secs: None,
+            wake_on_path_change: false,
+            auto_cancel_when_idle: true,
+            auto_recover_technical: true,
+        }),
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: None,
+        last_path_digest: None,
+        probe_suppressed_count: 0,
+    }
+}
+
+#[test]
+fn spec347_remise_confirmee_arrete_le_rappel_sans_marquer_le_resultat_lu() {
+    for (state_name, prefix) in [
+        ("result_available", "native-result-"),
+        ("failed", "native-failure-"),
+    ] {
+        let (state, config, mut task, _parent, _child) = native160_mission(false);
+        {
+            let mut st = state.lock().unwrap();
+            task.state = state_name.into();
+            task.result_sent = state_name == "result_available";
+            task.failure_sent = state_name == "failed";
+            st.delegation_store.save(&task).unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            let schedule = mission_watch_347(&task, &id);
+            st.store.create_wake_schedule(&schedule).unwrap();
+            let mut kept = Vec::new();
+            for index in 0..3 {
+                let mut other = schedule.clone();
+                other.schedule_id = uuid::Uuid::new_v4().to_string();
+                let watch = other.watch.as_mut().unwrap();
+                match index {
+                    0 => watch.auto_cancel_when_idle = false,
+                    1 => watch.paths.push("/tmp/suivi".into()),
+                    _ => watch.task_ids.push(uuid::Uuid::new_v4().to_string()),
+                }
+                st.store.create_wake_schedule(&other).unwrap();
+                kept.push(other.schedule_id);
+            }
+            let delivery = remise_native_150(&mut st, &task, prefix, false);
+            auto_cancel_satisfied_mission_wakes(&mut st, &task.owner, unix_timestamp());
+            assert!(
+                st.store
+                    .wake_schedule(&id)
+                    .unwrap()
+                    .unwrap()
+                    .cancelled_at
+                    .is_none()
+            );
+            assert!(handle_delivery_ack("conn-1", delivery.clone(), 2, &mut st).is_some());
+            assert!(
+                st.store
+                    .wake_schedule(&id)
+                    .unwrap()
+                    .unwrap()
+                    .cancelled_at
+                    .is_none()
+            );
+            assert!(handle_delivery_ack("conn-1", delivery, 1, &mut st).is_none());
+            assert!(
+                st.store
+                    .wake_schedule(&id)
+                    .unwrap()
+                    .unwrap()
+                    .cancelled_at
+                    .is_some()
+            );
+            assert!(
+                st.delegation_store
+                    .get(&task.task_id)
+                    .unwrap()
+                    .unwrap()
+                    .acknowledged_at
+                    .is_none()
+            );
+            for other in kept {
+                assert!(
+                    st.store
+                        .wake_schedule(&other)
+                        .unwrap()
+                        .unwrap()
+                        .cancelled_at
+                        .is_none()
+                );
+            }
+        }
+        drop(state);
+        cleanup(&config);
+    }
+}
+
+#[test]
+fn spec347_ack_annule_immediatement_wake_schedule_de_mission() {
+    let (state, config, mut task, _parent, _child) = native160_mission(false);
+    let schedule_id = uuid::Uuid::new_v4().to_string();
+    let kept_schedule_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut st = state.lock().unwrap();
+        task.state = "result_available".into();
+        st.delegation_store.save(&task).unwrap();
+        st.delegation_store
+            .acknowledge_tasks(std::slice::from_ref(&task.task_id), 1_798_000_100)
+            .unwrap();
+
+        let base_schedule = mission_watch_347(&task, &schedule_id);
+        st.store.create_wake_schedule(&base_schedule).unwrap();
+
+        let mut permanent = base_schedule.clone();
+        permanent.schedule_id = kept_schedule_id.clone();
+        permanent.watch.as_mut().unwrap().missions = true;
+        st.store.create_wake_schedule(&permanent).unwrap();
+
+        let withdrawn = auto_cancel_satisfied_mission_wakes(&mut st, &task.owner, 1_798_000_105);
+        assert!(withdrawn.is_empty());
+
+        let cancelled = st.store.wake_schedule(&schedule_id).unwrap().unwrap();
+        assert_eq!(
+            cancelled.cancelled_at,
+            Some(1_798_000_105),
+            "le réveil lié à la tâche acquittée doit être annulé immédiatement"
+        );
+        let kept = st.store.wake_schedule(&kept_schedule_id).unwrap().unwrap();
+        assert!(
+            kept.cancelled_at.is_none(),
+            "une surveillance globale missions=true n'est pas fermée prématurément"
+        );
+    }
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
+fn spec347_pool_sans_mesure_recente_refuse_la_cible_et_conserve_la_cause() {
+    let (state, _config, _rx, _reader, request, _root) = routing168_fixture(8);
+    let mut plan = routing168_plan(&state, &request);
+    let machine = plan.candidates[0].machine_id.clone();
+    plan.policy.concurrency_pools.insert(
+        "essais".to_owned(),
+        serde_json::from_value(json!({
+            "max_concurrent": 3,
+            "min_available_memory_percent": 20,
+            "machines": [&machine]
+        }))
+        .unwrap(),
+    );
+    let detail = explain_machine_or_pool_hard_block(
+        &plan.policy,
+        &BTreeMap::new(),
+        &machine,
+        request.workload,
+        None,
+        true,
+    )
+    .expect("une limite de mémoire explicite exige une mesure fraîche");
+    assert!(!detail.evidence_available);
+    let plan = routing168_plan(&state, &request);
+    let mut st = state.lock().unwrap();
+    let receipt = routing_auto_receipt(OWNER.into(), &request, vec![1], &plan, 1, 100).unwrap();
+    assert!(
+        st.delegation_store
+            .reserve_auto_admission_receipt(&receipt, 100)
+            .unwrap()
+    );
+    let error = close_auto_admission_error(&st, &receipt, detail.encode()).unwrap();
+    let view = failure(&error);
+    assert_eq!(view["detail"]["capacity"]["pool"], "essais");
+    assert!(view["message"].as_str().unwrap().contains("mesure récente"));
+    let stored = st
+        .delegation_store
+        .auto_admission_receipt(OWNER, &request.request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(auto_receipt_view(&mut st, &stored).unwrap_err(), error);
+    assert_eq!(
+        close_auto_admission_error(&st, &receipt, "resource_saturated".into()).unwrap(),
+        error
+    );
+}

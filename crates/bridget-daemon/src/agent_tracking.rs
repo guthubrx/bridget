@@ -206,7 +206,8 @@ pub(crate) fn set(
         sync_queue::enqueue(&tx, &agent.agent.agent_id, request)
             .map_err(|_| "storage_unavailable")?;
     }
-    let result = json!({"status":"ok","agent_id":agent.agent.agent_id,"request_id":request,"tracking":view(&tx,&agent.agent.agent_id).map_err(|_|"storage_unavailable")?});
+    let already_dormant = previous.as_ref().is_some_and(|v| v.dormant);
+    let result = json!({"status":"ok","agent_id":agent.agent.agent_id,"request_id":request,"already_dormant":already_dormant,"tracking":view(&tx,&agent.agent.agent_id).map_err(|_|"storage_unavailable")?});
     tx.execute("INSERT INTO agent_tracking_receipts(actor,request_id,canonical,result) VALUES(?1,?2,?3,?4)",params![actor,request,canonical,result.to_string()]).map_err(|_|"storage_unavailable")?;
     tx.commit().map_err(|_| "storage_unavailable")?;
     Ok(result)

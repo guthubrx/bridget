@@ -4970,15 +4970,20 @@ fn spawn_managed_session_transport(
                         && let Some(env_list) = server
                             .get_mut("env")
                             .and_then(serde_json::Value::as_array_mut)
-                        && !env_list.iter().any(|entry| {
+                    {
+                        if let Some(existing) = env_list.iter_mut().find(|entry| {
                             entry.get("name").and_then(serde_json::Value::as_str)
                                 == Some("BRIDGET_MCP_COMPACT_SCHEMAS")
-                        })
-                    {
-                        env_list.push(serde_json::json!({
-                            "name": "BRIDGET_MCP_COMPACT_SCHEMAS",
-                            "value": "1"
-                        }));
+                        }) {
+                            if existing["value"] == "standard" {
+                                existing["value"] = serde_json::json!("1");
+                            }
+                        } else {
+                            env_list.push(serde_json::json!({
+                                "name": "BRIDGET_MCP_COMPACT_SCHEMAS",
+                                "value": "1"
+                            }));
+                        }
                     }
                 }
                 let mut idx = 0;
@@ -5092,29 +5097,45 @@ fn spawn_managed_session_transport(
                 agent_name,
                 neutral: neutral.cloned(),
             };
+            let agent_for_dormant = options.agent_name.clone();
             let environment = string_environment(mcp_environment);
-            if let Some(id) = resume_id {
-                return Ok(Box::new(ClaudeStreamJsonTransport::spawn_resuming(
+            let transport = if let Some(id) = resume_id {
+                ClaudeStreamJsonTransport::spawn_resuming(
                     options,
                     &environment,
                     inherit_stderr,
                     id,
-                )?));
-            }
-            if inherit_stderr {
-                Ok(Box::new(
-                    ClaudeStreamJsonTransport::spawn_inheriting_stderr_with_environment(
-                        options,
-                        &environment,
-                    )?,
-                ))
-            } else {
-                Ok(Box::new(ClaudeStreamJsonTransport::spawn_with_environment(
+                )?
+            } else if inherit_stderr {
+                ClaudeStreamJsonTransport::spawn_inheriting_stderr_with_environment(
                     options,
                     &environment,
-                    false,
-                )?))
+                )?
+            } else {
+                ClaudeStreamJsonTransport::spawn_with_environment(options, &environment, false)?
+            };
+            if let Some(agent_id) = agent_for_dormant {
+                let db_path = socket
+                    .parent()
+                    .map(|dir| dir.join("bridget.db"))
+                    .unwrap_or_else(|| crate::daemon::DaemonConfig::default().db_path);
+                transport.set_dormant_probe(Arc::new(move || {
+                    rusqlite::Connection::open_with_flags(
+                        &db_path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .ok()
+                    .and_then(|conn| {
+                        conn.busy_timeout(std::time::Duration::from_millis(100))
+                            .ok()?;
+                        crate::agent_tracking::dormant(&conn, &agent_id).ok()
+                    })
+                    // Si le poste ne peut pas vérifier l'état, différer le coût.
+                    .unwrap_or(true)
+                }));
             }
+            Ok(Box::new(transport))
         }
         "codex_app_server" => {
             let dynamic_tool_handler = agent_name.clone().map(|identity| {
@@ -7601,8 +7622,9 @@ fn ensure_claude_permission_bypass(args: &mut Vec<String>) {
     }
 }
 
-const BRIDGET_SAFE_MCP_TOOLS: [&str; 30] = [
+const BRIDGET_SAFE_MCP_TOOLS: [&str; 31] = [
     "bridget_who",
+    "bridget_tool_schema",
     "bridget_specialists",
     "bridget_send",
     "bridget_ledger",
@@ -7709,10 +7731,20 @@ fn interactive_mcp_server_entry() -> Result<serde_json::Value, Box<dyn std::erro
 fn mcp_server_environment() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let home = std::env::var("HOME").map_err(|_| "HOME absent pour le serveur MCP Bridget")?;
     let namespace = crate::environment::Namespace::from_environment()?;
+    let compact_mode = if std::env::var("BRIDGET_MCP_FULL_SCHEMAS")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || std::env::var("BRIDGET_MCP_COMPACT_SCHEMAS")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    {
+        "0"
+    } else {
+        "standard"
+    };
     Ok(serde_json::json!({
         "HOME": home,
         "BRIDGET_HOME": namespace.root,
-        "BRIDGET_SOCKET": namespace.socket
+        "BRIDGET_SOCKET": namespace.socket,
+        "BRIDGET_MCP_COMPACT_SCHEMAS": compact_mode
     }))
 }
 

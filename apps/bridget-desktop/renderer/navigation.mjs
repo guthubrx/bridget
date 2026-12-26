@@ -29,7 +29,9 @@ function draw(host,html){
 let navViewPref=null // 'labels' | 'projects' | null (auto)
 let onlyPinned=false
 let quickOpen=true
+let snoozedOpen=false,snoozeTimer
 let ungroupedOpen=null // null = auto (replié dès qu'au moins un agent est classé)
+let undoArchiveState=null // { threadId, title, timer }
 const selectedIds=new Set()
 const selectedFrom=new Map()
 let selectionAnchor=null
@@ -142,7 +144,10 @@ function person(a,short=false,opts={}){
   const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':active?status(active):a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',14)+'</i>':''
   const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
   const role=advisorScope(a)
-  const flags=multiDot+(role?'<span class="advisor" role="img" aria-label="'+esc(advisorTips[role])+'" data-tip="'+esc(advisorTips[role])+'">'+icon('ShieldCheck',13)+'</span>':'')+(a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
+  const snoozed=isSnoozed(a)
+  const flags=multiDot+(role?'<span class="advisor" role="img" aria-label="'+esc(advisorTips[role])+'" data-tip="'+esc(advisorTips[role])+'">'+icon('ShieldCheck',13)+'</span>':'')+
+    (snoozed?'<span class="snoozeFlag" role="img" aria-label="En veille jusqu’à '+esc(formatSnoozeUntil(a.snoozedUntil))+'" data-tip="En veille jusqu’à '+esc(formatSnoozeUntil(a.snoozedUntil))+'. Aucune notification sauf question bloquante ou échec.">'+icon('Clock3',12)+'</span>':'')+
+    (a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
     (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
   const dndAttrs=!s.offline&&useBadge?' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
   const rowCls='aRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
@@ -166,13 +171,38 @@ function person(a,short=false,opts={}){
 }
 // Une branche suit son agent d'origine. Sans lui, ou avec le seul filtre des
 // épinglés, elle reprend sa place ordinaire et ne disparaît jamais.
-const nested=a=>!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project&&!shelved(agent(a.parent))
+const nested=a=>!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project&&!shelved(agent(a.parent))&&!isSnoozed(agent(a.parent))
 // Une conversation ouverte ici quitte la colonne une fois archivée. Elle reste
 // dans Conversations, avec le filtre Archives, et revient si on la rouvre.
-const shelved=a=>!!a.relation&&!a.latest
-const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b))
-const topAgents=()=>s.agents.filter(a=>!nested(a))
-function matchesPin(a){return !shelved(a)&&(!onlyPinned||a.favorite)}
+const isSnoozed=a=>Boolean(a?.latest&&Number(a?.snoozedUntil)>Date.now())
+const shelved=a=>!a.latest&&(Boolean(a.relation)||Boolean(a.hasArchived))
+const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b)&&!isSnoozed(b))
+const topAgents=()=>s.agents.filter(a=>!nested(a)&&!isSnoozed(a))
+function matchesPin(a){return !shelved(a)&&!isSnoozed(a)&&(!onlyPinned||a.favorite)}
+function formatSnoozeUntil(ts){
+  const d=new Date(Number(ts))
+  const sameDay=new Date().toDateString()===d.toDateString()
+  return d.toLocaleString('fr-FR',sameDay?{hour:'2-digit',minute:'2-digit'}:{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
+}
+function computeSnoozePreset(preset,nowMs=Date.now()){
+  const d=new Date(nowMs)
+  if(preset==='2h')return nowMs+2*3600*1000
+  if(preset==='tonight'){
+    const t=new Date(d);t.setHours(19,0,0,0)
+    if(t.getTime()<=nowMs)return 0
+    return t.getTime()
+  }
+  if(preset==='tomorrow'){
+    const t=new Date(d);t.setDate(t.getDate()+1);t.setHours(8,0,0,0)
+    return t.getTime()
+  }
+  if(preset==='monday'){
+    const t=new Date(d);const day=t.getDay();const add=((8-day)%7)||7
+    t.setDate(t.getDate()+add);t.setHours(8,0,0,0)
+    return t.getTime()
+  }
+  return 0
+}
 function labelBranch(lbl,depth=0){
   const items=containerItems({labels:s.labels,agents:topAgents(),agentLabels:s.agentLabels},lbl.id)
   const subIds=descendantsOf(s.labels,lbl.id)
@@ -232,10 +262,10 @@ function businessProjectBranch(bp){
     contextButton('bp',bp.id,bp.name)+(total>0?'<span class="folderCount">'+total+'</span>':'')+'</div>'+
     (open?'<div class="treeBranch">'+inner+'</div>':'')+'</div>'
 }
-function hit(f){
+function hit(f,quiet=false){
   return '<button class="hit '+(s.f?.id===f.id?'on':'')+'" data-act="open" data-id="'+f.id+'"'+rightMenu('thread',f.id)+' data-tip="Ouvrir cette conversation. Clic droit pour la classer.">'+
     icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
-    esc([f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
+    esc(quiet?f.name:[f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
 }
 let searchTask,shownQuery='',shownOffset=0
 const firstHit=()=>$('.person[data-act=visitPeer],.person[data-act=agent],.hit[data-act=open]',nav())
@@ -267,7 +297,7 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
       const page=selectedStation&&stationNow?.id!==selectedStation?{rows:[],previous:null,next:null}:await api.list({query,archived:null,offset})
       if(selectedProject||listening||onlyPinned)page.rows=page.rows.filter(f=>agent(f.agent)&&allowed(s,stationNow,agent(f.agent)))
       if(!current())return
-      const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(hit).join(''):
+      const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(f=>hit(f)).join(''):
         offset?note('Les résultats ont changé. Revenez à la page précédente.'):people?'':note('Aucun agent ou message trouvé.')
       const top=panel.scrollTop
       draw(panel,people+content+pages('searchPage',page)+button('clear','X','Effacer','Revenir aux projets sans changer de fil.','navTool fill'))
@@ -297,6 +327,22 @@ function visibleAgentOrder(){
   return order
 }
 export function navigation(){
+  if(s.panel?.type==='profile'){
+    const a=agent(s.panel.id),title=$('.profile .profileProject')
+    if(a&&title){
+      const context=profileContext(a)
+      if(title.textContent!==context)title.textContent=context
+    }
+  }
+  clearTimeout(snoozeTimer)
+  const now=Date.now()
+  const snoozed=(s.snoozed??s.agents.filter(isSnoozed).map(a=>({
+    id:a.latest,agent:a.id,title:a.name,project:a.project,snoozedUntil:a.snoozedUntil
+  }))).filter(f=>f.snoozedUntil>now)
+  if(snoozed.length){
+    const due=snoozed.reduce((n,f)=>Math.min(n,f.snoozedUntil),Infinity)
+    snoozeTimer=setTimeout(()=>go('refresh').catch(fail),Math.min(2147483647,due-now+10))
+  }
   filters()
   const q=$('#find').value.trim()
   if(q)paintSearch(q)
@@ -320,6 +366,21 @@ export function navigation(){
     const quickHtml=quickAgents.length?'<div class="quickSection"><div class="gRow quickHead"><button class="fold" aria-expanded="'+quickOpen+'" data-act="foldQuick">'+
       '<i class="arrow"></i><span class="nm">Accès rapides</span></button><span class="folderCount">'+quickAgents.length+'</span></div>'+
       (quickOpen?quickAgents.map(a=>person(a,true,{inQuick:true,useBadge:hasLabels()})).join(''):'')+'</div>':''
+    const snoozedThreads=snoozed.filter(f=>agent(f.agent)&&allowed(s,stationNow,{...agent(f.agent),latest:f.id}))
+    const snoozedHtml=snoozedThreads.length?'<div class="snoozeSection"><div class="gRow snoozeHead"><button class="fold" aria-expanded="'+snoozedOpen+'" data-act="foldSnoozed" data-tip="Fils mis en veille temporaire. Les retours non bloquants restent silencieux.">'+
+      '<i class="arrow"></i>'+icon('Clock3',14)+'<span class="nm">En veille</span></button><span class="folderCount">'+snoozedThreads.length+'</span></div>'+
+      (snoozedOpen?'<div class="treeBranch">'+snoozedThreads.map(f=>'<div class="snoozeRow">'+hit({...f,name:agent(f.agent).name},true)+
+        '<div class="snoozeMeta"><span>Jusqu’à '+esc(formatSnoozeUntil(f.snoozedUntil))+'</span>'+
+        (s.offline?'':button('wakeSnooze','BellRing','Réactiver','Sortir ce fil de veille immédiatement.','small textlink',f.id))+'</div></div>').join('')+'</div>':'')+'</div>':''
+    const undoLabel=undoArchiveState?(
+      undoArchiveState.serverFreeze?.synced&&undoArchiveState.serverFreeze?.dormant&&!undoArchiveState.serverFreeze?.externalFreeze?'Archivé et gelé':
+      undoArchiveState.serverFreeze?.externalFreeze?'Archivé (déjà gelé)':
+      undoArchiveState.serverFreeze?.reason==='job_in_flight'?'Archivé (gel fin de mission)':
+      undoArchiveState.serverFreeze?.reason==='shared_active_thread'?'Archivé (agent partagé actif)':
+      'Archivé'
+    ):''
+    const undoHtml=undoArchiveState?'<div class="undoArchiveBar" role="status"><span><strong>'+esc(undoLabel)+'</strong><span>'+esc(undoArchiveState.title)+'</span></span>'+
+      button('undoArchive','Undo2','Annuler','Rouvrir ce fil.', 'small outlined',undoArchiveState.threadId)+'</div>':''
 
     const bodyParts=[]
     if(mode==='labels'&&hasLabels()){
@@ -374,10 +435,12 @@ export function navigation(){
       }
       const parts=[
         ['nav-start',startHtml],
+        ['nav-undo',undoHtml],
         ['nav-toggles',toggles],
         ['nav-controls',controlsHtml],
         ['nav-multi',multiHtml],
         ['nav-quick',quickHtml],
+        ['nav-snoozed',snoozedHtml],
         ...bodyParts
       ]
       const sig=parts.map(([k,v])=>k+'='+v).join('\n')
@@ -539,6 +602,9 @@ async function context(value,el,event){
     (api.archiveList&&a.kind==='contact'?item('agentArchive','History','Retrouver son historique','Chercher l’identité exacte de ce contact dans les archives locales.',id):'')+
     item('history','History','Ses conversations','Retrouver les autres fils de cet agent. Les archives restent consultables.',id)+
     item('new','MessageSquarePlus','Nouveau fil','Conversation vide avec cet agent. Aucun agent supplémentaire ne sera lancé.',id)+
+    (a.latest&&!s.offline?'<hr>'+(isSnoozed(a)?item('wakeSnooze','BellRing','Sortir de veille','Remettre ce fil dans ses dossiers actifs.',a.latest):
+      item('snoozeMenu','Clock3','Mettre en veille…','Couper les notifications intermédiaires et la voix auto sauf blocage ou échec.',a.latest))+
+      item('archiveAndFreeze','Archive','Archiver et geler','Geler l’agent après la fin de ses travaux si tous ses fils sont archivés.',a.latest):'')+
     '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans son dossier','Garder cet agent en tête de son dossier.',id)+
     item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
     (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))+advisorItems(a)
@@ -562,8 +628,10 @@ async function context(value,el,event){
     if(moving(agent(f.agent)))html=head(f.title)+item('history','History','Ses conversations','Consulter les autres fils de cet agent.',f.agent)
     else html=head(f.title)+item('resultLibrary','Library','Résultats','Retrouver les résultats du fil et les épingles de cet appareil.',id)+item('rename','Pencil','Renommer','Choisir le titre. Le renommage automatique ne le remplacera plus.',id)+
       item('pinThread','Star',f.favorite?'Retirer des favoris':'Ajouter aux favoris','Classer ce fil dans les conversations favorites.',id)+
+      (!f.archived&&!s.offline?(Number(f.snoozedUntil)>Date.now()?item('wakeSnooze','BellRing','Sortir de veille','Remettre ce fil dans ses dossiers actifs.',id):
+        item('snoozeMenu','Clock3','Mettre en veille…','Couper les notifications non bloquantes jusqu’à l’échéance choisie.',id)):'')+
       item('passOn','ArrowRightLeft','Transmettre à un autre agent…','Un autre agent répondra à la suite de cette conversation.',id)+
-      item('archive',f.archived?'ArchiveRestore':'Archive',f.archived?'Rouvrir le fil':'Archiver le fil','Conserver les messages, les pièces et les reçus de cette conversation.',id)+
+      item('archive',f.archived?'ArchiveRestore':'Archive',f.archived?'Rouvrir et réactiver':'Archiver et geler',f.archived?'Réactiver l’agent si le Bureau l’a gelé.':'Geler l’agent si aucun autre fil ni travail ne reste actif.',id)+
       '<hr>'+item('history','History','Autres conversations','Afficher les conversations de cet agent, archives comprises.',f.agent)+
       item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
   }
@@ -818,21 +886,25 @@ async function addAgent(id){
   form.elements.name.focus()
   await change()
 }
+function profileContext(a){
+  const p=project(a.project),bp=businessProject(a.business_project)
+  if(!p)return bp?.name??''
+  return bp&&bp.name!==p.name?'Projet '+bp.name+' · Répertoire '+p.name:p.name
+}
 export async function profile(host,id){
   const a=agent(id)
   if(!a)throw Error('Ce profil ne figure plus dans le projet.')
   const p=project(a.project)
-  const bp=businessProject(a.business_project)
-  const context=bp&&bp.name!==p.name?'Projet '+bp.name+' · Répertoire '+p.name:p.name
+  const context='<span class="profileProject">'+esc(profileContext(a))+'</span> · '+esc(labels[a.kind])
   const transfer=canTransfer()?button('transfer','ArrowRightLeft',transferText(a),'Consulter la passation et les dossiers autorisés.','outlined',a.id):''
   if(moving(a)){
-    host.innerHTML='<div class="stack profile"><h2>'+esc(a.name)+'</h2>'+note(context+' · '+labels[a.kind])+
+    host.innerHTML='<div class="stack profile"><h2>'+esc(a.name)+'</h2><p class="note">'+context+'</p>'+
       (a.mandate?'<h3>Rôle et consignes</h3><div class="copyable">'+esc(a.mandate)+'</div>':'')+
       (a.groupId?note(path(group(a.groupId))):'')+note('Cette copie est en lecture seule.')+transfer+'</div>'
     return
   }
   let opts={...a.options}
-  host.innerHTML='<form class="stack profile"><div class="line">'+avatar(a)+'<div class="grow"><h2>'+esc(a.name)+'</h2><small>'+esc(context)+' · '+esc(labels[a.kind])+'</small></div></div>'+
+  host.innerHTML='<form class="stack profile"><div class="line">'+avatar(a)+'<div class="grow"><h2>'+esc(a.name)+'</h2><small>'+context+'</small></div></div>'+
     basicFields(p,a)+(a.kind==='auto'?lifetime(a):note(describe(a.kind)))+
     (a.kind==='contact'?'':'<div id="agentDefaults" class="stack"></div>')+
     '<div class="line end formEnd">'+button('profileReset','','Annuler','Reprendre les valeurs enregistrées.','outlined',a.id)+submit('Enregistrer la fiche')+'</div></form>'+transfer
@@ -879,12 +951,71 @@ function history(id){
   field.focus()
   return show()
 }
+function setUndoArchive(threadId,title,serverFreeze=null){
+  clearTimeout(undoArchiveState?.timer)
+  const timer=setTimeout(()=>{
+    if(undoArchiveState?.threadId===threadId){
+      undoArchiveState=null
+      navigation()
+    }
+  },5000)
+  undoArchiveState={threadId,title,serverFreeze,timer}
+  navigation()
+}
+function openSnoozeDialog(threadId){
+  const d=dialog('Mettre ce fil en veille',
+    '<div class="stack">'+note('La lecture vocale et les notifications sont suspendues. Une question, une demande d’autorisation ou un échec vous préviendra immédiatement.')+
+    '<div class="historyHits">'+
+      [['2h','Pendant 2 heures'],['tonight','Ce soir (19 h)'],['tomorrow','Demain matin (8 h)'],['monday','Lundi matin (8 h)']].map(([k,lbl])=>{
+        const ts=computeSnoozePreset(k)
+        if(!ts)return ''
+        return '<button type="button" class="hit" data-snooze-preset="'+k+'">'+icon('Clock3')+'<span class="grow"><strong>'+esc(lbl)+'</strong><small>Jusqu’à '+esc(formatSnoozeUntil(ts))+'</small></span></button>'
+      }).join('')+
+    '</div>'+
+    '<form class="stack snoozeCustomForm"><label class="stack"><span>Ou choisir une date et une heure</span><input type="datetime-local" name="until" class="textBox" required></label>'+
+    '<div class="line end"><button type="submit" class="bt outlined">Choisir cette date</button></div></form></div>')
+  for(const btn of all('[data-snooze-preset]',d))btn.onclick=async()=>{
+    try{
+      const ts=computeSnoozePreset(btn.dataset.snoozePreset)
+      if(!ts)throw Error('Choisissez une date future.')
+      closeDialog()
+      await edit(threadId,{snoozedUntil:ts})
+      toast('Fil mis en veille jusqu’à '+formatSnoozeUntil(ts)+'.')
+    }catch(e){fail(e)}
+  }
+  const customForm=$('.snoozeCustomForm',d)
+  if(customForm)customForm.onsubmit=async e=>{
+    e.preventDefault()
+    try{
+      const ts=new Date(customForm.elements.until.value).getTime()
+      if(!Number.isFinite(ts)||ts<=Date.now())throw Error('Choisissez une date future.')
+      closeDialog()
+      await edit(threadId,{snoozedUntil:Math.trunc(ts)})
+      toast('Fil mis en veille jusqu’à '+formatSnoozeUntil(ts)+'.')
+    }catch(err){fail(err)}
+  }
+}
 async function edit(id,patch){
   await go('save')
   closeDialog()
+  const before=id===s.f?.id?s.f:await api.thread({id}).catch(()=>null)
   const f=await api.editThread({id,patch})
+  if(f?.serverFreeze?.notice)toast(f.serverFreeze.notice)
+  if(patch.archived===true){
+    setUndoArchive(id,before?.title||f.title||'Fil',f.serverFreeze||null)
+  }else if(patch.archived===false&&undoArchiveState?.threadId===id){
+    clearTimeout(undoArchiveState.timer)
+    undoArchiveState=null
+  }
   await go('refresh')
+  if(patch.archived===true&&s.f?.id===id){
+    const next=(await api.list({project:f.project,archived:false})).rows[0]
+    if(next)await go('open',next.id)
+    else await go('home',f.project)
+    return f
+  }
   if(id===s.f?.id||f.archived===false&&'archived' in patch)await go('open',id)
+  return f
 }
 // Dans un navigateur, choisir le dossier dans une liste présentée par le poste.
 function pickFolder(){
@@ -936,8 +1067,9 @@ async function openAgent(id,force){
     await go('refresh')
     const previous=force?null:agent(a.id).latest
     if(!previous&&moving(a))return history(a.id)
-    const threadId=previous||(await api.newThread({agent:a.id})).id
-    await go('open',threadId)
+    const created=previous?null:await api.newThread({agent:a.id})
+    await go('open',previous||created.id)
+    if(created?.serverFreeze?.notice)toast(created.serverFreeze.notice)
   }finally{creating=false}
 }
 
@@ -1037,6 +1169,21 @@ export function startNavigation(){
     navView:mode=>{navViewPref=mode;selectedIds.clear();navigation()},
     togglePinFilter:()=>{onlyPinned=!onlyPinned;navigation()},
     foldQuick:()=>{quickOpen=!quickOpen;navigation()},
+    foldSnoozed:()=>{snoozedOpen=!snoozedOpen;navigation()},
+    snoozeMenu:id=>openSnoozeDialog(id),
+    async wakeSnooze(id){
+      await edit(id,{snoozedUntil:0})
+      toast('Fil sorti de veille.')
+    },
+    async archiveAndFreeze(id){
+      await edit(id,{archived:true})
+    },
+    async undoArchive(id){
+      clearTimeout(undoArchiveState?.timer)
+      undoArchiveState=null
+      const f=await edit(id,{archived:false})
+      if(!f?.serverFreeze?.notice)toast(f?.serverFreeze?.synced&&f?.serverFreeze?.dormant===false?'Fil rouvert et agent réactivé.':'Fil rouvert.')
+    },
     foldUngrouped:()=>{
       const labelled=new Set((s.agentLabels||[]).map(x=>x.agent))
       const cur=ungroupedOpen===null?(labelled.size===0):ungroupedOpen

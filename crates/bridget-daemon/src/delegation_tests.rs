@@ -3477,3 +3477,22 @@ fn newer_task_format_never_blocks_the_other_missions() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn spec347_capacite_compte_annulation_et_nettoyage_sous_garde() {
+    let store = DelegationStore::open(Path::new(":memory:")).unwrap();
+    for (index, state) in ["working", "cancelling", "result_available", "failed"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut task = legacy_task151();
+        task.state = state.into();
+        task.guarded = index == 2;
+        task.cleanup_done = index == 3;
+        overview158_insert(&store, index as u32, task);
+    }
+    let counts = store
+        .active_missions_by_machine_and_workload("local")
+        .unwrap();
+    assert_eq!(counts.get("local"), Some(&(3, 0)));
+}

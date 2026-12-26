@@ -2735,14 +2735,33 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         proof: &crate::capacity_refusal::CapacityRefusal,
         now: i64,
     ) -> Result<AutoAdmissionReceipt, String> {
-        self.refuse_auto_admission_inner(receipt, "resource_saturated", Some(proof), now)
+        self.refuse_auto_admission_inner(
+            receipt,
+            "resource_saturated",
+            Some(("capacity_refusal189", proof.encoded())),
+            now,
+        )
+    }
+
+    pub(crate) fn refuse_auto_admission_with_pool(
+        &self,
+        receipt: &AutoAdmissionReceipt,
+        proof: &crate::capacity_refusal::PoolSaturationDetail,
+        now: i64,
+    ) -> Result<AutoAdmissionReceipt, String> {
+        self.refuse_auto_admission_inner(
+            receipt,
+            "resource_saturated",
+            Some(("pool_refusal347", proof.encode())),
+            now,
+        )
     }
 
     fn refuse_auto_admission_inner(
         &self,
         receipt: &AutoAdmissionReceipt,
         code: &str,
-        proof: Option<&crate::capacity_refusal::CapacityRefusal>,
+        proof: Option<(&'static str, String)>,
         now: i64,
     ) -> Result<AutoAdmissionReceipt, String> {
         let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
@@ -2764,10 +2783,10 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         {
             return Err("admission_pending".into());
         }
-        if let Some(proof) = proof {
+        if let Some((field, encoded)) = proof.as_ref() {
             let mut metadata: serde_json::Value =
                 serde_json::from_slice(&current.metadata).map_err(|_| "auto_admission_invalid")?;
-            metadata["capacity_refusal189"] = serde_json::json!(proof.encoded());
+            metadata[*field] = serde_json::json!(encoded);
             let updated = serde_json::to_vec(&metadata).map_err(|_| "auto_admission_invalid")?;
             let limit = if current.metadata_version == 2 {
                 MAX_AUTO_ADMISSION_METADATA_V2_BYTES
@@ -3351,6 +3370,46 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
                     recent.clamp(0, 1000) as u16,
                     compiling.clamp(0, 1000) as u16,
                 ),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Décompte total des missions actives par machine : `(total_actives, compilations_actives)`.
+    /// Sert aux plafonds `max_concurrent_missions` et aux pools nommés `concurrency_pools`,
+    /// quelle que soit l'ancienneté du lancement de la mission.
+    pub fn active_missions_by_machine_and_workload(
+        &self,
+        local_machine: &str,
+    ) -> Result<std::collections::BTreeMap<String, (u16, u16)>, String> {
+        let mut statement = self
+            .conn
+            .prepare(&format!(
+                "SELECT COALESCE(json_extract(t.payload,'$.remote_placement.machine_id'), ?1),
+                        COUNT(*),
+                        SUM(CASE WHEN json_extract(CAST(a.canonical AS TEXT),'$.workload') = 'compilation'
+                                 THEN 1 ELSE 0 END)
+                 FROM native_delegations t
+                 LEFT JOIN auto_admission_receipts a ON a.task_id = t.task_id
+                 WHERE ({NATIVE_HOLDS_SLOT_SQL})
+                 GROUP BY 1",
+            ))
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(rusqlite::params![local_machine], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let (machine, total, compiling) = row.map_err(|error| error.to_string())?;
+            out.insert(
+                machine,
+                (total.clamp(0, 1000) as u16, compiling.clamp(0, 1000) as u16),
             );
         }
         Ok(out)

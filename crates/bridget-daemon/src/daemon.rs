@@ -3251,6 +3251,15 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                                 updated_at: t.updated_at,
                                 started_at: t.started_at,
                                 acknowledged: t.acknowledged_at.is_some(),
+                                delivered: explicit
+                                    && watch_spec.auto_cancel_when_idle
+                                    && matches!(
+                                        schedule.target,
+                                        bridget_transport::protocol::WakeTarget::SelfTarget {}
+                                    )
+                                    && !watch_all_missions
+                                    && watch_spec.paths.is_empty()
+                                    && native_delegation::task_notice_delivered(&st, &t),
                                 waiting_input,
                                 quota_hold: t.quota_hold.is_some(),
                                 restart_resumes: t.restart_resumes,
@@ -3322,10 +3331,20 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                                 .filter(|s| matches!(s.state.as_str(), "failed" | "cancelled"))
                                 .count();
                             graphs_out.push(crate::wake_schedules::WatchedGraphSummary {
+                                notice_sent: if watch_spec.auto_cancel_when_idle
+                                    && !watch_all_missions
+                                    && watch_spec.paths.is_empty()
+                                    && matches!(
+                                        schedule.target,
+                                        bridget_transport::protocol::WakeTarget::SelfTarget {}
+                                    ) {
+                                    native_delegation::graph_notice_delivered(&st, &g)
+                                } else {
+                                    g.notice_sent
+                                },
                                 graph_id: g.graph_id,
                                 state: g.state,
                                 updated_at: g.updated_at,
-                                notice_sent: g.notice_sent,
                                 running_steps,
                                 done_steps,
                                 failed_steps,
@@ -11232,11 +11251,26 @@ fn handle_delivery_ack(
             reason: "accusé idempotent émis par une instance inconnue".to_string(),
         });
     };
-    match st
-        .idempotency
-        .acknowledge_send_delivery(&delivery_id, &instance_id, delivery_generation)
-    {
-        Ok(answered_request) => {
+    let now = unix_timestamp();
+    match st.idempotency.acknowledge_delivery_with_notice(
+        &delivery_id,
+        &instance_id,
+        delivery_generation,
+        now,
+    ) {
+        Ok((answered_request, native_notice)) => {
+            if native_notice && let Some((owner, _)) = live_connection_identity(st, conn_id) {
+                for id in native_delegation::auto_cancel_satisfied_mission_wakes(st, &owner, now) {
+                    if let Some((writer, message)) =
+                        queued_withdrawal(st, &owner, &id, "résultat déjà remis")
+                    {
+                        st.pending_post_response_controls
+                            .entry(conn_id.to_owned())
+                            .or_default()
+                            .push(DeferredControl { writer, message });
+                    }
+                }
+            }
             if let Some((owner, _)) = live_connection_identity(st, conn_id)
                 && let Ok(Some(summary)) = st.store.observation_summary_current(&owner)
                 && let Ok(key) = IdempotencyKey::new(

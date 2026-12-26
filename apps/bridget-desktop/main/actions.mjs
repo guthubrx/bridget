@@ -52,9 +52,82 @@ function interventionReceipt(operation,payload,value,j) {
   return {problem:true,uncertain:true,text:'La remise de cette intervention est incertaine. Consultez le journal sans renvoyer.'}
 }
 
-export function recentContext(store,id) {
-  const rows=store.all('SELECT role,body FROM messages WHERE thread=? AND role IN (?,?) ORDER BY time DESC,id DESC LIMIT 8',id,'user','assistant')
-  return rows.reverse().map(m=>(m.role==='user'?'Demande':'Réponse')+'\n'+m.body).join('\n\n').slice(-10000)
+const clampInt=(v,min,max,fallback)=>{
+  const n=Number(v)
+  if(!Number.isFinite(n))return fallback
+  return Math.min(max,Math.max(min,Math.trunc(n)))
+}
+
+function safeUtf16Slice(str,start,len){
+  let s=Math.min(str.length,Math.max(0,start))
+  if(s>0&&s<str.length){
+    const code=str.charCodeAt(s)
+    if(code>=0xDC00&&code<=0xDFFF)s--
+  }
+  let end=Math.min(str.length,s+len)
+  if(end>s&&end<str.length){
+    const prev=str.charCodeAt(end-1)
+    if(prev>=0xD800&&prev<=0xDBFF)end--
+  }
+  return {slice:str.slice(s,end),start:s,end}
+}
+
+// Une limite commune aux messages de la page permet de reprendre exactement
+// au même caractère dans chacun, même si les réponses ont des tailles différentes.
+function formatContextWindow(rows,{maxCharsPerItem,totalBudget,textOffset=0,headAndTail=false}){
+  const blocks=[]
+  const capacity=Math.floor(totalBudget/Math.max(1,rows.length))-14
+  const cap=Math.min(maxCharsPerItem,capacity)
+  const end=textOffset+cap
+  let hasMoreText=false
+  for(const m of rows){
+    const raw=String(m.body||'')
+    if(textOffset&&raw.length<=textOffset)continue
+    let text
+    if(headAndTail&&raw.length>cap){
+      const cut=Math.floor((cap-3)*0.6)
+      const tail=raw.length-(cap-3-cut)
+      text=safeUtf16Slice(raw,0,cut).slice+'\n…\n'+safeUtf16Slice(raw,tail,raw.length-tail+1).slice
+    }else{
+      // Si la frontière coupe une paire UTF-16, le caractère entier passe
+      // sur la page suivante. Le curseur commun garde sa position nominale.
+      const {start}=safeUtf16Slice(raw,textOffset,0)
+      text=safeUtf16Slice(raw,start,end-start).slice
+      if(textOffset)text='…'+text
+      if(end<raw.length){text+='…';hasMoreText=true}
+    }
+    blocks.push((m.role==='user'?'Demande':'Réponse')+'\n'+text)
+  }
+  return {text:blocks.join('\n\n'),includedMessages:blocks.length,hasMoreText,
+    nextTextOffset:hasMoreText?end:0,maxCharsPerItem,totalBudget,textOffset}
+}
+
+export function recentContext(store,id,opts={}) {
+  const limit=clampInt(opts?.limit,1,24,8)
+  const messageOffset=clampInt(opts?.messageOffset,0,Number.MAX_SAFE_INTEGER,0)
+  const beforeId=Number.isSafeInteger(opts?.beforeId)&&opts.beforeId>0?opts.beforeId:null
+  // Figer la sélection au premier affichage. Un message reçu pendant la
+  // relecture ne décale ainsi aucune page, même s'il est daté de la veille.
+  const snapshot=Number.isSafeInteger(opts?.snapshot)&&opts.snapshot>=0?opts.snapshot:
+    store.one('SELECT max(id) AS last FROM messages WHERE thread=?',id)?.last||0
+  const base="FROM messages WHERE thread=? AND role IN ('user','assistant') AND id<=?"
+  const boundary=beforeId?store.one('SELECT time,id FROM messages WHERE thread=? AND id=? AND id<=?',id,beforeId,snapshot):null
+  const condition=beforeId?' AND (time,id)<(?,?)':''
+  const args=beforeId?[id,snapshot,boundary?.time??null,beforeId]:[id,snapshot]
+  const rows=store.all('SELECT id,role,body '+base+condition+' ORDER BY time DESC,id DESC LIMIT ? OFFSET ?',...args,limit+1,messageOffset)
+  const hasMoreMessages=rows.length>limit
+  if(hasMoreMessages)rows.pop()
+  rows.reverse()
+  const win=formatContextWindow(rows,{
+    maxCharsPerItem:clampInt(opts?.maxCharsPerItem,200,6000,1800),
+    totalBudget:clampInt(opts?.totalBudget,500,12000,10000),
+    textOffset:clampInt(opts?.textOffset,0,Number.MAX_SAFE_INTEGER,0)
+  })
+  if(opts?.detailed===true){
+    const totalMessages=store.one('SELECT count(*) AS n '+base,id,snapshot)?.n||0
+    return {...win,totalMessages,messageOffset,snapshot,hasMoreMessages,nextBeforeId:rows[0]?.id||null}
+  }
+  return win.text
 }
 
 // Dernier travail du même agent, avec les mêmes réglages : sa conversation peut se poursuivre.
@@ -91,7 +164,12 @@ export class Actions {
     const job=this.store.progress(key,phase,details)
     this.tracer?.markJobPhase?.(key,job.phase)
     this.emit({type:'job',key,thread:job.thread,phase:job.phase})
-    if(closed.has(job.phase)&&job.kind!=='delegate'&&job.kind!=='message')setImmediate(()=>this.release(job.thread))
+    if(closed.has(job.phase)){
+      if(job.kind!=='delegate'&&job.kind!=='message')setImmediate(()=>this.release(job.thread))
+      if(typeof this.bridge?.applyPendingFreezeForThread==='function'){
+        setImmediate(()=>{this.bridge.applyPendingFreezeForThread(job.thread).catch(()=>{})})
+      }
+    }
     return job
   }
   async queueOffline({key,thread,target,text,businessProject=null}){
@@ -386,6 +464,9 @@ export class Actions {
     if(!row||rows.some(w=>w.state!=='held')||row.note&&!force)return
     const f=store.getThread(thread)
     if(f.archived)return
+    // Une réouverture locale ne prouve pas la réactivation du destinataire.
+    // Conserver la file au repos, y compris si le poste redémarre entre les deux.
+    if(!force&&this.bridge?.trackingPending?.(store.must('agents',f.target)))return
     const last=store.one("SELECT phase,details FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
     if(!force&&last&&last.phase!=='finished'&&!last.details.replaced){
       store.waiting.mark(row.id,'held','Le travail précédent s’est arrêté avant la fin. Choisissez « Envoyer maintenant » pour poursuivre.')
@@ -476,8 +557,14 @@ export class Actions {
     return {sent:true,later}
   }
   sameAgentContext(f,room=60000) {
-    if(f.forkedFrom)return branchContext(this.store,f.id,Math.max(0,Math.min(40000,room-200)))
-    return this.store.contextHistory(f,f.target,60).map(m=>(m.role==='user'?'Demande':'Réponse')+'\n'+m.body).join('\n\n').slice(-Math.max(0,Math.min(40000,room-200)))
+    const safeRoom=Math.max(0,Number(room)||0)
+    if(safeRoom<=260)return ''
+    const budget=Math.min(40000,safeRoom-200)
+    if(f.forkedFrom)return branchContext(this.store,f.id,budget)
+    const rows=this.store.contextHistory(f,f.target,60).slice(-Math.max(1,Math.floor(budget/220)))
+    if(!rows.length)return ''
+    const perItem=rows.length>1?Math.max(600,Math.min(8000,Math.floor(budget/Math.min(rows.length,4)))):budget
+    return formatContextWindow(rows,{maxCharsPerItem:perItem,totalBudget:budget,headAndTail:true}).text
   }
   async restoreBody(threadId,body){
     if(!this.silenio||typeof body!=='string'||!body.trim())return {body,meta:{}}

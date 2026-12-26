@@ -16,6 +16,7 @@ mod workspace_preparation;
 #[path = "native_workspace_repair.rs"]
 pub(super) mod workspace_repair;
 use super::*;
+use crate::capacity_refusal::PoolSaturationDetail;
 #[path = "native_admission_cancel.rs"]
 mod admission_cancel;
 use crate::decision_service::{
@@ -593,6 +594,7 @@ fn routing_admission_plan(
         lightweight_definition_digest,
         decision_notes: Vec::new(),
         machine_pressure: BTreeMap::new(),
+        active_missions: BTreeMap::new(),
         lightweight_connection_id,
         observation_service,
     })
@@ -3455,12 +3457,20 @@ fn observe_routing_candidates_for_project(
         });
     }
     let now = unix_timestamp();
-    plan.machine_pressure = {
+    let (pressure, active_missions) = {
         let st = state.lock().recover_poison();
-        st.delegation_store
+        let pressure = st
+            .delegation_store
             .machine_pressure(now - ROUTING_RECENT_ADMISSION_SECS, &host)
-            .unwrap_or_default()
+            .unwrap_or_else(|error| {
+                warn!("lecture machine_pressure impossible: {error}");
+                BTreeMap::new()
+            });
+        let active_missions = capacity_counts(&st, &plan.policy, None)?;
+        (pressure, active_missions)
     };
+    plan.machine_pressure = pressure;
+    plan.active_missions = active_missions;
     let yield_ctx = build_routing_yield_context(state, request, plan, now);
     score_routing_candidates_with_yield(request, plan, &host, now, yield_ctx.as_ref())?;
     if let Some(ctx) = yield_ctx.as_ref()
@@ -4280,12 +4290,13 @@ fn score_routing_candidates_with_yield(
     {
         let telemetry = routing_telemetry(plan, machine);
         let observation = plan.machines.get(machine);
+        let memory_guard = pool_needs_memory(&plan.policy, machine, request.workload);
         let resource = observation
-            .filter(|_| telemetry.is_some())
+            .filter(|_| telemetry.is_some() || memory_guard)
             .map(|o| &o.resources);
-        let fresh = resource
-            .zip(telemetry)
-            .is_some_and(|(r, policy)| routing_resources_fresh(r, now, policy.max_age_secs));
+        let fresh = resource.is_some_and(|r| {
+            routing_resources_fresh(r, now, telemetry.map_or(30, |p| p.max_age_secs))
+        });
         // Une mesure périmée ou invalide reste inconnue dans la charge et
         // l'histoire publique, pas seulement neutre dans le calcul du score.
         let fresh_resource = resource.filter(|_| fresh);
@@ -4323,7 +4334,15 @@ fn score_routing_candidates_with_yield(
                         .unwrap_or(1)
                         .max(1),
                 );
-        let saturated = compilation_full
+        let hard_blocked = machine_or_pool_hard_blocked(
+            &plan.policy,
+            &plan.active_missions,
+            machine,
+            request.workload,
+            resources.available_memory_percent,
+        );
+        let saturated = hard_blocked
+            || compilation_full
             || (!fresh && recent >= ROUTING_RECENT_ADMISSIONS_SATURATION)
             || (fresh
                 && resource.zip(telemetry).is_some_and(|(r, policy)| {
@@ -4416,35 +4435,46 @@ fn score_routing_candidates_with_yield(
             .and_then(|p| p.fixed_values.machine_id.as_deref())
     });
     if let Some(machine) = imposed_machine
-        && let Some(fact) = machine_facts
-            .get(machine)
-            .filter(|fact| fact.resources.fresh)
-        && routing_telemetry(plan, machine).is_some_and(|policy| {
-            fact.resources
-                .available_memory_percent
-                .is_some_and(|available| available <= policy.memory_available_min_percent)
-        })
+        && let Some(fact) = machine_facts.get(machine)
     {
-        let code = routing_telemetry(plan, machine)
-            .and_then(|policy| {
-                crate::capacity_refusal::CapacityRefusal::new(
-                    fact.resources.observed_at?,
-                    now,
-                    [
-                        fact.resources.cpu_percent,
-                        fact.resources.available_memory_percent,
-                        fact.resources.normalized_load_percent,
-                    ],
-                    [
-                        policy.cpu_saturation_percent,
-                        policy.memory_available_min_percent,
-                        policy.normalized_load_saturation_percent,
-                    ],
-                )
-            })
-            .map(|proof| proof.encoded())
-            .unwrap_or_else(|| "resource_saturated".into());
-        return Err(code);
+        let telemetry_mem_low = fact.resources.fresh
+            && routing_telemetry(plan, machine).is_some_and(|policy| {
+                fact.resources
+                    .available_memory_percent
+                    .is_some_and(|available| available <= policy.memory_available_min_percent)
+            });
+        let hard_block = explain_machine_or_pool_hard_block(
+            &plan.policy,
+            &plan.active_missions,
+            machine,
+            request.workload,
+            fact.resources.available_memory_percent,
+            true,
+        );
+        if telemetry_mem_low || hard_block.is_some() {
+            let code = routing_telemetry(plan, machine)
+                .filter(|_| telemetry_mem_low)
+                .and_then(|policy| {
+                    crate::capacity_refusal::CapacityRefusal::new(
+                        fact.resources.observed_at?,
+                        now,
+                        [
+                            fact.resources.cpu_percent,
+                            fact.resources.available_memory_percent,
+                            fact.resources.normalized_load_percent,
+                        ],
+                        [
+                            policy.cpu_saturation_percent,
+                            policy.memory_available_min_percent,
+                            policy.normalized_load_saturation_percent,
+                        ],
+                    )
+                })
+                .map(|proof| proof.encoded())
+                .or_else(|| hard_block.map(|detail| detail.encode()))
+                .unwrap_or_else(|| "resource_saturated".into());
+            return Err(code);
+        }
     }
     let mut connection_facts = HashMap::new();
     for fact in &plan.connections {
@@ -4524,6 +4554,7 @@ fn score_routing_candidates_with_yield(
                 .is_some_and(|fact| fact.known_available)
     });
     let mut ordered = Vec::with_capacity(plan.candidates.len());
+    let mut last_hard_block: Option<PoolSaturationDetail> = None;
     for (candidate, observation) in plan.candidates.drain(..).zip(plan.observations.drain(..)) {
         if deadline(&candidate) == Some(None) {
             continue;
@@ -4531,6 +4562,17 @@ fn score_routing_candidates_with_yield(
         let machine = machine_facts
             .get(&candidate.machine_id)
             .ok_or("auto_admission_invalid")?;
+        if let Some(detail) = explain_machine_or_pool_hard_block(
+            &plan.policy,
+            &plan.active_missions,
+            &candidate.machine_id,
+            request.workload,
+            machine.resources.available_memory_percent,
+            false,
+        ) {
+            last_hard_block = Some(detail);
+            continue;
+        }
         // La charge oriente le placement automatique ; une cible imposée reste utilisable.
         if machine.saturated
             && has_available
@@ -4667,7 +4709,11 @@ fn score_routing_candidates_with_yield(
         plan.scores.push(score);
     }
     if plan.candidates.is_empty() {
-        return Err("routing_candidate_unavailable".into());
+        return Err(if let Some(detail) = last_hard_block {
+            detail.encode()
+        } else {
+            "routing_candidate_unavailable".into()
+        });
     }
     // L'ordre des maps figées est normalisé avec le tri, pas dans le calcul
     // des termes ni dans les accès O(1) du classement.
@@ -4766,6 +4812,7 @@ fn frozen_routing_plan(receipt: &AutoAdmissionReceipt) -> Result<RoutingAdmissio
         observation_service: None,
         decision_notes: snapshot.decision_notes,
         machine_pressure: BTreeMap::new(),
+        active_missions: BTreeMap::new(),
         policy_digest: digest,
     };
     routing_choice_index(&plan, &plan.fallback_id)?;
@@ -4938,6 +4985,7 @@ fn refresh_routing_selected(
         allow_epoch_change,
         None,
     )
+    .map(|(choice, _)| choice)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4951,7 +4999,13 @@ fn refresh_routing_selected_with_producer(
     state: &Arc<Mutex<DaemonState>>,
     allow_epoch_change: bool,
     producer_source: Option<&GraphProducerCommitSource>,
-) -> Result<RoutingCandidateObservation, String> {
+) -> Result<
+    (
+        RoutingCandidateObservation,
+        Option<RoutingMachineObservation>,
+    ),
+    String,
+> {
     let original = plan.candidates.get(index).ok_or("auto_admission_invalid")?;
     let previous = plan
         .observations
@@ -5093,9 +5147,12 @@ fn refresh_routing_selected_with_producer(
         ) {
             return Err(code);
         }
-        return Ok(selected.clone());
+        return Ok((
+            selected.clone(),
+            single.machines.remove(&original.machine_id),
+        ));
     }
-    Ok(observed)
+    Ok((observed, single.machines.remove(&original.machine_id)))
 }
 
 fn routing_lightweight_options(
@@ -5332,7 +5389,7 @@ fn route_selected_admission_with_producer(
                 st.coordinator_epoch != receipt.coordinator_epoch,
             )
         };
-        let observed = refresh_routing_selected_with_producer(
+        let (observed, machine_observation) = refresh_routing_selected_with_producer(
             conn,
             request,
             plan,
@@ -5376,7 +5433,7 @@ fn route_selected_admission_with_producer(
                 thread,
                 permission_proof,
                 Some(receipt),
-                Some(&observed),
+                Some((&observed, machine_observation.as_ref())),
                 state,
             ),
             NativeDelegationRequest::Delegate {
@@ -6440,11 +6497,19 @@ fn auto_refusal_error(receipt: &AutoAdmissionReceipt) -> String {
     // Seule une preuve fermée attachée atomiquement au refus est projetée.
     if code == "resource_saturated"
         && let Ok(metadata) = serde_json::from_slice::<Value>(&receipt.metadata)
-        && let Some(proof) = metadata["capacity_refusal189"]
+    {
+        if let Some(proof) = metadata["capacity_refusal189"]
             .as_str()
             .and_then(crate::capacity_refusal::CapacityRefusal::decode)
-    {
-        return proof.encoded();
+        {
+            return proof.encoded();
+        }
+        if let Some(proof) = metadata["pool_refusal347"]
+            .as_str()
+            .and_then(PoolSaturationDetail::decode)
+        {
+            return proof.encode();
+        }
     }
     code
 }
@@ -6575,7 +6640,11 @@ fn close_auto_admission_error(
         return Ok(code);
     };
     let capacity = crate::capacity_refusal::CapacityRefusal::decode(&code);
-    let closed = if let Some(proof) = capacity.as_ref() {
+    let pool = PoolSaturationDetail::decode(&code);
+    let closed = if let Some(proof) = pool.as_ref() {
+        st.delegation_store
+            .refuse_auto_admission_with_pool(receipt, proof, unix_timestamp())
+    } else if let Some(proof) = capacity.as_ref() {
         st.delegation_store
             .refuse_auto_admission_with_capacity(receipt, proof, unix_timestamp())
     } else {
@@ -6586,6 +6655,7 @@ fn close_auto_admission_error(
         Ok(closed)
             if closed.refusal_code.as_deref() != Some(refusal)
                 || capacity.is_some()
+                || pool.is_some()
                 || routing_change_detail(&code).is_some() =>
         {
             Ok(auto_refusal_error(&closed))
@@ -7407,6 +7477,7 @@ fn conservation_backoff_delay(failures: u32) -> Duration {
 
 struct WorkspaceReservation {
     task_id: String,
+    workload: bridget_transport::protocol::AutoDelegateWorkload,
     owner_instance: String,
     // Lu par le banc de capacité 154 (union des chemins réservés).
     #[cfg_attr(
@@ -8038,7 +8109,56 @@ fn failure(code: &str) -> Value {
             "detail":{"recovery":"L’admission n’a pas été clôturée par cette tentative. Conservez la même clé et vérifiez son état natif ; aucune nouvelle mission ou nouvelle clé n’est autorisée tant que son sort n’est pas confirmé.",
             "human_action":"Le responsable doit examiner la taille du reçu et faire qualifier sa conservation ; ne tronquez ni la preuve ni l’historique à la main."}});
     }
+    if code == "resource_counts_unavailable" {
+        return json!({"status":"refused","code":code,
+            "message":"Impossible de vérifier le nombre de missions simultanées pour cette demande. Consultez le reçu avec la même clé. Les missions en cours peuvent continuer.",
+            "detail":{"scope":"this_request","recovery":"Faites vérifier la lecture du registre des missions avant de reprendre avec la même clé. Ne lancez pas de remplacement."}});
+    }
     if code == "resource_saturated" || code.starts_with("resource_saturated:") {
+        if let Some(detail) = PoolSaturationDetail::decode(code) {
+            let machine = &detail.machine_id;
+            let pool = detail.pool.as_deref().unwrap_or("flotte");
+            let scope = if detail.imposed {
+                "this_machine"
+            } else {
+                "candidate_fleet"
+            };
+            let cause = match detail.reason_kind.as_str() {
+                "pool_memory_unknown" => format!(
+                    "Aucune mesure récente de mémoire libre sur {machine}. Le groupe « {pool} » en exige une."
+                ),
+                "pool_min_memory" => format!(
+                    "{machine} dispose de {} % de mémoire libre. Le groupe « {pool} » exige plus de {} %.",
+                    detail.available_memory_percent.unwrap_or(0),
+                    detail.min_available_memory_percent.unwrap_or(0)
+                ),
+                "pool_max_concurrent" => format!(
+                    "Le groupe « {pool} » a atteint sa limite de missions simultanées ({}/{}).",
+                    detail.active, detail.max_concurrent
+                ),
+                _ => format!(
+                    "{machine} a atteint sa limite de missions simultanées ({}/{}).",
+                    detail.active, detail.max_concurrent
+                ),
+            };
+            let next = match detail.reason_kind.as_str() {
+                "pool_memory_unknown" => "Vérifiez la remontée des mesures sur ce poste.",
+                "pool_min_memory" => "Vérifiez la mémoire libre avant une nouvelle demande.",
+                _ => "Attendez la fin d’une mission avant une nouvelle demande.",
+            };
+            let target = if detail.imposed {
+                "Cette demande concerne le poste imposé."
+            } else {
+                "Bridget n’a pas pu placer cette demande."
+            };
+            let message = format!(
+                "{cause} {next} {target} Les autres travaux peuvent continuer selon leurs propres limites."
+            );
+            return json!({"status":"refused","code":"resource_saturated","message":message,
+                "detail":{"message":message,"scope":scope,"capacity":detail,
+                "recovery":"Consultez le reçu avec la même clé avant tout nouvel essai. Ne créez aucun remplacement si une mission ou une admission reste en cours ou inconnue.",
+                "human_action":"Si la limite persiste, demandez quel poste autoriser ou quelle priorité changer. Ne terminez pas les missions en cours."}});
+        }
         let capacity=crate::capacity_refusal::CapacityRefusal::decode(code)
             .map(|proof|proof.projection()).unwrap_or_else(||json!({"evidence_available":false,"scope":"historical_refusal","cause":"measurement_not_recorded_or_invalid"}));
         let message = if capacity["crossed"]
@@ -8047,7 +8167,7 @@ fn failure(code: &str) -> Value {
         {
             "La mémoire disponible a franchi son seuil minimal et refusé la cible imposée. CPU et charge sont aussi conservés comme observations ; ils ne bloquent plus les nouvelles demandes."
         } else {
-            "Le contrôle de capacité a refusé la cible imposée à cet instant."
+            "Le contrôle de capacité a refusé la cible demandée à cet instant."
         };
         let recovery = "Appliquez detail.admission.recovery pour choisir la clé : resource_saturated ne prouve pas à lui seul un refus durable. Consultez detail.capacity pour le seuil constaté à cet instant, puis vérifiez une capacité fraîche sur la même machine sans changer vos contraintes. Sans mesure jointe, la valeur historique reste inconnue. Ne créez aucun remplacement si une tâche ou une admission reste en cours ou inconnue. Les autres travaux autorisés suivent leur propre état.";
         let human = "Si la capacité ne peut pas être libérée dans votre périmètre, demandez à l’utilisateur de décider quels travaux peuvent attendre ou quelle capacité ajouter. Ne terminez pas les tâches d’autrui et ne changez pas de machine sans autorisation.";
@@ -13272,7 +13392,10 @@ fn delegate_remote_with_routing(
     thread: Option<&str>,
     permission_proof: Option<&bridget_transport::protocol::NativePermissionProof>,
     auto_receipt: Option<&AutoAdmissionReceipt>,
-    routing_observation: Option<&RoutingCandidateObservation>,
+    routing_observation: Option<(
+        &RoutingCandidateObservation,
+        Option<&RoutingMachineObservation>,
+    )>,
     state: &Arc<Mutex<DaemonState>>,
 ) -> Result<Value, String> {
     use bridget_transport::protocol::*;
@@ -13309,7 +13432,7 @@ fn delegate_remote_with_routing(
                     .ok_or("auto_admission_invalid")?,
             )?;
             let observation = routing_observation
-                .cloned()
+                .map(|(candidate, _)| candidate.clone())
                 .ok_or("routing_probe_required")?;
             let candidate = plan.candidates[index].clone();
             let snapshot: RoutingAdmissionSnapshot =
@@ -13549,6 +13672,10 @@ fn delegate_remote_with_routing(
             WorkspacePass::Remote {
                 prepared: &prepared,
                 task_id: &task_id,
+                resources: routing_observation.and_then(|(candidate, host)| {
+                    host.filter(|h| h.epoch == candidate.connection_epoch)
+                        .map(|h| &h.resources)
+                }),
             },
             auto_receipt,
         )? {
@@ -15207,6 +15334,7 @@ enum WorkspacePass<'a> {
     Remote {
         prepared: &'a bridget_transport::protocol::WorkerPrepared,
         task_id: &'a str,
+        resources: Option<&'a bridget_transport::protocol::HostResourceSnapshotV1>,
     },
     Probe,
     Reserve {
@@ -16507,6 +16635,65 @@ fn admit_delegate(
         {
             return Err("task_limit".into());
         }
+        // Dernier contrôle sous le verrou du coordinateur, jusqu'à la réservation
+        // ou l'insertion. Un reçu relu n'autorise jamais une ancienne mesure.
+        let mut admit_workload = bridget_transport::protocol::AutoDelegateWorkload::General;
+        if let Some(policy) = st
+            .registry
+            .routing_policy()
+            .filter(|policy| has_capacity_rules(policy))
+        {
+            let target = machine_id.as_deref().unwrap_or(&st.host);
+            let request = auto_receipt
+                .filter(|r| r.metadata_version == 2)
+                .map(recovered_routing_request)
+                .transpose()?;
+            if let Some(q) = request.as_ref() {
+                admit_workload = q.workload;
+            }
+            let imposed = request.as_ref().is_none_or(|q| {
+                q.machine_id.is_some() || q.pin.as_ref().is_some_and(|pin| pin.machine_id.is_some())
+            });
+            let counts = capacity_counts(st, policy, own.then(|| task_id_for_pass(pass)))?;
+            let memory = if pool_needs_memory(policy, target, admit_workload) {
+                let now = unix_timestamp();
+                let ttl = policy
+                    .machine_policies
+                    .get(target)
+                    .and_then(|p| p.telemetry.as_ref())
+                    .filter(|p| p.enabled)
+                    .map_or(30, |p| p.max_age_secs);
+                if target == st.host {
+                    let sample = st
+                        .host_resources
+                        .fresh_snapshot(now, ttl.min(10))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            crate::host_resources::HostResourceCollector::default()
+                                .collect(now, None)
+                        });
+                    sample.available_memory_percent.filter(|v| *v <= 100)
+                } else if let WorkspacePass::Remote { resources, .. } = pass {
+                    resources
+                        .filter(|r| routing_resources_fresh(r, now, ttl))
+                        .and_then(|r| r.available_memory_percent)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(detail) = explain_machine_or_pool_hard_block(
+                policy,
+                &counts,
+                target,
+                admit_workload,
+                memory,
+                imposed,
+            ) {
+                return Err(detail.encode());
+            }
+        }
         // Le reçu auto choisi et la Task finale portent la même clé UNION : au
         // plafond exact, le puits interne la remplace, il ne l'ajoute pas.
         let retained_bound = crate::delegation::MAX_RETAINED_TASKS + existing_auto_slot;
@@ -16693,6 +16880,7 @@ fn admit_delegate(
         if let WorkspacePass::Reserve { plan, .. } = pass {
             let key = (record.owner.clone(), request_id.clone());
             let reservation = WorkspaceReservation {
+                workload: admit_workload,
                 task_id: record.task_id.clone(),
                 owner_instance: record.owner_instance.clone(),
                 path: plan.worktree_dir.join(&record.task_id[..8]),
@@ -16752,9 +16940,8 @@ fn admit_delegate(
     })();
     if let Err(code) = &result {
         if let Some(receipt) = auto_receipt {
-            if let Some(refusal) = auto_terminal_refusal_code(code) {
-                st.delegation_store
-                    .refuse_auto_admission(receipt, refusal, unix_timestamp())?;
+            if auto_terminal_refusal_code(code).is_some() {
+                return Err(close_auto_admission_error(st, receipt, code.clone())?);
             }
         } else {
             st.delegation_store.record_refusal(
@@ -16993,9 +17180,8 @@ fn handle_locked_with_remote_proof(
                         "recovery":recovery}}),
                 );
             }
-            let (acknowledged, already) = st
-                .delegation_store
-                .acknowledge_tasks(task_ids, unix_timestamp())?;
+            let now = unix_timestamp();
+            let (acknowledged, already) = st.delegation_store.acknowledge_tasks(task_ids, now)?;
             let mut cancel_ids = Vec::with_capacity(tasks.len() * 2);
             for task in &tasks {
                 cancel_ids.push(task.result_message_id());
@@ -17007,6 +17193,7 @@ fn handle_locked_with_remote_proof(
             {
                 warn!("annulation des avis natifs acquittés impossible: {error}");
             }
+            let cancelled_wake_occurrences = auto_cancel_satisfied_mission_wakes(st, &owner, now);
             if let Some(parent_conn) = st
                 .router
                 .get_agent(&owner)
@@ -17023,6 +17210,18 @@ fn handle_locked_with_remote_proof(
                         message: DaemonToWrapper::CancelDelivery {
                             id,
                             reason: "tâche native déjà acquittée".into(),
+                            interrupt_active: Some(false),
+                        },
+                    });
+                }
+                for id in cancelled_wake_occurrences {
+                    controls.push(DeferredControl {
+                        writer: writer.clone(),
+                        message: DaemonToWrapper::CancelDelivery {
+                            id,
+                            reason:
+                                "rappel auto-annulé après acquittement des missions surveillées"
+                                    .into(),
                             interrupt_active: Some(false),
                         },
                     });
@@ -17430,6 +17629,296 @@ fn handle_locked_with_remote_proof(
             unreachable!()
         }
     }
+}
+
+fn has_capacity_rules(policy: &crate::registry::RoutingPolicy) -> bool {
+    policy.enabled
+        && (!policy.concurrency_pools.is_empty()
+            || policy
+                .machine_policies
+                .values()
+                .any(|p| p.max_concurrent_missions.is_some()))
+}
+
+fn pool_needs_memory(
+    policy: &crate::registry::RoutingPolicy,
+    machine: &str,
+    workload: bridget_transport::protocol::AutoDelegateWorkload,
+) -> bool {
+    policy
+        .concurrency_pools
+        .values()
+        .any(|pool| pool.min_available_memory_percent.is_some() && pool.covers(machine, workload))
+}
+
+fn capacity_counts(
+    st: &DaemonState,
+    policy: &crate::registry::RoutingPolicy,
+    own_reservation: Option<&str>,
+) -> Result<BTreeMap<String, (u16, u16)>, String> {
+    if !has_capacity_rules(policy) {
+        return Ok(BTreeMap::new());
+    }
+    let mut counts = st
+        .delegation_store
+        .active_missions_by_machine_and_workload(&st.host)
+        .map_err(|error| {
+            warn!("Comptage des missions impossible : {error}");
+            "resource_counts_unavailable".to_owned()
+        })?;
+    let work = st.workspace_work.lock().recover_poison();
+    for reservation in work.creations.values() {
+        if own_reservation == Some(reservation.task_id.as_str()) {
+            continue;
+        }
+        let count = counts.entry(st.host.clone()).or_default();
+        count.0 = count.0.saturating_add(1);
+        if reservation.workload == bridget_transport::protocol::AutoDelegateWorkload::Compilation {
+            count.1 = count.1.saturating_add(1);
+        }
+    }
+    Ok(counts)
+}
+
+fn explain_machine_or_pool_hard_block(
+    policy: &crate::registry::RoutingPolicy,
+    active_missions: &BTreeMap<String, (u16, u16)>,
+    machine_id: &str,
+    workload: bridget_transport::protocol::AutoDelegateWorkload,
+    fresh_available_memory_percent: Option<u8>,
+    imposed: bool,
+) -> Option<PoolSaturationDetail> {
+    if let Some(cap) = policy
+        .machine_policies
+        .get(machine_id)
+        .and_then(|p| p.max_concurrent_missions)
+    {
+        let current_total = active_missions.get(machine_id).map_or(0, |(tot, _)| *tot);
+        if current_total >= cap {
+            return Some(PoolSaturationDetail {
+                evidence_available: true,
+                machine_id: machine_id.to_string(),
+                pool: None,
+                reason_kind: "machine_max_concurrent".into(),
+                active: u32::from(current_total),
+                max_concurrent: u32::from(cap),
+                available_memory_percent: fresh_available_memory_percent,
+                min_available_memory_percent: None,
+                imposed,
+            });
+        }
+    }
+    for (pool_name, pool) in &policy.concurrency_pools {
+        if !pool.covers(machine_id, workload) {
+            continue;
+        }
+        let mut pool_active: u32 = 0;
+        for (m, (tot, comp)) in active_missions {
+            if !pool.machines.is_empty() && !pool.machines.iter().any(|pm| pm == m) {
+                continue;
+            }
+            let count = if pool.workloads.is_empty() {
+                u32::from(*tot)
+            } else {
+                let mut sum = 0u32;
+                if pool
+                    .workloads
+                    .contains(&bridget_transport::protocol::AutoDelegateWorkload::Compilation)
+                {
+                    sum += u32::from(*comp);
+                }
+                if pool
+                    .workloads
+                    .contains(&bridget_transport::protocol::AutoDelegateWorkload::General)
+                {
+                    sum += u32::from(tot.saturating_sub(*comp));
+                }
+                sum
+            };
+            pool_active = pool_active.saturating_add(count);
+        }
+        if let Some(min_mem) = pool.min_available_memory_percent
+            && fresh_available_memory_percent.is_none_or(|avail| avail <= min_mem)
+        {
+            return Some(PoolSaturationDetail {
+                evidence_available: fresh_available_memory_percent.is_some(),
+                machine_id: machine_id.to_string(),
+                pool: Some(pool_name.clone()),
+                reason_kind: if fresh_available_memory_percent.is_some() {
+                    "pool_min_memory"
+                } else {
+                    "pool_memory_unknown"
+                }
+                .into(),
+                active: pool_active,
+                max_concurrent: u32::from(pool.max_concurrent),
+                available_memory_percent: fresh_available_memory_percent,
+                min_available_memory_percent: Some(min_mem),
+                imposed,
+            });
+        }
+        if pool_active >= u32::from(pool.max_concurrent) {
+            return Some(PoolSaturationDetail {
+                evidence_available: true,
+                machine_id: machine_id.to_string(),
+                pool: Some(pool_name.clone()),
+                reason_kind: "pool_max_concurrent".into(),
+                active: pool_active,
+                max_concurrent: u32::from(pool.max_concurrent),
+                available_memory_percent: fresh_available_memory_percent,
+                min_available_memory_percent: pool.min_available_memory_percent,
+                imposed,
+            });
+        }
+    }
+    None
+}
+
+fn machine_or_pool_hard_blocked(
+    policy: &crate::registry::RoutingPolicy,
+    active_missions: &BTreeMap<String, (u16, u16)>,
+    machine_id: &str,
+    workload: bridget_transport::protocol::AutoDelegateWorkload,
+    fresh_available_memory_percent: Option<u8>,
+) -> bool {
+    explain_machine_or_pool_hard_block(
+        policy,
+        active_missions,
+        machine_id,
+        workload,
+        fresh_available_memory_percent,
+        false,
+    )
+    .is_some()
+}
+
+fn notice_delivered(st: &DaemonState, scope: &str, message: &str) -> bool {
+    IdempotencyKey::new(
+        crate::communication::issuer_scope(scope),
+        OperationKind::Send,
+        message,
+    )
+    .ok()
+    .and_then(|key| st.idempotency.send_delivery_phase(&key).ok().flatten())
+    .as_deref()
+        == Some("acked")
+}
+
+/// Une remise confirmée évite le second réveil. Elle ne marque pas la tâche
+/// comme lue. Une étape muette d'un graphe ne vaut pas avis à son parent.
+pub(super) fn task_notice_delivered(st: &DaemonState, task: &Task) -> bool {
+    let message = match task.state.as_str() {
+        "result_available" if task.result_sent => task.result_message_id(),
+        "failed" if task.failure_sent => format!("native-failure-{}", task.task_id),
+        _ => return false,
+    };
+    notice_delivered(st, &task.task_id, &message)
+        || (task.delivery_acked
+            && matches!(
+                st.delegation_store
+                    .graph_suppresses_step_notice(&task.task_id),
+                Ok(false)
+            ))
+}
+
+pub(super) fn graph_notice_delivered(
+    st: &DaemonState,
+    graph: &crate::delegation::NativeGraphRecord,
+) -> bool {
+    if !graph.notice_sent || graph.state == "running" {
+        return false;
+    }
+    // Une annulation volontaire n'envoie qu'un avis silencieux.
+    if graph.state == "cancelled" {
+        return true;
+    }
+    let prefix = if graph.state == "completed" {
+        "native-graph-result"
+    } else {
+        "native-graph-failure"
+    };
+    notice_delivered(st, &graph.graph_id, &format!("{prefix}-{}", graph.graph_id))
+}
+
+pub(super) fn auto_cancel_satisfied_mission_wakes(
+    st: &mut DaemonState,
+    owner: &str,
+    now: i64,
+) -> Vec<String> {
+    let Ok(schedules) = st.store.list_wake_schedules(Some(owner)) else {
+        return Vec::new();
+    };
+    let mut withdrawn = Vec::new();
+    for schedule in schedules {
+        if schedule.cancelled_at.is_some()
+            || !matches!(
+                schedule.target,
+                bridget_transport::protocol::WakeTarget::SelfTarget {}
+            )
+        {
+            continue;
+        }
+        let Some(ref watch) = schedule.watch else {
+            continue;
+        };
+        if !watch.auto_cancel_when_idle
+            || !watch.paths.is_empty()
+            || watch.missions
+            || (watch.task_ids.is_empty() && watch.graph_ids.is_empty())
+        {
+            continue;
+        }
+        if !watch.task_ids.is_empty() {
+            let unique_task_ids: std::collections::BTreeSet<&str> =
+                watch.task_ids.iter().map(String::as_str).collect();
+            let deduped: Vec<String> = unique_task_ids.iter().map(|s| (*s).to_owned()).collect();
+            let Ok(watched) =
+                st.delegation_store
+                    .watch_tasks(owner, schedule.anchor_at, false, &deduped)
+            else {
+                continue;
+            };
+            if watched.len() != unique_task_ids.len()
+                || watched.iter().any(|(t, _)| {
+                    !matches!(
+                        t.state.as_str(),
+                        "result_available" | "failed" | "cancelled"
+                    ) || (t.acknowledged_at.is_none() && !task_notice_delivered(st, t))
+                })
+            {
+                continue;
+            }
+        }
+        let mut graphs_done = true;
+        for gid in &watch.graph_ids {
+            match st.delegation_store.get_graph(gid) {
+                Ok(Some(g)) if g.owner == owner && graph_notice_delivered(st, &g) => {}
+                _ => {
+                    graphs_done = false;
+                    break;
+                }
+            }
+        }
+        if !graphs_done {
+            continue;
+        }
+        let pending_occ = schedule.occurrence.as_ref().map(|w| w.id.clone());
+        if st
+            .store
+            .cancel_wake_schedule(Some(owner), &schedule.schedule_id, now)
+            .unwrap_or(false)
+            && let Some(occ_id) = pending_occ
+        {
+            let _ = st.idempotency.cancel_pending_deliveries(
+                owner,
+                std::slice::from_ref(&occ_id),
+                "wake_cancelled",
+                "rappel auto-annulé après acquittement des missions surveillées",
+            );
+            withdrawn.push(occ_id);
+        }
+    }
+    withdrawn
 }
 
 /// Le choix explicite garde le compte observé pendant la décision. Le reçu
@@ -26771,5 +27260,97 @@ mod spec326_lot1_tests {
         assert_eq!(forged_view["code"], "provider_quota_exhausted");
         assert!(forged_view.get("message").is_none());
         assert!(forged_view.get("detail").is_none());
+    }
+
+    #[test]
+    fn spec347_concurrency_pools_et_max_concurrent_missions_bloquent_et_basculent() {
+        use crate::registry::{ConcurrencyPoolPolicy, RoutingMachinePolicy, RoutingPolicy};
+        use bridget_transport::protocol::AutoDelegateWorkload;
+
+        let policy: RoutingPolicy = serde_json::from_value(json!({
+            "version": 1,
+            "revision": 1,
+            "enabled": true,
+            "connections": [],
+            "model_catalog": {},
+            "machine_policies": {
+                "berges": {
+                    "enabled": true,
+                    "max_concurrent_missions": 2
+                },
+                "cartae": {
+                    "enabled": true
+                }
+            },
+            "concurrency_pools": {
+                "serveurs-contraints": {
+                    "max_concurrent": 3,
+                    "min_available_memory_percent": 22,
+                    "machines": ["berges", "ksstore"],
+                    "workloads": ["general", "compilation"]
+                }
+            }
+        }))
+        .expect("RoutingPolicy avec concurrency_pools valide");
+
+        let _: RoutingMachinePolicy = policy.machine_policies["berges"].clone();
+        let _: ConcurrencyPoolPolicy = policy.concurrency_pools["serveurs-contraints"].clone();
+
+        let mut active = BTreeMap::new();
+        active.insert("berges".to_string(), (1, 0));
+        active.insert("ksstore".to_string(), (1, 1));
+        assert!(
+            !machine_or_pool_hard_blocked(
+                &policy,
+                &active,
+                "berges",
+                AutoDelegateWorkload::General,
+                Some(35)
+            ),
+            "sous plafond machine (1 < 2), pool (2 < 3) et mémoire (35 > 22)"
+        );
+        assert!(
+            machine_or_pool_hard_blocked(
+                &policy,
+                &active,
+                "berges",
+                AutoDelegateWorkload::General,
+                Some(20)
+            ),
+            "mémoire disponible 20 % <= seuil pool 22 % bloque berges"
+        );
+        assert!(
+            !machine_or_pool_hard_blocked(
+                &policy,
+                &active,
+                "cartae",
+                AutoDelegateWorkload::General,
+                Some(20)
+            ),
+            "cartae hors pool reste admissible pour bascule flotte"
+        );
+        active.insert("berges".to_string(), (2, 0));
+        assert!(
+            machine_or_pool_hard_blocked(
+                &policy,
+                &active,
+                "berges",
+                AutoDelegateWorkload::General,
+                Some(50)
+            ),
+            "max_concurrent_missions=2 atteint sur berges"
+        );
+        active.insert("berges".to_string(), (1, 0));
+        active.insert("ksstore".to_string(), (2, 1));
+        assert!(
+            machine_or_pool_hard_blocked(
+                &policy,
+                &active,
+                "berges",
+                AutoDelegateWorkload::General,
+                Some(50)
+            ),
+            "pool inter-postes berges+ksstore saturé (1 + 2 >= 3)"
+        );
     }
 }

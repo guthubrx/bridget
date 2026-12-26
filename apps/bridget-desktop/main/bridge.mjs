@@ -410,6 +410,7 @@ export class Bridge {
   constructor({store,binary,cli,emit,env=environment()}) {
     this.store=store;this.binary=binary;this.cli=cli;this.emit=emit;this.env=env;this.links=new Map()
     this.activeRoots=new Map()
+    this.trackingChanges=new Map()
     this.opening=new Map()
     this.cache=new Map()
   }
@@ -572,6 +573,122 @@ export class Bridge {
     const rows=await this.read(p,['agents','--global','--json'])
     return [...new Set(list(rows).filter(a=>a.host===localHost &&
       ['codex_app_server','claude_stream_json','acp'].includes(a.transport)).map(a=>a.agent_type))]
+  }
+  trackingPending(agentRecord){
+    const address=this.addressOf(agentRecord)
+    return uuid(address)&&(this.trackingChanges.has(address)||!!this.store.pref('frozenByBureau:'+address,null))
+  }
+  async setAgentDormant(p,agentRecord,dormant){
+    if(!p||!agentRecord||!enabled(this.store,p,'bridget'))return {synced:false,reason:'local_only'}
+    const address=this.addressOf(agentRecord)
+    if(!uuid(address))return {synced:false,reason:'no_bridget_identity'}
+    // Deux fenêtres peuvent archiver et rouvrir le même agent simultanément.
+    const previous=this.trackingChanges.get(address)
+    const next=(previous||Promise.resolve()).then(()=>this.changeTracking(p,agentRecord,address,dormant))
+    this.trackingChanges.set(address,next)
+    try{return await next}
+    finally{if(this.trackingChanges.get(address)===next)this.trackingChanges.delete(address)}
+  }
+  async changeTracking(p,agentRecord,address,dormant){
+    const store=this.store,key='frozenByBureau:'+address,pending='pendingFreeze:'+address
+    const marker=store.pref(key,null)
+    const uncertain=()=>({synced:false,address,notice:dormant?
+      'Fil archivé. Le serveur n’a pas confirmé le gel. Vérifiez l’état de l’agent dans l’annuaire.':
+      'Fil ouvert. La réactivation reste à vérifier dans l’annuaire. Aucun message en attente n’a été envoyé.'})
+    const canSleep=()=>{
+      const shared=store.one(`SELECT 1 FROM threads t JOIN agents a ON (a.id=t.agent OR a.id=t.target)
+        WHERE t.archived=0 AND (a.id=? OR a.address=?) LIMIT 1`,agentRecord.id,address)
+      if(shared){
+        store.setPref(pending,null)
+        return {synced:false,reason:'shared_active_thread',address}
+      }
+      const busy=store.one(`SELECT 1 FROM jobs j JOIN threads t ON t.id=j.thread JOIN agents a ON (a.id=t.agent OR a.id=t.target)
+        WHERE j.phase NOT IN ('finished','cancelled','failed','refused') AND (a.id=? OR a.address=? OR j.child=?) LIMIT 1`,agentRecord.id,address,address)
+      if(busy){
+        store.setPref(pending,{agentId:agentRecord.id,projectId:p.id,at:Date.now()})
+        return {synced:false,reason:'job_in_flight',pendingFreeze:true,address}
+      }
+    }
+    const change=async(sleep,requestId,revision)=>{
+      this.assert(p)
+      requireThat(Number.isSafeInteger(revision)&&revision>=0&&uuid(requestId),'État de l’agent à vérifier.')
+      const args=['agents',sleep?'sleep':'wake',address,'--local-only','--request-id',requestId,'--revision',String(revision),'--json']
+      const res=await run(this.cli||program('bridget'),args,{cwd:p.root,structured:true,env:this.env,timeout:15000})
+      const tracked=res?.tracking
+      requireThat(res?.status==='ok'&&res.agent_id===address&&res.request_id===requestId&&
+        res.already_dormant===!sleep&&tracked?.dormant===sleep&&tracked.synchronize===false&&
+        Number.isSafeInteger(tracked.revision)&&tracked.revision>revision,'Confirmation incomplète du serveur.')
+      this.roster=null
+      return {state:'frozen',at:Date.now(),revision:tracked.revision,requestId}
+    }
+    try{
+      if(!dormant){
+        store.setPref(pending,null)
+        if(!marker)return {synced:false,reason:'not_frozen_by_bureau',address}
+        let proof=marker
+        if(marker.state==='uncertain'){
+          // Seul le reçu de la commande initiale permet de revendiquer ce gel.
+          const entry=await this.trackingEntry(p,address)
+          if(!entry.tracking?.dormant)return uncertain()
+          proof=await change(true,marker.requestId,marker.expected)
+          if(proof.revision!==entry.tracking.revision)return uncertain()
+        }
+        if(proof.state!=='frozen'||!(proof.revision>0)||!uuid(proof.requestId))return uncertain()
+        const requestId=proof.wakeId||crypto.randomUUID()
+        store.setPref(key,{...proof,wakeId:requestId})
+        await change(false,requestId,proof.revision)
+        store.setPref(key,null)
+        return {synced:true,dormant:false,address,requestId}
+      }
+      const blocked=canSleep()
+      if(blocked)return blocked
+      const {tracking}=await this.trackingEntry(p,address)
+      const recheck=canSleep()
+      if(recheck)return recheck
+      if(tracking?.dormant&&marker?.state!=='uncertain'){
+        store.setPref(pending,null)
+        if(marker?.state==='frozen'&&marker.revision===tracking.revision&&!marker.wakeId)
+          return {synced:true,dormant:true,address,requestId:marker.requestId}
+        if(marker?.wakeId&&marker.revision===tracking.revision)return uncertain()
+        store.setPref(key,null)
+        return {synced:true,dormant:true,externalFreeze:true,reason:'already_dormant_externally',address}
+      }
+      const request=marker?.state==='uncertain'?marker:{
+        state:'uncertain',requestId:crypto.randomUUID(),expected:tracking?.revision??0,at:Date.now()}
+      store.setPref(key,request)
+      const proof=await change(true,request.requestId,request.expected)
+      if(tracking?.dormant&&tracking.revision!==proof.revision)return uncertain()
+      store.setPref(key,proof)
+      store.setPref(pending,null)
+      return {synced:true,dormant:true,address,requestId:proof.requestId}
+    }catch(error){
+      if(dormant&&error?.notWritten===true&&!marker)store.setPref(key,null)
+      return uncertain()
+    }
+  }
+  async trackingEntry(p,address){
+    const rows=await this.read(p,['agents','--global','--all','--json'],12000)
+    const matches=list(rows).filter(a=>a?.agent_id===address)
+    const tracking=matches[0]?.tracking
+    requireThat(matches.length===1&&(!tracking||typeof tracking.dormant==='boolean'&&Number.isSafeInteger(tracking.revision)&&tracking.revision>=0),
+      'État de l’agent non confirmé.')
+    return matches[0]
+  }
+  async applyPendingFreezeForThread(threadId){
+    const f=this.store.one('SELECT * FROM threads WHERE id=?',threadId)
+    if(!f)return null
+    const candidates=[f.agent,f.target].filter(Boolean)
+    for(const aid of new Set(candidates)){
+      const a=this.store.one('SELECT * FROM agents WHERE id=?',aid)
+      if(!a)continue
+      const address=this.addressOf(a)
+      if(!uuid(address))continue
+      const pending=this.store.pref('pendingFreeze:'+address,null)
+      if(!pending)continue
+      const p=this.store.one('SELECT * FROM projects WHERE id=?',a.project)
+      if(p)await this.setAgentDormant(p,a,true)
+    }
+    return null
   }
   async questions(p,agent,{unresolved=false}={}){
     requireThat(uuid(agent),'Cible de la question inconnue.')

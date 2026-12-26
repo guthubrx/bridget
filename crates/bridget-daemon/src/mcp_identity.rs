@@ -338,6 +338,25 @@ pub(crate) fn resolve_current_mcp_identity() -> Result<ResolvedIdentity, Identit
     combine_session_identity(session_identity, native_identity, delegated_marker_present)
 }
 
+/// Même catalogue statique que tools/list. Aucune attestation HTTP ni
+/// inscription du lecteur. Un marqueur enfant interdit cette commande.
+pub(crate) fn local_catalogue_reader() -> Result<ResolvedIdentity, IdentityError> {
+    let namespace = crate::environment::Namespace::from_environment()
+        .map_err(|_| IdentityError::NamespaceConfiguration)?;
+    if has_delegated_marker(
+        &namespace.root.join("delegated-pids"),
+        std::process::id(),
+        &SystemProcessTree,
+    ) {
+        return Err(IdentityError::DelegatedMcpOnly);
+    }
+    Ok(ResolvedIdentity {
+        name: "local-catalogue-reader".into(),
+        instance_id: "local-catalogue-reader".into(),
+        delegated_origin: None,
+    })
+}
+
 pub(crate) fn has_delegated_marker(
     directory: &Path,
     pid: u32,
@@ -926,6 +945,29 @@ pub(crate) fn purge_stale_identity_files(
     min_age: std::time::Duration,
     now: std::time::SystemTime,
 ) -> IdentityPurge {
+    purge_stale_identity_files_inner(root, connected_instances, min_age, now, true)
+}
+
+/// Variante dédiée aux workers distants : la liste `connected_instances` du maître
+/// n'est pas connue localement, donc on retire uniquement les marqueurs PID morts
+/// (`agent-pids/` et `delegated-pids/`) et les fichiers de noms (`instance-*`,
+/// `t3-identity-*`) anciens et orphelins, sans jamais supprimer `proof-*.json`.
+pub(crate) fn purge_stale_identity_files_on_worker(
+    root: &Path,
+    min_age: std::time::Duration,
+    now: std::time::SystemTime,
+) -> IdentityPurge {
+    let empty = std::collections::HashSet::new();
+    purge_stale_identity_files_inner(root, &empty, min_age, now, false)
+}
+
+fn purge_stale_identity_files_inner(
+    root: &Path,
+    connected_instances: &std::collections::HashSet<String>,
+    min_age: std::time::Duration,
+    now: std::time::SystemTime,
+    purge_proofs: bool,
+) -> IdentityPurge {
     let mut report = IdentityPurge::default();
     let mut kept_names = std::collections::HashSet::new();
     let mut kept_proofs: std::collections::HashSet<PathBuf> = connected_instances
@@ -945,11 +987,35 @@ pub(crate) fn purge_stale_identity_files(
             let Ok(marker) = read_marker_file(&path, &pid.to_string()) else {
                 continue;
             };
-            let alive = marker.pid == pid
-                && crate::managed_process::process_birth(pid).ok() == Some(marker.birth);
-            if alive {
+            // Une erreur d'accès au processus ne prouve pas sa disparition.
+            if marker.pid != pid
+                || crate::managed_process::process_matches_live(pid, marker.birth).unwrap_or(true)
+            {
                 kept_names.insert(marker.name_file.clone());
                 kept_proofs.insert(credential_path(root, &marker.instance_id));
+            } else if fs::remove_file(&path).is_ok() {
+                report.markers += 1;
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(root.join("delegated-pids")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(marker) = read_delegated_marker_file(&path) else {
+                continue;
+            };
+            if marker.pid != pid
+                || crate::managed_process::process_matches_live(pid, marker.birth).unwrap_or(true)
+            {
+                kept_names.insert(marker.parent_name_file.clone());
+                kept_proofs.insert(credential_path(root, &marker.parent_instance_id));
             } else if fs::remove_file(&path).is_ok() {
                 report.markers += 1;
             }
@@ -970,6 +1036,9 @@ pub(crate) fn purge_stale_identity_files(
                 continue;
             };
             let proof = name.starts_with("proof-") && name.ends_with(".json");
+            if proof && !purge_proofs {
+                continue;
+            }
             let identity_name = name.starts_with("instance-") || name.starts_with("t3-identity-");
             if !(proof || identity_name) || !old_enough(&path) {
                 continue;
@@ -1073,6 +1142,81 @@ mod spec116_purge_identite {
         );
         assert!(!credential_path(&root, "i-disparue").exists());
         assert!(inconnu.exists(), "un format inconnu n'est jamais supprimé");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn spec347_purge_retire_delegated_pids_morts_et_preserve_preuves_sur_worker() {
+        let root = std::env::temp_dir().join(format!("bi347-{}", uuid::Uuid::new_v4()));
+        crate::environment::ensure_private_directory(&root).unwrap();
+        let names = root.join("agent-names");
+        let delegated = root.join("delegated-pids");
+        crate::environment::ensure_private_directory(&names).unwrap();
+        crate::environment::ensure_private_directory(&delegated).unwrap();
+
+        let vivant = std::process::id();
+        let naissance = crate::managed_process::process_birth(vivant).unwrap();
+        let disparu = pid_disparu();
+
+        let nom_parent_vivant = names.join("t3-identity-parent-vivant");
+        let nom_orphelin = names.join("instance-orpheline");
+        for path in [&nom_parent_vivant, &nom_orphelin] {
+            bridget_transport::fsutil::write_private_file_atomic(path, b"agent").unwrap();
+        }
+        let preuve_worker = credential_path(&root, "i-worker-sans-liste-maitre");
+        bridget_transport::fsutil::write_private_file_atomic(&preuve_worker, b"preuve").unwrap();
+
+        let live_delegated = DelegatedPidMarker {
+            pid: vivant,
+            birth: naissance,
+            parent_instance_id: "i-parent-vivant".to_string(),
+            parent_name_file: nom_parent_vivant.clone(),
+            provider: "claude".to_string(),
+            child_ref: "child-live".to_string(),
+            owner: "owner-live".to_string(),
+        };
+        let dead_delegated = DelegatedPidMarker {
+            pid: disparu,
+            birth: 1,
+            parent_instance_id: "i-parent-mort".to_string(),
+            parent_name_file: nom_orphelin.clone(),
+            provider: "claude".to_string(),
+            child_ref: "child-dead".to_string(),
+            owner: "owner-dead".to_string(),
+        };
+        bridget_transport::fsutil::write_private_file_atomic(
+            &delegated.join(vivant.to_string()),
+            serde_json::to_string(&live_delegated).unwrap().as_bytes(),
+        )
+        .unwrap();
+        bridget_transport::fsutil::write_private_file_atomic(
+            &delegated.join(disparu.to_string()),
+            serde_json::to_string(&dead_delegated).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let sept_jours = Duration::from_secs(7 * 24 * 3600);
+        let plus_tard = SystemTime::now() + Duration::from_secs(8 * 24 * 3600);
+        let report = purge_stale_identity_files_on_worker(&root, sept_jours, plus_tard);
+        assert_eq!(
+            report,
+            IdentityPurge {
+                markers: 1,
+                names: 1,
+                proofs: 0
+            }
+        );
+        assert!(delegated.join(vivant.to_string()).exists());
+        assert!(!delegated.join(disparu.to_string()).exists());
+        assert!(
+            nom_parent_vivant.exists(),
+            "le nom parent référencé par un enfant vivant est préservé"
+        );
+        assert!(!nom_orphelin.exists(), "le nom orphelin ancien est retiré");
+        assert!(
+            preuve_worker.exists(),
+            "un worker distant ne supprime jamais proof-*.json"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

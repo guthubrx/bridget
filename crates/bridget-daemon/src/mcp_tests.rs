@@ -7845,8 +7845,9 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
         // Garde-fou interne (la contrainte Antigravity constatée est par outil) ;
         // 7 000 depuis l'ajout de bridget_ledger (11/12), relecture des échanges ;
         // 7 500 depuis l'ajout de bridget_wake (13/12), surveillance watch à 0 jeton ;
-        // 8 000 depuis l'ajout de bridget_thread (19/12), lecture/ack/dépôt fils partagés.
-        total_bytes <= 8_000,
+        // 8 000 depuis l'ajout de bridget_thread (19/12), lecture/ack/dépôt fils partagés ;
+        // 8 400 depuis l'ajout de bridget_tool_schema (26/12), lecture 0 jeton des schémas.
+        total_bytes <= 8_400,
         "budget compact depasse ({total_bytes} octets)"
     );
     let thread_tool = compact
@@ -8742,4 +8743,124 @@ fn urgent_is_declared_and_justified_by_the_sender() {
     ] {
         assert!(parse(json!({"urgent":invalid}), false, None).is_err());
     }
+}
+
+#[test]
+fn spec347_standard_compact_discovery_reduit_de_80_pct_et_preserve_catalogue() {
+    let full = full_discovery_tools();
+    let standard = standard_compact_discovery_tools(tools());
+    assert_eq!(
+        standard.len(),
+        full.len(),
+        "standard_compact doit exposer 100 % des noms d'outils canoniques"
+    );
+    let full_bytes = serde_json::to_string(&full).unwrap().len();
+    let std_bytes = serde_json::to_string(&standard).unwrap().len();
+    eprintln!(
+        "Catalogue : {} outils, {std_bytes} octets au lieu de {full_bytes}",
+        full.len()
+    );
+    assert!(
+        std_bytes * 5 <= full_bytes,
+        "réduction attendue >= 80 % : standard={std_bytes} octets vs full={full_bytes} octets"
+    );
+    for (full_tool, std_tool) in full.iter().zip(standard.iter()) {
+        assert_eq!(std_tool["name"], full_tool["name"]);
+        assert_eq!(
+            std_tool["inputSchema"]["additionalProperties"],
+            full_tool["inputSchema"]["additionalProperties"]
+        );
+        if let Some(ann) = full_tool.get("annotations") {
+            assert_eq!(std_tool.get("annotations"), Some(ann));
+        }
+    }
+    let wake = standard
+        .iter()
+        .find(|t| t["name"] == "bridget_wake")
+        .expect("bridget_wake présent");
+    assert!(
+        wake["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .is_some_and(|arr| arr.contains(&json!("schedule"))),
+        "les valeurs enum racine sont conservées en mode standard compact"
+    );
+}
+
+#[test]
+fn spec347_tool_schema_retourne_annuaire_et_schemas_a_0_jeton() {
+    let mut session = Session {
+        initialize_seen: true,
+        initialized: true,
+    };
+    let local_reader = crate::mcp_identity::local_catalogue_reader;
+    let parsed = dispatch_with_identity(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "bridget_tool_schema", "arguments": {} }
+        }),
+        &mut session,
+        &local_reader,
+    )
+    .expect("réponse JSON-RPC");
+    let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["version"], 1);
+    assert_eq!(payload["include_schema"], false);
+    assert_eq!(
+        payload["matches"].as_array().unwrap().len(),
+        full_discovery_tools().len()
+    );
+    assert!(payload["matches"][0].get("inputSchema").is_none());
+
+    let detail_parsed = dispatch_with_identity(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "bridget_tool_schema",
+                "arguments": { "names": ["bridget_delegate_graph", "bridget_wake"] }
+            }
+        }),
+        &mut session,
+        &local_reader,
+    )
+    .expect("réponse JSON-RPC");
+    let detail_payload: Value = serde_json::from_str(
+        detail_parsed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail_payload["include_schema"], true);
+    let matches = detail_payload["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert!(matches[0]["inputSchema"]["properties"].is_object());
+    assert!(matches[1]["inputSchema"]["properties"].is_object());
+}
+
+#[test]
+fn spec347_schema_local_sans_resolution_distante() {
+    let input = format!(
+        "{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"bridget_tool_schema","arguments":{"names":["bridget_wake"]}
+        }}),
+    );
+    let mut output = Vec::new();
+    let identity =
+        || -> Result<crate::mcp_identity::ResolvedIdentity, crate::mcp_identity::IdentityError> {
+            panic!("le catalogue local ne doit pas interroger le réseau")
+        };
+    serve_with(Cursor::new(input), &mut output, &identity, &execute_tool).unwrap();
+    let reply: Value =
+        serde_json::from_str(String::from_utf8(output).unwrap().lines().last().unwrap()).unwrap();
+    let body: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["matches"][0]["name"], "bridget_wake");
+    assert!(body["matches"][0]["inputSchema"]["properties"].is_object());
 }
