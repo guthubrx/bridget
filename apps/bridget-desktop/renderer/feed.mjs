@@ -18,6 +18,9 @@ export function updateFeed(host,thread,parts){
 }
 
 const contents=new WeakMap()
+export function resetRows(root){
+  contents.delete(root)
+}
 export function updateRows(root,parts){
   const rows=contents.get(root)||new Map()
   const next=new Map()

@@ -80,14 +80,16 @@ function compose(text,agent,context,parts,refs='') {
 }
 
 export class Actions {
-  constructor({store,bridge,workspace,archive,local,silenio,emit,stationLabel='Ce poste'}) {
+  constructor({store,bridge,workspace,archive,local,silenio,tracer,emit,stationLabel='Ce poste'}) {
     this.stationLabel=stationLabel
     this.archive=archive
+    this.tracer=tracer||null
     this.store=store;this.bridge=bridge;this.workspace=workspace;this.local=local;this.silenio=silenio||null;this.emit=emit
     this.running=new Map();this.checks=new Map();this.decisions=new Set();this.journals=new Map();this.releasing=new Set()
   }
   update(key,phase,details={}){
     const job=this.store.progress(key,phase,details)
+    this.tracer?.markJobPhase?.(key,job.phase)
     this.emit({type:'job',key,thread:job.thread,phase:job.phase})
     if(closed.has(job.phase)&&job.kind!=='delegate'&&job.kind!=='message')setImmediate(()=>this.release(job.thread))
     return job
@@ -519,6 +521,7 @@ export class Actions {
   }
   async dispatch(p,job){
     const {key,payload,kind}=job
+    this.tracer?.markJobPhase?.(key,'emitted')
     try {
       if(kind==='local'){
         this.update(key,'working',{details:{model:payload.local.model,machine:this.stationLabel,engine:'Ollama'}})
@@ -636,7 +639,11 @@ export class Actions {
   }
   async inspect(key){
     if(this.checks.has(key))return this.checks.get(key)
-    const checked=this.inspectOnce(key).finally(()=>this.checks.delete(key))
+    const started=performance.now()
+    const checked=this.inspectOnce(key).finally(()=>{
+      this.tracer?.markJobInspect?.(key,performance.now()-started)
+      this.checks.delete(key)
+    })
     this.checks.set(key,checked)
     return checked
   }

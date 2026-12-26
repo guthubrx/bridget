@@ -109,7 +109,7 @@ const send=(res,type,data,status=200)=>{
   res.writeHead(status,{'Content-Type':type})
   res.end(data)
 }
-export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=false}){
+export function createPortal({origin,label,devices,invoke,subscribe=null,requireSSO=true,tools=false}){
   const url=new URL(origin)
   requireThat(url.protocol==='https:'&&url.origin===origin,'Adresse sécurisée du bureau invalide.')
   const station=label?.trim()||url.host
@@ -204,6 +204,57 @@ export function createPortal({origin,label,devices,invoke,requireSSO=true,tools=
       }
       if(!writing&&path===logoPath)return send(res,types['.svg'],await readFile(join(renderer,logoPath)))
       throw new Problem(401,'Cet appareil doit être associé depuis les paramètres du bureau.')
+    }
+    if(!writing&&(path==='events'||path.startsWith('events?'))){
+      if(typeof subscribe!=='function')throw new Problem(404,'Flux temps réel indisponible.')
+      if(req.method==='HEAD'){
+        res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'private, no-cache, no-store'})
+        return res.end()
+      }
+      await limit('flux',id,40)
+      const stationParam=path.includes('?')?new URLSearchParams(path.slice(path.indexOf('?')+1)).get('station')||'':''
+      let ready=false,closed=false,keepAlive=null,lifetimeTimer=null,unsubscribe=null
+      const buffered=[]
+      const close=(destroy=false)=>{
+        if(closed)return
+        closed=true
+        clearInterval(keepAlive)
+        clearTimeout(lifetimeTimer)
+        const unsub=unsubscribe
+        unsubscribe=null
+        unsub?.()
+        if(!res.writableEnded&&!res.destroyed)res.end()
+        if(destroy&&!res.destroyed)res.destroy()
+      }
+      const sendEvent=event=>{
+        if(closed||res.writableEnded||res.destroyed)return
+        const frame='data: '+JSON.stringify(event)+'\n\n'
+        if(!ready){buffered.push(frame);return}
+        if(res.writableLength>4*1024*1024){close(true);return}
+        res.write(frame)
+      }
+      unsubscribe=subscribe({deviceId:id,station:stationParam,send:sendEvent,close})
+      req.socket?.setNoDelay?.(true)
+      req.socket?.setTimeout?.(0)
+      res.setHeader('Cache-Control','private, no-cache, no-store')
+      res.setHeader('X-Accel-Buffering','no')
+      res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8'})
+      res.flushHeaders?.()
+      ready=true
+      for(const frame of buffered)res.write(frame)
+      buffered.length=0
+      const maxStreamMs=Math.min((devices.policy().maximum||28800)*1000,3600*1000)
+      lifetimeTimer=setTimeout(()=>close(false),maxStreamMs)
+      lifetimeTimer.unref?.()
+      keepAlive=setInterval(()=>{
+        if(closed||res.writableEnded||res.destroyed||!devices.lookup(headers,principal,null,false)){close(false);return}
+        res.write(': keepalive\n\n')
+      },20000)
+      keepAlive.unref?.()
+      req.on('close',()=>close(false))
+      res.on('close',()=>close(false))
+      res.on('error',()=>close(true))
+      return
     }
     if(writing){
       if(path==='logout'){

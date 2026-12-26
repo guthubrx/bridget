@@ -1,17 +1,19 @@
 // Connexions directes. Les adresses, certificats et ports proviennent exclusivement
 // du profil privé. La fenêtre et la page ne manipulent que les identifiants.
-import { createServer, request } from 'node:https'
+import { Agent, createServer, request } from 'node:https'
 import { checkServerIdentity } from 'node:tls'
 import { X509Certificate } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { isIPv4 } from 'node:net'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { requireThat } from './store.mjs'
 import { bytes, readRequest, json, replyFailure, whileListening } from './network.mjs'
 
 export const stationId=id=>id!=='cle'&&typeof id==='string'&&/^[a-z0-9][a-z0-9-]{0,47}$/.test(id)
+export const PEER_SAFE_EVENTS=new Set(['service-ready','peer-stream-down','changed','remote-change','incoming','job','chunk','text','confirmed','issue'])
 const dns=id=>id+'.bridget.invalid'
 const personal=path=>{
   const st=lstatSync(path)
@@ -73,12 +75,29 @@ export function peerSettings(config,dir){
   }
   return {identity,peers,fingerprints,inbound:port(config.port),host:address(bind)}
 }
-export async function connectPeers({config,dir,receive,admin}){
+export async function connectPeers({config,dir,receive,admin,tracer=null}){
   const {id}=config
   const {identity,peers,fingerprints,inbound,host}=peerSettings(config,dir)
+  for(const peer of peers.values()){
+    // maxCachedSessions:0 garantit que checkServerIdentity vérifie l'empreinte à chaque poignée de main TLS.
+    peer.checkIdentity=(name,cert)=>checkServerIdentity(name,cert)||(cert.fingerprint256===peer.fp?undefined:Error(unverified))
+    peer.readAgent=new Agent({keepAlive:true,maxSockets:6,maxFreeSockets:2,keepAliveMsecs:30000,maxCachedSessions:0,
+      ...identity,ca:[peer.cert],checkServerIdentity:peer.checkIdentity})
+  }
+  const peerStreams=new Set()
+  const peerWatchers=new Map()
   async function handle(req,res){
     const from=fingerprints.get(req.socket.getPeerCertificate().fingerprint256)
     requireThat(req.socket.authorized&&from,'Poste non associé.')
+    if(req.method==='GET'&&req.url==='/bureau/1/events'){
+      req.socket.setNoDelay?.(true)
+      req.socket.setTimeout?.(0)
+      res.writeHead(200,{'Content-Type':'application/x-ndjson','Cache-Control':'no-store'})
+      res.write(JSON.stringify({type:'service-ready',station:id})+'\n')
+      peerStreams.add(res)
+      res.on('close',()=>peerStreams.delete(res))
+      return
+    }
     requireThat(req.method==='POST'&&req.url==='/bureau/1','Appel inconnu.')
     const packet=await readRequest(req,max)
     requireThat(packet?.version===version&&packet.to===id&&packet.from===from,'Identité ou version du poste invalide.')
@@ -115,30 +134,43 @@ export async function connectPeers({config,dir,receive,admin}){
     pending=listen().catch(()=>{if(!closing)timer=setTimeout(retry,30000)})
   }
   await listen()
-  async function invoke(to,op,body,device){
+  async function invoke(to,op,body,device,readOnly=false){
     const peer=peers.get(to)
     requireThat(peer,'Poste non associé.')
     const data=JSON.stringify({version,from:id,to,op,device,body})
     requireThat(Buffer.byteLength(data)<=max,'Appel trop volumineux. Réduisez la taille de l’envoi.')
-    const selected={...identity,ca:[peer.cert],host:peer.host,port:peer.port,servername:dns(to),agent:false,
-      checkServerIdentity:(name,cert)=>checkServerIdentity(name,cert)||(cert.fingerprint256===peer.fp?undefined:Error(unverified))}
+    const selected=readOnly?{host:peer.host,port:peer.port,servername:dns(to),agent:peer.readAgent}:
+      {...identity,ca:[peer.cert],host:peer.host,port:peer.port,servername:dns(to),agent:false,checkServerIdentity:peer.checkIdentity}
+    const started=performance.now()
     return new Promise((resolve,reject)=>{
+      let reused=false
+      const doneError=err=>{
+        tracer?.recordPeer?.({to,op,name:body?.name||body?.action||'',durationMs:performance.now()-started,reused,error:err})
+        reject(err)
+      }
       const req=request({...selected,path:'/bureau/1',method:'POST',
         headers:{'content-type':'application/json','content-length':Buffer.byteLength(data)}},async res=>{
         let result
         try{result=JSON.parse((await bytes(res,32*1024*1024)).toString())}
-        catch{reject(Error(offline));return}
-        if(result?.ok&&res.statusCode===200)resolve(result.value)
-        else reject(Object.assign(Error(result?.error||offline),{status:res.statusCode}))
+        catch{doneError(Error(offline));return}
+        if(result?.ok&&res.statusCode===200){
+          tracer?.recordPeer?.({to,op,name:body?.name||body?.action||'',durationMs:performance.now()-started,reused,error:null})
+          resolve(result.value)
+        }
+        else doneError(Object.assign(Error(result?.error||offline),{status:res.statusCode}))
       })
       const opening=setTimeout(()=>req.destroy(),5000)
-      req.on('socket',socket=>socket.once('secureConnect',()=>clearTimeout(opening)))
+      req.on('socket',socket=>{
+        reused=Boolean(req.reusedSocket||socket.authorized&&!socket.connecting)
+        if(reused)clearTimeout(opening)
+        else socket.once('secureConnect',()=>clearTimeout(opening))
+      })
       req.on('close',()=>clearTimeout(opening))
       req.on('error',error=>{
         const certificate=error.message===unverified||/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER/.test(error.code||'')
-        reject(Object.assign(Error(certificate?unverified:offline),{temporary:transient.has(error.code)}))
+        doneError(Object.assign(Error(certificate?unverified:offline),{temporary:transient.has(error.code)}))
       })
-      req.setTimeout(op==='admin'&&!['anchorScope','anchors','measures'].includes(body?.action)?3600000:body?.name==='changes'?6000:125000,()=>req.destroy())
+      req.setTimeout(op==='admin'&&!['anchorScope','anchors','measures'].includes(body?.action)?3600000:body?.name==='changes'?6000:readOnly&&reused?15000:125000,()=>req.destroy())
       req.end(data)
     })
   }
@@ -152,14 +184,15 @@ export async function connectPeers({config,dir,receive,admin}){
   }
   async function consult(to,q,device){
     const summary=q.name==='tree'||q.name==='thread'&&Object.keys(q.params).length===1&&q.params.id
-    const read=['tree','thread','changes','stations','piece','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','directory'].includes(q.name)
+    const read=['tree','thread','changes','stations','piece','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','directory','diagnostics'].includes(q.name)||
+      q.name==='storageMaintenance'&&q.params?.action!=='run'
     const request=async()=>{
-      try{return await invoke(to,'view',q,device)}
+      try{return await invoke(to,'view',q,device,read)}
       catch(error){
         if(!read&&[offline,unverified].includes(error.message))
           throw Error(error.message+' Vérifiez le résultat sur le poste du fil avant de répéter cette action.')
         if(!read||!error.temporary)throw error
-        return invoke(to,'view',q,device)
+        return invoke(to,'view',q,device,false)
       }
     }
     if(!summary)return request()
@@ -183,17 +216,129 @@ export async function connectPeers({config,dir,receive,admin}){
     }
     return value
   }
+  function notify(data){
+    if(!peerStreams.size||!PEER_SAFE_EVENTS.has(data?.type))return
+    const line=JSON.stringify({...data,station:id})+'\n'
+    for(const res of peerStreams){
+      if(res.writableLength>4*1024*1024)res.destroy()
+      else res.write(line)
+    }
+  }
+  function openPeerWatcher(to){
+    const peer=peers.get(to)
+    requireThat(peer,'Poste non associé.')
+    let watcher=peerWatchers.get(to)
+    if(watcher)return watcher
+    watcher={listeners:new Set(),req:null,rl:null,timer:null,active:false,gen:0,retryDelayMs:2000}
+    peerWatchers.set(to,watcher)
+    const connect=()=>{
+      if(closing||!watcher.listeners.size||watcher.active)return
+      const myGen=++watcher.gen
+      watcher.active=true
+      const selected={...identity,ca:[peer.cert],host:peer.host,port:peer.port,servername:dns(to),agent:false,
+        checkServerIdentity:peer.checkIdentity}
+      const req=watcher.req=request({...selected,path:'/bureau/1/events',method:'GET'},res=>{
+        if(myGen!==watcher.gen||!watcher.listeners.size){res.destroy();return}
+        if(res.statusCode!==200){
+          // Pair sur une version antérieure sans /bureau/1/events : notifier le repli polling et ne pas boucler à 2 s.
+          watcher.retryDelayMs=60000
+          for(const fn of watcher.listeners){
+            try{fn({type:'peer-stream-down',station:to})}catch{/* isolé */}
+          }
+          res.resume()
+          return
+        }
+        watcher.retryDelayMs=2000
+        const rl=watcher.rl=createInterface({input:res})
+        rl.on('error',()=>rl.close())
+        res.on('error',()=>rl.close())
+        rl.on('line',raw=>{
+          if(closing||myGen!==watcher.gen||!watcher.listeners.size)return
+          let parsed
+          try{parsed=JSON.parse(raw)}catch{return}
+          if(!PEER_SAFE_EVENTS.has(parsed?.type))return
+          const payload={...parsed,station:to}
+          for(const fn of watcher.listeners){
+            try{fn(payload)}catch{/* Un abonné en erreur n'arrête pas les autres. */}
+          }
+        })
+      })
+      const opening=setTimeout(()=>req.destroy(),5000)
+      req.on('socket',socket=>{
+        socket.setNoDelay?.(true)
+        socket.setTimeout?.(0)
+        socket.once('secureConnect',()=>clearTimeout(opening))
+      })
+      req.on('error',()=>{})
+      req.on('close',()=>{
+        clearTimeout(opening)
+        if(myGen!==watcher.gen)return
+        watcher.rl?.close()
+        watcher.rl=null
+        watcher.req=null
+        watcher.active=false
+        if(!closing&&watcher.listeners.size){
+          for(const fn of watcher.listeners){
+            try{fn({type:'peer-stream-down',station:to})}catch{/* isolé */}
+          }
+          clearTimeout(watcher.timer)
+          watcher.timer=setTimeout(connect,watcher.retryDelayMs)
+          watcher.timer.unref?.()
+        }
+      })
+      req.end()
+    }
+    watcher.connect=connect
+    return watcher
+  }
+  function subscribeEvents(to,listener){
+    const watcher=openPeerWatcher(to)
+    watcher.listeners.add(listener)
+    watcher.connect()
+    return ()=>{
+      watcher.listeners.delete(listener)
+      if(!watcher.listeners.size){
+        watcher.gen++
+        clearTimeout(watcher.timer)
+        watcher.rl?.close()
+        watcher.req?.destroy()
+        watcher.active=false
+        peerWatchers.delete(to)
+      }
+    }
+  }
   return {
     list:()=>[...peers.values()].map(({id,label,origin})=>({id,label,origin})),
     call:consult,
+    notify,
+    subscribeEvents,
     forget:device=>{for(const [k,v] of copies)if(v.device===device)remove(k)},
-    manage:(to,body)=>invoke(to,'admin',body),
+    manage:(to,body)=>invoke(to,'admin',body,undefined,body?.action==='measures'||body?.action==='anchorScope'||body?.action==='anchors'||body?.action==='list'),
     incoming:()=>server.listening,
     async close(){
       closing=true
       clearTimeout(timer)
+      for(const res of peerStreams){
+        try{res.end();res.destroy()}catch{/* déjà fermé */}
+      }
+      peerStreams.clear()
+      for(const watcher of peerWatchers.values()){
+        watcher.gen++
+        clearTimeout(watcher.timer)
+        watcher.rl?.close()
+        watcher.req?.destroy()
+      }
+      peerWatchers.clear()
+      for(const peer of peers.values())peer.readAgent?.destroy()
       await pending
-      if(server.listening)await new Promise(resolve=>server.close(resolve))
+      if(server.listening){
+        server.closeIdleConnections?.()
+        await new Promise(resolve=>{
+          const killTimer=setTimeout(()=>server.closeAllConnections?.(),1500)
+          killTimer.unref?.()
+          server.close(()=>{clearTimeout(killTimer);resolve()})
+        })
+      }
     }
   }
 }

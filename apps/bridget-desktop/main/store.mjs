@@ -38,15 +38,20 @@ export class Store {
       mkdirSync(dirname(file),{recursive:true,mode:0o700})
       if(existsSync(file)) requireThat(lstatSync(file).isFile(),'Base locale invalide.')
     }
+    const freshDb=file===':memory:'||!existsSync(file)||lstatSync(file).size===0
     this.db=new DatabaseSync(file)
     this.statements=new Map()
     this.db.function('fold',{deterministic:true},s=>s.toLowerCase().normalize('NFC'))
     if (file!==':memory:') chmodSync(file,0o600)
+    if (freshDb) this.db.exec('PRAGMA auto_vacuum=INCREMENTAL;')
     this.db.exec(`
       PRAGMA foreign_keys=ON;
       PRAGMA journal_mode=WAL;
       PRAGMA busy_timeout=3000;
       PRAGMA synchronous=FULL;
+      PRAGMA temp_store=MEMORY;
+      PRAGMA cache_size=-32768;
+      PRAGMA journal_size_limit=67108864;
       CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY, settings TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, root TEXT NOT NULL UNIQUE,
         common TEXT NOT NULL, identity TEXT NOT NULL, settings TEXT NOT NULL DEFAULT '{}', collapsed INTEGER DEFAULT 0);
