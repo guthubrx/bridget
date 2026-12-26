@@ -251,7 +251,7 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
         ),
         "task_unavailable" => (
             "Utilisez l’identifiant réel renvoyé par l’admission, depuis son parent propriétaire.",
-            "Cette session ne peut pas lire cette tâche avec cet identifiant : le suivi natif (bridget_task_status) est réservé au parent propriétaire et ne s’applique pas à la session exécutante. Ce refus ne distingue pas une tâche absente d’une tâche hors de ses droits. La session exécutante reçoit son budget de ronde dans sa carte de mission et une pré-alerte avant échéance pour les rondes d’au moins 5 min. Vérifier l’identifiant et la session propriétaire ; ne pas utiliser un identifiant fictif et ne pas demander à un autre agent de contourner la propriété. Ne pas relancer une mission pour tester la lecture.",
+            "Cette session ne peut pas lire cette tâche avec cet identifiant : le suivi natif (bridget_task_status) est réservé au parent propriétaire et ne s’applique pas à la session exécutante. Ce refus ne distingue pas une tâche absente d’une tâche hors de ses droits. La session exécutante reçoit son budget de ronde dans sa carte de mission et une pré-alerte avant échéance pour les rondes d’au moins 5 min. Après une interruption, le même nom d’agent ne suffit pas à prouver la reprise de la session propriétaire. Faites vérifier le rattachement de la session et son mandat avec le reçu d’origine, sans changer les droits. Ne demandez pas de résultat à un autre agent. Ne pas relancer une mission pour tester la lecture.",
             Some("task_id"),
         ),
         "agent_type_unknown" => (
@@ -818,6 +818,7 @@ mod tests {
         assert!(unavailable_recovery.contains("ne distingue pas"));
         assert!(unavailable_recovery.contains("session exécutante"));
         assert!(unavailable_recovery.contains("budget de ronde"));
+        assert!(unavailable_recovery.contains("sans changer les droits"));
         assert!(
             refusal("origin_request_invalid").unwrap()["detail"]["recovery"]
                 .as_str()

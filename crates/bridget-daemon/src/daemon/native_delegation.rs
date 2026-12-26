@@ -7780,6 +7780,10 @@ mod incident240_tests {
             );
             assert!(!message.contains("a refusé les droits"));
         }
+        let source =
+            remote_start_error_message("remote_start_failed:permission_source_unavailable")
+                .unwrap();
+        assert!(source.contains("session propriétaire") && source.contains("sans élargir"));
         assert!(remote_start_error_message("remote_start_failed:unknown with secret").is_none());
         assert!(
             remote_start_error_message("remote_start_failed")
@@ -9116,6 +9120,11 @@ fn remote_start_error_message(error: &str) -> Option<&'static str> {
         if code == "model_not_accepted" {
             return Some(
                 "Laisser Bridget choisir le modèle, ou en prendre un autre parmi ceux que le programme annonce pour cette connexion (bridget delegate --catalogue --observed). Le programme du fournisseur a refusé le modèle de cette tâche à l’ouverture de session ; aucun travail n’a commencé. Ce refus peut être passager, ou venir d’un quota épuisé qui masque des modèles : consulter bridget_usage. Bridget écarte ce modèle 15 minutes sur ce compte, 6 heures si le refus se répète. Si ce modèle est indispensable et que le refus persiste avec du quota, demander à l’utilisateur de vérifier l’abonnement de ce compte. Conserver tâche, clé et fichiers ; ce refus concerne cette tâche, les autres travaux autorisés suivent leur propre état.",
+            );
+        }
+        if code == "permission_source_unavailable" {
+            return Some(
+                "Conservez cette tâche et sa clé. Faites vérifier la liaison de la session propriétaire et le dossier sur son poste d’origine. Bridget n’a pas pu vérifier la source des droits avant la remise de la consigne. La cause exacte reste inconnue. Vérifiez le reçu et l’arrêt avant toute nouvelle demande, sans élargir les droits. Les autres travaux autorisés peuvent continuer.",
             );
         }
         if code == "negotiation_failed" {
@@ -14606,6 +14615,17 @@ fn start_refusal_code(
     }
 }
 
+// Les demandes interactives sans autorité de tour figée gardent leur
+// instance propriétaire. Sans sa route, une preuve sur le coordinateur
+// pourrait vérifier le mauvais disque. Recontrôler aussi après les E/S.
+fn check_release_owner(st: &DaemonState, conn: &str, task: &Task) -> Result<(), String> {
+    match live_connection_identity(st, conn) {
+        Some((owner, instance)) if owner == task.owner && instance == task.owner_instance => Ok(()),
+        Some(_) => Err("permission_attestation_unavailable".into()),
+        None => Err("origin_binding_unavailable".into()),
+    }
+}
+
 /// `recovery` : même tâche et même enfant logique, commande nouvelle déjà
 /// persistée dans le plan, après fence et préparation (reprise198).
 fn start_remote_task_with(
@@ -14920,6 +14940,7 @@ fn start_remote_task_with(
     let fresh_attested = if admitted {
         None
     } else {
+        check_release_owner(&state.lock().recover_poison(), conn, &authority_task)?;
         match (thread, permission_proof) {
             (Some(expected_thread), Some(proof)) => {
                 let fresh = super::origin_proof::reattest(conn, proof, state)
@@ -14945,11 +14966,7 @@ fn start_remote_task_with(
             .ok_or("task_unavailable")?;
         if !admitted {
             recheck_attested_thread(&st, conn, thread)?;
-            if live_connection_identity(&st, conn)
-                != Some((task.owner.clone(), task.owner_instance.clone()))
-            {
-                return Err("permission_attestation_unavailable".into());
-            }
+            check_release_owner(&st, conn, &task)?;
         }
         let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
             return Err("invalid_record".into());

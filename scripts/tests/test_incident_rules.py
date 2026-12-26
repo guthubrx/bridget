@@ -40,6 +40,15 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_interrupted_parent_keeps_status_private_and_incident_visible(self):
+        for code, action in (("task_unavailable", "bridget_task_status"),
+                             ("remote_start_failed:permission_source_unavailable", "bridget_auto_delegate")):
+            for opts in ({}, {"blocking": True}, {"recovered": True}):
+                verdict = evaluate(code, action, **opts)
+                self.assertEqual(verdict["verdict"], "send")
+                self.assertIn("session", verdict["guidance"])
+                self.assertIn("sans relancer", verdict["guidance"])
+
     def test_restart_during_reservation_always_reported(self):
         for opts in ({}, {"blocking": True}, {"recovered": True}):
             result = evaluate("activation_pendant_reservation", "deploy-fleet", **opts)
