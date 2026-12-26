@@ -10,6 +10,7 @@ import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 import { heldList,refChips } from './branches.mjs'
 import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
+import { composerSilenioMarkup } from './silenio-ui.mjs'
 
 let editor=null
 let cachedVoices=null
@@ -125,6 +126,11 @@ export function controls(){
     vbar.innerHTML=vmark
     editor.voiceBar=vmark
   }
+  const sbar=$('.silenioBar'),smark=composerSilenioMarkup()
+  if(sbar&&editor.silenioBar!==smark){
+    sbar.innerHTML=smark
+    editor.silenioBar=smark
+  }
   prepareQuota()
   const delegate=$('#delegate')
   delegate.hidden=!enabled('bridget')
@@ -193,7 +199,7 @@ export function mountComposer(){
     '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier, coller une image)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre message reste dans le brouillon de ce fil jusqu’à l’envoi. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
     '<div class="line footbar">'+button('attach','Paperclip','','Joindre une copie locale d’un fichier. Les messages Bridget acceptent du texte. Les images nécessitent un modèle local compatible.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
-    '<span class="voiceBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
+    '<span class="voiceBar"></span><span class="silenioBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
     button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
   const field=$('#msg')
   field.value=f.draft.text

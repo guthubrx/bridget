@@ -9,6 +9,7 @@ import { Local } from './local.mjs'
 import { normalizeBriefLevel, normalizeBriefModel } from './spoken-brief.mjs'
 import { Actions, recentContext } from './actions.mjs'
 import { Links,suggest } from './links.mjs'
+import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.mjs'
 
 const withoutIdentity=({identity:_identity,...row})=>row
 function publicJob(job){
@@ -80,7 +81,20 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
   const s=new Store(join(dir,'desktop.db'))
   const workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,binary})
-  const local=new Local(workspace,{cli,env,audioCacheDir:join(dir,'audio-cache')})
+  const silenio=new SilenioClient({dir,store:s,env})
+  const initialProbe=silenio.refresh().catch(()=>{})
+  const isSilenioProtected=threadId=>{
+    try{return Boolean(threadId&&silenio.resolveForThread(threadId).effective.enabled)}
+    catch{return false}
+  }
+  const isSilenioLocalMasked=threadId=>{
+    try{
+      if(!threadId)return false
+      const eff=silenio.resolveForThread(threadId).effective
+      return Boolean(eff.enabled&&eff.maskLocal)
+    }catch{return false}
+  }
+  const local=new Local(workspace,{cli,env,audioCacheDir:join(dir,'audio-cache'),isSilenioProtected,isSilenioLocalMasked})
   const links=new Links(s)
   let stopping=false,prompt=null,preparing=null,draining=null
   const safeEmit=msg=>{if(!stopping) emit(msg)}
@@ -89,9 +103,12 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     else if(msg.type==='incoming'&&msg.key){
       actions.afterResult(s.job(msg.key))
       safeEmit({...msg,type:'job',phase:'finished'})
+    }else if(msg.type==='incoming'&&msg.thread){
+      actions.restoreThreadPending(msg.thread).catch(()=>{})
+      safeEmit(msg)
     }else safeEmit(msg)
   }})
-  const actions=new Actions({store:s,bridge,workspace,archive,local,emit:safeEmit,stationLabel})
+  const actions=new Actions({store:s,bridge,workspace,archive,local,silenio,emit:safeEmit,stationLabel})
   setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
   const project=id=>s.must('projects',id)
   // Après une demi-heure sans travail, Bridget arrête le programme de l'agent.
@@ -226,7 +243,13 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     }catch(error){s.setPref(saved,previous);throw error}
   }
   const commands={
-    tree:()=>{const tree=s.tree();return {...tree,projects:tree.projects.map(withoutIdentity)}},
+    tree:async()=>{
+      if(!silenio.cached.checkedAt){
+        await Promise.race([initialProbe,new Promise(r=>setTimeout(r,300).unref())])
+      }
+      const tree=s.tree()
+      return {...tree,projects:tree.projects.map(withoutIdentity),silenio:silenio.snapshot()}
+    },
     project:async()=>{
       const files=await pick('directory')
       if(!files?.length)return null
@@ -333,7 +356,10 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     view:values=>s.setPref('view',values),
     inbox:({id})=>s.inbox(id),
-    attachIncoming:({id,message,thread})=>s.attachIncoming(id,message,thread),
+    attachIncoming:({id,message,thread})=>{
+      s.attachIncoming(id,message,thread)
+      actions.restoreThreadPending(thread).catch(()=>{})
+    },
     seen:({id})=>s.markSeen(id),
     alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
     catalogue:({id,force})=>bridge.catalogue(project(id),force),
@@ -399,7 +425,28 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     models:()=>local.models(),
     voices:()=>local.voices(),
     briefModels:({all}={})=>local.briefModels({all:all===true}),
-    prepareBrief:({id})=>local.prepareBrief(s,id),
+    prepareBrief:({id})=>{
+      const m=s.one('SELECT thread FROM messages WHERE id=?',id)
+      if(m?.thread){
+        const briefModel=String(s.pref('prefs')?.briefModel||'auto')
+        if(!briefModel.startsWith('ollama:')&&silenio.resolveForThread(m.thread).effective.enabled){
+          throw Error('Le résumé vocal externe est bloqué sur une conversation protégée par Silenio. Choisissez un modèle Ollama local ou le texte complet.')
+        }
+      }
+      return local.prepareBrief(s,id)
+    },
+    silenioStatus:({force}={})=>silenio.refresh({force:force===true}),
+    silenioSetKey:({key})=>silenio.setKey(key),
+    silenioClearKey:()=>silenio.clearKey(),
+    silenioSaveScope:({scope,config})=>{
+      const valid=validateScopeKey(scope)
+      const clean=sanitizeScopeConfig(config)
+      s.setSilenioScope(valid,clean)
+      return {scope:valid,config:clean,scopes:s.silenioScopes()}
+    },
+    silenioPreview:({thread,text})=>silenio.previewForThread(thread,text),
+    silenioForget:({thread})=>silenio.forgetThread(thread),
+    silenioRestoreMessage:({id})=>actions.restoreMessage(Number(id)),
     agentVoice:async({id,voice,autoSpeak}={})=>{
       const prev=s.must('agents',id)
       const globalVoice=String((s.pref('prefs')||{}).voice||'').trim()
@@ -452,7 +499,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     iris:({id})=>links.iris(id),
   }
   return {
-    commands,store:s,bridge,workspace,actions,archive,
+    commands,store:s,bridge,workspace,actions,archive,silenio,
     closeTerminals,browse:path=>workspace.browse(path),
     async close(){
       await closeTerminals()

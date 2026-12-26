@@ -157,11 +157,13 @@ async function summarizeWithOllama(local,text,level,modelName){
 }
 
 export class SpokenBriefService {
-  constructor({local,cli,env,runner}={}){
+  constructor({local,cli,env,runner,isSilenioProtected,isSilenioLocalMasked}={}){
     this.local=local
     this.cli=cli
     this.env=env
     this.runner=runner||execBriefCli
+    this.isSilenioProtected=isSilenioProtected||null
+    this.isSilenioLocalMasked=isSilenioLocalMasked||null
     this.inflight=new Map()
     this.threadPrep=new Map()
   }
@@ -232,9 +234,12 @@ export class SpokenBriefService {
         projectDisabled=Boolean(project?.settings?.spokenBriefDisabled)
       }catch{ /* Fil ou projet absent dans un mock minimal. */ }
     }
-    const level=projectDisabled?'complet':normalizeBriefLevel(prefs.briefLevel)
     const modelPref=normalizeBriefModel(prefs.briefModel)
-    return {level,modelPref,projectDisabled}
+    const silenioProtected=Boolean(message?.thread&&this.isSilenioProtected?.(message.thread))
+    const silenioLocalMasked=Boolean(message?.thread&&this.isSilenioLocalMasked?.(message.thread))
+    const silenioBlocked=(silenioProtected&&!modelPref.startsWith('ollama:'))||silenioLocalMasked
+    const level=(projectDisabled||silenioBlocked)?'complet':normalizeBriefLevel(prefs.briefLevel)
+    return silenioBlocked?{level,modelPref,projectDisabled,silenioBlocked:true}:{level,modelPref,projectDisabled}
   }
   async generate(text,level,modelPref){
     if(modelPref.startsWith('ollama:')){

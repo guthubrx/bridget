@@ -7,6 +7,7 @@ import { stopVoice } from './conversation.mjs'
 import { browser,current,stations } from './client.mjs'
 import { fit } from './layout.mjs'
 import { pronunciationList } from './pronunciation.mjs'
+import { renderSilenioSettings, silenioDetected } from './silenio-ui.mjs'
 
 const names={bridget:'Bridget',kairn:'Kairn',iris:'Iris'}
 const captions={bridget:'Agents, messages, abonnements et missions. La connexion présente le bureau sous sa propre identité.',
@@ -520,6 +521,7 @@ function settings(id=''){
       ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],devices),
       section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
     section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
+    section('silenio','Silenio','Bureau','shield',4,['silenio','confidentialité','protection','masquage','dictionnaires','exceptions','clé','api'],renderSilenioSettings,silenioDetected),
     notices(),
     section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser'],execution),

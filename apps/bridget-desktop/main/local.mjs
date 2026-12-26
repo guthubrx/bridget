@@ -176,11 +176,13 @@ async function request(path,body,signal){
 }
 
 export class Local {
-  constructor(workspace,{cli,env,briefRunner,audioCacheDir,audioCacheMaxBytes}={}){
+  constructor(workspace,{cli,env,briefRunner,audioCacheDir,audioCacheMaxBytes,isSilenioProtected,isSilenioLocalMasked}={}){
     this.workspace=workspace
     this.active=new Map()
     this.voiceLangs=new Map()
-    this.brief=new SpokenBriefService({local:this,cli,env,runner:briefRunner})
+    this.isSilenioProtected=isSilenioProtected||null
+    this.isSilenioLocalMasked=isSilenioLocalMasked||null
+    this.brief=new SpokenBriefService({local:this,cli,env,runner:briefRunner,isSilenioProtected,isSilenioLocalMasked})
     this.pronunciations=new Pronunciations({ask:(words,model)=>this.brief.pronounce(words,model)})
     this.readings=new Map()
     this.audioCache=audioCacheDir?new AudioCache(audioCacheDir,{maxBytes:audioCacheMaxBytes}):null
@@ -280,6 +282,8 @@ export class Local {
   async transform(store,id,kind){
     const original=store.must('messages',id)
     const f=store.getThread(original.thread)
+    requireThat(!this.isSilenioLocalMasked?.(original.thread),
+      'La rédaction locale automatique est désactivée sur un fil où Silenio protège aussi Ollama.')
     const prefs=store.pref('prefs')
     if(kind==='title'&&f.manual)return null
     requireThat(original.role==='assistant'&&!original.meta.partial,'Il faut une réponse finale complète.')
@@ -305,6 +309,7 @@ export class Local {
     return text
   }
   async automatic(store,job){
+    if(this.isSilenioLocalMasked?.(job.thread))return false
     const prefs=store.pref('prefs')
     let changed=false
     if(prefs.autoSummary && job.result)changed=Boolean(await this.transform(store,job.result,'summary'))

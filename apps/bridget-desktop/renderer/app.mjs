@@ -10,6 +10,7 @@ import { startPanels,changeProject,leaveThread,renderPanel,restorePanels } from 
 import { startTransfers } from './transfer.mjs'
 import { startHistory } from './history.mjs'
 import { startSettings } from './settings.mjs'
+import { startSilenio } from './silenio-ui.mjs'
 import { prepareWork,startMissions } from './mission.mjs'
 import { startBranches } from './branches.mjs'
 import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
@@ -292,6 +293,7 @@ async function start(){
   startNavigation()
   startPanels()
   startSettings()
+  startSilenio()
   startHistory()
   startTransfers()
   startMissions()
