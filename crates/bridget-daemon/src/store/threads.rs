@@ -63,7 +63,7 @@ pub(crate) enum ThreadRefusal {
     InvalidSupersession,
     CapacityExceeded(&'static str),
     ReceiptInvalid,
-    ReceiptObsolete,
+    ReceiptObsolete { previous_tail: bool },
     CursorConflict,
     CatchUpBehindCursor { acked_seq: u64 },
     RangeUnavailable,
@@ -873,8 +873,20 @@ fn apply_ack(
         return Ok(AckApplied::Refused(ThreadRefusal::ReceiptInvalid));
     };
     if receipt_id != receipt {
-        // La ligne courante prouve la différence, pas l'origine du reçu fourni.
-        return Ok(AckApplied::Refused(ThreadRefusal::ReceiptObsolete));
+        // Les trois premiers groupes peuvent être courants et la fin reprise
+        // du dernier acquittement. Ce constat ne sert jamais à accepter un reçu.
+        const TAIL: usize = "00000000-0000-0000-".len();
+        let previous_tail = receipt.split_at_checked(TAIL).is_some_and(|(start, end)| {
+            receipt.len() == 36
+                && receipt_id.starts_with(start)
+                && member
+                    .last_ack_receipt
+                    .as_deref()
+                    .is_some_and(|last| last.ends_with(end))
+        });
+        return Ok(AckApplied::Refused(ThreadRefusal::ReceiptObsolete {
+            previous_tail,
+        }));
     }
     if u64_of(base_seq) != member.acked_seq {
         return Ok(AckApplied::Refused(ThreadRefusal::CursorConflict));

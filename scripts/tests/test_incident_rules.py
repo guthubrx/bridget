@@ -101,6 +101,8 @@ class RulesTests(unittest.TestCase):
         result = evaluate(code, action, facts=facts)
         self.assertEqual(result["verdict"], "expected")
         self.assertIn("recopiez la valeur exacte", result["next_action"])
+        self.assertIn("cinq groupes", result["next_action"])
+        self.assertIn("reçu précédent", result["next_action"])
         self.assertEqual(evaluate(code, action, facts=facts, blocking=True)["verdict"], "send")
         self.assertEqual(evaluate(code, action, facts=facts, unexpected=True)["verdict"], "send")
         self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")

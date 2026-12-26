@@ -935,6 +935,12 @@ automatiquement le départ suivant : ni `from_seq`/`to_seq` en MCP, ni
 n'avance pas le repère. Une limite de 200 est un maximum, pas une promesse de
 200 entrées : la borne de 60 Kio peut arrêter la page plus tôt. Ne pas filtrer
 les corps puis acquitter automatiquement les seuls reçus.
+En cas de `receipt_obsolete`, comparez les cinq groupes de la valeur envoyée
+avec ceux du `receipt` renvoyé par `read` sur ce fil. Les deux derniers peuvent
+provenir de la page précédente. Relisez la page et utilisez son reçu entier,
+sans le reconstituer. Vérifiez que `acked_seq` atteint le `through_seq` lu.
+Si la valeur exacte reste refusée, signalez le fil et les heures des appels.
+
 Les entrées propres apparaissent
 aussi en lecture. Après une perte de contexte, relire explicitement avec `history`
 (`from_seq`, `to_seq` figé au `snapshot_seq` rendu, `next_from_seq`) : le repère
