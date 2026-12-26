@@ -9357,6 +9357,47 @@ struct GraphExecIdentityGuard {
     installed: bool,
 }
 
+impl GraphExecIdentityGuard {
+    // Un graphe peut survivre au tour interactif qui l’a créé. Pour une nouvelle
+    // mission seulement, reprendre la preuve courante si seul le tour a changé.
+    // Les continuations et les contrôles avant remise restent stricts.
+    fn new_launch_permissions(&self, graph: &NativeGraphRecord) -> Option<ProviderPermissions> {
+        let frozen = graph.attested_permissions.as_ref()?;
+        if self.installed
+            || frozen.source != "native_wrapper"
+            || frozen.provider_instance_id != graph.owner_instance
+            || frozen.provider_session_id.is_empty()
+            || frozen.run_id.is_empty()
+        {
+            return Some(frozen.clone());
+        }
+        let st = self.state.lock().recover_poison();
+        // Chez un enfant géré, le tour désigne la mission, jamais une relève.
+        if !st.managed_by_instance.contains_key(&graph.owner_instance)
+            && matches!(st.delegation_store.for_child(&graph.owner), Ok(None))
+            && !st.native_permission_refusals.contains_key(&self.conn_id)
+            && let Some((live, None)) = st.native_permission_facts.get(&self.conn_id)
+            && !live.run_id.is_empty()
+            && live.run_id != frozen.run_id
+            && let Ok(Some(current)) = super::native_delegation::parent_fact_pub(
+                &st,
+                &graph.owner,
+                &graph.owner_instance,
+                None,
+                None,
+            )
+            && &current == live
+        {
+            let mut expected = frozen.clone();
+            expected.run_id.clone_from(&current.run_id);
+            if expected == current {
+                return Some(current);
+            }
+        }
+        Some(frozen.clone())
+    }
+}
+
 impl Drop for GraphExecIdentityGuard {
     fn drop(&mut self) {
         if self.installed {
@@ -12039,11 +12080,11 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                 format!("bridget-graph-{}", &step_id),
                 move || {
                     let response = match prepare_exec_conn(&graph_snapshot, &step_id, &state_bg) {
-                        Ok((exec_conn, _guard)) => {
+                        Ok((exec_conn, guard)) => {
                             admit_graph_delegation_with_retry(
                                 &exec_conn,
                                 delegation,
-                                graph_snapshot.attested_permissions.clone(),
+                                guard.new_launch_permissions(&graph_snapshot),
                                 None,
                                 None,
                                 &state_bg,
@@ -12214,10 +12255,10 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     let exec_tag = format!("{step_id}-verify-t{tier}-i{iteration}");
                     let (response, used_orth_fallback) =
                         match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                            Ok((exec_conn, _guard)) => admit_graph_delegation_with_retry(
+                            Ok((exec_conn, guard)) => admit_graph_delegation_with_retry(
                                 &exec_conn,
                                 delegation,
-                                graph_snapshot.attested_permissions.clone(),
+                                guard.new_launch_permissions(&graph_snapshot),
                                 None,
                                 None,
                                 &state_bg,
@@ -12488,7 +12529,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     let mut fallback_response: Option<DaemonToWrapper> = None;
 
                     match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                        Ok((exec_conn, _guard)) => {
+                        Ok((exec_conn, guard)) => {
                             if let Some(ptid) = continue_task_id.as_deref() {
                                 let cont_resp = continue_graph_task_with_retry(
                                     &exec_conn,
@@ -12513,7 +12554,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                 let (resp, _) = admit_graph_delegation_with_retry(
                                     &exec_conn,
                                     fallback_delegation,
-                                    graph_snapshot.attested_permissions.clone(),
+                                    guard.new_launch_permissions(&graph_snapshot),
                                     None,
                                     None,
                                     &state_bg,
@@ -12713,7 +12754,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     let mut fallback_response: Option<DaemonToWrapper> = None;
 
                     match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                        Ok((exec_conn, _guard)) => {
+                        Ok((exec_conn, guard)) => {
                             if let Some(tid) = continue_task_id.as_deref() {
                                 let cont_resp = continue_graph_task_with_retry(
                                     &exec_conn,
@@ -12736,7 +12777,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                 let (resp, _) = admit_graph_delegation_with_retry(
                                     &exec_conn,
                                     fallback_delegation,
-                                    graph_snapshot.attested_permissions.clone(),
+                                    guard.new_launch_permissions(&graph_snapshot),
                                     None,
                                     None,
                                     &state_bg,
@@ -12956,11 +12997,11 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                 move || {
                     let exec_tag = format!("{step_id}-esc-c{candidate_id}-prod");
                     let response = match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                        Ok((exec_conn, _guard)) => {
+                        Ok((exec_conn, guard)) => {
                             admit_graph_delegation_with_retry(
                                 &exec_conn,
                                 delegation,
-                                graph_snapshot.attested_permissions.clone(),
+                                guard.new_launch_permissions(&graph_snapshot),
                                 None,
                                 None,
                                 &state_bg,
@@ -13189,11 +13230,11 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     let aligned_verify_machine = delegation.machine_id.clone();
                     let exec_tag = format!("{step_id}-esc-c{candidate_id}-ver");
                     let response = match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
-                        Ok((exec_conn, _guard)) => {
+                        Ok((exec_conn, guard)) => {
                             admit_graph_delegation_with_retry(
                                 &exec_conn,
                                 delegation,
-                                graph_snapshot.attested_permissions.clone(),
+                                guard.new_launch_permissions(&graph_snapshot),
                                 None,
                                 None,
                                 &state_bg,
@@ -13575,6 +13616,95 @@ mod tests {
         step.convergence = None;
         step.convergence_state = None;
         step
+    }
+
+    #[test]
+    fn graph_turn_renewal_only_uses_the_same_live_interactive_parent_for_new_work() {
+        let (mut st, _config) =
+            super::super::presence_tests::state_with_registered_agent("graph-turn");
+        let (writer, _reader) = super::super::presence_tests::control_socket("graph-turn");
+        st.connections.insert("conn-1".into(), writer);
+        let mut graph = graph332(vec![item332("lots")]);
+        (graph.owner, graph.owner_instance) = live_connection_identity(&st, "conn-1").unwrap();
+        let frozen = ProviderPermissions {
+            version: 1,
+            source: "native_wrapper".into(),
+            run_id: "initial".into(),
+            provider_session_id: "same-session".into(),
+            provider_instance_id: graph.owner_instance.clone(),
+            revision: 1,
+            driver: "codex_app_server".into(),
+            cwd: "/tmp/graph-turn".into(),
+            runtime_mode: "full-access".into(),
+            interaction_mode: "default".into(),
+            provider_policy: json!({"kind":"codex","approval_policy":"never","approvals_reviewer":"user",
+                "sandbox_policy":{"type":"dangerFullAccess"}}),
+        };
+        graph.attested_permissions = Some(frozen.clone());
+        let before = graph.clone();
+        let mut fresh = frozen.clone();
+        fresh.run_id = "next".into();
+        st.native_permission_facts
+            .insert("conn-1".into(), (fresh.clone(), None));
+        let state = Arc::new(Mutex::new(st));
+        let (_, guard) = prepare_exec_conn(&graph, "lots-map-4", &state).unwrap();
+        assert_ne!(graph.attested_permissions.as_ref(), Some(&fresh));
+        assert_eq!(guard.new_launch_permissions(&graph), Some(fresh.clone()));
+        state
+            .lock()
+            .unwrap()
+            .managed_by_instance
+            .insert(graph.owner_instance.clone(), "mission".into());
+        assert_eq!(guard.new_launch_permissions(&graph), Some(frozen.clone()));
+        state
+            .lock()
+            .unwrap()
+            .managed_by_instance
+            .remove(&graph.owner_instance);
+        let mut other = graph.clone();
+        other.owner_instance = "offline".into();
+        let (_, offline) = prepare_exec_conn(&other, "offline", &state).unwrap();
+        assert!(offline.installed);
+        assert_eq!(offline.new_launch_permissions(&other), Some(frozen.clone()));
+        assert_eq!(graph, before);
+        for (field, value) in [
+            ("provider_session_id", json!("different")),
+            ("provider_instance_id", json!("different")),
+            ("version", json!(2)),
+            ("revision", json!(2)),
+            ("cwd", json!("/elsewhere")),
+            ("driver", json!("other")),
+            ("runtime_mode", json!("other")),
+            ("interaction_mode", json!("plan")),
+            ("provider_policy", json!({})),
+            ("source", json!("provider_turn")),
+            ("run_id", json!("")),
+        ] {
+            let mut fact = serde_json::to_value(&fresh).unwrap();
+            fact[field] = value;
+            state.lock().unwrap().native_permission_facts.insert(
+                "conn-1".into(),
+                (serde_json::from_value(fact).unwrap(), None),
+            );
+            assert_eq!(
+                guard.new_launch_permissions(&graph),
+                Some(frozen.clone()),
+                "{field}"
+            );
+        }
+        state
+            .lock()
+            .unwrap()
+            .native_permission_facts
+            .insert("conn-1".into(), (fresh.clone(), Some("unrelated".into())));
+        assert_eq!(guard.new_launch_permissions(&graph), Some(frozen.clone()));
+        state
+            .lock()
+            .unwrap()
+            .native_permission_facts
+            .remove("conn-1");
+        assert_eq!(guard.new_launch_permissions(&graph), Some(frozen));
+        assert_eq!(graph, before);
     }
 
     #[test]

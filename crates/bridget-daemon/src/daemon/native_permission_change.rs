@@ -29,7 +29,7 @@ const FIELDS: &[&str] = &[
     "permission_sources",
 ];
 const OTHER_WORK: &str = "Ce refus ne vous demande pas de suspendre vos autres chantiers. Continuez leurs travaux autorisés selon leur propre état. Leur lancement reste soumis aux contrôles habituels de Bridget.";
-const HUMAN: &str = "Vous pouvez actualiser l’attestation de votre propre session avec bridget_session. Si un nouveau lancement autorisé échoue encore avec ce code après cette actualisation, transmettez task_id, request_id et detail.permission_change au responsable Bridget. Relire l’erreur d’une ancienne tâche ne constitue pas un nouvel échec. N’attendez pas une maintenance globale pour ce seul refus. Demandez une décision à l’utilisateur seulement si un changement réel de droits ou de session sort de votre mandat.";
+const HUMAN: &str = "Bridget vérifie les permissions de la session propriétaire au lancement. Si ce refus bloque la relève ou se répète, transmettez task_id, request_id et detail.permission_change au responsable Bridget. Relire l’erreur d’une ancienne tâche ne constitue pas un nouvel échec. N’attendez pas une maintenance globale pour ce seul refus. Demandez une décision à l’utilisateur seulement si un changement réel de droits ou de session sort de votre mandat.";
 
 pub(super) fn code(stage: &str, fields: &[&str]) -> String {
     let code = format!("permission_changed:{stage}:{}", fields.join(","));
@@ -158,7 +158,7 @@ fn message(code: &str) -> String {
 pub(super) fn failure(code: &str) -> Value {
     json!({"status":"refused","code":"permission_changed","message":message(code),
         "detail":{"permission_change":projection(code),
-        "recovery":format!("Pour cette demande : conservez sa request_id et ses paramètres. Lisez son reçu et, si une tâche existe, son statut. Une réponse perdue ou une admission pending peut encore aboutir : ne créez pas de doublon. Une tâche failed ou cancelled ne redémarre pas avec son ancienne clé ; suivez le conseil de son statut. Actualisez l’attestation de CE demandeur avec bridget_session. {OTHER_WORK}"),
+        "recovery":format!("Pour cette demande : conservez sa request_id et ses paramètres. Lisez son reçu et, si une tâche existe, son statut. Une réponse perdue ou une admission pending peut encore aboutir : ne créez pas de doublon. Une tâche failed ou cancelled ne redémarre pas avec son ancienne clé ; suivez le conseil de son statut. Pour un graphe, consultez bridget_graph_status et laissez la relève automatique agir. Ne soumettez pas de nouveau graphe. {OTHER_WORK}"),
         "human_action":HUMAN}})
 }
 pub(super) fn project_task(task: &Task, view: &mut Value) {
@@ -186,13 +186,14 @@ pub(super) fn project_task(task: &Task, view: &mut Value) {
     }
     view["detail"]["permission_change"] = projection(raw);
     let action = if task.terminal() && task.cleanup_done && workspace_report_ready(task) {
-        "Cette tentative est arrêtée. Pour reprendre SON travail : 1. Conservez les fichiers et vérifiez le dossier ; report_unavailable impose une inspection du dossier et de ses usages. 2. Clôturez la garde depuis le parent propriétaire, puis actualisez son attestation avec bridget_session. 3. Faites une nouvelle admission autorisée, avec nouvelle request_id et passation du seul travail restant. L’ancienne tâche ne redémarrera ni par Continue ni par rejeu de sa clé."
+        "Cette tentative est arrêtée. Pour reprendre SON travail : 1. Conservez les fichiers et vérifiez le dossier ; report_unavailable impose une inspection du dossier et de ses usages. 2. Clôturez la garde depuis le parent propriétaire. 3. Faites une nouvelle admission autorisée, avec nouvelle request_id et passation du seul travail restant. L’ancienne tâche ne redémarrera ni par Continue ni par rejeu de sa clé."
     } else if task.terminal() && task.cleanup_done {
         "Cette tentative est arrêtée, mais son rapport de dossier n’est pas encore disponible. Conservez les fichiers et demandez le statut de CETTE tâche avant de reprendre son travail. Ne créez pas de remplacement tant que le dossier n’est pas vérifié."
     } else {
         "Pour CETTE mission, Bridget n’a pas encore confirmé la fin de la tentative et la vérification du dossier. Conservez sa task_id, sa request_id et ses fichiers. Consultez son statut avant de reprendre SON travail. Ne rejouez pas ce refus comme un Start et ne créez pas de remplacement pendant cette vérification. Une attestation fraîche ne redémarre pas l’ancienne tâche."
     };
-    view["error_recovery"] = json!(format!("{action} {OTHER_WORK}"));
+    let graph = "Pour un lot de graphe, vérifiez d’abord bridget_graph_status. Ne remplacez aucun lot en cours ou en attente de relève automatique. Conservez les résultats acquis.";
+    view["error_recovery"] = json!(format!("{graph} {action} {OTHER_WORK}"));
     view["error_human_action"] = json!(HUMAN);
 }
 
@@ -290,8 +291,16 @@ mod tests {
         for raw in [
             "permission_changed",
             "permission_changed:before_start:revision",
+            "permission_changed:before_release_parent:run_id",
         ] {
             let view = failure(raw);
+            assert!(!view.to_string().contains("bridget_session"));
+            assert!(
+                view["detail"]["recovery"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bridget_graph_status")
+            );
             let advice = view["detail"]["recovery"].as_str().unwrap();
             assert!(view["message"].as_str().unwrap().contains("cette mission"));
             assert!(advice.contains("ne vous demande pas de suspendre vos autres chantiers"));
