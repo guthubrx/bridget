@@ -561,3 +561,25 @@ test('Seuls les reçus uniques des missions en cours désignent un compte par po
   assert.equal(publicLimits(data,now,false,status,rows).unidentified,undefined)
   assert.equal(publicLimits(data,now,false,status,rows).accounts[0].placements,undefined)
 })
+
+test('Une connexion par défaut peut porter un autre nom que le type de la mission',t=>{
+  const db=core(t)
+  for(const engine of ['antigravity','codex','claude','cursor']){
+    const connection=engine+'-serveur'
+    const email='prive@example.test'
+    db.prepare('INSERT INTO native_delegations VALUES (?,?,?,?)').run(engine,'instance',engine,
+      JSON.stringify({owner,state:'working',remote_placement:{machine_id:'serveur'},request:{agent_type:engine}}))
+    db.prepare('INSERT INTO auto_admission_receipts VALUES (?,?,?,?)').run(engine,owner,engine,
+      JSON.stringify({decision:{engine,connection_id:connection,machine_id:'serveur'}}))
+    const data={subscriptions:[{engine,account_email:email,windows:[]},{engine,account_email:'autre@example.test',windows:[]}]}
+    const profile={engine,machine_id:'serveur',connection_id:connection,agent_type:engine,account_email:email,auth_state:'authenticated'}
+    const status={known_machines:['serveur'],connections:[profile,{...profile,connection_id:'autre',account_email:'autre@example.test'}]}
+    const activity=()=>publicLimits(data,now,true,status,activeAssignments(db)).accounts.map(a=>a.placements[0].running)
+    assert.deepEqual(activity(),[1,0])
+    profile.agent_type='profil différent'
+    assert.deepEqual(activity(),[0,0])
+    profile.agent_type=engine
+    status.connections[1].covered_connections=[connection]
+    assert.deepEqual(activity(),[0,0])
+  }
+})

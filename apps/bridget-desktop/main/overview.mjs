@@ -306,9 +306,9 @@ export function activeAssignments(db){
       AND json_extract(d.payload,'$.completed_at') IS NULL
     GROUP BY d.task_id HAVING count(*)=1
   ) SELECT engine,coalesce(placed,machine) AS station,
-    CASE WHEN connection=agent AND (placed IS NULL OR placed=machine) THEN connection END AS confirmed,
-    count(*) AS total FROM running GROUP BY engine,station,confirmed`).all()
-    .map(r=>({engine:r.engine,machine:r.station,connection:r.confirmed,total:r.total}))
+    CASE WHEN placed IS NULL OR placed=machine THEN connection END AS confirmed,agent,
+    count(*) AS total FROM running GROUP BY engine,station,confirmed,agent`).all()
+    .map(r=>({engine:r.engine,machine:r.station,connection:r.confirmed,agent:r.agent,total:r.total}))
 }
 
 function readAssignments(path){
@@ -344,7 +344,8 @@ function connectionView(data,status,assignments){
         if(assignments&&email&&subscriptionKeys.get(accountKey(r.engine,email))?.length===1){
           const owns=(c,key)=>c.connection_id===key||list(c.covered_connections).includes(key)
           result.running=assignments.filter(a=>a.engine===r.engine&&a.machine===id&&a.connection&&
-            connected.some(c=>owns(c,a.connection))&&!current.some(c=>!matching.includes(c)&&owns(c,a.connection)))
+            connected.some(c=>owns(c,a.connection)&&a.agent&&(a.agent===a.connection||a.agent===c.agent_type))&&
+            !current.some(c=>!matching.includes(c)&&owns(c,a.connection)))
             .reduce((n,a)=>n+count(a.total),0)
         }
         return result
