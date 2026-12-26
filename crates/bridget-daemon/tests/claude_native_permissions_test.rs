@@ -139,6 +139,9 @@ fn run_mission_with(
     fs::set_permissions(&registry_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let listener = UnixListener::bind(&socket).unwrap();
+    // Darwin peut créer la socket en 0755. Le même contrôle que pour le
+    // service réel doit trouver un point de connexion privé.
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let (tx, rx) = mpsc::channel();
     let daemon = thread::spawn(move || {
@@ -384,6 +387,7 @@ fn spec094_claude_recoit_la_liste_fermee_des_outils_bridget_autorises() {
         .collect::<BTreeSet<_>>();
     let expected = [
         "bridget_who",
+        "bridget_tool_schema",
         // Session222 : catalogue des spécialistes en lecture.
         "bridget_specialists",
         "bridget_send",

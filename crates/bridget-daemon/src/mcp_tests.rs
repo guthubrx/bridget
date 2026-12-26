@@ -2488,7 +2488,7 @@ fn matrice_fr009_couvre_les_quinze_cas() {
                         case["name"]
                     );
                 }
-                assert_eq!(tools.len(), 41, "{}", case["name"])
+                assert_eq!(tools.len(), 42, "{}", case["name"])
             }
             "tools_twice" => assert_eq!(responses[1]["result"], responses[2]["result"]),
             "ping" => assert_eq!(responses.last().unwrap()["result"], json!({})),
@@ -2805,6 +2805,7 @@ fn catalogue_mcp_expose_exactement_les_quatre_verbes_du_greffe() {
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect::<BTreeSet<_>>();
     let expected = [
+        "bridget_tool_schema",
         "bridget_capabilities",
         "bridget_refresh_models",
         "bridget_read_commit_file",
@@ -4287,11 +4288,12 @@ fn mcp158_plafond_parent_garde_tous_les_outils() {
         .collect::<Vec<_>>();
     let socket = test_socket("mcp158-parent");
     let listener = UnixListener::bind(&socket).unwrap();
-    // Les paramètres queue invalides sont refusés avant le RPC CallerScope.
+    // La consultation des schémas reste locale et les paramètres de la file
+    // sont refusés avant CallerScope. Les deux refus sont testés ci-dessous.
     // Garder tous les noms dans l'oracle, compter seulement les vrais échanges.
     let count = names
         .iter()
-        .filter(|name| name.as_str() != "bridget_queue")
+        .filter(|name| !matches!(name.as_str(), "bridget_queue" | "bridget_tool_schema"))
         .count();
     let server = thread::spawn(move || {
         for _ in 0..count {

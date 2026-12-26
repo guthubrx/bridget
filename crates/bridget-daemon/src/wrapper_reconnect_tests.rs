@@ -890,6 +890,7 @@ fn spec091_politique_mcp_reste_octet_pour_octet_stable() {
             "env={HOME=\"/tmp/home\",BRIDGET_HOME=\"/tmp/state\",BRIDGET_SOCKET=\"/tmp/state/bridget.sock\"},",
             "tool_timeout_sec=3700,default_tools_approval_mode=\"prompt\",tools={",
             "bridget_who={approval_mode=\"approve\"},",
+            "bridget_tool_schema={approval_mode=\"approve\"},",
             "bridget_specialists={approval_mode=\"approve\"},",
             "bridget_send={approval_mode=\"approve\"},",
             "bridget_ledger={approval_mode=\"approve\"},",
@@ -959,6 +960,7 @@ fn spec094_codex_autorise_exactement_les_outils_de_communication_surs() {
     let policy = codex_mcp_override(&server).unwrap();
     for name in [
         "bridget_who",
+        "bridget_tool_schema",
         "bridget_send",
         "bridget_ledger",
         "bridget_journal",
@@ -998,8 +1000,9 @@ fn native148_claude_allows_native_delegation_without_global_mcp_approval() {
     append_claude_allowed_tools(&mut args);
     assert_eq!(args[0], "--allowedTools");
     let permitted: Vec<_> = args[1].split(',').collect();
-    assert_eq!(permitted.len(), 30);
+    assert_eq!(permitted.len(), 31);
     for tool in [
+        "bridget_tool_schema",
         "bridget_capabilities",
         "bridget_delegate",
         "bridget_auto_delegate",
