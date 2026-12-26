@@ -52,6 +52,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: make test-fiabilite
   tests-e2e-baseline:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Suit les échecs E2E préexistants recensés dans specs/260-assainissement-code/validation/base-echecs.txt
     continue-on-error: true
