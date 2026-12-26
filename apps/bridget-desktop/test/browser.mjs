@@ -406,7 +406,8 @@ try{
     assert.ok(fits,'Réglages du modèle accessibles à '+width+' px')
   }
   await page.keyboard.press('Escape')
-  await page.click('[data-act=theme]')
+  await page.click('[data-act=mobileWork]')
+  await page.click('#popup [data-act=theme]')
   await page.mouse.move(1,1)
   await page.waitForFunction(()=>document.getAnimations().every(a=>a.playState!=='running'||a.effect.getTiming().iterations===Infinity))
   await capture('web-05-sombre')

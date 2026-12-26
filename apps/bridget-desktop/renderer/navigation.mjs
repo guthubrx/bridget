@@ -1,6 +1,8 @@
-import { ancestry, identify, projectOf, glyphs } from './identity.mjs'
+import { agentBody,rowData,previewAgents } from './agent-peek.mjs'
+import { ancestry, projectOf } from './identity.mjs'
+import { emblem,loadMarks } from './project-marks.mjs'
 import { follows } from './follow-voice.mjs'
-import { peerTree } from './client.mjs'
+import { peerTree,changeStation,beginView,viewEpoch } from './client.mjs'
 import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
   popup,dismiss, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
@@ -56,30 +58,15 @@ function status(j){
 }
 const peers=new Map()
 let selectedStation='',selectedProject='',listening=false
-const scopeKey=(post,key)=>JSON.stringify(['bridget.icones',stations?.outboxOwner,post?.id,key])
-function identity(tree,post,type,id,skip=false,label){
-  return identify(ancestry(tree,type,id,label).slice(skip?1:0),key=>localStorage.getItem(scopeKey(post,key)))
-}
-function emblem(tree,post,type,id,fallback,label){
-  const picked=identity(tree,post,type,id,false,label)
-  return '<span class="identityMark" aria-hidden="true">'+icon(picked?.symbol||fallback,16)+'</span>'
-}
-function chooseMark(value){
-  const [type,id,label]=value.split(':')
-  const chain=ancestry(s,type,id)
-  if(!chain.length)return
-  const inherited=identity(s,stationNow,type,id,true,label)
-  const selected=identity(s,stationNow,type,id,false,label)
-  const d=dialog('Icône de '+chain[0].name,note(selected?'Choix de '+esc(selected.name):'Icône par défaut')+
-    '<div class="glyphGrid">'+glyphs.map((g,i)=>button('setMark',g,'',glyphNames[i],'',g,'aria-pressed="'+(selected?.symbol===g)+'"')).join('')+'</div>'+
-    button('setMark','Undo2',inherited?'Hériter de '+inherited.name:'Rétablir l’icône par défaut','Retirer le choix personnel.','fill'))
-  d.dataset.mark=scopeKey(stationNow,chain[0].key)
-}
-const glyphNames=['Calques','Dossier','Personne','Boussole','Carte','Cube','Voiture','Train','Immeuble','Relief','Route','Usine','Réseau','Serveur','Écran','Clé','Marteau','Plume','Document','Journal','Micro','Musique','Casque','Livre','Graphique','Sciences','Protection','Accès','Recherche','Photo','Étoile','Drapeau']
 const posts=()=>stations?.stations?.length?stations.stations:[{id:stationNow?.id,label:'Ce poste'}]
 const allowed=(tree,post,a)=>(!selectedStation||selectedStation===post?.id)&&(!selectedProject||selectedProject===projectOf(tree,a))&&(!listening||post===stationNow&&follows(a.latest))&&(!onlyPinned||a.favorite)
-function machine(post){
-  return '<span class="machine">'+icon(post?.local?'Laptop':'Monitor',12)+esc(post?.label||'Ce poste')+'</span>'
+let preview
+function agentTools(a,label){
+  const pin=button('pinAgent','Pin','',a.favorite?'Retirer l’épingle':'Épingler dans ce dossier','pinToggle',a.id,'aria-pressed="'+!!a.favorite+'"')
+  const snooze=isSnoozed(a)?button('wakeSnooze','BellRing','','Sortir ce fil de veille','',a.latest):
+    button('snoozeMenu','Clock3','','Mettre le dernier fil en veille','',a.latest)
+  const archive=button('archiveAndFreeze','Archive','','Archiver le dernier fil. Une fois tous les fils archivés, l’agent sera gelé à la fin de ses travaux.','',a.latest)
+  return '<span class="agentTools">'+(!s.offline&&!moving(a)?pin+(a.latest?snooze+archive:''):'')+contextButton('agent',a.id,a.name,label||'')+'</span>'
 }
 function federated(query,others=false){
   const q=fold(query),rows=[]
@@ -98,7 +85,7 @@ function federated(query,others=false){
       rows.push('<div class="menuTitle">'+esc(name)+' · '+esc(post.label)+'</div>')
       for(const a of list){
         if(here)rows.push(person(a,true))
-        else rows.push('<div class="aRow"><button class="person" data-act="visitPeer" data-id="'+esc(JSON.stringify([post.id,a.id]))+'">'+emblem(tree,post,'agent',a.id,'UserRound')+'<span class="nm">'+esc(a.name)+machine(post)+'</span>'+(a.favorite?icon('Pin',12):'')+'</button></div>')
+        else rows.push('<div class="aRow actorRow"'+rowData(post,a)+'><button class="person" data-act="visitPeer" aria-label="'+esc(a.name+' · '+post.label)+'" data-id="'+esc(JSON.stringify([post.id,a.id]))+'">'+emblem(tree,post,'agent',a.id,'UserRound')+agentBody(tree,post,a,(a.pilot?icon('Crown',15):'')+(a.hasDraft?icon('PencilLine',15):'')+(a.favorite?icon('Pin',15):''))+'</button></div>')
       }
     }
   }
@@ -134,14 +121,12 @@ function person(a,short=false,opts={}){
   const current=s.f?.agent===a.id
   const isMulti=selectedIds.size>=2&&selectedIds.has(a.id)
   const links=agentLabelLinks(a.id)
-  const lblNames=links.map(x=>labelPath(s.labels,x.label)).filter(Boolean)
-  const hint=[a.name,labels[a.kind],project(a.project)?.name,lblNames.length?lblNames.join(', '):path(group(a.groupId)),a.pilot?'Pilote du groupe':''].filter(Boolean).join(' · ')
   const jobs=s.jobs.filter(j=>j.owner===a.id)
   const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
   const tasks=jobs.filter(j=>j.kind==='delegate').concat(observed.filter(r=>!r.ended),
     (s.recent||[]).filter(j=>j.owner===a.id),observed.filter(r=>r.ended))
   const active=jobs.find(j=>j.phase==='decision')||jobs.find(j=>j.kind!=='delegate')
-  const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':active?status(active):a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',14)+'</i>':''
+  const badge=(active?status(active):'')+(moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',15)+'</i>':'')
   const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
   const role=advisorScope(a)
   const snoozed=isSnoozed(a)
@@ -150,12 +135,12 @@ function person(a,short=false,opts={}){
     (a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
     (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
   const dndAttrs=!s.offline&&useBadge?' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
-  const rowCls='aRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
-  let result='<div class="'+rowCls+'"'+rightMenu('agent',a.id,parentLabel||'')+dndAttrs+'>'+
+  const rowCls='aRow actorRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
+  let result='<div class="'+rowCls+'"'+rowData(stationNow,a)+rightMenu('agent',a.id,parentLabel||'')+dndAttrs+'>'+
     '<button class="person" data-act="agent" data-id="'+a.id+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
-    ' data-tip="'+esc(hint)+'. Ouvrir le dernier fil pour écrire. Clic droit pour les libellés et réglages.">'+
+    ' aria-keyshortcuts="F2">'+
     (isMulti?'<span class="multiCheck" aria-hidden="true">✓</span>':'')+
-    (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':emblem(s,stationNow,'agent',a.id,'UserRound',parentLabel))+'<span class="nm">'+esc(a.name)+machine(stationNow)+'</span>'+flags+badge+'</button>'+contextButton('agent',a.id,a.name,parentLabel||'')+'</div>'
+    (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':emblem(s,stationNow,'agent',a.id,'UserRound',parentLabel))+agentBody(s,stationNow,a,flags+badge,snoozed?' · '+formatSnoozeUntil(a.snoozedUntil):'')+'</button>'+agentTools(a,parentLabel)+'</div>'
   if(!short&&tasks.length){
     const open=!(s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
@@ -163,7 +148,9 @@ function person(a,short=false,opts={}){
       (open?'<div class="branch">'+tasks.map(j=>{
         const link=j.key?button('job','',j.question||'Mission','Voir la demande et son état dans le fil d’origine. '+j.question,'person',j.key):
           button('subagent','',j.name,'Mission confiée par '+(j.by||a.name)+', annoncée par Bridget. Voir son état et les moyens de joindre le sous-agent.','person',j.id)
-        return '<div class="aRow'+(done(j)?' ended':'')+'">'+link.replace('</button>',status(j)+'</button>')+'</div>'
+        const child=(j.key?'job:':'child:')+(j.key||j.id)
+        return '<div class="aRow childRow'+(done(j)?' ended':'')+'" data-child-tile="'+esc(child)+'" draggable="true">'+
+          link.replace('</button>',status(j)+'</button>')+(s.f?button('tileChild','PanelsTopLeft','','Ouvrir le sous-agent à côté. Une session existante est rattachée sans envoi.', 'childTile',child):'')+'</div>'
       }).join('')+'</div>':'')+'</div>'
   }
   if(branches)result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
@@ -327,6 +314,7 @@ function visibleAgentOrder(){
   return order
 }
 export function navigation(){
+  queueMicrotask(()=>{if(nav()){loadMarks(nav());preview?.refresh()}})
   if(s.panel?.type==='profile'){
     const a=agent(s.panel.id),title=$('.profile .profileProject')
     if(a&&title){
@@ -482,7 +470,7 @@ export function navigation(){
   }
   const unseen=s.alerts.filter(a=>!a.seen).length
   const available=s.p!=null
-  const link=(name,symbol,label,tip,n)=>button('panel',symbol,'',label+'. '+tip,s.panel?.type===name&&!s.screen?'isOn':'',name)
+  const link=(name,symbol,label,tip,n)=>button('panel',symbol,label,label+'. '+tip,s.panel?.type===name&&!s.screen?'isOn':'',name)
     .replace('</button>',n?'<span class="linkCount">'+n+'</span></button>':'</button>')
   const station=$('#station')
   if(station&&stationNow)draw(station,button('stations',s.offline?'WifiOff':'Monitor',stationNow.label+(s.offline?' · Hors ligne':''),'Poste qui conserve vos conversations. Ouvrir un autre poste sans déplacer les agents.','fill')
@@ -502,6 +490,15 @@ export function navigation(){
       'Le nombre indique les demandes du poste. Ouvrir pour vérifier aussi les brouillons et les signalements.',pending)+
     entry('activity','Network','Activité','Retrouver une mission, ses dépendances et la machine qui travaille. Consulter les incidents.')+
     entry('usage','ChartNoAxesCombined','Consommation','Jetons mesurés par Bridget, coût estimé et abonnements partagés. Ouvre tous les projets.'))
+}
+function mobileWork(_id,el){
+  if(!s.f||s.screen)return
+  const action=(act,glyph,name,id)=>item(act,glyph,name,name,id)
+  popup(el,action('agentUsage','ChartNoAxesCombined','Consommation de l’agent')+
+    (s.p?action('panel','Files','Fichiers du projet','files')+
+      action('panel','GitCompare','Modifications du projet','diff')+
+      action('togglePanel','PanelRight',s.panel?'Fermer le volet':'Afficher le volet'):'')+
+    action('theme',theme.etat().estSombre?'Sun':'Moon',theme.etat().estSombre?'Thème clair':'Thème sombre'))
 }
 export function header(){
   const themeButton=button('theme',theme.etat().estSombre?'Sun':'Moon','','Passer au thème '+(theme.etat().estSombre?'clair.':'sombre.'))
@@ -524,13 +521,15 @@ export function header(){
       (s.p?'<button class="name" data-act="settings" data-id="project" data-tip="Paramètres du dossier '+esc(s.p.root)+'">'+esc(s.p.name)+'</button>':'')))
   const tool=(id,i,tip)=>button('panel',i,'',tip,s.panel?.type===id?'isOn':'',id)
   const sep='<i class="split"></i>'
-  draw($('#tools'),(f?button('agentUsage','ChartNoAxesCombined','','Consommation liée à cet agent. Seules les mesures prouvées sur ce poste sont attribuées.')+
+  draw($('#tools'),(f?button('mosaic','PanelsTopLeft','','Mosaïque. Ouvrir des conversations côte à côte ou rappeler une disposition.','mosaicTool','','','Mosaïque')+
+    button('agentUsage','ChartNoAxesCombined','','Consommation liée à cet agent. Seules les mesures prouvées sur ce poste sont attribuées.')+
     button('findMessages','Search','','Rechercher dans cette conversation. Retrouver mes messages et ouvrir le passage correspondant.'):'')+(s.p?tool('files','Files','Fichiers du projet sur le Mac. Lire une pièce ou la joindre à la saisie.')+
     tool('diff','GitCompare','Changements Git dans le dossier du Mac. Aucun changement de branche.')+
     (remote()?sep:tool('web','Globe','Ouvrir une page web isolée dans le volet droit.')+sep+
     button('terminal','SquareTerminal','Terminal','Terminal du dossier local, même avec une mission distante. Ctrl + accent grave.','tool '+(s.terminal?'isOn':'')))+
     button('togglePanel','PanelRight','','Afficher ou masquer le volet de travail.',s.panel?'isOn':'')+sep:'')+
-    themeButton+(f&&!f.archived?button('mobileComposerTools','SlidersHorizontal','','Options de ce fil. Modèle, voix et délégation.','mobileComposerTools',null,
+    themeButton+(f&&browser?button('mobileWork','Ellipsis','','Fichiers, modifications, consommation et apparence.','moreWork',null,'aria-haspopup="true"','Autres outils'):'')+
+    (f&&!f.archived?button('mobileComposerTools','SlidersHorizontal','','Options de ce fil. Modèle, voix et délégation.','mobileComposerTools',null,
       'id="mobileComposerTools" data-popup="true" aria-haspopup="true"'+(s.offline?' disabled':'')):''))
 }
 export function homeScreen(){
@@ -598,6 +597,7 @@ async function context(value,el,event){
       (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):''):'')
   else if(type==='agent'&&a)html=head(a.name)+move+
     item('openLabelsMenu','Tags','Libellés…','Choisir un ou plusieurs dossiers pour cet agent (façon Gmail).',id+':'+ctxLabel)+
+    (a.latest&&s.f&&a.latest!==s.f.id?item('placeAside','PanelsTopLeft','Ouvrir à droite','Garder le fil actuel en vue et ouvrir cet agent à côté.',a.latest):'')+
     item('profile','Contact','Modifier la fiche','Nom, consignes, groupe et réglages par défaut de cet agent.',id)+
     (api.archiveList&&a.kind==='contact'?item('agentArchive','History','Retrouver son historique','Chercher l’identité exacte de ce contact dans les archives locales.',id):'')+
     item('history','History','Ses conversations','Retrouver les autres fils de cet agent. Les archives restent consultables.',id)+
@@ -635,7 +635,7 @@ async function context(value,el,event){
       '<hr>'+item('history','History','Autres conversations','Afficher les conversations de cet agent, archives comprises.',f.agent)+
       item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
   }
-  if(['agent','group','project','bp','label'].includes(type))html=(html||'')+item('chooseMark','Shapes','Choisir une icône','Personnaliser ou rétablir l’héritage.',value)
+  if(['agent','group','project','bp','label'].includes(type))html=(html||'')+item('projectMarks','Shapes','Paramètres du projet','Changer la marque, le groupe ou les liaisons dans Projets.',value)
   if(silenioDetected()&&['agent','group','project','bp','label','thread'].includes(type)&&!s.offline){
     html=(html||'')+item('silenioScope','ShieldCheck','Protection Silenio…','Régler ou hériter la protection Silenio pour cet élément.',type+':'+id)
   }
@@ -1079,14 +1079,8 @@ function foldHere(row){
   navigation()
 }
 export function startNavigation(){
-  register({refreshNav:navigation,scope,chooseMark,reloadPeer:readPeer,
-    setMark(g){
-      const key=$('#modal')?.dataset.mark
-      if(!key)return
-      if(glyphs.includes(g))localStorage.setItem(key,g)
-      else if(!g)localStorage.removeItem(key)
-      closeDialog();navigation()
-    },
+  preview=previewAgents(nav(),id=>peers.get(id))
+  register({mobileWork,closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
     filterStation(id){selectedStation=id;cancelSearch();navigation()},
     filterVoice(){listening=!listening;navigation()},
@@ -1094,11 +1088,12 @@ export function startNavigation(){
     async visitPeer(value){
       const [id,aid]=JSON.parse(value)
       if(s.sending||s.offline)throw Error('Changement de poste indisponible.')
-      await go('save')
+      const turn=beginView()
       await saveView()
       const a=(await peerTree(id)).agents.find(row=>row.id===aid)
       if(!a?.latest)throw Error('Ce poste ne propose aucun fil actif pour cet agent.')
-      changeStation(id,a.latest)
+      await go('save')
+      if(turn===viewEpoch&&!s.sending)changeStation(id,a.latest)
     }
   })
   let loadedAt=0

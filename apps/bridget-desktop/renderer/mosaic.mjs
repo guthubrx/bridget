@@ -1,0 +1,391 @@
+import { $,all,state as s,api,agent,icon,esc,button,dialog,register,go,doAction,fail,closeDialog,toast,fold,select,input,submit } from './ui.mjs'
+import { stations,changeStation,readOnStation,beginView,viewEpoch } from './client.mjs'
+import { activeRef,activate,leaves,neighbour,parseBoard,place,remove,replaceCurrent,resize,same,selection,serializeBoard,single,token } from './board.mjs'
+import { caption,here,opened,checkTile,mountTiles,startTiles,tileEvent } from './tiles.mjs'
+
+let board,root,chat,zoom=false,drag,painted='',pendingSeen=''
+const positions=new Map()
+const scopes=()=>[
+  ...(s.p?[[JSON.stringify([here(),'project',s.p.business_project||s.p.id]),s.businessProjects.find(p=>p.id===s.p.business_project)?.name||s.p.name]]:[]),
+  ...s.labels.map(l=>[JSON.stringify([here(),'label',l.id]),'Libellé · '+l.name])
+]
+const storageKey=()=>JSON.stringify(['bridget.disposition',stations?.outboxOwner||stations?.id||'local'])
+function remember(next){
+  try{
+    if(!next||!many(next))sessionStorage.removeItem(storageKey())
+    else sessionStorage.setItem(storageKey(),serializeBoard(next))
+  }catch{if(next&&many(next))throw Error('La fenêtre ne peut pas conserver la disposition.')}
+}
+function restore(){
+  try{return parseBoard(sessionStorage.getItem(storageKey()))}catch{return null}
+}
+function views(){
+  try{
+    const rows=JSON.parse(localStorage.getItem(storageKey())||'[]')
+    return Array.isArray(rows)?rows.filter(r=>typeof r?.label==='string'&&r.label.length<=60&&typeof r.scope==='string'&&parseBoard(r.content)).slice(0,40):[]
+  }catch{return []}
+}
+function save(rows){
+  if(rows.length>40)throw Error('Retirez une disposition avant d’en conserver une autre.')
+  try{localStorage.setItem(storageKey(),JSON.stringify(rows))}catch{throw Error('Cet appareil ne peut pas enregistrer la disposition.')}
+}
+const many=b=>!!b&&(!b.root.tabs||b.root.tabs.length>1)
+const tabId=(i,t)=>i+':'+t
+const pathParts=value=>value.split(':').map(Number)
+function tabs(leaf,i,compact=false){
+  return leaf.tabs.map((r,t)=>{
+    if(compact&&t!==leaf.index)return ''
+    const {label,post,title}=caption(r)
+    const active=leaf.index===t
+    const id=tabId(i,t)
+    const hint=[post,title,label].filter(Boolean).join(' · ')
+    return '<div class="tileTab'+(active?' selected':'')+'">'+
+      '<button data-act="tileFocus" data-id="'+id+'" data-tip="'+esc(hint)+'" aria-pressed="'+(active&&board.focus===i)+'" draggable="true">'+
+      (compact?'<kbd>'+(i+1)+'</kbd>':'')+'<span data-caption="'+esc(token(r))+'">'+esc(label)+'</span>'+
+      (!compact&&post&&r.post!==here()?'<small>'+esc(post)+'</small>':'')+'</button>'+
+      (compact?'':button('tileClose','X','','Fermer cet onglet sans archiver le fil.','tileDropTab',id,'','Fermer '+label))+'</div>'
+  }).join('')
+}
+function tree(node,cells,path=''){
+  if(!node.tabs){
+    const x=node.axis==='x'
+    return '<div class="tileSplit split'+node.axis+'" style="--cut:'+node.ratio+'%">'+tree(node.first,cells,path+'0')+
+      '<div class="tileGrip" role="separator" aria-orientation="'+(x?'vertical':'horizontal')+'" tabindex="0" aria-valuenow="'+node.ratio+
+      '" aria-valuemin="25" aria-valuemax="75" data-path="'+path+'" aria-label="'+(x?'Largeur':'Hauteur')+' de la zone. Flèches pour régler."></div>'+
+      tree(node.second,cells,path+'1')+'</div>'
+  }
+  const i=cells.indexOf(node),active=board.focus===i
+  const r=selection(node)
+  return '<section class="tile'+(active?' focused':'')+'" data-cell="'+i+'" aria-label="Zone '+(i+1)+'">'+
+    '<div class="tileHead"><nav aria-label="Onglets de la zone '+(i+1)+'">'+tabs(node,i)+'</nav>'+
+    button('tileChoose','Plus','','Ajouter une conversation à la zone '+(i+1)+'.','',i)+
+    button('tileZoom',zoom?'Minimize2':'Maximize2','',zoom?'Revoir toute la mosaïque.':'Agrandir cette zone.','',i)+'</div>'+
+    (active?'':'<div class="tileRead" data-ref="'+esc(token(r))+'" role="button" tabindex="0" aria-label="Activer la zone '+(i+1)+'"><p class="note">Ouverture du fil…</p></div>')+'</section>'
+}
+function rememberPosition(){
+  const item=opened(),feed=$('.feed',chat)
+  if(!item||!feed?.clientHeight)return
+  positions.set(token(item),{offset:feed.scrollTop,end:feed.scrollHeight-feed.clientHeight-feed.scrollTop<35})
+  if(positions.size>64)positions.delete(positions.keys().next().value)
+}
+export function leavingPane(){rememberPosition()}
+export function restorePosition(){
+  const position=opened()&&positions.get(token(opened()))
+  if(position&&!position.end)$('.feed',chat).scrollTop=position.offset
+  markVisible()
+}
+export function markVisible(){
+  const f=s.f,host=$('.feed',chat)
+  if(!f?.unread?.length||f.hasNewer||s.stopping||s.settingsOpen||s.screen||s.offline||document.hidden||$('#modal')||
+     !host?.clientHeight||host.scrollHeight-host.scrollTop-host.clientHeight>42||!same(opened(),board&&activeRef(board)))return
+  const alerts=f.unread.slice(),key=JSON.stringify([here(),f.id,alerts])
+  if(pendingSeen===key)return
+  pendingSeen=key
+  api.seen({id:f.id,alerts}).then(()=>{
+    if(s.f!==f)return
+    const read=new Set(alerts)
+    f.unread=f.unread.filter(id=>!read.has(id))
+    s.alerts=s.alerts.filter(a=>!read.has(a.id))
+    doAction('header')
+  }).catch(fail).finally(()=>{if(pendingSeen===key)pendingSeen=''})
+}
+function paint(){
+  const split=many(board),signature=split?serializeBoard(board)+'/'+zoom:'simple'
+  if(signature===painted)return
+  const msg=$('#msg')
+  const focused=msg&&document.activeElement===msg
+  const scroll=$('.feed',chat).scrollTop
+  const start=msg?.selectionStart,end=msg?.selectionEnd
+  const list=split?leaves(board):[]
+  root.classList.toggle('hasTiles',split)
+  root.classList.toggle('tileZoomed',split&&zoom)
+  const html=split?'<nav class="tileStrip" aria-label="Zones ouvertes">'+list.map((leaf,i)=>tabs(leaf,i,true)).join('')+'</nav>'+
+    '<div class="tileBody">'+tree(board.root,list)+'</div>':''
+  // La saisie riche et le lecteur appartiennent toujours au même élément.
+  root.innerHTML=html
+  ;(split?$('.tile.focused',root):root).append(chat)
+  if(focused&&msg.isConnected){msg.focus({preventScroll:true});msg.setSelectionRange(start,end)}
+  $('.feed',chat).scrollTop=scroll
+  for(const handle of all('.tileGrip',root))resizer(handle)
+  mountTiles(root,board)
+  painted=signature
+}
+export function syncPanes(requested,restoring=false){
+  const item=opened()
+  let next=requested||board||(restoring?restore():null)
+  if(!item)next=null
+  else next=next?replaceCurrent(next,item):single(item)
+  if(!many(next))zoom=false
+  board=next
+  try{remember(next)}catch(e){fail(e)}
+  paint()
+}
+function resizer(grip){
+  const parent=grip.parentElement,horizontal=parent.classList.contains('splitx')
+  const path=grip.dataset.path
+  const set=n=>{
+    if(!grip.isConnected||!Number.isFinite(n))return
+    const updated=resize(board,path,n)
+    const value=[...path].reduce((v,i)=>v[i==='0'?'first':'second'],updated.root).ratio
+    parent.style.setProperty('--cut',value+'%')
+    grip.setAttribute('aria-valuenow',value)
+    board=updated
+    painted=serializeBoard(updated)+'/'+zoom
+  }
+  const store=()=>{try{remember(board)}catch(e){fail(e)}}
+  grip.ondblclick=()=>{set(50);store()}
+  grip.onkeydown=e=>{
+    const keys=horizontal?['ArrowLeft','ArrowRight']:['ArrowUp','ArrowDown']
+    const index=keys.indexOf(e.key)
+    if(index<0)return
+    e.preventDefault();e.stopPropagation()
+    set(+grip.getAttribute('aria-valuenow')+(index?5:-5));store()
+  }
+  grip.onpointerdown=e=>{
+    if(e.button)return
+    e.preventDefault()
+    const bounds=parent.getBoundingClientRect()
+    grip.setPointerCapture(e.pointerId)
+    grip.onpointermove=ev=>set(100*(horizontal?(ev.clientX-bounds.left)/bounds.width:(ev.clientY-bounds.top)/bounds.height))
+    grip.onlostpointercapture=()=>{grip.onpointermove=null;store()}
+  }
+}
+async function display(next){
+  const turn=beginView()
+  const to=activeRef(next)
+  if(s.sending)throw Error('Attendez le reçu avant de changer de zone.')
+  closeDialog()
+  if(same(to,opened())){
+    board=next
+    remember(board);paint()
+    $('#msg')?.focus({preventScroll:true})
+    return
+  }
+  if(to.post===here())return go('open',{id:to.id,layout:next})
+  if(!stations?.stations.some(p=>p.id===to.post))throw Error('Ce poste n’est plus associé. Aucun message transmis.')
+  // Ne pas quitter un poste sain au profit d'une référence disparue.
+  const row=await readOnStation(to.post,'thread',{id:to.id})
+  if(turn!==viewEpoch)return
+  if(row?.id!==to.id||row.hostStation!==to.post||row.offline)throw Error('Impossible de joindre ce fil sur son poste. Votre saisie reste ici.')
+  await go('save')
+  if(turn!==viewEpoch||s.sending)return
+  changeStation(to.post,to.id,[storageKey(),many(next)?serializeBoard(next):null])
+}
+async function split(r,zone,side){
+  if(!board){if(r.post===here())return go('open',r.id);return display(single(r))}
+  const next=place(board,r,zone,side)
+  zoom=false
+  return display(next)
+}
+function choose(index=board?.focus,side='right',initial){
+  if(!s.f||!board)return
+  const context=board
+  const choices=[['right','À droite'],['bottom','En dessous'],['left','À gauche'],['top','Au-dessus'],['center','Nouvel onglet']]
+  const list=leaves(board)
+  const saved=views(),within=scopes()
+  const modal=dialog('Mosaïque','<div class="stack">'+
+    '<div class="chooseSplit">'+select('position','Ouvrir',choices,side)+
+    (list.length>1?select('zone','Dans la zone',list.map((leaf,i)=>[i,(i+1)+' · '+caption(selection(leaf)).label]),index):'')+'</div>'+
+    '<label class="field"><span>Conversation</span><input autofocus type="search" placeholder="Chercher un agent ou un fil" autocomplete="off"></label>'+
+    '<div class="tileChoices" role="group" aria-label="Conversations"></div>'+
+    '<details class="layouts"'+(saved.length?' open':'')+'><summary>'+icon('PanelsTopLeft')+'Dispositions enregistrées</summary>'+
+    '<div class="savedTiles"></div>'+
+    (within.length?'<form class="saveBoard">'+select('scope','Classer sous',within,within[0][0])+input('label','Nom de la disposition','','maxlength="60" required placeholder="Par exemple, suivi du projet"')+submit('Enregistrer')+'</form>':'')+'</details>'+
+    (many(board)?button('tileSingle','Square','Garder ce fil à l’écran','Fermer les autres zones et conserver leurs conversations.','outlined'):'')+
+    '</div>','tilePicker')
+  const search=$('input[type=search]',modal)
+  const group=$('.tileChoices',modal)
+  const position=$('[name=position]',modal),target=$('[name=zone]',modal)
+  const zone=()=>target?Number(target.value):index
+  const check=()=>{if(context!==board||!modal.isConnected)throw Error('Le bureau a changé. Rouvrez la mosaïque.')}
+  const chooseRow=(r,label,detail)=>{
+    const row=document.createElement('button')
+    row.type='button'
+    row.className='tileChoice'
+    const existing=list.findIndex(l=>l.tabs.some(t=>same(t,r)))
+    row.innerHTML=icon(existing>=0?'Check':'MessagesSquare')+'<span><b>'+esc(label)+'</b><small>'+esc(detail)+'</small></span>'+
+      (existing>=0?'<small>Zone '+(existing+1)+'</small>':icon('Plus'))
+    row.onclick=()=>{check();split(r,zone(),position.value).catch(fail)}
+    group.append(row)
+  }
+  const sources=new Map([[here(),s]])
+  let round=0
+  async function draw(){
+    const n=++round
+    const term=fold(search.value.trim())
+    const matches=new Map()
+    const add=(r,label,detail)=>{
+      if(matches.size>=40||matches.has(token(r))||term&&!fold(label+' '+detail).includes(term))return
+      if(same(opened(),r)&&!many(board))return
+      matches.set(token(r),[r,label,detail])
+    }
+    if(initial)add(initial,caption(initial).label,caption(initial).title)
+    for(const [post,source] of sources){
+      const name=stations?.stations.find(p=>p.id===post)?.label
+      const projects=new Map(source.projects.map(p=>[p.id,p.name]))
+      for(const a of source.agents)if(a.latest)add({post,id:a.latest},a.name,[projects.get(a.project),name].filter(Boolean).join(' · '))
+    }
+    const paintRows=()=>{
+      if(n!==round||!modal.isConnected)return
+      group.replaceChildren()
+      for(const row of matches.values())chooseRow(...row)
+      if(!matches.size)group.innerHTML='<p class="note">Aucun autre fil disponible. Ouvrez une conversation dans la colonne de gauche.</p>'
+    }
+    paintRows()
+    if(s.offline)return
+    const recent=await api.list({query:search.value.trim(),archived:false,offset:0}).catch(()=>null)
+    if(n!==round||!modal.isConnected)return
+    for(const f of recent?.rows||[])add({post:here(),id:f.id},agent(f.agent)?.name||f.title,f.title)
+    paintRows()
+  }
+  let timer
+  search.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>draw().catch(fail),120)}
+  draw().catch(fail)
+  for(const p of stations?.stations||[])if(p.id!==here()&&!s.offline){
+    readOnStation(p.id,'tree').then(tree=>{
+      if(!modal.isConnected||tree.offline||!Array.isArray(tree.agents))return
+      sources.set(p.id,tree);return draw()
+    }).catch(()=>{})
+  }
+  if(list.length===4)position.value='center'
+  const savedHost=$('.savedTiles',modal)
+  const renderSaved=()=>{
+    savedHost.replaceChildren()
+    const allowed=new Map(within)
+    for(const item of saved){
+      const scope=allowed.get(item.scope)
+      if(!scope)continue
+      const row=document.createElement('div')
+      row.className='line'
+      row.innerHTML='<button class="tileChoice">'+icon('PanelsTopLeft')+'<span><b>'+esc(item.label)+'</b><small>'+esc(scope)+'</small></span></button>'+
+        '<button class="bt ico" aria-label="Retirer '+esc(item.label)+'" data-tip="Retirer la disposition, garder les fils.">'+icon('Trash2')+'</button>'
+      $('button',row).onclick=()=>{check();zoom=false;display(parseBoard(item.content)).catch(fail)}
+      $('button:last-child',row).onclick=()=>{
+        check()
+        try{
+          save(views().filter(r=>r.scope!==item.scope||r.label!==item.label||r.content!==item.content))
+          saved.splice(saved.indexOf(item),1);renderSaved()
+        }catch(e){fail(e)}
+      }
+      savedHost.append(row)
+    }
+  }
+  renderSaved()
+  const form=$('form',modal)
+  if(form)form.onsubmit=e=>{
+    e.preventDefault()
+    try{
+      check()
+      const fields=new FormData(form),scope=fields.get('scope'),label=String(fields.get('label')).trim()
+      if(!label||!within.some(([id])=>id===scope))throw Error('Choisissez le projet et donnez un nom à cette disposition.')
+      const rows=views()
+      if(rows.some(r=>r.scope===scope&&fold(r.label)===fold(label)))throw Error('Ce nom existe déjà. Choisissez un autre nom.')
+      save([{scope,label,content:serializeBoard(board)},...rows])
+      closeDialog();toast('Disposition enregistrée.')
+    }catch(error){fail(error)}
+  }
+}
+function setDrop(e){
+  const host=e.target.closest('.tile')||(!many(board)?root:null)
+  if(!host||!drag||drag.base!==board)return
+  const bounds=host.getBoundingClientRect()
+  const x=(e.clientX-bounds.left)/bounds.width,y=(e.clientY-bounds.top)/bounds.height
+  const [side,distance]=Object.entries({left:x,right:1-x,top:y,bottom:1-y}).sort((a,b)=>a[1]-b[1])[0]
+  const position=distance<.28?side:'center'
+  e.preventDefault()
+  e.stopPropagation()
+  e.dataTransfer.dropEffect='move'
+  if(drag.host!==host){clearDrop();drag.host=host}
+  drag.position=position
+  host.dataset.dropZone=position
+  return {index:Number(host.dataset.cell||0),position}
+}
+function clearDrop(){if(drag?.host)delete drag.host.dataset.dropZone}
+function dragging(){
+  document.addEventListener('dragstart',e=>{
+    drag=null
+    if(!board||s.screen||s.settingsOpen||$('#modal')||e.defaultPrevented)return
+    const source=e.target.closest('[data-last],[data-act=tileFocus],[data-child-tile]')
+    if(!source||source.closest('.multiSelected'))return
+    const {last,origin,childTile,id}=source.dataset
+    const [i,t]=pathParts(id||'')
+    const r=last?{post:origin||here(),id:last}:leaves(board)[i]?.tabs[t]
+    if(!childTile&&!r)return
+    drag={r,childTile,base:board}
+    e.dataTransfer.effectAllowed='copyMove'
+    e.dataTransfer.setData('application/x-bridget-tile','1')
+  })
+  document.addEventListener('dragend',()=>{clearDrop();drag=null})
+  root.addEventListener('dragover',e=>setDrop(e),true)
+  root.addEventListener('dragleave',e=>{if(!root.contains(e.relatedTarget))clearDrop()})
+  root.addEventListener('drop',e=>{
+    const target=setDrop(e)
+    const source=drag
+    clearDrop();drag=null
+    if(!target||!source)return
+    if(source.childTile)doAction('tileChild',{key:source.childTile,...target})
+    else split(source.r,target.index,target.position).catch(fail)
+  },true)
+}
+export function startMosaic(){
+  chat=$('.chat')
+  root=document.createElement('div')
+  root.className='mosaic'
+  chat.before(root)
+  root.append(chat)
+  startTiles()
+  dragging()
+  register({
+    mosaic:()=>choose(),
+    tileChoose:id=>choose(Number(id),'center'),
+    tileRetry:checkTile,
+    placeAside:id=>split({post:here(),id},board?.focus||0,'right'),
+    tileSingle:()=>display(single(opened())),
+    tileFocus:id=>display(activate(board,...pathParts(id))),
+    tileClose:id=>display(remove(board,...pathParts(id))),
+    async tileZoom(id){
+      const before=zoom
+      const next=activate(board,Number(id))
+      zoom=!zoom
+      try{await display(next)}catch(e){zoom=before;throw e}
+    },
+    async tileChild(q){
+      const snapshot=board
+      const {key,index,position}=typeof q==='string'?{key:q,index:board?.focus||0,position:'right'}:q
+      if(board&&leaves(board).length>=4&&position!=='center')throw Error('Ajoutez un onglet au centre de la zone.')
+      const r=await go('childThread',key)
+      if(!r||snapshot!==board)return
+      await split({post:here(),id:r},index,position)
+    }
+  })
+  const focusTile=e=>{
+    const host=e.target.closest('.tileRead')
+    if(!host||e.target.closest('button')||e.type==='click'&&!window.getSelection()?.isCollapsed)return
+    if(e.type==='keydown'){
+      if(!['Enter',' '].includes(e.key))return
+      e.preventDefault()
+    }
+    const index=Number(host.closest('.tile').dataset.cell)
+    doAction('tileFocus',tabId(index,leaves(board)[index].index))
+  }
+  root.addEventListener('click',focusTile)
+  root.addEventListener('keydown',focusTile)
+  document.addEventListener('keydown',e=>{
+    if(e.defaultPrevented||e.isComposing||s.settingsOpen||s.screen||$('#modal')||$('#popup')||!many(board))return
+    const list=leaves(board)
+    const direction={ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'}[e.key]
+    const key=(e.metaKey||e.ctrlKey)&&!e.altKey&&!e.shiftKey&&/^[1-4]$/.test(e.key)
+    if(!key&&!(direction&&e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey))return
+    // Option + flèche garde son rôle d'édition dans les champs non vides.
+    if(!key&&e.target.closest('input,textarea,[contenteditable=true]')&&(e.target.value||e.target.textContent))return
+    const index=key?Number(e.key)-1:neighbour(board,direction)
+    if(!list[index])return
+    e.preventDefault()
+    doAction('tileFocus',tabId(index,list[index].index))
+  })
+  $('.feed',chat).addEventListener('scroll',markVisible,{passive:true})
+  window.addEventListener('focus',markVisible)
+  document.addEventListener('visibilitychange',markVisible)
+  new ResizeObserver(markVisible).observe($('.feed',chat))
+}
+export { tileEvent }

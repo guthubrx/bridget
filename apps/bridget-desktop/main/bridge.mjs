@@ -325,8 +325,11 @@ class Link {
     this.id=0
     this.closed=false
     const saved=store.pref('owner:'+project.identity,null)
+    // Un refus synchrone doit précéder l’inscription dans les liaisons ouvertes.
+    let child
+    try{child=this.child=spawn(binary,[],{cwd:project.root,env,stdio:'pipe'})}
+    catch{throw Error('Impossible de démarrer la liaison sur ce poste. Vérifiez le programme de liaison et le dossier du projet. Aucune commande transmise.')}
     this.ready=new Promise((resolve,reject)=>{
-      const child=this.child=spawn(binary,[],{cwd:project.root,env,stdio:'pipe'})
       const startup=setTimeout(()=>{reject(Error('Bridget ne répond pas. Vérifiez la liaison.'));this.close()},18000)
       let diagnostic='',reported=false
       const closed=()=>{

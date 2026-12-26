@@ -54,7 +54,7 @@ export async function exportPiece(dir,id,size,destination){
     throw Error('Copie impossible. Vérifiez le dossier de destination et l’espace disponible.')
   }
 }
-function git(cwd,args) {
+export function git(cwd,args) {
   return run('/usr/bin/git',['--no-pager','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','color.ui=false',
     '-c','core.quotePath=false',...args],{cwd,env:{...environment(),GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'}})
 }

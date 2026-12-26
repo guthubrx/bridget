@@ -84,6 +84,10 @@ try{
   await page.click('#modal [data-act=follow]')
   await page.getByText('Portable',{exact:true}).first().waitFor()
   await page.waitForSelector('#msg')
+  assert.ok(await page.evaluate(async()=>{
+    const {client,current}=await import('./client.mjs')
+    return !current.local&&['listen','ready','closeReady','version','copy','pageBounds'].every(k=>client[k]===window.desktop[k])
+  }))
   assert.equal(await page.inputValue('#msg'),'Reprends avec la mesure côté est.')
   await page.fill('#msg','Brouillon repris sur le portable.')
   await context()

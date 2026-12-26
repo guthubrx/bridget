@@ -96,20 +96,7 @@ export function renderAttachmentStrip(files, fallbackButton) {
   }).join('')
 }
 
-function fileToBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = String(reader.result || '')
-      const idx = result.indexOf(',')
-      resolve(idx >= 0 ? result.slice(idx + 1) : result)
-    }
-    reader.onerror = () => reject(Error('Impossible de lire le fichier collé.'))
-    reader.readAsDataURL(blob)
-  })
-}
-
-export function attachRichComposer({ field, composerEl, tokenHost, projectId, api, onFilesUploaded, onTextMutated, onOpenImage, onError }) {
+export function attachRichComposer({ field, composerEl, tokenHost, projectId, api, onFiles, onTextMutated, onOpenImage, onError }) {
   let composing = false
   let menuEl = null
   let activeTrigger = null
@@ -198,27 +185,14 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
 
   async function uploadBlobs(blobs) {
     if (!blobs.length || field.readOnly) return
-    const uploaded = []
-    const isBrowser = typeof window.desktop?.stations !== 'function'
+    if(blobs.length>12||blobs.some(b=>b.size>12*1024*1024))throw Error('Choisissez au plus douze pièces de 12 Mio chacune.')
+    const list = []
     for (const blob of blobs) {
       const ext = blob.type === 'image/jpeg' ? '.jpg' : blob.type === 'image/webp' ? '.webp' : blob.type === 'image/gif' ? '.gif' : '.png'
       const name = blob.name && blob.name !== 'image.png' ? blob.name : 'capture-' + Date.now() + ext
-      if (isBrowser) {
-        const res = await fetch('./upload', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(name), 'X-Project': projectId, Accept: 'application/json' },
-          body: blob,
-        })
-        const json = await res.json()
-        if (!res.ok || !json.ok) throw Error(json.error || 'Envoi de la pièce refusé.')
-        uploaded.push(json.value)
-      } else {
-        const data = await fileToBase64(blob)
-        uploaded.push(await api.upload({ id: projectId, name, data }))
-      }
+      list.push({blob,name})
     }
-    if (uploaded.length) await onFilesUploaded(uploaded)
+    await onFiles(list)
   }
 
   field.addEventListener('compositionstart', () => { composing = true; closeMenu() })
@@ -258,7 +232,7 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
   composerEl.addEventListener('drop', e => {
     composerEl.classList.remove('isDragOver')
     if (field.readOnly) return
-    const dropped = [...(e.dataTransfer?.files || [])].filter(f => f.type.startsWith('image/') || f.size <= 10 * 1024 * 1024)
+    const dropped = [...(e.dataTransfer?.files || [])]
     if (dropped.length) {
       e.preventDefault()
       uploadBlobs(dropped).catch(onError)

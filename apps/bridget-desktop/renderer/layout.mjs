@@ -11,8 +11,8 @@ export function saveView(){
 }
 
 export function fit(){
-  if(!s.rail)return
   const root=$('#appShell')
+  if(!s.rail||!root)return
   const rail=s.rail.etat()
   const w=root.clientWidth,h=root.clientHeight
   const mobile=document.body.classList.contains('browser')&&w<=760

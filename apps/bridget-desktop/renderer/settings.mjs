@@ -1,3 +1,4 @@
+import { projectsPane } from './project-marks.mjs'
 import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
   input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique } from './ui.mjs'
 import { reserveInfo } from './limits.mjs'
@@ -63,8 +64,7 @@ function general(host){
   })
   host.append(window.GrammaireKit.creerBoutonAction(document,{libelle:'Rétablir les dimensions des volets',famille:'modifier',portee:'page',onAction:()=>go('resetLayout').then(()=>toast('Dimensions initiales rétablies.')).catch(fail)}))
 }
-async function project(host,ctx){
-  const p=s.p
+async function project(host,ctx,p){
   if(!p)return
   const forms=Object.entries(names).map(([key,label])=>'<div class="linkSetting"><div><strong>'+esc(label)+'</strong><small>'+esc(captions[key])+'</small></div>'+
     '<select aria-label="'+esc(label)+' pour ce projet" name="'+key+'">'+options([
@@ -77,16 +77,19 @@ async function project(host,ctx){
     input('kairnProject','Projet Kairn',p.settings.kairnProject,'placeholder="Détecté dans le dossier ou hérité du projet métier" maxlength="160"')+
     input('kairnUrl','Adresse web de Kairn',p.settings.kairnUrl,'type="url" placeholder="Facultatif, sans identifiant ni mot de passe"')+
     '</div>'+select('readOnly','Droits des agents',[['','Comme les réglages généraux'],['on','Lecture seule']],p.settings.readOnly?'on':'','data-tip="Pour les agents lancés depuis Bridget Desktop. Les agents de T3 gardent leurs propres droits."')+
+    '<div>'+select('projectVoice','Voix par défaut du projet',[['','Voix du Bureau'],...(p.settings.voice?[[p.settings.voice,humanVoiceFallback(p.settings.voice)]]:[])],p.settings.voice)+
+    '<div class="sources" aria-busy="true"></div></div>'+
     check('spokenBriefDisabled','Désactiver le résumé vocal pour ce projet',Boolean(p.settings.spokenBriefDisabled),'Les réponses de ce projet seront toujours lues en texte complet, sans envoi au fournisseur du modèle de résumé.')+
     footer('Enregistrer le projet')+'</form>'+
     button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier et partager Kairn.','outlined')+
     (api.archiveList?button('archiveList','History','Récupérer des conversations','Lire une archive locale et choisir les agents à reprendre. Aucune commande ne sera envoyée.','outlined',p.id):'')
   const form=$('form',host)
+  refreshVoices(form.elements.projectVoice)
   const more=()=>{$('#kairnPrefs',host).hidden=!(form.elements.kairn.value==='on'||!form.elements.kairn.value&&s.prefs.kairn)}
   form.elements.kairn.onchange=more
   more()
   actForm(form,async v=>{
-    const settings={...s.p.settings,kairnProject:v.kairnProject,kairnUrl:v.kairnUrl,readOnly:!!v.readOnly,spokenBriefDisabled:!!v.spokenBriefDisabled}
+    const settings={...p.settings,voice:v.projectVoice||"",kairnProject:v.kairnProject,kairnUrl:v.kairnUrl,readOnly:!!v.readOnly,spokenBriefDisabled:!!v.spokenBriefDisabled}
     for(const k of Object.keys(names)){
       if(v[k])settings[k]=v[k]==='on'
       else delete settings[k]
@@ -98,7 +101,7 @@ async function project(host,ctx){
     await go('refresh')
     ctx.rafraichirNavigation()
     clearOffline()
-    toast('Projet enregistré. Les conversations sont conservées sur le Mac.')
+    toast('Projet enregistré.')
   })
 }
 
@@ -146,7 +149,7 @@ async function refreshVoices(control){
     const list=Array.isArray(raw)?raw.map(v=>typeof v==='string'?{id:v,label:v}:v):
       Array.isArray(raw?.voices)?raw.voices:[]
     const value=control.value
-    const defaultLabel=raw?.engine==='kyutai'?'Par défaut · Estelle (Kyutai, FR)':'Par défaut'
+    const defaultLabel=control.name==='projectVoice'?'Voix du Bureau':raw?.engine==='kyutai'?'Par défaut · Estelle (Kyutai, FR)':'Par défaut'
     const map=new Map(list.map(v=>[v.id,v.label||v.id]))
     for(const [k,v] of map)voiceLabelCache.set(k,v)
     const rows=[['',defaultLabel]]
@@ -598,7 +601,8 @@ function synchronization(host){
   }
   return load()
 }
-function settings(id=''){
+function settings(id='',node){
+  const selectedProject=typeof node==='string'?node:''
   if(s.settingsOpen)return s.settings.selectionner(id||'general')
   dismiss()
   hideHint()
@@ -614,7 +618,7 @@ function settings(id=''){
     section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
     section('silenio','Silenio','Bureau','shield',4,['silenio','confidentialité','protection','masquage','dictionnaires','exceptions','clé','api'],renderSilenioSettings,silenioDetected),
     notices(),
-    section('project','Projet et liaisons','Travail','compass',10,['intégrations','Bridget','Kairn','Iris','connexion','autorisation'],project,p),
+    section('project','Projets','Travail','compass',10,['liaisons','agents','groupe','icône','logo','voix','Bridget','Kairn','Iris','connexion','autorisation'],(host,ctx)=>projectsPane(host,ctx,selectedProject,project)),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser','rétention','ménage','stockage','purge'],execution),
     section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
     section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
@@ -680,7 +684,7 @@ function settings(id=''){
   s.settings.ouvrir(id||'general')
 }
 export function startSettings(){
-  register({settings,
+  register({settings,projectMarks:node=>settings('project',node),
     settingsOverview(tab){
       s.settings?.fermer()
       if(tab==='machines'){s.activity.tab='machines';return go('destination','activity')}

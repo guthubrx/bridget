@@ -246,9 +246,6 @@ details:not([open])>:not(summary){display:none!important}
 .identityMark{justify-content:center;flex:none;width:24px;height:24px;color:var(--text-2);border-radius:7px}
 .machine{gap:5px;font-size:11px;font-weight:400;color:var(--muted);line-height:16px}
 .as-nav-stack .aRow .person:has(.machine){height:36px;margin-block:4px;text-align:left}
-.glyphGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(42px,1fr));gap:5px;margin:12px 0}
-.glyphGrid .bt{width:100%;height:36px}
-.glyphGrid .bt[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--accent);background:var(--tint)}
 .aRow.on .identityMark,.as-nav-stack .status.decision{color:var(--accent)}
 [data-icon-style=expressif] .as-nav-stack .identityMark{background:var(--tint);color:var(--accent)}
 [data-icon-style=expressif] .as-nav-stack :is(.machine svg,.status.working,.pin){color:var(--accent)}

@@ -77,24 +77,24 @@ copy_item(sys.argv[1], sys.argv[2])`
     throw Error('Clone de la sauvegarde impossible. Utilisez un dossier privé sur le même volume APFS que le profil.',{cause:error})
   }
 }
-export function saveProfile(dir,dest,{requireClone=false}={}){
+export function saveProfile(dir,dest,{requireClone=false,resume}={}){
   folder(dir)
   requireThat(!resolve(dest).startsWith(resolve(dir)+'/'),'Enregistrez la sauvegarde hors du profil.')
   const db=join(dir,'desktop.db')
   requireThat(lstatSync(db).isFile(),'Base du bureau absente.')
-  const release=exclusive(dir)
-  try{
-    const original=new DatabaseSync(db,{readOnly:true})
+  fresh(dest,temp=>{
+    const release=exclusive(dir)
     try{
-      const dataVersion=()=>original.prepare('PRAGMA data_version').get().data_version
-      const previous=dataVersion()
-      const quiet=()=>{
-        for(const suffix of ['-wal','-journal'])
-          requireThat(!lstatSync(db+suffix,{throwIfNoEntry:false})?.size,'Journal actif. Fermez proprement le bureau et son service avant sauvegarde.')
-        requireThat(dataVersion()===previous,'Le profil a changé pendant la copie.')
-      }
-      quiet()
-      fresh(dest,temp=>{
+      const original=new DatabaseSync(db,{readOnly:true})
+      try{
+        const dataVersion=()=>original.prepare('PRAGMA data_version').get().data_version
+        const previous=dataVersion()
+        const quiet=()=>{
+          for(const suffix of ['-wal','-journal'])
+            requireThat(!lstatSync(db+suffix,{throwIfNoEntry:false})?.size,'Journal actif. Fermez proprement le bureau et son service avant sauvegarde.')
+          requireThat(dataVersion()===previous,'Le profil a changé pendant la copie.')
+        }
+        quiet()
         // La copie contient le registre à titre de preuve. Elle ne remplace jamais le registre actif.
         const config=configuration(dir)
         const outside=existsSync(config)?verifiedRetirements(dir,JSON.parse(readFileSync(config,'utf8'))):null
@@ -106,20 +106,23 @@ export function saveProfile(dir,dest,{requireClone=false}={}){
             cloneOnMac(src,join(temp,name))
           }else cpSync(src,join(temp,name),{recursive:true,filter:onlyRegular,mode:constants.COPYFILE_FICLONE})
         }
-        const check=new DatabaseSync(join(temp,'desktop.db'),{readOnly:true})
-        try{
-          const rows=check.prepare('PRAGMA quick_check').all()
-          requireThat(rows.length===1&&rows[0].quick_check==='ok','Base de sauvegarde invalide.')
-          for(const row of check.prepare('SELECT id,size FROM files').iterate()){
-            requireThat(/^[a-z0-9-]+$/i.test(row.id),'Référence de fichier invalide.')
-            const item=lstatSync(join(temp,'pieces',row.id))
-            requireThat(item.isFile()&&item.size===row.size,'Pièce absente ou incomplète.')
-          }
-        }finally{check.close()}
         quiet()
-      })
-    }finally{original.close()}
-  }finally{release()}
+      }finally{original.close()}
+    }finally{release()}
+    // La prise est cohérente et fermée. Le contrôle coûteux ne lit ensuite
+    // que la copie privée. Le service peut rouvrir le profil d'origine.
+    resume?.()
+    const check=new DatabaseSync(join(temp,'desktop.db'),{readOnly:true})
+    try{
+      const rows=check.prepare('PRAGMA quick_check').all()
+      requireThat(rows.length===1&&rows[0].quick_check==='ok','Base de sauvegarde invalide.')
+      for(const row of check.prepare('SELECT id,size FROM files').iterate()){
+        requireThat(/^[a-z0-9-]+$/i.test(row.id),'Référence de fichier invalide.')
+        const item=lstatSync(join(temp,'pieces',row.id))
+        requireThat(item.isFile()&&item.size===row.size,'Pièce absente ou incomplète.')
+      }
+    }finally{check.close()}
+  })
   return {sauvegarde:dest}
 }
 
@@ -127,7 +130,7 @@ const backupLimit=2
 const backupMarker='.bridget-sauvegarde-version'
 const backupContents='Sauvegarde de mise à jour Bridget Desktop\n'
 
-export function saveRelease(dir,root,name,bundle,service){
+export function saveRelease(dir,root,name,bundle,service,{resume}={}){
   requireThat(process.platform==='darwin','Cette commande de mise à jour est réservée au Mac.')
   requireThat(typeof name==='string'&&/^\d+\.\d+\.\d+-avant-\d+\.\d+\.\d+$/.test(name),'Indiquez les deux versions sous la forme 1.3.7-avant-1.3.8.')
   requireThat([dir,root,bundle,service].every(p=>typeof p==='string'&&isAbsolute(p)),'Utilisez des chemins absolus pour le profil, les sauvegardes, l’application et le service.')
@@ -156,7 +159,7 @@ export function saveRelease(dir,root,name,bundle,service){
       'La plus ancienne sauvegarde précède la rotation automatique. Archivez-la sur un support privé avant de reprendre.')
     }
     fresh(dest,temp=>{
-      saveProfile(dir,join(temp,'profil'),{requireClone:true})
+      saveProfile(dir,join(temp,'profil'),{requireClone:true,resume})
       execFileSync('/usr/bin/ditto',[bundle,join(temp,'Bridget Desktop.app')])
       copyFileSync(service,join(temp,'service.plist'))
       writeFileSync(join(temp,backupMarker),backupContents,file)

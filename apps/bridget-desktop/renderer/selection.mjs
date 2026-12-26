@@ -53,7 +53,7 @@ export function startSelection(speak){
   })
   register({
     readSelection:()=>speak(picked.message,{selection:picked.text}),
-    pronounceSelection:()=>correct(picked.word,agent(s.f?.agent)?.voice||s.prefs.voice||''),
+    pronounceSelection:()=>correct(picked.word,agent(s.f?.agent)?.voice||s.p?.settings?.voice||s.prefs.voice||''),
     async copySelection(){await api.copy({text:picked.text});toast('Texte copié.')}
   })
 }

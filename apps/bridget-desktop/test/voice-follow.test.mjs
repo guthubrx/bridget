@@ -83,3 +83,18 @@ test('le portail impose son identité associée pour l’écoute',async t=>{
   assert.deepEqual(poll(mac).threads,[])
   assert.deepEqual(poll(phone).threads,[thread])
 })
+
+test('la mosaïque limite le sondage du poste distant et sait nommer la prochaine voix',t=>{
+  const {s,now,thread,other,mac,set,send,message}=sample(t)
+  set(mac,'also')
+  set(mac,'also',other)
+  message('Fil hors écran',{},now+1)
+  const id=message('Fil dans la mosaïque',{},now+2,other)
+  const poll=send(mac,'poll',{scope:[other],detail:true},now+500)
+  assert.equal(poll.next.id,id)
+  assert.deepEqual(poll.threads,[other])
+  assert.equal(poll.next.agent,s.getThread(other).agent)
+  assert.equal(poll.next.time,now+2)
+  assert.notEqual(thread,other)
+  assert.throws(()=>send(mac,'poll',{scope:[null]}),/de lecture/)
+})

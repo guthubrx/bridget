@@ -4,7 +4,7 @@ import { browser,current as post,limitedUntil,sentRequests,takeSentRequest } fro
 import { mountResults,publications,startResults } from './results.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
-  done,note,toast,enabled,formDialog,area,clamp } from './ui.mjs'
+  done,note,toast,enabled,formDialog,area,clamp,fail } from './ui.mjs'
 import { otherMessage,priorActivity,sourceNotice,wiredSteps,ensureVisibleInFeed } from './history.mjs'
 import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
@@ -18,7 +18,8 @@ import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
 import { startSelection } from './selection.mjs'
 import { newPhrases,wholeNotes } from './narration.mjs'
 import { outboxRows,changeOutbox } from './outbox.mjs'
-import { stopFollowPlayback } from './follow-voice.mjs'
+import { takeSpeaker,hasSpeaker,freeSpeaker } from './speaker.mjs'
+import { stopFollowPlayback,connectVoice,followBusy } from './follow-voice.mjs'
 import { assistantSilenioBadge, assistantSilenioWarning, userSilenioBadge } from './silenio-ui.mjs'
 
 export { prose }
@@ -78,7 +79,7 @@ function queueReply(m){
   playNext()
 }
 function playNext(){
-  if(preparing||player&&!finished(player))return
+  if(followBusy()||preparing||player&&!finished(player))return
   const next=queue.shift()
   if(!next){
     if(player?.phrase){releaseVoice();renderConversation()}
@@ -643,7 +644,7 @@ function stopGaplessSources(current){
   current.scheduled.clear()
 }
 function scheduleGapless(current){
-  if(!current||player!==current||current.kind!=='webaudio'||current.ended)return
+  if(!current||player!==current||current.kind!=='webaudio'||current.ended||!hasSpeaker(current))return
   while(current.nextToSchedule<current.total){
     const idx=current.nextToSchedule
     const buf=current.buffers.get(idx)
@@ -666,6 +667,7 @@ function scheduleGapless(current){
       if(player!==current||current.scheduled.get(idx)?.source!==src)return
       if(idx===current.total-1){
         current.ended=true
+        freeSpeaker(current)
         current.paused=true
         updateGaplessRail(current)
         playNext()
@@ -688,7 +690,7 @@ function restartGaplessFrom(current,index,offsetSec=0){
   current.seekOffset=Math.max(0,offsetSec)
   current.cursorTime=current.ctx.currentTime+0.008
   updatePlayerChrome(current)
-  if(current.ctx.state==='suspended')current.ctx.resume().catch(()=>{})
+  if(!current.resuming&&(!hasSpeaker(current)||current.ctx.state==='suspended'))playVoice(current).catch(fail)
   prefetchAhead(current,current.segment)
   scheduleGapless(current)
   updateGaplessRail(current)
@@ -757,19 +759,35 @@ function wirePlayer(){
     tick()
     if(player!==current)return
     if(current.segment+1<current.total)advanceHtmlSegment(current)
-    else playNext()
+    else {freeSpeaker(current);playNext()}
   }
   tick()
 }
 // play() peut rester en attente pendant que la personne suspend déjà le son.
 // Seul le démarrage encore demandé peut annoncer un échec au fil.
 async function playVoice(current,{auto=false}={}){
+  const attempt=Symbol()
+  current.attempt=attempt
+  current.resuming=true
+  if(current.suspending)await current.suspending
+  const acquired=await takeSpeaker(current,auto||current.auto).catch(()=>false)
+  if(player!==current||current.attempt!==attempt){
+    if(player!==current||!current.attempt)freeSpeaker(current)
+    return
+  }
+  if(!acquired){
+    releaseVoice()
+    renderConversation()
+    if(!auto)toast('Une autre fenêtre du Bureau utilise le son. Suspendez sa lecture puis réessayez.')
+    return
+  }
   if(current.kind==='webaudio'){
-    const attempt=Symbol()
-    current.attempt=attempt
     try{
       if(current.ctx.state==='suspended')await current.ctx.resume()
-      if(player!==current||current.attempt!==attempt)return
+      if(player!==current||current.attempt!==attempt){
+        if(player===current&&current.paused&&!current.attempt)await suspendVoice(current)
+        return
+      }
       current.paused=false
       if(current.ended){
         restartGaplessFrom(current,0,0)
@@ -783,11 +801,12 @@ async function playVoice(current,{auto=false}={}){
       renderConversation()
       if(auto&&cause?.name==='NotAllowedError')throw Error('Lecture automatique bloquée sans autorisation du navigateur.',{cause})
       throw Error('Le Mac ne peut pas lire ce son. Vérifiez la sortie audio ou choisissez une autre voix. Le texte reste disponible.',{cause})
+    }finally{
+      if(current.attempt===attempt)current.resuming=false
     }
     return
   }
-  const attempt=Symbol()
-  current.attempt=attempt
+  current.resuming=false
   try{await current.audio.play()}
   catch(cause){
     if(player!==current||current.attempt!==attempt)return
@@ -797,20 +816,36 @@ async function playVoice(current,{auto=false}={}){
     throw Error('Le Mac ne peut pas lire ce son. Vérifiez la sortie audio ou choisissez une autre voix. Le texte reste disponible.',{cause})
   }
 }
+function suspendVoice(current){
+  if(current.suspending)return current.suspending
+  current.suspending=current.ctx.suspend().then(()=>{freeSpeaker(current);updateGaplessRail(current)})
+    .catch(()=>{}).finally(()=>{current.suspending=null})
+  return current.suspending
+}
 function toggleVoice(){
   if(!player)return
   if(player.kind==='webaudio'){
-    if(player.ended){restartGaplessFrom(player,0,0);return}
-    if(player.paused||player.ctx.state!=='running')return playVoice(player)
-    player.attempt=null
-    player.paused=true
-    player.ctx.suspend().then(()=>updateGaplessRail(player)).catch(()=>{})
-    updateGaplessRail(player)
+    // Une seconde frappe pendant resume() est une pause. Ne jamais démarrer
+    // deux reprises avec deux promesses en concurrence sur la même piste.
+    if(!player.resuming&&(player.ended||player.paused||player.ctx.state!=='running')){
+      stopFollowPlayback()
+      return playVoice(player)
+    }
+    const current=player
+    // Le moteur audio peut laisser resume() en attente si suspend() arrive
+    // avant sa résolution. Laisser le démarrage constater son annulation.
+    const defer=current.resuming
+    current.attempt=null
+    current.resuming=false
+    current.paused=true
+    if(!defer)suspendVoice(current)
+    updateGaplessRail(current)
     return
   }
-  if(player.audio.paused)return playVoice(player)
+  if(player.audio.paused){stopFollowPlayback();return playVoice(player)}
   player.attempt=null
   player.audio.pause()
+  freeSpeaker(player)
 }
 export function stopVoice(){
   queue=[]
@@ -821,6 +856,7 @@ function releaseVoice(){
   if(!player)return
   const current=player
   player=null
+  freeSpeaker(current)
   current.attempt=null
   if(current.kind==='webaudio'){
     if(current.timer)clearInterval(current.timer)
@@ -953,6 +989,7 @@ async function intervene(key,operation,args){
   await go('reload')
 }
 export function startConversation(){
+  connectVoice(()=>Boolean(preparing||player&&(player.resuming||player.suspending||!finished(player)&&!isPlayerPaused(player))),playNext)
   startResults()
   startSelection(speakMessage)
   // Ne pas reconstruire le fil ni replier un outil pour actualiser la durée.

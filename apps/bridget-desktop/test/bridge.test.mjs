@@ -681,6 +681,19 @@ test('une délégation indique le partage Kairn proposé et n’utilise jamais u
   assert.equal(sent.length,2)
 })
 
+test('un lancement refusé ne retient pas une liaison sans processus et laisse le service se fermer',async t=>{
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const p=store.editProject(store.project(process.cwd()).id,{settings:{bridget:true}})
+  for(const binary of [undefined,'lien\0invalide']){
+    const b=new Bridge({store,binary})
+    await assert.rejects(b.call(p,'status'),e=>e.notWritten===true)
+    assert.equal(b.links.size,0)
+    assert.equal(b.opening.size,0)
+    assert.doesNotThrow(()=>b.close())
+  }
+})
+
 test('un délai de lecture précise la source et la suite sans exposer de diagnostic ni demander un renvoi',async t=>{
   const {mkdtempSync,writeFileSync,rmSync}=await import('node:fs')
   const {tmpdir}=await import('node:os')

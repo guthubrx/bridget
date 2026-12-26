@@ -60,7 +60,7 @@ export function fixtures(dir){
   const q={request_id:randomUUID(),revision:'a'.repeat(64),state:'pending',can_respond:true,questions:[
     {id:'suite',header:'Reprise du contrôle',question:'Quel relevé faut-il utiliser ?',options:[{label:'Le relevé initial',value:'initial'},{label:'Le nouveau profil',value:'corrige'}]}]}
   const responses={
-    bridget:{'delegate-grant':{status:'granted'},task:{items:[delegated]},inbox:{status:'accepted'},'delegate':{options,connection_catalogues:catalogues},usage:{subscriptions,cache_ttl_secs:10000,
+    bridget:{'desktop-access':{status:'granted'},task:{items:[delegated]},inbox:{status:'accepted'},'delegate':{options,connection_catalogues:catalogues},usage:{subscriptions,cache_ttl_secs:10000,
       arbitrage:[{engine:'codex',mode:'auto',pool:'default',recommended_account_key:'principal',
         ranking:[{account_key:'principal',connection_ids:['codex-Principal'],machines:['monordinateur'],
           eligible:true,enabled:true,logged_in:true,is_recommended:true}]}]},agents:[
@@ -78,7 +78,7 @@ export function fixtures(dir){
       'if((op==="delegate"||op==="usage")&&fs.existsSync(dir+"/interruption-"+op)){console.error("bridget_client_transport_failed stage=read io_kind=TimedOut");process.exit(1);}\n'+
       'if(op==="brief"&&fs.existsSync(dir+"/proof.json"))out.brief.item.preuvesVisuelles=JSON.parse(fs.readFileSync(dir+"/proof.json"));\n'+
       'if(op==="source"){const [, , ,mediaId,mode,fichier]=process.argv;if(!/^[a-f0-9]{64}$/.test(mediaId)||mode!=="--output"||!fichier.includes("bridget-piece-"))process.exit(4);const bytes=fs.readFileSync(dir+"/"+mediaId);fs.writeFileSync(fichier,bytes,{flag:"wx"});out.source={mediaId,fichier,octets:bytes.length}}\n'+
-      'if(op==="delegate-grant"){const a=process.argv.slice(3);if(!(a.length===6&&a[5]==="--operator"&&/^[a-f0-9-]{36}$/.test(a[0])&&a[1]==="--cwd"&&a[2]==='+JSON.stringify(root)+'&&a[3]==="--posture"&&a[4]==="discovery"))process.exit(4);}'+
+      'if(op==="desktop-access"&&(process.argv.length!==4||process.argv[3]!=="full"))process.exit(4);'+
       'if(op==="questions"&&process.argv[3]==="list")out.questions.items[0].owner=process.argv[4];'+
       'if(op==="questions"&&process.argv[3]==="answer"){const a=JSON.parse(require("node:fs").readFileSync(process.argv.at(-1)));if(a.suite.selected[0]!=="initial")process.exit(3);require("node:fs").appendFileSync('+JSON.stringify(join(dir,'calls'))+',"traitée\\n");}'+
       'if(!Object.hasOwn(out,op))process.exit(1);console.log(JSON.stringify(out[op]));\n'

@@ -390,14 +390,16 @@ export class Local {
     requireThat(selection.length<=MAX_SELECTION,'Le passage surligné est trop long. Choisissez une partie plus courte.')
     requireThat(selection||m.role==='assistant','Sélectionnez une réponse.')
     const prefs=store.pref('prefs')||{}
-    let agentVoice=''
+    let agentVoice='',agentName=''
     let ownerId='_default'
     if(m.thread&&typeof store.getThread==='function'&&typeof store.must==='function'){
       try{
         const thread=store.getThread(m.thread)
         if(thread?.agent)ownerId=thread.agent
         const owner=thread?.agent?store.must('agents',thread.agent):null
+        if(typeof owner?.name==='string')agentName=owner.name.replace(/\s+/gu,' ').trim().slice(0,100)
         if(typeof owner?.voice==='string')agentVoice=owner.voice.trim()
+        if(!agentVoice&&owner?.project)agentVoice=String(store.must('projects',owner.project).settings?.voice||'').trim()
       }catch{ /* Mock minimal sans table threads/agents. */ }
     }
     const requested=typeof opts.voice==='string'&&opts.voice.trim()?opts.voice.trim():
@@ -448,7 +450,10 @@ export class Local {
     }
     const segments=this.segmentsFor(store,m,spokenSource,lang,index)
     requireThat(Number.isInteger(index)&&index>=0&&index<segments.length,'Passage audio introuvable.')
-    const chunk=segments[index]
+    // L'annonce fait partie de la clé audio du premier segment, jamais du texte
+    // de référence, du résumé ou de la segmentation des autres passages.
+    const intro=index===0&&opts.announce===true&&agentName?agentName+'. ':''
+    const chunk=intro+segments[index]
     const wantKyutai=!requested||requested.startsWith('kyutai:')
     const expectedEngine=wantKyutai?'kyutai':'macos'
     const expectedVoice=wantKyutai?(requested||'kyutai:estelle'):requested
@@ -473,7 +478,7 @@ export class Local {
       // En réécoute : si tous les passages sont en cache, fusionner en un seul flux WAV continu sans coupure.
       if(index===0&&segments.length>1&&segments.length<=25){
         const allBase64=await Promise.all(segments.map((segText,segIdx)=>this.audioCache.read(ownerId,AudioCache.key({
-          msg:m.id,voice:expectedVoice,engine:expectedEngine,speed:speedKey,seg:segIdx,total:segments.length,text:segText
+          msg:m.id,voice:expectedVoice,engine:expectedEngine,speed:speedKey,seg:segIdx,total:segments.length,text:segIdx===0?chunk:segText
         }))))
         if(allBase64.every(Boolean)){
           const merged=concatWavs(allBase64.map(b=>Buffer.from(b,'base64')))

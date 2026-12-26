@@ -96,6 +96,11 @@ test('la voix utilise Kyutai en priorité par segments sans Ollama, avec repli m
   assert.equal(second.segment,1)
   assert.equal(calls.length,2)
   assert.notEqual(calls[0].text,calls[1].text)
+  const spoken={getThread:()=>({agent:'a'}),must:table=>table==='agents'?{name:'Pilote'}:{thread:'t',role:'assistant',body:longBody},pref:()=>({})}
+  await local.speak(spoken,1,{segment:0,source:'body',announce:true})
+  assert.match(calls.at(-1).text,/^Pilote\. /)
+  await local.speak(spoken,1,{segment:1,source:'body',announce:true})
+  assert.doesNotMatch(calls.at(-1).text,/^Pilote\. /)
   const frStore={must:()=>({role:'assistant',body:'À 15 h 57 sur 19 endroits avec Gemini.'}),pref:()=>({voice:'kyutai:estelle'})}
   const frRes=await local.speak(frStore,1,{segment:0,source:'body'})
   assert.equal(frRes.text,'À 15 h 57 sur 19 endroits avec Gemini.')

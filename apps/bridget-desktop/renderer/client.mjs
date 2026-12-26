@@ -6,6 +6,15 @@ export const browser=!native
 if(browser)window.addEventListener('pageshow',event=>{if(event.persisted)window.location.reload()})
 export let stations=null
 export let current=null
+// Un seul ordre des choix pour le clavier, la barre et les zones de travail.
+export let viewEpoch=0
+export const beginView=()=>++viewEpoch
+export function reloadWindow(){
+  beginView()
+  const previous=document.body.inert
+  document.body.inert=true
+  try{location.reload()}catch(error){document.body.inert=previous;throw error}
+}
 export const remote=()=>browser||!!current&&!current.local
 import {address,destinationOf} from './passage.mjs'
 const key='bridget.poste'
@@ -28,6 +37,7 @@ function remember(name,data){
   return data
 }
 function scoped(name,params){
+  if(current?.id&&!localOnly.has(name)&&!['overview','subscription'].includes(name))params={...params,_expectedStation:current.id}
   if(!critical.has(name)||params.generation!=null)return params
   const owner=name==='agent'?params.data?.id:name==='newThread'?params.agent:name==='transform'||name==='silenioRestoreMessage'?messages.get(params.id):
     name==='silenioSaveScope'?(typeof params.scope==='string'&&params.scope.startsWith('agent:')?params.scope.slice(6):typeof params.scope==='string'&&params.scope.startsWith('thread:')?threads.get(params.scope.slice(7)):null):
@@ -128,6 +138,19 @@ export async function initialize(){
   document.body.classList.toggle('browser',browser)
   document.body.classList.toggle('remote',remote())
 }
+export async function uploadFile(id,file,name=file.name){
+  if(readOnly||file.size>12*1024*1024)throw Error('Vérifiez la connexion et la taille de la pièce (12 Mio au maximum).')
+  const station=current?.local?'':current?.id||''
+  if(browser)return post('upload',file,{'Content-Type':'application/octet-stream',
+    'X-Filename':encodeURIComponent(name),'X-Project':id,'X-Station':station,'X-Host':current?.id||''})
+  const data=await new Promise((ok,fail)=>{
+    const reader=new FileReader()
+    reader.onload=()=>ok(reader.result.split(',')[1])
+    reader.onerror=()=>fail(Error('Impossible de lire la pièce.'))
+    reader.readAsDataURL(file)
+  })
+  return call('upload',scoped('upload',{id,name,data}),station)
+}
 function upload({id}){
   return new Promise((resolve,reject)=>{
     const input=document.createElement('input')
@@ -139,20 +162,7 @@ function upload({id}){
         const list=Array.from(input.files)
         if(list.length>12||list.some(f=>f.size>12*1024*1024))throw Error('Choisissez au plus douze pièces de 12 Mio chacune.')
         const files=[]
-        const station=current?.local?'':current?.id||''
-        for(const file of list){
-          if(browser)files.push(await post('upload',file,{'Content-Type':'application/octet-stream',
-            'X-Filename':encodeURIComponent(file.name),'X-Project':id,'X-Station':station}))
-          else{
-            const data=await new Promise((ok,fail)=>{
-              const reader=new FileReader()
-              reader.onload=()=>ok(reader.result.split(',')[1])
-              reader.onerror=()=>fail(Error('Impossible de lire la pièce.'))
-              reader.readAsDataURL(file)
-            })
-            files.push(await call('upload',{id,name:file.name,data},station))
-          }
-        }
+        for(const file of list)files.push(await uploadFile(id,file))
         resolve(files)
       }catch(error){reject(error)}
     }
@@ -164,18 +174,36 @@ export function firstThread(){
   sessionStorage.removeItem('bridget.ouvrir')
   return target
 }
-export function changeStation(id,thread){
+export function changeStation(id,thread,layout){
   if(!stations?.stations.some(row=>row.id===id))throw Error('Poste indisponible.')
-  sessionStorage.setItem(key,id)
-  if(browser){
-    const url=new URL(location.href)
-    url.hash=''
-    history.pushState(null,'',thread?address(thread,id):url.href)
-    location.reload()
-    return
+  // L'onglet doit retrouver le poste, le fil et la disposition du même choix.
+  const updates=[[key,id]]
+  if(!browser)updates.push(['bridget.ouvrir',thread||null])
+  if(layout)updates.push(layout)
+  const prior=[],url=new URL(location.href)
+  const write=(k,v)=>v===null?sessionStorage.removeItem(k):sessionStorage.setItem(k,v)
+  let pushed=false
+  try{
+    for(const [k,v] of updates){
+      const old=sessionStorage.getItem(k)
+      if(old===v)continue
+      write(k,v)
+      prior.push([k,old])
+    }
+    if(browser){
+      const next=new URL(url)
+      next.hash=''
+      history.pushState(null,'',thread?address(thread,id):next.href)
+      pushed=true
+    }
+    reloadWindow()
+  }catch{
+    if(pushed)history.replaceState(null,'',url.href)
+    for(const [k,old] of prior.reverse()){
+      try{write(k,old)}catch{throw Error('Le stockage de la fenêtre est bloqué. Vérifiez le poste au prochain démarrage.')}
+    }
+    throw Error('Changement de poste impossible. Autorisez le stockage de la fenêtre. Votre saisie reste ici.')
   }
-  if(thread)sessionStorage.setItem('bridget.ouvrir',thread)
-  location.reload()
 }
 let readOnly=false
 let sseHealthy=false,sseLastSeen=0
@@ -188,6 +216,17 @@ export function setReadOnly(value){
   document.body.classList.toggle('offline',readOnly)
 }
 const unavailable=async()=>{throw Error('Poste hors ligne. Aucune action transmise.')}
+let stationList='',refreshStream
+export function observePosts(posts){
+  if(!stations)return
+  const selected=[...new Set([...posts,...(!browser&&current?.id?[current.id]:[])])].filter(id=>id&&stations.stations.some(p=>p.id===id)&&
+    (browser?id!==current?.id:id!==stations.id)).sort().slice(0,4)
+  const next=selected.join(',')
+  if(next===stationList)return
+  stationList=next
+  if(browser)refreshStream?.()
+  else native.displayPosts({posts:selected}).catch(()=>{stationList=''})
+}
 function listenWebEvents(onEvent){
   if(typeof EventSource!=='function'||typeof onEvent!=='function')return ()=>{}
   let es=null,timer=null,stopped=false,backoff=1200
@@ -210,7 +249,10 @@ function listenWebEvents(onEvent){
   const connect=()=>{
     if(stopped||loggingOut)return
     clear()
-    const target=current&&!current.local?'?station='+encodeURIComponent(current.id):''
+    const params=new URLSearchParams()
+    if(current&&!current.local)params.set('station',current.id)
+    if(stationList)params.set('zones',stationList)
+    const target=params.size?'?'+params.toString():''
     try{es=new EventSource('./events'+target,{withCredentials:true})}
     catch{sseHealthy=false;scheduleReconnect();return}
     es.onopen=()=>{
@@ -224,6 +266,7 @@ function listenWebEvents(onEvent){
       let data
       try{data=JSON.parse(ev.data)}catch{return}
       if(data?.type==='peer-stream-down'){
+        onEvent(data)
         if(!current?.local&&data.station===current?.id){
           const wasHealthy=sseHealthy
           sseHealthy=false
@@ -248,10 +291,15 @@ function listenWebEvents(onEvent){
   const onVisible=()=>{
     if(!stopped&&!document.hidden&&!es)connect()
   }
+  refreshStream=()=>{
+    clearTimeout(timer)
+    timer=setTimeout(()=>{if(!stopped&&!document.hidden)connect();else clear()},250)
+  }
   document.addEventListener('visibilitychange',onVisible)
   connect()
   return ()=>{
     stopped=true
+    refreshStream=null
     sseHealthy=false
     document.removeEventListener('visibilitychange',onVisible)
     clear()
@@ -270,6 +318,9 @@ export const client=new Proxy({},{
     if(readOnly&&!localOnly.has(name)&&!['tree','thread','changes','overview'].includes(name)){
       return ['seen','view'].includes(name)?async()=>{}:unavailable
     }
+    // L'écoute et l'état de la fenêtre restent locaux quand le fil est distant.
+    // Une pièce distante, elle, se télécharge depuis le poste du fil.
+    if(native&&localOnly.has(name)&&!(name==='savePiece'&&remote()))return native[name]
     if(remote()){
       if(name==='openFiles')return upload
       if(name==='savePiece')return save
@@ -281,7 +332,6 @@ export const client=new Proxy({},{
         return remember(name,await call(name,{...scoped(name,args),...(question?{confirmed:true}:{})},current&&!current.local?current.id:''))
       }
     }
-    if(localOnly.has(name))return native?.[name]
     return async(args={})=>remember(name,await call(name,scoped(name,args),current&&!current.local?current.id:''))
   }
 })
@@ -291,4 +341,22 @@ export function peerTree(id){
   const peer=stations?.stations.find(p=>p.id===id)
   if(!peer||peer.id===current?.id||readOnly)throw Error('Poste indisponible.')
   return call('tree',{},peer.local?'':peer.id)
+}
+
+// Lecture des zones inactives. Ne pas alimenter les références d'écriture du poste courant.
+export function readOnStation(id,name,params={}){
+  if(!['thread','tree','markPicture','publicationInfo','receipt'].includes(name))throw Error('Cette zone est en lecture seule.')
+  return onStation(id,name,params)
+}
+// Une lecture suivie sur une autre machine reste rattachée à cet appareil.
+// Le réglage du suivi appartient à la seule zone active.
+export function followOnStation(id,name,params){
+  if(name!=='speak'&&(name!=='voiceFollow'||!['poll','claim'].includes(params.action)))throw Error('Demande de lecture inconnue.')
+  return onStation(id,name,params)
+}
+function onStation(id,name,params){
+  if(!stations&&!id)return call(name,params)
+  const peer=stations?.stations.find(p=>p.id===id)
+  if(!peer)throw Error('Poste indisponible.')
+  return call(name,{...params,_expectedStation:peer.id},peer.local?'':peer.id)
 }

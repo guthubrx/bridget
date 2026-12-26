@@ -1,4 +1,4 @@
-import { $,state as s,register,go,time,button,menuAction,popup,errorHtml,waiting,webVisibility } from './ui.mjs'
+import { $,state as s,register,go,fail,time,button,menuAction,popup,errorHtml,waiting,webVisibility } from './ui.mjs'
 import { startReceipts } from './receipts.mjs'
 import { startIntegrations } from './integrations.mjs'
 import { startWorkspace,closeWeb } from './workspace.mjs'
@@ -97,8 +97,8 @@ async function closePanel(){
   await update()
   $('#msg')?.focus()
 }
-export async function changeProject(){
-  await closeWeb()
+export function changeProject(){
+  closeWeb().catch(fail)
   $('#terminal').replaceChildren()
   s.tabs=[]
   s.panel=null
