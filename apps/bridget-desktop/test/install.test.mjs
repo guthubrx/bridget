@@ -88,6 +88,37 @@ test('la sauvegarde de mise à jour tourne sur deux versions après contrôle du
     const check=new Store(join(result.sauvegarde,'profil','desktop.db'))
     try{assert.equal(check.thread(f.id).draft.text,'conserver')}finally{check.close()}
   })
+test('la copie libère le profil avant la vérification et conserve la saisie au moment de la prise',async t=>{
+  const root=tmp(t),dir=join(root,'origine'),copy=join(root,'retour')
+  mkdirSync(dir,{mode:0o700})
+  const path=join(dir,'desktop.db'),before=new Store(path)
+  const p=before.project(root)
+  const f=before.newThread(before.agent(p.id,{name:'Atelier',kind:'local'}).id)
+  const work=new Workspace(before,join(dir,'pieces'))
+  const file=await work.saveBytes(p,'controle.txt',Buffer.from('preuve'))
+  before.draft(f.id,0,{text:'avant',files:[file]})
+  before.close()
+  let live,unlock
+  const resume=()=>{
+    assert.equal(existsSync(copy),false)
+    unlock=exclusive(dir)
+    live=new Store(path)
+    live.draft(f.id,1,{text:'pendant',files:[file]})
+  }
+  try{
+    saveProfile(dir,copy,{resume})
+    assert.equal(live?.thread(f.id).draft.text,'pendant')
+    const saved=new Store(join(copy,'desktop.db'))
+    try{assert.equal(saved.thread(f.id).draft.text,'avant')}finally{saved.close()}
+  }finally{live?.close();unlock?.()}
+  const failed=join(root,'incomplet')
+  rmSync(join(dir,'pieces',file.id))
+  let back=false
+  assert.throws(()=>saveProfile(dir,failed,{resume(){back=true}}),/ENOENT|Pièce/)
+  assert.ok(back)
+  assert.equal(existsSync(failed),false)
+  assert.ok(existsSync(copy))
+})
 test('préparer un poste sans fenêtre exige le bon certificat et préserve le service installé',async t=>{
   const root=tmp(t),target=join(root,'version')
   const [a,b]=await stations(t)

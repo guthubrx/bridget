@@ -81,9 +81,10 @@ async function webLink(url){
 }
 export async function closeWeb(){
   webSize?.disconnect()
-  if(webConnected||webAddress)await api.page({action:'close'})
+  const closing=webConnected||webAddress
   webConnected=false
   webAddress=''
+  if(closing)await api.page({action:'close'})
 }
 
 function terminalTheme(){
@@ -205,8 +206,7 @@ export function startWorkspace(){
       if(await api.savePiece({id:s.p.id,file}))toast('Copie enregistrée.')
     },
     async attachCopy(id){
-      const f=s.panel.type==='piece'?{id,name:s.panel.label}:await api.attach({id:s.p.id,path:id})
-      await go('addFiles',[f])
+      await go('attachPiece',async()=>[s.panel.type==='piece'?{id,name:s.panel.label}:await api.attach({id:s.p.id,path:id})])
     },
     zoom(_id,b){dialog($('img',b).alt,$('img',b).outerHTML,'wide lightbox')},
     insertDiff:()=>go('insert',allText()),

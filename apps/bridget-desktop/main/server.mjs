@@ -22,7 +22,7 @@ import { configuration, socketPath, verifiedRetirements } from './connection.mjs
 import { Tracer } from './tracer.mjs'
 import { defaultSystemCacheRoot, isStandardProfileDir, runRetention } from './retention.mjs'
 
-const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','startConversation','draft','changeTarget','back',
+const modifying=new Set(['agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','startConversation','draft','changeTarget','back',
   'send','fork','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
   'silenioSetKey','silenioClearKey','silenioSaveScope','silenioForget','silenioRestoreMessage'])
 const threadFieldByCommand=new Map([
@@ -127,6 +127,14 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
     const knownRpcNames=new Set(['stations','subscription','overview'])
     const rpc=async (q,remote,device)=>{
       checkRequest(q)
+      // Le dernier poste contrôle lui-même la destination, y compris derrière le portail.
+      if(modifying.has(q.name)||['seen','upload','view','decision','voiceFollow'].includes(q.name))
+        requireThat(q.params._expectedStation===id,'Poste non confirmé. Actualisez le Bureau avant de continuer.')
+      if(Object.hasOwn(q.params,'_expectedStation')){
+        const {_expectedStation,...params}=q.params
+        requireThat(_expectedStation===id,'Le poste demandé ne correspond plus au destinataire. Action annulée, rouvrez le fil.')
+        q={...q,params}
+      }
       active++
       const started=performance.now()
       let checkpointWaitMs=0,rpcError=null
@@ -157,7 +165,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         if(name==='tree')return {...result,station:{id,label,version},revision}
         if(name==='thread'&&result.origin&&result.messages.some(m=>['running','queued','pending'].includes(m.meta?.status)))sync?.follow()
         if(name==='send'&&result?.thread)sync?.follow(45000)
-        if(name==='thread'&&sync?.opening(result))return {...result,recovering:true}
+        if(name==='thread')return {...result,hostStation:id,...(sync?.opening(result)?{recovering:true}:{})}
         return result
       }catch(e){
         rpcError=e
@@ -332,7 +340,13 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
         return manage(config.measurements,{action:'subscription',params:q.params,device:device||''})
       }
       if(q.name==='overview')return overview(q.station,q.params,device)
+      // Les clients antérieurs désignent la destination par la route du portail.
+      // Fixer cette valeur avant même la consultation d'une copie hors ligne.
+      const target=q.station||id
+      requireThat(!Object.hasOwn(q.params,'_expectedStation')||q.params._expectedStation===target,
+        'Le poste demandé ne correspond plus au destinataire. Action annulée, rouvrez le fil.')
       if(device&&deviceCommands.has(q.name)&&(!q.station||q.station===id))return service.commands[q.name](q.params)
+      q={...q,params:{...q.params,_expectedStation:target}}
       if(q.station&&q.station!==id){
         requireThat(mesh,'Poste inaccessible.')
         if(!device&&transferCommands.includes(q.name))return mesh.manage(q.station,{action:'control',name:q.name,params:q.params})
@@ -363,7 +377,28 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       health:()=>({...info(),busy:!!service.busy()||!!transfer.pending.size||active>1}),
       windowClosed:()=>service.closeTerminals()
     })
-    function subscribePortal({deviceId,station:target='',send,close}){
+    function observePosts(requested,primary,send){
+      // Une zone secondaire ne transporte ni contenu ni autorisation. Le client
+      // relit le fil visible avec les droits de son appareil.
+      const releases=[]
+      for(const post of new Set(requested.slice(0,4))){
+        if(post===primary||!list().some(p=>p.id===post))continue
+        const update=event=>{
+          if(!PEER_SAFE_EVENTS.has(event.type))return
+          send({type:event.type==='peer-stream-down'?'peer-stream-down':'pane-change',station:post,
+            ...(typeof event.thread==='string'?{thread:event.thread}:{})})
+        }
+        if(post===id){
+          localListeners.add(update)
+          releases.push(()=>localListeners.delete(update))
+        }else if(mesh?.subscribeEvents){
+          try{releases.push(mesh.subscribeEvents(post,update))}
+          catch{update({type:'peer-stream-down'})}
+        }
+      }
+      return ()=>{for(const stop of releases)stop()}
+    }
+    function subscribePortal({deviceId,station:target='',zones=[],send,close}){
       const wanted=target||id
       const isLocal=wanted===id
       if(!isLocal){
@@ -389,7 +424,9 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       }else{
         unsubInner=mesh.subscribeEvents(wanted,send)
       }
+      const stopOthers=observePosts(zones,wanted,send)
       return ()=>{
+        stopOthers()
         portalClosers.delete(close)
         if(deviceId){
           const set=deviceClosers.get(deviceId)
@@ -411,11 +448,16 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
       rmSync(socket)
     }
     const server=createServer(whileListening((req,res)=>{
-      if(req.method==='GET'&&req.url==='/events'){
+      if(req.method==='GET'&&(req.url==='/events'||req.url.startsWith('/events?zones='))){
         res.writeHead(200,{'Content-Type':'application/x-ndjson'})
         res.write(JSON.stringify({type:'service-ready'})+'\n')
         streams.add(res)
-        res.on('close',()=>streams.delete(res))
+        const zones=new URL(req.url,'http://localhost').searchParams.get('zones')?.split(',')||[]
+        const releaseZones=observePosts(zones,id,event=>{
+          if(res.writableLength>4*1024*1024)res.destroy()
+          else if(!res.destroyed)res.write(JSON.stringify(event)+'\n')
+        })
+        res.on('close',()=>{releaseZones();streams.delete(res)})
         return
       }
       if(req.method!=='POST'||req.url!=='/call')return json(res,404,{ok:false})

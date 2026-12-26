@@ -183,7 +183,7 @@ export async function connectPeers({config,dir,receive,admin,tracer=null}){
     copies.delete(key)
   }
   async function consult(to,q,device){
-    const summary=q.name==='tree'||q.name==='thread'&&Object.keys(q.params).length===1&&q.params.id
+    const summary=q.name==='tree'||q.name==='thread'&&Object.keys(q.params).every(k=>k==='id'||k==='_expectedStation')&&q.params.id
     const read=['tree','thread','changes','stations','piece','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','directory','diagnostics'].includes(q.name)||
       q.name==='storageMaintenance'&&q.params?.action!=='run'
     const request=async()=>{

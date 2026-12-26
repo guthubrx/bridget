@@ -1,9 +1,9 @@
 import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
-import { initialize,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
+import { initialize,beginView,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
-import { mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
+import { latestDraft,mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
 import { startPicker } from './picker.mjs'
 import { startConversation,renderConversation,chunk,stopVoice } from './conversation.mjs'
 import { startPanels,changeProject,leaveThread,renderPanel,restorePanels } from './panels.mjs'
@@ -16,9 +16,10 @@ import { startBranches } from './branches.mjs'
 import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
 import { createReceiptReader } from './checks.mjs'
 import { openOutbox,drainOutbox } from './outbox.mjs'
+import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,tileEvent } from './mosaic.mjs'
 import { startFollowVoice } from './follow-voice.mjs'
 
-let viewEpoch=0, refreshEpoch=0, reloadEpoch=0
+let refreshEpoch=0, reloadEpoch=0
 let lastContact=Date.now()
 function availability(time){
   if(!!time!==!!s.offline){
@@ -31,11 +32,6 @@ function availability(time){
   if(s.offline)dismissInterruptedRead()
   else lastContact=Date.now()
 }
-function syncMainPane(){
-  s.panes??=new Map()
-  if(s.f?.id)s.panes.set('main',s.f.id)
-  else s.panes.delete('main')
-}
 async function refresh({keepRevision=false}={}){
   const rev=++refreshEpoch
   const prevRevision=s.revision
@@ -43,7 +39,6 @@ async function refresh({keepRevision=false}={}){
   if(rev!==refreshEpoch)return
   Object.assign(s,tree)
   if(keepRevision&&prevRevision)s.revision=prevRevision
-  syncMainPane()
   availability(s.f?.offline||tree.offline)
   s.p=project(s.p?.id)||null
   for(const p of s.projects)if(!enabled('bridget',p)){s.children.delete(p.id);observed.delete(p.id)}
@@ -58,6 +53,7 @@ async function reload({resetDraft=false,end=false,background=false}={}){
   const before=s.f,epoch=viewEpoch,token=++reloadEpoch
   if(!before)return refresh()
   const f=await api.thread({id:before.id})
+  if(f?.id!==before.id||current?.id&&current.id!==f.hostStation)throw Error('Impossible de confirmer le poste de cette conversation.')
   if(epoch!==viewEpoch||token!==reloadEpoch&&!resetDraft)return
   if(before.generation!==f.generation){
     s.streams.clear()
@@ -81,32 +77,44 @@ async function reload({resetDraft=false,end=false,background=false}={}){
     }))
   if(changed)invalidateThreadReports(f.id)
   s.f=f
-  syncMainPane()
   availability(f.offline)
   if(resetDraft)mountComposer()
   else reconcileDraft(f)
-  if((!document.hidden&&!s.screen)||end)await api.seen({id:f.id})
   await refresh()
   if(epoch!==viewEpoch||s.f?.id!==f.id)return
   renderConversation({end})
+  markVisible()
   if(!background||changed||f.jobs.some(j=>j.task&&done(j)&&!before.jobs.some(k=>k.key===j.key&&done(k))))prepareWork()
   if(s.panel?.type==='receipts'){
     const current=j=>j.key===s.panel.id
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
 }
-async function selectView({id,index,home,link,keepReturn,receipt,passage,restoring=false}){
+async function selectView({id,index,home,link,keepReturn,receipt,passage,restoring=false,layout}){
   if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
+  const ticket=beginView()
   await go('save')
-  const ticket=++viewEpoch
+  if(ticket!==viewEpoch||s.sending)return
   const f=id?await api.thread({id,...(link||passage?{around:link?.message||passage||null}:{})}):null
   if(ticket!==viewEpoch)return
+  if(id&&(!f||f.id!==id||current?.id&&current.id!==f.hostStation))throw Error('Ce fil ne correspond plus au poste choisi.')
   if(link&&(!f||f.offline||f.id!==link.thread||f.agent!==link.agent||f.archived||f.custody!=='active'||
     f.generation!==link.generation||link.target&&f.target!==link.target||
     link.version!=null&&f.version!==link.version||link.turn&&link.focus!==f.passage||link.message&&!f.messages.some(m=>m.id===link.message&&
       (!link.turn||m.meta?.turn===link.turn&&!m.meta?.inherited)&&(!link.job||m.job===link.job)&&
       (link.focus!=='work'||m.meta?.steps>0)&&(link.focus!=='question'||m.role==='user'))))
     throw Error('Ce passage n’est plus disponible sur ce poste. Actualisez les mesures.')
+  const next=project(f?.project||home)
+  // Un passage retrouvé dans les messages peut appartenir à un agent caché
+  // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
+  const found=f&&(link||$('#find').value.trim())&&agent(f.agent)
+  if(found&&next)await reveal(next,found.groupId)
+  if(ticket!==viewEpoch)return
+  // Une frappe ou un dépôt peut arriver pendant la lecture du fil suivant.
+  await go('save')
+  if(ticket!==viewEpoch||s.sending)return
+  latestDraft(f)
+  leavingPane()
   // Un lien ouvre le passage vérifié. Retirer le reçu précédent avant de
   // réafficher le fil, même si les deux demandes partagent un onglet.
   if(receipt||link&&['receipts','measure'].includes(s.panel?.type)){
@@ -115,14 +123,7 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
   }
   if(s.screen)leaveOverview()
   if(!keepReturn)s.returnScreen=null
-  const next=project(f?.project||home)
-  // Un passage retrouvé dans les messages peut appartenir à un agent caché
-  // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
-  const found=f&&(link||$('#find').value.trim())&&agent(f.agent)
-  if(found&&next)await reveal(next,found.groupId)
-  if(ticket!==viewEpoch)return
-  if(s.p?.id!==next?.id)await changeProject(next)
-  if(ticket!==viewEpoch)return
+  if(s.p?.id!==next?.id)changeProject()
   if(s.f?.id!==f?.id){
     leaveThread()
     stopVoice()
@@ -133,7 +134,7 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
   clearEditor()
   s.p=next||null
   s.f=f
-  syncMainPane()
+  syncPanes(layout,restoring)
   availability(f?.offline||s.offline)
   s.termFull=false
   s.wide=false
@@ -144,11 +145,9 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
       s.trail=s.trail.slice(0,s.index+1).concat(id).slice(-100)
       s.index=s.trail.length-1
     }
-    await api.seen({id})
-    if(ticket!==viewEpoch)return
     mountComposer()
     if(link?.message||passage)await go('showPassage',link?.message||passage,link?.focus)
-    else renderConversation({end:true})
+    else {renderConversation({end:true});restorePosition()}
     prepareWork()
   }else homeScreen()
   await refresh()
@@ -250,16 +249,10 @@ function poll(){
   schedulePoll(jobs.length?5500:11000)
 }
 let scheduled,pendingReloadThread=false
-function touchesOpenPane(threadId){
-  if(!threadId)return true
-  if(s.f?.id===threadId)return true
-  if(s.panes)for(const id of s.panes.values())if(id===threadId)return true
-  return false
-}
 function changed(e){
   if(s.stopping)return
   if(e?.type==='job'&&done(e))s.streams.delete(e.key)
-  if(!s.f||touchesOpenPane(e?.thread))pendingReloadThread=true
+  if(!s.f||!e?.thread||s.f.id===e.thread)pendingReloadThread=true
   clearTimeout(scheduled)
   scheduled=setTimeout(()=>{
     if(s.stopping)return
@@ -277,6 +270,7 @@ function changed(e){
   },100)
 }
 async function incoming(e){
+  tileEvent(e)
   if(e?.type==='stream-disconnected'){schedulePoll(120);return}
   if(e?.station&&current?.id&&e.station!==current.id)return
   if(!browser&&current&&!current.local&&!e?.station&&!['closing','shortcut','service-ready','confirmed','terminal','terminal-exit','url'].includes(e.type))return
@@ -292,7 +286,7 @@ async function incoming(e){
     if(['files','diff'].includes(e.action))doAction('panel',e.action)
     else doAction(e.action)
   }else if(e.type==='chunk')chunk(e)
-  else if(['job','incoming','text','remote-change','changed','service-ready'].includes(e.type))changed(e)
+  else if(['job','incoming','text','remote-change','changed','service-ready','pane-change'].includes(e.type))changed(e)
   else if(e.type==='open-thread')await go('open',e.id)
   else if(e.type==='issue')fail(e.message)
   else document.dispatchEvent(new CustomEvent('native',{detail:e}))
@@ -312,16 +306,18 @@ async function start(){
   events()
   register({header,refresh,reload,async station(id){
     if(s.sending)throw Error('Attendez la confirmation de cette demande.')
+    const turn=beginView()
     if(current?.id===id){closeDialog();return}
-    await go('save')
     if(!s.offline)await saveView()
-    changeStation(id)
+    await go('save')
+    if(turn===viewEpoch&&!s.sending)changeStation(id)
   },open:q=>selectView(typeof q==='string'?{id:q}:q),home:home=>selectView({home})})
   startPicker()
   startComposer()
   startConversation()
   startBranches()
   mount()
+  startMosaic()
   startNavigation()
   startPanels()
   startSettings()
@@ -348,7 +344,10 @@ async function start(){
     const page=destinationOf(location.hash)
     if(s.sending){rememberPage(s.f?.id,current?.id,null,s.screen,true);return}
     if(!page||page.post&&page.post!==current?.id){
-      go('save').then(()=>location.reload()).catch(fail)
+      const turn=beginView()
+      go('save').then(()=>{
+        if(turn===viewEpoch&&!s.sending)reloadWindow()
+      }).catch(e=>{if(turn===viewEpoch)rememberPage(s.f?.id,current?.id,null,s.screen,true);fail(e)})
       return
     }
     selectView({...page,passage:page.message,restoring:true}).then(()=>{
@@ -365,7 +364,7 @@ async function start(){
     }
   })
   document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden&&!s.screen&&s.f&&!s.offline)api.seen({id:s.f.id}).then(()=>reload({background:true})).catch(fail)
+    if(!document.hidden&&!s.screen&&s.f&&!s.offline)reload({background:true}).catch(fail)
   })
   if(browser){
     window.addEventListener('storage',e=>{if(e.key?.startsWith('bridget.envois.'))renderConversation()})
@@ -391,15 +390,15 @@ start().catch(e=>{
     setTimeout(()=>location.reload(),Math.max(0,limitedUntil-Date.now()))
     return
   }
+  reload.textContent='Actualiser'
+  reload.onclick=()=>location.reload()
+  root.replaceChildren(title,message,reload)
   if(browser&&destinationOf(location.hash)){
     const home=document.createElement('button')
     home.textContent='Revenir aux conversations'
     home.onclick=()=>{history.replaceState(null,'',location.pathname);location.reload()}
     root.append(home)
   }
-  reload.textContent='Actualiser'
-  reload.onclick=()=>location.reload()
-  root.replaceChildren(title,message,reload)
   for(const item of stations?.stations||[])if(current?.id!==item.id){
     const button=document.createElement('button')
     button.textContent='Ouvrir '+item.label

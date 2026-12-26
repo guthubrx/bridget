@@ -1,5 +1,5 @@
 import { $,api,agent,state as s,register,go,dialog,closeDialog,note,row,esc,icon,button,select,waiting,errorHtml,stamp } from './ui.mjs'
-import { current,browser,stations,changeStation } from './client.mjs'
+import { current,browser,stations,changeStation,beginView,viewEpoch } from './client.mjs'
 
 const label=id=>stations?.stations.find(p=>p.id===id)?.label||'Poste non associé'
 export const moving=a=>['frozen','retired'].includes(a?.custody)
@@ -16,7 +16,8 @@ const options=[['same',same],['auto','Reprendre avec Bridget'],['local','Reprend
 function follow(id){
   const a=agent(id)
   if(!a?.peer)throw Error('Le poste d’arrivée n’est pas encore connu.')
-  return go('save').then(()=>changeStation(a.peer,s.f?.agent===a.id?s.f.id:a.latest))
+  const turn=beginView(),thread=s.f?.agent===a.id?s.f.id:a.latest
+  return go('save').then(()=>{if(turn===viewEpoch&&!s.sending)changeStation(a.peer,thread)})
 }
 
 async function transfer(id){

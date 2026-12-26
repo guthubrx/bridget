@@ -260,6 +260,13 @@ export function events(){
       dismiss()
       if(origin?.isConnected)origin.focus({preventScroll:true})
       else $('#msg')?.focus()
+    }else if(e.key==='Escape'&&$('#modal')&&state.settingsOpen){
+      // La fenêtre de décision a priorité sur les paramètres, qui écoutent
+      // également en capture. Garder l'événement clavier réel pour la décision.
+      e.stopImmediatePropagation()
+      const d=$('#modal')
+      if(d.onkeydown)d.onkeydown(e)
+      if(!e.defaultPrevented){e.preventDefault();closeDialog()}
     }
   },true)
   window.addEventListener('resize',()=>{

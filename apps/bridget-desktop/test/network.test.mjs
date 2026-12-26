@@ -254,7 +254,7 @@ test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
     assert.equal(allowedRemote(name,{}),true,name)
   // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
   const window=readFileSync(new URL('../preload.cjs',import.meta.url),'utf8').match(/const methods = \[([\s\S]*?)\]/)[1].match(/'(\w+)'/g).map(x=>x.slice(1,-1))
-  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','external','input',
+  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','displayPosts','external','input',
     'openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','savePiece','stations','subscription','terminal','transferInfo','version'])
   for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
     assert.equal(allowedRemote(name,{}),true,name)

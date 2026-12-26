@@ -212,7 +212,9 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
         return res.end()
       }
       await limit('flux',id,40)
-      const stationParam=path.includes('?')?new URLSearchParams(path.slice(path.indexOf('?')+1)).get('station')||'':''
+      const query=new URLSearchParams(path.split('?')[1]||'')
+      const stationParam=query.get('station')||''
+      const zones=(query.get('zones')||'').split(',').filter(Boolean)
       let ready=false,closed=false,keepAlive=null,lifetimeTimer=null,unsubscribe=null
       const buffered=[]
       const close=(destroy=false)=>{
@@ -233,7 +235,7 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
         if(res.writableLength>4*1024*1024){close(true);return}
         res.write(frame)
       }
-      unsubscribe=subscribe({deviceId:id,station:stationParam,send:sendEvent,close})
+      unsubscribe=subscribe({deviceId:id,station:stationParam,zones,send:sendEvent,close})
       req.socket?.setNoDelay?.(true)
       req.socket?.setTimeout?.(0)
       res.setHeader('Cache-Control','private, no-cache, no-store')
@@ -268,7 +270,7 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
       else if(path==='upload'){
         if(headers['content-type']!=='application/octet-stream')throw new Problem(415,'Pièce attendue.')
         const content=await bytes(req,12*1024*1024)
-        q={name:'upload',params:{id:headers['x-project'],name:decodeURIComponent(headers['x-filename']||''),data:content.toString('base64')},
+        q={name:'upload',params:{id:headers['x-project'],...(headers['x-host']?{_expectedStation:headers['x-host']}:{}),name:decodeURIComponent(headers['x-filename']||''),data:content.toString('base64')},
           station:headers['x-station']||''}
       }else throw new Problem(404,'Opération inconnue.')
       if(id!==devices.lookup(headers,principal))throw new Problem(401,'Cet appareil n’est plus associé.')

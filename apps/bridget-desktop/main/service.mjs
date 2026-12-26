@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { readMarks,updateMark,markPicture } from './marks.mjs'
+import { createHash,randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import { Store, line, requireThat, uuid } from './store.mjs'
@@ -13,6 +14,9 @@ import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.
 import { normalizeRetentionDays, runRetention, storageStatus } from './retention.mjs'
 
 const withoutIdentity=({identity:_identity,...row})=>row
+// L’édition d’un brouillon ne change pas la destination. L’inverse est aussi
+// vrai. Un choix dans une autre fenêtre doit invalider le réglage encore ouvert.
+const choiceOf=f=>createHash('sha256').update(JSON.stringify([f.id,f.target,f.options,f.handoff,f.history])).digest('hex')
 function publicJob(job){
   if(!job)return null
   const p=job.payload
@@ -126,9 +130,13 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     const last=s.one("SELECT phase,ended,task FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",row.id)
     return Boolean(last?.task&&last.ended&&Date.now()-last.ended>1800000)
   }
+  const checkChoice=(id,expected)=>{
+    if(expected!==undefined)requireThat(expected===choiceOf(s.getThread(id)),
+      'Le choix de l’agent ou du modèle a changé. Vérifiez le fil avant de continuer. Aucun message envoyé.')
+  }
   const thread=(id,before,around)=>{
     const row=s.thread(id,before,around)
-    return {...row,jobs:row.jobs.map(publicJob),asleep:asleep(row)}
+    return {...row,choice:choiceOf(row),jobs:row.jobs.map(publicJob),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){
@@ -250,12 +258,14 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     }catch(error){s.setPref(saved,previous);throw error}
   }
   const commands={
+    markUpdate:q=>updateMark(s,q),
+    markPicture:q=>markPicture(s,q),
     tree:async()=>{
       if(!silenio.cached.checkedAt){
         await Promise.race([initialProbe,new Promise(r=>setTimeout(r,300).unref())])
       }
       const tree=s.tree()
-      return {...tree,projects:tree.projects.map(withoutIdentity),silenio:silenio.snapshot()}
+      return {...tree,marks:readMarks(s),projects:tree.projects.map(withoutIdentity),silenio:silenio.snapshot()}
     },
     project:async()=>{
       const files=await pick('directory')
@@ -337,10 +347,20 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       const chosen=s.references(id,refs)
       return s.draft(id,version,{text,files:trusted,...(chosen.length?{refs:chosen}:{})})
     },
-    changeTarget:({id,target,options,context})=>s.changeTarget(id,target,runtimeFields(options),context),
-    back:({id})=>s.goBack(id),
+    changeTarget:({id,target,options,context,expectedChoice})=>{
+      checkChoice(id,expectedChoice)
+      const next=s.changeTarget(id,target,runtimeFields(options),context)
+      return {...next,choice:choiceOf(next)}
+    },
+    back:({id,expectedChoice})=>{
+      checkChoice(id,expectedChoice)
+      return s.goBack(id)
+    },
     context:({id,...opts})=>recentContext(s,id,opts),
-    send:q=>actions.send({...q,options:runtimeFields(q.options)},false),
+    send:q=>{
+      checkChoice(q.thread,q.expectedChoice)
+      return actions.send({...q,options:runtimeFields(q.options)},false)
+    },
     receipt:({key})=>publicJob(s.job(key)),
     inspect:async({key})=>publicJob(await actions.inspect(key)),
     intervene:async({key,operation,args})=>{
@@ -388,7 +408,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       s.attachIncoming(id,message,thread)
       actions.restoreThreadPending(thread).catch(()=>{})
     },
-    seen:({id})=>s.markSeen(id),
+    seen:({id,alerts})=>s.markSeen(id,alerts),
     alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
     catalogue:({id,force})=>bridge.catalogue(project(id),force),
     directory:async({id,all,thread})=>{
@@ -435,6 +455,13 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
           const live=await actions.inspect(active.key)
           bridge.assert(p)
           permission(live,active.request.id,active.request.choice,active.request)
+        }
+        if(active.request.kind==='answer'){
+          const fresh=await questions({key:active.key,project:active.projectId})
+          bridge.assert(p)
+          const match=fresh.filter(q=>q.request_id===active.request.id)
+          requireThat(match.length===1&&match[0].state==='pending'&&match[0].can_respond===true&&
+            match[0].revision===active.request.revision,'La question a changé ou a déjà reçu une réponse. Rouvrez le reçu.')
         }
         if(active.request.kind==='rights'){
           await workspace.inside(p)
@@ -488,7 +515,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     agentVoice:async({id,voice,autoSpeak}={})=>{
       const prev=s.must('agents',id)
-      const globalVoice=String((s.pref('prefs')||{}).voice||'').trim()
+      const globalVoice=String(s.must('projects',prev.project).settings?.voice||s.pref('prefs').voice||'').trim()
       const prevEffective=String(prev.voice||'').trim()||globalVoice
       const saved=s.agentVoice(id,{voice,autoSpeak})
       const nextEffective=String(saved.voice||'').trim()||globalVoice
@@ -524,7 +551,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     unpronounce:({word}={})=>local.pronunciations.remove(s,{word}),
     sayWord:({spoken,voice}={})=>local.sayWord({spoken,voice},s.pref('prefs')||{}),
     transform:({id,kind})=>local.transform(s,id,kind),
-    speak:({id,segment,source,voice,text,from})=>local.speak(s,id,{segment,source,voice,text,from}),
+    speak:({id,segment,source,voice,text,from,announce})=>local.speak(s,id,{segment,source,voice,text,from,announce:announce===true}),
     items:({id,offset})=>links.items(id,offset),
     link:({id,item,share})=>links.link(id,item,share),
     knowledge:({id})=>links.context(id),
@@ -535,6 +562,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       const {rows}=await links.items(f.project)
       return suggest(f.title,rows)
     },
+    publicationInfo:({id})=>links.publicationInfo(id),
     iris:({id})=>links.iris(id),
   }
   return {

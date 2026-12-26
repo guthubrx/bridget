@@ -129,13 +129,25 @@ function accounts(rows,selected){
   if(selected&&!list.some(([id])=>id===selected))list.push([selected,accountName({label:selected})])
   return list
 }
+// Un seul éditeur. Une passation, un envoi ou un changement de zone attend
+// que le poste ait accepté le modèle choisi sur le fil quitté.
+let writingChoice
+export async function finishChoice(){
+  while(writingChoice)await writingChoice
+}
 async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=false}){
   if(!trigger||direct&&(!s.f||s.f.archived))return
   if($('#popup.picker')){dismiss();return}
+  if(direct&&writingChoice){
+    const from=s.f
+    await finishChoice()
+    if(s.f?.id!==from.id||from.target!==s.f.target||!trigger.isConnected)return
+    initial=s.f.options
+  }
   const thread=direct?s.f:null
   const local=direct&&target()?.kind==='local'
   let o={...base,...initial}
-  let rows=[],models=[],failed='',loading=true,query='',tab='',more=false,panel=false,saving=Promise.resolve(),pause
+  let rows=[],models=[],failed='',loading=true,query='',tab='',more=false,panel=false,queued,choice=thread?.choice
   const root=popup(trigger,'','picker')
   if(direct)trigger.setAttribute('aria-expanded','true')
   root.setAttribute('role','dialog')
@@ -169,21 +181,36 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     tab=names.includes(o.engine)?o.engine:names[0]||''
     draw()
   }
-  // Un choix s'applique aussitôt, pour toute la conversation.
   function keep(){
-    if(!direct)return
-    clearTimeout(pause)
-    pause=setTimeout(()=>{
-      const next=deltas(o,defaults(target(),p))
-      saving=saving.then(async()=>{
-        const f=await api.changeTarget({id:thread.id,target:thread.target,options:next,context:s.f?.handoff??null})
-        if(s.f?.id!==thread.id)return
+    if(!direct||!isLive())return
+    if(thread.target!==s.f.target||s.sending){
+      report('La conversation a changé. Vérifiez le destinataire avant de modifier le modèle.')
+      return
+    }
+    queued=deltas(o,defaults(target(),p))
+    if(writingChoice)return
+    const apply=async()=>{
+      while(queued){
+        const next=queued,expectedChoice=choice
+        queued=null
+        const f=await api.changeTarget({id:thread.id,target:thread.target,options:next,context:thread.handoff??null,expectedChoice})
+        choice=f.choice
+        if(s.f?.id!==thread.id||s.f.target!==thread.target)continue
+        if(s.f.choice!==expectedChoice&&s.f.choice!==choice)continue
         s.f.options=f.options
+        s.f.choice=choice
         await go('composerControls')
         const anchor=directAnchor()
         if(root.isConnected){anchor.setAttribute('aria-expanded','true');root.trigger=anchor}
-      }).catch(e=>{if(root.isConnected)report(e.message);else fail(e)})
-    },120)
+      }
+    }
+    writingChoice=apply().finally(()=>{writingChoice=null})
+    writingChoice.catch(e=>{
+      queued=null
+      if(root.isConnected)report(e.message)
+      else fail(e)
+      if(s.f?.id===thread.id)go('reload').catch(fail)
+    })
   }
   function report(message){$('.pickError',root).innerHTML=errorHtml(message)}
   const row=m=>selectButton('model',JSON.stringify([m.engine,m.name]),provider(m.engine)+'<span>'+esc(m.label)+'</span>'+(m.state?'<small>'+m.state+'</small>':''),
@@ -346,6 +373,8 @@ function bindContextPager(form,id,first){
 }
 async function openContextHandoffDialog(id,nextOptions=null){
   if(s.f?.id!==id)await go('thread',id)
+  await finishChoice()
+  if(s.f?.id!==id)return
   const f=s.f
   if(!f)return
   const info=await getContextPage(id)
@@ -361,7 +390,7 @@ async function openContextHandoffDialog(id,nextOptions=null){
     'Enregistrer le contexte',async v=>{
       await go('save')
       const opts=nextOptions?deltas(nextOptions,baseNow):f.options
-      await api.changeTarget({id,target:f.target,options:opts,context:v.autoResume&&sessionCompatible?null:v.context.trim()})
+      await api.changeTarget({id,target:f.target,expectedChoice:f.choice,options:opts,context:v.autoResume&&sessionCompatible?null:v.context.trim()})
       await go('reload')
       $('#msg')?.focus()
     })
@@ -369,6 +398,8 @@ async function openContextHandoffDialog(id,nextOptions=null){
 }
 async function passOn(id){
   if(s.f?.id!==id)await go('thread',id)
+  await finishChoice()
+  if(s.f?.id!==id)return
   const f=s.f
   const list=s.agents.filter(a=>a.project===f.project&&a.id!==f.agent&&(!a.custody||a.custody==='active'))
   if(!list.length)return toast('Ce projet n’a pas d’autre agent.')
@@ -383,7 +414,7 @@ async function passOn(id){
     '<details class="contextPreview"><summary>Relire ou modifier l’extrait</summary>'+contextEditor(f,currentPage)+'</details>'+
     note('Rien ne part maintenant. Cet agent recevra votre prochain message.'),'Choisir cet agent',async v=>{
       await go('save')
-      await api.changeTarget({id,target:v.to,options:{},context:v.include?v.context.trim():''})
+      await api.changeTarget({id,target:v.to,expectedChoice:f.choice,options:{},context:v.include?v.context.trim():''})
       await go('reload')
       $('#msg')?.focus()
     })
@@ -409,8 +440,10 @@ export function startPicker(){
     reviewHandoff:()=>passOn(s.f.id),
     async backTarget(){
       if(!s.f||s.sending)return
+      const {id,target:to}=s.f
       await go('save')
-      await api.back({id:s.f.id})
+      if(s.f?.id!==id||s.f.target!==to||s.sending)return
+      await api.back({id,expectedChoice:s.f.choice})
       await go('reload')
       $('#msg')?.focus()
     }

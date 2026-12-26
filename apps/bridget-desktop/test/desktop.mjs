@@ -202,12 +202,18 @@ async function localScenario(){
   await page.waitForFunction(async()=>(await window.desktop.tree()).agents.some(a=>a.favorite&&a.mandate==='Répondre en français.'))
   await click('closePanel')
   await page.locator('#heading .topic').click()
+  const currentThread=await page.getAttribute('#heading .topic','data-id')
   await click('archive')
-  await page.waitForSelector('.closed')
+  await page.waitForSelector('.undoArchiveBar')
+  await page.waitForFunction(old=>document.querySelector('#heading .topic')?.dataset.id&&document.querySelector('#heading .topic').dataset.id!==old,currentThread)
+  assert.equal(await page.inputValue('#msg'),'')
+  await page.locator('#heading .topic').click()
   await click('history')
   await page.selectOption('#modal select','archives')
   await page.waitForSelector('.results .hit')
   await click('open',undefined,'#modal ')
+  await page.waitForSelector('.closed')
+  assert.equal(await page.getAttribute('#heading .topic','data-id'),currentThread)
   await click('archive',undefined,'.closed ')
   await page.waitForFunction(v=>document.querySelector('#msg')?.value===v,draft)
   await step('clic droit, fiche modifiable, favori et archive rouverte')
@@ -260,7 +266,8 @@ async function localScenario(){
   assert.equal(await page.inputValue('#msg'),draft+' Dernière frappe.')
   assert.equal((await page.locator('#appSidebar').boundingBox()).width,savedWidth)
   await page.locator('#sidebarResizer').dblclick()
-  assert.equal(await page.locator('.project').count(),2)
+  assert.equal(await page.locator('.project:not(.bpFolder)').count(),2)
+  assert.equal(await page.locator('.bpFolder').count(),2)
   await step('deux projets et fermeture juste après la dernière frappe')
   await close()
 }
@@ -287,8 +294,8 @@ async function managedScenario(ids){
   await launch()
   const thread=()=>page.evaluate(id=>window.desktop.thread({id}),ids.f)
   const calls=()=>readFileSync(join(dir,'calls'),'utf8')
-  await page.waitForSelector('.responseText')
-  assert.equal(await page.locator('.responseText').textContent(),brief)
+  await page.waitForSelector('.answer > .responseText')
+  assert.equal(await page.locator('.answer > .responseText').textContent(),brief)
   assert.equal((await thread()).messages[1].body,answer)
   assert.equal(calls(),'')
   await page.fill('#msg',draft)
@@ -299,7 +306,7 @@ async function managedScenario(ids){
   await click('foldProject')
   await page.waitForSelector('[data-act=foldProject][aria-expanded=false]')
   assert.equal(await page.inputValue('#msg'),draft)
-  await settings('Projet et liaisons')
+  await settings('Projets')
   for(const key of ['bridget','kairn','iris'])await page.selectOption('.linkRows [name='+key+']','on')
   await shot('03-liaisons')
   await page.click('.sk-modal [type=submit]')
@@ -313,11 +320,11 @@ async function managedScenario(ids){
   await step('paramètres superposés et conservation du message après repli du projet')
   await shot('04-conversation')
   await click('version')
-  assert.match(await page.locator('.responseText').textContent(),/8 cm/)
-  assert.equal(await page.locator('.responseText strong').count(),2)
+  assert.match(await page.locator('.answer > .responseText').textContent(),/8 cm/)
+  assert.equal(await page.locator('.answer > .responseText strong').count(),2)
   const before=await page.screenshot({scale:'css',animations:'disabled'})
   await page.locator('.activity>summary').first().click()
-  await page.locator('.ops>summary').first().click()
+  await page.locator('.storyOps>summary').first().click()
   await page.locator('details.publicStep>summary').first().click()
   assert.match(await page.locator('details.publicStep pre').first().innerText(),/8 cm/)
   await page.locator('article[data-message]').first().evaluate(n=>n.scrollIntoView({block:'start'}))
@@ -402,8 +409,18 @@ async function managedScenario(ids){
   assert.equal(after.messages.length,4)
   assert.equal(after.draft.text,draft)
   assert.equal(after.draft.files.length,1)
+  // Une actualisation entre l’appui et le relâchement ne doit pas annuler le clic.
+  await page.evaluate(async()=>{
+    const {controls}=await import('./composer.mjs')
+    document.addEventListener('pointerdown',event=>{
+      controls()
+      window.keptTarget=event.target.isConnected
+    },{once:true,capture:true})
+  })
   await click('backTarget')
+  assert.ok(await page.evaluate(()=>window.keptTarget),'La commande doit rester en place pendant le clic')
   await page.waitForSelector('[data-act=backTarget]',{state:'detached'})
+  assert.equal((await thread()).history.length,0)
   assert.equal((await thread()).target,ids.profile)
   await step('choix de compte, quota épuisé, passation et retour sans envoi')
   await permissionScenario(thread,calls)
@@ -423,6 +440,12 @@ async function managedScenario(ids){
 }
 
 async function permissionScenario(thread,calls){
+  const bar=page.locator('.childRequests .childAsk').filter({hasText:'Mesure des pentes'})
+  await bar.click()
+  await page.waitForSelector('.decisionFacts')
+  assert.match(await page.innerText('.decisionFacts'),/mesures\.csv/)
+  await click('closePanel')
+  await step('décision du sous-agent accessible au pilote sans quitter son brouillon')
   await click('destination','attention')
   await page.waitForSelector('.ovJob [data-act=jobSource]')
   assert.match(await page.innerText('#overview'),/Mesure des pentes/)
@@ -452,25 +475,29 @@ async function permissionScenario(thread,calls){
   await page.waitForSelector('#modal',{state:'detached'})
   assert.ok(!calls().includes('bridget inbox'))
   await click('panel','directory')
-  const grantCount=()=>calls().split('\n').filter(cmd=>cmd==='bridget delegate-grant').length
-  await click('rights',undefined,'#right ')
-  await page.waitForSelector('[data-act=setRights]')
-  await shot('24-autorisations')
-  await click('setRights','edit')
+  // L'autorisation porte sur le poste. Seul l'exécutable factice du profil isolé est appelé.
+  const grantCount=()=>calls().split('\n').filter(cmd=>cmd==='bridget desktop-access').length
+  assert.ok(readFileSync(join(dir,'.local','bin','bridget'),'utf8').includes('desktop-access'))
+  await settings('Exécution')
+  await click('launchAccess',undefined,'.launchSetting ')
   await page.waitForSelector('.prompt kbd')
-  assert.match(await page.innerText('#modal'),/Lecture et modification/)
+  assert.match(await page.innerText('#modal'),/tous vos projets sur ce poste/)
+  await shot('24-autorisations')
   await escape()
   await page.waitForSelector('#modal',{state:'detached'})
   assert.equal(grantCount(),0)
-  await click('rights',undefined,'#right ')
-  await click('setRights','read')
+  assert.ok(await page.locator('.sk-modal').isVisible())
+  await click('launchAccess',undefined,'.launchSetting ')
   await page.waitForSelector('.prompt kbd')
   await page.keyboard.press('Enter')
   await page.waitForSelector('[data-act=finishConfirmation]')
   assert.equal(grantCount(),1)
   await click('finishConfirmation')
   await page.waitForSelector('#modal',{state:'detached'})
-  await step('droits du bureau, annulation de la modification et unique confirmation de lecture dans le banc isolé')
+  assert.ok((await page.evaluate(()=>window.desktop.tree())).launch)
+  await escape()
+  await page.waitForSelector('.sk-overlay',{state:'detached'})
+  await step('autorisation du poste, annulation et confirmation unique dans le profil isolé')
   const count=()=>calls().split('\n').filter(cmd=>cmd==='traitée').length
   const answerQuestion=async()=>{
     await page.click('.questionList .question')
@@ -531,23 +558,33 @@ async function mediaScenario(){
   // précède alors la résolution de play(), même sur le même tour de boucle.
   await page.evaluate(async()=>{
     const {go}=await import('./ui.mjs')
-    await Promise.all([go('play'),go('play')])
+    await Promise.race([Promise.all([go('play'),go('play')]),new Promise((_,no)=>setTimeout(()=>no(Error('La reprise et la pause restent en concurrence.')),3000))])
   })
   await page.waitForSelector('.audioPlayer [data-state=Play]')
+  await page.waitForFunction(()=>document.querySelector('.audioPlayer time')?.textContent!=='0:00')
   await step('lecture audio du texte court, pause immédiate et reprise, sortie du banc muette')
   await shot('15-ecoute')
   const failure=await page.evaluate(async()=>{
     const {go}=await import('./ui.mjs')
-    const original=HTMLMediaElement.prototype.play
-    HTMLMediaElement.prototype.play=()=>Promise.reject(new DOMException('Format not supported','NotSupportedError'))
+    const original=HTMLMediaElement.prototype.play, resume=AudioContext.prototype.resume
+    const reject=()=>Promise.reject(new DOMException('Format not supported','NotSupportedError'))
+    HTMLMediaElement.prototype.play=reject
+    const state=Object.getOwnPropertyDescriptor(AudioContext.prototype,'state')
+    Object.defineProperty(AudioContext.prototype,'state',{configurable:true,get(){return 'suspended'}})
+    AudioContext.prototype.resume=reject
     try{await go('play');return ''}
     catch(error){return error.message}
-    finally{HTMLMediaElement.prototype.play=original}
+    finally{
+      HTMLMediaElement.prototype.play=original
+      AudioContext.prototype.resume=resume
+      if(state)Object.defineProperty(AudioContext.prototype,'state',state)
+      else delete AudioContext.prototype.state
+    }
   })
   assert.match(failure,/Mac.*lecture|lire.*son/i)
   assert.doesNotMatch(failure,/Format not supported/i)
   assert.equal(await page.locator('.audioPlayer').count(),0)
-  assert.ok(await page.locator('.responseText').first().isVisible())
+  assert.ok(await page.locator('.answer > .responseText').first().isVisible())
 }
 
 async function workScenario(){
@@ -668,13 +705,14 @@ async function settingsScenario(ids,calls){
   await escape()
   await page.waitForSelector('.sk-overlay',{state:'detached'})
   await click('profile',ids.profile,'#heading ')
-  await changeDefault('.profile','account','codex-Travail')
+  // Les trois connexions partagent le catalogue. Le sélecteur conserve celle du poste.
+  await changeDefault('.profile','account','codex-Principal')
   await page.locator('.profile [type=submit]').click()
-  await page.waitForFunction(async id=>(await window.desktop.tree()).agents.find(a=>a.id===id).options.account==='codex-Travail',ids.profile)
+  await page.waitForFunction(async id=>(await window.desktop.tree()).agents.find(a=>a.id===id).options.account==='codex-Principal',ids.profile)
   await shot('23-fiche')
   await click('picker')
   await page.waitForSelector('.pickBody')
-  assert.equal(await page.inputValue('.picker [name=account]'),'codex-Travail')
+  assert.equal(await page.inputValue('.picker [name=account]'),'codex-Principal')
   assert.match(await page.innerText('.rightsBtn'),/Lecture seule/)
   await page.selectOption('.picker [name=account]','')
   await page.waitForFunction(async id=>(await window.desktop.thread({id})).options.account==='',ids.f)
@@ -682,19 +720,17 @@ async function settingsScenario(ids,calls){
   const f=await page.evaluate(id=>window.desktop.thread({id}),ids.f)
   assert.equal(f.draft.text,draft)
   assert.equal(f.messages.length,4)
-  assert.equal((await tree()).agents.find(a=>a.id===ids.profile).options.account,'codex-Travail')
+  assert.equal((await tree()).agents.find(a=>a.id===ids.profile).options.account,'codex-Principal')
   await step('réglage global, projet plus restrictif, compte dans la fiche et retour au choix automatique ponctuel')
   await settings('Réponses et écoute')
   await page.waitForSelector('.sk-modal [name=voice]')
   assert.equal(await page.isEnabled('.sk-modal [type=submit]'),true)
   await page.waitForSelector('.sk-modal .sources[aria-busy=true]',{state:'detached',timeout:20000})
   await shot('21-reponses')
-  await settings('Projet et liaisons')
-  await click('rights',undefined,'.sk-modal ')
-  await page.waitForSelector('.scopeBody [data-act=setRights]')
-  assert.match(await page.innerText('.scopeBody'),/Dernier accord du bureau/)
-  await page.click('#modal [data-act=dismissDialog]')
-  await page.waitForSelector('#modal',{state:'detached'})
+  await settings('Exécution')
+  await page.waitForSelector('.launchSetting [data-act=launchAccess][data-id=off]')
+  assert.match(await page.innerText('.launchSetting'),/Accès complet autorisé sur ce poste/)
+  await settings('Projets')
   assert.ok(await page.locator('.sk-modal').isVisible())
   for(const key of ['bridget','kairn','iris'])await page.selectOption('.linkRows [name='+key+']','off')
   await page.click('.sk-modal [type=submit]')

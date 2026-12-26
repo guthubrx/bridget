@@ -1,16 +1,18 @@
 import {preceding} from './passage.mjs'
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
-import { browser,stations } from './client.mjs'
+import { browser,stations,current,uploadFile } from './client.mjs'
 import { fit } from './layout.mjs'
 import { displayMachine } from './subscriptions.mjs'
-import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepareQuota } from './picker.mjs'
+import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepareQuota,finishChoice } from './picker.mjs'
 import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.mjs'
 import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 import { heldList,refChips } from './branches.mjs'
 import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
 import { composerSilenioMarkup } from './silenio-ui.mjs'
+
+import { childrenOf,waitingChildren,dictation,dictationModule } from './composer-tools.mjs'
 
 let editor=null
 let cachedVoices=null
@@ -31,7 +33,7 @@ function voiceControlsMarkup(){
     'Suivre cette conversation à la voix sur cet appareil.'
   const voiceId=owner.voice||''
   const voiceShort=shortVoiceName(voiceId)
-  const globalShort=shortVoiceName(s.prefs?.voice)||'Estelle'
+  const globalShort=shortVoiceName(s.p?.settings?.voice||s.prefs?.voice)||'Estelle'
   const voiceTip=voiceId?'Voix de « '+owner.name+' » : '+voiceShort+'. Cliquer pour choisir une autre voix pour cette discussion.':
     'Voix de « '+owner.name+' » : par défaut ('+globalShort+'). Cliquer pour attribuer une voix propre à cet agent.'
   return '<span class="voiceSplit">'+
@@ -42,6 +44,7 @@ function voiceControlsMarkup(){
     icon('AudioLines',15)+'<span class="voiceName">'+esc(voiceShort||'Voix')+'</span>'+icon('ChevronDown',13)+'</button>'
 }
 export function clearEditor(){
+  editor?.speech?.stop()
   editor?.rich?.destroy()
   editor?.resize?.disconnect()
   editor?.controller.detruire()
@@ -93,7 +96,7 @@ function updateButtons(){
   if(!editor)return
   const {f}=s
   const offlineText=localDraft()&&!editor.files.length&&!editor.refs.length&&!f.handoff
-  const disabled=locked()&&!offlineText||s.sending||edConflict()||target()?.kind!=='local'&&!enabled('bridget')||(!$('#msg').value.trim()&&!editor.files.length)
+  const disabled=editor.attaching>0||locked()&&!offlineText||s.sending||edConflict()||target()?.kind!=='local'&&!enabled('bridget')||(!$('#msg').value.trim()&&!editor.files.length)
   $('#send').disabled=disabled
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
   for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
@@ -112,60 +115,137 @@ function paintHeld(force=false){
   if(force||editor.held!==html)host.innerHTML=html
   editor.held=html
 }
+// Ne pas enlever le bouton sous le pointeur entre l’appui et le clic.
+// Comparer au rendu demandé, les vignettes se chargent ensuite dans le bloc.
+const renders=new WeakMap()
+function paintBlock(host,html){
+  if(!host||renders.get(host)===html&&(!html||host.firstChild))return
+  host.innerHTML=html
+  renders.set(host,html)
+}
+function dictationControl(){
+  const slot=$('.dictationSlot')
+  if(!slot)return
+  const html=dictationModule()?button('dictate',editor?.recording?'Square':'Mic','',
+    editor?.recording?'Annuler la dictée. Le texte en cours sera ignoré.':'Dicter avec votre module. Le texte sera ajouté ici sans envoi.',
+    'dictationButton',null,'aria-pressed="'+!!editor?.recording+'"'):''
+  paintBlock(slot,html)
+}
+function dictate(){
+  const ed=editor,request=dictationModule(),field=$('#msg')
+  if(!ed||!request||!field||field.readOnly||s.sending)return
+  if(ed.recording)return ed.speech.stop()
+  checkWritableDraft()
+  const original=field.value,a=field.selectionStart,b=field.selectionEnd
+  const count=ed.count,to=target().id,generation=ed.generation
+  ed.speech=dictation({request,
+    valid:()=>request===dictationModule()&&editor===ed&&ed.count===count&&generation===ed.generation&&
+      s.f?.id===ed.id&&field.isConnected&&!field.readOnly&&field.value===original&&!s.sending&&
+      target()?.id===to&&!ed.conflict&&!locked()&&!s.stopping,
+    changed:value=>{ed.recording=value;if(ed===editor)dictationControl()},
+    accept:text=>{
+      const left=a&&/\S/.test(original[a-1])&&!/^[.,?!]/.test(text)?' ':''
+      const right=b<original.length&&/[\p{Letter}\p{Number}]/u.test(original[b])?' ':''
+      const insertion=left+text+right
+      if(original.length+insertion.length-(b-a)>field.maxLength)throw Error('Dictée trop longue.')
+      field.setRangeText(insertion,a,b,'end')
+      field.dispatchEvent(new Event('input',{bubbles:true}))
+      if(!s.settingsOpen&&!$('#modal'))field.focus()
+    }
+  })
+  return ed.speech.toggle()
+}
+function drawChildRequests(ed){
+  if(ed!==editor||ed.id!==s.f?.id)return
+  const host=$('.childRequests')
+  if(!host)return
+  const rows=s.offline||!enabled('bridget')?[]:waitingChildren(s.f,s.jobs,ed.questions)
+  const html=rows.map(j=>{
+    const permission=j.phase==='decision'
+    const detail=j.summary||(permission?'Autorisation demandée':'Question en attente')
+    return '<button class="childAsk" data-act="childRequest" data-id="'+esc(j.key)+'" data-tip="Examiner le reçu et la demande de ce sous-agent avant de décider.">'+
+      icon('MessageCircleQuestion',16)+'<span><b>'+esc(j.question||'Sous-agent')+'</b><small>'+esc(detail)+'</small></span><strong>Examiner</strong>'+icon('ChevronRight',14)+'</button>'
+  }).join('')
+  paintBlock(host,html)
+}
+function childRequests(ed){
+  const list=childrenOf(s.f,s.jobs)
+  ed.questions??=new Map()
+  drawChildRequests(ed)
+  if(ed.checking||s.offline||s.stopping||document.hidden||!list.length||!enabled('bridget')||Date.now()<ed.retryAt)return
+  const pending=list.filter(j=>j.phase!=='decision')
+  if(!pending.length)return
+  const job=pending[(ed.questionIndex||0)%pending.length]
+  ed.questionIndex=(ed.questionIndex||0)+1
+  ed.retryAt=Date.now()+6000
+  ed.checking=true
+  // Une seule lecture à la fois sur le fil actif. L'ouverture du reçu relit
+  // la demande et le service en contrôle à nouveau le propriétaire et la version.
+  api.questions({key:job.key}).then(rows=>{
+    if(ed!==editor||s.stopping)return
+    if(rows.some(q=>q.owner===job.child&&q.state==='pending'&&q.can_respond))ed.questions.set(job.key,job.child)
+    else ed.questions.delete(job.key)
+    drawChildRequests(ed)
+  }).catch(()=>{}).finally(()=>{ed.checking=false})
+}
+async function childRequest(key){
+  const ed=editor
+  const before=ed&&waitingChildren(s.f,s.jobs,ed.questions).find(j=>j.key===key)
+  if(!before||locked())throw Error('La demande a changé. Vérifiez le reçu du sous-agent.')
+  const j=await api.receipt({key})
+  if(ed!==editor)return
+  ed.retryAt=0
+  if(!j||j.thread!==ed.id||j.project!==before.project||j.child!==before.child||j.task!==before.task||j.kind!=='delegate'){
+    await go('reload')
+    throw Error('Le sous-agent a changé. Son reçu est à vérifier.')
+  }
+  await go('receipt',key)
+}
 export function controls(){
   if(!editor||editor.id!==s.f?.id)return
   const f=s.f
-  // Une actualisation du fil ne doit pas détacher l’ancre du sélecteur ouvert.
-  const box=$('.routebox'),markup=route()
-  if(editor.route!==markup||!box.firstElementChild){
-    box.innerHTML=markup
-    editor.route=markup
-  }
-  const vbar=$('.voiceBar'),vmark=voiceControlsMarkup()
-  if(vbar&&(editor.voiceBar!==vmark||!vbar.firstElementChild)){
-    vbar.innerHTML=vmark
-    editor.voiceBar=vmark
-  }
-  const sbar=$('.silenioBar'),smark=composerSilenioMarkup()
-  if(sbar&&editor.silenioBar!==smark){
-    sbar.innerHTML=smark
-    editor.silenioBar=smark
-  }
+  dictationControl()
+  childRequests(editor)
+  paintBlock($('.routebox'),route())
+  paintBlock($('.voiceBar'),voiceControlsMarkup())
+  paintBlock($('.silenioBar'),composerSilenioMarkup())
   prepareQuota()
   const delegate=$('#delegate')
   delegate.hidden=!enabled('bridget')
   const att=$('.attachments')
-  att.innerHTML=renderAttachmentStrip(editor.files,attachment)
+  paintBlock(att,renderAttachmentStrip(editor.files,attachment))
   hydrateImageThumbs(att,f.project)
-  $('.composerRefs').innerHTML=refChips(editor.refs,true)
+  paintBlock($('.composerRefs'),refChips(editor.refs,true))
   paintHeld()
   const change=f.handoff!=null||f.target!==f.agent
-  $('.handoff').innerHTML=change?'<div class="line wrap">'+button('reviewHandoff','ArrowRightLeft','La suite va à '+target().name,
+  paintBlock($('.handoff'),change?'<div class="line wrap">'+button('reviewHandoff','ArrowRightLeft','La suite va à '+target().name,
     'Revoir l’agent choisi et le texte qui lui sera transmis.','small',f.id)+
-    (f.history.length?button('backTarget','Undo2','Annuler','Revenir à l’agent de cette conversation. Rien n’est envoyé.','small'):'')+'</div>':''
+    (f.history.length?button('backTarget','Undo2','Annuler','Revenir à l’agent de cette conversation. Rien n’est envoyé.','small'):'')+'</div>':'')
   const disconnected=target().kind!=='local'&&!enabled('bridget')
   const unlaunched=!disconnected&&target().kind==='auto'&&!s.launch
   const owner=agent(s.f.agent)
   const peer=stations?.stations.find(p=>p.id===owner?.peer)
   const moved=owner?.custody==='retired'
-  $('.connectionNote').innerHTML=s.offline?'<span class="offlineStatus" role="status">'+icon('WifiOff')+
+  paintBlock($('.connectionNote'),s.offline?'<span class="offlineStatus" role="status">'+icon('WifiOff')+
     (localDraft()?'Hors ligne. Les messages texte restent sur cet appareil.':
       'Hors ligne · Lecture seule au '+new Date(s.offline).toLocaleString('fr-FR'))+'</span>':
     locked()?'<div class="line wrap">'+icon('LockKeyhole')+'<span>Lecture seule · '+(moved?'Transfert vers ':'Préparation pour ')+esc(peer?.label||'l’autre poste')+'</span>'+
       (!browser?button('transfer','ArrowRightLeft','Voir le transfert','Vérifier le poste responsable et reprendre la même passation.','small outlined',owner.id):
         moved&&peer?button('follow','ArrowRight','Ouvrir','Retrouver le fil sur son nouveau poste.','small outlined',owner.id):'')+'</div>':
-    disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Projet et liaisons pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):
-    unlaunched?'<span>Bridget Desktop n’a pas encore le droit de lancer des agents.</span>'+launchNote():''
+    disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Paramètres > Projets pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):
+    unlaunched?'<span>Bridget Desktop n’a pas encore le droit de lancer des agents.</span>'+launchNote():'')
   updateButtons()
   fit()
 }
 function changed(){
   const ed=editor
+  ed?.speech?.stop()
   if(localDraft()){
     try{
       keepOutboxDraft({...s.f,version:ed.version,generation:ed.generation},$('#msg').value)
       ed.local=outboxDraft(ed.id)
-    }catch(error){fail(error)}
+      ed.localError=null
+    }catch(error){ed.localError=error;fail(error)}
     updateButtons()
     size()
     return
@@ -175,9 +255,36 @@ function changed(){
   updateButtons()
   size()
 }
-async function save(){
+// Le lien vers un passage du fil actif peut avoir été lu avant la dernière
+// sauvegarde. Conserver alors la copie que le poste vient de confirmer.
+export function latestDraft(f){
   const ed=editor
-  if(!ed||ed.saved===ed.count||s.offline&&ed.local)return
+  if(!ed||f?.id!==ed.id||f.version>=ed.version)return
+  if(ed.generation!==f.generation||f.target!==s.f?.target||f.archived!==s.f.archived)
+    throw Error('Le destinataire ou l’état du fil a changé. Vérifiez le brouillon avant de le rouvrir.')
+  f.version=ed.version
+  f.draft={text:$('#msg').value,files:ed.files.slice(),refs:ed.refs.slice()}
+}
+export function checkWritableDraft(){
+  if(editor?.attaching)throw Error('Ajout de la pièce en cours. Le fil reste ouvert.')
+  if(editor?.localError)throw Error('Copiez votre saisie avant de quitter. Cet appareil n’a pas pu garder le texte hors ligne.')
+  if(editor?.conflict)throw Error('Choisissez le brouillon à conserver avant de changer de fil.')
+}
+async function save(){
+  await finishChoice()
+  checkWritableDraft()
+  await persist()
+  checkWritableDraft()
+  if(editor&&s.offline&&editor.local){
+    const row=outboxDraft(editor.id)
+    if(!row||row.text!==$('#msg').value||JSON.stringify(editor.local)!==JSON.stringify(row))
+      throw Error('Le brouillon hors ligne a changé sur cet appareil. Vérifiez le texte avant de quitter ce fil.')
+  }
+}
+async function persist(){
+  const ed=editor
+  if(!ed||ed.saved===ed.count)return
+  if(s.offline)throw Error('Le brouillon ou une pièce attend encore sa sauvegarde. Gardez ce fil ouvert jusqu’au retour du poste.')
   // Une écriture antérieure peut être en cours. On attend aussi celle de la
   // dernière frappe avant toute navigation, fermeture ou émission.
   while(ed===editor&&ed.saved!==ed.count){
@@ -195,15 +302,15 @@ export function mountComposer(){
     host.innerHTML='<div class="closed">'+icon('Archive')+'Ce fil est archivé.'+button('archive','ArchiveRestore','Rouvrir','Réactiver cet échange. Le brouillon et les pièces sont conservés.','outlined',f.id)+'</div>'
     return
   }
-  host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
+  host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="childRequests" aria-live="polite"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
     '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier, coller une image)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre message reste dans le brouillon de ce fil jusqu’à l’envoi. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
     '<div class="line footbar">'+button('attach','Paperclip','','Joindre une copie locale d’un fichier. Les messages Bridget acceptent du texte. Les images nécessitent un modèle local compatible.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
-    '<span class="voiceBar"></span><span class="silenioBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
+    '<span class="dictationSlot"></span><span class="voiceBar"></span><span class="silenioBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
     button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
   const field=$('#msg')
   field.value=f.draft.text
-  const ed={id:f.id,files:f.draft.files.slice(),refs:(f.draft.refs||[]).slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
+  const ed={id:f.id,attaching:0,files:f.draft.files.slice(),refs:(f.draft.refs||[]).slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
   ed.local=outboxDraft(f.id)
   if(ed.local)field.value=ed.local.text
   const lamp=window.DraftKit.creerIndicateurBrouillon(document)
@@ -214,23 +321,28 @@ export function mountComposer(){
       if(s.offline)throw Error('Hors ligne. Le texte reste dans cette fenêtre.')
       if(ed.conflict)throw Error('Choisissez le brouillon à conserver avant toute modification.')
       const savedLocally=ed.local
-      ed.writing=api.draft({id:f.id,generation:ed.generation,version:ed.version,text:v.text,files:v.files,refs:v.refs}).then(({version})=>{
+      const previous=ed.version
+      ed.writing=api.draft({id:f.id,generation:ed.generation,version:previous,text:v.text,files:v.files,refs:v.refs}).catch(async e=>{
+        // Après une réponse perdue, relire la version exacte avant de proposer un arbitrage.
+        const row=await api.thread({id:ed.id}).catch(()=>null)
+        const sameSource=row?.id===ed.id&&(!current?.id||row.hostStation===current.id)&&row.agent===f.agent&&
+          row.generation===ed.generation&&row.target===f.target&&row.version===previous+1
+        const ids=files=>JSON.stringify((files||[]).map(x=>x.id))
+        const refs=list=>JSON.stringify((list||[]).map(x=>[x.message,x.quote||'']))
+        if(sameSource&&row.draft.text===v.text&&ids(row.draft.files)===ids(v.files)&&refs(row.draft.refs)===refs(v.refs))return row
+        if(ed===editor&&row?.id===ed.id&&(!current?.id||row.hostStation===current.id)){ed.error=e;reconcileDraft(row)}
+        throw e
+      }).then(({version})=>{
         ed.version=version
         if(s.f?.id===ed.id){s.f.version=version;s.f.draft={text:v.text,files:v.files,refs:v.refs}}
         ed.saved=v.count
+        ed.localError=null
         if(savedLocally){
           clearOutboxDraft(ed.id,savedLocally)
           if(ed.local===savedLocally)ed.local=null
         }
         ed.error=null
-      }).catch(async e=>{
-        ed.error=e
-        if(ed===editor){
-          const thread=await api.thread({id:ed.id}).catch(()=>null)
-          if(ed===editor)reconcileDraft(thread)
-        }
-        throw e
-      })
+      }).catch(e=>{ed.error=e;throw e})
       return ed.writing
     },
     surEtat:(value,detail)=>{
@@ -253,7 +365,11 @@ export function mountComposer(){
     tokenHost:$('.composerTokens',host),
     projectId:f.project,
     api,
-    onFilesUploaded:files=>addFiles(files,ed),
+    onFiles:blobs=>attachBatch(ed,async()=>{
+      const files=[]
+      for(const {blob,name} of blobs)files.push(await uploadFile(f.project,blob,name))
+      return files
+    }),
     onTextMutated:changed,
     onOpenImage:(fileId,name)=>openImageLightbox(f.project,fileId,name),
     onError:fail,
@@ -291,6 +407,12 @@ export function mountComposer(){
 export function reconcileDraft(f){
   const ed=editor
   if(!f||!ed||ed.id!==f.id)return
+  if(ed.localError){
+    if(f.offline||s.offline)return
+    if(f.version!==ed.version||f.generation!==ed.generation||f.target!==s.f?.target)return conflict(ed,f)
+    if(ed.count===ed.saved)changed()
+    return
+  }
   if(ed.local){
     if(f.offline||s.offline)return
     if(f.version!==ed.local.version||f.generation!==ed.local.generation||f.target!==ed.local.target){
@@ -359,6 +481,15 @@ async function resolveDraft(){
   for(const [id,choice] of [['keepTheirs','theirs'],['combine','both'],['keepMine','mine']])
     $('#'+id,d).onclick=()=>apply(choice).catch(fail)
 }
+async function attachBatch(ed,load){
+  if(!ed||ed!==editor||s.sending||s.offline||ed.conflict)throw Error('Ouvrez un fil actif pour joindre une pièce.')
+  ed.attaching++
+  updateButtons()
+  try{
+    const files=await load()
+    if(files.length)await addFiles(files,ed)
+  }finally{ed.attaching--;if(ed===editor)updateButtons()}
+}
 async function addFiles(files,ed=editor){
   if(!ed||ed!==editor||s.sending)throw Error('Ouvrez un fil actif avant de joindre les pièces.')
   const added=files.filter(f=>!ed.files.some(old=>old.id===f.id))
@@ -366,7 +497,7 @@ async function addFiles(files,ed=editor){
   ed.files.push(...added)
   changed()
   controls()
-  await save()
+  await persist()
   $('#msg').focus()
 }
 const nearby=new Map()
@@ -394,6 +525,7 @@ async function contactScope(a,project,fresh=false){
   })
 }
 async function send(){
+  editor?.speech?.stop()
   if(!editor||s.sending||$('#send').disabled)return
   const ed=editor,f=s.f
   s.sending=true
@@ -413,7 +545,8 @@ async function send(){
     await save()
     if(s.f?.id!==ed.id)throw Error('La conversation a changé avant l’envoi.')
     const key=crypto.randomUUID(),field=$('#msg'),text=field.value
-    const post=scope=>api.send({key,thread:f.id,target:f.target,generation:ed.generation,version:ed.version,text,scope})
+    const expectedChoice=s.f.choice
+    const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope})
     // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
     await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
     field.value=''
@@ -525,7 +658,7 @@ async function openVoiceMenu(_id,el){
       Array.isArray(raw?.voices)?raw.voices:[]
     cachedVoices=list
     const currentVoice=owner.voice||''
-    const globalLabel=shortVoiceName(s.prefs?.voice)||(raw?.engine==='kyutai'?'Estelle':'système')
+    const globalLabel=shortVoiceName(s.p?.settings?.voice||s.prefs?.voice)||(raw?.engine==='kyutai'?'Estelle':'système')
     const item=(id,label,selected)=>'<button type="button" class="bt fill voiceOpt'+(selected?' isSelected':'')+'" data-voice-pick="'+esc(id)+'">'+
       '<span class="voiceCheck">'+(selected?icon('Check',14):'')+'</span><span class="voiceOptLbl">'+esc(label)+'</span></button>'
     const rows=[item('','Par défaut ('+globalLabel+')',!currentVoice)]
@@ -565,6 +698,8 @@ function mobileComposerTools(_id,el){
   popup(el,model+voice+mission)
 }
 export function startComposer(){
+  document.addEventListener('dictation-change',()=>{editor?.speech?.stop();dictationControl()})
+  register({dictate,childRequest})
   window.addEventListener('resize',size)
   register({
     save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceRouteMenu:openVoiceRouteMenu,setFollow,resumeFollow,voiceMenu:openVoiceMenu,mobileComposerTools,
@@ -572,9 +707,9 @@ export function startComposer(){
     mobileVoice:()=>openVoiceMenu('',$('#mobileComposerTools')),
     async attach(){
       if(!editor)throw Error('Ouvrez une conversation pour joindre une pièce.')
-      const ed=editor,files=await api.openFiles({id:s.p.id})
-      if(files.length)await addFiles(files,ed)
+      await attachBatch(editor,()=>api.openFiles({id:s.p.id}))
     },
+    attachPiece:load=>attachBatch(editor,load),
     addFiles,
     async addRef({message,quote=''}){
       const ed=editor,m=s.f?.messages.find(v=>v.id===message)

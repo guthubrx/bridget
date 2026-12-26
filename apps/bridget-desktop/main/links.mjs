@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { bounded } from './workspace.mjs'
+import { bounded, git } from './workspace.mjs'
 import { program, run, environment, readService } from './system.mjs'
 import { requireThat } from './store.mjs'
 import { enabled } from './bridge.mjs'
@@ -70,7 +70,7 @@ async function invoke(name,args,p) {
 }
 
 export class Links {
-  constructor(store,read=invoke){this.store=store;this.read=read;this.selections=new Map();this.views=new Map()}
+  constructor(store,read=invoke){this.store=store;this.read=read;this.selections=new Map();this.views=new Map();this.publications=new Map()}
   // Seule la page lue dans ce projet peut proposer une pièce. Une référence
   // saisie à la main ne doit jamais pouvoir sélectionner un autre projet.
   remember(p,project,records,thread=null,item=null) {
@@ -187,6 +187,61 @@ export class Links {
         'La pièce reçue ne correspond pas à celle annoncée par Kairn.')
       return preview(bytes)
     }finally{await rm(dir,{recursive:true,force:true})}
+  }
+  async repository(p){
+    const read=async args=>(await git(p.root,args)).trim()
+    const folder=await read(['rev-parse','--show-toplevel']).catch(()=>'')
+    if(!folder||folder!==p.root)return {branch:'',head:'',repo:''}
+    const [branch,origin,head]=await Promise.all([
+      read(['branch','--show-current']),read(['remote','get-url','origin']).catch(()=>''),read(['rev-parse','--verify','HEAD']).catch(()=>'')])
+    if(!head)return {branch:branch.slice(0,255),head:'',repo:''}
+    requireThat(/^[a-f0-9]{40,64}$/.test(head),'Ce répertoire ne correspond pas au dépôt.')
+    const match=origin.match(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+?)(?:\.git)?\/?$/)
+    return {branch:branch.slice(0,255),head,repo:match?.[1]||''}
+  }
+  async openPulls(repo){
+    return run(program('gh'),['pr','list','--repo',repo,'--state','open','--limit','60','--json','number,headRefName,isCrossRepository,url'],
+      {env:{...environment(),GH_PROMPT_DISABLED:'1',GH_NO_UPDATE_NOTIFIER:'1'},structured:true,timeout:6500,maxBuffer:160000})
+  }
+  async publicationInfo(id){
+    const p=this.project(id,'iris')
+    const {branch,head,repo}=await this.repository(p)
+    this.project(id,'iris')
+    if(!head||!repo||!branch)return {branch,links:[],at:Date.now(),task:''}
+    const verify=async()=>{
+      const next=await this.repository(this.project(id,'iris'))
+      requireThat(branch===next.branch&&repo===next.repo&&next.head===head,'Dépôt ou branche changé. Rouvrez l’aperçu.')
+    }
+    const key=JSON.stringify([id,branch,repo,head])
+    const cached=this.publications.get(key)
+    if(cached&&cached.until>Date.now())return cached.task
+    const read=async()=>{
+      const links=[]
+      const ref=(url,via,expected)=>{
+        const number=Number(typeof url==='string'&&url.match(/\/pull\/([1-9]\d*)$/)?.[1])
+        if(!number||!Number.isSafeInteger(number)||url!=='https://github.com/'+repo+'/pull/'+number||
+          expected!==undefined&&expected!==number||links.some(x=>x.number===number))return
+        links.push({number,url,via})
+      }
+      const iris=await this.iris(id).catch(()=>null)
+      const same=iris&&iris.repo===repo&&iris.branch===branch&&iris.source===head
+      if(branch&&repo){
+        if(same)ref(iris.url,'Iris')
+        if(!links.length){
+          this.project(id,'iris')
+          const rows=await this.openPulls(repo).catch(()=>[])
+          for(const row of list(rows).slice(0,60)){
+            if(row?.headRefName===branch&&row.isCrossRepository===false&&Number.isSafeInteger(row.number))ref(row.url,'GitHub',row.number)
+          }
+        }
+      }
+      await verify()
+      return {branch,links,at:Date.now(),task:same?text(iris.task,160):''}
+    }
+    if(this.publications.size>=100)this.publications.delete(this.publications.keys().next().value)
+    const task=read().catch(e=>{if(this.publications.get(key)?.task===task)this.publications.delete(key);throw e})
+    this.publications.set(key,{task,until:Date.now()+60000})
+    return task
   }
   async iris(id){
     const p=this.project(id,'iris')

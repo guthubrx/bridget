@@ -4,10 +4,22 @@ Chaque agent a un poste qui conserve ses conversations et reçoit les modificati
 
 ## Premier échange
 
-1. Ouvrir un dossier avec ⌘O. Créer un profil local et choisir un modèle conversationnel déjà installé. Pour utiliser un agent du réseau, ouvrir les paramètres avec ⌘, et activer Bridget dans **Projet et liaisons**.
+1. Ouvrir un dossier avec ⌘O. Créer un profil local et choisir un modèle conversationnel déjà installé. Pour utiliser un agent du réseau, ouvrir les paramètres avec ⌘, et activer Bridget dans **Projets**.
 2. Choisir un agent à gauche. Écrire dans le champ en bas du fil. Entrée envoie, Maj+Entrée insère une ligne. Pour ouvrir un fil distinct avec le même agent, utiliser ⌘N. Cette action ne lance aucun agent.
 3. Le clic droit sur l’agent et le clic sur son nom en tête de conversation ouvrent sa fiche. On peut y modifier son nom, son groupe, son mandat et ses réglages locaux. Un rattachement conserve l’identité de la session distante. La fiche du bureau ne change pas les réglages d’une session préexistante.
 4. Chercher avec ⌘K. Les conversations archivées restent accessibles dans **Conversations**. Rouvrir un échange avant d’y écrire. La recherche d’anciens messages utilise un index local et renvoie quarante lignes à la fois.
+
+## Suivre plusieurs agents
+
+Dans la colonne de gauche, le premier rang indique l'agent et son état. Le second situe son activité. Laissez le pointeur sur un agent ou sélectionnez sa ligne au clavier puis appuyez sur F2. L’aperçu indique les références du dossier et les demandes d’intégration dont la branche et le dépôt ont pu être vérifiés.
+
+- Choisissez **Ouvrir à droite** dans le menu de l’agent, ou ouvrez **Mosaïque** en haut de la conversation. Vous pouvez aussi glisser une conversation sur un bord pour partager la zone ou au centre pour ajouter un onglet. La fenêtre accepte quatre zones. Sur téléphone, elles se consultent une à une.
+- Faites glisser la séparation. Cliquez dans la zone voulue, utilisez Commande ou Contrôle et le chiffre de 1 à 4, ou Option et une flèche. Le champ de saisie appartient à la zone active. Le Bureau sauvegarde son brouillon avant de prendre un autre fil. Si une pièce ou un conflit l’en empêche, la saisie reste en place.
+- Dans **Mosaïque**, ouvrez **Dispositions enregistrées** pour conserver les positions et les références aux fils sous un projet ou un libellé. Cette liste reste sur cet appareil. Si un poste est hors ligne, les autres zones restent accessibles. Aucun message ne part à la réouverture.
+- Quand un sous-agent pose une question ou demande une autorisation, ouvrez la demande depuis son parent. Le service vérifie qu'elle attend toujours votre réponse. Lire un autre fil dans la mosaïque ne valide rien.
+- Le suivi vocal précise qui parle et attend la fin de la lecture précédente. Deux fenêtres du même site dans le même profil partagent le verrou de lecture. Si le navigateur ne propose pas ce verrou, seule la lecture manuelle est disponible. La dictée n’apparaît que si un module enregistré par `registerDictation` fournit le texte. Le Bureau n’enregistre aucun son et n’envoie pas le texte de lui-même.
+
+Dans **Paramètres > Projets**, choisissez un projet ou l’un de ses dossiers, un groupe, un libellé ou un agent. Choisissez une image, un pictogramme, des initiales ou un emoji. Retirez le choix pour retrouver celui du niveau supérieur. Les liaisons, la voix et les autorisations restent attachées au dossier concerné.
 
 ## Retrouver un travail et sa consommation
 
@@ -21,7 +33,7 @@ Les périodes de 24 heures, 7, 30 ou 90 jours sont glissantes. La courbe découp
 
 Les relevés sont réutilisés pendant 45 secondes au plus dans la vue. La flèche de mise à jour redemande une lecture. Si les conversations sont inaccessibles, les chiffres disponibles restent consultables sans lien incertain. Quand la mesure échoue, l'écran explique comment reprendre. Sans poste de mesure configuré, le bureau et la saisie restent utilisables.
 
-Dans **Consommation > Limites > Tout le parc**, chaque abonnement indique ses connexions par machine. **Connecter** ouvre la console de gestion dans le navigateur sur le compte et la machine choisis. Le compte déjà utilisé ailleurs reste disponible. **Changer de compte** ouvre un parcours distinct sur une connexion existante. Le navigateur doit être identifié sur le site de gestion de Bridget.
+Dans **Consommation > Limites > Tout le parc**, chaque abonnement indique ses connexions par machine. **Connecter** démarre la connexion dans le Bureau pour le compte et la machine choisis. Le navigateur peut ensuite demander l’identification auprès du fournisseur. Le compte déjà utilisé ailleurs reste disponible. **Changer de compte** ouvre un parcours distinct sur une connexion existante.
 
 ## Choisir une exécution
 
@@ -133,14 +145,15 @@ node test/native.mjs "$BUNDLE/Contents/Resources/bridget-desktop-link"
 DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" npm run e2e
 DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/history.mjs
 DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" node test/multipost.mjs
-node test/browser.mjs
+node test/browser.mjs "$BUNDLE/Contents/Resources/bridget-desktop-link"
+node test/board-browser.mjs
 # Facultatif, avec un modèle déjà installé
 DESKTOP_TEST_LOCAL="qwen2.5:7b" DESKTOP_EXECUTABLE="$BUNDLE/Contents/MacOS/Bridget Desktop" npm run e2e
 ```
 
 Pour une première installation, ne pas fusionner deux paquets existants. Pour une mise à jour, quitter le bureau, sauvegarder la version en place et la déplacer avant la copie. Ne pas remplacer un autre logiciel.
 
-Sur le Mac, arrêter proprement le service avant de sauvegarder la version en place. Utiliser `sauvegarder-version` à chaque mise à jour du paquet. Le dossier de sauvegardes doit exister, être privé et se trouver sur le volume APFS du profil.
+Sur le Mac, arrêter proprement le service avant de sauvegarder la version en place. Utiliser `sauvegarder-version` à chaque mise à jour du paquet. Le dossier de sauvegardes doit exister, être privé et se trouver sur le volume APFS du profil. Avec la fonction de déploiement `saveRelease`, le rappel `resume` permet de rouvrir le service sur le profil d’origine dès que la copie est isolée. Attendre la fin du contrôle de la copie avant de remplacer le logiciel. La commande seule laisse le service arrêté.
 
 ```sh
 node scripts/install.mjs sauvegarder-version \

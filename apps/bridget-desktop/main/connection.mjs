@@ -43,9 +43,21 @@ export function sendLocal(dir,q){
 // Une fenêtre n'a jamais le choix d'un chemin système à transmettre. Les
 // chemins et les confirmations viennent uniquement des dialogues natifs.
 export function connectWindow({dir,emit,pick,confirm}){
-  let closed=false,stream,reconnect,events
+  let closed=false,stream,reconnect,events,zones=''
   const forward=(name,params={},meta)=>sendLocal(dir,{name,params,meta})
   async function call(name,params={}){
+    if(name==='displayPosts'){
+      const posts=params.posts
+      if(!Array.isArray(posts)||posts.length>4||!posts.every(x=>typeof x==='string'&&/^[a-z0-9][a-z0-9-]{0,47}$/.test(x)))throw Error('Liste de postes invalide.')
+      const next=posts.join(',')
+      if(zones!==next&&!closed){
+        zones=next
+        clearTimeout(reconnect)
+        stream?.destroy()
+        listen()
+      }
+      return true
+    }
     const meta={}
     if(name==='project'||name==='openFiles')meta.files=await pick(name==='project'?'directory':'files')
     const question=name==='spawn'?['Lancer cet agent dans Bridget ?',params.data.name+' travaillera en lecture dans le projet choisi.','Lancer']:
@@ -60,14 +72,15 @@ export function connectWindow({dir,emit,pick,confirm}){
   }
   function listen(){
     if(closed)return
-    stream=request({socketPath:socketPath(dir),path:'/events',agent:false},res=>{
+    const channel=stream=request({socketPath:socketPath(dir),path:'/events'+(zones?'?zones='+zones:''),agent:false},res=>{
+      if(closed||stream!==channel){res.destroy();return}
       // La coupure HTTP est aussi transmise au lecteur de lignes. La
       // fermeture volontaire et la perte du service doivent finir ce flux.
       const lines=events=createInterface({input:res})
       lines.on('error',()=>lines.close())
       res.on('error',()=>lines.close())
       lines.on('line',line=>{
-        if(closed)return
+        if(closed||channel!==stream)return
         let event
         try{event=JSON.parse(line)}catch{return}
         emit(event)
@@ -75,7 +88,7 @@ export function connectWindow({dir,emit,pick,confirm}){
     })
     stream.on('error',()=>{})
     stream.on('close',()=>{
-      if(closed)return
+      if(closed||channel!==stream)return
       reconnect=setTimeout(listen,1800)
     })
     stream.end()

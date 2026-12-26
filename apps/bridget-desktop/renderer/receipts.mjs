@@ -267,14 +267,16 @@ async function chooseRole(value){
 function contact(p,address){
   return address&&s.agents.find(a=>a.project===p.id&&a.address===address)
 }
-async function openContact(p,entry,groupId){
+async function openContact(p,entry,groupId,aside=false){
   if(p.id!==s.p?.id)throw Error('Le projet a changé. Rouvrez le répertoire.')
   const linked=contact(p,entry.address)
-  if(linked)return go('agent',linked.id)
-  const a=await api.agent({project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,
+  const a=linked||await api.agent({project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,
     groupId,lifetime:entry.persistent?'persistent':'temporary'}})
-  await go('refresh')
-  await go('agent',a.id)
+  if(!linked)await go('refresh')
+  if(!aside)return go('agent',a.id)
+  const record=agent(a.id)
+  if(!record||s.p?.id!==p.id||record.address!==entry.address)throw Error('Rouvrez le sous-agent depuis son projet.')
+  return record.latest||(await api.newThread({agent:a.id})).id
 }
 async function directory({host,p,f}){
   if(!enabled('bridget',p))throw Error('La liaison Bridget est coupée pour ce projet.')
@@ -338,6 +340,25 @@ export function startReceipts(){
     launchAccess,advisor:id=>chooseRole(id),advisorAll:id=>chooseRole(id),advisorEnd:id=>chooseRole(id+':revoke'),
     readProjectQuestions:({container,project})=>questions(container,{project}),
     'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
+    async childThread(key){
+      const job=key.startsWith('job:')?await api.receipt({key:key.slice(4)}):null
+      const record=job?null:[...s.children.values()].flat().find(r=>r.id===key.slice(6))
+      const owner=agent(record?.agent||job?.owner||job?.payload?.target)
+      const p=s.p
+      if(!owner||!p||p.id!==owner.project||!enabled('bridget',p))throw Error('Ouvrez d’abord le projet de cette mission.')
+      // Les missions créées ici sont déjà dans les reçus. La liste des
+      // missions découvertes les exclut pour ne pas les compter deux fois.
+      let matches
+      if(job){
+        if(job.kind!=='delegate'||job.project!==p.id||!job.child||!job.task)throw Error('La mission n’a pas encore de session joignable.')
+        const roster=await api.directory({id:p.id})
+        const check=await api.receipt({key:job.key})
+        if(check?.child!==job.child||check?.task!==job.task||check?.thread!==job.thread||check?.project!==p.id)throw Error('La mission a changé. Relisez son reçu.')
+        matches=roster.filter(row=>row.address===job.child)
+      }else matches=(await api.subagents({id:p.id})).filter(row=>row.agent===owner.id&&row.id===record.id&&row.address===record.address)
+      if(matches.length!==1||!matches[0].address)throw Error('Le sous-agent n’a pas de session joignable. Son reçu reste disponible dans le fil du parent.')
+      return openContact(p,matches[0],owner.groupId,true)
+    },
     async openChild(id){
       const p=s.p
       const child=(await api.subagents({id:p.id})).find(row=>row.id===id)

@@ -27,7 +27,7 @@ const decode = row => {
   if ('snoozed_until' in result || 'latestSnoozedUntil' in result) {
     result.snoozedUntil=Number(row.snoozed_until??row.latestSnoozedUntil??0)||0
   }
-  for(const key of ['options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn','forkedFrom']) {
+  for(const key of ['lastChoice','options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn','forkedFrom']) {
     if(typeof row[key]==='string') result[key]=JSON.parse(row[key])
   }
   return result
@@ -744,12 +744,15 @@ export class Store {
       labels:this.all('SELECT * FROM labels ORDER BY sort_order, rowid'),
       agentLabels:this.all('SELECT * FROM agent_labels ORDER BY sort_order, rowid'),
       agents:this.all(`SELECT a.*,COALESCE(t3.project,p.business_project) business_project,
-        COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY (snoozed_until>?) ASC,updated DESC,rowid DESC LIMIT 1) AS latest,
-        (SELECT snoozed_until FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY (snoozed_until>?) ASC,updated DESC,rowid DESC LIMIT 1) AS latestSnoozedUntil,
+        COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,f.id AS latest,f.snoozed_until AS latestSnoozedUntil,
+        json_extract(f.kairn,'$.item') lastItem,
+        CASE WHEN f.target=a.id THEN json_patch('{}',json_object('model',json_extract(f.options,'$.model'),
+          'engine',json_extract(f.options,'$.engine'),'effort',json_extract(f.options,'$.effort'))) END lastChoice,
         EXISTS(SELECT 1 FROM threads t WHERE t.agent=a.id AND archived=1) AS hasArchived,
         EXISTS(SELECT 1 FROM threads d WHERE d.agent=a.id AND archived=0 AND
           (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a JOIN projects p ON p.id=a.project LEFT JOIN custody c ON c.agent=a.id
-        LEFT JOIN t3_agent_projects ap ON ap.agent=a.id LEFT JOIN t3_project_groups t3 ON t3.group_id=ap.group_id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`,now,now),
+        LEFT JOIN threads f ON f.id=(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY (snoozed_until>?) ASC,updated DESC,rowid DESC LIMIT 1)
+        LEFT JOIN t3_agent_projects ap ON ap.agent=a.id LEFT JOIN t3_project_groups t3 ON t3.group_id=ap.group_id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`,now),
       alerts:this.all('SELECT * FROM alerts ORDER BY time DESC LIMIT 80'),
       jobs:this.pendingJobs(),recent:this.recentDelegations(),
       prefs:this.pref('prefs'),view:this.pref('view'),launch:Boolean(this.pref('launch',null))
@@ -1031,7 +1034,13 @@ export class Store {
     if(this.pref('prefs').channels?.[category]!=='coupe')
       this.run('INSERT OR IGNORE INTO alerts(id,thread,body,time,seen) VALUES(?,?,?,?,?)',id,thread,body,now,bit(snoozed))
   }
-  markSeen(thread){this.run('UPDATE alerts SET seen=1 WHERE thread=?',thread)}
+  unread(thread){
+    return this.all('SELECT id FROM alerts WHERE thread=? AND seen=0 ORDER BY rowid DESC LIMIT 80',thread).map(x=>x.id)
+  }
+  markSeen(thread,alerts=[]){
+    requireThat(Array.isArray(alerts)&&alerts.length<=80&&alerts.every(id=>typeof id==='string'&&id.length<=512),'Liste de lecture incorrecte.')
+    if(alerts.length)this.run('UPDATE alerts SET seen=1 WHERE thread=? AND id IN (SELECT value FROM json_each(?))',thread,json(alerts))
+  }
   inbox(project){
     return this.all('SELECT id,payload,time FROM incoming WHERE project=? AND thread IS NULL ORDER BY time DESC LIMIT 100',project)
   }

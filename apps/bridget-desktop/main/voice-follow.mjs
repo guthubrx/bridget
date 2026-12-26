@@ -67,17 +67,22 @@ export class VoiceFollow {
           AND h.answer=coalesce(json_extract(m.meta,'$.turn'),'message:'||m.id))
       ORDER BY m.time,m.id LIMIT 1`,route.thread,now-fresh,route.since,device)
   }
-  request({device,action,thread,mode,id},now=Date.now()){
+  request({device,action,thread,mode,id,scope,detail},now=Date.now()){
     requireThat(listenerId(device),'Impossible de reconnaître cet appareil.')
     if(action==='set'){
       this.set({device,thread,mode},now)
       return {threads:this.routes(device,now).map(row=>row.thread)}
     }
-    const routes=this.routes(device,now),threads=routes.map(row=>row.thread)
+    if(scope!==undefined)requireThat(action==='poll'&&Array.isArray(scope)&&scope.length<=4&&
+      scope.every(t=>typeof t==='string'&&uuid(t)),'Zones de lecture incorrectes.')
+    const routes=this.routes(device,now).filter(r=>!scope||scope.includes(r.thread))
+    const threads=routes.map(row=>row.thread)
     if(action==='poll'){
       const pending=routes.map(route=>this.next(route,device,now)).filter(Boolean)
         .sort((a,b)=>a.time-b.time||a.id-b.id)[0]
-      return {threads,next:pending?{id:pending.id,thread:pending.thread}:null}
+      const next=pending?{id:pending.id,thread:pending.thread}:null
+      if(next&&detail===true)Object.assign(next,{time:pending.time,agent:this.s.getThread(pending.thread).agent})
+      return {threads,next}
     }
     requireThat(action==='claim'&&Number.isSafeInteger(id),'Demande de lecture invalide.')
     const selected=routes.find(row=>row.thread===thread)

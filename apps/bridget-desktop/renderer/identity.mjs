@@ -38,3 +38,17 @@ export function projectOf(tree,a){
   const p=tree.projects.find(x=>x.id===a.project)
   return tree.businessProjects?.find(b=>b.id===(a.business_project||p?.business_project))?.name||p?.name||'Sans projet'
 }
+
+export const tones=['auto','blue','violet','green','amber','rose','teal','slate']
+export function resolveMark(tree,type,id,label,previous=()=>null,skip=false){
+  const chain=ancestry(tree,type,id,label)
+  for(const entry of chain.slice(skip?1:0)){
+    const record=tree.marks?.[entry.key]
+    if(record?.mark)return {...entry,...record.mark,revision:record.revision}
+    // Un retrait confirmé empêche la réapparition d'une ancienne préférence locale.
+    if(record)continue
+    const symbol=previous(entry.key)
+    if(glyphs.includes(symbol))return {...entry,kind:'glyph',value:symbol,legacy:true}
+  }
+  return null
+}

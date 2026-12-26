@@ -11,7 +11,7 @@ const remote=new Set([
   'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','startConversation','fork','held','queueOffline','editThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','changes','view','syncStatus',
-  'label','unlabel','setAgentLabels','reorderTree','setQuickAccess',
+  'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess',
   'intervene','decision','decisionResult','confirm','advisors','rights','types','spawn','agent','group','ungroup','folders','project',
   'editProject','businessProject','assignBusinessProject','settings','attach','preview','folder','diff','pieceData','link',
   'archiveList','archiveImport','syncControl',
