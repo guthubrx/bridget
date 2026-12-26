@@ -291,7 +291,37 @@ export function machineOnline(data,status,id){
   if(probes.length)return probes.some(c=>c.auth_state!=='machine_unreachable')
   return list(data?.machines).find(m=>m?.machine_id===id)?.online
 }
-function connectionView(data,status){
+// Ne publier que les décomptes. Une connexion ouverte ne prouve aucune affectation.
+export function activeAssignments(db){
+  return db.prepare(`WITH running AS (
+    SELECT d.task_id, json_extract(r.metadata,'$.decision.engine') AS engine,
+      json_extract(r.metadata,'$.decision.connection_id') AS connection,
+      json_extract(r.metadata,'$.decision.machine_id') AS machine,
+      json_extract(d.payload,'$.remote_placement.machine_id') AS placed,
+      json_extract(d.payload,'$.request.agent_type') AS agent
+    FROM native_delegations d JOIN auto_admission_receipts r
+      ON d.task_id=r.task_id AND d.request_id=r.request_id AND r.owner=json_extract(d.payload,'$.owner')
+    WHERE json_extract(d.payload,'$.state')='working'
+      AND json_extract(d.payload,'$.quota_hold') IS NULL
+      AND json_extract(d.payload,'$.completed_at') IS NULL
+    GROUP BY d.task_id HAVING count(*)=1
+  ) SELECT engine,machine,connection,count(*) AS total FROM running
+    WHERE connection=agent AND (placed IS NULL OR placed=machine)
+    GROUP BY engine,machine,connection`).all()
+}
+
+function readAssignments(path){
+  let db
+  try{
+    const file=join(path,'bridget.db')
+    privateFile(file)
+    db=new DatabaseSync(file,{readOnly:true,allowExtension:false})
+    db.exec('PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;PRAGMA busy_timeout=1000')
+    return activeAssignments(db)
+  }catch{return null}finally{db?.close()}
+}
+
+function connectionView(data,status,assignments){
   if(!Array.isArray(status?.known_machines)||!Array.isArray(status.connections))return null
   const machines=[...new Set(status.known_machines.filter(machineId))]
   if(!machines.length||machines.length>100||status.connections.length>5000)return null
@@ -308,7 +338,16 @@ function connectionView(data,status){
       const connected=matching.filter(c=>c.auth_state==='authenticated')
       if(online.get(id)===false)return {id,state:'offline'}
       if(current.length&&current.every(c=>c.auth_state==='binary_missing'))return {id,state:'missing'}
-      if(connected.length)return {id,state:'connected',replace:actionable}
+      if(connected.length){
+        const result={id,state:'connected',replace:actionable}
+        if(assignments&&email&&subscriptionKeys.get(accountKey(r.engine,email))?.length===1){
+          const owns=(c,key)=>c.connection_id===key||list(c.covered_connections).includes(key)
+          result.running=assignments.filter(a=>a.engine===r.engine&&a.machine===id&&a.connection&&
+            connected.some(c=>owns(c,a.connection))&&!current.some(c=>!matching.includes(c)&&owns(c,a.connection)))
+            .reduce((n,a)=>n+count(a.total),0)
+        }
+        return result
+      }
       const locked=rows=>rows.some(c=>c.auth_state==='keychain_locked')
       if(locked(matching))return {id,state:'locked'}
       const canPrepare=current.some(c=>!c.managed&&typeof c.connection_id==='string'&&
@@ -319,7 +358,7 @@ function connectionView(data,status){
   }
 }
 
-export function publicLimits(data,now=seconds(),withAccountEmail=false,status){
+export function publicLimits(data,now=seconds(),withAccountEmail=false,status,assignments){
   requireThat(Array.isArray(data?.subscriptions)&&data.subscriptions.length<=1000,'Quotas indisponibles.')
   if(withAccountEmail){
     // Un ancien relevé déconnecté ne constitue pas un second abonnement.
@@ -328,7 +367,7 @@ export function publicLimits(data,now=seconds(),withAccountEmail=false,status){
     data={...data,subscriptions:data.subscriptions.filter(s=>s.logged_in!==false||typeof s.account_email!=='string'||
       !active.has(accountKey(s.engine,s.account_email)))}
   }
-  const connections=withAccountEmail?connectionView(data,status):null
+  const connections=withAccountEmail?connectionView(data,status,assignments):null
   const accounts=data.subscriptions.map(r=>{
     const listed=list(r.machines)
     const machines=[...new Set((listed.length?listed:[r.machine_id]).map(m=>clean(m)).filter(Boolean))]
@@ -421,7 +460,7 @@ async function obtain(settings){
     // L'état des comptes interroge chaque machine et ralentit sur un serveur chargé.
     const [data,status]=await Promise.all([consoleRead(path,'usage',undefined,30000),
       args.connections&&withAccountEmail?consoleRead(path,'status',undefined,30000):null])
-    return publicLimits(data,seconds(),withAccountEmail,status)
+    return publicLimits(data,seconds(),withAccountEmail,status,status?readAssignments(path):null)
   }
   let analytics
   if(kind==='measures'){

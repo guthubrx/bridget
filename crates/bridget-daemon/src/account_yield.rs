@@ -488,6 +488,8 @@ pub(crate) struct YieldWindowSample {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AccountYieldInput {
+    #[serde(default)]
+    pub ends_at: Option<i64>,
     pub account_key: String,
     pub account_label: String,
     pub account_email: Option<String>,
@@ -1108,6 +1110,15 @@ fn format_duration_compact(secs: i64) -> String {
     }
 }
 
+const FINAL_WINDOW: i64 = 72 * 3600;
+const LAST_WEEK: i64 = 7 * 86400;
+
+fn subscription_end(profile: &SubscriptionProfileMeta) -> Option<i64> {
+    profile
+        .renewal_at
+        .filter(|at| *at > 0 && profile.cancelled == Some(true))
+}
+
 /// Calcule le classement d'arbitrage « Zéro gâchis » pour un `(engine, pool)`.
 pub(crate) fn score_account_snapshots(
     engine: &str,
@@ -1176,7 +1187,10 @@ pub(crate) fn score_account_snapshots(
                     .pinned_account
                     .as_deref()
                     .is_some_and(|sel| matches_account_selector(input, sel)));
-        let eligible = input.logged_in && !exhausted_7d && !unverified;
+        let ended = input.ends_at.is_some_and(|at| at <= now);
+        let empty =
+            policy.mode == ArbitrageMode::Auto && rem_5h == Some(0) && !input.credits_unlimited;
+        let eligible = input.logged_in && !exhausted_7d && !unverified && !ended && !empty;
         let penalize_5h = rem_5h.is_some_and(|r| r < policy.min_5h_remaining_percent);
         if eligible && !penalize_5h {
             any_healthy_5h = true;
@@ -1217,10 +1231,15 @@ pub(crate) fn score_account_snapshots(
         });
         let mut hysteresis_applied = false;
 
-        let (score, reason) = if !ex.input.logged_in {
+        let left = ex.input.ends_at.map(|at| at.saturating_sub(now));
+        let (score, reason) = if left.is_some_and(|t| t <= 0) {
+            (0, "Forfait terminé".to_string())
+        } else if !ex.input.logged_in {
             (0_u16, "Hors session active (non connecté)".to_string())
         } else if ex.unverified {
             (0_u16, "Connexion non vérifiée (aucune mesure)".to_string())
+        } else if !ex.eligible && ex.rem_5h == Some(0) {
+            (0, "Quota de cinq heures épuisé".to_string())
         } else if !ex.eligible {
             let r = match ex.reset_7d {
                 Some(at) => format!(
@@ -1453,7 +1472,23 @@ pub(crate) fn score_account_snapshots(
                     if parts.is_empty() {
                         parts.push("Quota non exposé (disponible)".to_string());
                     }
-                    (final_score, parts.join(" · "))
+                    let score = if let Some(t) = left.filter(|t| *t <= LAST_WEEK) {
+                        parts.insert(
+                            0,
+                            format!("Fin du forfait dans {}", format_duration_compact(t)),
+                        );
+                        // Réserver la priorité absolue aux trois derniers jours.
+                        if t <= FINAL_WINDOW {
+                            1000
+                        } else {
+                            let gain = (1000 - i64::from(final_score)) * (LAST_WEEK - t)
+                                / (LAST_WEEK - FINAL_WINDOW);
+                            (final_score + gain as u16).min(1000)
+                        }
+                    } else {
+                        final_score
+                    };
+                    (score, parts.join(" · "))
                 }
             }
         };
@@ -1487,8 +1522,8 @@ pub(crate) fn score_account_snapshots(
                 monthly_price,
                 currency,
                 reset_url,
-                renewal_at: None,
-                subscription_cancelled: false,
+                renewal_at: ex.input.ends_at,
+                subscription_cancelled: ex.input.ends_at.is_some(),
                 remaining_7d_percent: ex.rem_7d,
                 remaining_5h_percent: ex.rem_5h,
                 next_reset_7d_at: ex.reset_7d,
@@ -1504,9 +1539,19 @@ pub(crate) fn score_account_snapshots(
         ));
     }
 
+    let deadline = |row: &AccountYieldScore| {
+        row.renewal_at
+            .filter(|at| {
+                policy.mode == ArbitrageMode::Auto
+                    && *at > now
+                    && at.saturating_sub(now) <= FINAL_WINDOW
+            })
+            .unwrap_or(i64::MAX)
+    };
     raw_rows.sort_by(|(a, a_en, _), (b, b_en, _)| {
         b.eligible
             .cmp(&a.eligible)
+            .then_with(|| deadline(a).cmp(&deadline(b)))
             .then_with(|| b.score.cmp(&a.score))
             .then_with(|| b_en.cmp(a_en))
             .then_with(|| a.account_label.cmp(&b.account_label))
@@ -1624,6 +1669,7 @@ pub(crate) fn recommendations_from_subscriptions(
                     })
                     .collect();
                 AccountYieldInput {
+                    ends_at: ov.and_then(subscription_end),
                     account_key,
                     account_label: s.account_label.clone(),
                     account_email: s.account_email.clone(),
@@ -1679,6 +1725,8 @@ pub(crate) fn recommendations_from_subscriptions(
 
 /// Résultat d'arbitrage « Zéro gâchis » par `(pool, connection_id)` pour le routeur natif.
 pub(crate) struct ConnectionRoutingYield {
+    // None exclut une connexion. Some indique une fin prioritaire.
+    pub deadlines: HashMap<(String, String), Option<i64>>,
     /// Rang intra-fournisseur par `(pool, connection_id)` (0 = meilleur compte sur ce pool ;
     /// renseigné uniquement quand au moins 2 comptes distincts coexistent pour le moteur).
     pub intra_ranks: HashMap<(String, String), usize>,
@@ -1707,6 +1755,7 @@ pub(crate) fn routing_yield_for_connections(
     );
     if inputs.is_empty() || pools.is_empty() {
         return ConnectionRoutingYield {
+            deadlines: HashMap::new(),
             intra_ranks: HashMap::new(),
             yield_scores: HashMap::new(),
             top_choices: Vec::new(),
@@ -1715,6 +1764,7 @@ pub(crate) fn routing_yield_for_connections(
     let arb = load_arbitrage_file(arbitrage_path);
     for input in &mut inputs {
         if let Some(ov) = arb.profile_for(engine, &input.account_key) {
+            input.ends_at = subscription_end(ov);
             let (lbl, price, _, _) =
                 infer_subscription_meta(engine, input.plan_type.as_deref(), Some(ov));
             if lbl.is_some() {
@@ -1727,6 +1777,7 @@ pub(crate) fn routing_yield_for_connections(
     }
     let policy = arb.policy_for(engine, None);
     let multi_account = inputs.len() >= 2;
+    let mut deadlines = HashMap::new();
     let mut intra_ranks = HashMap::new();
     let mut yield_scores = HashMap::new();
     let mut top_choices = Vec::new();
@@ -1736,6 +1787,22 @@ pub(crate) fn routing_yield_for_connections(
         let rec = score_account_snapshots(engine, pool, &inputs, &policy, last, now);
         for (idx, row) in rec.ranking.iter().enumerate() {
             for cid in &row.connection_ids {
+                let key = (pool.to_string(), cid.clone());
+                if row.renewal_at.is_some_and(|at| at <= now)
+                    || (policy.mode == ArbitrageMode::Auto
+                        && !row.eligible
+                        && (row.remaining_5h_percent == Some(0)
+                            || row.remaining_7d_percent == Some(0)))
+                {
+                    deadlines.insert(key, None);
+                } else if row.eligible
+                    && policy.mode == ArbitrageMode::Auto
+                    && let Some(at) = row
+                        .renewal_at
+                        .filter(|at| at.saturating_sub(now) <= FINAL_WINDOW)
+                {
+                    deadlines.insert(key, Some(at));
+                }
                 if multi_account {
                     intra_ranks
                         .entry((pool.to_string(), cid.clone()))
@@ -1763,6 +1830,7 @@ pub(crate) fn routing_yield_for_connections(
         }
     }
     ConnectionRoutingYield {
+        deadlines,
         intra_ranks,
         yield_scores,
         top_choices,
@@ -1840,6 +1908,7 @@ mod tests {
         now: i64,
     ) -> AccountYieldInput {
         AccountYieldInput {
+            ends_at: None,
             account_key: key.to_string(),
             account_label: key.to_string(),
             account_email: Some(key.to_string()),
@@ -1870,6 +1939,58 @@ mod tests {
                     status: if rem_7d == 0 { "rejected" } else { "available" }.into(),
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn cancelled_plan_boundaries_and_fallback() {
+        let now = 1_800_000_000;
+        for engine in ["codex", "claude", "antigravity", "cursor"] {
+            let other = mk_account("a", 90, 8, 90, 0, None, None, now);
+            let rank = |left, short, mode| {
+                let mut ending = mk_account("z", 20, 130, short, 0, None, None, now);
+                ending.ends_at = Some(now + left);
+                let mut other = other.clone();
+                if engine == "antigravity" {
+                    for input in [&mut ending, &mut other] {
+                        input.windows[0].window = "gemini-5h".into();
+                        input.windows[1].window = "gemini-weekly".into();
+                    }
+                }
+                score_account_snapshots(
+                    engine,
+                    pool_for_model(engine, Some("gemini")),
+                    &[ending, other],
+                    &EngineArbitragePolicy {
+                        mode,
+                        ..Default::default()
+                    },
+                    None,
+                    now,
+                )
+            };
+            let auto = |t| rank(t, 90, ArbitrageMode::Auto);
+            let score = |t| {
+                auto(t)
+                    .ranking
+                    .into_iter()
+                    .find(|r| r.account_key == "z")
+                    .unwrap()
+                    .score
+            };
+            assert_eq!(score(LAST_WEEK + 1), score(LAST_WEEK));
+            assert!(score(5 * 86400) > score(LAST_WEEK));
+            assert_eq!(
+                auto(FINAL_WINDOW).recommended_account_key.as_deref(),
+                Some("z")
+            );
+            assert_eq!(auto(0).recommended_account_key.as_deref(), Some("a"));
+            assert_eq!(
+                rank(1, 0, ArbitrageMode::Auto)
+                    .recommended_account_key
+                    .as_deref(),
+                Some("a")
+            );
         }
     }
 
@@ -1985,6 +2106,7 @@ mod tests {
     fn spec321_antigravity_separates_gemini_and_3p_pools() {
         let now = 1_800_000_000;
         let acc_a = AccountYieldInput {
+            ends_at: None,
             account_key: "a@example.com".into(),
             account_label: "a@example.com".into(),
             account_email: Some("a@example.com".into()),
@@ -2015,6 +2137,7 @@ mod tests {
             ],
         };
         let acc_b = AccountYieldInput {
+            ends_at: None,
             account_key: "b@example.com".into(),
             account_label: "b@example.com".into(),
             account_email: Some("b@example.com".into()),

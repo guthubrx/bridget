@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
-import { readMeasures,fleetStatus,publicLimits,readIsolated } from '../main/overview.mjs'
+import { activeAssignments,readMeasures,fleetStatus,publicLimits,readIsolated } from '../main/overview.mjs'
 import { readAnchors } from '../main/anchors.mjs'
 
 const now=Date.UTC(2027,0,1)/1000+3600
@@ -534,4 +534,28 @@ test('les recharges du forfait distinguent le zéro mesuré du zéro par défaut
   const bank=read({manual_resets_available:2,manual_reset_expirations:[now+100,now-300,now+50]})
   assert.equal(bank.resets,2)
   assert.deepEqual(bank.expirations,[now+50,now+100])
+})
+
+test('Seuls les reçus uniques des missions en cours désignent un compte par poste',t=>{
+  const db=core(t)
+  const add=(id,state,machine,duplicate=false)=>{
+    db.prepare('INSERT INTO native_delegations VALUES (?,?,?,?)').run(id,'instance',id,JSON.stringify({
+      owner,state,remote_placement:{machine_id:machine},request:{agent_type:'profil'}}))
+    const receipt=()=>db.prepare('INSERT INTO auto_admission_receipts VALUES (?,?,?,?)').run(id,owner,id,
+      JSON.stringify({decision:{engine:'codex',connection_id:'profil',machine_id:'mac'}}))
+    receipt()
+    if(duplicate)receipt()
+  }
+  add('a','working','mac')
+  add('b','working','autre')
+  add('c','result_available','mac')
+  add('d','working','mac',true)
+  const rows=activeAssignments(db)
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].total,1)
+  const status={known_machines:['mac'],connections:[{engine:'codex',machine_id:'mac',connection_id:'profil',
+    account_email:'studio@example.test',auth_state:'authenticated'}]}
+  const data={subscriptions:[{engine:'codex',account_email:'studio@example.test',windows:[]}]}
+  assert.equal(publicLimits(data,now,true,status,rows).accounts[0].placements[0].running,1)
+  assert.equal(publicLimits(data,now,false,status,rows).accounts[0].placements,undefined)
 })

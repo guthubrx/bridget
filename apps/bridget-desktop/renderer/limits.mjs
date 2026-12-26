@@ -154,10 +154,12 @@ function showPlacements(r){
   const replace=r.placements.filter(m=>m.replace)
   return '<ul class="ovAccountStations" aria-label="Connexions par machine">'+r.placements.map(m=>
     '<li><span>'+esc(labelOfMachine(m.id))+'</span>'+(m.state==='connected'?
-      '<span class="ovAccountOnline">Connecté</span>':m.state==='connect'?accountButton(r,m,'connecter'):
+      '<span class="ovAccountOnline">Connecté</span>'+(m.running>0?
+        '<strong class="ovRunning">'+plural(m.running,'mission en cours','missions en cours')+'</strong>':
+        '<span class="ovQuiet">'+(m.running===0?'Aucune mission repérée':'Activité non vérifiée')+'</span>'):m.state==='connect'?accountButton(r,m,'connecter'):
       m.state==='locked'?button('accountUnlock','LockKeyhole','Déverrouiller','Le trousseau de '+labelOfMachine(m.id)+' est verrouillé.','small outlined',m.id,'','Déverrouiller '+labelOfMachine(m.id)):
       '<span class="ovQuiet">'+esc(names[m.state]||names.unknown)+'</span>')+'</li>').join('')+'</ul>'+
-    (replace.length?'<details class="ovAccountChange"><summary>Changer de compte</summary><div class="ovFlex">'+
+    (replace.length?'<details class="ovAccountChange"><summary>Changer de compte</summary><p class="ovQuiet">Ces boutons remplacent la connexion sur le poste choisi. Pour privilégier un compte, utilisez le réglage de répartition du fournisseur.</p><div class="ovFlex">'+
       replace.map(m=>accountButton(r,m,'changer')).join('')+'</div></details>':'')
 }
 
@@ -170,7 +172,7 @@ function balance(r,project,entries,now,preferred=[],placement=null){
   const reserve=placement!==null&&r.disabled?'':reserveInfo(r.exhausted&&!live?{...r,exhausted:false,stale:true}:r)
   const linked=entries.filter(e=>e.options.account&&r.connections?.some(c=>c.account===e.options.account&&
     (!e.options.machine||c.machine===e.options.machine)&&(!e.options.engine||e.options.engine===c.engine)))
-  const preference=preferred.length?'<div class="ovQuotaPriority"><span class="status" data-tip="Premier compte du classement du parc pour cette famille. Bridget vérifie les comptes compatibles à chaque envoi.">En tête · '+
+  const preference=preferred.length?'<div class="ovQuotaPriority"><span class="status" data-tip="Premier compte du classement du parc pour cette famille. Bridget vérifie les comptes compatibles à chaque envoi.">Prioritaire pour '+
     esc(preferred.join(' et '))+'</span></div>':''
   const detail=project&&r.connections?.length>1?connections(r):machines.length?'<div class="ovQuiet ovAccountReportedMachines">Connexions sur '+esc(machines.map(labelOfMachine).join(' · '))+'</div>':''
   const renewal=r.renewal
