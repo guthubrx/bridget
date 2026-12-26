@@ -248,6 +248,7 @@ pub(crate) struct WatchedTaskSummary {
     pub updated_at: i64,
     pub started_at: Option<i64>,
     pub acknowledged: bool,
+    pub delivered: bool,
     pub waiting_input: bool,
     pub quota_hold: bool,
     pub restart_resumes: u8,
@@ -362,9 +363,9 @@ pub(crate) fn evaluate_wake_watch(
                 }
             ));
         } else {
-            if t.state == "result_available" && !t.acknowledged {
+            if t.state == "result_available" && !t.acknowledged && !t.delivered {
                 urgent_reasons.push(format!("résultat disponible sur {short_id} (non acquitté)"));
-            } else if t.state == "failed" && !t.acknowledged {
+            } else if t.state == "failed" && !t.acknowledged && !t.delivered {
                 if watch.auto_recover_technical
                     && t.started_at.is_none()
                     && t.restart_resumes == 0
@@ -377,13 +378,19 @@ pub(crate) fn evaluate_wake_watch(
                 } else {
                     urgent_reasons.push(format!("échec mission {short_id} ({err_str})"));
                 }
-            } else if t.state == "cancelled" && !t.acknowledged {
+            } else if t.state == "cancelled" && !t.acknowledged && !t.delivered {
                 urgent_reasons.push(format!("mission {short_id} annulée (non acquittée)"));
             }
             summary_lines.push(format!(
                 "- mission {short_id} : {}{}{}",
                 t.state,
-                if t.acknowledged { " (acquittée)" } else { "" },
+                if t.acknowledged {
+                    " (acquittée)"
+                } else if t.delivered {
+                    " (avis remis)"
+                } else {
+                    ""
+                },
                 if err_str.is_empty() {
                     String::new()
                 } else {
@@ -541,6 +548,9 @@ pub(crate) fn evaluate_wake_watch(
     // 4) Auto-annulation à 0 jeton quand toutes les missions/graphes surveillés sont clos.
     if watch.auto_cancel_when_idle
         && watches_missions
+        // Une lecture partielle ne prouve jamais que tout le groupe est terminé.
+        && watch.task_ids.iter().all(|id| sorted_tasks.iter().any(|row| row.task_id == *id))
+        && watch.graph_ids.iter().all(|id| sorted_graphs.iter().any(|row| row.graph_id == *id))
         && active_tasks == 0
         && active_graphs == 0
         && urgent_reasons.is_empty()
@@ -549,7 +559,7 @@ pub(crate) fn evaluate_wake_watch(
             || schedule.last_probe_at.is_some())
     {
         return WatchDecision::AutoCancel {
-            reason: "toutes les missions et graphes surveillés sont terminés et acquittés".into(),
+            reason: "missions et graphes terminés, avis remis ou acquittés".into(),
         };
     }
 

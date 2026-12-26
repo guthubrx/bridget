@@ -61,15 +61,23 @@ export async function visibleProject(ui,post,sample,capture){
   await ui.locator('.profile h2').waitFor()
   assert.equal(await ui.getByText('Projet Twinz · Répertoire plans', {exact:false}).count(),0)
   await capture(false)
+  const draft='Conserver les consignes en cours de rédaction.'
+  await ui.locator('.profile [name=mandate]').fill(draft)
   const update=sample.db.prepare('UPDATE '+prefix+'threads SET payload_json=? WHERE thread_id=?')
   update.run(JSON.stringify({group:{id:randomUUID(),name:'Twinz'}}),'a')
   update.run(JSON.stringify({group:{id:randomUUID(),name:'Twinz / D3D'}}),'b')
   await ui.waitForFunction(async id=>{
     const {api}=await import(new URL('ui.mjs',location.href).href)
     const snapshot=await api.tree()
-    return snapshot.agents.some(a=>a.id===id&&a.business_project)&&
-      snapshot.businessProjects.some(p=>p.name==='Twinz')
+    const a=snapshot.agents.find(a=>a.id===id)
+    return snapshot.businessProjects.some(p=>p.id===a?.business_project&&p.name==='Twinz')
   },pilot.id)
+  await ui.evaluate(async()=>{
+    const {go}=await import(new URL('ui.mjs',location.href).href)
+    await go('refresh')
+  })
+  await ui.getByText('Projet Twinz · Répertoire plans',{exact:false}).waitFor()
+  assert.equal(await ui.locator('.profile [name=mandate]').inputValue(),draft)
   await open(pilot.id)
   await ui.getByText('Projet Twinz · Répertoire plans',{exact:false}).waitFor()
   assert.equal(post.store.must('agents',pilot.id).project,pilot.project)

@@ -322,6 +322,9 @@ pub struct RoutingMachinePolicy {
     /// inconnue : le registre ne déduit jamais une vitesse du matériel.
     #[serde(default)]
     pub compilation_capacity: Option<u8>,
+    /// Plafond optionnel de missions actives simultanées sur cette machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_missions: Option<u16>,
     #[serde(default)]
     pub automatic_axes: RoutingAutomaticAxes,
     #[serde(default)]
@@ -338,6 +341,29 @@ pub struct RoutingMachinePolicy {
     pub service_timeout_ms: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConcurrencyPoolPolicy {
+    pub max_concurrent: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_available_memory_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<bridget_transport::protocol::AutoDelegateWorkload>,
+}
+
+impl ConcurrencyPoolPolicy {
+    pub fn covers(
+        &self,
+        machine_id: &str,
+        workload: bridget_transport::protocol::AutoDelegateWorkload,
+    ) -> bool {
+        (self.machines.is_empty() || self.machines.iter().any(|m| m == machine_id))
+            && (self.workloads.is_empty() || self.workloads.contains(&workload))
+    }
+}
+
 /// Politique168 déclarative. Le catalogue est indexé par connexion afin de ne
 /// jamais transférer un modèle ou une observation entre deux environnements.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -350,6 +376,8 @@ pub struct RoutingPolicy {
     pub connections: Vec<RoutingConnection>,
     pub model_catalog: BTreeMap<String, Vec<RoutingModel>>,
     pub machine_policies: BTreeMap<String, RoutingMachinePolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub concurrency_pools: BTreeMap<String, ConcurrencyPoolPolicy>,
 }
 
 /// Produit déclaré connexion×modèle. Il est construit en mémoire depuis le
@@ -2657,6 +2685,9 @@ fn validate_routing_policy(
             || machine_policy
                 .compilation_capacity
                 .is_some_and(|value| value > 10)
+            || machine_policy
+                .max_concurrent_missions
+                .is_some_and(|value| !(1..=64).contains(&value))
         {
             return Err("routing_machine_policy_invalid".into());
         }
@@ -2743,6 +2774,20 @@ fn validate_routing_policy(
             {
                 return Err("routing_lightweight_decision_invalid".into());
             }
+        }
+    }
+    for (pool_name, pool) in &policy.concurrency_pools {
+        if !profile_value(pool_name)
+            || !(1..=128).contains(&pool.max_concurrent)
+            || pool
+                .min_available_memory_percent
+                .is_some_and(|value| !(1..=95).contains(&value))
+            || pool
+                .machines
+                .iter()
+                .any(|machine| !valid_routing_machine(machine, machines))
+        {
+            return Err("routing_concurrency_pool_invalid".into());
         }
     }
 

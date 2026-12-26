@@ -10604,6 +10604,7 @@ impl WorkerRuntime {
             .last_session_collection
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(3600))
         {
+            purge_worker_namespace_identity_files();
             self.collect_native_sessions(worker_now())?;
             self.last_session_collection = Some(Instant::now());
         }
@@ -13285,8 +13286,74 @@ fn fallback_git_identity(cwd: &std::path::Path) -> Option<(String, String)> {
         .then(|| (name.to_string(), email.to_string()))
 }
 
+fn purge_worker_namespace_identity_files_at(ns_root: &Path, now: std::time::SystemTime) -> usize {
+    let retention_secs = crate::disk_maintenance::conversation_retention_secs().max(86_400) as u64;
+    let purge = crate::mcp_identity::purge_stale_identity_files_on_worker(
+        ns_root,
+        Duration::from_secs(retention_secs),
+        now,
+    );
+    let removed = purge.markers + purge.names + purge.proofs;
+    if removed > 0 {
+        log::info!(
+            "purge périodique des fichiers d'identité périmés sur le worker ({}): {} marqueurs, {} noms, {} preuves (rétention {} s)",
+            ns_root.display(),
+            purge.markers,
+            purge.names,
+            purge.proofs,
+            retention_secs,
+        );
+    }
+    removed
+}
+
+fn purge_worker_namespace_identity_files() {
+    match crate::environment::Namespace::from_environment() {
+        Ok(ns) => {
+            let _ =
+                purge_worker_namespace_identity_files_at(&ns.root, std::time::SystemTime::now());
+        }
+        Err(error) => {
+            log::warn!(
+                "espace Bridget introuvable pour la purge périodique des fichiers d'identité du worker: {error:?}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod fallback_git_identity_tests {
+    #[test]
+    fn spec347_purge_worker_cible_le_namespace_bridget_et_non_le_parent_du_store() {
+        let tmp =
+            std::env::temp_dir().join(format!("bridget-worker-ns347-{}", uuid::Uuid::new_v4()));
+        let worker_state = tmp.join("local-share-bridget-worker").join("store");
+        let ns_root = tmp.join("cache-bridget-core");
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        for root in [&worker_state, &ns_root] {
+            std::fs::create_dir_all(root).unwrap();
+            crate::mcp_identity::write_marker(
+                &root.join("agent-pids"),
+                pid,
+                1,
+                "ghost-worker",
+                &root.join("agent-names/instance-ghost"),
+            )
+            .unwrap();
+        }
+        let path = std::path::Path::new("agent-pids").join(pid.to_string());
+        let unknown = ns_root.join("agent-pids/99999991.json");
+        std::fs::write(&unknown, b"{}").unwrap();
+        let removed =
+            super::purge_worker_namespace_identity_files_at(&ns_root, std::time::SystemTime::now());
+        assert_eq!(removed, 1);
+        assert!(!ns_root.join(&path).exists());
+        assert!(worker_state.join(&path).exists());
+        assert!(unknown.exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
     #[test]
     fn reprend_l_auteur_du_commit_de_base_sans_identite_configuree() {
         let dir = std::env::temp_dir().join(format!("bridget-git-ident-{}", uuid::Uuid::new_v4()));

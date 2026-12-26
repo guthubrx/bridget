@@ -38,9 +38,15 @@ test('sauvegarde à l’arrêt, contrôle des pièces et relecture depuis un pro
     assert.equal(check.thread(f.id).draft.text,'conserver')
     assert.equal(readFileSync(join(copy,'pieces',item.id),'utf8'),'preuve')
   }finally{check.close()}
+  if(process.platform==='darwin'){
+    const clone=join(root,'clone')
+    saveProfile(dir,clone,{requireClone:true})
+    assert.equal(readFileSync(join(clone,'pieces',item.id),'utf8'),'preuve')
+  }
   const other=join(root,'essai')
   symlinkSync(join(dir,'desktop.db'),join(dir,'pieces','raccourci'))
   assert.throws(()=>saveProfile(dir,other),/lien symbolique/)
+  if(process.platform==='darwin')assert.throws(()=>saveProfile(dir,other,{requireClone:true}),/lien symbolique/)
   assert.equal(existsSync(other),false)
 })
 test('la sauvegarde de mise à jour tourne sur deux versions après contrôle du nouveau profil',

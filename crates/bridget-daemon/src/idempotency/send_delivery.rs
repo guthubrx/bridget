@@ -1608,6 +1608,24 @@ impl IdempotencyStore {
         delivery_generation: u64,
         now: i64,
     ) -> Result<Option<String>, IdempotencyError> {
+        self.acknowledge_delivery_with_notice(
+            delivery_id,
+            recipient_instance_id,
+            delivery_generation,
+            now,
+        )
+        .map(|(answered, _)| answered)
+    }
+
+    /// Le second champ indique une notification native confirmée. Utiliser la
+    /// clé déjà relue dans la transaction évite une requête sur chaque accusé.
+    pub(crate) fn acknowledge_delivery_with_notice(
+        &mut self,
+        delivery_id: &str,
+        recipient_instance_id: &str,
+        delivery_generation: u64,
+        now: i64,
+    ) -> Result<(Option<String>, bool), IdempotencyError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1627,9 +1645,17 @@ impl IdempotencyStore {
         if row.2 != recipient_instance_id || row.3 != delivery_generation {
             return Err(IdempotencyError::InvalidDelivery);
         }
+        let native_notice = [
+            "native-result-",
+            "native-failure-",
+            "native-graph-result-",
+            "native-graph-failure-",
+        ]
+        .iter()
+        .any(|prefix| row.1.starts_with(prefix));
         if row.4 == "acked" {
             tx.commit()?;
-            return Ok(None);
+            return Ok((None, native_notice));
         }
         if !matches!(row.4.as_str(), "dispatching" | "indeterminate") {
             return Err(IdempotencyError::InvalidDelivery);
@@ -1674,7 +1700,7 @@ impl IdempotencyStore {
                 "accusé idempotent {delivery_id} enregistré sans enveloppe locale: corrélation in_reply_to impossible"
             );
         }
-        Ok(answered_request)
+        Ok((answered_request, native_notice))
     }
 }
 

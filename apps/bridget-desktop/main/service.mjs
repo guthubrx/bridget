@@ -284,7 +284,18 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       }
       return s.agent(projectId,cleaned)
     },
-    newThread:({agent,title})=>s.newThread(agent,title),
+    newThread:async({agent,title})=>{
+      const created=s.newThread(agent,title)
+      if(typeof bridge.setAgentDormant==='function'){
+        const a=s.one('SELECT * FROM agents WHERE id=?',created.agent)
+        const p=a?s.one('SELECT * FROM projects WHERE id=?',a.project):null
+        if(p&&a){
+          const serverFreeze=await bridge.setAgentDormant(p,a,false)
+          if(serverFreeze?.synced||serverFreeze?.notice)return {...created,serverFreeze}
+        }
+      }
+      return created
+    },
     startConversation:({project:id,label})=>s.startConversation({project:project(id).id,label}),
     fork:({thread:id,message,side,quote})=>s.fork({thread:id,message,side:side===true,quote}),
     held:q=>actions.held(q),
@@ -304,11 +315,21 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       safeEmit({type:'incoming'})
       return result
     },
-    editThread:({id,patch})=>{
-      const {title,archived,favorite}=patch
-      const saved=s.editThread(id,{title,archived,favorite})
-      if(archived===false)actions.release(id)
-      return saved
+    editThread:async({id,patch})=>{
+      const {title,archived,favorite,snoozedUntil}=patch||{}
+      requireThat(archived===undefined||typeof archived==='boolean','État d’archivage invalide.')
+      const prev=s.getThread(id)
+      const saved=s.editThread(id,{title,archived,favorite,snoozedUntil})
+      let serverFreeze
+      if(typeof archived==='boolean'&&Boolean(prev.archived)!==archived&&typeof bridge.setAgentDormant==='function'){
+        const p=s.one('SELECT * FROM projects WHERE id=?',saved.project)
+        const a=s.one('SELECT * FROM agents WHERE id=?',saved.agent)
+        if(p&&a){
+          serverFreeze=await bridge.setAgentDormant(p,a,archived)
+        }
+      }
+      if(archived===false&&!serverFreeze?.notice)actions.release(id)
+      return serverFreeze?{...saved,serverFreeze}:saved
     },
     draft:({id,version,text,files=[],refs=[]})=>{
       const p=project(s.getThread(id).project)
@@ -318,7 +339,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     changeTarget:({id,target,options,context})=>s.changeTarget(id,target,runtimeFields(options),context),
     back:({id})=>s.goBack(id),
-    context:({id})=>recentContext(s,id),
+    context:({id,...opts})=>recentContext(s,id,opts),
     send:q=>actions.send({...q,options:runtimeFields(q.options)},false),
     receipt:({key})=>publicJob(s.job(key)),
     inspect:async({key})=>publicJob(await actions.inspect(key)),

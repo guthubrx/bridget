@@ -111,7 +111,7 @@ try {
     assert.equal(rights.record,null)
     assert.equal(Object.hasOwn(rights,'providers'),false)
     assert.equal(rights.mandate,null)
-    await assert.rejects(bridge.authorize(project,{access:'read'}),/aucune autorisation|pas de mandat/)
+    await assert.rejects(bridge.authorize(project,{access:'read'}),/aucune autorisation|pas de mandat|pas encore le droit de lancer/)
     const authority=(await bridge.session(project)).address
     async function authorize(change,level){
       assert.ok(env.HOME===dir&&dir.startsWith('/private/tmp/desktop-')&&env.BRIDGET_HOME.startsWith(dir+'/'))
@@ -133,7 +133,7 @@ try {
     await authorize('read','read')
     await assert.rejects(bridge.authorize(project,{access:'edit'}),/lecture seule/)
     await authorize('revoke',null)
-    await assert.rejects(bridge.authorize(project,{access:'read'}),/aucune autorisation|pas de mandat/)
+    await assert.rejects(bridge.authorize(project,{access:'read'}),/aucune autorisation|pas de mandat|pas encore le droit de lancer/)
     console.log('Autorisation sur le dépôt temporaire, lecture, réduction et révocation vérifiées.')
     const target=client()
     const address=(await target.read(x=>x.ready)).ready

@@ -206,11 +206,13 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     }
     const m=local?null:current(),now=modelChoice(o),levels=m?Object.keys(efforts).filter(k=>m.levels.has(k)):[]
     const held=!s.launch&&level()==='edit'
+    const hasMessages=Boolean(direct&&thread?.messages?.length)
     root.innerHTML='<div class="pickBody'+(local?' localBody':'')+'">'+(local?'':'<div class="providers">'+unique(rows.map(r=>r.engine)).map(id=>
         selectButton('engine',id,provider(id,21),tab===id,engineName(id)+'. Voir ses modèles.')).join('')+'</div>')+
       '<div class="modelList">'+(local?'':'<label class="modelSearch">'+icon('Search')+'<input type="search" name="query" autocomplete="off" value="'+esc(query)+'" aria-label="Rechercher un modèle" placeholder="Rechercher un modèle"></label>')+
       '<div class="modelRows">'+listing()+'</div></div></div>'+slider(levels,now.effort)+'<div class="pickError" role="alert"></div>'+
       (local?'':'<div class="pickEnd"><label class="footChoice">Compte <select name="account" aria-label="Compte">'+options([['','Automatique'],...accounts(m?m.rows:rows.filter(r=>r.engine===tab),o.account)],o.account)+'</select></label><span class="gap"></span>'+
+      (hasMessages?'<button type="button" class="pickRow" data-pick="handoff" data-tip="Préparer ou paginer l’extrait borné transmis lors du changement de modèle ou de compte.">'+icon('FileText',14)+'Contexte</button>':'')+
       '<button type="button" class="pickRow rightsBtn" data-pick="rights" aria-expanded="'+panel+'" data-tip="Ce que l’agent peut faire dans cette conversation.">'+icon(rights[level()][1],15)+accessName(level())+icon('ChevronUp',13)+'</button>'+
       (direct?'':'<button type="button" class="bt primary" data-pick="apply">Appliquer</button>')+'</div>')+
       (panel?'<div class="rightsPop"><b>Droits de l’agent</b><div class="rightsBar">'+Object.entries(rights).map(([k,v])=>
@@ -250,6 +252,7 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     if(pick==='engine'){tab=value;query='';more=false}
     if(pick==='more')more=!more
     if(pick==='rights')panel=!panel
+    if(pick==='handoff'&&direct&&thread){dismiss();openContextHandoffDialog(thread.id,o).catch(fail);return}
     if(pick==='access'){o={...o,access:value};keep()}
     if(pick==='localModel'){o={...o,localModel:value};keep()}
     if(pick==='model'){
@@ -270,12 +273,106 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
 export function launchNote(){
   return '<div class="launchNote">'+button('launchAccess','ShieldOff','Autoriser l’accès complet','Donner une fois ce droit à Bridget Desktop, pour tous les projets de ce poste.','outlined small')+'</div>'
 }
+const pageSize=8
+async function getContextPage(id,options={}){
+  const info=await api.context({id,limit:pageSize,detailed:true,...options})
+  // Un poste qui n'a pas encore reçu la mise à jour renvoie une chaîne.
+  return typeof info==='string'?{text:info,legacy:true}:info
+}
+function contextEditor(f,info){
+  return (info.legacy?'':'<div class="ctxPager"><span class="ctxMeta" role="status"></span><div class="line wrap">'+
+    '<button type="button" class="bt small outlined" data-ctx="older">Précédents</button>'+
+    '<button type="button" class="bt small outlined" data-ctx="newer">Plus récents</button>'+
+    '<button type="button" class="bt small outlined" data-ctx="moreText">Suite du texte</button>'+
+    '<button type="button" class="bt small outlined" data-ctx="resetText">Début du texte</button>'+
+    '<select class="textBox smallSelect" data-ctx="cap" aria-label="Limite par message">'+
+      [['900','900'],['1800','1 800'],['3600','3 600']].map(([v,l])=>'<option value="'+v+'"'+(v==='1800'?' selected':'')+'>'+l+' car. max. par message</option>').join('')+
+    '</select></div></div>')+area('context','Extrait à transmettre',f.handoff??info.text,'maxlength="12000"')+
+    note('Seul le texte affiché ci-dessus sera transmis si vous choisissez cet extrait.')
+}
+function bindContextPager(form,id,first){
+  const {context,autoResume,include}=form.elements
+  const selectExcerpt=()=>{
+    if(autoResume)autoResume.checked=false
+    if(include)include.checked=true
+  }
+  context.oninput=selectExcerpt
+  if(first.legacy)return
+  const edits=new Map()
+  const keyOf=info=>[info.messageOffset,info.textOffset,info.maxCharsPerItem].join('/')
+  let page=first,loading=false
+  const by=key=>$('[data-ctx="'+key+'"]',form)
+  const paint=()=>{
+    const start=page.messageOffset+1
+    const end=Math.min(page.totalMessages,page.messageOffset+pageSize)
+    $('.ctxMeta',form).textContent=page.totalMessages?
+      'Messages '+(page.totalMessages-end+1)+' à '+(page.totalMessages-start+1)+' sur '+page.totalMessages+
+        (page.textOffset?' · suite à partir du caractère '+(page.textOffset+1):''):'Aucun échange à transmettre'
+    by('older').disabled=loading||!page.hasMoreMessages
+    by('newer').disabled=loading||page.messageOffset===0
+    by('moreText').hidden=!page.hasMoreText
+    by('resetText').hidden=!page.textOffset
+    by('cap').value=String(page.maxCharsPerItem)
+    for(const el of [by('cap'),by('moreText'),by('resetText'),$('button[type=submit]',form)])if(el)el.disabled=loading
+    context.readOnly=loading
+  }
+  const load=async(action,cap)=>{
+    if(loading)return
+    const opts={snapshot:page.snapshot,messageOffset:page.messageOffset,textOffset:0,maxCharsPerItem:cap||page.maxCharsPerItem}
+    if(action==='older')opts.messageOffset+=pageSize
+    if(action==='newer')opts.messageOffset=Math.max(0,page.messageOffset-pageSize)
+    if(action==='moreText')opts.textOffset=page.nextTextOffset
+    if(context.value!==page.text)edits.set(keyOf(page),context.value)
+    else edits.delete(keyOf(page))
+    loading=true
+    paint()
+    try{
+      const next=await getContextPage(id,opts)
+      if(!form.isConnected)return
+      if(next.legacy)throw Error('Le poste a changé de version. Rouvrez la fenêtre pour actualiser les échanges.')
+      page=next
+      context.value=edits.get(keyOf(next))??next.text
+      selectExcerpt()
+    }finally{
+      loading=false
+      if(form.isConnected)paint()
+    }
+  }
+  for(const el of all('[data-ctx]',form)){
+    if(el.tagName==='SELECT')el.onchange=()=>load('cap',Number(el.value)).catch(fail)
+    else el.onclick=()=>load(el.dataset.ctx).catch(fail)
+  }
+  paint()
+}
+async function openContextHandoffDialog(id,nextOptions=null){
+  if(s.f?.id!==id)await go('thread',id)
+  const f=s.f
+  if(!f)return
+  const info=await getContextPage(id)
+  if(s.f?.id!==id)return
+  const baseNow=defaults(target(),s.p)
+  const curRuntime={...baseNow,...f.options}
+  const nextRuntime=nextOptions?{...baseNow,...nextOptions}:curRuntime
+  const sessionCompatible=modelChoice(curRuntime).engine===modelChoice(nextRuntime).engine&&
+    (curRuntime.account||'')===(nextRuntime.account||'')
+  const form=formDialog('Contexte du prochain message',
+    contextEditor(f,info)+(sessionCompatible?
+      check('autoResume','Continuer la session en cours sans envoyer cet extrait',f.handoff==null):''),
+    'Enregistrer le contexte',async v=>{
+      await go('save')
+      const opts=nextOptions?deltas(nextOptions,baseNow):f.options
+      await api.changeTarget({id,target:f.target,options:opts,context:v.autoResume&&sessionCompatible?null:v.context.trim()})
+      await go('reload')
+      $('#msg')?.focus()
+    })
+  bindContextPager(form,id,info)
+}
 async function passOn(id){
   if(s.f?.id!==id)await go('thread',id)
   const f=s.f
   const list=s.agents.filter(a=>a.project===f.project&&a.id!==f.agent&&(!a.custody||a.custody==='active'))
   if(!list.length)return toast('Ce projet n’a pas d’autre agent.')
-  const excerpt=f.handoff||await api.context({id})
+  const currentPage=await getContextPage(id)
   if(s.f?.id!==id)return
   const chosen=f.target!==f.agent?f.target:list[0].id
   const rowsOf=q=>list.filter(a=>fold(a.name).includes(fold(q))).map(a=>'<label class="passRow"><input type="radio" name="to" value="'+a.id+'"'+(a.id===chosen?' checked':'')+' required><span><b>'+esc(a.name)+'</b>'+
@@ -283,7 +380,7 @@ async function passOn(id){
   const form=formDialog('Transmettre à un autre agent',
     '<h3 class="passTitle">Qui répond à la suite ?</h3>'+(list.length>7?'<input type="search" class="textBox passFind" aria-label="Rechercher un agent" placeholder="Rechercher un agent">':'')+
     '<div class="passList">'+rowsOf('')+'</div>'+check('include','Lui transmettre les derniers échanges',f.handoff!=='')+
-    '<details><summary>Relire ce qui sera transmis</summary>'+area('context','Texte transmis',excerpt,'maxlength="12000"')+'</details>'+
+    '<details class="contextPreview"><summary>Relire ou modifier l’extrait</summary>'+contextEditor(f,currentPage)+'</details>'+
     note('Rien ne part maintenant. Cet agent recevra votre prochain message.'),'Choisir cet agent',async v=>{
       await go('save')
       await api.changeTarget({id,target:v.to,options:{},context:v.include?v.context.trim():''})
@@ -292,6 +389,7 @@ async function passOn(id){
     })
   const find=$('.passFind',form)
   if(find)find.oninput=()=>{$('.passList',form).innerHTML=rowsOf(find.value)}
+  bindContextPager(form,id,currentPage)
 }
 async function defaultsEditor({host,options:initial,project:p,base,onChange}){
   const opts={...base,...initial},now=modelChoice(opts)

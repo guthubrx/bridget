@@ -87,6 +87,7 @@ struct ResumeBootstrap {
 type Writer = Arc<Mutex<Option<ChildStdin>>>;
 type Journal = Arc<Mutex<Option<JournalWriter>>>;
 type SessionStoreHandle = Arc<Mutex<Option<ProviderSessionStore>>>;
+type DormantProbe = Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>;
 
 #[derive(Debug, Clone)]
 pub struct ClaudeStreamJsonOptions {
@@ -141,6 +142,38 @@ impl Default for BackgroundWaitPolicy {
         Self {
             diagnostic_after: Duration::from_secs(120),
             poll_interval: Duration::from_secs(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IdleCompactionPolicy {
+    /// Seuil minimal de jetons d'entrée totaux du dernier tour (`0` = désactivé).
+    threshold_tokens: u64,
+    idle_after: Duration,
+    max_cache_window: Duration,
+    timeout: Duration,
+}
+
+impl IdleCompactionPolicy {
+    fn from_env(persistent: bool, neutral: bool) -> Self {
+        if neutral {
+            return Self {
+                threshold_tokens: 0,
+                idle_after: Duration::from_secs(210),
+                max_cache_window: Duration::from_secs(270),
+                timeout: Duration::from_secs(180),
+            };
+        }
+        let configured = std::env::var("BRIDGET_CLAUDE_IDLE_COMPACT_TOKENS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+        let threshold_tokens = configured.unwrap_or(if persistent { 48_000 } else { 0 });
+        Self {
+            threshold_tokens,
+            idle_after: Duration::from_secs(210),
+            max_cache_window: Duration::from_secs(270),
+            timeout: Duration::from_secs(180),
         }
     }
 }
@@ -251,6 +284,11 @@ struct QueueState {
     /// corrélé par son `control_response`. Porté par l'état de file parce que
     /// l'émetteur (`cancel_delivery`) et le lecteur le partagent déjà.
     pending_interrupt: Option<String>,
+    /// Canal interne de clôture d'un `/compact` préventif au repos (`active` reste `None`).
+    compaction_waiter: Option<mpsc::Sender<bool>>,
+    last_turn_completed_at: Option<Instant>,
+    last_turn_total_input_tokens: u64,
+    compacted_since_last_user_turn: bool,
 }
 
 // Les missions natives disposent d'un bail de 300 s, distinct du délai
@@ -285,11 +323,16 @@ pub struct ClaudeStreamJsonTransport {
     events: Arc<Mutex<VecDeque<ManagedEvent>>>,
     journal: Journal,
     session_store: SessionStoreHandle,
+    dormant_probe: DormantProbe,
     reader_handle: Mutex<Option<thread::JoinHandle<()>>>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl ClaudeStreamJsonTransport {
+    pub fn set_dormant_probe(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.dormant_probe.lock().recover_poison() = Some(probe);
+    }
+
     pub fn spawn(options: ClaudeStreamJsonOptions) -> Result<Self, TransportError> {
         Self::spawn_with_environment(options, &[], false)
     }
@@ -306,11 +349,16 @@ impl ClaudeStreamJsonTransport {
         environment: &[(String, String)],
         inherit_stderr: bool,
     ) -> Result<Self, TransportError> {
+        let idle_policy = IdleCompactionPolicy::from_env(
+            options.session_store_root.is_some(),
+            options.neutral.is_some(),
+        );
         Self::spawn_with_environment_and_policy(
             options,
             environment,
             inherit_stderr,
             BackgroundWaitPolicy::default(),
+            idle_policy,
             None,
         )
     }
@@ -323,11 +371,16 @@ impl ClaudeStreamJsonTransport {
         inherit_stderr: bool,
         session_id: &str,
     ) -> Result<Self, TransportError> {
+        let idle_policy = IdleCompactionPolicy::from_env(
+            options.session_store_root.is_some(),
+            options.neutral.is_some(),
+        );
         Self::spawn_with_environment_and_policy(
             options,
             environment,
             inherit_stderr,
             BackgroundWaitPolicy::default(),
+            idle_policy,
             Some(session_id),
         )
     }
@@ -337,7 +390,23 @@ impl ClaudeStreamJsonTransport {
         options: ClaudeStreamJsonOptions,
         policy: BackgroundWaitPolicy,
     ) -> Result<Self, TransportError> {
-        Self::spawn_with_environment_and_policy(options, &[], false, policy, None)
+        let idle_policy = IdleCompactionPolicy::from_env(false, true);
+        Self::spawn_with_environment_and_policy(options, &[], false, policy, idle_policy, None)
+    }
+
+    #[cfg(test)]
+    fn spawn_with_idle_compaction_policy(
+        options: ClaudeStreamJsonOptions,
+        idle_policy: IdleCompactionPolicy,
+    ) -> Result<Self, TransportError> {
+        Self::spawn_with_environment_and_policy(
+            options,
+            &[],
+            false,
+            BackgroundWaitPolicy::default(),
+            idle_policy,
+            None,
+        )
     }
 
     fn spawn_with_environment_and_policy(
@@ -345,6 +414,7 @@ impl ClaudeStreamJsonTransport {
         environment: &[(String, String)],
         inherit_stderr: bool,
         background_policy: BackgroundWaitPolicy,
+        idle_policy: IdleCompactionPolicy,
         strict_resume: Option<&str>,
     ) -> Result<Self, TransportError> {
         if options.queue_capacity == 0 {
@@ -399,6 +469,10 @@ impl ClaudeStreamJsonTransport {
                 active: None,
                 closed: false,
                 pending_interrupt: None,
+                compaction_waiter: None,
+                last_turn_completed_at: None,
+                last_turn_total_input_tokens: 0,
+                compacted_since_last_user_turn: false,
             }),
             Condvar::new(),
         ));
@@ -421,6 +495,7 @@ impl ClaudeStreamJsonTransport {
         });
         let permission_observation = Arc::new(Mutex::new(None));
         let user_inputs = Arc::new(Mutex::new(Vec::new()));
+        let dormant_probe: DormantProbe = Arc::new(Mutex::new(None));
         let reader_handle = spawn_reader(
             spawned.stdout,
             Vec::new(),
@@ -447,9 +522,11 @@ impl ClaudeStreamJsonTransport {
             alive.clone(),
             busy.clone(),
             private_profile_instructions.clone(),
+            dormant_probe.clone(),
             options.neutral.is_some(),
             Duration::from_secs(options.notify_timeout_secs),
             background_policy,
+            idle_policy,
         );
         push_internal(
             &events,
@@ -488,6 +565,7 @@ impl ClaudeStreamJsonTransport {
             events,
             journal,
             session_store: session_store_handle,
+            dormant_probe,
             reader_handle: Mutex::new(Some(reader_handle)),
             worker_handle: Mutex::new(Some(worker_handle)),
         };
@@ -557,6 +635,7 @@ impl ClaudeStreamJsonTransport {
         let (lock, wake) = &*self.queue;
         let mut queue = lock.lock().recover_poison();
         queue.closed = true;
+        queue.compaction_waiter.take();
         while let Some(message) = queue.messages.pop_front() {
             self.push_internal(ManagedEventKind::DeliveryRejected {
                 message_id: message.id,
@@ -1463,9 +1542,11 @@ fn spawn_worker(
     alive: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     private_profile_instructions: Arc<Mutex<Option<String>>>,
+    dormant_probe: DormantProbe,
     neutral: bool,
     notify_timeout: Duration,
     background_policy: BackgroundWaitPolicy,
+    idle_policy: IdleCompactionPolicy,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         loop {
@@ -1473,6 +1554,97 @@ fn spawn_worker(
                 let (lock, wake) = &*queue;
                 let mut state = lock.lock().recover_poison();
                 while state.messages.is_empty() && !state.closed {
+                    let can_compact = !neutral
+                        && idle_policy.threshold_tokens > 0
+                        && !state.compacted_since_last_user_turn
+                        && state.last_turn_total_input_tokens >= idle_policy.threshold_tokens
+                        && alive.load(Ordering::SeqCst);
+                    if let (true, Some(done_at)) = (can_compact, state.last_turn_completed_at) {
+                        let elapsed = done_at.elapsed();
+                        if elapsed >= idle_policy.max_cache_window {
+                            state.compacted_since_last_user_turn = true;
+                        } else if elapsed < idle_policy.idle_after {
+                            let wait_for = idle_policy.idle_after.saturating_sub(elapsed);
+                            let (next_state, _) =
+                                wake.wait_timeout(state, wait_for).recover_poison();
+                            state = next_state;
+                            continue;
+                        } else {
+                            let probe = dormant_probe.lock().recover_poison().clone();
+                            if probe.as_ref().is_none_or(|is_dormant| is_dormant()) {
+                                state.compacted_since_last_user_turn = true;
+                                continue;
+                            }
+                            let (tx, rx) = mpsc::channel();
+                            let tokens_before = state.last_turn_total_input_tokens;
+                            state.compacted_since_last_user_turn = true;
+                            state.compaction_waiter = Some(tx);
+                            busy.store(true, Ordering::SeqCst);
+                            drop(state);
+                            if alive.load(Ordering::SeqCst)
+                                && write_user_text(&writer, "/compact").is_ok()
+                            {
+                                record_or_terminal(
+                                    &journal,
+                                    &events,
+                                    "diagnostic",
+                                    None,
+                                    json!({
+                                        "code": "idle_context_compaction_started",
+                                        "input_tokens": tokens_before,
+                                    }),
+                                );
+                                match rx.recv_timeout(idle_policy.timeout) {
+                                    Ok(ok) => {
+                                        record_or_terminal(
+                                            &journal,
+                                            &events,
+                                            "diagnostic",
+                                            None,
+                                            json!({
+                                                "code": if ok {
+                                                    "idle_context_compaction_completed"
+                                                } else {
+                                                    "idle_context_compaction_failed"
+                                                },
+                                                "input_tokens": tokens_before,
+                                            }),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        let interrupted = write_control_interrupt(
+                                            &writer,
+                                            "bridget-idle-compact-abort",
+                                        )
+                                        .is_ok()
+                                            && rx.recv_timeout(Duration::from_secs(5)).is_ok();
+                                        queue.0.lock().recover_poison().compaction_waiter = None;
+                                        if !interrupted {
+                                            // Sans clôture après interruption, fermer le flux pour éviter toute trame result tardive.
+                                            alive.store(false, Ordering::SeqCst);
+                                            writer.lock().recover_poison().take();
+                                        }
+                                        record_or_terminal(
+                                            &journal,
+                                            &events,
+                                            "diagnostic",
+                                            None,
+                                            json!({
+                                                "code": "idle_context_compaction_timeout",
+                                                "input_tokens": tokens_before,
+                                                "session_preserved": interrupted,
+                                            }),
+                                        );
+                                    }
+                                }
+                            } else {
+                                queue.0.lock().recover_poison().compaction_waiter = None;
+                            }
+                            busy.store(false, Ordering::SeqCst);
+                            state = lock.lock().recover_poison();
+                            continue;
+                        }
+                    }
                     state = wake.wait(state).recover_poison();
                 }
                 if state.closed {
@@ -1491,26 +1663,32 @@ fn spawn_worker(
                 continue;
             }
             let (completion, receiver) = mpsc::channel();
-            queue.0.lock().recover_poison().active = Some(ActiveTurn {
-                client_frame_observed: false,
-                prompt_echoed: false,
-                pending_steers: VecDeque::new(),
-                message_id: message.id.clone(),
-                completion,
-                response: String::new(),
-                preceding_responses: Vec::new(),
-                text_updates: 0,
-                stop_reason: None,
-                permission_denied: false,
-                latest_assistant_rate_limited: false,
-                latest_assistant_api_error: false,
-                latest_assistant_server_error: false,
-                structured_rate_limit_observed: false,
-                background_tasks: BackgroundTasks::default(),
-                waiting_background_since: None,
-                waiting_background_diagnosed: false,
-                terminal_sent: false,
-            });
+            {
+                let mut state = queue.0.lock().recover_poison();
+                state.last_turn_completed_at = None;
+                state.last_turn_total_input_tokens = 0;
+                state.compacted_since_last_user_turn = false;
+                state.active = Some(ActiveTurn {
+                    client_frame_observed: false,
+                    prompt_echoed: false,
+                    pending_steers: VecDeque::new(),
+                    message_id: message.id.clone(),
+                    completion,
+                    response: String::new(),
+                    preceding_responses: Vec::new(),
+                    text_updates: 0,
+                    stop_reason: None,
+                    permission_denied: false,
+                    latest_assistant_rate_limited: false,
+                    latest_assistant_api_error: false,
+                    latest_assistant_server_error: false,
+                    structured_rate_limit_observed: false,
+                    background_tasks: BackgroundTasks::default(),
+                    waiting_background_since: None,
+                    waiting_background_diagnosed: false,
+                    terminal_sent: false,
+                });
+            }
             busy.store(true, Ordering::SeqCst);
             push_internal(
                 &events,
@@ -1636,6 +1814,9 @@ fn spawn_worker(
             };
             let (response, stop_reason) = {
                 let mut state = queue.0.lock().recover_poison();
+                if matches!(terminal, ManagedTerminal::Completed) {
+                    state.last_turn_completed_at = Some(Instant::now());
+                }
                 match state.active.take() {
                     Some(mut active) => {
                         // Une seule concaténation, O(total des textes), sans
@@ -2596,7 +2777,13 @@ fn spawn_reader(
                 // T3 conserve ce code structuré même si le résultat dit api_error.
                 // Une réponse ultérieure remplace le refus ; aucune date n'est déduite du texte.
                 let limited = value.get("error").and_then(Value::as_str) == Some("rate_limit");
+                let assistant_in_tokens = extract_total_input_tokens(&value);
                 let mut state = queue.0.lock().recover_poison();
+                if state.active.is_some()
+                    && let Some(total_in) = assistant_in_tokens
+                {
+                    state.last_turn_total_input_tokens = total_in;
+                }
                 if let Some(active) = state.active.as_mut() {
                     // Une vraie réponse sans erreur lève un refus sans fenêtre
                     // d'une ancienne mission du même compte. Elle ne prouve aucun crédit.
@@ -2672,6 +2859,30 @@ fn spawn_reader(
                 }
             }
             if kind == "result" {
+                let result_in_tokens = extract_total_input_tokens(&value);
+                {
+                    let mut state = queue.0.lock().recover_poison();
+                    if state.active.is_none()
+                        && let Some(waiter) = state.compaction_waiter.take()
+                    {
+                        drop(state);
+                        if let Some(usage) = usage_event(&value) {
+                            push_internal(&events, usage);
+                        }
+                        let ok = !value
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let _ = waiter.send(ok);
+                        continue;
+                    }
+                    if state.active.is_some()
+                        && state.last_turn_total_input_tokens == 0
+                        && let Some(total_in) = result_in_tokens
+                    {
+                        state.last_turn_total_input_tokens = total_in;
+                    }
+                }
                 let tool_denials = value
                     .get("permission_denials")
                     .and_then(Value::as_array)
@@ -2870,6 +3081,7 @@ fn spawn_reader(
         }
         alive.store(false, Ordering::SeqCst);
         let mut state = queue.0.lock().recover_poison();
+        state.compaction_waiter.take();
         // Un fournisseur qui sort juste après son résultat ferme stdout avant
         // que le fil de la mission ne relève sa réponse : la lui laisser.
         if state
@@ -2999,6 +3211,26 @@ fn percent_0_100(value: Option<&Value>, allow_unit_fraction: bool) -> Option<u8>
 /// `result` (usage à la racine) avec les mêmes compteurs. Ne lire que `result`
 /// : un seul échantillon par tour, jamais un facturable doublé. Schéma attesté
 /// complet requis ; un champ manquant → aucun fait (jamais zéro inventé).
+fn extract_total_input_tokens(value: &Value) -> Option<u64> {
+    let usage = value
+        .get("usage")
+        .or_else(|| value.pointer("/message/usage"))?;
+    let input_tokens = usage.get("input_tokens")?.as_u64()?;
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(
+        input_tokens
+            .saturating_add(cache_creation)
+            .saturating_add(cache_read),
+    )
+}
+
 fn usage_event(value: &Value) -> Option<ManagedEventKind> {
     if value.get("type").and_then(Value::as_str) != Some("result") {
         return None;

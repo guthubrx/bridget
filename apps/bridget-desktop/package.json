@@ -1,7 +1,7 @@
 {
   "name": "bridget-desktop",
   "productName": "Bridget Desktop",
-  "version": "1.4.65",
+  "version": "1.4.66",
   "description": "Conversations, missions et outils du poste",
   "private": true,
   "license": "UNLICENSED",

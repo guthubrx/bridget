@@ -68,6 +68,78 @@ impl CapacityRefusal {
             "crossed":crossed})
     }
 }
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PoolSaturationDetail {
+    pub(crate) evidence_available: bool,
+    pub(crate) machine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pool: Option<String>,
+    pub(crate) reason_kind: String,
+    pub(crate) active: u32,
+    pub(crate) max_concurrent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) available_memory_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min_available_memory_percent: Option<u8>,
+    pub(crate) imposed: bool,
+}
+
+impl PoolSaturationDetail {
+    pub(crate) fn decode(code: &str) -> Option<Self> {
+        if code.len() > 4096 {
+            return None;
+        }
+        let body = code.strip_prefix("resource_saturated:pool:")?;
+        let detail = serde_json::from_str::<Self>(body).ok()?;
+        let label_ok = |label: &str| {
+            !label.is_empty()
+                && label.len() <= 256
+                && label.trim() == label
+                && !label.chars().any(char::is_control)
+        };
+        if !label_ok(&detail.machine_id)
+            || detail.pool.as_deref().is_some_and(|p| !label_ok(p))
+            || detail.available_memory_percent.is_some_and(|p| p > 100)
+            || detail
+                .min_available_memory_percent
+                .is_some_and(|p| !(1..=95).contains(&p))
+            || detail.max_concurrent == 0
+        {
+            return None;
+        }
+        let valid = match detail.reason_kind.as_str() {
+            "machine_max_concurrent" | "pool_max_concurrent" => {
+                detail.pool.is_some() == (detail.reason_kind == "pool_max_concurrent")
+                    && detail.evidence_available
+                    && detail.active >= detail.max_concurrent
+            }
+            "pool_min_memory" => {
+                detail.pool.is_some()
+                    && detail.evidence_available
+                    && detail
+                        .available_memory_percent
+                        .zip(detail.min_available_memory_percent)
+                        .is_some_and(|(available, min)| available <= min)
+            }
+            "pool_memory_unknown" => {
+                detail.pool.is_some()
+                    && !detail.evidence_available
+                    && detail.available_memory_percent.is_none()
+                    && detail.min_available_memory_percent.is_some()
+            }
+            _ => false,
+        };
+        valid.then_some(detail)
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        serde_json::to_string(self)
+            .map(|s| format!("resource_saturated:pool:{s}"))
+            .unwrap_or_else(|_| "resource_saturated".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -334,8 +334,21 @@ try{
   if(await page.locator('#right').isVisible())await page.click('[data-act=togglePanel]')
   await call('draft',{id:ids.f,version:old.version,text:'Un autre texte écrit depuis le Mac.'})
   await page.waitForFunction(()=>document.querySelector('#msg').value.startsWith('Un autre texte'))
+  // Le flux en direct peut détecter le conflit avant la sauvegarde du téléphone.
+  // Pour tester aussi le refus du serveur, croiser les deux écritures en vol.
+  const endpoint=origin+'/bureau/api'
+  let conflict
+  const collide=async route=>{
+    if(route.request().postDataJSON().name==='draft'&&!conflict){
+      conflict=await call('draft',{id:ids.f,version:old.version+1,text:'Message enregistré sur le Mac.'})
+    }
+    await route.continue()
+  }
+  await page.route(endpoint,collide)
+  const response=page.waitForResponse(r=>r.url()===endpoint&&r.request().postDataJSON().name==='draft')
   await page.fill('#msg','Un brouillon sur le téléphone.')
-  const conflict=await call('draft',{id:ids.f,version:old.version+1,text:'Message enregistré sur le Mac.'})
+  assert.equal((await response).status(),409)
+  await page.unroute(endpoint,collide)
   assert.equal(conflict.version,old.version+2)
   await page.click('[data-act=resolveDraft]')
   await page.click('#combine')

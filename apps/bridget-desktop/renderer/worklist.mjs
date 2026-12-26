@@ -1,7 +1,7 @@
 import { suggestion } from './subscriptions.mjs'
 
 const order=['decision','paused','unknown']
-export const attentionJobs=jobs=>order.flatMap(phase=>jobs.filter(j=>j.phase===phase))
+export const attentionJobs=(jobs,now=Date.now())=>order.flatMap(phase=>jobs.filter(j=>j.phase===phase&&(phase==='decision'||!(Number(j.snoozedUntil||j.snoozed_until||0)>now))))
 export const needsHelp=i=>i.human===true&&['open','in_progress'].includes(i.state)
 export const actionable=value=>['blocked','exhausted','incompatible'].includes(value.type)
 

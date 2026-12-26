@@ -1057,7 +1057,7 @@ fn projections_mcp_portent_le_namespace_sans_modifier_home_fournisseur() {
     let server = mcp_server_entry().unwrap();
     let expected = mcp_server_environment().unwrap();
     let pairs = server["env"].as_array().unwrap();
-    assert_eq!(pairs.len(), 3);
+    assert_eq!(pairs.len(), 4);
     for pair in pairs {
         assert_eq!(pair["value"], expected[pair["name"].as_str().unwrap()]);
     }

@@ -24,11 +24,11 @@ export class VoiceFollow {
   managed(thread){
     return Boolean(this.s.one('SELECT 1 FROM voice_routes WHERE thread=?',thread))
   }
-  routes(device){
+  routes(device,now=Date.now()){
     return this.s.all(`SELECT l.thread,l.since FROM voice_listeners l
-      JOIN threads t ON t.id=l.thread AND t.archived=0
+      JOIN threads t ON t.id=l.thread AND t.archived=0 AND COALESCE(t.snoozed_until,0)<=?
       LEFT JOIN custody c ON c.agent=t.agent
-      WHERE l.device=? AND coalesce(c.state,'active')='active'`,device)
+      WHERE l.device=? AND coalesce(c.state,'active')='active'`,now,device)
   }
   set({device,thread,mode},now){
     const s=this.s,f=s.getThread(thread)
@@ -41,7 +41,11 @@ export class VoiceFollow {
         return
       }
       const exists=s.one('SELECT 1 FROM voice_listeners WHERE thread=? AND device=?',thread,device)
-      requireThat(exists||this.routes(device).length<maxFollows,'Arrêtez l’écoute d’une autre conversation sur cet appareil.')
+      const registered=s.one(`SELECT count(*) AS n FROM voice_listeners l
+        JOIN threads t ON t.id=l.thread
+        LEFT JOIN custody c ON c.agent=t.agent
+        WHERE l.device=? AND t.archived=0 AND coalesce(c.state,'active')='active'`,device)?.n||0
+      requireThat(exists||registered<maxFollows,'Arrêtez l’écoute d’une autre conversation sur cet appareil.')
       s.run('INSERT OR IGNORE INTO voice_routes(thread) VALUES (?)',thread)
       if(mode==='transfer')s.run('DELETE FROM voice_listeners WHERE thread=? AND device<>?',thread,device)
       s.run('INSERT OR IGNORE INTO voice_listeners(thread,device,since) VALUES (?,?,?)',thread,device,now)
@@ -67,9 +71,9 @@ export class VoiceFollow {
     requireThat(listenerId(device),'Impossible de reconnaître cet appareil.')
     if(action==='set'){
       this.set({device,thread,mode},now)
-      return {threads:this.routes(device).map(row=>row.thread)}
+      return {threads:this.routes(device,now).map(row=>row.thread)}
     }
-    const routes=this.routes(device),threads=routes.map(row=>row.thread)
+    const routes=this.routes(device,now),threads=routes.map(row=>row.thread)
     if(action==='poll'){
       const pending=routes.map(route=>this.next(route,device,now)).filter(Boolean)
         .sort((a,b)=>a.time-b.time||a.id-b.id)[0]

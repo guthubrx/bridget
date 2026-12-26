@@ -23,7 +23,10 @@ const empty = () => ({text:'',files:[]})
 const decode = row => {
   if (!row) return row
   const result={...row}
-  for(const key of ['pilot','favorite','archived','collapsed','manual','seen','manual_label_override','manual_name_override','quick_access']) if (key in result) result[key]=Boolean(row[key])
+  for(const key of ['pilot','favorite','archived','collapsed','manual','seen','manual_label_override','manual_name_override','quick_access','hasArchived']) if (key in result) result[key]=Boolean(row[key])
+  if ('snoozed_until' in result || 'latestSnoozedUntil' in result) {
+    result.snoozedUntil=Number(row.snoozed_until??row.latestSnoozedUntil??0)||0
+  }
   for(const key of ['options','links','draft','handoff','history','payload','details','settings','files','events','meta','kairn','forkedFrom']) {
     if(typeof row[key]==='string') result[key]=JSON.parse(row[key])
   }
@@ -170,6 +173,9 @@ export class Store {
       this.db.exec("ALTER TABLE agents ADD COLUMN relation TEXT NOT NULL DEFAULT ''")
     if(!hasCol('threads','forkedFrom'))
       this.db.exec("ALTER TABLE threads ADD COLUMN forkedFrom TEXT NOT NULL DEFAULT 'null'")
+    if(!hasCol('threads','snoozed_until'))
+      this.db.exec('ALTER TABLE threads ADD COLUMN snoozed_until INTEGER NOT NULL DEFAULT 0')
+    this.db.exec('CREATE INDEX IF NOT EXISTS by_snoozed ON threads(archived,snoozed_until)')
 
     // Rattachement 1:1 par défaut pour tout répertoire sans projet métier
     const orphanProjects=this.all('SELECT * FROM projects WHERE business_project IS NULL ORDER BY rowid')
@@ -729,17 +735,21 @@ export class Store {
     return this.must('agents',id)
   }
   tree() {
+    const now=Date.now()
     return {
+      snoozed:this.all('SELECT id,agent,title,project,favorite,updated,snoozed_until FROM threads WHERE archived=0 AND snoozed_until>? ORDER BY snoozed_until,rowid',now),
       projects:this.all('SELECT * FROM projects ORDER BY rowid'),
       businessProjects:this.all('SELECT * FROM business_projects ORDER BY rowid'),
       groups:this.all('SELECT * FROM groups_local ORDER BY rowid'),
       labels:this.all('SELECT * FROM labels ORDER BY sort_order, rowid'),
       agentLabels:this.all('SELECT * FROM agent_labels ORDER BY sort_order, rowid'),
       agents:this.all(`SELECT a.*,COALESCE(t3.project,p.business_project) business_project,
-        COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1) AS latest,
+        COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY (snoozed_until>?) ASC,updated DESC,rowid DESC LIMIT 1) AS latest,
+        (SELECT snoozed_until FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY (snoozed_until>?) ASC,updated DESC,rowid DESC LIMIT 1) AS latestSnoozedUntil,
+        EXISTS(SELECT 1 FROM threads t WHERE t.agent=a.id AND archived=1) AS hasArchived,
         EXISTS(SELECT 1 FROM threads d WHERE d.agent=a.id AND archived=0 AND
           (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a JOIN projects p ON p.id=a.project LEFT JOIN custody c ON c.agent=a.id
-        LEFT JOIN t3_agent_projects ap ON ap.agent=a.id LEFT JOIN t3_project_groups t3 ON t3.group_id=ap.group_id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`),
+        LEFT JOIN t3_agent_projects ap ON ap.agent=a.id LEFT JOIN t3_project_groups t3 ON t3.group_id=ap.group_id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`,now,now),
       alerts:this.all('SELECT * FROM alerts ORDER BY time DESC LIMIT 80'),
       jobs:this.pendingJobs(),recent:this.recentDelegations(),
       prefs:this.pref('prefs'),view:this.pref('view'),launch:Boolean(this.pref('launch',null))
@@ -755,6 +765,7 @@ export class Store {
   pendingJobs(){
     return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
        (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,
+       (SELECT snoozed_until FROM threads t WHERE t.id=jobs.thread) AS snoozed_until,
        substr(json_extract(payload,'$.question'),1,160) AS question,
        CASE WHEN phase='decision' THEN substr(json_extract(details,'$.pending[0].summary'),1,240) END AS summary FROM jobs
        WHERE phase NOT IN ('finished','cancelled','failed','refused')
@@ -772,9 +783,21 @@ export class Store {
   references(thread,refs){return references(this,thread,refs)}
   editThread(id,patch){
     const row=this.getThread(id)
-    this.run('UPDATE threads SET title=?,manual=?,archived=?,favorite=?,kairn=? WHERE id=?',
-      line(patch.title??row.title),bit(patch.manual??(patch.title!==undefined||row.manual)),bit(patch.archived??row.archived),
-      bit(patch.favorite??row.favorite),json('kairn' in patch?patch.kairn:row.kairn),id)
+    const nextArchived=patch.archived??row.archived
+    let snoozedUntil=Number(row.snoozed_until||0)
+    if(nextArchived){
+      snoozedUntil=0
+    }else if(patch.snoozedUntil!==undefined){
+      if(patch.snoozedUntil===null||patch.snoozedUntil===false||patch.snoozedUntil===0){
+        snoozedUntil=0
+      }else{
+        requireThat(Number.isSafeInteger(patch.snoozedUntil)&&patch.snoozedUntil>=0&&patch.snoozedUntil<=Date.now()+366*86400*1000,'Date de fin de veille invalide.')
+        snoozedUntil=patch.snoozedUntil
+      }
+    }
+    this.run('UPDATE threads SET title=?,manual=?,archived=?,favorite=?,kairn=?,snoozed_until=? WHERE id=?',
+      line(patch.title??row.title),bit(patch.manual??(patch.title!==undefined||row.manual)),bit(nextArchived),
+      bit(patch.favorite??row.favorite),json('kairn' in patch?patch.kairn:row.kairn),snoozedUntil,id)
     return this.getThread(id)
   }
   changeTarget(id,target,options={},context=''){
@@ -933,6 +956,9 @@ export class Store {
       this.run(`UPDATE jobs SET phase=?,task=?,remoteId=?,child=?,events=?,details=?,ended=?,result=? WHERE key=?`,
         phase,task??old.task,remoteId??old.remoteId,child??old.child,json(events??old.events),json({...old.details,...details}),
         terminal.has(phase)?Date.now():null,result,key)
+      if(['decision','failed','refused'].includes(phase)){
+        this.run('UPDATE threads SET snoozed_until=0 WHERE id=? AND snoozed_until>0',old.thread)
+      }
       if((phase==='decision' || terminal.has(phase)) && old.phase!==phase){
         this.notify(key+':'+phase,old.thread,phase==='decision'?'Décision attendue':phase==='finished'?'Réponse disponible':phase==='cancelled'?'Mission annulée':'Envoi à vérifier')
       }
@@ -1000,8 +1026,10 @@ export class Store {
   }
   notify(id,thread,body){
     const category=id.endsWith(':decision')?'permission':id.endsWith(':finished')?'resultat':'incident'
+    const now=Date.now()
+    const snoozed=Boolean(thread&&category==='resultat'&&Number(this.one('SELECT snoozed_until FROM threads WHERE id=?',thread)?.snoozed_until||0)>now)
     if(this.pref('prefs').channels?.[category]!=='coupe')
-      this.run('INSERT OR IGNORE INTO alerts(id,thread,body,time) VALUES(?,?,?,?)',id,thread,body,Date.now())
+      this.run('INSERT OR IGNORE INTO alerts(id,thread,body,time,seen) VALUES(?,?,?,?,?)',id,thread,body,now,bit(snoozed))
   }
   markSeen(thread){this.run('UPDATE alerts SET seen=1 WHERE thread=?',thread)}
   inbox(project){
