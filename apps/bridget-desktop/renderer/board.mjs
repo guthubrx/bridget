@@ -1,7 +1,9 @@
-// Une référence est toujours le couple poste et fil. Aucune conversation ni
+import { safeRelative } from './code-text.mjs'
+
+// Une référence ne contient que les clés pour rouvrir une vue. Aucun texte ni
 // donnée de saisie n'entre dans une disposition, même à la restauration.
-export const same=(a,b)=>a&&b&&a.id===b.id&&a.post===b.post
-export const token=r=>JSON.stringify([r.post,r.id])
+export const token=r=>JSON.stringify(r.kind?[r.post,r.id,r.kind,r.path,r.message,r.block,r.event]:[r.post,r.id])
+export const same=(a,b)=>a&&b&&token(a)===token(b)
 export const selection=leaf=>leaf.tabs[leaf.index]
 export const activeRef=b=>selection(leaves(b)[b.focus])
 export const positions=['left','right','top','bottom','center']
@@ -9,7 +11,19 @@ const check=(condition,text='Disposition non reconnue.')=>{if(!condition)throw E
 const ref=r=>{
   check(r&&typeof r.id==='string'&&r.id.length>0&&r.id.length<=200&&typeof r.post==='string'&&r.post.length<=160&&
     !/[\p{Cc}]/u.test(r.id+r.post))
-  return {post:r.post,id:r.id}
+  const item={post:r.post,id:r.id}
+  if(r.kind===undefined)return item
+  const kind=r.kind
+  if(kind==='file'){
+    check(safeRelative(r.path)&&Number.isSafeInteger(r.line)&&r.line>0)
+    if(r.thread!==undefined)check(typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
+    return {...item,kind,path:r.path,line:r.line,...(r.thread?{thread:r.thread}:{})}
+  }
+  if(kind==='diff')return {...item,kind}
+  check(['html','mermaid'].includes(kind)&&Number.isSafeInteger(r.message)&&r.message>0)
+  if(kind==='html'&&Number.isSafeInteger(r.event)&&r.event>0)return {...item,kind,message:r.message,event:r.event}
+  check(Number.isSafeInteger(r.block)&&r.block>=0&&r.block<1000)
+  return {...item,kind,message:r.message,block:r.block}
 }
 const pane=r=>({tabs:[ref(r)],index:0})
 export const single=r=>({root:pane(r),focus:0})
@@ -41,9 +55,14 @@ const checked=b=>{
   }
   const cleanBoard={root:clean(b.root),focus:b.focus}
   check(validIndex(b.focus,leaves(cleanBoard)))
+  check(leaves(cleanBoard).some(p=>p.tabs.some(t=>!t.kind)),'Gardez une conversation ouverte pour le brouillon.')
   return cleanBoard
 }
-export const serializeBoard=b=>JSON.stringify(checked(b))
+export const serializeBoard=b=>{
+  const data=JSON.stringify(checked(b))
+  check(data.length<=64000,'La disposition contient trop de chemins. Fermez un onglet.')
+  return data
+}
 export function parseBoard(raw){
   if(typeof raw!=='string'||raw.length>64000)return null
   try{return checked(JSON.parse(raw))}catch{return null}
@@ -87,7 +106,7 @@ export function remove(b,index,tab){
   pop(next,list[index],tab)
   const rest=leaves(next)
   next.focus=rest.includes(active)?rest.indexOf(active):Math.min(index,rest.length-1)
-  return next
+  return checked(next)
 }
 export function replaceCurrent(b,r){
   const slot=lookup(b,r)
@@ -96,6 +115,19 @@ export function replaceCurrent(b,r){
   const leaf=leaves(next)[b.focus]
   leaf.tabs[leaf.index]=ref(r)
   return next
+}
+// Un clic dans la colonne de gauche choisit toujours un fil. Garder le
+// document au premier plan uniquement lors de la restauration de la grille.
+export function openThread(b,r,previous,preserve=false){
+  if(!b)return single(r)
+  if(!activeRef(b).kind)return replaceCurrent(b,r)
+  if(lookup(b,r))return preserve?b:replaceCurrent(b,r)
+  let writer=previous&&lookup(b,previous)
+  if(!writer){
+    const chats=leaves(b).flatMap((leaf,index)=>leaf.tabs.map((tab,t)=>({ref:tab,index,tab:t}))).filter(v=>!v.ref.kind)
+    writer=chats.find(v=>v.ref.post===r.post)||chats[0]
+  }
+  return replaceCurrent(activate(b,writer.index,writer.tab),r)
 }
 export function place(b,r,index,side){
   const next=checked(b)

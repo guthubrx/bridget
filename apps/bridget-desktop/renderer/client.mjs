@@ -10,6 +10,7 @@ export let current=null
 export let viewEpoch=0
 export const beginView=()=>++viewEpoch
 export function reloadWindow(){
+  if(document.body.dataset.codeBusy)throw Error('Enregistrez le fichier avant de changer de poste.')
   beginView()
   const previous=document.body.inert
   document.body.inert=true
@@ -345,7 +346,12 @@ export function peerTree(id){
 
 // Lecture des zones inactives. Ne pas alimenter les références d'écriture du poste courant.
 export function readOnStation(id,name,params={}){
-  if(!['thread','tree','markPicture','publicationInfo','receipt'].includes(name))throw Error('Cette zone est en lecture seule.')
+  if(!['thread','tree','markPicture','publicationInfo','receipt','readCode','diff','codeReceipt','publication'].includes(name))throw Error('Cette zone est en lecture seule.')
+  return onStation(id,name,params)
+}
+// Les références de lecture ne donnent aucun droit implicite d'écriture.
+export function documentAction(id,name,params){
+  if(readOnly||!['writeCode','appendExcerpt'].includes(name))throw Error('Écriture indisponible. Gardez cette fenêtre ouverte et vérifiez la liaison.')
   return onStation(id,name,params)
 }
 // Une lecture suivie sur une autre machine reste rattachée à cet appareil.

@@ -191,3 +191,60 @@
 .childAsk small{font-size:12px;color:var(--text-2)}
 .childAsk strong{font-size:12px;font-weight:600}
 .childAsk svg:first-child{color:var(--warning,#edac45)}
+
+/* Lecture, modification et rendus. La place dépend de la zone disponible. */
+.chat.dockedAway{display:none!important}
+.tileDocument,.codeReader,.codeWork,.renderArea,.codeList{min-width:0;min-height:0;flex:1}
+.tileDocument,.codeReader{display:flex;flex-direction:column;overflow:hidden}
+.tileDocument{container:document / inline-size}
+.codeReader{color:var(--text);background:var(--canvas,var(--bg));font-size:14px}
+.codeHeader,.codeFoot,.codePages{display:flex;gap:6px;align-items:center;min-width:0;flex:none;flex-wrap:wrap}
+.codeHeader,.codeFoot{padding:10px 12px;border-bottom:1px solid var(--border)}
+.codeFoot{border-bottom:0;border-top:1px solid var(--border);background:var(--surface-2,var(--bg))}
+.codeHeader>div{flex:1 1 105px;min-width:0}
+.codeHeader strong,.codeHeader small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.codeHeader strong{font-weight:620;font-size:14px;direction:rtl;text-align:left;unicode-bidi:plaintext}
+.codeHeader small,.codeFoot small,.renderStatus,.codePages{font-size:12px;color:var(--muted)}
+.codeHeader small{margin-top:3px}
+.codeFoot small{flex:1 1 130px}
+.codeFoot .codeRange{margin-right:auto;font-variant-numeric:tabular-nums;font-size:13px}
+.codeHeader .bt,.codeFoot .bt{min-height:30px}
+.codeReader :is([data-id=save],[data-id=edit],[data-id=activate],[data-excerpt]){background:var(--tint)}
+.codeReader [draggable=true]{cursor:grab}
+.codeReader .codeList,.codeWork,.renderArea{overflow:auto;overscroll-behavior:contain}
+.codeReader .codeList{padding:12px 0;position:relative;line-height:1.55}
+.codeReader .codeRow{display:flex;width:max-content;min-width:100%;border-left:3px solid transparent}
+.codeReader .codeRow>code,.codeChanges,.codeRow>button,.codeWork textarea,.renderArea pre{
+  font:13px/21px ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre;tab-size:2}
+.codeReader .codeRow>code{color:inherit;background:none;border:0;border-radius:0;padding:2px 14px;display:block;min-height:25px;flex:1}
+.codeRow>button{position:sticky;left:0;padding:2px 9px;width:58px;text-align:right;font-size:12px;background:var(--panel,var(--bg));color:var(--muted);border:0;border-right:1px solid var(--border);font-variant-numeric:tabular-nums;user-select:none;cursor:pointer}
+.codeReader .codeRow.picked,.codeReader .codeRow:hover{background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.codeReader .codeRow.picked{border-left-color:var(--accent)}
+.codeRow.picked>button{font-weight:650}
+.codeWork textarea{display:block;width:100%;height:100%;padding:14px;background:transparent;color:inherit;resize:none;outline-offset:-2px;border:0;overflow:auto;white-space:pre}
+.codeReader .codeChanges,.codeReader .renderArea pre{padding:14px;margin:0;min-width:100%;width:fit-content;color:inherit;background:none}
+.codeWarn,.codeHint,.renderStatus{margin:0;padding:10px 14px;line-height:1.45;overflow-wrap:anywhere}
+.codeHint{font-size:13px;color:var(--muted)}
+.codeWarn{background:color-mix(in srgb,#d7892a 13%,transparent);color:var(--text)}
+.renderStatus:empty{display:none}
+.renderArea iframe{display:block;border:0;width:var(--diagram-size,100%);height:var(--diagram-size,100%);background:var(--panel)}
+.renderArea iframe[title="Aperçu HTML"]{background:#fff;color-scheme:light}
+.tile.quoteHere:before{content:"Citer dans ce brouillon";position:absolute;inset:auto 10px 12px;padding:12px;text-align:center;background:var(--accent);color:white;pointer-events:none;z-index:20;border-radius:8px}
+.tile.quoteHere{outline:2px solid var(--accent);outline-offset:-3px}
+.tileTab .hasEdit:before{content:"";display:inline-block;width:7px;height:7px;background:var(--accent);border-radius:50%;margin-right:5px}
+button.sourcePath{cursor:pointer;max-width:100%;overflow-wrap:anywhere;text-align:left}
+button.sourcePath:hover{box-shadow:inset 0 0 0 1px var(--accent)}
+@container document (max-width:430px){
+ .codeHeader,.codeFoot{padding:7px 8px;gap:3px}
+ .codePages{width:100%;justify-content:space-between}
+ .codeReader .codeRow{width:100%}
+ .codeReader .codeRow>code{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;padding:4px 9px;font-size:12px}
+ .codeRow>button{flex:none;width:42px;align-self:flex-start;height:29px}
+ .codeFoot small{flex-basis:100%}
+}
+#desktop .codeReader :is([data-id=save],[data-id=edit],[data-id=activate],[data-excerpt]),
+#desktop button.sourcePath,#desktop .codeRow.picked>button{color:color-mix(in srgb,var(--accent) 53%,var(--text))}
+.tileStrip .tileTab:has(.tileDropTab){max-width:210px}
+.tileStrip .tileTab:has(.tileDropTab)>.tileDropTab{width:30px}
+.tileStrip .hasEdit::before{background:currentColor}
+.codeSnapshot{padding:12px;border:1px solid var(--border);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:46dvh;min-height:6em;font-size:13px;line-height:1.55}

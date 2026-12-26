@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Store, line, requireThat, uuid } from './store.mjs'
 import { Bridge, enabled } from './bridge.mjs'
 import { Archive } from './archive.mjs'
+import { custody,writable } from './custody.mjs'
 import { Workspace,humanTerminal } from './workspace.mjs'
 import { Local } from './local.mjs'
 import { normalizeBriefLevel, normalizeBriefModel } from './spoken-brief.mjs'
@@ -341,6 +342,16 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       if(archived===false&&!serverFreeze?.notice)actions.release(id)
       return serverFreeze?{...saved,serverFreeze}:saved
     },
+    appendExcerpt:({id,target,version,generation,choice,text})=>{
+      const row=s.getThread(id)
+      requireThat(!row.archived&&row.target===target&&Number.isSafeInteger(generation)&&typeof choice==='string',
+        'La conversation ou son destinataire a changé. Vérifiez la zone de dépôt.')
+      checkChoice(id,choice)
+      requireThat(typeof text==='string'&&text.trim()&&text.length<=110000,'Sélection vide ou trop longue.')
+      const previous=row.draft.text||''
+      const value=previous+(previous&&!previous.endsWith('\n')?'\n':'')+text
+      return {id,target,...s.draft(id,version,{...row.draft,text:value})}
+    },
     draft:({id,version,text,files=[],refs=[]})=>{
       const p=project(s.getThread(id).project)
       const trusted=files.map(f=>workspace.file(p,f.id))
@@ -381,6 +392,22 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     },
     attach:({id,path})=>workspace.attach(project(id),path,true),
     preview:({id,path})=>workspace.preview(project(id),path),
+    readCode:async({id,path,thread,variant})=>{
+      const data=await workspace.readCode(project(id),path,variant)
+      const row=uuid(thread)&&s.getThread(thread)
+      const lease=row&&row.project===id&&!row.archived&&custody(s,row.agent)
+      return {...data,generation:lease?.generation,writable:!!data.writable&&lease?.state==='active'}
+    },
+    writeCode:q=>{
+      requireThat(uuid(q.request)&&uuid(q.thread)&&Number.isSafeInteger(q.generation),'Rouvrez le fichier depuis son fil avant de le modifier.')
+      const permitted=()=>{
+        const row=s.getThread(q.thread)
+        return row.project===q.id&&!row.archived&&writable(s,row.agent,q.generation)
+      }
+      requireThat(permitted(),'Le fil a changé ou n’appartient pas à ce projet. Rouvrez le fichier.')
+      return workspace.writeCode(project(q.id),q,permitted)
+    },
+    codeReceipt:({id,path,request})=>workspace.fileWrites.status(id,path,request),
     pieceData:({id,file})=>workspace.pieceData(project(id),file),
     folders:({path}={})=>workspace.folders(path),
     decisionResult:({id})=>results.get(id)||null,

@@ -1,0 +1,18 @@
+# Plan
+
+1. Étendre les références de la mosaïque existante par un type facultatif. Conserver un fil destinataire distinct du focus de lecture. Clés stables par poste, projet et chemin, ou par fil et message. Les contenus et éditions restent en mémoire, hors des dispositions. Interdire la disparition silencieuse de modifications non enregistrées. Les vues de lecture ne marquent pas le fil comme lu.
+2. Utiliser uniquement le canal authentifié déjà associé. Sur le poste cible, résoudre sous la racine du projet, refuser les traversées et les liens. Lire en UTF-8 strict. Revalider le droit du poste et du projet, l'identité, le contenu et l'absence de lien juste avant de remplacer le fichier. Mettre la nouvelle version dans le même dossier avec création exclusive, synchroniser puis renommer. En cas de conflit, conserver la proposition à l'écran avec comparaison et copie possibles. Interdire les doublons en vol.
+3. Réemployer le surligneur et la lecture Git. Citer les lignes dans le brouillon pointé par le geste. Au changement de poste, modifier uniquement le brouillon correspondant avec révision attendue et références intactes. Pas de passage par un presse-papiers caché. Si la réception est incertaine, proposer une relecture, sans répétition.
+4. Conserver le rendu statique protégé des publications. Isoler les vues interactives dans des documents dédiés sans origine partagée, sans accès réseau applicatif, privilèges du Bureau, accès au parent, formulaire ni navigation du parent. Chargement du moteur de schémas local uniquement. Aucune source dans l'adresse ni stockage local du code. Déconnecter les vues fermées.
+5. Tests ciblés sur deux services distincts, sur petit et grand écran, puis application signée, preuves avant et après et revue de sécurité. Conserver le même format de profil pour le retour.
+
+## Constitution
+
+L'édition est un choix de la personne. Le modèle ne déclenche ni lecture ni écriture. On conserve les modules communs de style, les droits par projet, les dispositifs de détection de coupure et l'outillage d'installation. Le paquet et les données de contrôle restent privés.
+
+## Ajustements après contre-revue
+
+- Échanger les deux noms par la primitive atomique du système, dans le répertoire déjà ouvert. Relire le fichier déplacé et rétablir les deux noms si la version ne correspond pas. En cas de conflit supplémentaire, conserver les deux variantes. Refuser les volumes dépourvus de cette primitive. La révision inclut les octets, le projet, le chemin et l'identité du fichier. Garder les permissions et métadonnées, ou refuser. Un éditeur tiers conservant un ancien descripteur ouvert doit rouvrir le chemin après remplacement.
+- Verrouiller sur le poste, consulter le résultat par identifiant de tentative et relire le chemin. Sans confirmation, conserver le texte et interdire toute répétition automatique. Prévenir avant toute fermeture. Sur mobile, une éviction forcée peut perdre le texte en cours. L'interface précise que seule cette fenêtre le détient. Pas de copie silencieuse sur disque.
+- Refuser les chemins cachés aussi à la lecture et filtrer leurs modifications dans la vue Git. Conserver les protections contre les programmes externes de comparaison. Lier la citation à sa machine, son projet, son chemin et sa version. Ne jamais tronquer.
+- Appliquer le bac à sable sur la réponse web et le cadre. Limiter les destinations de cadre du parent à la page d'aperçu. Vérifier la navigation du sous-cadre dans la fenêtre native. Isoler aussi le schéma, limiter la taille et refuser les directives qui changent son environnement. Déclencher les scripts HTML uniquement sur geste explicite, sans autoriser de commande à remonter. Vérifier l'absence de pont dans le paquet signé.

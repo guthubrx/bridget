@@ -1,6 +1,7 @@
 import { $,all,state as s,api,agent,icon,esc,button,dialog,register,go,doAction,fail,closeDialog,toast,fold,select,input,submit } from './ui.mjs'
+import { startDocuments,attachDocuments,docSelector,documentRef,keepEdits } from './documents.mjs'
 import { stations,changeStation,readOnStation,beginView,viewEpoch } from './client.mjs'
-import { activeRef,activate,leaves,neighbour,parseBoard,place,remove,replaceCurrent,resize,same,selection,serializeBoard,single,token } from './board.mjs'
+import { activeRef,activate,leaves,neighbour,parseBoard,place,remove,openThread,resize,same,selection,serializeBoard,single,token } from './board.mjs'
 import { caption,here,opened,checkTile,mountTiles,startTiles,tileEvent } from './tiles.mjs'
 
 let board,root,chat,zoom=false,drag,painted='',pendingSeen=''
@@ -43,7 +44,7 @@ function tabs(leaf,i,compact=false){
       '<button data-act="tileFocus" data-id="'+id+'" data-tip="'+esc(hint)+'" aria-pressed="'+(active&&board.focus===i)+'" draggable="true">'+
       (compact?'<kbd>'+(i+1)+'</kbd>':'')+'<span data-caption="'+esc(token(r))+'">'+esc(label)+'</span>'+
       (!compact&&post&&r.post!==here()?'<small>'+esc(post)+'</small>':'')+'</button>'+
-      (compact?'':button('tileClose','X','','Fermer cet onglet sans archiver le fil.','tileDropTab',id,'','Fermer '+label))+'</div>'
+      (compact&&(!r.kind||board.focus!==i||leaf.tabs.length>1)?'':button('tileClose','X','',r.kind?'Fermer le document.':'Fermer cet onglet sans archiver le fil.','tileDropTab',id,'','Fermer '+label))+'</div>'
   }).join('')
 }
 function tree(node,cells,path=''){
@@ -60,7 +61,7 @@ function tree(node,cells,path=''){
     '<div class="tileHead"><nav aria-label="Onglets de la zone '+(i+1)+'">'+tabs(node,i)+'</nav>'+
     button('tileChoose','Plus','','Ajouter une conversation à la zone '+(i+1)+'.','',i)+
     button('tileZoom',zoom?'Minimize2':'Maximize2','',zoom?'Revoir toute la mosaïque.':'Agrandir cette zone.','',i)+'</div>'+
-    (active?'':'<div class="tileRead" data-ref="'+esc(token(r))+'" role="button" tabindex="0" aria-label="Activer la zone '+(i+1)+'"><p class="note">Ouverture du fil…</p></div>')+'</section>'
+    (r.kind?'<div class="tileDocument" data-document="'+i+'"></div>':same(r,opened())?'':'<div class="tileRead" data-ref="'+esc(token(r))+'" role="button" tabindex="0" aria-label="Activer la zone '+(i+1)+'"><p class="note">Ouverture du fil…</p></div>')+'</section>'
 }
 function rememberPosition(){
   const item=opened(),feed=$('.feed',chat)
@@ -102,19 +103,27 @@ function paint(){
   const html=split?'<nav class="tileStrip" aria-label="Zones ouvertes">'+list.map((leaf,i)=>tabs(leaf,i,true)).join('')+'</nav>'+
     '<div class="tileBody">'+tree(board.root,list)+'</div>':''
   // La saisie riche et le lecteur appartiennent toujours au même élément.
-  root.innerHTML=html
-  ;(split?$('.tile.focused',root):root).append(chat)
-  if(focused&&msg.isConnected){msg.focus({preventScroll:true});msg.setSelectionRange(start,end)}
+  const old=Array.from(root.children)
+  root.insertAdjacentHTML('beforeend',html)
+  const next=split?root.lastElementChild:null
+  const writer=list.findIndex(leaf=>same(selection(leaf),opened()))
+  const host=split&&writer>=0?$('[data-cell="'+writer+'"]',next):root
+  chat.classList.toggle('dockedAway',split&&writer<0)
+  if(host.moveBefore&&chat.isConnected)host.moveBefore(chat,null)
+  else host.append(chat)
+  if(next)attachDocuments(next,board)
+  for(const previous of old)if(previous!==chat)previous.remove()
+  if(!next)attachDocuments(root,null)
+  if(focused&&msg.isConnected&&(!split||writer===board.focus)){msg.focus({preventScroll:true});msg.setSelectionRange(start,end)}
   $('.feed',chat).scrollTop=scroll
   for(const handle of all('.tileGrip',root))resizer(handle)
   mountTiles(root,board)
   painted=signature
 }
-export function syncPanes(requested,restoring=false){
+export function syncPanes(requested,restoring=false,priorId){
   const item=opened()
-  let next=requested||board||(restoring?restore():null)
-  if(!item)next=null
-  else next=next?replaceCurrent(next,item):single(item)
+  const layout=requested||board||(restoring?restore():null)
+  const next=item?openThread(layout,item,priorId&&{post:here(),id:priorId},!!requested||restoring):null
   if(!many(next))zoom=false
   board=next
   try{remember(next)}catch(e){fail(e)}
@@ -152,16 +161,18 @@ function resizer(grip){
 }
 async function display(next){
   const turn=beginView()
+  keepEdits(next)
   const to=activeRef(next)
   if(s.sending)throw Error('Attendez le reçu avant de changer de zone.')
   closeDialog()
-  if(same(to,opened())){
-    board=next
-    remember(board);paint()
+  if(to.kind||same(to,opened())){
+    remember(next);board=next;paint()
+    if(to.kind)return
     $('#msg')?.focus({preventScroll:true})
     return
   }
   if(to.post===here())return go('open',{id:to.id,layout:next})
+  keepEdits(null)
   if(!stations?.stations.some(p=>p.id===to.post))throw Error('Ce poste n’est plus associé. Aucun message transmis.')
   // Ne pas quitter un poste sain au profit d'une référence disparue.
   const row=await readOnStation(to.post,'thread',{id:to.id})
@@ -169,6 +180,7 @@ async function display(next){
   if(row?.id!==to.id||row.hostStation!==to.post||row.offline)throw Error('Impossible de joindre ce fil sur son poste. Votre saisie reste ici.')
   await go('save')
   if(turn!==viewEpoch||s.sending)return
+  keepEdits(null)
   changeStation(to.post,to.id,[storageKey(),many(next)?serializeBoard(next):null])
 }
 async function split(r,zone,side){
@@ -305,11 +317,14 @@ function dragging(){
   document.addEventListener('dragstart',e=>{
     drag=null
     if(!board||s.screen||s.settingsOpen||$('#modal')||e.defaultPrevented)return
-    const source=e.target.closest('[data-last],[data-act=tileFocus],[data-child-tile]')
+    const documentSource=e.target.closest(docSelector)
+    const source=documentSource||e.target.closest('[data-last],[data-act=tileFocus],[data-child-tile]')
     if(!source||source.closest('.multiSelected'))return
     const {last,origin,childTile,id}=source.dataset
     const [i,t]=pathParts(id||'')
-    const r=last?{post:origin||here(),id:last}:leaves(board)[i]?.tabs[t]
+    let r
+    try{r=documentSource?documentRef(source):last?{post:origin||here(),id:last}:leaves(board)[i]?.tabs[t]}
+    catch(error){e.preventDefault();return fail(error)}
     if(!childTile&&!r)return
     drag={r,childTile,base:board}
     e.dataTransfer.effectAllowed='copyMove'
@@ -334,6 +349,7 @@ export function startMosaic(){
   chat.before(root)
   root.append(chat)
   startTiles()
+  startDocuments(root,()=>board,slot=>display(activate(board,slot.index,slot.tab)),split)
   dragging()
   register({
     mosaic:()=>choose(),
@@ -368,6 +384,23 @@ export function startMosaic(){
     const index=Number(host.closest('.tile').dataset.cell)
     doAction('tileFocus',tabId(index,leaves(board)[index].index))
   }
+  root.addEventListener('focusin',event=>{
+    const host=event.target.closest('.tile:not(.focused)')
+    if(!host||!board||!event.target.closest('.chat,.codeReader'))return
+    const index=Number(host.dataset.cell)
+    if(!same(selection(leaves(board)[index]),opened())&&!event.target.closest('.codeReader'))return
+    // Mettre le focus à jour sur place, sans reconstruire le champ en cours de frappe.
+    board=activate(board,index)
+    $('.tile.focused',root)?.classList.remove('focused')
+    host.classList.add('focused')
+    for(const t of all('[data-act=tileFocus]',root)){
+      const [i,tab]=pathParts(t.dataset.id)
+      t.setAttribute('aria-pressed',String(i===index&&tab===leaves(board)[index].index))
+    }
+    try{remember(board)}catch(error){fail(error)}
+    painted=serializeBoard(board)+'/'+zoom
+    markVisible()
+  })
   root.addEventListener('click',focusTile)
   root.addEventListener('keydown',focusTile)
   document.addEventListener('keydown',e=>{

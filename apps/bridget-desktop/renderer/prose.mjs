@@ -1,4 +1,5 @@
 import { esc } from './escape.mjs'
+import { isFile } from './code-text.mjs'
 
 const CUBE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>'
 const CODE_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>'
@@ -62,7 +63,7 @@ export function highlightCode(code, lang) {
   return out + esc(code.slice(pos))
 }
 
-function renderCodeBlock(rawLang, rawCode) {
+function renderCodeBlock(rawLang, rawCode, complete) {
   const headerText = (rawLang || '').trim()
   const lang = headerText.split(/\s+/)[0] || ''
   const title = headerText || 'texte'
@@ -70,6 +71,8 @@ function renderCodeBlock(rawLang, rawCode) {
   return '<div class="gk-codeblock" data-wrap="false"><div class="gk-codeblock-head">' +
     '<span class="gk-codeblock-lang">' + CODE_SVG + '<span>' + esc(title) + '</span></span>' +
     '<span class="gk-codeblock-actions">' +
+    (complete&&/^(mermaid|html)$/i.test(lang)?'<button type="button" class="gk-codeblock-btn" draggable="true" data-act="showRender" data-render="'+lang.toLowerCase()+
+      '" data-tip="Ouvrir à côté ou glisser dans une zone.">'+(lang.toLowerCase()==='html'?'Aperçu':'Diagramme')+'</button>':'')+
     '<button type="button" class="gk-codeblock-btn" data-code-wrap="true">Retour ligne</button>' +
     '<button type="button" class="gk-codeblock-btn" data-code-copy="true">Copier</button>' +
     '</span></div><pre><code>' + highlightCode(cleanCode, lang) + '</code></pre></div>'
@@ -86,6 +89,13 @@ export function stripT3ContextMarkers(text, { hasFiles = false } = {}) {
     .trim()
 }
 
+function pathLink(label,path) {
+  if(/\.(?:zip|tar|gz|7z|dmg|app|mp[34]|mov|png|jpe?g|gif|webp|pdf|docx?|xlsx?)$/i.test(path))
+    return '<span class="gk-chip-file" data-tip="'+esc(path)+'">'+FILE_SVG+esc(label)+' · fichier local</span>'
+  return '<button type="button" class="gk-chip-file sourcePath" draggable="true" data-act="sourcePath" data-id="'+esc(path)+
+    '" data-tip="Ouvrir le fichier du projet à côté du fil ou le glisser dans une zone. '+esc(path)+'">'+FILE_SVG+esc(label)+'</button>'
+}
+
 export function renderInline(text, { hasFiles = false } = {}) {
   const input = String(text ?? '')
   if (input.length > 30000) return esc(input)
@@ -97,7 +107,7 @@ export function renderInline(text, { hasFiles = false } = {}) {
   }
 
   // 1. Protéger d'abord le code inline (permet `code` dans **gras** ou *italique*)
-  let work = input.replace(/`([^`\n]+)`/g, (_, code) => stash('<code>' + esc(code) + '</code>'))
+  let work = input.replace(/`([^`\n]+)`/g, (_, code) => stash(isFile(code)&&!/\.(?:sqlite\d*|db|zip|bin|so|dll|dmg|app|mp[34]|mov|gif|webp|png|pdf|jpe?g)$/i.test(code)?pathLink(code,code):'<code>' + esc(code) + '</code>'))
 
   // 2. Nettoyer ou transformer les références internes t3-context://
   work = work.replace(/!\[([^\]\n]{1,180})\]\(t3-context:\/\/v1\/image\/[^)\s]+\)/g, (_, label) =>
@@ -110,13 +120,11 @@ export function renderInline(text, { hasFiles = false } = {}) {
     stash('<button type="button" class="urlLink" data-act="link" data-id="' + esc(url) +
       '" data-tip="Ouvrir cette adresse selon le réglage de liens. ' + esc(url) + '">' +
       renderInlineInner(label, slots) + '</button>'))
-  work = work.replace(/\[([^\]\n]{1,250})\]\((file:\/\/\/[^\s)]+)\)/g, (_, label, url) =>
-    stash('<span class="gk-chip-file" data-tip="' + esc(url) + '">' + FILE_SVG + esc(label) + '</span>'))
-
-  // Un chemin local ne donne aucun droit de téléchargement sur le poste.
-  work = work.replace(/\[([^\]\n]{1,250})\]\(<(\/[^<>\r\n]{1,2048})>\)/g, (_, label, path) =>
-    stash('<span class="gk-chip-file" data-tip="' + esc(path) + '">' + FILE_SVG +
-      esc(label) + ' · fichier local</span>'))
+  work = work.replace(/\[([^\]\n]{1,250})\]\((?:<([^<>\r\n]{1,2048})>|([^)\s]{1,2048}))\)/g, (original,label,angled,plain) => {
+    const path=angled||plain
+    if(/^(?:file:\/\/)?\/(?!\/)/.test(path)||isFile(path))return stash(pathLink(label,path))
+    return original
+  })
 
   // 4. Mentions de compétences ($be-ambitious, $my-specify-all)
   work = work.replace(/(^|[\s([{"'«])\$([a-z][a-z0-9-]{2,40})\b/g, (_, prefix, skill) =>
@@ -231,8 +239,9 @@ function renderBlocks(text, opts) {
         buf.push(lines[i])
         i++
       }
-      if (i < lines.length) i++
-      out.push(renderCodeBlock(lang, buf.join('\n')))
+      const complete=i<lines.length
+      if (complete) i++
+      out.push(renderCodeBlock(lang, buf.join('\n'),complete))
       continue
     }
 

@@ -8,7 +8,7 @@ const nameOf=path=>path.split('/').pop()
 const controls=(title,refresh,tip)=>'<div class="bar"><h2>'+esc(title)+'</h2>'+button('renderPanel','RefreshCw','',tip||'Actualiser '+refresh+' sur ce Mac.')+'</div>'
 const fileIcon=name=>/\.(png|jpe?g|gif|webp)$/i.test(name)?'Image':'FileText'
 const fileButton=(type,path,name,dir=false)=>button(type,dir?'Folder':fileIcon(name),name,
-  dir?'Afficher le contenu de '+name+' sur ce Mac.':type==='attachment'?'Ouvrir la copie jointe au fil.':'Lire ce fichier du projet sur le Mac. Aucun contenu n’est transmis à l’agent.','fill fileRow',path)
+  dir?'Afficher le contenu de '+name+' sur ce Mac.':type==='attachment'?'Ouvrir la copie jointe au fil.':'Lire ce fichier sur le poste du projet ou le glisser à côté de la conversation.','fill fileRow',path,type==='file'?'draggable="true"':'')
 
 async function files({host,t,p,f}){
   const path=t.path||''
@@ -29,6 +29,7 @@ async function file({host,t,p}){
   const content=f.src?'<button type="button" class="pic" data-act="zoom" data-tip="Agrandir cette image."><img alt="'+esc(f.name)+'" src="'+esc(f.src)+'"></button>':
     f.text!=null?'<pre class="fileText">'+esc(f.text)+'</pre>':note('Aperçu indisponible pour ce format de fichier.')
   host.innerHTML='<div><h2>'+esc(f.name)+'</h2>'+note(filename)+'</div>'+
+    (!copy&&s.f&&f.text!=null?button('showFile','PanelsTopLeft','Ouvrir à côté','Afficher les lignes et les outils de modification dans une zone.','outlined',t.id,'draggable="true"'):'')+
     (copy&&(f.large||!f.src&&f.text==null)?(button('savePiece','Download','Enregistrer une copie','Choisir où conserver une copie du fichier original.','outlined',t.id)):'')+
     (f.large&&f.text!=null?note('Aperçu du début du fichier. L’original complet est conservé.'):'')+
     (s.f&&!s.f.archived&&!f.large&&(f.src||f.text!=null)?button('attachCopy','Paperclip','Joindre au brouillon','Conserver une copie avec le brouillon. Rien ne sera envoyé.','outlined',t.id):'')+content
@@ -36,6 +37,7 @@ async function file({host,t,p}){
 async function diff({host,p}){
   const data=await api.diff({id:p.id})
   host.innerHTML=controls('Changements Git','l’état et les changements Git')+note(p.root)+
+    (s.f?button('showDiff','PanelsTopLeft','Ouvrir à côté','Glisser ou cliquer pour citer les différences dans le brouillon.','outlined','','draggable="true"'):'')+
     '<pre>'+esc(data.status)+'</pre>'+
     (data.text?'<pre class="patch">'+data.text.split('\n').map(l=>'<span class="'+(l.startsWith('+')?'plus':l.startsWith('-')?'minus':l.startsWith('@@')?'range':'')+'">'+esc(l)+'</span>').join('\n')+'</pre>':note('Aucune différence sur les fichiers suivis.'))+
     (s.f?button('insertDiff','CornerDownLeft','Ajouter au message','Copier les différences affichées dans la saisie. Relire le contenu avant envoi.','outlined'):'')

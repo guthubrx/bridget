@@ -189,6 +189,10 @@ function openDesktop(){
     ready=false
     web.close()
   })
+  const previews=new Set(['about:srcdoc','about:blank',...['render.html','vendor/diagram.html'].map(path=>new URL(path,entry).href)])
+  win.webContents.on('will-frame-navigate',event=>{
+    if(!event.isMainFrame&&!previews.has(event.url))event.preventDefault()
+  })
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-attach-webview',event=>event.preventDefault())
   win.once('ready-to-show',activate)

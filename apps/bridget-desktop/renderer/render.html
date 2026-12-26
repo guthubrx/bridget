@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="fr"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<style>
+body{font:14px system-ui;margin:0;color:CanvasText;background:Canvas}
+#graph{display:grid;place-items:center;min-height:calc(100vh - 24px);padding:12px}
+#graph svg{display:block;width:100%;height:auto}
+</style></head>
+<body><main id="graph"></main>
+<script>
+'use strict'
+for(const name of ['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','WebTransport','Worker','SharedWorker','open']){
+  try{Object.defineProperty(window,name,{value:undefined,configurable:false,writable:false})}catch{}
+}
+</script>
+<!-- moteur de diagrammes -->
+<script>
+'use strict'
+if(parent!==window){
+  const show=e=>{
+    if(e.source!==parent||e.data!=='start-preview'||!e.ports[0])return
+    removeEventListener('message',show)
+    const port=e.ports[0],root=document.getElementById('graph')
+    port.onmessage=async message=>{
+      port.onmessage=null
+      const {source,dark}=message.data
+      if(typeof source!=='string'||source.length>800000)return
+      if(!document.documentElement.hasAttribute('data-diagram')){
+        port.postMessage('ready')
+        port.close()
+        // Une page autonome dans cette origine opaque. Aucun script du parent.
+        const policy=document.querySelector('[http-equiv]').outerHTML
+        document.open()
+        document.write('<!doctype html><meta charset="utf-8">'+policy+'<meta name="referrer" content="no-referrer">'+source)
+        document.close()
+        return
+      }
+      try{
+        if(source.length>32000||source.includes('%%{')||/^\s*---/.test(source))throw Error()
+        document.documentElement.style.colorScheme=dark?'dark':'light'
+        window.mermaid.initialize({startOnLoad:false,securityLevel:'strict',suppressErrorRendering:true,
+          theme:dark?'dark':'default',maxTextSize:32000,maxEdges:300,htmlLabels:false,flowchart:{htmlLabels:false}})
+        const {svg}=await window.mermaid.render('schema',source)
+        root.innerHTML=svg
+        for(const node of root.querySelectorAll('script,foreignObject'))node.remove()
+        for(const node of root.querySelectorAll('a'))node.replaceWith(...node.childNodes)
+        port.postMessage('ready')
+      }catch{
+        root.textContent='Diagramme indisponible. Vérifiez la syntaxe et la taille de la source.'
+        port.postMessage('invalid')
+      }
+      port.close()
+    }
+    port.postMessage('document-ready')
+  }
+  addEventListener('message',show)
+}
+</script>
+</body></html>
