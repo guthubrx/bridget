@@ -1,6 +1,60 @@
 use super::*;
 
+const PARENT_TIMEOUT: &str = "reply_timeout_exceeds_parent";
+
+fn parent_timeout(code: &str) -> Value {
+    // Seuls les trois nombres produits lors du contrôle sont publics.
+    let mut parts = code.split(':').skip(1);
+    let timing = (|| {
+        let requested = parts.next()?.parse::<u64>().ok()?;
+        let observed = parts.next()?.parse::<i64>().ok()?;
+        let deadline = parts.next()?.parse::<i64>().ok()?;
+        let remaining = deadline.saturating_sub(observed).max(0) as u64;
+        (parts.next().is_none()
+            && observed > 0
+            && deadline > 0
+            && (MISSION_REPLY_MIN_SECS..=MISSION_REPLY_MAX_SECS).contains(&requested)
+            && requested > remaining)
+            .then_some((requested, observed, deadline, remaining))
+    })();
+    let mut detail = json!({"field":"reply_timeout","scope":"this_request"});
+    let (message, recovery) = if let Some((requested, observed, deadline, remaining)) = timing {
+        detail["requested_secs"] = json!(requested);
+        detail["observed_at"] = json!(observed);
+        detail["parent_deadline_at"] = json!(deadline);
+        detail["remaining_secs"] = json!(remaining);
+        let action = if remaining < MISSION_REPLY_MIN_SECS {
+            format!(
+                "Le minimum de {MISSION_REPLY_MIN_SECS} s ne tient plus dans le temps disponible. Rendez le résultat au propriétaire avant l’échéance et attendez une nouvelle ronde autorisée."
+            )
+        } else {
+            format!(
+                "Revérifiez le temps restant avant toute nouvelle demande. Prévoyez une marge et au moins {MISSION_REPLY_MIN_SECS} s. Sinon, rendez le résultat au propriétaire avant l’échéance et attendez une nouvelle ronde autorisée."
+            )
+        };
+        (
+            format!(
+                "Vous avez demandé {requested} s. Il restait {remaining} s à la mission parente au moment du contrôle."
+            ),
+            action,
+        )
+    } else {
+        ("La durée demandée dépasse le temps restant de la mission parente.".to_string(),
+         "L’échéance exacte manque. Faites vérifier la durée disponible avant toute nouvelle demande.".to_string())
+    };
+    detail["message"] = json!(format!(
+        "{message} Seule cette demande est concernée. Les autres travaux autorisés peuvent continuer."
+    ));
+    detail["recovery"] = json!(format!(
+        "Vérifiez le reçu sans renvoi. Si une tâche existe, suivez-la. {recovery}"
+    ));
+    json!({"status":"refused","code":PARENT_TIMEOUT,"message":detail["message"],"detail":detail})
+}
+
 pub(super) fn refusal(code: &str) -> Option<Value> {
+    if code.split(':').next() == Some(PARENT_TIMEOUT) {
+        return Some(parent_timeout(code));
+    }
     if code == "task_limit" {
         // Plafonds réglables (console Bridget, onglet Quotas & cache) : citer les valeurs en vigueur.
         let (per_agent, fleet) = crate::instance_settings::mission_caps();

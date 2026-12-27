@@ -40,6 +40,22 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_parent_deadline_needs_confirmed_closure_without_task(self):
+        code = "reply_timeout_exceeds_parent"
+        action = "bridget_auto_delegate"
+        facts = ("deadline_confirmed", "refused_without_task", "proof_complete")
+        result = evaluate(code, action, facts=facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("kind=admission", result["next_action"])
+        for missing in facts:
+            partial = tuple(f for f in facts if f != missing)
+            result = evaluate(code, action, facts=partial, recovered=True)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("échéance", result["guidance"])
+        for override in (dict(blocking=True), dict(unexpected=True)):
+            self.assertEqual(evaluate(code, action, facts=facts, **override)["verdict"], "send")
+        self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
+
     def test_interrupted_parent_keeps_status_private_and_incident_visible(self):
         for code, action in (("task_unavailable", "bridget_task_status"),
                              ("remote_start_failed:permission_source_unavailable", "bridget_auto_delegate")):

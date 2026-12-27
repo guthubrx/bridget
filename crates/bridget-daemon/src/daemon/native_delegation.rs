@@ -7679,6 +7679,12 @@ fn routing_failure_admission(
         Err(_) => ("unknown", None),
     };
     let recovery = match admission {
+        "pending" if result["code"] == "reply_timeout_exceeds_parent" => {
+            "Cette réservation peut encore créer une tâche. Ne modifiez pas sa durée sous la même clé. Si l’abandon est autorisé, seul le propriétaire peut l’annuler avec bridget_cancel, kind=admission et id=request_id. Attendez admission_cancelled sans tâche avant toute nouvelle demande avec une nouvelle clé. Si une tâche existe, suivez-la sans doublon."
+        }
+        "not_recorded" if result["code"] == "reply_timeout_exceeds_parent" => {
+            "Aucun reçu ni tâche trouvé pour cette clé à cette lecture. Vérifiez la fin de tous les appels et l’absence de tâche avant de demander une durée différente avec une nouvelle clé."
+        }
         "not_recorded"
             if result["code"] == "auto_admission_invalid"
                 && result["detail"]["field"] == "agent_type" =>
@@ -16799,13 +16805,15 @@ fn admit_delegate(
                 }
                 // Un délai explicite d'enfant ne dépasse pas le temps restant du parent.
                 // Sans délai explicite, comportement 149 : aucun contrôle.
-                if let (Some(secs), Some(deadline)) = (
-                    reply_timeout,
-                    effective_deadline(st, &parent, unix_timestamp())?,
-                ) && i64::try_from(*secs).map_or(true, |secs| {
-                    secs > deadline.saturating_sub(unix_timestamp())
-                }) {
-                    return Err("reply_timeout_exceeds_parent".into());
+                let observed = unix_timestamp();
+                if let (Some(secs), Some(deadline)) =
+                    (reply_timeout, effective_deadline(st, &parent, observed)?)
+                    && i64::try_from(*secs)
+                        .map_or(true, |secs| secs > deadline.saturating_sub(observed))
+                {
+                    return Err(format!(
+                        "reply_timeout_exceeds_parent:{secs}:{observed}:{deadline}"
+                    ));
                 }
                 st.delegation_store.parent_lineage(&parent)?
             }
