@@ -13993,15 +13993,16 @@ fn native152_horloges_delegation_imbriquee_bornee_par_echeance_effective() {
     control_pause_a_152(st, true, now - 140);
     control_pause_a_152(st, false, now - 20);
     assert_eq!(effective_deadline(st, &task, now).unwrap(), Some(now + 90));
-    assert_eq!(
-        handle_locked(
-            "child-conn",
-            request_delai_150("sous-long152", Some(120)),
-            st
-        )
-        .unwrap_err(),
-        "reply_timeout_exceeds_parent"
-    );
+    let error = handle_locked(
+        "child-conn",
+        request_delai_150("sous-long152", Some(120)),
+        st,
+    )
+    .unwrap_err();
+    let view = failure(&error);
+    assert_eq!(view["code"], "reply_timeout_exceeds_parent");
+    assert_eq!(view["detail"]["parent_deadline_at"], now + 90);
+    assert_eq!(view["detail"]["requested_secs"], 120);
     let admitted = handle_locked(
         "child-conn",
         request_delai_150("sous-court152", Some(60)),
@@ -23492,15 +23493,16 @@ fn native150_delai_enfant_explicite_trop_long() {
     let mut st = shared.lock().unwrap();
     // Il reste au plus 3600 s au parent : 3601 s explicites le dépassent.
     assert!(deadline - unix_timestamp() <= 3600);
-    assert_eq!(
-        handle_locked(
-            "child-conn",
-            request_delai_150("sous-long", Some(3601)),
-            &mut st
-        )
-        .unwrap_err(),
-        "reply_timeout_exceeds_parent"
-    );
+    let error = handle_locked(
+        "child-conn",
+        request_delai_150("sous-long", Some(3601)),
+        &mut st,
+    )
+    .unwrap_err();
+    let view = failure(&error);
+    assert_eq!(view["code"], "reply_timeout_exceeds_parent");
+    assert_eq!(view["detail"]["parent_deadline_at"], deadline);
+    assert_eq!(view["detail"]["requested_secs"], 3601);
     assert_eq!(
         st.delegation_store.tasks().unwrap().len(),
         1,
@@ -26604,6 +26606,89 @@ fn spec189_capacity_legacy_or_invalid_proof_remains_unknown() {
                 .unwrap()
                 .contains("utilisateur")
         );
+    }
+}
+
+#[test]
+fn inc7c540634_delai_parent_respecte_le_recu_et_ne_cree_pas_de_mission() {
+    let (state, config, rx, _reader, mut request, _root) = routing168_fixture(1);
+    request.reply_timeout = Some(1200);
+    let plan = routing168_plan(&state, &request);
+    let now = unix_timestamp();
+    let canonical =
+        serde_json::to_vec(&NativeDelegationRequest::AutoDelegateV2(request.clone())).unwrap();
+    let receipt = routing_auto_receipt(OWNER.into(), &request, canonical, &plan, 1, now).unwrap();
+    let code = format!("reply_timeout_exceeds_parent:1200:{now}:{}", now + 1117);
+    assert!(auto_terminal_refusal_code(&code).is_none());
+    let observe = |conn| routing_failure_admission(conn, &request, None, failure(&code), &state);
+    let absent = observe("conn-1");
+    assert_eq!(absent["code"], "reply_timeout_exceeds_parent");
+    assert_eq!(absent["detail"]["admission"]["state"], "not_recorded");
+    assert_eq!(absent["detail"]["remaining_secs"], 1117);
+    assert_eq!(absent["detail"]["requested_secs"], 1200);
+    assert_eq!(absent["detail"]["observed_at"], now);
+    assert_eq!(absent["detail"]["parent_deadline_at"], now + 1117);
+    assert!(absent["message"].as_str().unwrap().contains("1117"));
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .delegation_store
+            .reserve_auto_admission_receipt(&receipt, now)
+            .unwrap()
+    );
+    let pending = observe("conn-1");
+    let admission = &pending["detail"]["admission"];
+    assert_eq!(admission["state"], "pending");
+    assert!(admission["task_id"].is_null());
+    let action = admission["recovery"].as_str().unwrap();
+    assert!(action.contains("kind=admission") && action.contains("admission_cancelled"));
+    assert!(!action.contains("rejouez"));
+    let unknown = observe("inconnu");
+    assert_eq!(unknown["detail"]["admission"]["state"], "unknown");
+    assert!(
+        !unknown["detail"]["admission"]["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("kind=admission")
+    );
+    assert_eq!(routing168_receipt(&state, &request), receipt);
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .delegation_store
+            .tasks()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(rx.try_recv().is_err());
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
+fn inc7c540634_delai_parent_trop_court_ou_inconnu() {
+    for (deadline, remaining) in [(99, 0), (159, 59), (160, 60)] {
+        let view = failure(&format!("reply_timeout_exceeds_parent:120:100:{deadline}"));
+        assert_eq!(view["detail"]["remaining_secs"], remaining);
+        assert_eq!(
+            view["detail"]["recovery"]
+                .as_str()
+                .unwrap()
+                .contains("minimum"),
+            remaining < 60
+        );
+    }
+    for code in [
+        "reply_timeout_exceeds_parent",
+        "reply_timeout_exceeds_parent:120:100:250",
+        "reply_timeout_exceeds_parent:120:100:110:interdit",
+    ] {
+        let view = failure(code);
+        assert_eq!(view["code"], "reply_timeout_exceeds_parent");
+        assert!(view["detail"]["remaining_secs"].is_null());
+        assert!(!view.to_string().contains("interdit"));
     }
 }
 
