@@ -1,3 +1,4 @@
+import { missingPresence } from './presence.mjs'
 // Deux registres locaux. Le portail associe une preuve privée à un appareil
 // vivant et à sa destination. Seul le Bureau local de destination peut
 // l'accepter. La page ne reçoit ni la preuve ni le cookie d'un autre appareil.
@@ -7,7 +8,7 @@ import { stationId } from './peers.mjs'
 
 const refused='Contrôle désactivé pour ce navigateur. Sur le Mac, ouvrez Paramètres puis Appareils et activez le contrôle pour ce navigateur.'
 const invalid='Association introuvable. Actualisez la liste des appareils sur le Mac.'
-export function browserControls(store,config,manage){
+export function browserControls(store,config,manage,presence){
   const pending=new Map()
   const hosted=config.tools===true&&config.portal?.requireSSO===true
   store.db.exec(`CREATE TABLE IF NOT EXISTS browser_proofs(
@@ -35,6 +36,10 @@ export function browserControls(store,config,manage){
         try{
           const value=await manage(station,{action:'browserProof',device:id})
           requireThat(uuid(value)&&pending.get(route)===attempt,invalid)
+          requireThat(await presence?.('browser')===true,missingPresence)
+          requireThat(pending.get(route)===attempt,invalid)
+          const current=await manage(station,{action:'browserProof',device:id})
+          requireThat(current===value&&pending.get(route)===attempt,invalid)
           store.run('INSERT OR REPLACE INTO browser_grants VALUES(?,?,?)',station,id,value)
         }finally{if(pending.get(route)===attempt)pending.delete(route)}
       }else{

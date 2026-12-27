@@ -19,7 +19,7 @@ async function freePort(){
 export async function stations(t,ids=['atelier','maison'],paths={}){
   const nodes=ids.map(id=>{
     const dir=paths[id]||realpathSync(mkdtempSync(join(tmpdir(),'bureau-')))
-    const node={id,dir,config:{id,label:'Poste '+id,bind:address,peers:[]},
+    const node={id,dir,presence:async()=>true,config:{id,label:'Poste '+id,bind:address,peers:[]},
       call:(name,params={},station)=>sendLocal(dir,{name,params,station}),
       async open(){
         node.station=await startStation(node)

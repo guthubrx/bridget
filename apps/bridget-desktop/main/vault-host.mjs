@@ -41,7 +41,7 @@ export async function receiveOnly(home){
   }catch(e){target.close();throw e}
 }
 
-export async function vaultHost({dir,config,manage,notify}){
+export async function vaultHost({dir,config,manage,presence,notify}){
   const home=dir+'.coffre'
   if(!lstatSync(home,{throwIfNoEntry:false}))return null
   const policy=settings(home)
@@ -72,7 +72,7 @@ export async function vaultHost({dir,config,manage,notify}){
         if(to===id)return accept(id,q,allowed)
         return peer.receiverOnly?channel.manage(to,q,allowed):manage(to,q,allowed)
       }
-      broker=new Vault({id,home,peers,deliver,notify})
+      broker=new Vault({id,home,peers,deliver,presence,notify})
     }
     const admin=async(from,q)=>{
       if(q.action==='vaultDeliver')return accept(from,q)

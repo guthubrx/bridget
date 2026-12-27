@@ -1,3 +1,4 @@
+import { systemPresence } from './presence.mjs'
 import {macKit} from './voix-mac.mjs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
@@ -57,7 +58,7 @@ function configOf(dir){
   const config=JSON.parse(readFileSync(file,'utf8'))
   return {...config,retirements:verifiedRetirements(dir,config)}
 }
-export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli,env,network,measure,accountRequest=localAccounts,cacheRoot}){
+export async function startStation({dir,presence=systemPresence(),voiceKit,config=configOf(dir),binary,cli,env,network,measure,accountRequest=localAccounts,cacheRoot}){
   const {id,label,portal}=config
   requireThat(stationId(id)&&typeof label==='string','Nom de poste invalide.')
   const effectiveCacheRoot=cacheRoot??config.cacheRoot??(isStandardProfileDir(dir)?defaultSystemCacheRoot():join(dir,'cache'))
@@ -123,7 +124,7 @@ export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli
     navigation=new BrowserHub({id,roots:()=>service.store.all('SELECT root,name FROM projects'),
       banned:[portal?.origin,...(config.peers||[]).map(p=>p.origin)].filter(Boolean).map(s=>new URL(s).hostname)})
     const devices=new Devices(service.store)
-    const controls=browserControls(service.store,config,manage)
+    const controls=browserControls(service.store,config,manage,presence)
     devices.onRevoke=device=>{
       mesh?.forget(device)
       vault?.forget(device)
@@ -321,7 +322,7 @@ export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli
     if(isStandardProfileDir(dir)||resolve(dir)===join(homedir(),'.local/share/bridget-desktop/profil')){
       driver=await allowPilots({id,navigation,mesh})
     }
-    try{vault=await vaultHost({dir,config,manage,notify:()=>emit({type:'vault-request'})})}
+    try{vault=await vaultHost({dir,config,manage,presence,notify:()=>emit({type:'vault-request'})})}
     catch{vaultIssue=true}
     service.workspace.delivery.send=(to,q)=>{
       requireThat(mesh&&to!==id&&config.peers?.some(p=>p.id===to&&!p.browserOnly&&(p.control||p.receiveTransfers)),

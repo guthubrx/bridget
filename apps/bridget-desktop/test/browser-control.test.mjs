@@ -74,3 +74,32 @@ test('le Mac autorise une seule association du portail, jamais son nom ou son vo
   await assert.rejects(host.call('browserControl',grant))
   assert.deepEqual(keys,['essai-fictif','retrait'])
 })
+
+test('accorder le contrôle exige la présence locale, la révocation prime',async t=>{
+  const [web,host]=await stations(t,['portail','mac'])
+  let count=0,ask=async()=>false
+  host.presence=async purpose=>{count++;assert.equal(purpose,'browser');return ask()}
+  web.config.portal={port:0,origin:'https://bureau.example.test',requireSSO:true}
+  web.config.tools=true
+  await web.open()
+  await host.open()
+  const {code}=await web.call('deviceCode',{})
+  const reply=await fetch('http://127.0.0.1:'+web.station.portal.address().port+'/bureau/pair',{method:'POST',redirect:'manual',
+    headers:{origin:web.config.portal.origin,'x-authenticated-sub':'titulaire'},body:new URLSearchParams({code,name:'Navigateur'})})
+  assert.equal(reply.status,303)
+  const id=web.store.one('SELECT id FROM devices').id
+  const grant={station:web.id,id,enabled:true}
+  await assert.rejects(host.call('browserControl',grant),/validation.*Mac/i)
+  assert.equal(count,1)
+  assert.equal(host.store.one('SELECT count(*) n FROM browser_grants').n,0)
+  let signal,finish
+  const started=new Promise(resolve=>{signal=resolve})
+  ask=()=>new Promise(resolve=>{finish=resolve;signal()})
+  const pending=host.call('browserControl',grant)
+  await started
+  await host.call('browserControl',{...grant,enabled:false})
+  finish(true)
+  await assert.rejects(pending)
+  assert.equal(count,2)
+  assert.equal(host.store.one('SELECT count(*) n FROM browser_grants').n,0)
+})

@@ -78,10 +78,14 @@ try{
     for(const item of ['client','Vocabulaire.app','voix.cjs'])cpSync(join(kit,item),join(out,item),{recursive:true,verbatimSymlinks:true})
     verify(join(out,'Vocabulaire.app'))
   }
+  const helpers=join(bundle,'Contents','Helpers')
+  mkdirSync(helpers,{recursive:true})
+  const presence=join(helpers,'BridgetPresence')
+  run('/usr/bin/xcrun',['swiftc','-O',join(root,'scripts','presence.swift'),'-o',presence])
   const link=join(resources,'bridget-desktop-link')
   cpSync(rust,link)
   chmodSync(link,0o755)
-  for(const part of [link,...['pty.node','spawn-helper'].map(file=>join(app,pty,'prebuilds/darwin-'+process.arch,file))]){
+  for(const part of [presence,link,...['pty.node','spawn-helper'].map(file=>join(app,pty,'prebuilds/darwin-'+process.arch,file))]){
     run('/usr/bin/codesign',['--force','--sign','-',part])
   }
   run('/usr/bin/codesign',['--force','--deep','--sign','-',bundle])
