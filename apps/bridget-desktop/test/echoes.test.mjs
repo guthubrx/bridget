@@ -72,3 +72,41 @@ test('une consigne ne masque que sa propre confirmation, même avec la clé du t
     assert.ok(!echoes(f).silent.has(report.id))
   }
 })
+
+test('une consigne reportée passe après la réponse précédente dès son tour confirmé',()=>{
+  const f=exchange(),receipt=randomUUID()
+  const ask={id:11,role:'user',time:min(0.4),body:'Comparaison bit à bit ?',meta:{during:'next',receipt}}
+  const report={id:12,role:'integration',time:min(8.15),meta:{turn:'t2'},
+    body:'💬 Instruction de l’utilisateur (id='+receipt+')\n<BRIDGET_MSG_123>\n'+ask.body+'\n</BRIDGET_MSG_123>'}
+  const [first,echo,,answer,relay,,second]=f.messages
+  f.messages=[first,echo,ask,answer]
+  const seen=e=>e.order.filter(m=>!e.hidden.has(m.id)&&!e.silent.has(m.id)).map(m=>m.id)
+  const pending=echoes(f)
+  assert.deepEqual(seen(pending),[1,4,11])
+  assert.ok(pending.waiting.has(11))
+  f.messages.push(report,relay,second)
+  const done=echoes(f)
+  assert.deepEqual(seen(done),[1,4,11,7])
+  assert.ok(!done.waiting.has(11))
+  assert.ok(!done.readAt.has(11))
+  assert.equal(ask.meta.during,'next')
+  assert.equal(f.messages[2],ask)
+  report.body=report.body.replace(receipt,randomUUID())
+  const other=echoes(f)
+  assert.ok(!other.silent.has(12))
+  assert.ok(other.waiting.has(11))
+})
+
+test('deux consignes identiques suivent leurs reçus et la consigne immédiate reste en place',()=>{
+  const question=(id,during='next')=>({id,role:'user',body:'Continue',meta:{during,receipt:randomUUID()}})
+  const back=(id,m)=>({id,role:'integration',meta:{turn:'t'+id},
+    body:'💬 Instruction de l’utilisateur (id='+m.meta.receipt+')\n<message>\nContinue\n</message>'})
+  const answer=id=>({id,role:'assistant',body:'Suite'})
+  const a=question(1),b=question(2),c=question(3,'now')
+  const f={jobs:[],messages:[a,b,c,answer(4),back(5,b),answer(6),back(7,a),answer(8)]}
+  const e=echoes(f)
+  assert.deepEqual(e.order.filter(m=>!e.silent.has(m.id)).map(m=>m.id),[3,4,2,6,1,8])
+  const part=echoes({...f,hasNewer:true,messages:f.messages.slice(0,4)})
+  assert.deepEqual(part.order.map(m=>m.id),[1,2,3,4])
+  assert.equal(part.waiting.size,0)
+})

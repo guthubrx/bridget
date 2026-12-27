@@ -17,15 +17,18 @@ export function sameAnswer(relay,answer){
   return short.length>=40&&(long.endsWith(short)||long.includes(short.slice(0,400)))
 }
 export function echoes(f){
-  const byKey=new Map(),byTurn=new Map(),answers=new Map(),hidden=new Set(),silent=new Set()
+  const deferred=new Map(),byKey=new Map(),byTurn=new Map(),answers=new Map(),hidden=new Set(),silent=new Set()
   const sent=new Map(f.jobs.filter(j=>j.kind==='message').map(j=>[j.key,j]))
   const instructions=new Map(f.messages.filter(m=>m.role==='user'&&m.meta?.during&&m.meta.receipt)
     .map(m=>[m.meta.receipt,m]))
   for(const m of f.messages)if(m.role==='integration'){
-    if(instructions.size&&!m.files?.length){
+    if(instructions.size){
       const envelope=readEnvelope(m.body)
       const own=instructions.get(envelope?.receipt)
-      if(own&&own.body.trim()===envelope.text){silent.add(m.id);continue}
+      // Une consigne reportée a son propre reçu, même si elle partage
+      // la clé de la mission en cours. Seule sa copie exacte est masquée.
+      if(own?.meta.during==='next'&&!deferred.has(own.id))deferred.set(own.id,m)
+      if(own&&!m.files?.length&&own.body.trim()===envelope.text){silent.add(m.id);continue}
     }
     const one=single.exec(m.body)?.[1],many=Number(group.exec(m.body)?.[1])
     const keys=one?[one].filter(k=>sent.has(k)):many?[...sent.keys()].filter(k=>m.body.includes('(id '+k)):[]
@@ -47,21 +50,30 @@ export function echoes(f){
       hidden.add(relay.id)
     }
   }
-  return {byKey,byTurn,answers,hidden,silent,...reading(f.messages,sent,byKey)}
+  return {byKey,byTurn,answers,hidden,silent,...reading(f,sent,byKey,deferred)}
 }
 // Un message envoyé pendant un travail est lu après lui. Le montrer juste avant
 // le travail qu'il a lancé, ou en bas tant que l'agent ne l'a pas lu.
-function reading(messages,sent,byKey){
+function reading({messages,hasNewer,jobs},sent,byKey,deferred){
   const before=new Map(),last=[],moved=new Set(),readAt=new Map()
   for(const m of messages){
-    const j=m.role==='user'&&!m.meta?.during&&sent.get(m.job)
-    if(!j)continue
-    const read=byKey.get(j.key)
+    if(m.role!=='user')continue
+    const next=m.meta?.during==='next'&&m.meta.receipt
+    const j=!m.meta?.during&&sent.get(m.job)
+    if(!j&&!next)continue
+    const read=next?deferred.get(m.id):byKey.get(j.key)
     if(read){
-      if(read.time-m.time>=30000)readAt.set(m.id,read.time)
+      if(!next&&read.time-m.time>=30000)readAt.set(m.id,read.time)
       before.set(read.id,[...(before.get(read.id)||[]),m])
       moved.add(m.id)
-    }else if(pending.has(j.phase)&&String(j.details?.mode||'').startsWith('queued')){
+      continue
+    }
+    // Une page ancienne peut ne pas contenir le reçu. Ne pas déplacer
+    // le message sur la seule foi de son état au moment de l'envoi.
+    const queued=next
+      ? !hasNewer&&(!m.job||jobs.some(job=>job.key===m.job&&job.phase==='working'))
+      : pending.has(j.phase)&&String(j.details?.mode||'').startsWith('queued')
+    if(queued){
       last.push(m)
       moved.add(m.id)
     }
