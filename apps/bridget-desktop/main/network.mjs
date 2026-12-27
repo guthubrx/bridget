@@ -15,7 +15,7 @@ const remote=new Set([
   'intervene','decision','decisionResult','confirm','advisors','rights','types','spawn','agent','group','ungroup','folders','project',
   'editProject','businessProject','assignBusinessProject','settings','attach','preview','readCode','writeCode','appendExcerpt','layouts','codeReceipt','folder','diff','pieceData','link',
   'archiveList','archiveImport','syncControl',
-  'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','silenioForget','silenioRestoreMessage',
+  'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','previewProtected','sendProtected','silenioForget','silenioRestoreMessage',
   'diagnostics','storageMaintenance'
 ])
 export const allowedRemote=name=>remote.has(name)

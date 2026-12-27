@@ -220,7 +220,7 @@ export class SpokenBriefService {
     const modelPref=normalizeBriefModel(prefs.briefModel)
     const silenioProtected=Boolean(message?.thread&&this.isSilenioProtected?.(message.thread))
     const silenioLocalMasked=Boolean(message?.thread&&this.isSilenioLocalMasked?.(message.thread))
-    const silenioBlocked=(silenioProtected&&!modelPref.startsWith('ollama:'))||silenioLocalMasked
+    const silenioBlocked=Boolean(message?.meta?.protectedReply)||(silenioProtected&&!modelPref.startsWith('ollama:'))||silenioLocalMasked
     const level=(projectDisabled||silenioBlocked)?'complet':normalizeBriefLevel(prefs.briefLevel)
     return silenioBlocked?{level,modelPref,projectDisabled,silenioBlocked:true}:{level,modelPref,projectDisabled}
   }

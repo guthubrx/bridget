@@ -162,7 +162,7 @@ test('éviter tout envoi si l’hôte, le projet, la protection ou le brouillon 
   assert.ok(!existsSync(w.delivery.dir))
   target.host=target.projectHost=localHost
   actions.silenio={resolveForThread:()=>({effective:{enabled:true}})}
-  await assert.rejects(actions.send(q),/Silenio.*modèle local/)
+  await assert.rejects(actions.send(q),/Silenio.*originaux/)
   await assert.rejects(w.content(p,[photo],false,{masked:true}),/Silenio/)
   const text=await w.saveBytes(p,'Long.txt',Buffer.alloc(80000,65))
   await assert.rejects(w.content(p,[text],false,{masked:true}),/Silenio/)

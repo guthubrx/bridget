@@ -252,7 +252,7 @@ export function resolveThreadSilenio(threadObj = s.f) {
   return resolveSilenioScope('thread', threadObj.id, threadObj)
 }
 
-export const agentBlocked = 'Silenio bloque cet envoi. Cet agent pourrait lire des fichiers en clair. Choisissez un modèle local Ollama pour ce fil.'
+const directTip = 'Avant tout envoi, vérifiez le texte destiné à Claude. L’agent du fil ne reçoit ni votre demande ni les pièces.'
 
 export function composerSilenioMarkup() {
   if (!s.f) return ''
@@ -266,12 +266,12 @@ export function composerSilenioMarkup() {
     return '<button type="button" class="bt ico silenioPill" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Protection Silenio désactivée" data-tip="' + esc(tip) + '">' +
       icon('Shield', 15) + '</button>'
   }
-  if (target()?.kind !== 'local') {
-    return '<button type="button" class="bt silenioPill isActive isWarn" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio, envoi bloqué" data-tip="' + esc(agentBlocked) + '">' +
-      icon('ShieldAlert', 15) + '<span>Envoi bloqué</span></button>'
+  if (ready && target()?.kind !== 'local') {
+    return '<button type="button" class="bt silenioPill isActive" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio, réponse protégée" data-tip="' + esc(directTip) + '">' +
+      icon('ShieldCheck', 15) + '<span>Réponse protégée</span></button>'
   }
-  if (!eff.maskLocal) {
-    return '<button type="button" class="bt silenioPill isActive" data-act="silenioMenu" data-popup="true" aria-haspopup="true" data-tip="Silenio bloque les agents externes. Le texte reste sur ce poste, sans masquage.">' +
+  if (target()?.kind === 'local' && !eff.maskLocal) {
+    return '<button type="button" class="bt silenioPill isActive" data-act="silenioMenu" data-popup="true" aria-haspopup="true" data-tip="Vous avez choisi le modèle local. Le texte reste sur ce poste, sans masquage.">' +
       icon('Shield', 15) + '<span>Local sans masquage</span></button>'
   }
   if (!ready) {
@@ -453,7 +453,7 @@ export async function renderSilenioSettings(host) {
         '</div>' +
         check('maskLocal', 'Masquer le texte avant envoi à Ollama', Boolean(eff.maskLocal),
           'Le modèle local reçoit le texte en clair si cette option est désactivée.') +
-        note('Dans un fil protégé, seul un modèle Ollama installé sur le poste peut répondre. Bridget bloque les agents dont les outils pourraient lire des fichiers en clair.') +
+        note('Pour une réponse externe, vérifiez le texte traité avant de le transmettre à Claude. L’agent du fil ne peut pas ouvrir les originaux par cet envoi.') +
         '<div class="line end formEnd"><button type="submit" class="bt ' + (keyPrimary ? 'outlined' : 'primary') + '">Enregistrer</button></div>' +
         '</form>'
 
@@ -805,7 +805,7 @@ function openSilenioMenu(_id, el) {
     ' · source : ' + esc(resolved.sources.enabled.name) + '</span>'
   const canPreview = Boolean(s.silenio?.authorized && s.silenio?.engineReady)
   const html = head +
-    (eff.enabled && target()?.kind !== 'local' ? '<span class="menuNote">' + esc(agentBlocked) + '</span>' : '') +
+    (eff.enabled && target()?.kind !== 'local' ? '<span class="menuNote">' + esc(directTip) + '</span>' : '') +
     (canPreview ? item('silenioPreviewDraft', 'Eye', 'Aperçu du masquage', 'Tester le masquage Silenio sur votre brouillon sans rien envoyer.', '') : '') +
     item('silenioScope', 'SlidersHorizontal', 'Régler pour cette conversation…', 'Personnaliser ou hériter la protection pour ce fil.', 'thread:' + s.f.id) +
     (s.f.silenioActiveHandle ? item('silenioForgetThread', 'Trash2', 'Oublier la table de ce fil', 'Effacer la table de correspondance Silenio de cette conversation.', s.f.id) : '') +

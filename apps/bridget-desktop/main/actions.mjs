@@ -1,3 +1,4 @@
+import {models,protectedReply} from './protected-reply.mjs'
 import { resolveStoredThread } from './silenio.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { createHash, randomUUID } from 'node:crypto'
@@ -164,6 +165,7 @@ export class Actions {
     this.archive=archive
     this.tracer=tracer||null
     this.store=store;this.bridge=bridge;this.workspace=workspace;this.local=local;this.silenio=silenio||null;this.emit=emit
+    this.protectedReply=protectedReply;this.previews=new Map()
     this.running=new Map();this.checks=new Map();this.decisions=new Set();this.journals=new Map();this.releasing=new Set()
   }
   update(key,phase,details={}){
@@ -178,14 +180,96 @@ export class Actions {
     }
     return job
   }
-  // L’adresse locale d’un agent ne prouve ni le lieu du modèle, ni son
-  // isolement. Seul le chemin direct vers Ollama vérifie le modèle sans outils.
+  // Un agent avec outils ne reçoit jamais les originaux, même sur ce poste.
   protection(thread){
     return (this.silenio ? this.silenio.resolveForThread(thread) : resolveStoredThread(this.store,thread)).effective
   }
   requireAgentAccess(thread,policy=this.protection(thread)){
     requireThat(policy.enabled===false,
-      'Silenio bloque cet envoi. Cet agent pourrait lire des fichiers en clair. Choisissez un modèle local Ollama pour ce fil.')
+      'Silenio bloque l’accès de cet agent aux originaux. Utilisez la réponse protégée dans le fil.')
+  }
+  protectedState({thread,target,version,key}){
+    const f=this.store.getThread(thread)
+    const policy=this.protection(thread)
+    requireThat(this.silenio&&policy.enabled&&uuid(key)&&!this.store.job(key)&&!f.archived&&
+      f.target===target&&f.version===version,'Le fil, la protection ou le brouillon a changé. Vérifiez le texte avant envoi.')
+    requireThat(!f.handoff&&!this.occupied(thread)&&!this.store.waiting.list(thread).length,
+      'Terminez la transmission ou la réponse en cours avant une réponse protégée.')
+    const project=this.store.must('projects',f.project)
+    requireThat(enabled(this.store,project,'bridget'),'Bridget est désactivé pour ce projet.')
+    const stamp=createHash('sha256').update(JSON.stringify([thread,target,version,key,policy,f.draft,f.project])).digest('hex')
+    return {f,policy,project,stamp}
+  }
+  async previewProtected(q){
+    const {f,policy,project,stamp}=this.protectedState(q)
+    const text=clean(f.draft.text)
+    const files=f.draft.files||[]
+    const refs=this.store.references(f.id,f.draft.refs||[])
+    requireThat(text||files.length,'Écrivez un message ou ajoutez une pièce de texte.')
+    const parts=await this.workspace.content(project,files,false,{masked:true,room:512*1024})
+    requireThat(parts.length===files.length&&parts.every(x=>typeof x.text==='string'&&!x.source&&!x.reference),
+      'Silenio exige une pièce lisible en texte. Aucun fichier original ne sera envoyé.')
+    // Le contexte est explicite. Aucun historique, nom de fichier ou mandat ajouté.
+    const quotes=refs.map(ref=>ref.quote||this.store.must('messages',ref.message).body)
+    const input=[text,...quotes,...parts.map((p,i)=>'Document '+(i+1)+'\n'+p.text)].filter(Boolean).join('\n\n')
+    guardText(input)
+    requireThat(Buffer.byteLength(input)<=512*1024,'Réduisez les extraits à 512 Kio avant de les protéger.')
+    const mask=await this.silenio.maskForThread(f.id,input)
+    requireThat(mask.protected===true&&mask.mode===policy.mode&&mask.profile===policy.profile&&
+      typeof mask.text==='string'&&mask.text.trim()&&
+      (policy.mode==='jetons'?mask.reversible&&mask.conversation:!mask.reversible),
+      'Silenio n’a pas confirmé le masquage. Rien n’a été envoyé.')
+    guardText(mask.text)
+    requireThat(!/@|file:\/{2}|\/(?:Users|Volumes|home|private|tmp|etc|var)\/|~\/|[a-z]:\\|\p{Bidi_Control}/iu.test(mask.text),
+      'Retirez les chemins, mentions ou caractères de direction du texte. Joignez un extrait de texte à protéger.')
+    requireThat(this.protectedState(q).stamp===stamp,'Le brouillon a changé. Recommencez l’aperçu.')
+    const ticket=randomUUID()
+    for(const [id,p] of this.previews)if(p.thread===f.id||p.expires<=Date.now())this.previews.delete(id)
+    requireThat(this.previews.size<16,'Fermez les autres aperçus et réessayez dans quelques minutes.')
+    this.previews.set(ticket,{thread:f.id,stamp,mask,expires:Date.now()+300000})
+    setTimeout(()=>this.previews.delete(ticket),300000).unref()
+    return {ticket,text:mask.text,counts:mask.counts,reversible:mask.reversible,station:this.stationLabel}
+  }
+  async sendProtected(q){
+    const {f,stamp,policy}=this.protectedState(q)
+    const model=models.get(q.model)
+    requireThat(model,'Choisissez un modèle pour la réponse protégée.')
+    const before=this.previews.get(q.ticket)
+    requireThat(before&&before.stamp===stamp&&before.expires>Date.now(),'Aperçu expiré ou modifié. Vérifiez de nouveau le texte à transmettre.')
+    this.previews.delete(q.ticket)
+    const {mask}=before
+    const {key,thread,version,target}=q
+    const check=()=>{
+      const p=this.protection(thread)
+      requireThat(this.silenio.hasKey()&&JSON.stringify(p)===JSON.stringify(policy)&&
+        (!mask.reversible||this.store.getSilenioThread(thread)?.handle===mask.conversation),
+        'La protection a changé. La réponse protégée a été interrompue.')
+    }
+    check()
+    const meta={silenio:{masked:true,mode:mask.mode,profile:mask.profile,counts:mask.counts,
+      reversible:mask.reversible,maskedText:mask.text,direct:true}}
+    const refs=this.store.references(thread,f.draft.refs||[])
+    this.store.begin({key,thread,kind:'local',payload:{target,protectedReply:true,model},text:clean(f.draft.text),
+      version,consume:true,files:f.draft.files,refs,meta})
+    requireThat(this.store.claim(key),'Demande déjà transmise.')
+    const controller=new AbortController()
+    this.local.active.set(key,controller)
+    const run=async()=>{
+      try{
+        this.update(key,'working',{details:{engine:'Claude',model,machine:this.stationLabel}})
+        const raw=await this.protectedReply(mask.text,controller.signal,check,q.model)
+        controller.signal.throwIfAborted()
+        check()
+        const result=mask.reversible?await this.restoreBody(thread,raw):{body:raw,meta:{silenioRestored:false}}
+        controller.signal.throwIfAborted()
+        check()
+        this.update(key,'finished',{...result,meta:{...result.meta,protectedReply:true,protectedModel:model}})
+      }catch{
+        this.update(key,controller.signal.aborted?'cancelled':'failed',{details:{reason:'La réponse protégée a été interrompue. Vérifiez votre abonnement Claude et Silenio. Aucun renvoi automatique.'}})
+      }finally{this.local.active.delete(key);this.running.delete(key)}
+    }
+    this.running.set(key,Promise.resolve().then(run))
+    return {key,thread}
   }
   async queueOffline({key,thread,target,text,businessProject=null}){
     guardText(text)
