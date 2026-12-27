@@ -1,3 +1,4 @@
+import { resolveStoredThread } from './silenio.mjs'
 import { requireThat } from './store.mjs'
 import { writable } from './custody.mjs'
 
@@ -68,6 +69,12 @@ export function fork(store,{thread,message,side=false,quote}) {
     if(!side)store.run(`INSERT INTO agent_labels(agent,label,source,sort_order)
       SELECT ?,label,'manual',sort_order FROM agent_labels WHERE agent=?`,agent.id,owner.id)
     const next=store.newThread(agent.id,from.title)
+    // La question annexe ne reprend pas les étiquettes, mais copie le texte.
+    const {effective}=resolveStoredThread(store,thread)
+    if(effective.enabled){
+      const {enabled,profile,mode,maskLocal,listMode,dictionaries,exceptions}=effective
+      store.setSilenioScope('thread:'+next.id,{enabled,profile,mode,maskLocal,listMode,dictionaries,exceptions})
+    }
     store.run(`INSERT INTO messages(thread,role,body,time,files,summary,meta)
       SELECT ?,role,body,time,files,summary,json_set(json_remove(meta,'$.turn','$.steps','$.status','$.sourceId','$.origin'),'$.copied',1) FROM messages
       WHERE thread=? AND (time,id)<=(?,?) AND role IN ('user','assistant') ORDER BY time,id`,next.id,thread,anchor.time,anchor.id)

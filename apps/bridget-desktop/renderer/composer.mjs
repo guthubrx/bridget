@@ -13,7 +13,7 @@ import { heldList,refChips } from './branches.mjs'
 import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
 import { canTransfer } from './transfer.mjs'
-import { composerSilenioMarkup } from './silenio-ui.mjs'
+import { agentBlocked, composerSilenioMarkup, resolveThreadSilenio } from './silenio-ui.mjs'
 
 import { childrenOf,waitingChildren,dictation,dictationModule,registerDictation } from './composer-tools.mjs'
 
@@ -588,6 +588,7 @@ async function send(){
   if(!editor||s.sending||$('#send').disabled)return
   guardText($('#msg').value)
   const ed=editor,f=s.f
+  if(target()?.kind!=='local'&&resolveThreadSilenio(f)?.effective.enabled)throw Error(agentBlocked)
   s.sending=true
   updateButtons()
   try{

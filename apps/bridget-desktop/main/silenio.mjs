@@ -791,21 +791,7 @@ export class SilenioClient {
   }
 
   resolveForThread(threadId) {
-    const f = this.store.getThread(threadId)
-    const tree = {
-      projects: this.store.all('SELECT * FROM projects'),
-      businessProjects: this.store.all('SELECT * FROM business_projects'),
-      labels: this.store.all('SELECT * FROM labels'),
-      agentLabels: this.store.all('SELECT * FROM agent_labels'),
-      groups: this.store.all('SELECT * FROM groups_local'),
-      agents: this.store.all(`SELECT a.*, COALESCE(t3.project, p.business_project) business_project
-        FROM agents a JOIN projects p ON p.id=a.project
-        LEFT JOIN t3_agent_projects ap ON ap.agent=a.id
-        LEFT JOIN t3_project_groups t3 ON t3.group_id=ap.group_id`),
-      thread: f
-    }
-    const scopes = this.store.silenioScopes()
-    return resolveSilenioConfig(tree, scopes, { scopeType: 'thread', scopeId: threadId })
+    return resolveStoredThread(this.store, threadId)
   }
 
   async previewForThread(threadId, text) {
@@ -918,4 +904,22 @@ export class SilenioClient {
     this.store.deleteSilenioThread(threadId)
     return { forgotten: true }
   }
+}
+
+export function resolveStoredThread(store, threadId) {
+  const f = store.getThread(threadId)
+  const tree = {
+    projects: store.all('SELECT * FROM projects'),
+    businessProjects: store.all('SELECT * FROM business_projects'),
+    labels: store.all('SELECT * FROM labels'),
+    agentLabels: store.all('SELECT * FROM agent_labels'),
+    groups: store.all('SELECT * FROM groups_local'),
+    agents: store.all(`SELECT a.*, COALESCE(t3.project, p.business_project) business_project
+      FROM agents a JOIN projects p ON p.id=a.project
+      LEFT JOIN t3_agent_projects ap ON ap.agent=a.id
+      LEFT JOIN t3_project_groups t3 ON t3.group_id=ap.group_id`),
+    thread: f
+  }
+  const scopes = store.silenioScopes()
+  return resolveSilenioConfig(tree, scopes, { scopeType: 'thread', scopeId: threadId })
 }

@@ -92,16 +92,17 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
   const archive=new Archive({store:s,workspace,binary})
   const silenio=new SilenioClient({dir,store:s,env})
   const initialProbe=silenio.refresh().catch(()=>{})
+  // Si les règles ne sont pas lisibles, ne jamais transmettre de résumé externe.
   const isSilenioProtected=threadId=>{
     try{return Boolean(threadId&&silenio.resolveForThread(threadId).effective.enabled)}
-    catch{return false}
+    catch{return true}
   }
   const isSilenioLocalMasked=threadId=>{
     try{
       if(!threadId)return false
       const eff=silenio.resolveForThread(threadId).effective
       return Boolean(eff.enabled&&eff.maskLocal)
-    }catch{return false}
+    }catch{return true}
   }
   const local=new Local(workspace,{cli,env,sharedVoice:sharedSpeech(voiceKit),audioCacheDir:join(dir,'audio-cache'),isSilenioProtected,isSilenioLocalMasked})
   const links=new Links(s)
@@ -210,6 +211,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
   async function decision({key,kind,id,choice,shown,answers,revision,project:projectId,agent}){
     requireThat(!prompt,'Une confirmation est déjà ouverte.')
     if(kind==='access')return accessDecision(choice)
+    const checkThread=key&&(kind!=='permission'||choice!=='decline')
+    if(checkThread)actions.requireAgentAccess(s.job(key)?.thread)
     const job=key?await actions.inspect(key):null
     const p=project(job?.project||projectId)
     bridge.assert(p)
@@ -236,6 +239,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       requireThat(question?.can_respond===true && question.revision===revision && question.state==='pending','Question absente, modifiée ou déjà traitée.')
       request={kind:'answer',id,revision,answers,command:randomUUID()}
     }
+    if(checkThread)actions.requireAgentAccess(job.thread)
     const saved=kind==='rights'?'rights:'+p.identity:kind==='advisor'?'advisor:'+agent:'decision:'+id
     const previous=s.pref(saved,null)
     // Donner ou retirer un rôle deux fois a le même effet : rien à vérifier avant.
@@ -526,6 +530,9 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
         }
         if(active.request.kind==='advisor')requireThat(bridge.addressOf(s.must('agents',active.request.agent))===active.request.address,
           'Cet agent vient de changer de session. Recommencez.')
+        if(active.key&&(active.request.kind!=='permission'||active.request.choice!=='decline')){
+          actions.requireAgentAccess(s.job(active.key)?.thread)
+        }
         active.answer('Enter')
       }catch(error){active.answer('Escape');throw error}
     },

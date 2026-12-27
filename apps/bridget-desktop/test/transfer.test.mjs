@@ -333,3 +333,11 @@ test('les allers-retours numérotent les messages du profil sans multiplier les 
     dst=previous
   }
 })
+
+test('une passation ne peut pas faire disparaître la protection Silenio',async t=>{
+  const {a,b,f,plan}=await setup(t)
+  a.store.setSilenioScope('thread:'+f.id,{enabled:true})
+  await assert.rejects(a.call('prepareTransfer',plan),/Silenio/)
+  assert.equal(a.store.getThread(f.id).draft.text,'Conserver ma saisie.')
+  assert.equal(b.store.one('SELECT id FROM threads WHERE id=?',f.id),undefined)
+})

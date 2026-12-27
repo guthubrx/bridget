@@ -1,3 +1,4 @@
+import { resolveStoredThread } from './silenio.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { requireThat, uuid } from './store.mjs'
@@ -177,6 +178,15 @@ export class Actions {
     }
     return job
   }
+  // L’adresse locale d’un agent ne prouve ni le lieu du modèle, ni son
+  // isolement. Seul le chemin direct vers Ollama vérifie le modèle sans outils.
+  protection(thread){
+    return (this.silenio ? this.silenio.resolveForThread(thread) : resolveStoredThread(this.store,thread)).effective
+  }
+  requireAgentAccess(thread,policy=this.protection(thread)){
+    requireThat(policy.enabled===false,
+      'Silenio bloque cet envoi. Cet agent pourrait lire des fichiers en clair. Choisissez un modèle local Ollama pour ce fil.')
+  }
   async queueOffline({key,thread,target,text,businessProject=null}){
     guardText(text)
     const {store}=this
@@ -195,7 +205,9 @@ export class Actions {
     const destination=()=>{
       const f=store.getThread(thread)
       requireThat(!f.archived&&target===f.target,'Vérifiez la conversation et son destinataire.')
-      return {...runtime(store,f),desktop:store.desktopThreadProject(f)}
+      const current=runtime(store,f)
+      if(current.agent.kind!=='local')this.requireAgentAccess(thread)
+      return {...current,desktop:store.desktopThreadProject(f)}
     }
     if(recorded())return receipt()
     const {agent,project,desktop}=destination()
@@ -239,6 +251,9 @@ export class Actions {
     const text=clean(q.text)
     const key=q.key
     requireThat(uuid(key)&&q.target===f.target && !store.job(key),'Vérifiez la conversation et son destinataire.')
+    const protection=()=>this.protection(f.id)
+    const initialProtection=protection()
+    if(kind!=='local')this.requireAgentAccess(f.id,initialProtection)
     const files=held?held.files:delegating?[]:f.draft.files
     const refs=held?held.refs:delegating?[]:store.references(f.id,f.draft.refs)
     requireThat(text||files.length,'Écrivez un message ou ajoutez une pièce.')
@@ -258,10 +273,9 @@ export class Actions {
       return {waiting:row.id,thread:f.id}
     }
     const refText=referenceText(store,refs)
-    const protection=()=>this.silenio?.resolveForThread(f.id).effective
-    const initialProtection=protection()
     const silenioBefore=JSON.stringify(initialProtection)
-    const hasMask=Boolean(initialProtection?.enabled&&(kind!=='local'||initialProtection.maskLocal))
+    const hasMask=Boolean(initialProtection.enabled&&initialProtection.maskLocal)
+    requireThat(!hasMask||this.silenio,'Silenio indisponible. Le brouillon reste sur ce poste.')
     const room=64000-Buffer.byteLength(compose(text,agent,f.handoff,[],refText))
     const parts=await this.workspace.content(project,files,kind==='local',{masked:hasMask,room})
     const attachment=parts.find(p=>p.source)
@@ -328,9 +342,7 @@ export class Actions {
             'Le projet de cet agent a changé. Vérifiez le destinataire avant d’envoyer.')
           requireThat(typeof reason==='string'&&reason.trim()&&!/\p{Cc}/u.test(reason)&&Buffer.byteLength(reason.trim())<=512,
             'Indiquez le motif de cet envoi sur une ligne courte.')
-          const maskedReason=this.silenio?await this.silenio.maskForThread(f.id,reason.trim(),{isLocal:false}):{protected:false,text:reason.trim()}
-          requireThat(Buffer.byteLength(maskedReason.text)<=512,'Le motif masqué dépasse la limite autorisée (512 octets).')
-          payload.args.cross_project_reason=maskedReason.text
+          payload.args.cross_project_reason=reason.trim()
         }else requireThat(!q.scope,'Le projet de cet agent a changé. Vérifiez le destinataire avant d’envoyer.')
         if(attachment){
           requireThat(['connected','busy'].includes(recipient.state)&&recipient.host&&recipient.host===recipient.projectHost,
@@ -341,10 +353,8 @@ export class Actions {
             ['connected','busy'].includes(confirmed.state),'Le destinataire de la pièce a changé de poste ou de projet. Votre message est conservé.')
         }
         const rawBody=compose(text,agent,f.handoff,parts,refText)
-        const masked=this.silenio?await this.silenio.maskForThread(f.id,rawBody,{isLocal:false}):{protected:false,text:rawBody}
-        if(masked.protected&&!masked.skippedEmpty)silenioMeta={silenio:{masked:true,mode:masked.mode,profile:masked.profile,counts:masked.counts,reversible:masked.reversible,maskedText:masked.text}}
-        requireThat(Buffer.byteLength(masked.text)<=65536,'Le texte, les consignes et les références dépassent 64 Kio. Raccourcissez le message ou les extraits. Vos pièces restent dans le fil.')
-        payload.args.body=masked.text
+        requireThat(Buffer.byteLength(rawBody)<=65536,'Le texte, les consignes et les références dépassent 64 Kio. Raccourcissez le message ou les extraits. Vos pièces restent dans le fil.')
+        payload.args.body=rawBody
       }else{
         const checks=this.bridge.authorize?.(project,opts)
         // Ces trois lectures sont indépendantes. Un refus de droits passe d'abord.
@@ -386,10 +396,7 @@ export class Actions {
         const context=delegating?clean(q.context):(f.handoff??(continuing?'':this.sameAgentContext(f,65536-Buffer.byteLength(compose(text,agent,'',parts,refText)))))
         // L'agent endormi reprend sa propre conversation : ne pas la lui répéter.
         const waking=next==='resume'
-        const rawTask=compose(text,delegating?{}:agent,waking?'':context,parts,refText)
-        const masked=this.silenio?await this.silenio.maskForThread(f.id,rawTask,{isLocal:false}):{protected:false,text:rawTask}
-        if(masked.protected&&!masked.skippedEmpty)silenioMeta={silenio:{masked:true,mode:masked.mode,profile:masked.profile,counts:masked.counts,reversible:masked.reversible,maskedText:masked.text}}
-        const task=masked.text
+        const task=compose(text,delegating?{}:agent,waking?'':context,parts,refText)
         requireThat(Buffer.byteLength(task)<=65536,'Le texte, les consignes et les références dépassent 64 Kio. Raccourcissez la demande ou le contexte.')
         if(continuing) {
           payload.call='bridget_task_continue'
@@ -427,11 +434,8 @@ export class Actions {
       requireThat(JSON.stringify(current)===JSON.stringify({agent,project,prefs,options}),
         'Les paramètres d’exécution ont changé. Vérifiez les réglages de la conversation. Votre brouillon est conservé.')
     }
-    if(this.silenio){
-      const silenioAfter=JSON.stringify(this.silenio.resolveForThread(fresh.id).effective)
-      requireThat(silenioAfter===silenioBefore,
-        'La protection Silenio a changé pendant la préparation. Vérifiez votre message avant d’envoyer.')
-    }
+    requireThat(JSON.stringify(protection())===silenioBefore,
+      'La protection Silenio a changé pendant la préparation. Vérifiez votre message avant d’envoyer.')
     if(kind==='message')payload.args.issued_at=now()
     store.begin({key,thread:f.id,kind,payload,text,version:q.version,consume:!delegating&&!held,files,refs,held:held?.id,meta:silenioMeta})
     requireThat(store.claim(key),'Demande déjà transmise.')
@@ -478,6 +482,7 @@ export class Actions {
     const {store}=this,j=await this.inspect(key)
     requireThat(j?.kind==='mission'&&j.phase==='paused'&&j.details.quotaWait,'Ce travail n’attend plus de quota. Relisez son état.')
     requireThat(!j.payload.options?.account,'Un compte précis est choisi pour cet agent. Changez-le dans sa fiche ou au-dessus de la saisie.')
+    this.requireAgentAccess(j.thread)
     const row=this.again(j)
     this.update(key,j.phase,{details:{replaced:'account'}})
     try{await this.intervene(key,'cancel')}
@@ -632,6 +637,7 @@ export class Actions {
     store.waiting.editable(row)
     requireThat(!f.archived,'Rouvrez cet échange avant d’envoyer.')
     requireThat(store.waiting.list(f.id).every(w=>w.state==='held'),'Un autre message est en cours de remise ou à vérifier. Traitez-le d’abord.')
+    if(store.must('agents',f.target).kind!=='local')this.requireAgentAccess(f.id)
     const live=row.wait_turn?followedTurn(this.archive,f,row.wait_turn):null
     if(row.wait_turn)requireThat(live?.previous&&(!live.run||live.run===row.wait_turn),
       'Le travail a changé ou son état est inconnu. Relisez le fil. Le message reste en attente.')
@@ -656,7 +662,8 @@ export class Actions {
       'Le classement du fil a changé. Vérifiez le message en attente.')
     requireThat(enabled(store,p,'bridget'),'Activez Bridget pour transmettre cette consigne.')
     guardText(row.text)
-    const protection=()=>JSON.stringify(this.silenio?.resolveForThread?.(f.id).effective)
+    this.requireAgentAccess(f.id)
+    const protection=()=>JSON.stringify(this.protection(f.id))
     const protectedBefore=protection()
     const refs=referenceText(store,row.refs)
     let parts=[]
@@ -668,14 +675,12 @@ export class Actions {
         followedTurn(this.archive,store.getThread(f.id))?.id===live.id&&
         JSON.stringify(store.waiting.one(row.id))===JSON.stringify(row)
       parts=await this.workspace.content(store.must('projects',f.project),row.files,false,{
-        masked:!!this.silenio?.resolveForThread(f.id).effective?.enabled,
+        masked:this.protection(f.id).enabled,
         room:64000-Buffer.byteLength(compose(row.text,{},'',[],refs))})
       requireThat(permitted(),'La réponse ou le message a changé. Vérifiez la pièce en attente.')
       await this.workspace.deliverParts(parts,localHost,permitted)
     }
     const rawSteer=compose(row.text,{},'',parts,refs)
-    const maskedSteer=this.silenio?await this.silenio.maskForThread(f.id,rawSteer,{isLocal:false}):{protected:false,text:rawSteer}
-    const steerMeta=maskedSteer.protected&&!maskedSteer.skippedEmpty?{silenio:{masked:true,mode:maskedSteer.mode,profile:maskedSteer.profile,counts:maskedSteer.counts,reversible:maskedSteer.reversible,maskedText:maskedSteer.text}}:{}
     if(live)await verifyFollowed(this,f,live.id)
     const next=store.getThread(f.id)
     const current=active&&store.job(active.key)
@@ -686,11 +691,11 @@ export class Actions {
         current?.phase==='working'&&current.task===active.task&&current.child===active.child&&
         current.details.round===active.details.round&&!store.pref('action:'+active.key+':cancel',null)),
       'Le travail, le message ou sa destination a changé. Vérifiez la conversation avant de poursuivre.')
-    const args={to:live?.address||active.child,id:row.id,issued_at:now(),body:maskedSteer.text,intent:'steer',reply:false}
+    const args={to:live?.address||active.child,id:row.id,issued_at:now(),body:rawSteer,intent:'steer',reply:false}
     requireThat(Buffer.byteLength(args.body)<=65536,'Ce message est trop long pour être transmis maintenant.')
     store.waiting.mark(row.id,'sending')
     let value
-    try{value=await this.bridge.call(p,'bridget_send',args)}
+    try{value=await this.bridge.call(p,'bridget_send',args,()=>this.requireAgentAccess(f.id))}
     catch(error){
       const sure=error.notWritten===true
       store.waiting.mark(row.id,sure?'held':'unknown',sure?'':'La remise est incertaine. Vérifiez la conversation avant de renvoyer.')
@@ -708,7 +713,7 @@ export class Actions {
     const later=value.delivery_mode==='queued_next_turn'
     store.transaction(()=>{
       store.run('DELETE FROM waiting WHERE id=?',row.id)
-      store.message(f.id,'user',row.text,{job:active?.key||null,files:row.files,meta:{target:row.target,during:later?'next':'now',receipt:row.id,...(row.refs.length?{refs:row.refs}:{}),...steerMeta}})
+      store.message(f.id,'user',row.text,{job:active?.key||null,files:row.files,meta:{target:row.target,during:later?'next':'now',receipt:row.id,...(row.refs.length?{refs:row.refs}:{})}})
     })
     return {sent:true,later}
   }
@@ -726,7 +731,7 @@ export class Actions {
     if(!this.silenio||typeof body!=='string'||!body.trim())return {body,meta:{}}
     const res=await this.silenio.restoreForThread(threadId,body)
     if(res.restored){
-      return {body:res.text,meta:{silenioRestored:true,...(res.changed?{silenioMasked:body}:{})}}
+      return {body:res.text,meta:{silenioRestored:res.changed,...(res.changed?{silenioMasked:body}:{})}}
     }
     if(res.error){
       return {body,meta:{silenioRestoreError:res.error}}
@@ -736,7 +741,7 @@ export class Actions {
   async restoreMessage(messageId){
     if(!this.silenio||!messageId)return null
     const m=this.store.one('SELECT * FROM messages WHERE id=?',messageId)
-    if(!m||m.role!=='assistant'||m.meta?.silenioRestored)return m
+    if(!m||m.role!=='assistant'||m.meta?.silenioRestored!=null)return m
     if(!this.store.getSilenioThread(m.thread))return m
     const res=await this.silenio.restoreForThread(m.thread,m.body)
     if(res.restored){
@@ -774,7 +779,9 @@ export class Actions {
         const restored=await this.restoreBody(job.thread,rawBody)
         return this.complete(key,{phase:'finished',body:restored.body,meta:restored.meta})
       }
-      const res=await this.bridge.call(p,payload.call,payload.args)
+      try{this.requireAgentAccess(job.thread)}
+      catch(error){return this.update(key,'refused',{details:{reason:error.message,notWritten:true}})}
+      const res=await this.bridge.call(p,payload.call,payload.args,()=>this.requireAgentAccess(job.thread))
       if(kind==='message'){
         const {phase,...changes}=receipt(res)
         return this.update(key,phase,changes)
@@ -954,6 +961,8 @@ export class Actions {
     const j=this.store.job(key)
     requireThat(j&&!closed.has(j.phase),'La demande est déjà close.')
     const p=this.store.must('projects',j.project)
+    const transmits=operation!=='cancel'&&!(operation==='respond'&&args.decision==='decline')
+    if(transmits)this.requireAgentAccess(j.thread)
     if(operation==='switch')return this.switchAccount(key)
     if(j.kind==='local' && operation==='cancel'){this.local.cancel(key);return}
     requireThat(uuid(j.task),'Attendez le reçu de mission avant d’intervenir.')
@@ -966,21 +975,16 @@ export class Actions {
       const live=await this.inspect(key)
       requireThat(!closed.has(live.phase)&&live.task===j.task&&live.child===j.child&&live.details.round===j.details.round,
         'La mission a changé ou elle est terminée. Relisez le reçu avant d’intervenir.')
+      if(transmits)this.requireAgentAccess(j.thread)
       if(operation==='respond'){
-        let answer=args.answer
-        if(args.decision==='accept'&&typeof answer==='string'&&answer.trim()&&this.silenio){
-          const maskedAns=await this.silenio.maskForThread(j.thread,answer,{isLocal:false})
-          answer=maskedAns.text
-        }
         action='bridget_task_respond'
-        payload=respondArgs(live,args.id,args.decision,answer)
+        payload=respondArgs(live,args.id,args.decision,args.answer)
       }else if(operation==='cancel'){
         action='bridget_task_cancel';payload={task_id:j.task}
       }else if(operation==='guide'){
         requireThat(uuid(j.child)&&clean(args.text)&&args.text.length<=8000,'Précisez le message à adresser au sous-agent.')
-        const maskedGuide=this.silenio?await this.silenio.maskForThread(j.thread,args.text,{isLocal:false}):{protected:false,text:args.text}
         action='bridget_send'
-        payload={to:j.child,id:randomUUID(),issued_at:now(),body:maskedGuide.text,intent:'steer',reply:false}
+        payload={to:j.child,id:randomUUID(),issued_at:now(),body:args.text,intent:'steer',reply:false}
       }else throw Error('Intervention inconnue.')
       const legacy=operation==='respond'?this.store.pref('action:'+base,null):null
       const prior=this.store.pref('action:'+lock,null)??(legacy?.payload?.request_id===args.id?legacy:null)
@@ -991,7 +995,7 @@ export class Actions {
       // écriture, aucun nouveau clic ne doit créer une seconde intervention.
       this.store.setPref('action:'+lock,{action,payload,stage:'emitted'})
       let value
-      try{value=await this.bridge.call(p,action,payload)}
+      try{value=await this.bridge.call(p,action,payload,transmits?()=>this.requireAgentAccess(j.thread):undefined)}
       catch(error){
         const note=error.notWritten
           ?{problem:true,text:'Interruption avant transmission. Vérifiez la liaison puis réessayez cette action.'}

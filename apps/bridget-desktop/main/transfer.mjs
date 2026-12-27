@@ -1,3 +1,4 @@
+import { resolveStoredThread } from './silenio.mjs'
 // Une passation ne lance pas de travail. Toute reprise utilise le même identifiant.
 // Le destinataire ne peut jamais décider seul que la source s'est retirée.
 import { createHash } from 'node:crypto'
@@ -103,6 +104,11 @@ export class Transfer {
   }
   movable(a){
     const s=this.s
+    // Le format de passation ne transporte pas la politique de confidentialité.
+    for(const {id} of s.all('SELECT id FROM threads WHERE agent=?',a.id)){
+      requireThat(!resolveStoredThread(s,id).effective.enabled,
+        'Silenio bloque la passation. Le poste d’arrivée ne peut pas garantir la même protection. Gardez cet agent sur ce poste.')
+    }
     requireThat(!s.one(`SELECT 1 FROM threads WHERE (agent=? OR target=?) AND target<>agent LIMIT 1`,a.id,a.id),
       'Un fil utilise un autre destinataire. Revenez au destinataire d’origine avant la passation.')
     requireThat(!s.one(`SELECT 1 FROM jobs j JOIN threads t ON t.id=j.thread WHERE t.agent=?
