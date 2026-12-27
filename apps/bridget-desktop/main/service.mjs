@@ -4,7 +4,7 @@ import { readMarks,updateMark,markPicture } from './marks.mjs'
 import { createHash,randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
-import {removeThread} from './thread-removal.mjs'
+import {removeInWorker} from './thread-removal.mjs'
 import { Store, line, requireThat, uuid } from './store.mjs'
 import { Bridge, enabled } from './bridge.mjs'
 import { Archive } from './archive.mjs'
@@ -345,7 +345,14 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     held:q=>actions.held(q),
     queueOffline:q=>actions.queueOffline(q),
     list:query=>s.list(query),
-    thread:({id,before,around})=>thread(id,before,around),
+    thread:({id,before,around,restoring,forRemoval})=>{
+      if(restoring&&!s.one('SELECT 1 FROM threads WHERE id=?',id))return {id,missing:true}
+      if(forRemoval){
+        const {agent,title,project,version,updated}=s.getThread(id)
+        return {id,agent,title,project,version,updated}
+      }
+      return thread(id,before,around)
+    },
     findMessages:q=>s.history.find(q),
     steps:q=>s.history.steps(q),
     story:({id,turn,before})=>s.history.story({id,turn,before}),
@@ -362,7 +369,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     removeThread:q=>{
       requireThat(!archive.busy||!s.one('SELECT 1 FROM origins WHERE thread=?',q.id),
         'Copie du fil en cours. Attendez la fin de la copie.')
-      return removeThread(s,workspace,q)
+      return removeInWorker(s,workspace,q)
     },
     editThread:async({id,patch})=>{
       if(patch?.renameCard){
@@ -505,7 +512,14 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       const origin=f?.project===id?s.desktopThreadProject(f):null
       return origin?rows.map(row=>row.address===origin.address?{...row,external:false}:row):rows
     },
-    subagents:({id})=>bridge.subagents(project(id)),
+    subagents:q=>{
+      if(!q.job)return bridge.subagents(project(q.id),q)
+      const j=s.job(q.job)
+      requireThat(j?.kind==='delegate'&&j.project===q.id&&s.getThread(j.thread).agent===q.parent,
+        'Cette mission ne correspond plus au fil.')
+      const answer=j.result&&s.one('SELECT body FROM messages WHERE id=? AND thread=? AND job=?',j.result,j.thread,j.key)
+      return {phase:j.phase,question:j.payload.question,events:j.events,answer:answer?.body}
+    },
     rights:({id})=>bridge.rights(project(id)),
     advisors:async()=>{
       const p=s.tree().projects.find(row=>enabled(s,row,'bridget')&&uuid(row.identity))

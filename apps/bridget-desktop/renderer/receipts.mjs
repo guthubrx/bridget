@@ -1,5 +1,6 @@
 import { $,all,state as s,api,agent,project,esc,icon,button,go,register,toast,formDialog,dialog,closeDialog,actForm,enabled,
   note,row,waiting,errorHtml,empty,fail,stamp,statusNames,done,submit,fold,duration } from './ui.mjs'
+import {openMission,drawMission} from './mission-thread.mjs'
 import { heading } from './integrations.mjs'
 import { effortName,engineName,modelLabel } from './picker.mjs'
 import { workLink } from './mission.mjs'
@@ -400,7 +401,7 @@ async function childThread(key){
   return entry?attachChild(p,entry,owner.groupId):null
 }
 let opening=0
-async function openChildThread(key){
+async function openDirect(key){
   const ticket=++opening,view=viewEpoch
   const id=await childThread(key)
   if(ticket!==opening||view!==viewEpoch)return
@@ -419,8 +420,9 @@ export function startReceipts(){
     launchAccess,advisor:id=>chooseRole(id),advisorAll:id=>chooseRole(id),advisorEnd:id=>chooseRole(id+':revoke'),
     readProjectQuestions:({container,project})=>questions(container,{project}),
     'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
-    childThread,openChildThread,
-    openChild:id=>openChildThread('child:'+id),
+    childThread,openChildThread:openMission,drawMission:ctx=>drawMission(ctx,verdicts),openDirect,
+    moreMission:()=>go('paintOverview',{top:$('#overview').scrollTop,more:true}),
+    openChild:id=>openDirect('child:'+id),
     async finishConfirmation(){closeDialog();await go('reload');if(s.panel?.type==='directory')await go('renderPanel')},
     async copyReceipt(key){
       const j=await api.receipt({key})

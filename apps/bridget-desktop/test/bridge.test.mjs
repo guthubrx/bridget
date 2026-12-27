@@ -1143,3 +1143,51 @@ test('ouvrir un sous-agent retrouve son fil direct sans réveil, doublon ni pass
   assert.equal(store.one('SELECT count(*) n FROM threads').n,3)
   assert.equal(wakes,0)
 })
+
+test('le journal du sous-agent reste lié au projet, au pilote et au premier envoi de sa mission',async()=>{
+  const parent=randomUUID(),mission=randomUUID(),owner=randomUUID(),child=randomUUID()
+  const task={owner,task_id:mission,child,state:'working'}
+  const entries=[
+    {seq:1,event:'turn_start',message_id:'initial',payload:{body:'Carte\n\nMission Bridget :\nTravail\n\nExécute la mission ci-dessus',from:owner}},
+    {seq:2,event:'update',message_id:'initial',payload:{kind:'text',text:'Lecture'}},
+    {seq:3,event:'update',message_id:'autre',payload:{kind:'text',text:'Hors mission'}}
+  ]
+  const tasks=[task],calls=[]
+  const b=new Bridge({store:{all:q=>q.includes('FROM agents')?[{id:parent,address:owner}]:[]}})
+  b.assert=()=>{}
+  b.directory=async()=>[{address:owner},{address:child}]
+  b.read=async(p,args)=>{
+    if(args[0]==='task')return {items:tasks}
+    calls.push(args)
+    return args[2]==='--tail'?{agent:child,entries:[{...entries[1],seq:10}],complete:true}:
+      {agent:child,entries,next_seq:4,notices:['excerpt_limit: suite']}
+  }
+  const r=await b.subagents({},{parent,mission,address:owner})
+  assert.equal(r.question,'Travail')
+  assert.deepEqual(r.events.map(e=>e.text),['Lecture'])
+  assert.deepEqual(r.recent.events.map(e=>e.text),['Lecture'])
+  assert.equal(r.next,4)
+  assert.ok(calls.every(a=>a[1]===child))
+  await assert.rejects(b.subagents({},{parent:randomUUID(),mission}),/rattacher/)
+  tasks.push({...task,task_id:randomUUID()})
+  await assert.rejects(b.subagents({},{parent,mission}),/rattacher/)
+  assert.equal(calls.length,2)
+  tasks.pop()
+  entries[0].payload.from=randomUUID()
+  await assert.rejects(b.subagents({},{parent,mission}),/pilote/)
+})
+
+test('une mission terminée reste identifiable après la fermeture du journal en direct',async()=>{
+  const parent=randomUUID(),mission=randomUUID(),owner=randomUUID(),child=randomUUID()
+  const b=new Bridge({store:{all:q=>q.includes('FROM agents')?[{id:parent,address:owner}]:[]}})
+  b.assert=()=>{}
+  b.directory=async()=>[{address:owner}]
+  let reason='AgentStopped'
+  b.read=async(p,args)=>{
+    if(args[0]==='task')return {items:[{owner,task_id:mission,child,state:'result_available',age_secs:20}]}
+    throw Error('Lecture impossible',{cause:Error('bridget journal : journal_unavailable: journal indisponible ('+reason+')')})
+  }
+  assert.deepEqual(await b.subagents({},{parent,mission}),{phase:'finished',closed:true,events:[]})
+  reason='AccessDenied'
+  await assert.rejects(b.subagents({},{parent,mission}),/Lecture impossible/)
+})

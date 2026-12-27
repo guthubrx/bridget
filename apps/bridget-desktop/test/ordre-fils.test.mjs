@@ -65,8 +65,8 @@ test('supprimer un fil conserve les originaux, la copie partagée, le reçu et l
   const m={id:randomUUID(),text:'unique'}
   s.run('INSERT INTO incoming(project,id,thread,payload,time) VALUES(?,?,?,?,?)',p.id,m.id,f.id,JSON.stringify(m),1)
   const saved=s.getThread(f.id)
-  assert.throws(()=>api.removeThread({...saved,version:99}),/changé/)
-  assert.equal(api.removeThread(saved).kept,0)
+  await assert.rejects(api.removeThread({...saved,version:99}),/changé/)
+  assert.equal((await api.removeThread(saved)).kept,0)
   assert.equal(existsSync(original),true)
   assert.equal(existsSync(join(workspace.dir,own.id)),false)
   assert.equal(existsSync(join(workspace.dir,shared.id)),true)
@@ -78,11 +78,28 @@ test('supprimer un fil conserve les originaux, la copie partagée, le reçu et l
   assert.deepEqual(s.all('PRAGMA foreign_key_check'),[])
 })
 
-test('un message en attente ou un travail actif empêche la suppression',t=>{
+test('un message en attente ou un travail actif empêche la suppression',async t=>{
   const {s,api,a,f}=sample(t)
   s.waiting.add({thread:f.id,target:a.id,text:'plus tard',files:[],refs:[]})
-  assert.throws(()=>api.removeThread(s.getThread(f.id)),/attente/)
+  await assert.rejects(api.removeThread(s.getThread(f.id)),/attente/)
   s.run('DELETE FROM waiting WHERE thread=?',f.id)
   s.begin({key:randomUUID(),thread:f.id,kind:'mission',payload:{target:a.id,options:{}},text:'plan',version:f.version})
-  assert.throws(()=>api.removeThread(s.getThread(f.id)),/travail/)
+  await assert.rejects(api.removeThread(s.getThread(f.id)),/travail/)
+})
+
+test('supprimer en arrière-plan conserve les pièces partagées entre messages et permet de recharger',async t=>{
+  const {s,api,p,f,workspace}=sample(t)
+  const cut=s.message(f.id,'assistant','Point de départ')
+  const shared=await workspace.saveBytes(p,'plan.txt',Buffer.from('conservé'))
+  const fork=s.fork({thread:f.id,message:cut})
+  s.message(fork.id,'user','copie',{files:[shared]})
+  s.message(f.id,'user','original',{files:[shared]})
+  const meta=api.thread({id:fork.id,forRemoval:true})
+  assert.equal(meta.messages,undefined)
+  const pending=api.removeThread(meta)
+  assert.equal(api.thread({id:f.id}).messages.length,2)
+  await pending
+  assert.ok(existsSync(join(workspace.dir,shared.id)))
+  assert.equal(api.thread({id:fork.id,restoring:true}).missing,true)
+  assert.throws(()=>api.thread({id:fork.id}),/introuvable/)
 })

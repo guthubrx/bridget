@@ -1,13 +1,38 @@
+import {Worker,workerData,parentPort} from 'node:worker_threads'
+import {Store} from './store.mjs'
 import {join} from 'node:path'
 import {lstatSync,unlinkSync} from 'node:fs'
 import {writable} from './custody.mjs'
 import {requireThat,uuid} from './validation.mjs'
 
+// Le moteur de recherche et les pièces de longs fils peuvent prendre plusieurs
+// secondes. Ne jamais bloquer la boucle qui sert l’interface et le portail.
+export function removeInWorker(store,workspace,request){
+  const {id,agent,title,version,updated}=request
+  const generation=writable(store,store.getThread(id).agent).generation
+  return new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL(import.meta.url),{execArgv:[],workerData:{
+      kind:'bureau-retirer-fil',file:store.db.location(),dir:workspace.dir,
+      request:{id,agent,title,version,updated},generation}})
+    worker.once('message',result=>result.error?reject(Error(result.error)):resolve(result))
+    worker.once('error',reject)
+    worker.once('exit',()=>reject(Error('Suppression interrompue. Vérifiez la liste des fils.')))
+  })
+}
+
+if(workerData?.kind==='bureau-retirer-fil'){
+  const store=new Store(workerData.file,{removalOnly:true})
+  try{
+    parentPort.postMessage(removeThread(store,{dir:workerData.dir},workerData.request,workerData.generation))
+  }catch(e){parentPort.postMessage({error:e.message})}
+  finally{store.db.close()}
+}
+
 // Les noms et les chemins cités dans les messages ne désignent jamais un fichier à effacer.
-export function removeThread(store,workspace,{id,agent,title,version,updated}){
-  const files=store.transaction(()=>{
+export function removeThread(store,workspace,{id,agent,title,version,updated},generation){
+  const {files,project}=store.transaction(()=>{
     const f=store.getThread(id)
-    writable(store,f.agent)
+    writable(store,f.agent,generation)
     requireThat(f.agent===agent&&f.version===version&&f.updated===updated&&f.title===title,
       'Le fil a changé. Vérifiez son contenu avant de le supprimer.')
     requireThat(!store.one("SELECT 1 FROM jobs WHERE thread=? AND phase NOT IN ('finished','cancelled','failed','refused') LIMIT 1",id)
@@ -30,22 +55,40 @@ export function removeThread(store,workspace,{id,agent,title,version,updated}){
     store.run('DELETE FROM silenio_scopes WHERE scope=?','thread:'+id)
     store.run('DELETE FROM threads WHERE id=?',id)
     store.run('UPDATE agents SET hide_empty=1 WHERE id=?',agent)
-    const unused=[]
-    for(const {file} of copies){
-      if(!uuid(file))continue
-      const result=store.run(`DELETE FROM files WHERE id=? AND project=?
-        AND NOT EXISTS(SELECT 1 FROM step_images WHERE file=files.id)
-        AND NOT EXISTS(SELECT 1 FROM file_sources WHERE file=files.id)
-        AND NOT EXISTS(SELECT 1 FROM messages m WHERE instr(m.files,files.id)>0)
-        AND NOT EXISTS(SELECT 1 FROM threads t WHERE instr(t.draft,files.id)>0)
-        AND NOT EXISTS(SELECT 1 FROM waiting w WHERE instr(w.files,files.id)>0)
-        AND NOT EXISTS(SELECT 1 FROM jobs j WHERE instr(j.payload,files.id)>0)`,file,f.project)
-      if(result.changes)unused.push(file)
-    }
-    return unused
+    return {project:f.project,files:new Set(copies.map(c=>c.file).filter(uuid))}
   })
+  if(!files.size)return {id,kept:0}
+  // Une seule lecture, hors verrou d’écriture. Si un autre client écrit
+  // entre la lecture et le retrait, conserver les copies par précaution.
+  let unused=[]
+  try{
+    const version=store.one('PRAGMA data_version').data_version
+    const available=new Set(files)
+    for(const row of store.statement("SELECT files FROM messages WHERE files<>'[]'").iterate()){
+      for(const file of JSON.parse(row.files)){
+        if(!uuid(file?.id))return {id,kept:files.size}
+        available.delete(file.id)
+      }
+      if(!available.size)break
+    }
+    unused=store.transaction(()=>{
+      if(store.one('PRAGMA data_version').data_version!==version)return null
+      const unused=[]
+      for(const file of available){
+        const result=store.run(`DELETE FROM files WHERE id=? AND project=?
+          AND NOT EXISTS(SELECT 1 FROM step_images WHERE file=files.id)
+          AND NOT EXISTS(SELECT 1 FROM file_sources WHERE file=files.id)
+          AND NOT EXISTS(SELECT 1 FROM threads t WHERE instr(t.draft,files.id)>0)
+          AND NOT EXISTS(SELECT 1 FROM waiting w WHERE instr(w.files,files.id)>0)
+          AND NOT EXISTS(SELECT 1 FROM jobs j WHERE instr(j.payload,files.id)>0)`,file,project)
+        if(result.changes)unused.push(file)
+      }
+      return unused
+    })
+  }catch{unused=null}
+  if(!unused)return {id,kept:files.size}
   let kept=0
-  for(const id of files){
+  for(const id of unused){
     try{
       const path=join(workspace.dir,id)
       if(!lstatSync(workspace.dir).isDirectory()||!lstatSync(path).isFile()){kept++;continue}

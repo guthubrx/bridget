@@ -340,3 +340,11 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 @container overview (max-width:540px){
  .ovForecastMode{float:none;margin:0 0 6px}
 }
+.missionFeed>.line{margin-bottom:20px}
+.missionFeed .answer{margin:12px 0;user-select:text}
+.missionSteps{color:var(--muted);font-size:.8125rem;margin:10px 0}
+.missionSteps summary{cursor:pointer;width:fit-content}
+.missionSteps summary:before{content:'›';display:inline-block;margin-right:6px}
+.missionSteps[open] summary:before{transform:rotate(90deg)}
+.actorRow[hidden]{display:none}
+.missionSteps>div{user-select:text;white-space:pre-wrap;overflow-wrap:anywhere;padding:6px 12px;border-left:2px solid var(--border)}

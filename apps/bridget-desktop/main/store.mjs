@@ -36,15 +36,21 @@ const terminal = new Set(['finished','cancelled','refused','failed'])
 const inFlight = ['prepared','emitted','accepted','working','decision','delivered','unknown','paused']
 
 export class Store {
-  constructor(file) {
+  constructor(file,{removalOnly=false}={}) {
     if (file!==':memory:') {
       mkdirSync(dirname(file),{recursive:true,mode:0o700})
       if(existsSync(file)) requireThat(lstatSync(file).isFile(),'Base locale invalide.')
     }
     const freshDb=file===':memory:'||!existsSync(file)||lstatSync(file).size===0
+    if(removalOnly)requireThat(!freshDb,'Base du Bureau indisponible.')
     this.db=new DatabaseSync(file)
     this.statements=new Map()
     this.db.function('fold',{deterministic:true},s=>s.toLowerCase().normalize('NFC'))
+    if(removalOnly){
+      this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL')
+      installCustody(this)
+      return
+    }
     if (file!==':memory:') chmodSync(file,0o600)
     if (freshDb) this.db.exec('PRAGMA auto_vacuum=INCREMENTAL;')
     this.db.exec(`
@@ -785,6 +791,9 @@ export class Store {
       agents:this.all(`SELECT a.*,COALESCE(t3.project,p.business_project) business_project,
         COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,f.id AS latest,f.snoozed_until AS latestSnoozedUntil,
         json_extract(f.kairn,'$.item') lastItem,
+        (a.kind='contact' AND f.target=a.id AND f.manual=0 AND f.favorite=0 AND f.title='Nouvel échange'
+          AND NOT EXISTS(SELECT 1 FROM threads b WHERE b.agent=a.id AND b.id<>f.id)
+          AND NOT EXISTS(SELECT 1 FROM waiting w WHERE w.thread=f.id)) emptyCandidate,
         (SELECT json_object('role',m.role,'status',json_extract(m.meta,'$.status'),
           'ended',json_extract(m.meta,'$.ended'),'partial',json_extract(m.meta,'$.partial'),
           'inherited',json_extract(m.meta,'$.inherited'),'jobPhase',j.phase,'result',j.result IS NOT NULL,

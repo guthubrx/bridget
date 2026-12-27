@@ -548,7 +548,7 @@ export class Bridge {
     if(options.access==='edit')requireThat(rights.mandate==='edit','Ce mandat autorise la lecture seule. Choisissez Lecture ou vérifiez les autorisations du bureau.')
     return rights
   }
-  async subagents(p){
+  async subagents(p,query={}){
     this.assert(p)
     const contacts=this.store.all("SELECT id,address,name FROM agents WHERE project=? AND kind='contact'",p.id)
     const jobs=this.store.all(`SELECT DISTINCT j.task,j.child,
@@ -561,7 +561,52 @@ export class Bridge {
     const [page,recent,roster]=await Promise.all([this.read(p,['task','list','--state','active','--limit','100','--json']),
       this.read(p,['task','list','--state','all','--limit','100','--json']).catch(()=>({})),this.directory(p)])
     this.assert(p)
-    return childLinks([...list(page.items),...list(recent.items)],contacts,jobs,roster)
+    const tasks=[...list(page.items),...list(recent.items)]
+    const links=childLinks(tasks,contacts,jobs,roster)
+    if(!query.mission)return links
+    // Le navigateur ne choisit jamais une adresse de journal. Refaire le
+    // rattachement au projet à chaque lecture, y compris pour la suite.
+    const link=links.find(l=>l.id===query.mission&&l.agent===query.parent)
+    const task=tasks.find(t=>t.task_id===query.mission)
+    const address=link?.address||contacts.find(c=>c.id===link?.linked)?.address||task?.child
+    requireThat(link&&address&&task?.child===address&&tasks.every(t=>
+      (t.child!==address&&t.task_id!==task.task_id)||(t.task_id===task.task_id&&t.child===address&&t.owner===task.owner)),
+    'Impossible de rattacher ce journal à une seule mission de ce projet.')
+    const read=async seq=>{
+      let page
+      try{
+        page=await this.read(p,['journal',address,...(seq?['--from-seq',String(seq)]:['--tail','50'])])
+      }catch(error){
+        this.assert(p)
+        if(link.ended&&error.cause?.message?.includes('journal indisponible (AgentStopped)'))return null
+        throw error
+      }
+      this.assert(p)
+      requireThat(page.agent===address&&Array.isArray(page.entries),'Journal du sous-agent indisponible.')
+      return page
+    }
+    const closed={phase:link.phase,closed:true,events:[]}
+    const first=await read(1)
+    if(!first)return closed
+    const start=first.entries[0],ref=start?.message_id
+    requireThat(start?.seq===1&&start.event==='turn_start'&&ref&&start.payload?.from===task.owner,
+      'La demande d’origine du pilote ne figure pas dans ce journal.')
+    const raw=cut(start.payload.body,100000)
+    const mark='\n\nMission Bridget :\n'
+    const question=(raw.includes(mark)?raw.slice(raw.indexOf(mark)+mark.length):raw).split('\n\nExécute la mission ci-dessus')[0]
+    const from=query.from??1
+    requireThat(Number.isSafeInteger(from)&&from>=1,'Position de lecture invalide.')
+    const excerpt=from===1?first:await read(from)
+    if(!excerpt)return closed
+    const next=excerpt.next_seq??((excerpt.last_seq??from-1)+1)
+    const notices=list(excerpt.notices)
+    const more=Number.isSafeInteger(next)&&next>from&&notices.some(n=>String(n).startsWith('excerpt_limit:'))
+    const tail=more&&from===1?await read(null):null
+    if(more&&from===1&&!tail)return {...closed,question,events:publicEvents(excerpt.entries,ref)}
+    const firstRecent=tail?.entries[0]?.seq
+    const latest=firstRecent>next?{from:firstRecent,events:publicEvents(tail.entries,ref),partial:!tail.complete}:null
+    return {phase:link.phase,question,events:publicEvents(excerpt.entries,ref),next,more,recent:latest,
+      partial:!more&&(excerpt.complete===false||notices.length>0)}
   }
   async attention(p,task){
     this.assert(p)

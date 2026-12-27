@@ -12,7 +12,7 @@ import { favorite,returnPath } from './routes.mjs'
 import { fit } from './layout.mjs'
 import { navigation,header } from './navigation.mjs'
 
-const titles={usage:'Consommation',activity:'Activité',attention:'À traiter',tools:'Outils'}
+const titles={mission:'Mission',usage:'Consommation',activity:'Activité',attention:'À traiter',tools:'Outils'}
 const loading=new Map()
 const periods=new Map()
 const revisitDelay=90000
@@ -36,6 +36,7 @@ export function leaveOverview(){
   area.hidden=true
   area.replaceChildren()
   s.screen=null
+  s.mission=null
   $('.as-workspace-split').hidden=false
   $('#appShell').classList.remove('inOverview')
   fit()
@@ -123,7 +124,7 @@ function failure(e){
   return '<div class="ovEmpty">'+errorHtml(e)+button('refreshOverview','RefreshCw','Réessayer',
     'Relire la source. Aucune commande ne sera répétée.','outlined')+'</div>'
 }
-async function paint({refresh=false,top=0,focus}={}){
+async function paint({more=false,refresh=false,top=0,focus}={}){
   unmount()
   const screen=s.screen,area=viewport(),ticket=++revision
   if(!screen)return
@@ -149,9 +150,9 @@ async function paint({refresh=false,top=0,focus}={}){
     }
   }
   if(!active())return
-  const draw={usage:'drawUsage',activity:'drawActivity',attention:'drawAttention',tools:'drawTools'}
+  const draw={mission:'drawMission',usage:'drawUsage',activity:'drawActivity',attention:'drawAttention',tools:'drawTools'}
   try{
-    await go(draw[screen],{data,problem,put,active,area,refresh})
+    await go(draw[screen],{data,problem,put,active,area,refresh,more})
   }catch(e){put(failure(e))}
   if(!active())return
   area.removeAttribute('aria-busy')
@@ -159,7 +160,7 @@ async function paint({refresh=false,top=0,focus}={}){
   if(focus)$(focus,area)?.focus({preventScroll:true})
 }
 async function destination(id,{top=0}={}){
-  if(!Object.hasOwn(titles,id))return
+  if(!Object.hasOwn(titles,id)||id==='mission'&&!s.mission)return
   if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
   await go('save')
   if(!s.screen)work=locate()
@@ -167,9 +168,10 @@ async function destination(id,{top=0}={}){
   dismiss()
   s.rail.basculerMobile(false)
   s.returnScreen=null
+  if(id!=='mission')s.mission=null
   s.screen=id
-  if(browser&&id!=='tools')rememberPage(s.f?.id,current?.id,null,id)
-  s.screenTitle=id==='tools'?s.toolTitle||titles.tools:titles[id]
+  if(browser&&id!=='tools'&&id!=='mission')rememberPage(s.f?.id,current?.id,null,id)
+  s.screenTitle=id==='mission'?s.mission.name:id==='tools'?s.toolTitle||titles.tools:titles[id]
   s.draftWarnings=null
   if(id!=='activity')s.activity.visible=null
   $('#appShell').classList.add('inOverview')

@@ -165,7 +165,7 @@ function scope(key,el){
 function person(a,short=false,opts={}){
   const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false}=opts
   const unfiled=a.terminal&&!a.project
-  const current=!unfiled&&s.f?.agent===a.id
+  const current=s.screen!=='mission'&&!unfiled&&s.f?.agent===a.id
   const isMulti=selectedIds.size>=2&&selectedIds.has(a.id)
   const links=agentLabelLinks(a.id)
   const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',15)+'</i>':''
@@ -198,9 +198,10 @@ function person(a,short=false,opts={}){
       (open?'<div class="branch">'+tasks.map(j=>{
         const child=j.key?'job:'+j.key:'child:'+a.id+':'+j.id
         const name=j.key?j.question||'Mission':j.name
-        const link=button('openChildThread','',name,'Ouvrir la conversation du sous-agent. '+name,'person',child)
+        const selected=s.screen==='mission'&&s.mission.key===child
+        const link=button('openChildThread','',name,'Lire la mission du sous-agent. '+name,'person',child,selected?'aria-current="true"':'')
         const info=button(j.key?'job':'subagent','Info','','Détails de la mission. Voir la demande et son état.','childTile',j.key||child.slice(6))
-        return '<div class="aRow childRow'+(done(j)?' ended':'')+'" data-child-tile="'+esc(child)+'" draggable="true">'+
+        return '<div class="aRow childRow'+(selected?' on':'')+(done(j)?' ended':'')+'" data-child-tile="'+esc(child)+'" draggable="true">'+
           link.replace('</button>',status(j)+'</button>')+info+(s.f?button('tileChild','PanelsTopLeft','','Ouvrir le sous-agent à côté. Une session existante est rattachée sans envoi.', 'childTile',child):'')+'</div>'
       }).join('')+'</div>':'')+'</div>'
   }
@@ -509,6 +510,24 @@ export function navigation(){
         changed=true
       }
     }
+    if(changed&&!scoped){
+      // Une fiche directe vide créée par une ancienne version ne doit
+      // masquer ni une vraie conversation ni une branche du collaborateur.
+      const nested=new Set()
+      for(const row of nav().querySelectorAll('[data-child-tile^="child:"]')){
+        const [,parent,id]=row.dataset.childTile.split(':')
+        const project=agent(parent)?.project
+        const job=s.children.get(project)?.find(j=>j.agent===parent&&j.id===id)
+        const address=job?.address||agent(job?.linked)?.address
+        if(address)nested.add(project+':'+address)
+      }
+      for(const el of nav().querySelectorAll('.actorRow .person[data-act=agent]')){
+        const a=agent(el.dataset.id)
+        el.closest('.actorRow').hidden=!!(a?.emptyCandidate&&!a.lastActivity&&!a.hasDraft&&!a.favorite&&!a.quick_access&&
+          !a.manual_name_override&&!a.manual_label_override&&!a.pilot&&a.id!==s.f?.agent&&!branchesOf(a).length&&
+          !s.children.get(a.project)?.some(j=>j.agent===a.id)&&!s.jobs.some(j=>j.owner===a.id)&&nested.has(a.project+':'+a.address))
+      }
+    }
     if(!navDirectDraw)refreshCards()
     if(nav().scrollTop!==scroll)nav().scrollTop=scroll
     if(changed&&!scoped&&!s.offline&&!onlyPinned){
@@ -585,7 +604,7 @@ export function header(){
     draw($('#heading'),'<strong class="screenTitle">'+esc(s.screenTitle)+'</strong>')
     draw($('#tools'),button('returnToWork','MessagesSquare',s.f?'Revenir au fil':'Revenir au bureau',
       'Retrouver la conversation, le brouillon et les outils ouverts.','workBack')+
-      (s.screen==='tools'?'':button('refreshOverview','RefreshCw','','Actualiser les mesures sans renvoyer de message.','updateOverview'))+themeButton)
+      (s.screen==='tools'?'':button('refreshOverview','RefreshCw','',s.screen==='mission'?'Actualiser la conversation de la mission.':'Actualiser les mesures sans renvoyer de message.','updateOverview'))+themeButton)
     return
   }
   const f=s.f,a=agent(f?.agent)
@@ -1159,6 +1178,11 @@ async function openAgent(id,force){
   try{
     const a=agent(id||s.f?.target)
     if(!a)return addAgent(s.p?.id||'')
+    // Les anciennes versions ont parfois créé une fiche directe vide.
+    if(!force&&a.emptyCandidate&&!a.lastActivity&&!a.hasDraft&&a.address){
+      const rows=s.children.get(a.project)?.filter(r=>r.address===a.address||r.linked===a.id)
+      if(rows?.length===1)return go('openChildThread','child:'+rows[0].agent+':'+rows[0].id)
+    }
     await go('save')
     $('#find').value=''
     await reveal(project(a.project),a.groupId,a.id)
@@ -1410,10 +1434,19 @@ export function startNavigation(){
     async deleteConversation(id){
       const post=stationNow?.id
       if(id===s.f?.id)await go('save')
-      const {agent,title,project,version,updated}=await api.thread({id})
+      const {agent,title,project,version,updated}=await api.thread({id,forRemoval:true})
       if(!await askDialog('Supprimer ce fil ?', '« '+title+' » sera supprimé de Bridget avec ses messages, son brouillon et ses copies de pièces non partagées. L’agent, les autres fils et les fichiers du projet restent intacts. Cette suppression est définitive.', 'Supprimer le fil'))return
       if(post!==stationNow?.id)throw Error('Le poste a changé. Suppression annulée.')
+      if(id===s.f?.id){
+        await go('home',project)
+        if(browser&&!s.f)window.history.replaceState(null,'',location.pathname+location.search)
+      }
+      if(post!==stationNow?.id||id===s.f?.id)throw Error('La vue a changé. Suppression annulée.')
+      toast('Suppression du fil en cours…')
       const result=await api.removeThread({id,agent,title,version,updated})
+      if(post!==stationNow?.id)return
+      s.index-=s.trail.slice(0,s.index+1).filter(ref=>ref===id).length
+      s.trail=s.trail.filter(ref=>ref!==id)
       if(id===s.f?.id)await go('home',project)
       await go('refresh')
       toast(result.kept?'Fil supprimé. Certaines copies locales n’ont pas pu être retirées.':'Fil supprimé.')
