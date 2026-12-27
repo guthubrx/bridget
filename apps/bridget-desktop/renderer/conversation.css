@@ -201,7 +201,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .selectionBar .bt{height:30px;font-size:.78125rem}
 .heldBox{margin:0 0 6px;padding:0 4px;max-height:min(260px,32vh);overflow:auto}
 .heldRow{display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:2px 0}
-.heldText{flex:1;min-width:0;text-align:start}
+.heldText{width:fit-content;max-width:30rem;min-width:0;text-align:start}
 .heldText p{text-align:start;margin:0;font-size:.84375rem;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-line}
 .heldText .refChips{margin-bottom:4px}
 .heldText:has(p:dir(rtl)) :is(.refChips,.heldNote){justify-content:flex-end}

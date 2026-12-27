@@ -66,19 +66,27 @@ try{
   await recent.click()
   await recent.waitFor({state:'detached'})
   assert.ok((await measure()).gap<=1)
-  for(const text of ['Vérifie aussi les légendes.','١٢. راجع العناوين أيضًا.'])
+  for(const text of [
+    'Vérifie les légendes.',
+    'Conserve les titres des chapitres et vérifie que chaque illustration est citée dans le texte.',
+    '١٢. راجع عناوين الفصول أيضًا.\nثم راجع الصور.'
+  ])
     store.waiting.add({thread:thread.id,target:agent.id,text})
   await page.evaluate(async()=>{await (await import('./ui.mjs')).go('reload')})
   const held=await measure()
-  const alignment=await page.locator('.heldText p').evaluateAll(nodes=>nodes.map(p=>{
+  const alignment=()=>page.locator('.heldText p').evaluateAll(nodes=>nodes.map(p=>{
     const row=p.closest('.heldRow'),box=row.getBoundingClientRect()
     const buttons=row.querySelector('.heldActions').getBoundingClientRect()
-    const range=document.createRange()
+    const block=p.getBoundingClientRect(),range=document.createRange()
     range.selectNodeContents(p)
-    const rect=range.getBoundingClientRect()
-    return {dir:getComputedStyle(p).direction,left:rect.left-box.left,right:buttons.left-rect.right,icons:box.right-buttons.right}
+    const lines=[...range.getClientRects()].filter(r=>r.width>0)
+    const last=lines.at(-1)
+    return {dir:getComputedStyle(p).direction,width:block.width,gap:buttons.left-block.right,
+      icons:box.right-buttons.right,overflow:row.scrollWidth-row.clientWidth,
+      lines:lines.length,left:last.left-block.left,right:block.right-last.right}
   }))
-  console.log({alignment,held},JSON.stringify(results))
+  const desktop=await alignment()
+  console.log(desktop,held,results)
   await page.mouse.move(2,2)
   if(process.env.DESKTOP_EVIDENCE)await evidence(page,process.env.DESKTOP_EVIDENCE,'lecture')
   for(const {gap,start,typed,sent} of results){
@@ -86,10 +94,16 @@ try{
     for(const pos of [typed,sent])assert.ok(Math.abs(gap?pos.top-start.top:pos.gap)<=1)
   }
   assert.ok(held.gap<=1)
-  assert.equal(alignment.length,2)
-  const [fr,ar]=alignment
-  assert.ok(fr.dir==='ltr'&&Math.abs(fr.left)<=1&&ar.dir==='rtl'&&Math.abs(ar.right-6)<=1)
-  assert.ok(alignment.every(item=>Math.abs(item.icons)<=1))
+  const [short,fr,ar]=desktop
+  assert.ok(short.lines===1&&Math.abs(short.left)<=1&&Math.abs(short.right)<=1)
+  assert.ok(fr.dir==='ltr'&&fr.lines>1&&Math.abs(fr.left)<=1&&fr.right>10)
+  assert.ok(ar.dir==='rtl'&&ar.lines>1&&Math.abs(ar.right)<=1&&ar.left>10)
+  await page.setViewportSize({width:390,height:844})
+  if(process.env.DESKTOP_EVIDENCE)await evidence(page,process.env.DESKTOP_EVIDENCE,'etroit')
+  for(const rows of [desktop,await alignment()]){
+    assert.equal(rows.length,3)
+    assert.ok(rows.every(r=>Math.abs(r.icons)<=1&&Math.abs(r.gap-6)<=1&&r.overflow<=1))
+  }
   await page.locator('[data-act=heldEdit]').last().click()
   const edit=page.locator('.heldForm textarea')
   const direction=()=>edit.evaluate(el=>[getComputedStyle(el).direction,getComputedStyle(el).textAlign])
