@@ -436,7 +436,7 @@ export function renderConversation({end=false,earlier=false}={}){
     ])
   }else host.innerHTML=
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
-    '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||'Écrivez votre premier message dans la zone en bas de la fenêtre.')+'</p>'+
+    '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||(a.kind==='contact'?'Vous pouvez écrire directement à cet agent. Seuls vos échanges directs apparaissent ici.':'Écrivez votre premier message dans la zone en bas de la fenêtre.'))+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
   mountResults(host,f,speakMessage)
   markWork()
@@ -1068,7 +1068,7 @@ export function startConversation(){
     },
     receipt:key=>go('panel',{type:'receipts',id:key,label:'Reçu'}),
     async job(key){
-      const j=s.jobs.find(j=>j.key===key)||job(key)
+      const j=s.jobs.find(j=>j.key===key)||s.recent.find(j=>j.key===key)||job(key)
       if(!j)return
       if(j.thread!==s.f?.id)await go('open',j.thread)
       await go('receipt',key)

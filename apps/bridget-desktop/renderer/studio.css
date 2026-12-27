@@ -169,6 +169,9 @@
 [data-drop-zone=right]:before{left:50%}
 [data-drop-zone=top]:before{bottom:50%}
 [data-drop-zone=bottom]:before{top:50%}
+#desktop .childRow .person{display:grid;grid-template-columns:minmax(0,1fr);justify-items:start;gap:1px;height:36px;padding-block:2px;line-height:1.2}
+#desktop .childRow .person>span{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#desktop .childRow .person>.status{margin:0;padding:0;background:none;visibility:visible}
 .childRow .bt.childTile{flex:none;visibility:hidden;width:26px;height:26px;padding:0}
 .childRow:hover .bt.childTile,.childRow:focus-within .bt.childTile{visibility:visible}
 .tilePicker{width:min(570px,95vw)}

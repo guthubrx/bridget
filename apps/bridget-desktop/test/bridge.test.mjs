@@ -178,6 +178,11 @@ test('un renfort appartient au donneur d’ordre vérifié, jamais à son homony
   assert.equal(rows[0].name,'Bureau des mesures')
   assert.equal(rows[0].address,nested)
   assert.ok(!rows[1].address)
+  const saved={id:id(),address:sibling.child,name:'Dessin'}
+  const [offline]=childLinks([sibling],[...contacts,saved],[],present)
+  assert.equal(offline.linked,saved.id)
+  assert.equal(offline.name,saved.name)
+  assert.equal(offline.address,undefined)
   assert.deepEqual(childLinks([sibling],contacts,[],[]),[])
   const over=childLinks([sibling,{...sibling,state:'failed',task_id:id()}],contacts,active,present)
   assert.deepEqual(over.map(r=>[r.phase,r.ended]),[['accepted',false],['failed',true]],'un travail clos reste lisible une journée')
@@ -1110,4 +1115,30 @@ test('une carte du terminal requiert un choix de classement et une identité enc
   assert.equal(store.tree().agents.length,1)
   assert.equal(store.tree().agents[0].latest,null)
   assert.deepEqual(await commands.directory({id:p.id,all:true}),[])
+})
+
+test('ouvrir un sous-agent retrouve son fil direct sans réveil, doublon ni passation',async t=>{
+  const [desk]=await stations(t,['atelier'])
+  await desk.open()
+  const {store}=desk,{bridge,commands}=desk.station.service
+  const p=store.project(desk.dir)
+  const add=()=>store.agent(p.id,{kind:'contact',name:'Dessin',address:randomUUID()})
+  const a=add(),other=add()
+  let wakes=0
+  bridge.setAgentDormant=async()=>{wakes++}
+  const open=(options={})=>commands.newThread({agent:a.id,childAddress:a.address,...options})
+  await assert.rejects(open({childAddress:other.address}),/sous-agent a changé/)
+  assert.equal(await open({existingOnly:true}),null)
+  const [first,again]=await Promise.all([open(),open()])
+  assert.equal(first.id,again.id)
+  assert.equal(first.target,a.id)
+  const message=store.message(first.id,'assistant','Les fenêtres sont alignées.')
+  const handed=store.newThread(a.id)
+  store.run('UPDATE threads SET target=? WHERE id=?',other.id,handed.id)
+  assert.equal((await open()).id,first.id)
+  assert.equal(store.must('messages',message).thread,first.id)
+  store.editThread(first.id,{archived:true})
+  assert.equal(await open({existingOnly:true}),null)
+  assert.equal(store.one('SELECT count(*) n FROM threads').n,2)
+  assert.equal(wakes,0)
 })
