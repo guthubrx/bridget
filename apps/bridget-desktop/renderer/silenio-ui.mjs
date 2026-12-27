@@ -267,17 +267,17 @@ export function composerSilenioMarkup() {
       icon('Shield', 15) + '</button>'
   }
   if (target()?.kind !== 'local') {
-    return '<button type="button" class="bt silenioPill isWarn" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio, envoi bloqué" data-tip="' + esc(agentBlocked) + '">' +
+    return '<button type="button" class="bt silenioPill isActive isWarn" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio, envoi bloqué" data-tip="' + esc(agentBlocked) + '">' +
       icon('ShieldAlert', 15) + '<span>Envoi bloqué</span></button>'
   }
   if (!eff.maskLocal) {
-    return '<button type="button" class="bt silenioPill" data-act="silenioMenu" data-popup="true" aria-haspopup="true" data-tip="Silenio bloque les agents externes. Le texte reste sur ce poste, sans masquage.">' +
-      icon('Monitor', 15) + '<span>Local sans masquage</span></button>'
+    return '<button type="button" class="bt silenioPill isActive" data-act="silenioMenu" data-popup="true" aria-haspopup="true" data-tip="Silenio bloque les agents externes. Le texte reste sur ce poste, sans masquage.">' +
+      icon('Shield', 15) + '<span>Local sans masquage</span></button>'
   }
   if (!ready) {
     const issue = !s.silenio?.configured ? 'Clé requise' : !s.silenio?.authorized ? 'Clé refusée' : 'Moteur arrêté'
     const tip = 'Protection Silenio active, mais ' + issue.toLowerCase() + '. Tout envoi sera bloqué tant que Silenio n’est pas prêt.'
-    return '<button type="button" class="bt silenioPill isWarn" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio : ' + esc(issue) + '" data-tip="' + esc(tip) + '">' +
+    return '<button type="button" class="bt silenioPill isActive isWarn" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio : ' + esc(issue) + '" data-tip="' + esc(tip) + '">' +
       icon('ShieldAlert', 15) + '<span>Silenio · ' + esc(issue) + '</span></button>'
   }
   const prof = PROFILE_LABELS[eff.profile] || eff.profile
