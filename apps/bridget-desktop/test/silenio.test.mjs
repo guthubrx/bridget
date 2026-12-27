@@ -108,13 +108,13 @@ test('héritage en cascade Global -> Projet métier -> Projet -> Dossier -> Sous
   assert.equal(r1.sources.profile.scope, 'label:' + lblParent)
   assert.equal(r1.effective.mode, 'biffure')
   assert.equal(r1.sources.mode.scope, 'label:' + lblChild)
-  assert.deepEqual(r1.effective.lists, ['dict-perso', 'exc-public'])
+  assert.equal(r1.effective.lists, null)
 
-  // Surcharge agent qui désactive pour un agent non sensible
+  // L’ancienne préférence de l’agent ne peut pas annuler le projet métier.
   scopes['agent:' + agentId] = { enabled: false }
   const r2 = resolveSilenioConfig(tree, scopes, { scopeType: 'thread', scopeId: threadId })
-  assert.equal(r2.effective.enabled, false)
-  assert.equal(r2.sources.enabled.scope, 'agent:' + agentId)
+  assert.equal(r2.effective.enabled, true)
+  assert.equal(r2.sources.enabled.scope, 'bp:' + bpId)
 
   // Multi-dossiers sur un agent sans surcharge propre : le dossier le plus protecteur l'emporte
   delete scopes['agent:' + agentId]
@@ -199,7 +199,7 @@ test('masquage sortant fail-closed, restitution locale, expiration handle et gar
     assert.equal(assistantMsg.meta.silenioMasked, 'Noté pour [PERSONNE_1] chez [ORGANISATION_1].')
 
     // 3. Fail-closed : Silenio renvoie liste_absente -> envoi bloqué, zéro appel bridge, brouillon conservé
-    store.setSilenioScope('thread:' + th.id, { listMode: 'custom', dictionaries: ['list-missing'], exceptions: [] })
+    store.setSilenioScope('project:' + proj.id, { enabled: true, listMode: 'custom', dictionaries: ['list-missing'], exceptions: [] })
     const k2 = randomUUID()
     const draft2 = 'Secret de Jean Dupont'
     const curVer = store.getThread(th.id).version
@@ -213,7 +213,7 @@ test('masquage sortant fail-closed, restitution locale, expiration handle et gar
     assert.equal(store.getThread(th.id).draft.text, draft2)
 
     // 4. Expiration du handle (>24h) lors d'un nouvel envoi : recrée un handle propre sans échouer
-    store.setSilenioScope('thread:' + th.id, null)
+    store.setSilenioScope('project:' + proj.id, { enabled: true })
     mock.state.conversations.delete(handle1)
     const k3 = randomUUID()
     await actions.send({ key: k3, thread: th.id, target: contact.id, text: draft2, version: curVer + 1 })
@@ -461,4 +461,87 @@ test('Silenio activé pendant le raccordement refuse la dernière écriture sans
   assert.equal(store.job(q.key).phase,'refused')
   assert.match(store.job(q.key).details.reason,/Silenio/)
   assert.equal(store.one('SELECT body FROM messages WHERE job=?',q.key).body,q.text)
+})
+
+test('un projet protégé impose son masque aux fils anciens et futurs, même pendant une passation',async t=>{
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const p=store.project('/tmp/protection-projet')
+  store.editProject(p.id,{settings:{bridget:true}})
+  const silenio=new SilenioClient({store})
+  const calls=[]
+  const trip=async()=>{calls.push(true);throw Error('lecture ou départ inattendu')}
+  const actions=new Actions({store,silenio,emit:()=>{},workspace:{content:trip,deliverParts:trip},
+    bridge:{call:trip,session:trip,directory:trip,catalogue:trip}})
+  const folder=store.ensureLabelPath(['Classement'])
+  const weak={enabled:false,profile:'lisible',mode:'jetons',maskLocal:false,listMode:'custom',dictionaries:[],exceptions:['public']}
+  const strong={enabled:true,profile:'prudent',mode:'biffure',listMode:'custom',dictionaries:['interne'],exceptions:[]}
+  const owner=store.agent(p.id,{name:'Origine',kind:'auto'})
+  const f=store.newThread(owner.id)
+  store.setSilenioScope('thread:'+f.id,weak)
+  store.setSilenioScope('label:'+folder.id,weak)
+  for(const scope of ['project:'+p.id,'bp:'+p.business_project]){
+    store.setSilenioScope(scope,strong)
+    for(const kind of ['contact','auto','local']){
+      const target=store.agent(p.id,{name:scope+kind,kind,...(kind==='contact'?{address:randomUUID()}:{})})
+      store.setAgentLabels({agents:[target.id],add:[folder.id],manual:true})
+      store.setSilenioScope('agent:'+target.id,weak)
+      for(const row of [store.changeTarget(f.id,target.id),store.newThread(target.id)]){
+        const {effective:r,sources}=silenio.resolveForThread(row.id)
+        assert.equal(r.enabled,true)
+        assert.equal(sources.enabled.scope,scope)
+        assert.equal(r.maskLocal,true)
+        assert.equal(r.profile,'prudent')
+        assert.equal(r.mode,'biffure')
+        assert.deepEqual(r.lists,['interne'])
+        const q={key:randomUUID(),thread:row.id,target:target.id,text:'Exemple',version:row.version}
+        await assert.rejects(actions.send({...q,delegate:true}),/Silenio.*originaux/)
+        if(kind!=='local')await assert.rejects(actions.send(q),/Silenio.*originaux/)
+      }
+    }
+    store.setSilenioScope(scope,null)
+    assert.equal(silenio.resolveForThread(f.id).effective.enabled,false)
+  }
+  assert.deepEqual(calls,[])
+})
+
+test('le classement externe, la cible et les étiquettes ne font pas disparaître les règles du projet ou du groupe',()=>{
+  const tree={projects:[{id:'p',business_project:'metier'}],businessProjects:[{id:'metier'},{id:'autre'}],
+    agents:[{id:'a',project:'p',business_project:'autre',groupId:'g'},{id:'b',project:'p',business_project:'autre'}],
+    groups:[{id:'g',project:'p'}],labels:[{id:'d'}],agentLabels:[{agent:'a',label:'d'}],
+    thread:{id:'f',agent:'a',target:'b',project:'p'}}
+  for(const scope of ['bp:metier','bp:autre','group:g','agent:b','label:d']){
+    const r=resolveSilenioConfig(tree,{[scope]:{enabled:true},'thread:f':{enabled:false}},{scopeType:'thread',scopeId:'f'})
+    assert.equal(r.effective.enabled,true,scope)
+  }
+})
+
+test('aucun fournisseur ne peut transmettre une pièce, un ordre ou un message en attente sous la règle du projet',async t=>{
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const p=store.project('/tmp/projet-uniquement')
+  store.editProject(p.id,{settings:{bridget:true}})
+  const calls=[]
+  const trip=async()=>{calls.push(true);throw Error('appel inattendu')}
+  const actions=new Actions({store,emit:()=>{},workspace:{content:trip,deliverParts:trip},
+    bridge:{call:trip,session:trip,directory:trip,catalogue:trip}})
+  for(const engine of ['claude','codex','gemini','antigravity','cursor','inconnu']){
+    const a=store.agent(p.id,{name:engine,kind:'auto',options:{engine}})
+    const f=store.newThread(a.id)
+    const q={key:randomUUID(),thread:f.id,target:a.id,text:'Exemple',version:1}
+    store.draft(f.id,0,{text:q.text,files:[]})
+    const row=store.waiting.add({id:randomUUID(),thread:f.id,target:a.id,text:q.text,files:[],refs:[]})
+    store.setSilenioScope('agent:'+a.id,{enabled:false})
+    store.setSilenioScope('project:'+p.id,{enabled:true})
+    const blocked=/Silenio.*originaux/
+    await assert.rejects(actions.send(q),blocked)
+    await assert.rejects(actions.send({...q,delegate:true}),blocked)
+    await assert.rejects(actions.queueOffline(q),blocked)
+    await actions.releaseNext(f.id,true)
+    assert.match(store.waiting.one(row.id).note,blocked)
+    assert.equal(store.job(q.key),undefined)
+    assert.equal(store.getThread(f.id).draft.text,q.text)
+    store.setSilenioScope('project:'+p.id,null)
+  }
+  assert.deepEqual(calls,[])
 })

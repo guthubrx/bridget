@@ -1,3 +1,4 @@
+import { resolveSilenioConfig, enforced, canStrengthen } from './silenio-policy.mjs'
 import { $, all, api, state as s, target, esc, icon, button, menuAction as item, register, go, popup, dismiss,
   dialog, closeDialog, select, check, note, errorHtml, waiting, toast, fail, clamp } from './ui.mjs'
 
@@ -18,233 +19,15 @@ const ENTITY_LABELS = {
   iban: 'IBAN',
   autre: 'autre'
 }
-const PROFILE_STRICTNESS = { prudent: 3, equilibre: 2, lisible: 1 }
-const MODE_STRICTNESS = { biffure: 2, jetons: 1 }
-
 export function silenioDetected() {
   return Boolean(s.silenio?.detected)
 }
 
-function buildAncestry(byId, id, kind) {
-  const path = []
-  const seen = new Set()
-  let cur = id
-  while (cur && !seen.has(cur)) {
-    seen.add(cur)
-    const row = byId.get(cur)
-    if (!row) break
-    path.unshift({ scope: kind + ':' + row.id, kind, id: row.id, name: row.name })
-    cur = row.parent || null
-  }
-  return path
-}
-
-function applyLayer(state, sources, layer, config) {
-  if (!config) return
-  const src = { scope: layer.scope, name: layer.name }
-  if (typeof config.enabled === 'boolean') { state.enabled = config.enabled; sources.enabled = src }
-  if (typeof config.profile === 'string') { state.profile = config.profile; sources.profile = src }
-  if (typeof config.mode === 'string') { state.mode = config.mode; sources.mode = src }
-  if (typeof config.maskLocal === 'boolean') { state.maskLocal = config.maskLocal; sources.maskLocal = src }
-  if (config.listMode === 'all') {
-    state.listMode = 'all'
-    sources.listMode = src
-    state.dictionaries = []
-    state.exceptions = []
-    sources.dictionaries = src
-    sources.exceptions = src
-  } else if (config.listMode === 'custom') {
-    state.listMode = 'custom'
-    sources.listMode = src
-  }
-  if (Array.isArray(config.dictionaries)) { state.dictionaries = config.dictionaries.slice(); sources.dictionaries = src }
-  if (Array.isArray(config.exceptions)) { state.exceptions = config.exceptions.slice(); sources.exceptions = src }
-}
-
-function mergeFolders(baseState, baseSources, folderPaths, scopes) {
-  if (!folderPaths.length) return { state: baseState, sources: baseSources, layers: [] }
-  if (folderPaths.length === 1) {
-    const state = { ...baseState, dictionaries: baseState.dictionaries.slice(), exceptions: baseState.exceptions.slice() }
-    const sources = { ...baseSources }
-    for (const layer of folderPaths[0]) applyLayer(state, sources, layer, scopes[layer.scope])
-    return { state, sources, layers: folderPaths[0] }
-  }
-  const branches = folderPaths.map(path => {
-    const st = { ...baseState, dictionaries: baseState.dictionaries.slice(), exceptions: baseState.exceptions.slice() }
-    const src = { ...baseSources }
-    const touched = { enabled: false, profile: false, mode: false, listMode: false, dictionaries: false, exceptions: false, maskLocal: false }
-    for (const layer of path) {
-      const cfg = scopes[layer.scope]
-      if (!cfg) continue
-      if (typeof cfg.enabled === 'boolean') touched.enabled = true
-      if (typeof cfg.profile === 'string') touched.profile = true
-      if (typeof cfg.mode === 'string') touched.mode = true
-      if (typeof cfg.maskLocal === 'boolean') touched.maskLocal = true
-      if (cfg.listMode) touched.listMode = true
-      if (Array.isArray(cfg.dictionaries)) touched.dictionaries = true
-      if (Array.isArray(cfg.exceptions)) touched.exceptions = true
-      applyLayer(st, src, layer, cfg)
-    }
-    return { st, src, touched }
-  })
-  const state = { ...baseState, dictionaries: baseState.dictionaries.slice(), exceptions: baseState.exceptions.slice() }
-  const sources = { ...baseSources }
-  const en = branches.filter(b => b.touched.enabled)
-  if (en.length) {
-    const pick = en.find(b => b.st.enabled === true) || en[0]
-    state.enabled = pick.st.enabled; sources.enabled = pick.src.enabled
-  }
-  const ml = branches.filter(b => b.touched.maskLocal)
-  if (ml.length) {
-    const pick = ml.find(b => b.st.maskLocal === true) || ml[0]
-    state.maskLocal = pick.st.maskLocal; sources.maskLocal = pick.src.maskLocal
-  }
-  const pr = branches.filter(b => b.touched.profile)
-  if (pr.length) {
-    pr.sort((a, b) => (PROFILE_STRICTNESS[b.st.profile] || 0) - (PROFILE_STRICTNESS[a.st.profile] || 0))
-    state.profile = pr[0].st.profile; sources.profile = pr[0].src.profile
-  }
-  const md = branches.filter(b => b.touched.mode)
-  if (md.length) {
-    md.sort((a, b) => (MODE_STRICTNESS[b.st.mode] || 0) - (MODE_STRICTNESS[a.st.mode] || 0))
-    state.mode = md[0].st.mode; sources.mode = md[0].src.mode
-  }
-  const lm = branches.filter(b => b.touched.listMode || b.touched.dictionaries || b.touched.exceptions)
-  if (lm.length) {
-    const anyAll = lm.some(b => b.st.listMode === 'all')
-    const anyCustom = lm.some(b => b.st.listMode === 'custom')
-    if (anyCustom && !anyAll) {
-      state.listMode = 'custom'
-      sources.listMode = lm.find(b => b.st.listMode === 'custom').src.listMode
-      const ds = new Set(), es = new Set()
-      for (const b of lm) {
-        for (const id of b.st.dictionaries) ds.add(id)
-        for (const id of b.st.exceptions) es.add(id)
-      }
-      state.dictionaries = [...ds]; state.exceptions = [...es]
-      sources.dictionaries = lm.find(b => b.touched.dictionaries)?.src.dictionaries || sources.dictionaries
-      sources.exceptions = lm.find(b => b.touched.exceptions)?.src.exceptions || sources.exceptions
-    } else if (anyAll) {
-      state.listMode = 'all'
-      sources.listMode = lm.find(b => b.st.listMode === 'all').src.listMode
-    }
-  }
-  const seen = new Set(), layers = []
-  for (const path of folderPaths) for (const l of path) if (!seen.has(l.scope)) { seen.add(l.scope); layers.push(l) }
-  return { state, sources, layers }
-}
-
 export function resolveSilenioScope(scopeType = 'global', scopeId = null, threadObj = null) {
-  const scopes = s.silenio?.scopes || {}
-  const projectsById = new Map((s.projects || []).map(p => [p.id, p]))
-  const bpsById = new Map((s.businessProjects || []).map(b => [b.id, b]))
-  const labelsById = new Map((s.labels || []).map(l => [l.id, l]))
-  const groupsById = new Map((s.groups || []).map(g => [g.id, g]))
-  const agentsById = new Map((s.agents || []).map(a => [a.id, a]))
-
-  const f = threadObj || (scopeType === 'thread' && s.f?.id === scopeId ? s.f : null)
-  let targetAgent = null, targetProject = null, targetBp = null, folderPaths = []
-  let targetScopeKey = scopeType === 'global' ? 'global' : scopeType + ':' + scopeId
-  let targetLayer = { scope: targetScopeKey, kind: scopeType, id: scopeId, name: 'Global' }
-
-  if (scopeType === 'thread') {
-    targetAgent = f ? agentsById.get(f.agent) : null
-    targetProject = f ? projectsById.get(f.project) : null
-    targetLayer = { scope: targetScopeKey, kind: 'thread', id: scopeId, name: f?.title || 'Conversation' }
-  } else if (scopeType === 'agent') {
-    targetAgent = agentsById.get(scopeId) || null
-    targetProject = targetAgent ? projectsById.get(targetAgent.project) : null
-    targetLayer = { scope: targetScopeKey, kind: 'agent', id: scopeId, name: targetAgent?.name || 'Agent' }
-  } else if (scopeType === 'label') {
-    const lbl = labelsById.get(scopeId)
-    folderPaths = lbl ? [buildAncestry(labelsById, scopeId, 'label')] : []
-    targetLayer = { scope: targetScopeKey, kind: 'label', id: scopeId, name: lbl?.name || 'Dossier' }
-  } else if (scopeType === 'group') {
-    const grp = groupsById.get(scopeId)
-    targetProject = grp ? projectsById.get(grp.project) : null
-    folderPaths = grp ? [buildAncestry(groupsById, scopeId, 'group')] : []
-    targetLayer = { scope: targetScopeKey, kind: 'group', id: scopeId, name: grp?.name || 'Groupe' }
-  } else if (scopeType === 'project') {
-    targetProject = projectsById.get(scopeId) || null
-    targetLayer = { scope: targetScopeKey, kind: 'project', id: scopeId, name: targetProject?.name || 'Projet' }
-  } else if (scopeType === 'bp') {
-    targetBp = bpsById.get(scopeId) || null
-    targetLayer = { scope: targetScopeKey, kind: 'bp', id: scopeId, name: targetBp?.name || 'Projet métier' }
-  }
-
-  if (targetAgent && !targetProject) targetProject = projectsById.get(targetAgent.project) || null
-  if (!targetBp) {
-    const bpId = targetAgent?.business_project || targetProject?.business_project || null
-    if (bpId) targetBp = bpsById.get(bpId) || null
-  }
-  if (targetAgent) {
-    const links = (s.agentLabels || []).filter(r => r.agent === targetAgent.id)
-    if (links.length) folderPaths = links.map(r => buildAncestry(labelsById, r.label, 'label')).filter(p => p.length > 0)
-    else if (targetAgent.groupId) {
-      const gp = buildAncestry(groupsById, targetAgent.groupId, 'group')
-      if (gp.length) folderPaths = [gp]
-    }
-  }
-
-  const baseSrc = { scope: 'default', name: 'Défaut' }
-  let state = { enabled: false, profile: 'equilibre', mode: 'jetons', listMode: 'all', dictionaries: [], exceptions: [], maskLocal: false }
-  let sources = { enabled: baseSrc, profile: baseSrc, mode: baseSrc, listMode: baseSrc, dictionaries: baseSrc, exceptions: baseSrc, maskLocal: baseSrc }
-  const chain = [{ scope: 'global', kind: 'global', id: null, name: 'Global' }]
-  let parentEffective = { ...state }
-  let parentSources = { ...sources }
-  const snap = () => {
-    parentEffective = { ...state, dictionaries: state.dictionaries.slice(), exceptions: state.exceptions.slice() }
-    parentSources = { ...sources }
-  }
-
-  if (scopeType === 'global') {
-    snap()
-    applyLayer(state, sources, chain[0], scopes.global)
-    return { scope: 'global', target: chain[0], own: scopes.global || null, effective: state, sources, parentEffective, parentSources, chain }
-  }
-
-  applyLayer(state, sources, chain[0], scopes.global)
-  if (targetBp) {
-    const layer = { scope: 'bp:' + targetBp.id, kind: 'bp', id: targetBp.id, name: targetBp.name }
-    chain.push(layer)
-    if (scopeType === 'bp') snap()
-    applyLayer(state, sources, layer, scopes[layer.scope])
-    if (scopeType === 'bp') return { scope: targetScopeKey, target: layer, own: scopes[layer.scope] || null, effective: state, sources, parentEffective, parentSources, chain }
-  }
-  if (targetProject) {
-    const layer = { scope: 'project:' + targetProject.id, kind: 'project', id: targetProject.id, name: targetProject.name }
-    chain.push(layer)
-    if (scopeType === 'project') snap()
-    applyLayer(state, sources, layer, scopes[layer.scope])
-    if (scopeType === 'project') return { scope: targetScopeKey, target: layer, own: scopes[layer.scope] || null, effective: state, sources, parentEffective, parentSources, chain }
-  }
-  if (scopeType === 'label' || scopeType === 'group') {
-    const path = folderPaths[0] || []
-    for (let i = 0; i < path.length; i++) {
-      chain.push(path[i])
-      if (i === path.length - 1) snap()
-      applyLayer(state, sources, path[i], scopes[path[i].scope])
-    }
-    return { scope: targetScopeKey, target: targetLayer, own: scopes[targetScopeKey] || null, effective: state, sources, parentEffective, parentSources, chain }
-  }
-  if (folderPaths.length) {
-    const merged = mergeFolders(state, sources, folderPaths, scopes)
-    state = merged.state; sources = merged.sources
-    chain.push(...merged.layers)
-  }
-  if (targetAgent) {
-    const layer = { scope: 'agent:' + targetAgent.id, kind: 'agent', id: targetAgent.id, name: targetAgent.name }
-    chain.push(layer)
-    if (scopeType === 'agent') snap()
-    applyLayer(state, sources, layer, scopes[layer.scope])
-    if (scopeType === 'agent') return { scope: targetScopeKey, target: layer, own: scopes[layer.scope] || null, effective: state, sources, parentEffective, parentSources, chain }
-  }
-  if (scopeType === 'thread' && scopeId) {
-    chain.push(targetLayer)
-    snap()
-    applyLayer(state, sources, targetLayer, scopes[targetScopeKey])
-  }
-  return { scope: targetScopeKey, target: targetLayer, own: scopes[targetScopeKey] || null, effective: state, sources, parentEffective, parentSources, chain }
+  const thread = threadObj || (scopeType === 'thread' && s.f?.id === scopeId ? s.f : null)
+  const {projects, businessProjects, agents, groups, labels, agentLabels} = s
+  return resolveSilenioConfig({projects, businessProjects, agents, groups, labels, agentLabels, thread},
+    s.silenio?.scopes, {scopeType, scopeId})
 }
 
 export function resolveThreadSilenio(threadObj = s.f) {
@@ -644,8 +427,14 @@ export async function openSilenioScopeDialog(value) {
     try { threadObj = await api.thread({ id }) } catch { /* Conserver la résolution minimale si indisponible. */ }
   }
   const resolved = resolveSilenioScope(type, id, threadObj)
-  const own = resolved.own || {}
   const par = resolved.parentEffective
+  const locked = enforced(par, resolved.parentSources)
+  const own = { ...resolved.own }
+  if (locked) {
+    for (const key of ['enabled','profile','mode','listMode','dictionaries','exceptions','maskLocal']) {
+      if (resolved.sources[key].scope !== resolved.scope) delete own[key]
+    }
+  }
   const pSrc = resolved.parentSources
   const { dictionaries, exceptions } = splitCatalog(s.silenio?.catalog)
   const selectedDicts = new Set(own.dictionaries ?? par.dictionaries ?? [])
@@ -670,6 +459,7 @@ export async function openSilenioScopeDialog(value) {
   const d = dialog('Protection Silenio · ' + resolved.target.name,
     '<form class="stack silenioScopeForm">' +
     '<div class="silenioChain">' + icon('Layers', 14) + '<span>' + esc(chainText) + '</span></div>' +
+    (locked ? note('Protection imposée par ' + pSrc.enabled.name + '. Vous pouvez renforcer le masquage ici.') : '') +
     '<div class="silenioFieldHead"><span>Protection</span>' + fieldOriginBadge(typeof own.enabled === 'boolean', pSrc.enabled) + '</div>' +
     '<select class="textBox" name="enabled" aria-label="Protection Silenio">' +
     '<option value="inherit"' + (curEnabled === 'inherit' ? ' selected' : '') + '>Hériter (' + (par.enabled ? 'Activée' : 'Désactivée') + ')</option>' +
@@ -720,6 +510,17 @@ export async function openSilenioScopeDialog(value) {
     '</div></form>', 'wide')
 
   const form = $('form', d)
+  if (locked) {
+    form.elements.enabled.disabled = true
+    form.elements.listMode.disabled = true
+    for (const name of ['profile','mode']) {
+      const options = [...form.elements[name].options]
+      for (const opt of options) {
+        if (opt.value === 'inherit') continue
+        opt.disabled = !canStrengthen(name, par[name], opt.value)
+      }
+    }
+  }
   const listsWrap = $('.silenioScopeLists', form)
   form.elements.listMode.onchange = () => {
     if (listsWrap) listsWrap.hidden = form.elements.listMode.value !== 'custom'

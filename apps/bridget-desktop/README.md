@@ -298,3 +298,9 @@ Le droit est désactivé par défaut. Le retirer sur le Mac bloque la commande s
 Dans un fil protégé, joignez un extrait en texte brut ou citez un passage. Cliquez sur Envoyer pour relire le texte après masquage, puis choisissez le modèle de votre abonnement Claude sur le poste du fil. Si une information sensible reste visible, revenez au brouillon. Une détection automatique peut manquer un nom, même quand d’autres éléments ont été remplacés.
 
 Le poste du fil envoie uniquement le texte validé, sans transmettre la conversation à l’agent habituel. Chaque réponse part d’une session neuve, sans outils. Le modèle ne va pas chercher les documents sur disque. Un lien ne fournit pas son contenu. Les pièces non textuelles et les références locales sont refusées. En mode jetons, Silenio rétablit les valeurs sur le poste du fil. En mode biffure, le masquage est définitif. Un échec ne provoque aucun renvoi automatique.
+
+### Silenio sur un projet
+
+Activer Silenio sur un projet métier ou un répertoire impose son masquage aux échanges du Bureau dans ce projet, y compris les fils existants et les modèles locaux. Un dossier, un agent ou une conversation peut renforcer le profil et choisir la biffure définitive. Les dictionnaires et les exceptions restent ceux du projet. Les anciens réglages contradictoires restent enregistrés et sont ignorés pendant la protection.
+
+Le Bureau refuse la remise ordinaire à un agent avec outils, y compris les délégations et les messages en attente. La réponse isolée ne reçoit que le texte masqué et relu. Les pièces non lisibles en texte sont refusées. Cette règle ne retire pas les accès d’un programme déjà lancé hors du Bureau et ne rappelle pas un document antérieurement transmis.

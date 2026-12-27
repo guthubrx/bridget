@@ -239,7 +239,7 @@ export class Local {
   history(store,f,agent){
     return store.contextHistory(f,agent.id,10).map(m=>({role:m.role,content:m.body.slice(-5000)}))
   }
-  async chat(key,input,files,partial){
+  async chat(key,input,files,partial,check){
     const abort=new AbortController()
     this.active.set(key,abort)
     try{
@@ -247,6 +247,7 @@ export class Local {
       const messages=structuredClone(input.messages)
       if(images.length)messages.at(-1).images=images
       requireThat(messages.reduce((n,m)=>n+m.content.length,0)<150000,'Ce message et les pièces dépassent la limite locale. Réduisez le contexte.')
+      check?.()
       const response=await request('chat',{...input,messages,stream:true,think:false},
         AbortSignal.any([abort.signal,AbortSignal.timeout(600000)]))
       let buffer='',answer='',ended=false,last=0
