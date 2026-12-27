@@ -32,5 +32,13 @@
     "version": "1.0.0",
     "css": "f5f5694e1c34653c4524f40195d6df0b74fd227027312436d200dc9e9b1cec76",
     "iife.js": "a16a649a96298442f7330704a1d093e46707419246cb0deac9f65e6113a779d9"
+  },
+  "voice-kit": {
+    "version": "0.2.0",
+    "voix": "3e966923a3fee4d84e310b9411f1ec813141a03cd85c6046dc2fc2f467d10410"
+  },
+  "tts-kit": {
+    "version": "2.1.0",
+    "voix": "84a2bb01ebeaa72edf176123b199bffc8f13f44464d5b1bb892ee31ac508609f"
   }
 }

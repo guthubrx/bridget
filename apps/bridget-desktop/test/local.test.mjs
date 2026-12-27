@@ -239,3 +239,9 @@ test('un lien de maquette externe ne lit que la copie publiée pour ce projet',a
   await assert.rejects(work.preview(other,path))
   await assert.rejects(work.preview(p,join(dir,'autre.html')))
 })
+
+test('les annonces de méthode sont exclues du résumé automatique sauf demande explicite',()=>{
+  const consigne=kind=>shortRequest('local','Question','Réponse',kind).messages[0].content
+  assert.match(consigne('summary'),/Omets les annonces.*sauf si la question demande explicitement/)
+  assert.doesNotMatch(consigne('title'),/compétences/)
+})

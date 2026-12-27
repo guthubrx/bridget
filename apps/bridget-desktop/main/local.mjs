@@ -18,7 +18,7 @@ const LEARN_WAIT_MS=4000
 const MAX_SELECTION=20000
 const instruction={
   title:'Nomme cet échange en français en six mots au maximum. Donne un titre précis sans guillemets ni ponctuation finale.',
-  summary:'Formule la réponse orale en français comme si tu parlais directement à la personne que tu tutoies. Deux phrases, trente mots au maximum. Donne uniquement la conclusion et ce que tu attends de la personne. Conserve les mesures décisives en chiffres, les négations et les réserves. Si une personne doit donner son accord, formule clairement la demande à la première personne, par exemple « J’ai besoin de ton accord pour continuer. » N’utilise ni impératif ni abréviation. Oublie les détails secondaires et les titres. Ne confirme jamais une action qui attend un accord.'
+  summary:'Formule la réponse orale en français comme si tu parlais directement à la personne que tu tutoies. Deux phrases, trente mots au maximum. Donne uniquement la conclusion et ce que tu attends de la personne. Conserve les mesures décisives en chiffres, les négations et les réserves. Si une personne doit donner son accord, formule clairement la demande à la première personne, par exemple « J’ai besoin de ton accord pour continuer. » N’utilise ni impératif ni abréviation. Oublie les détails secondaires et les titres. Omets les annonces de méthode et les noms des compétences (skills) utilisées ou prévues, sauf si la question demande explicitement de les citer. Garde leurs conséquences concrètes. Ne confirme jamais une action qui attend un accord.'
 }
 
 // Le texte affiché n'a plus la mise en forme du texte reçu. On compare donc les

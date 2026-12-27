@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {ancestry,identify,projectOf} from '../renderer/identity.mjs'
 import {destinationOf,preceding} from '../renderer/passage.mjs'
-import {runway} from '../renderer/buffer.mjs'
+import {attendreSegments as runway} from '../renderer/vendor/voice-kit.mjs'
 
 const tree={businessProjects:[{id:'p',name:'Ville'}],projects:[{id:'r',business_project:'p'}],
   groups:[{id:'g'},{id:'u',parent:'g'}],agents:[{id:'a',groupId:'u',project:'r'}]}
