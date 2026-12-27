@@ -14724,17 +14724,36 @@ fn handle_idempotent_send_with_result_authority(
             // fil T3 en reconnexion) : refus provisoire, clé laissée ouverte pour que le
             // rejeu à l'identique réévalue la route (inc. 11/12/2026, refus figé 3 fois).
             if category == "routing" && recipient_known_without_route(st, &message.to) {
+                // Seule la présence la plus récente décrit le destinataire.
+                // À égalité, une présence active interdit de conclure à l'arrêt.
+                let stopped = st
+                    .presences
+                    .values()
+                    .filter(|p| p.name == message.to)
+                    .max_by_key(|p| (p.link_seen, p.state != "stopped"))
+                    .is_some_and(|p| p.state == "stopped");
+                // Les anciens clients ne réessaient automatiquement que la catégorie routing.
+                let category = if stopped {
+                    "recipient_unavailable"
+                } else {
+                    category
+                };
+                let reason = if stopped {
+                    format!(
+                        "{} {reason} {} Les autres envois continuent.",
+                        crate::mcp::STOPPED_ROUTE_PREFIX,
+                        crate::mcp::STOPPED_ROUTE_HINT
+                    )
+                } else {
+                    format!(
+                        "refus provisoire, non enregistré : {reason} Vérifiez le retour du même agent et de sa route dans bridget_who avant de rejouer cet envoi (même id et issued_at). La clé reste ouverte. Vos autres envois continuent."
+                    )
+                };
                 return issue_response(
                     &key,
                     IdempotencyIssue::Rejected {
                         category: category.to_string(),
-                        reason: format!(
-                            "refus provisoire, non enregistré : {reason} Cet agent est connu \
-                             (présence ou mission en cours) ; son lien revient en général moins \
-                             de 30 s après une maintenance de Bridget. Rejouez ce même envoi \
-                             (même id et issued_at) dans 10 à 30 s : la clé reste ouverte et \
-                             la route sera réévaluée. Vos autres envois continuent."
-                        ),
+                        reason,
                         expires_at,
                     },
                 );

@@ -287,6 +287,14 @@ def evaluate_incident(
                 "explanation": "Le code, l’outil et les faits fournis correspondent à une règle.",
                 "next_action": advice["guidance"], "dedup_key": f"{norm_code}@{build_id}"}
 
+    if norm_code == "unknown_recipient" and action == "bridget_send" and rec_state == "stopped":
+        advice["guidance"] = (
+            "Le destinataire était arrêté lors du contrôle. Vérifiez dans bridget_who le retour "
+            "du même agent et de sa route. Ne renvoyez rien tant que le lien manque. "
+            "Après un refus provisoire seulement, conservez le même id et issued_at. "
+            "Si la ronde est terminée, consultez son résultat sans renvoi."
+        )
+
     # 1. Le journal et le reçu d'envoi nomment différemment la même attente.
     if allow_filter and action in ("bridget_send", "bridget_ledger") and norm_code in (*IN_FLIGHT_TOKENS, "delivery_in_flight"):
         if (set(facts) == {"all_deliveries_acked", "no_reply_expected"}
