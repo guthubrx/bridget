@@ -4,7 +4,7 @@ import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,cl
 import { stations } from './client.mjs'
 import {activeTurn,working} from './turn-states.mjs'
 import { loadStory,storyGroups,storyParts } from './story.mjs'
-import { readEnvelope } from './envelope.mjs'
+import { readEnvelope,publicationNotice } from './envelope.mjs'
 import { prose } from './prose.mjs'
 
 const overview={queued:'En attente',running:'Travail en cours',pending:'En attente',waiting:'En attente',preparing:'Préparation',starting:'Démarrage',
@@ -41,7 +41,7 @@ const captions={input:'Demande',output:'Sortie',exitCode:'Code de retour',fileNa
   changes:'Modifications',questions:'Questions',questionAnswer:'Réponse',failure:'Erreur',summary:'Synthèse',detail:'Détail',files:'Fichiers',
   prompt:'Demande',strategy:'Méthode',decision:'Décision',requestKind:'Type de demande',toolName:'Outil',results:'Résultats',plan:'Plan'}
 const authors={user:'Vous',assistant:'Réponse',agent:'Message d’agent',integration:'Message automatique',event:'Activité'}
-const byline=m=>authors[m.role]||'Message'
+const byline=(m,notice=publicationNotice(m))=>notice?.title||authors[m.role]||'Message'
 const pages=(off,next,size)=>'<div class="line end pager">'+
   (off?'<button type="button" class="bt small" data-page="'+Math.max(0,off-size)+'">'+icon('ChevronLeft')+'Précédents</button>':'')+
   (next!=null?'<button type="button" class="bt small" data-page="'+next+'">Suivants'+icon('ChevronRight')+'</button>':'')+'</div>'
@@ -190,7 +190,7 @@ function findMessages(){
   show()
 }
 
-export function priorActivity(m,openStates){
+export function priorActivity(m,openStates,notice){
   if(m.meta.continues)return m.meta.story?.length?
     '<div class="liveActivity" data-live-story="'+m.id+'"><div class="story"></div></div>':''
   if(!m.meta.steps&&!activeTurn(m.meta.status))return ''
@@ -200,7 +200,7 @@ export function priorActivity(m,openStates){
   const hint='Déplier les messages d’avancement et les opérations publiées. Les heures proviennent de l’historique conservé. Aucune commande ne sera relancée.'
   if(activeTurn(status)&&!ended){
     const running=working(status)
-    const elapsed=overview[status]||'Travail en cours'
+    const elapsed=notice&&!running?'Notification en attente':overview[status]||'Travail en cours'
     const clock=running&&started?' data-since="'+Number(started)+'" data-since-prefix="Travail en cours · "':''
     return '<div class="liveActivity" data-live-story="'+m.id+'"><div class="story"></div>'+
       '<div class="liveHead"><span'+clock+'>'+esc(elapsed)+'</span><i></i><time>'+esc(stamp(started))+'</time></div></div>'
@@ -213,10 +213,11 @@ export function priorActivity(m,openStates){
 }
 const preview=text=>String(text||'').replace(/[*_`#>]+/g,'').replace(/\s+/g,' ').trim().slice(0,150)
 export function otherMessage(m,files,openStates){
-  const e=readEnvelope(m.body),work=priorActivity(m,openStates)
+  const e=readEnvelope(m.body),notice=publicationNotice(m),work=priorActivity(m,openStates,notice)
   if(m.role==='event')return '<section class="autoMessage" data-message="'+m.id+'">'+work+'</section>'
   const mark=e?.type==='notice'&&!e.text?icon('CircleCheck',15):e?'<img class="cardLogo" src="vendor/bridget-logo.svg" alt="">':icon('MessageSquareText',15)
-  const title=e?.title||byline(m),text=e?e.text:m.body,line=e?.type==='thread'?'':preview(text)
+  const title=e?.title||byline(m,notice),text=e?e.text:m.body
+  const line=e?.type==='thread'?'':notice?.summary||preview(text)
   const row=mark+'<b>'+esc(title)+'</b><span>'+esc(line)+'</span>'+(e?.kind?'<em>'+esc(e.kind)+'</em>':'')
   const when='<time>'+esc(stamp(m.time))+'</time>'
   // Rien à déplier : une simple ligne, sans flèche trompeuse.

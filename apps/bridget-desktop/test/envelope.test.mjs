@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readEnvelope,relayTarget,withoutNotice,withoutRelay } from '../renderer/envelope.mjs'
+import { publicationNotice,readEnvelope,relayTarget,withoutNotice,withoutRelay } from '../renderer/envelope.mjs'
 
 const id='11111111-2222-4333-8444-555555555555'
 const technical=/accusé de réception|Réponds dans ce tour|bridget_thread|relayée par Bridget|reply=no/
@@ -40,4 +40,13 @@ test('fil partagé, réveil et lot deviennent lisibles',()=>{
 test('un texte inconnu n’est jamais réinterprété',()=>{
   assert.equal(readEnvelope('Bonjour, message Bridget de rien'),null)
   assert.equal(readEnvelope('📥 3 messages Bridget groupés dans ce tour (reply=no) :\n\nincomplet'),null)
+})
+
+test('seule une notification de suivi GitHub issue du serveur prend le libellé de suivi',()=>{
+  const body='Update on pull request #82 (https://github.com/guthubrx/bridget/pull/82), which T3 Code is watching for you:\n- All 8 checks passed on 97924eb.'
+  const m={role:'agent',meta:{source:'server',origin:'t3'},body}
+  assert.deepEqual(publicationNotice(m),{title:'Suivi GitHub',summary:'bridget · PR nº 82 · Contrôles réussis'})
+  for(const changed of [{role:'user'},{meta:{source:'desktop'}},{body:'Citation '+body},{body:body.replace('/82)','/83)')}])
+    assert.equal(publicationNotice({...m,...changed}),null)
+  assert.doesNotMatch(publicationNotice({...m,body:body.split('\n')[0]}).summary,/réussis/)
 })

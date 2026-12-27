@@ -44,7 +44,7 @@ export function threadActivity(agent,jobs=[],offline=false){
   if(pending&&!['delivered','accepted'].includes(pending.phase))return progress[pending.phase]||null
   if(!m||m.inherited)return pending?progress[pending.phase]:null
   const status=m.status
-  if(working(status)&&!m.ended)return progress.working
+  if(working(status)&&!m.ended||waiting(status)&&working(m.beforeQueue))return progress.working
   if(pending)return progress[pending.phase]
   if(m.jobPhase)return m.jobPhase==='finished'&&!m.result?null:progress[m.jobPhase]||null
   if(waiting(status))return progress.queued

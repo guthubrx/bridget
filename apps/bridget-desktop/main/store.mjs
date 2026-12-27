@@ -1,3 +1,4 @@
+import {waitingStates} from '../renderer/turn-states.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { chmodSync, lstatSync, mkdirSync, existsSync } from 'node:fs'
@@ -737,6 +738,9 @@ export class Store {
   }
   tree() {
     const now=Date.now()
+    // Si plusieurs avis attendent, retrouver le dernier message hors file
+    // par l'index by_date. Ne pas remonter au-delà d'une réponse terminée.
+    const queued=waitingStates.map(value=>"'"+value+"'").join(',')
     return {
       snoozed:this.all('SELECT id,agent,title,project,favorite,updated,snoozed_until FROM threads WHERE archived=0 AND snoozed_until>? ORDER BY snoozed_until,rowid',now),
       projects:this.all('SELECT * FROM projects ORDER BY rowid'),
@@ -749,7 +753,14 @@ export class Store {
         json_extract(f.kairn,'$.item') lastItem,
         (SELECT json_object('role',m.role,'status',json_extract(m.meta,'$.status'),
           'ended',json_extract(m.meta,'$.ended'),'partial',json_extract(m.meta,'$.partial'),
-          'inherited',json_extract(m.meta,'$.inherited'),'jobPhase',j.phase,'result',j.result IS NOT NULL)
+          'inherited',json_extract(m.meta,'$.inherited'),'jobPhase',j.phase,'result',j.result IS NOT NULL,
+          'beforeQueue',CASE WHEN json_extract(m.meta,'$.status') IN (${queued}) THEN
+            (SELECT CASE WHEN NOT coalesce(json_extract(prev.meta,'$.ended'),0)
+                          AND NOT coalesce(json_extract(prev.meta,'$.inherited'),0)
+                         THEN json_extract(prev.meta,'$.status') END
+             FROM messages prev WHERE prev.thread=m.thread
+               AND coalesce(json_extract(prev.meta,'$.status'),'') NOT IN (${queued})
+             ORDER BY prev.time DESC,prev.id DESC LIMIT 1) END)
           FROM messages m LEFT JOIN jobs j ON j.key=m.job AND j.thread=m.thread
           WHERE m.thread=f.id ORDER BY m.time DESC,m.id DESC LIMIT 1) lastActivity,
         CASE WHEN f.target=a.id THEN json_patch('{}',json_object('model',json_extract(f.options,'$.model'),
