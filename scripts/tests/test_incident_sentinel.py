@@ -322,14 +322,20 @@ class IncidentSentinelTests(unittest.TestCase):
         sentinel.detect_stuck_dispatching(con, now=now, live_agents=live, progressing=progress)
         self.assertEqual(progress, [{"recipient": "agent", "waiting": 1, "max_age_minutes": 508,
                                      "last_ack_at": now - 8}])
+        receipt = {"agent": "agent", "instance": "instance", "gate": 0,
+                   "phase": "acked", "ack": now - 8, "rank": 1}
         for change in (
-            "recipient_agent='other'", "recipient_instance_id='other'", "turn_gate=1",
-            "phase='indeterminate'", "acked_at=NULL", f"acked_at={now - 900}",
-            f"acked_at={now + 1}", "queue_rank=3",
+            {"agent": "other"}, {"instance": "other"}, {"gate": 1},
+            {"phase": "indeterminate"}, {"ack": None}, {"ack": now - 900},
+            {"ack": now + 1}, {"rank": 3},
         ):
             with self.subTest(change=change):
                 con.execute("SAVEPOINT example")
-                con.execute(f"UPDATE send_deliveries SET {change} WHERE delivery_id='done'")
+                con.execute(
+                    "UPDATE send_deliveries SET recipient_agent=:agent, recipient_instance_id=:instance, "
+                    "turn_gate=:gate, phase=:phase, acked_at=:ack, queue_rank=:rank WHERE delivery_id='done'",
+                    {**receipt, **change},
+                )
                 self.assertEqual(detect()[0]["references"], ["pending"])
                 con.execute("ROLLBACK TO example")
                 con.execute("RELEASE example")
