@@ -363,10 +363,16 @@ const NATIVE_TICK_SLOW: Duration = Duration::from_millis(250);
 
 // Une première ouverture cliente peut rester muette cinq secondes. Mesurer
 // seulement le travail avant accept(), jamais le temps sans demande dans poll().
-fn slow_accept_cycle(start: Instant, gate_end: Instant, end: Instant) -> Option<(u128, u128)> {
+fn slow_accept_cycle(
+    start: Instant,
+    state_ready: Instant,
+    gate_end: Instant,
+    end: Instant,
+) -> Option<(u128, u128, u128)> {
     (end.duration_since(start) >= Duration::from_secs(5)).then(|| {
         (
-            gate_end.duration_since(start).as_millis(),
+            state_ready.duration_since(start).as_millis(),
+            gate_end.duration_since(state_ready).as_millis(),
             end.duration_since(gate_end).as_millis(),
         )
     })
@@ -375,17 +381,37 @@ fn slow_accept_cycle(start: Instant, gate_end: Instant, end: Instant) -> Option<
 #[test]
 fn slow_accept_separates_gate_wait_from_supervisor_events() {
     let start = Instant::now();
-    let gate_end = start + Duration::from_millis(4700);
+    let state_ready = start + Duration::from_millis(4600);
+    let gate_end = state_ready + Duration::from_millis(100);
     let deadline = start + Duration::from_secs(5);
     assert_eq!(
-        slow_accept_cycle(start, gate_end, deadline - Duration::from_nanos(1)),
+        slow_accept_cycle(
+            start,
+            state_ready,
+            gate_end,
+            deadline - Duration::from_nanos(1)
+        ),
         None
     );
     assert_eq!(
-        slow_accept_cycle(start, gate_end, deadline),
-        Some((4700, 300))
+        slow_accept_cycle(start, state_ready, gate_end, deadline),
+        Some((4600, 100, 300))
     );
-    assert_eq!(slow_accept_cycle(start, start, deadline), Some((0, 5000)));
+    assert_eq!(
+        slow_accept_cycle(start, start, start, deadline),
+        Some((0, 0, 5000))
+    );
+}
+
+#[test]
+fn slow_accept_distinguishes_two_identical_total_waits() {
+    let start = Instant::now();
+    let end = start + Duration::from_millis(27132);
+    assert_eq!(slow_accept_cycle(start, end, end, end), Some((27132, 0, 0)));
+    assert_eq!(
+        slow_accept_cycle(start, start, end, end),
+        Some((0, 27132, 0))
+    );
 }
 
 /// Code de refus partagé entre l'émetteur et les comparaisons de texte (programme 260, lot 8).
@@ -7857,14 +7883,15 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
                 crate::usage_quotas::maybe_spawn_background_refresh(reg_path);
             }
             let tick_start = Instant::now();
-            native_delegation::tick(&st_reminder);
+            let (stage, duration) = native_delegation::timed_tick(&st_reminder, tick_start);
             let tick_elapsed = tick_start.elapsed();
             get_metrics().record_native_tick_ms(tick_elapsed.as_millis() as u64);
             if tick_elapsed >= Duration::from_secs(5) {
                 eprintln!(
-                    "bridget_native_tick_slow elapsed_ms={} observed_at={}",
+                    "bridget_native_tick_slow elapsed_ms={} observed_at={} longest_stage={stage} stage_ms={}",
                     tick_elapsed.as_millis(),
-                    unix_now_secs()
+                    unix_now_secs(),
+                    duration.as_millis()
                 );
             } else if tick_elapsed > NATIVE_TICK_SLOW {
                 warn!("tour de délégation lent : {} ms", tick_elapsed.as_millis());
@@ -8140,15 +8167,20 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
     ));
     loop {
         let cycle_start = Instant::now();
-        let activity = update_activity(&state);
+        let gate = activity_gate(&state);
+        let state_ready = Instant::now();
+        let activity = gate.enter();
         let gate_end = Instant::now();
         if let Some(_update_activity) = activity {
             drain_managed_events(&state, &managed_event_rx);
         }
-        if let Some((gate_ms, events_ms)) = slow_accept_cycle(cycle_start, gate_end, Instant::now())
+        if let Some((state_ms, enter_ms, events_ms)) =
+            slow_accept_cycle(cycle_start, state_ready, gate_end, Instant::now())
         {
+            // Conserver la somme historique sans arrondir ses composantes séparément.
+            let gate_ms = gate_end.duration_since(cycle_start).as_millis();
             eprintln!(
-                "bridget_before_accept_slow gate_ms={gate_ms} events_ms={events_ms} observed_at={}",
+                "bridget_before_accept_slow gate_ms={gate_ms} events_ms={events_ms} observed_at={} state_ms={state_ms} enter_ms={enter_ms}",
                 unix_now_secs()
             );
         }
@@ -18740,9 +18772,12 @@ fn handle_wrapper_message(
     handle_wrapper_message_with_peer(conn_id, msg, state, None)
 }
 
+fn activity_gate(state: &Arc<Mutex<DaemonState>>) -> Arc<crate::updates::Gate> {
+    state.lock().recover_poison().update_gate.clone()
+}
+
 fn update_activity(state: &Arc<Mutex<DaemonState>>) -> Option<crate::updates::Activity> {
-    let gate = state.lock().recover_poison().update_gate.clone();
-    gate.enter()
+    activity_gate(state).enter()
 }
 fn update_exempt(msg: &WrapperToDaemon) -> bool {
     matches!(
