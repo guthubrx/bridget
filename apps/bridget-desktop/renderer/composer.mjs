@@ -115,7 +115,8 @@ async function stopTurn(id,el){
   if(el)el.disabled=true
   try{
     const result=await api.intervene({operation:'cancel',control:id,thread:f.id,generation:f.generation})
-    if(result?.requested&&s.f?.id===f.id)toast('Arrêt demandé. Le brouillon et les messages en attente sont conservés.')
+    if(result?.requested&&s.f?.id===f.id)toast(f.waiting?.[0]?.next_choice?.after===id?
+      'Arrêt demandé. Le message partira après confirmation de l’arrêt.':'Arrêt demandé. Le brouillon et les messages en attente sont conservés.')
   }finally{
     stopping.delete(id)
     if(s.f?.id===f.id)await go('reload')
@@ -129,13 +130,14 @@ function updateButtons(){
   const send=$('#send'),work=!locked()&&f.control
   send.disabled=disabled
   send.hidden=!!work&&!$('#msg').value.trim()&&!editor.files.length
-  const queued=(work||f.waiting?.length)&&!f.handoff&&!s.offline
+  const queued=(work||f.waiting?.length)&&(!f.handoff||work?.modelChange)&&!s.offline
   const review=needsPreview(f)
   send.dataset.tip=review?'Vérifier le texte avec Silenio avant envoi.':queued?'Mettre en attente après la réponse en cours. Entrée.':'Envoyer le message et les pièces au destinataire choisi. Entrée.'
   send.setAttribute('aria-label',review?'Vérifier le texte avec Silenio':queued?'Mettre le message en attente':'Envoyer le message et les pièces au destinataire choisi')
   const pending=work&&(work.requested||stopping.has(work.id))
   paintBlock($('.turnStop'),work?button('stopTurn',pending?'Clock3':'Square','',
     pending?'Arrêt demandé. La fin de la réponse reste à confirmer.':
+      f.waiting?.[0]?.next_choice?.after===work.id?'Arrêter cette réponse puis envoyer le message au nouveau modèle.':
       'Arrêter cette réponse. La suite restera en attente et votre brouillon sera conservé.',
     'stopTurn'+(pending?' stopping':''),work.id,'',pending?'Arrêt demandé':'Arrêter la réponse en cours'):'')
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()

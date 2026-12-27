@@ -393,3 +393,110 @@ test('deux messages rapprochés à un agent partent tous les deux, dans l’ordr
   await until(()=>sent.length===2)
   assert.deepEqual(sent,['Un','Deux'])
 })
+function changeModel(s,f,e,context=null){
+  const next={model:'gemini-4-neon-high',engine:'antigravity'}
+  e.actions.bridge.catalogue=async()=>[next]
+  s.changeTarget(f.id,f.target,next,context)
+  return next
+}
+
+test('changer de modèle réserve la suite et refuse même un clic immédiat devenu périmé',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  const next=changeModel(s,f,e)
+  const {waiting}=await e.send(f,'Reprends la correction')
+  assert.ok(waiting)
+  assert.equal(e.actions.control(s.thread(f.id)).now,false)
+  await assert.rejects(e.actions.held({id:waiting,operation:'now'}),/modèle/)
+  assert.equal(e.calls.length,1)
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  e.state.status='running'
+  await until(()=>!!s.job(waiting))
+  assert.equal(s.job(waiting).payload.args.model,next.model)
+  assert.equal(s.job(waiting).payload.call,'bridget_auto_delegate')
+  assert.equal(e.calls.filter(([name])=>name==='bridget_send').length,0)
+})
+
+test('Stop attend la fin effective puis transmet une seule fois au nouveau modèle',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  const next=changeModel(s,f,e)
+  const {waiting}=await e.send(f,'Reprends la correction')
+  const call=e.actions.bridge.call
+  e.actions.bridge.call=async(p,name,args)=>name==='bridget_task_cancel'?
+    {task_id:args.task_id,status:'cancelling'}:call(p,name,args)
+  await e.actions.stop(f.id,first.key)
+  await tick()
+  assert.equal(s.job(waiting),undefined)
+  assert.equal(s.waiting.one(waiting).state,'held')
+  e.state.status='cancelled'
+  await e.actions.inspect(first.key)
+  e.state.status='running'
+  await Promise.all([e.actions.release(f.id),e.actions.release(f.id)])
+  assert.equal(s.job(waiting)?.payload.args.model,next.model)
+  assert.equal(s.job(waiting).payload.args.engine,next.engine)
+  assert.equal(s.waiting.list(f.id).length,0)
+  assert.equal(e.calls.filter(([,a])=>a.request_id===waiting).length,1)
+})
+
+test('une interruption sans Stop ne lance jamais le modèle suivant',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  changeModel(s,f,e)
+  const {waiting}=await e.send(f,'Suite')
+  e.state.status='cancelled'
+  await e.actions.inspect(first.key)
+  await e.actions.release(f.id)
+  assert.ok(s.waiting.one(waiting).note)
+  assert.equal(s.job(waiting),undefined)
+})
+
+test('un autre changement de modèle avant la fin laisse la demande à vérifier',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  changeModel(s,f,e)
+  const {waiting}=await e.send(f,'Suite')
+  s.changeTarget(f.id,f.target,{},null)
+  await assert.rejects(e.actions.held({id:waiting,operation:'now'}),/modèle/)
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  await e.actions.release(f.id)
+  assert.match(s.waiting.one(waiting).note,/modèle/)
+  assert.equal(s.job(waiting),undefined)
+})
+
+test('le nouveau modèle reçoit son extrait une seule fois sans écraser un autre brouillon',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  changeModel(s,f,e,'Extrait à transmettre')
+  const {waiting}=await e.send(f,'Suite')
+  assert.ok(waiting)
+  const saved=s.getThread(f.id)
+  assert.equal(saved.handoff,null)
+  s.draft(f.id,saved.version,{text:'Autre brouillon',files:[]})
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  e.state.status='running'
+  await until(()=>!!s.job(waiting))
+  assert.equal(s.job(waiting).payload.args.task.split('Extrait à transmettre').length,2)
+  assert.equal(s.getThread(f.id).draft.text,'Autre brouillon')
+})
+
+test('un reçu de Stop perdu ne déclenche pas la relève',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  changeModel(s,f,e)
+  const {waiting}=await e.send(f,'Suite')
+  const call=e.actions.bridge.call
+  e.actions.bridge.call=async(p,name,args)=>{
+    if(name!=='bridget_task_cancel')return call(p,name,args)
+    e.state.status='cancelled'
+    await e.actions.inspect(first.key)
+    throw Error('Liaison perdue')
+  }
+  await assert.rejects(e.actions.stop(f.id,first.key),/incertaine/)
+  await e.actions.release(f.id)
+  assert.ok(s.waiting.one(waiting).note)
+  assert.equal(s.job(waiting),undefined)
+})
