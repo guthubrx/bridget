@@ -272,6 +272,8 @@ Pour transmettre une erreur du projet, cliquez sur le détail sous la page ou gl
 
 ## Utiliser le coffre du Mac
 
+Le Mac demande une validation avec Touch ID ou un appareil associé à chaque ouverture, y compris depuis le Web ou pour une saisie temporaire. Il demande aussi cette validation avant de partager le coffre ou de mémoriser un navigateur. Un refus, un délai dépassé ou une méthode indisponible laisse la demande sans effet. Vous pouvez toujours verrouiller le coffre et retirer un accès. Refusez toute demande que vous n’avez pas initiée.
+
 Dans le Bureau du Mac, ouvrez **Coffre** avec la clé en haut ou tapez `/secret` dans le message. Entrez le mot de passe, puis choisissez votre fichier KDBX. Recherchez un titre ou un groupe. Les entrées en double ou impossibles à distinguer ne sont pas proposées. Le lecteur local accepte les bases personnelles protégées par mot de passe seul, sans fichier-clé ni clé physique. Fermer la fenêtre qui a déverrouillé le coffre sur le Mac met fin à cet accès. Après douze heures d'inactivité, ouvrez à nouveau le coffre.
 
 - **Utiliser une fois**. Vérifiez le fil, le poste et la destination. Le Bureau peut adresser une requête de lecture à un service HTTPS public, avec une clé d'accès dans l'en-tête. Il peut aussi remettre la valeur à un programme autorisé sur le poste concerné. Le programme reçoit cette valeur sur son entrée standard. Vous obtenez le code de retour. Le Bureau ne publie ni la clé ni le contenu de la réponse dans le fil.
@@ -287,6 +289,6 @@ Le contrat d'installation et les cas à vérifier figurent dans [le parcours du 
 
 ### Contrôle du Bureau du Mac depuis le Web
 
-Dans l’application du Mac, ouvrez **Paramètres > Appareils**. Sur la ligne du navigateur déjà associé au portail authentifié, activez **Contrôle complet du Mac**. Vérifiez le nom du navigateur, son portail et sa dernière activité. En cas de doute, retirez l’association et créez-en une nouvelle. Actualisez le navigateur. Vous pouvez alors gérer la clé Silenio, les appareils et les transferts du Mac dans le portail habituel.
+Dans l’application du Mac, ouvrez **Paramètres > Appareils**. Sur la ligne du navigateur déjà associé au portail authentifié, activez **Contrôle complet du Mac**. Vérifiez le nom du navigateur, son portail et sa dernière activité avant de valider sur le Mac avec Touch ID ou un appareil associé. Cette validation ne déverrouille pas le coffre. En cas de doute, retirez l’association et créez-en une nouvelle. Actualisez le navigateur. Vous pouvez alors gérer la clé Silenio, les appareils et les transferts du Mac dans le portail habituel.
 
 Le droit est désactivé par défaut. Le retirer sur le Mac bloque la commande suivante, même dans un onglet ouvert. Une nouvelle association, même sous le même nom, ne récupère aucun droit. Le portail authentifié conserve une preuve privée par navigateur et par destination. Le Mac contrôle cette preuve à chaque opération. Le portail fait partie des services de confiance. La clé Silenio transite par le portail et la liaison privée vers le Mac, qui la vérifie et la conserve. Le coffre garde sa propre autorisation. Le terminal reste dans l’application.

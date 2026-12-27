@@ -14,7 +14,7 @@ const action={kind:'get',url:'https://example.org/',header:'bearer'}
 function setup(t,perform){
   const home=mkdtempSync(join(realpathSync(tmpdir()),'autorite-'))
   const during=[],effects=[]
-  const broker=new Vault({home,id:'source',peers:[{id:'poste',label:'Poste distant'}],async deliver(to,q){
+  const broker=new Vault({home,presence:async()=>true,id:'source',peers:[{id:'poste',label:'Poste distant'}],async deliver(to,q){
     assert.equal(to,'poste')
     if(q.op==='actions')return []
     if(q.op==='prepare')return {id:q.id,ticket:randomUUID(),target:to,action:q.action}
@@ -341,6 +341,10 @@ test('KeePassXC depuis le Web après fermeture, liaison vérifiée, base imposé
   const [{mark,enroll}]=(await owner.ask({op:'status'})).requests
   assert.ok(enroll)
   assert.equal(mark,visitor.mark)
+  broker.presence=async purpose=>{assert.equal(purpose,'remember');return false}
+  await assert.rejects(owner.ask({op:'remember',yes:true,id}),/validation.*Mac/i)
+  assert.equal(broker.browsers.rows.length,0)
+  broker.presence=async()=>true
   await owner.ask({op:'remember',yes:true,id})
   await assert.rejects(visitor.ask({op:'search',query:''}))
   await assert.rejects(visitor.ask({op:'revoke',id}))
@@ -366,6 +370,10 @@ test('KeePassXC depuis le Web après fermeture, liaison vérifiée, base imposé
   const next=await exchange(talk('poste',device))
   await assert.rejects(next.ask({op:'authenticate',proof}))
   await assert.rejects(next.ask({op:'unlock',password:w.password}))
+  broker.presence=async purpose=>{assert.equal(purpose,'remote');return false}
+  await assert.rejects(web.ask({op:'unlock',password:w.password},true),/validation.*Mac/i)
+  assert.ok(!broker.reader&&!broker.owner)
+  broker.presence=async()=>true
   await web.ask({op:'unlock',password:w.password,file:'/inexistant.kdbx'},true)
   const [{id:entry}]=await web.ask({op:'search',query:'exemple'})
   const place=context()
@@ -424,4 +432,32 @@ test('La perte du droit du portail retire la liaison et le délai ferme la base 
   broker.forget('poste',device)
   assert.equal(new VaultBrowsers(home).rows.length,0)
   await assert.rejects(visit())
+})
+
+test('présence refusée ou périmée : aucune ouverture ni autorisation de fenêtre',async t=>{
+  const {talk,broker}=setup(t)
+  const owner=await exchange(talk('source'))
+  let invoked=0
+  broker.presence=async()=>{invoked++;return false}
+  await assert.rejects(owner.ask({op:'temporary'}),/validation.*Mac/i)
+  assert.equal(invoked,1)
+  assert.equal(broker.owner,undefined)
+  let signal,finish
+  const started=new Promise(resolve=>{signal=resolve})
+  broker.presence=()=>new Promise(resolve=>{finish=resolve;signal()})
+  const pending=owner.ask({op:'temporary'})
+  await started
+  await broker.lock()
+  finish(true)
+  await assert.rejects(pending)
+  assert.equal(broker.owner,null)
+  broker.presence=async()=>true
+  await owner.ask({op:'temporary'})
+  const guest=await exchange(talk('poste',randomUUID()))
+  const {invite:id}=await guest.ask({op:'join'})
+  broker.presence=async()=>false
+  await assert.rejects(owner.ask({op:'decide',yes:true,id}),/validation.*Mac/i)
+  assert.equal((await guest.ask({op:'status'})).open,false)
+  await owner.ask({op:'decide',yes:false,id})
+  await owner.ask({op:'lock'})
 })

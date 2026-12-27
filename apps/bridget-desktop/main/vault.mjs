@@ -1,3 +1,4 @@
+import { missingPresence } from './presence.mjs'
 import { randomUUID } from 'node:crypto'
 import { Keeper,lineOK,newTitle } from './vault-reader.mjs'
 import { guardText,scanSecrets } from '../renderer/secret-text.mjs'
@@ -44,7 +45,8 @@ function checkAction(spec,prepared){
 }
 
 export class Vault {
-  constructor({home,id,peers,deliver,notify=()=>{}}){
+  constructor({home,id,peers,deliver,presence,notify=()=>{}}){
+    this.presence=presence
     this.home=home
     this.id=id
     this.peers=peers
@@ -190,8 +192,13 @@ export class Vault {
       file=row.auth.file
     }
     demand(!this.owner&&!this.opening,'Verrouillez le coffre dans la fenêtre qui l’utilise avant de le rouvrir ici.')
+    if(q.op==='unlock')demand(typeof file==='string'&&lineOK(q.password),'Choisissez le fichier et saisissez le mot de passe sur le Mac.')
+    const generation=this.generation
+    demand(await this.presence?.(remote?'remote':'open')===true,missingPresence)
+    demand(this.generation===generation&&!this.closed&&!this.owner&&!this.opening&&this.links.get(row.id)===row&&
+      row.until>Date.now()&&!row.retired&&!row.join&&!row.granted)
+    if(remote)demand(row.auth&&row.auth===this.browsers.find(row.route))
     if(q.op==='unlock'){
-      demand(typeof file==='string'&&lineOK(q.password),'Choisissez le fichier et saisissez le mot de passe sur le Mac.')
       this.opening=row
       const reader=this.reader=new Keeper(this.home,()=>{
         if(this.reader===reader)this.lock()
@@ -247,17 +254,23 @@ export class Vault {
     if(this.reader&&granted)result.skipped=this.reader.skipped+this.reader.names.length-this.entries.size
     return result
   }
-  decide(row,q){
+  async decide(row,q){
     demand(this.issuer(row)&&typeof q.yes==='boolean')
     const guest=this.guest(q.id)
     if(guest&&guest.join>Date.now()){
       if(guest.enroll&&q.yes){
         demand(q.op==='remember'&&this.reader&&this.file,'Ouvrez votre base KeePassXC sur le Mac pour autoriser ce navigateur.')
+      }else demand(q.op==='decide')
+      if(q.yes){
+        const generation=this.generation
+        demand(await this.presence?.(guest.enroll?'remember':'share')===true,missingPresence)
+        demand(generation===this.generation&&this.issuer(row)&&this.valid(row)&&this.guest(q.id)===guest&&guest.join>Date.now())
+      }
+      if(guest.enroll&&q.yes){
         this.browsers.add(guest,this.file)
         this.drop(guest)
         return true
       }
-      demand(q.op==='decide')
       guest.enroll=null
       guest.join=0
       guest.granted=q.yes
