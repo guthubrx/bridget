@@ -76,3 +76,46 @@ test('un aperçu garde la référence du visuel et refuse les chemins ambigus',a
   assert.deepEqual(parseBoard(serializeBoard(b)),b)
   assert.ok(!serializeBoard(b).includes('privé'))
 })
+
+test('un journal extérieur reste une copie de lecture liée au fil, jamais un fichier du projet',async()=>{
+  const {citedDocument}=await import('../renderer/code-text.mjs')
+  const textCopyPath=(value,root)=>{
+    const doc=citedDocument(value,{id:'essai',root},[],'fil')
+    return doc?.kind==='textCopy'?doc.path:null
+  }
+  const path='/home/test/mesures/vague4/banc.log'
+  const root='/Users/moi/Projet'
+  const t={post:'atelier',id:'essai'}
+  assert.equal(locationOf(path,root),null)
+  assert.equal(textCopyPath(path,root),path)
+  assert.equal(textCopyPath('file:///ailleurs/a%20b.txt',root),'/ailleurs/a b.txt')
+  assert.equal(textCopyPath('/ailleurs/source.js#L3',root),'/ailleurs/source.js')
+  assert.equal(textCopyPath(root+'/banc.log',root),null)
+  const r={...t,kind:'textCopy',path,thread:'fil'}
+  const b=place(single(t),{...r,text:'contenu choisi'},0,'right')
+  assert.ok(!serializeBoard(b).includes('contenu choisi'))
+  assert.deepEqual(parseBoard(serializeBoard(b)),b)
+  assert.throws(()=>place(single(t),{...r,thread:''},0,'right'))
+  for(const name of ['../banc.log','//machine/essai.log','/x/../banc.log','/x/.cache/log.txt','/x/nom.html','/x/doc.pdf','https://site/a.txt','/x/nom\u0000.txt']){
+    assert.equal(textCopyPath(name,root),null,name)
+    assert.throws(()=>place(single(t),{...r,path:name},0,'right'),name)
+  }
+})
+
+test('les citations absolues utilisent le projet enregistré du poste, sans obtenir le droit d’écriture du fil',async()=>{
+  const {citedDocument}=await import('../renderer/code-text.mjs')
+  const current={id:'a',root:'/projets/un'}
+  const projects=[current,{id:'b',root:'/projets/deux'},{id:'c',root:'/projets/deux/docs'},{id:'bad',root:'/'}]
+  const at=value=>citedDocument(value,current,projects,'fil')
+  assert.deepEqual(at('sources/a.js:3'),{id:'a',thread:'fil',kind:'file',path:'sources/a.js',line:3})
+  assert.equal(citedDocument('/projets/deux/docs/notes.md',projects[1],projects,'fil').id,'c')
+  assert.deepEqual(at('/projets/deux/a.js:8'),{id:'b',kind:'file',path:'a.js',line:8})
+  assert.deepEqual(at('file:///projets/deux/docs/a%20b.pdf'),{id:'c',kind:'visual',path:'a b.pdf'})
+  assert.deepEqual(at('/projets/deux/vue.png'),{id:'b',kind:'visual',path:'vue.png'})
+  assert.deepEqual(at('/projets/deux/index.html'),{id:'b',kind:'visual',path:'index.html'})
+  assert.equal(at('/projets/deux-suite/a.js').kind,'textCopy')
+  assert.equal(at('/home/moi/mesure/banc.log').kind,'textCopy')
+  assert.equal(at('/projets/deux/../f.log'),null)
+  assert.equal(at('/projets/deux/.cache/secret.txt'),null)
+  assert.equal(at('file://autre/projets/deux/a.js'),null)
+})

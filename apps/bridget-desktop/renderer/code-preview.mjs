@@ -7,7 +7,7 @@ import { prose,highlightCode } from './prose.mjs'
 
 const action=(id,symbol,label,tip)=>button('codeAction',symbol,label,tip,'small',id)
 async function sourceFor(r){
-  if(r.kind==='visual')return fileFor(r)
+  if(r.kind==='visual'||r.kind==='textCopy')return fileFor(r)
   const q={id:r.id,message:r.message}
   if(r.event){
     const row=await readOnStation(r.post,'publication',{...q,event:r.event})
@@ -85,7 +85,9 @@ export function createPreview(entry){
     suspended=false
   }
   entry.action=async id=>{
-    if(id==='copy'){
+    if(id==='copyPath'){
+      await api.copy({text:r.path});toast('Chemin copié.')
+    }else if(id==='copy'){
       await api.copy({text:source});toast('Source copiée.')
     }else if(id==='zoomIn'||id==='zoomOut'){
       scale=Math.max(1,Math.min(scale+(id==='zoomIn'?.25:-.25),3))
@@ -100,6 +102,13 @@ export function createPreview(entry){
     close()
     return sourceFor(r).then(data=>{
       if(closed||attempt!==generation)return
+      if(r.kind==='textCopy'){
+        source=data.text
+        node.innerHTML='<header class="codeHeader"><div><strong>'+esc(data.name)+'</strong><small>Copie locale · Lecture seule</small></div>'+
+          action('copy','Copy','','Copier le texte.')+'</header><div class="renderArea"><pre></pre></div>'
+        $('pre',node).textContent=source
+        return
+      }
       if(data.pdf){closePdf=pdfView(node,data);return}
       const text=r.kind==='visual'?data.text:data
       if(r.kind==='visual'&&data.src){
@@ -116,7 +125,7 @@ export function createPreview(entry){
       show(chart||requested)
     }).catch(e=>{
       if(closed||attempt!==generation)return
-      if(r.kind!=='visual'||!r.path.startsWith('/')){
+      if(!['visual','textCopy'].includes(r.kind)||!r.path.startsWith('/')){
         node.innerHTML='<p class="codeWarn">'+esc(e.message)+'</p>'
         return
       }
@@ -127,7 +136,9 @@ export function createPreview(entry){
         try{if(await chooseCopy(r)&&!closed)await load()}
         catch(error){$('.selectCopy p',node).textContent=error.message}
       }
-      $('.selectCopy',node).append(pick)
+      const box=$('.selectCopy',node)
+      box.append(pick)
+      if(r.kind==='textCopy')box.insertAdjacentHTML('beforeend',action('copyPath','Copy','Copier le chemin','Copier le chemin complet indiqué dans le message.'))
     })
   }
   entry.reload=load
@@ -184,7 +195,7 @@ export function visual(data){
   }
   const dynamic=scripted&&!root.querySelector('img[src],svg,table')&&!!root.querySelector('section:empty,main:empty,canvas,div:empty')
   const doc=`<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"><style>
-    :root{color-scheme:light dark;--font-sans:system-ui;--chart-1:#517df0;--chart-2:#22b69d;--secondary:#80808022;--foreground:CanvasText;--muted-foreground:GrayText;--border:#80808044}
+    :root{color-scheme:light dark;background:Canvas;color:CanvasText;--font-sans:system-ui;--chart-1:#517df0;--chart-2:#22b69d;--secondary:#80808022;--foreground:CanvasText;--muted-foreground:GrayText;--border:#80808044}
     body{margin:0;font:14px system-ui;overflow-wrap:anywhere}img,svg{max-width:100%}
     </style>`+t.innerHTML
   for(const el of root.querySelectorAll('style,[hidden],svg,canvas'))el.remove()
@@ -230,7 +241,7 @@ export function watchFiles(root,reference){
     try{
       const ref=reference(el)
       const held=ref.kind==='heldImage'
-      if(!held&&!['file','visual'].includes(ref.kind))return clear()
+      if(!held&&!['file','visual','textCopy'].includes(ref.kind))return clear()
       const data=held?{name:ref.name,src:await picture(ref.id,ref.file)}:await fileFor(ref)
       if(card!==box)return
       if(!el.isConnected)return clear()
@@ -251,8 +262,8 @@ export function watchFiles(root,reference){
         if(dynamic)cover(content,data.text)
         else passive(content,doc)
       }else{
-        const pre=document.createElement('pre')
-        pre.textContent=data.text.slice(0,128*1024).split('\n',ref.line+10).slice(Math.max(0,ref.line-3)).join('\n').slice(0,3000)||'Ouvrir pour lire cette ligne.'
+        const pre=document.createElement('pre'),line=ref.line||1
+        pre.textContent=data.text.slice(0,128*1024).split('\n',line+10).slice(Math.max(0,line-3)).join('\n').slice(0,3000)||'Ouvrir pour lire cette ligne.'
         content.append(pre)
       }
     }catch(error){content.textContent=error.message}

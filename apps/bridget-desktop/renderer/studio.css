@@ -245,6 +245,8 @@
 .tile.quoteHere{outline:2px solid var(--accent);outline-offset:-3px}
 .tileTab .hasEdit:before{content:"";display:inline-block;width:7px;height:7px;background:var(--accent);border-radius:50%;margin-right:5px}
 button.sourcePath{cursor:pointer;max-width:100%;overflow-wrap:anywhere;text-align:left}
+button.sourcePath .sourceCaption{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl}
+button.sourcePath>svg{flex:none}
 button.sourcePath:hover{box-shadow:inset 0 0 0 1px var(--accent)}
 @container document (max-width:430px){
  .codeHeader,.codeFoot{padding:7px 8px;gap:3px}
