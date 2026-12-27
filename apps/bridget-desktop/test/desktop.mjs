@@ -437,7 +437,13 @@ async function managedScenario(ids){
   await page.locator('.emptyHome h1').filter({hasText:'Alignement des façades'}).waitFor()
   assert.equal(await page.locator('[data-act=openChild]:visible').count(),0)
   assert.equal(await page.inputValue('#msg'),'')
-  await click('agent',ids.profile)
+  await page.locator('.person[data-act=agent][data-id="'+ids.profile+'"] .nm').first().click()
+  // Un changement de statut redessine le groupe pendant le délai du double clic.
+  await page.evaluate(async()=>{
+    const {state,go}=await import('./ui.mjs')
+    state.children.get(state.p.id)[0].phase='finished'
+    await go('refreshNav')
+  })
   await page.waitForSelector('.answer > .responseText')
   assert.equal(await page.inputValue('#msg'),draft)
   await step('mission issue du collaborateur, lien de parenté et accès direct sans envoi')

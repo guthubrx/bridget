@@ -5,14 +5,20 @@ export function inlineNames(host,{find,save,open,fail}){
   host.addEventListener('dragstart',clear)
   host.addEventListener('contextmenu',clear)
   host.addEventListener('click',event=>{
+    clear()
     const button=event.target.closest('.person[data-act=agent]:has(.nm)')
     if(!button||!event.target.closest('.agentFirst')||!event.detail||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return
     const a=find(button.dataset.id)
     if(!a)return
     event.preventDefault()
     event.stopPropagation()
-    clear()
-    if(event.detail===1)pending=setTimeout(()=>{if(button.isConnected)open(a.id,button)},320)
+    if(event.detail===1)pending=setTimeout(()=>{
+      // Une mise à jour des statuts peut remplacer toute la branche pendant le double clic.
+      const current=find(a.id)
+      if(!current||current.station!==a.station||current.view!==a.view)return
+      const row=button.isConnected?button:host.querySelector('.person[data-act=agent][data-id="'+CSS.escape(a.id)+'"]')
+      if(row)open(a.id,row)
+    },320)
   })
   host.addEventListener('dblclick',event=>{
     const label=event.target.closest('.person[data-act=agent] .agentFirst')

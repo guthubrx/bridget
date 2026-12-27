@@ -1183,7 +1183,7 @@ export function startNavigation(){
     find:id=>{
       const a=agent(id)
       if(!a||s.offline||moving(a))return null
-      return {...a,thread:s.f?.agent===id?s.f.id:a.latest,station:stationNow?.id}
+      return {...a,thread:s.f?.agent===id?s.f.id:a.latest,station:stationNow?.id,view:viewEpoch}
     },
     fail,open:(id,button)=>doAction('agent',id,button),
     save:async(a,title)=>{

@@ -267,6 +267,29 @@ async function chooseRole(value){
 function contact(p,address){
   return address&&s.agents.find(a=>a.project===p.id&&a.address===address)
 }
+// Les anciens postes créent un fil à chaque appel de newThread, même
+// pour une simple consultation. Chercher dans la liste en lecture seule.
+async function directThread(record){
+  let offset=0,latest
+  do{
+    const page=await api.list({agent:record.id,project:record.project,archived:false,offset})
+    for(const f of page.rows){
+      if(f.agent!==record.id||f.target!==record.id||f.project!==record.project||f.archived)continue
+      if(f.id===record.latest)return f.id
+      if(!latest||f.updated>latest.updated)latest=f
+    }
+    offset=page.next
+  }while(offset!=null)
+  return latest?.id
+}
+const attaching=new Map()
+async function attachChild(p,entry,groupId){
+  const key=JSON.stringify([current?.id,p.id,entry.address])
+  if(attaching.has(key))return attaching.get(key)
+  const pending=openContact(p,entry,groupId,true)
+  attaching.set(key,pending)
+  try{return await pending}finally{attaching.delete(key)}
+}
 async function openContact(p,entry,groupId,aside=false){
   if(!aside&&p.id!==s.p?.id)throw Error('Le projet a changé. Rouvrez le répertoire.')
   const linked=contact(p,entry.address)
@@ -276,7 +299,8 @@ async function openContact(p,entry,groupId,aside=false){
   if(!aside)return go('agent',a.id)
   const record=agent(a.id)
   if(!record||record.project!==p.id||record.address!==entry.address)throw Error('Rouvrez le sous-agent depuis son projet.')
-  return (await api.newThread({agent:a.id,childAddress:entry.address})).id
+  const direct=await directThread(record)
+  return direct||(await api.newThread({agent:a.id,childAddress:entry.address})).id
 }
 async function directory({host,p,f}){
   if(!enabled('bridget',p))throw Error('La liaison Bridget est coupée pour ce projet.')
@@ -362,8 +386,8 @@ async function childThread(key){
   }
   const saved=contact(p,address)
   if(saved?.latest){
-    const direct=await api.newThread({agent:saved.id,childAddress:address,existingOnly:true})
-    if(direct)return direct.id
+    const direct=await directThread(saved)
+    if(direct)return direct
   }
   if(local){
     const matches=(await api.directory({id:p.id})).filter(a=>a.address===address)
@@ -373,7 +397,7 @@ async function childThread(key){
       throw Error('La mission a changé. Relisez son reçu.')
     entry=matches[0]
   }
-  return entry?openContact(p,entry,owner.groupId,true):null
+  return entry?attachChild(p,entry,owner.groupId):null
 }
 let opening=0
 async function openChildThread(key){
