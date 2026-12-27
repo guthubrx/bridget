@@ -383,27 +383,27 @@ export class Actions {
       // Vérifier la disponibilité avant de consommer le brouillon, y compris si
       // le volume de modèles a disparu depuis l'ouverture du sélecteur.
       await this.local.assert(opts.localModel,files.some(f=>f.mime.startsWith('image/')))
-      const rawHistory=this.local.history(store,f,agent)
-      const effLocal=this.silenio?this.silenio.resolveForThread(f.id).effective:null
-      const maskHistory=Boolean(effLocal?.enabled&&effLocal?.maskLocal)
-      let messages=rawHistory
-      if(maskHistory){
-        const priorRows=store.contextHistory(f,agent.id,10)
-        messages=[]
-        for(const row of priorRows){
-          const bodySlice=row.body.slice(-5000)
-          const existingMasked=row.role==='user'?row.meta?.silenio?.maskedText:row.meta?.silenioMasked
-          if(typeof existingMasked==='string'&&existingMasked){
-            messages.push({role:row.role,content:existingMasked.slice(-5000)})
-          }else{
-            const mTurn=await this.silenio.maskForThread(f.id,bodySlice,{isLocal:true})
-            messages.push({role:row.role,content:mTurn.text.slice(-5000)})
-          }
-        }
+      const maskLocal=async value=>{
+        if(!hasMask)return {protected:false,text:value}
+        const m=await this.silenio.maskForThread(f.id,value,{isLocal:true})
+        requireThat(m.protected===true&&typeof m.text==='string'&&
+          (!value.trim()||m.text.trim()&&m.profile===initialProtection.profile&&m.mode===initialProtection.mode),
+          'Silenio ne confirme pas le masquage local. Vérifiez la protection avant de renvoyer le brouillon.')
+        return m
       }
+      const messages=[]
+      if(hasMask){
+        requireThat(parts.length===files.length&&parts.every(x=>typeof x.text==='string'&&!x.source&&!x.reference),
+          'Silenio exige une pièce lisible en texte. Aucun fichier original ne sera envoyé.')
+        // Un ancien masque a pu être produit avec un profil ou des listes moins stricts.
+        for(const row of store.contextHistory(f,agent.id,10)){
+          const turn=await maskLocal(row.body.slice(-5000))
+          messages.push({role:row.role,content:turn.text.slice(-5000)})
+        }
+      }else messages.push(...this.local.history(store,f,agent))
       const branch=f.forkedFrom&&!messages.length&&f.handoff==null?branchContext(store,f.id):''
-      const rawContent=compose(text,agent,f.handoff??branch,parts,refText)
-      const masked=this.silenio?await this.silenio.maskForThread(f.id,rawContent,{isLocal:true}):{protected:false,text:rawContent}
+      const documents=hasMask?parts.map((p,i)=>({name:'Document '+(i+1),text:p.text})):parts
+      const masked=await maskLocal(compose(text,agent,f.handoff??branch,documents,refText))
       if(masked.protected&&!masked.skippedEmpty)silenioMeta={silenio:{masked:true,mode:masked.mode,profile:masked.profile,counts:masked.counts,reversible:masked.reversible,maskedText:masked.text}}
       payload.local={model:opts.localModel,messages:[...messages,{role:'user',content:masked.text}]}
     }else{
@@ -524,7 +524,7 @@ export class Actions {
     store.begin({key,thread:f.id,kind,payload,text,version:q.version,consume:!delegating&&!held,files,refs,held:held?.id,meta:silenioMeta})
     requireThat(store.claim(key),'Demande déjà transmise.')
     this.emit({type:'job',thread:f.id,key,phase:'emitted'})
-    const active=this.dispatch(project,store.job(key))
+    const active=this.dispatch(project,store.job(key),silenioBefore)
     this.running.set(key,active)
     const done=active.finally(()=>this.running.delete(key))
     if(wait)return done
@@ -851,15 +851,21 @@ export class Actions {
     )
     for(const row of rows)await this.restoreMessage(row.id)
   }
-  async dispatch(p,job){
+  async dispatch(p,job,expectedProtection){
     const {key,payload,kind}=job
     this.tracer?.markJobPhase?.(key,'emitted')
     try {
       if(kind==='local'){
         this.update(key,'working',{details:{model:payload.local.model,machine:this.stationLabel,engine:'Ollama'}})
-        const rawBody=await this.local.chat(key,payload.local,payload.files,partial=>{
+        const check=()=>{
+          const policy=this.protection(job.thread)
+          requireThat(expectedProtection?JSON.stringify(policy)===expectedProtection:!policy.enabled,
+            'Silenio a changé avant la réponse locale. Relisez le message avant de le renvoyer.')
+          return policy.enabled&&policy.maskLocal
+        }
+        const rawBody=await this.local.chat(key,payload.local,check()?[]:payload.files,partial=>{
           this.emit({type:'chunk',key,thread:job.thread,text:partial})
-        })
+        },check)
         const restored=await this.restoreBody(job.thread,rawBody)
         return this.complete(key,{phase:'finished',body:restored.body,meta:restored.meta})
       }
