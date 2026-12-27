@@ -29,13 +29,16 @@ export function cleanPastedText(text) {
     .replace(/\[([^\]\n]{1,180})\]\(t3-context:\/\/v1\/file\/[^)\s]+\)/g, (_, label) => '@' + label)
 }
 
-export function extractComposerTokens(text) {
+export function extractComposerTokens(text, cursor) {
   const raw = String(text ?? '')
+  const editing = cursor == null ? null : detectTrigger(raw, cursor)
   const skills = []
   const files = []
   const seenSkills = new Set()
   const seenFiles = new Set()
-  for (const m of raw.matchAll(/(?:^|[\s([{"'«])\$([a-z][a-z0-9-]{2,40})\b/g)) {
+  for (const m of raw.matchAll(/(?:^|[\s([{"'«.,:;!?…])\$([a-z][a-z0-9-]{2,40})\b/g)) {
+    if (editing?.kind === 'skill' && editing.start === m.index + m[0].indexOf('$')
+      && !DEFAULT_SKILLS.some(item => item.id === m[1])) continue
     if (!seenSkills.has(m[1])) { seenSkills.add(m[1]); skills.push(m[1]) }
   }
   for (const m of raw.matchAll(/(?:^|[\s([{"'«])@([A-Za-z0-9._/-]{2,120})/g)) {
@@ -47,7 +50,8 @@ export function extractComposerTokens(text) {
 export function detectTrigger(text, cursor) {
   const pos = Math.max(0, Math.min(Number(cursor) || 0, text.length))
   const before = text.slice(0, pos)
-  const m = /(?:^|[\s([{"'«])([@$])([A-Za-z0-9._/-]{0,60})$/.exec(before)
+  const m = /(?:^|[\s([{"'«.,:;!?…])(\$)([a-z][a-z0-9-]{0,59}|)$/i.exec(before)
+    || /(?:^|[\s([{"'«])(@)([A-Za-z0-9._/-]{0,60})$/.exec(before)
   if (!m) return null
   const symbol = m[1]
   const query = m[2]
@@ -64,6 +68,17 @@ export function filterSuggestions(items, query) {
     return as - bs || a.id.localeCompare(b.id)
   })
   return ranked.slice(0, 8)
+}
+
+export function suggestSkills(query) {
+  const hits = filterSuggestions(DEFAULT_SKILLS, query)
+  if (hits.length || query.length < 4) return hits
+  // Une lettre oubliée dans le nom. Le choix reste explicite.
+  const q = query.toLowerCase()
+  return DEFAULT_SKILLS.filter(({id}) => {
+    const gap = [...q].findIndex((c, i) => c !== id[i])
+    return gap >= 2 && id.slice(gap + 1).startsWith(q.slice(gap))
+  }).slice(0, 8)
 }
 
 export function applySuggestion(text, trigger, id) {
@@ -115,7 +130,7 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
 
   function renderTokens() {
     if (!tokenHost) return
-    const { skills, files } = extractComposerTokens(field.value)
+    const { skills, files } = extractComposerTokens(field.value, field.selectionStart)
     const hidden=field.value.includes(marker)
     if (!hidden && !skills.length && !files.length) { tokenHost.innerHTML = ''; return }
     tokenHost.innerHTML = (hidden?'<span class="protectedToken" data-tip="Seule cette mention figurera dans le message. Le coffre remet la valeur séparément.">Secret masqué<button type="button" class="tokenDrop" data-drop-token="'+marker+'" aria-label="Retirer la mention">×</button></span>':'')+
@@ -141,7 +156,7 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
   }
 
   function renderMenu() {
-    if (!activeItems.length) { closeMenu(); return }
+    if (!activeItems.length && activeTrigger?.kind !== 'skill') { closeMenu(); return }
     if (!menuEl) {
       menuEl = document.createElement('div')
       menuEl.className = 'composerSuggest'
@@ -155,6 +170,10 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
       })
     }
     menuEl.hidden = false
+    if (!activeItems.length) {
+      menuEl.innerHTML = '<div role="option" aria-disabled="true" class="suggestRow">Aucune compétence proposée. Essayez un autre nom.</div>'
+      return
+    }
     menuEl.innerHTML = activeItems.map((it, idx) =>
       '<button type="button" role="option" class="suggestRow' + (idx === activeIndex ? ' on' : '') +
       '" data-suggest-idx="' + idx + '" aria-selected="' + (idx === activeIndex) + '">' +
@@ -179,9 +198,11 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
     const trigger = detectTrigger(field.value, field.selectionStart)
     if (!trigger) { closeMenu(); return }
     activeTrigger = trigger
-    const pool = trigger.kind === 'skill' ? DEFAULT_SKILLS : await loadProjectFiles()
-    if (!activeTrigger || activeTrigger.start !== trigger.start) return
-    activeItems = filterSuggestions(pool, trigger.query)
+    const items = trigger.kind === 'skill'
+      ? suggestSkills(trigger.query)
+      : filterSuggestions(await loadProjectFiles(), trigger.query)
+    if (activeTrigger !== trigger) return
+    activeItems = items
     activeIndex = 0
     renderMenu()
   }
@@ -292,11 +313,12 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
   return {
     handleKeydown(e) {
       if (composing || e.isComposing) return false
-      if (activeItems.length && menuEl && !menuEl.hidden) {
+      if (menuEl && !menuEl.hidden) {
+        if (e.key === 'Escape') { e.preventDefault(); closeMenu(); return true }
+        if (!activeItems.length) return false
         if (e.key === 'ArrowDown') { e.preventDefault(); activeIndex = (activeIndex + 1) % activeItems.length; renderMenu(); return true }
         if (e.key === 'ArrowUp') { e.preventDefault(); activeIndex = (activeIndex - 1 + activeItems.length) % activeItems.length; renderMenu(); return true }
         if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(activeIndex); return true }
-        if (e.key === 'Escape') { e.preventDefault(); closeMenu(); return true }
       }
       if (e.key === 'Enter' && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
         const cont = nextListContinuation(field.value, field.selectionStart)
