@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 
 pub(super) fn failure(code: &str) -> Value {
     json!({"status":"refused","code":code,"message":match code {
+        "name_conflict"=>"Ce nom est déjà utilisé. Choisissez un autre nom.",
+        "invalid_name"=>"Choisissez un nom de 1 à 80 caractères sans caractère de contrôle.",
         "agent_not_found"=>"La fiche n'est plus connue. Actualisez l'annuaire et choisissez une fiche existante.",
         "revision_conflict"=>"La fiche a changé sur un autre appareil. Actualisez-la avant de confirmer votre choix.",
         "envelope_mismatch"=>"Cet identifiant appartient à une autre action. Conservez son reçu.",
@@ -190,6 +192,35 @@ fn apply(
     device: Option<&crate::mobile::store::Device>,
 ) -> Result<Value, &'static str> {
     match request {
+        AgentTrackingRequest::Rename {
+            agent_id,
+            expected_name,
+            display_name,
+        } => {
+            use crate::agent_profile::{AgentProfileError, AgentProfileStore};
+            if device.is_some() {
+                return Err("forbidden_scope");
+            }
+            if !directory(st)?.iter().any(|a| a.agent.agent_id == *agent_id) {
+                return Err("agent_not_found");
+            }
+            // Un clic sur une carte ne doit jamais renommer une autre fiche, même inactive.
+            let mut profiles =
+                AgentProfileStore::open(&st.db_path).map_err(|_| "storage_unavailable")?;
+            let saved = profiles
+                .rename_if_current(agent_id, display_name, Some(expected_name), |_| true)
+                .map_err(|e| match e {
+                    AgentProfileError::DisplayNameConflict => "name_conflict",
+                    AgentProfileError::RevisionConflict => "revision_conflict",
+                    AgentProfileError::Invalid(_) => "invalid_name",
+                    AgentProfileError::NotFound => "agent_not_found",
+                    AgentProfileError::Sqlite(_) => "storage_unavailable",
+                })?;
+            publish_human_name_change(st, &HashSet::from([agent_id.clone()]));
+            Ok(
+                json!({"status":"ok","agent_id":agent_id,"display_name":saved.display_name,"revision":saved.revision}),
+            )
+        }
         AgentTrackingRequest::Set {
             request_id,
             agent_id,

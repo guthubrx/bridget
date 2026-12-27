@@ -688,3 +688,22 @@ test('la synchro continue suit les renommages de fils dans T3 sans écraser un r
   assert.equal(s.must('agents',a0.id).name,'Nom choisi dans Bridget')
   assert.equal(threadOf('a').title,'Autre titre T3')
 })
+
+test('supprimer la copie du Bureau ne la recrée pas et laisse la source intacte',async t=>{
+  const {removeThread}=await import('../main/thread-removal.mjs')
+  const {s,sync,archive,open,threadOf,db}=sample(t)
+  await sync.control('start')
+  await drain(sync)
+  const f=threadOf('a'),other=threadOf('b')
+  const source=()=>db.prepare('SELECT * FROM '+prefix+'threads WHERE thread_id=?').get('a')
+  const before=source()
+  removeThread(s,archive.workspace,f)
+  await sync.close()
+  const restarted=open()
+  try{
+    await drain(restarted)
+    assert.equal(s.all("SELECT * FROM origins WHERE remote='a'").length,0)
+    assert.equal(threadOf('b').id,other.id)
+    assert.deepEqual(source(),before)
+  }finally{await restarted.close()}
+})

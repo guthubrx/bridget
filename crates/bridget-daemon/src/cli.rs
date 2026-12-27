@@ -7730,6 +7730,34 @@ fn daemon_status_or_exit(command: &str, config: &DaemonConfig) -> daemon::Daemon
 }
 
 fn cmd_agents(args: &[String]) {
+    if args.first().is_some_and(|v| v == "rename") {
+        let [_, id, previous, name, format] = args else {
+            exit_argument_error(
+                "usage: bridget agents rename <UUID> <ancien nom> <nouveau nom> --json",
+            );
+        };
+        if uuid::Uuid::parse_str(id).is_err() || format != "--json" {
+            exit_argument_error("Indiquez la fiche exacte et le format --json.");
+        }
+        let request = bridget_transport::agent_tracking::AgentTrackingRequest::Rename {
+            agent_id: id.clone(),
+            expected_name: previous.clone(),
+            display_name: name.clone(),
+        };
+        match crate::communication::client::human_agent_tracking(&socket_path(), request) {
+            Ok(result) => {
+                println!("{result}");
+                if result["status"] != "ok" {
+                    crate::cli_table::exit(1);
+                }
+            }
+            Err(_) => {
+                eprintln!("Nom non confirmé. Relisez la fiche dans l’annuaire.");
+                crate::cli_table::exit(1);
+            }
+        }
+        return;
+    }
     if matches!(args.first().map(String::as_str), Some("sleep" | "wake")) {
         cmd_agent_tracking(args);
         return;

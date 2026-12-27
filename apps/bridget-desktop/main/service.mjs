@@ -4,6 +4,7 @@ import { readMarks,updateMark,markPicture } from './marks.mjs'
 import { createHash,randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
+import {removeThread} from './thread-removal.mjs'
 import { Store, line, requireThat, uuid } from './store.mjs'
 import { Bridge, enabled } from './bridge.mjs'
 import { Archive } from './archive.mjs'
@@ -295,7 +296,13 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     setQuickAccess:q=>s.setQuickAccess(q),
     businessProject:({data})=>{const bp=s.businessProject(data);disconnect();return bp},
     assignBusinessProject:({project:projectId,businessProject})=>{const row=s.assignBusinessProject(projectId,businessProject);disconnect();return withoutIdentity(row)},
-    agent:async({project:projectId,data})=>{
+    agent:async({project:projectId,data,renameCard,previous})=>{
+      if(renameCard===true){
+        const a=s.must('agents',data.id)
+        requireThat(a.project===projectId&&a.name===previous,'La fiche a changé. Actualisez la liste.')
+        const name=line(data.name,80)
+        return s.agent(projectId,{id:a.id,name:a.address?await bridge.renameContact(project(projectId),a,name):name})
+      }
       const cleaned=agentData(data)
       if(!data.id&&data.kind==='contact'){
         const p=project(projectId)
@@ -343,7 +350,23 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       safeEmit({type:'incoming'})
       return result
     },
+    removeThread:q=>{
+      requireThat(!archive.busy||!s.one('SELECT 1 FROM origins WHERE thread=?',q.id),
+        'Copie du fil en cours. Attendez la fin de la copie.')
+      return removeThread(s,workspace,q)
+    },
     editThread:async({id,patch})=>{
+      if(patch?.renameCard){
+        const f=s.getThread(id),a=s.must('agents',f.agent)
+        requireThat(a.id===patch.renameCard&&a.name===patch.previous,'La fiche a changé. Actualisez la liste.')
+        let name=line(patch.title,80)
+        if(a.address)name=await bridge.renameContact(project(a.project),a,name)
+        return s.transaction(()=>{
+          requireThat(s.must('agents',a.id).name===a.name,'Le nom a changé. Relisez la fiche.')
+          s.run('UPDATE agents SET name=?,manual_name_override=1 WHERE id=?',name,a.id)
+          return s.editThread(id,{title:name})
+        })
+      }
       const {title,archived,favorite,snoozedUntil}=patch||{}
       requireThat(archived===undefined||typeof archived==='boolean','État d’archivage invalide.')
       const prev=s.getThread(id)

@@ -5,7 +5,7 @@ import { requireThat } from './store.mjs'
 
 const locked='Transfert en cours ou terminé. Cette copie est en lecture seule.'
 const stale='Le poste responsable a changé. Actualisez le fil avant de poursuivre.'
-const byId=new Set(['editThread','draft','appendExcerpt','changeTarget','back','link'])
+const byId=new Set(['editThread','removeThread','draft','appendExcerpt','changeTarget','back','link'])
 const byThread=new Set(['send','previewProtected','sendProtected','queueOffline','fork','attachIncoming','silenioForget','writeCode'])
 const context=new AsyncLocalStorage()
 

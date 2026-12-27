@@ -383,6 +383,7 @@ export class Archive {
         s.syncAgentLabelFromT3(a.id,row.group,!!row.pin,{threadId:f.id,title:row.hasTitle?row.title:null,groupProject:row.groupProject})
         return f
       }
+      if(!row.automatic)s.run('DELETE FROM removed_sources WHERE source=? AND remote=?',origin,row.thread_id)
       const groupId=row.existing?null:this.classify(project,row)
       const a=s.agent(project,{kind:'contact',address:row.address,name:row.title,groupId,pilot:row.title.startsWith('★'),favorite:!!row.pin})
       s.syncAgentLabelFromT3(a.id,row.group,!!row.pin,{groupProject:row.groupProject})

@@ -123,7 +123,7 @@ function setDragGhost(e,text,count){
 let activeDrag=null,springTimer=null,springTarget=null
 function clearSpring(){clearTimeout(springTimer);springTimer=null;springTarget=null}
 
-export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrder,onReorder,onUnclassify,onSpringOpen}){
+export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrder,onSort,onReorder,onUnclassify,onSpringOpen}){
   let lastDrop=null
   const clearDrop=()=>{
     host.querySelectorAll('.drop-before,.drop-after,.drop-inside,.drop-invalid').forEach(el=>
@@ -141,6 +141,10 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
     const aid=row.dataset.dndAgent
     const parentLabel=row.dataset.parentLabel||null
     const isUngrouped=row.dataset.ungrouped==='1'
+    const {orderSection,orderScope}=row.dataset
+    const sameList=()=>orderScope&&activeDrag?.scope===orderScope
+    const accepts=()=>activeDrag&&(!orderScope||sameList()||isUngrouped&&activeDrag.kind==='agent'&&!activeDrag.scope)
+      &&!(activeDrag.kind==='agent'&&activeDrag.ids.includes(aid))
     row.draggable=true
     row.ondragstart=e=>{
       const order=visibleOrder()
@@ -154,7 +158,7 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
           fromById[id]=node?.dataset.parentLabel||null
         }
       }
-      activeDrag={kind:'agent',ids,fromLabel:parentLabel,fromById}
+      activeDrag={kind:'agent',ids,fromLabel:parentLabel,fromById,scope:row.dataset.orderScope}
       if(e.dataTransfer){
         e.dataTransfer.effectAllowed='copyMove'
         e.dataTransfer.setData('text/plain',JSON.stringify(activeDrag))
@@ -167,9 +171,8 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
     }
     row.ondragend=cleanup
     row.ondragover=e=>{
-      if(!activeDrag||row.dataset.quick==='1')return
-      if(activeDrag.kind==='agent'&&activeDrag.ids.includes(aid))return
-      if(isUngrouped){
+      if(!accepts())return
+      if(isUngrouped&&!sameList()){
         if(activeDrag.kind!=='agent')return
         e.preventDefault()
         if(lastDrop!==row){clearDrop();clearSpring();row.classList.add('drop-inside');lastDrop=row}
@@ -187,9 +190,19 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
       }
     }
     row.ondrop=e=>{
-      if(!activeDrag||row.dataset.quick==='1')return
+      if(!accepts())return
       e.preventDefault()
       const current=activeDrag
+      if(sameList()){
+        const rows=[...host.querySelectorAll('.aRow[data-order-scope]')].filter(n=>n.dataset.orderScope===orderScope)
+        const existing=rows.map(n=>({kind:'agent',id:n.dataset.dndAgent}))
+        const refs=existing.filter(r=>current.ids.includes(r.id))
+        const rect=row.getBoundingClientRect()
+        const pos=e.clientY-rect.top<rect.height/2?'before':'after'
+        cleanup()
+        if(refs.length===current.ids.length)onSort(orderSection,computeInsertList(existing,refs,{kind:'agent',id:aid},pos).map(r=>r.id))
+        return
+      }
       if(isUngrouped){
         cleanup()
         if(current.kind==='agent')onUnclassify(current.ids)
