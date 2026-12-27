@@ -504,6 +504,21 @@ class RulesTests(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_reconnexion_conseille_sans_autoriser_un_rejeu(self):
+        for code, action in [
+            ("RoleHandshakeRequired", "bridget_send"),
+            ("auxiliary_identity_unproven", "bridget_auto_delegate"),
+            ("identity_unavailable", "bridget_thread"),
+            ("identity_unavailable", "bridget_wake"),
+            ("binding_read_timeout", "bridget_task_status"),
+            ("binding_transport_unavailable", "bridget_specialists"),
+        ]:
+            with self.subTest(code=code, action=action):
+                result = evaluate(code, action, blocking=True)
+                self.assertEqual(result["verdict"], "send")
+                self.assertIn("bridget_status", result["guidance"])
+                self.assertIn("reçu", result["guidance"])
+
     def test_remote_start_preserves_evidence_and_never_filters(self):
         prefix = "remote_start_failed:"
         for reason, category in [

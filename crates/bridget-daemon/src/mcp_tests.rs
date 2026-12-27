@@ -8961,3 +8961,78 @@ fn spec350_navigation_exige_le_titulaire_et_ne_rejoue_aucun_geste() {
     );
     std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn inc603a8d08_reliaison_limitee_aux_lectures_sans_mutation() {
+    for (name, action, lecture) in [
+        ("bridget_specialists", "search", true),
+        ("bridget_specialists", "assign", false),
+        ("bridget_wake", "list", true),
+        ("bridget_wake", "schedule", false),
+        ("bridget_wake", "cancel", false),
+        ("bridget_wake", "update", false),
+        ("bridget_thread", "read", true),
+        ("bridget_thread", "ack", false),
+        ("bridget_thread", "post", false),
+        ("bridget_thread", "catch_up", false),
+        ("bridget_auto_delegate", "list", false),
+    ] {
+        let args = json!({"action":action});
+        assert_eq!(
+            is_readonly_hot_reload_relink_tool(name, args.as_object().unwrap()),
+            lecture,
+            "{name} {action}"
+        );
+    }
+}
+
+#[test]
+fn incd50f675f_reprise_sur_refus_structure_seulement_et_bornee() {
+    for (name, action, status, code, expected) in [
+        ("bridget_thread", "read", "error", "identity_unavailable", 2),
+        ("bridget_wake", "list", "refused", "identity_unavailable", 2),
+        (
+            "bridget_wake",
+            "cancel",
+            "refused",
+            "identity_unavailable",
+            1,
+        ),
+        (
+            "bridget_wake",
+            "schedule",
+            "refused",
+            "identity_unavailable",
+            1,
+        ),
+        ("bridget_thread", "post", "error", "identity_unavailable", 1),
+        ("bridget_thread", "ack", "error", "identity_unavailable", 1),
+        ("bridget_thread", "read", "ok", "identity_unavailable", 1),
+        ("bridget_thread", "read", "error", "forbidden", 1),
+        ("bridget_send", "read", "error", "identity_unavailable", 1),
+    ] {
+        let args = json!({"action":action});
+        let mut count = 0;
+        let result = execute_with_read_relink(name, args.as_object().unwrap(), || {
+            count += 1;
+            Ok(if count == 1 {
+                json!({"status":status,"code":code,"detail":"identity_unavailable"})
+            } else {
+                json!({"status":"ok"})
+            })
+        })
+        .unwrap();
+        assert_eq!(count, expected, "{name} {action}");
+        assert_eq!(result["status"], if expected == 2 { "ok" } else { status });
+    }
+    let args = json!({"action":"read"});
+    let mut count = 0;
+    let refused = json!({"status":"error","code":"identity_unavailable"});
+    let result = execute_with_read_relink("bridget_thread", args.as_object().unwrap(), || {
+        count += 1;
+        Ok(refused.clone())
+    })
+    .unwrap();
+    assert_eq!(count, 1 + READONLY_HOT_RELOAD_BACKOFFS.len());
+    assert_eq!(result, refused);
+}

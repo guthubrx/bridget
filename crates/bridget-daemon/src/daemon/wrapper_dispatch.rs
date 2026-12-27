@@ -3328,8 +3328,14 @@ pub(super) fn on_thread_request(
                     version: bridget_transport::protocol::THREAD_CONTRACT_VERSION,
                     result: crate::threads::error(
                         "identity_unavailable",
-                        "identité active requise",
-                        false,
+                        "Vérifiez la liaison avec bridget_status. Identité active requise pour cet appel au fil. Reprenez uniquement la lecture après reconnexion. Vérifiez le reçu avant toute écriture. Signalez un refus persistant.",
+                        matches!(
+                            &request.request,
+                            bridget_transport::protocol::ThreadAction::List { .. }
+                                | bridget_transport::protocol::ThreadAction::Show { .. }
+                                | bridget_transport::protocol::ThreadAction::Read { .. }
+                                | bridget_transport::protocol::ThreadAction::History { .. }
+                        ),
                     ),
                 },
             });
