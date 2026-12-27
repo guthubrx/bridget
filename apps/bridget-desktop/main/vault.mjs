@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { Keeper,lineOK,newTitle } from './vault-reader.mjs'
 import { guardText,scanSecrets } from '../renderer/secret-text.mjs'
 import { UseLog,uuidValue,actionRequest } from './vault-action.mjs'
-import { receiveKey,rsa,seal,unseal } from '../renderer/vault-packet.mjs'
+import { VaultBrowsers } from './vault-browsers.mjs'
+import { receiveKey,rsa,seal,unseal,importBrowserKey,browserProof,verifyBrowser } from '../renderer/vault-packet.mjs'
 import { publicUrl } from './browser-network.mjs'
 
 const closed='Coffre verrouillé. Ouvrez-le sur le Mac propriétaire.'
@@ -54,6 +55,7 @@ export class Vault {
     this.entries=new Map()
     this.executing=new Set()
     this.routes=new Set()
+    this.browsers=new VaultBrowsers(home)
     this.log=new UseLog(home,'usages')
     this.generation=0
     this.timer=setInterval(()=>this.expire(),10000)
@@ -65,6 +67,7 @@ export class Vault {
       this.holds.delete(row.hold.id)
       row.hold=null
     }
+    row.enroll=null
     row.join=0
   }
   detach(row){
@@ -75,6 +78,7 @@ export class Vault {
   forget(from,device){
     const route=routeOf(from,device)
     for(const row of this.links.values())if(row.route===route)this.detach(row)
+    if(device)this.browsers.remove(route)
   }
   lock(retire=false){
     ++this.generation
@@ -82,6 +86,7 @@ export class Vault {
     this.reopen=false
     this.entries.clear()
     const reader=this.reader
+    this.file=null
     this.reader=null
     this.pair=null
     for(const row of this.links.values()){
@@ -89,6 +94,7 @@ export class Vault {
       row.planning=null
       if(retire)row.retired=true
       row.granted=false
+      row.auth=null
       if(!row.local||!row.key)this.links.delete(row.id)
     }
     this.closing=reader?reader.close():this.closing
@@ -107,7 +113,7 @@ export class Vault {
     const now=Date.now()
     for(const row of this.links.values()){
       if(row.until<=now)this.detach(row)
-      else if(row.join&&row.join<=now){row.join=0;row.refused=true}
+      else if(row.join&&row.join<=now){this.drop(row);row.refused=true}
       else if(row.hold?.expires<=now)this.drop(row)
     }
   }
@@ -140,7 +146,7 @@ export class Vault {
       const exported=await crypto.subtle.exportKey('spki',publicKey)
       demand(key===this.pair&&room())
       const label=this.peers.find(item=>item.id===from)?.label||from
-      this.links.set(id,{id,from,route,local,source:label+(device?' · Web':''),seq:0,until:Date.now()+minute})
+      this.links.set(id,{id,from,route,local,web:!!device,source:label+(device?' · Web':''),seq:0,until:Date.now()+minute})
       return {id,publicKey:Buffer.from(exported).toString('base64')}
     }
     const row=this.links.get(p.id)
@@ -150,9 +156,9 @@ export class Vault {
       row.opening=true
       try{
         const {privateKey}=await this.pair
-        const {key,mark}=await receiveKey(privateKey,row.id,p.boxed)
+        const {key,mark,binding}=await receiveKey(privateKey,row.id,p.boxed)
         demand(this.links.get(row.id)===row&&row.until>Date.now())
-        Object.assign(row,{key,mark,until:Date.now()+(local?12*60:3)*minute})
+        Object.assign(row,{key,mark,binding,until:Date.now()+(local?12*60:3)*minute})
         return await seal(key,row.id+'/accepted',{mark,local})
       }catch{this.detach(row);throw new Refusal(refused)}
     }
@@ -167,7 +173,7 @@ export class Vault {
     try{
       const value=await this.dispatch(row,q,file)
       if(q.op==='apply')row.receipt=q.id
-      demand(!this.closed&&this.links.get(row.id)===row)
+      demand(!this.closed&&(q.op==='lock'||this.links.get(row.id)===row))
       response={ok:true,value}
     }catch(error){response={ok:false,hint:error instanceof Refusal?error.message:refused}}
     return seal(row.key,scope+'/response',response)
@@ -177,7 +183,13 @@ export class Vault {
     for(const name of this.reader.names)if(scanSecrets(name).text===name)this.entries.set(randomUUID(),name)
   }
   async unlock(row,q,file){
-    demand(row.local&&!row.retired&&!this.owner&&!this.opening,'Fermez la session précédente sur le Mac.')
+    const remote=!row.local
+    demand(!row.retired&&!row.join&&!row.granted)
+    if(remote){
+      demand(q.op==='unlock'&&row.auth&&row.auth===this.browsers.find(row.route))
+      file=row.auth.file
+    }
+    demand(!this.owner&&!this.opening,'Verrouillez le coffre dans la fenêtre qui l’utilise avant de le rouvrir ici.')
     if(q.op==='unlock'){
       demand(typeof file==='string'&&lineOK(q.password),'Choisissez le fichier et saisissez le mot de passe sur le Mac.')
       this.opening=row
@@ -188,12 +200,14 @@ export class Vault {
         await reader.open(file,q.password)
         demand(this.opening===row&&this.reader===reader&&!reader.dead)
         this.index()
+        this.file=file
       }catch(error){
         if(this.reader===reader)await this.lock()
         throw new Refusal(error.message.includes('Déverrouillage refusé')?error.message:'Impossible d’ouvrir ce fichier. Vérifiez les droits, le format KDBX et KeePassXC.')
       }
       this.opening=null
     }
+    if(remote)row.until=Date.now()+30*minute
     this.owner=row
     row.granted=true
     return this.status(row)
@@ -205,6 +219,18 @@ export class Vault {
     const granted=this.valid(row),owner=this.issuer(row)
     const result={open:granted,local:row.local,reader:granted&&!!this.reader,join:row.join||0,
       refused:!!row.refused,until:row.until,hold:granted&&row.hold?this.summary(row.hold):null}
+    if(row.web&&!granted){
+      const grant=this.browsers.find(row.route)
+      result.browser=true
+      result.grant=grant?.id
+      result.invite=row.join?row.invite:undefined
+      result.occupied=!!(this.owner||this.opening)
+    }
+    if(row.local){
+      result.webOpen=!!this.owner?.web
+      result.browsers=this.browsers.rows.map(({id,source,at,mark})=>({id,source,at,mark}))
+    }
+    if(granted&&row.web&&row===this.owner)result.webOwner=true
     if(granted)result.targets=this.peers.map(({id,label})=>({id,label}))
     if(granted&&!owner)result.unknown=this.log.unknown(row.route).filter(v=>!this.executing.has(v.id))
     if(owner||row.local&&!this.owner){
@@ -213,7 +239,7 @@ export class Vault {
       result.authorized=[]
       for(const guest of this.links.values())if(!guest.local&&guest.key){
         const via={source:guest.source,mark:guest.mark}
-        if(guest.join)result.requests.push({id:guest.invite,expires:guest.join,...via})
+        if(guest.join)result.requests.push({id:guest.invite,expires:guest.join,enroll:!!guest.enroll,...via})
         if(guest.granted)result.authorized.push({id:guest.invite,...via})
         if(guest.hold&&!guest.hold.approved)result.requests.push({...via,...this.summary(guest.hold)})
       }
@@ -225,12 +251,21 @@ export class Vault {
     demand(this.issuer(row)&&typeof q.yes==='boolean')
     const guest=this.guest(q.id)
     if(guest&&guest.join>Date.now()){
+      if(guest.enroll&&q.yes){
+        demand(q.op==='remember'&&this.reader&&this.file,'Ouvrez votre base KeePassXC sur le Mac pour autoriser ce navigateur.')
+        this.browsers.add(guest,this.file)
+        this.drop(guest)
+        return true
+      }
+      demand(q.op==='decide')
+      guest.enroll=null
       guest.join=0
       guest.granted=q.yes
       guest.refused=!q.yes
       guest.until=Date.now()+(q.yes?30:1)*minute
       return true
     }
+    demand(q.op==='decide')
     const h=this.holds.get(q.id)
     demand(h&&h.expires>Date.now()&&!h.approved&&!h.row.local&&this.valid(h.row))
     if(q.yes)h.approved=true
@@ -244,12 +279,12 @@ export class Vault {
     demand(source||q.context.post===this.id)
     const display={post:source?.label||this.id,threadName:q.context.threadName||'Conversation non renseignée',
       agentName:q.context.agentName||(q.context.agent==='utilisateur'?'Aucun':'Nom non disponible')}
-    demand(!this.log.unknown(row.route).length,'Vérifiez sur le Mac la dernière remise sans confirmation avant tout nouvel usage.')
+    demand(!this.log.unknown(row.route).length,'Vérifiez la dernière remise sans confirmation avant tout nouvel usage.')
     demand(!row.hold&&!row.planning&&!row.applying,'Terminez ou annulez la demande précédente.')
     const entry=this.entries.get(q.entry)
     demand((!q.entry&&lineOK(q.pasted))||(entry&&q.pasted===undefined))
     const id=randomUUID()
-    const h={id,row,where,display,gen,mode:q.mode,entry,name:entry||'Valeur collée',approved:row.local}
+    const h={id,row,where,display,gen,mode:q.mode,entry,name:entry||'Valeur collée',approved:row===this.owner}
     row.planning=id
     try{
       if(q.mode==='save'){
@@ -285,7 +320,7 @@ export class Vault {
     const session=()=>this.valid(row)&&this.generation===h.gen
     const allowed=()=>session()&&h.expires>Date.now()
     demand(h&&h.approved&&h.id===q.id&&h.where===context(q.context)&&allowed()&&!row.applying)
-    demand(!this.log.unknown(row.route).length,'Vérifiez le résultat précédent sur le Mac avant de recommencer.')
+    demand(!this.log.unknown(row.route).length,'Vérifiez le résultat précédent avant de recommencer.')
     demand(!this.routes.has(row.route),'Une remise est en cours sur cet appareil.')
     row.hold=null
     this.holds.delete(h.id)
@@ -341,14 +376,39 @@ export class Vault {
   }
   async dispatch(row,q,file){
     if(q.op==='status')return this.status(row)
-    if(q.op==='unlock'||q.op==='temporary')return this.unlock(row,q,file)
-    if(q.op==='lock'){
-      if(row.local)await this.lock(true)
-      else{this.drop(row);row.granted=false}
+    if(q.op==='revoke'){
+      demand(row.local&&uuidValue(q.id))
+      const grant=this.browsers.rows.find(b=>b.id===q.id)
+      demand(grant)
+      this.browsers.remove(grant.route)
+      for(const peer of this.links.values())if(peer.route===grant.route)this.detach(peer)
       return true
     }
-    if(q.op==='join'){
+    if(q.op==='identify'||q.op==='authenticate'){
+      const grant=this.browsers.find(row.route)
+      demand(row.web&&grant&&!row.join&&!row.granted&&!row.auth)
+      const key=await importBrowserKey(grant.key)
+      if(q.op==='identify')return browserProof(key,'mac',row.binding)
+      demand(await verifyBrowser(key,'web',row.binding,q.proof))
+      demand(grant===this.browsers.find(row.route)&&this.links.get(row.id)===row&&!row.join&&!row.granted)
+      row.auth=grant
+      row.until=Date.now()+3*minute
+      return this.status(row)
+    }
+    if(q.op==='unlock'||q.op==='temporary')return this.unlock(row,q,file)
+    if(q.op==='lock'){
+      if(row.local||row===this.owner||row===this.opening)await this.lock(row.local)
+      else{this.drop(row);row.granted=false;row.auth=null}
+      return true
+    }
+    if(q.op==='join'||q.op==='enroll'){
+      if(q.op==='enroll'){
+        demand(row.web&&!this.browsers.find(row.route)&&typeof q.token==='string'&&/^[A-Za-z0-9+/]{43}=$/.test(q.token))
+      }
       demand(!row.local&&!row.granted&&!row.join)
+      demand(!this.owner?.web,'Ce coffre est déjà ouvert dans un navigateur. Verrouillez-le avant de demander l’accès.')
+      row.auth=null
+      row.enroll=q.op==='enroll'?q.token:null
       row.refused=false
       row.invite=randomUUID()
       row.join=Date.now()+2*minute
@@ -363,14 +423,15 @@ export class Vault {
       return true
     }
     if(q.op==='ack'){
-      demand(row.local&&(!this.owner||this.issuer(row))&&uuidValue(q.id)&&!this.executing.has(q.id)&&
-        this.log.unknown().some(v=>v.id===q.id))
+      const ownWeb=row.web&&row===this.owner&&this.valid(row)
+      demand((ownWeb||row.local&&(!this.owner||this.issuer(row)))&&uuidValue(q.id)&&!this.executing.has(q.id)&&
+        this.log.unknown(ownWeb?row.route:'').some(v=>v.id===q.id))
       this.log.finish(q.id)
       return true
     }
     if(q.op==='cancel'){row.planning=null;this.drop(row);return true}
     demand(this.valid(row),closed)
-    if(q.op==='decide')return this.decide(row,q)
+    if(q.op==='decide'||q.op==='remember')return this.decide(row,q)
     if(q.op==='remove'){
       const guest=this.guest(q.id)
       demand(this.issuer(row)&&guest?.granted)

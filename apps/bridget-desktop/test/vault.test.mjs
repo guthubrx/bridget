@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync, rmSync, readdirSync, readFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { statSync,mkdtempSync, realpathSync, rmSync, readdirSync, readFileSync } from 'node:fs'
+import { randomBytes,randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Vault } from '../main/vault.mjs'
-import { exchange } from '../renderer/vault-packet.mjs'
+import { VaultBrowsers } from '../main/vault-browsers.mjs'
+import { exchange,importBrowserKey,browserProof,verifyBrowser } from '../renderer/vault-packet.mjs'
 import { sample,present,witness } from './vault-witness.mjs'
 
 const context=()=>({post:'poste',thread:randomUUID(),agent:randomUUID()})
@@ -306,4 +307,121 @@ test('un fichier déjà modifié avant publication ne crée pas de faux reçu en
   await assert.rejects(owner.ask({op:'apply',id,context:place}),/changé/)
   assert.equal(broker.log.unknown().length,0)
   assert.equal(broker.owner,null)
+})
+
+test('Le navigateur exige une base ouverte et un accord distinct de la fenêtre',async t=>{
+  const {talk,broker}=setup(t)
+  const owner=await exchange(talk('source'))
+  const web=await exchange(talk('poste',randomUUID()))
+  const token=randomBytes(32).toString('base64')
+  await owner.ask({op:'temporary'})
+  await assert.rejects(owner.ask({op:'enroll',token}))
+  const pending=await web.ask({op:'enroll',token})
+  const id=pending.invite
+  await assert.rejects(owner.ask({op:'remember',yes:true,id}),/base KeePassXC/)
+  await assert.rejects(owner.ask({op:'decide',yes:true,id}))
+  await assert.rejects(web.ask({op:'remember',yes:true,id}))
+  await owner.ask({op:'decide',yes:false,id})
+  assert.equal((await web.ask({op:'status'})).refused,true)
+  await assert.rejects(web.ask({op:'identify'}))
+  assert.equal(broker.browsers.rows.length,0)
+})
+
+test('KeePassXC depuis le Web après fermeture, liaison vérifiée, base imposée et révocation',{skip:!present},async t=>{
+  const w=witness()
+  t.after(w.clean)
+  const {talk,broker,during,effects,home}=setup(t)
+  const token=randomBytes(32).toString('base64'),device=randomUUID()
+  const key=await importBrowserKey(token)
+  assert.equal(key.extractable,false)
+  const owner=await exchange(talk('source','',w.file))
+  await owner.ask({op:'unlock',password:w.password},true)
+  const visitor=await exchange(talk('poste',device))
+  const {invite:id}=await visitor.ask({op:'enroll',token})
+  const [{mark,enroll}]=(await owner.ask({op:'status'})).requests
+  assert.ok(enroll)
+  assert.equal(mark,visitor.mark)
+  await owner.ask({op:'remember',yes:true,id})
+  await assert.rejects(visitor.ask({op:'search',query:''}))
+  await assert.rejects(visitor.ask({op:'revoke',id}))
+  const file=join(home,'navigateurs.json')
+  assert.equal(statSync(file).mode&0o777,0o600)
+  assert.equal(new VaultBrowsers(home).rows[0].id,id)
+  broker.forget('source','')
+  await broker.closing
+  const another=await exchange(talk('poste',randomUUID()))
+  assert.equal((await another.ask({op:'status'})).grant,undefined)
+  await assert.rejects(another.ask({op:'identify'}))
+  const web=await exchange(talk('poste',device,'/inexistant.kdbx'))
+  const status=await web.ask({op:'status'})
+  assert.equal(status.grant,id)
+  assert.ok(!JSON.stringify(status).includes(w.file))
+  await assert.rejects(web.ask({op:'unlock',password:w.password}))
+  const mac=await web.ask({op:'identify'})
+  assert.ok(await verifyBrowser(key,'mac',web.binding,mac))
+  await assert.rejects(web.ask({op:'authenticate',proof:mac}))
+  const proof=await browserProof(key,'web',web.binding)
+  await web.ask({op:'authenticate',proof})
+  await assert.rejects(web.ask({op:'temporary'}))
+  const next=await exchange(talk('poste',device))
+  await assert.rejects(next.ask({op:'authenticate',proof}))
+  await assert.rejects(next.ask({op:'unlock',password:w.password}))
+  await web.ask({op:'unlock',password:w.password,file:'/inexistant.kdbx'},true)
+  const [{id:entry}]=await web.ask({op:'search',query:'exemple'})
+  const place=context()
+  const hold=await web.ask({op:'prepare',mode:'use',entry,context:place,target:'poste',action})
+  assert.equal(effects.length,0)
+  assert.equal(hold.approved,true)
+  await assert.rejects(web.ask({op:'apply',id:hold.id,context:context()}))
+  await web.ask({op:'apply',id:hold.id,context:place})
+  await web.ask({op:'received',id:hold.id})
+  assert.deepEqual(effects,[hold.id])
+  const macWindow=await exchange(talk('source'))
+  assert.equal((await macWindow.ask({op:'status'})).webOpen,true)
+  await assert.rejects(macWindow.ask({op:'search',query:''}))
+  await macWindow.ask({op:'revoke',id})
+  await assert.rejects(web.ask({op:'search',query:''}))
+  assert.equal(broker.owner,null)
+  assert.equal(new VaultBrowsers(home).rows.length,0)
+  assert.ok(!during.some(s=>[token,w.password,w.key,w.file].some(value=>s.includes(value))))
+  w.clear(home)
+})
+
+test('La perte du droit du portail retire la liaison et le délai ferme la base Web',{skip:!present},async t=>{
+  const w=witness()
+  t.after(w.clean)
+  const {talk,broker,home}=setup(t)
+  const token=randomBytes(32).toString('base64'),device=randomUUID()
+  const owner=await exchange(talk('source','',w.file))
+  await owner.ask({op:'unlock',password:w.password},true)
+  const pending=await exchange(talk('poste',device))
+  const {invite:id}=await pending.ask({op:'enroll',token})
+  await owner.ask({op:'remember',yes:true,id})
+  await owner.ask({op:'lock'})
+  const visit=async()=>{
+    const ch=await exchange(talk('poste',device))
+    const proof=await browserProof(await importBrowserKey(token),'web',ch.binding)
+    await ch.ask({op:'authenticate',proof})
+    return ch
+  }
+  const first=await visit()
+  await assert.rejects(first.ask({op:'unlock',password:sample()}))
+  assert.equal(broker.owner,null)
+  const web=await visit()
+  await web.ask({op:'unlock',password:w.password})
+  const until=broker.owner.until
+  assert.ok(until<=Date.now()+1800000)
+  await web.ask({op:'status'})
+  assert.equal(broker.owner.until,until)
+  broker.owner.until=Date.now()-1
+  broker.expire()
+  await broker.closing
+  assert.equal(broker.reader,null)
+  const fresh=await visit()
+  await fresh.ask({op:'unlock',password:w.password})
+  await fresh.ask({op:'lock'})
+  assert.equal(broker.owner,null)
+  broker.forget('poste',device)
+  assert.equal(new VaultBrowsers(home).rows.length,0)
+  await assert.rejects(visit())
 })
