@@ -207,7 +207,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .heldText{flex:1;min-width:0;padding-top:4px}
 .heldText p{margin:0;font-size:.84375rem;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-line}
 .heldText .refChips{margin-bottom:4px}
-.heldNote{display:flex;align-items:center;gap:5px;font-size:.75rem;margin-top:3px}
+.heldNote{overflow-wrap:anywhere;display:flex;align-items:center;gap:5px;font-size:.75rem;margin-top:3px}
 .heldNote.warn{color:var(--warn)}
 .heldActions{display:flex;align-items:center;flex:none}
 .heldActions .bt{height:28px;color:var(--muted)}

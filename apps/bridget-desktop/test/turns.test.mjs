@@ -268,3 +268,77 @@ test('le texte modifié pendant le contrôle et le destinataire périmé ne sont
   await assert.rejects(actions.held({id:waiting,operation:'now'}),/ne confirme plus/)
   assert.equal(calls.length,0)
 })
+
+test('fil classé ailleurs : arrêt et consigne ciblent uniquement le dossier source confirmé',async t=>{
+  const {store,src,recipient,f,a,p,control,actions,send,openSocket,commands,bridge}=sample(t)
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'source-pilote-')))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const source=store.project(root,join(root,'.git'))
+  store.editProject(source.id,{settings:{bridget:true}})
+  store.run('UPDATE origins SET originRoot=? WHERE thread=?',root,f.id)
+  src.db.prepare("UPDATE projection_projects SET workspace_root=? WHERE project_id='one'").run(root)
+  assert.equal(control(),null)
+  const group={id:randomUUID(),name:'Équipe'}
+  store.syncAgentProjectFromT3(a.id,group)
+  const setGroup=g=>src.db.prepare("UPDATE "+prefix+"threads SET payload_json=? WHERE thread_id='a'").run(JSON.stringify({group:g}))
+  setGroup(group)
+  const live=control()
+  assert.ok(live?.now)
+  const {waiting}=await send('Vérifier la façade')
+  const sent=[]
+  bridge.directory=async project=>{
+    assert.equal(project.id,source.id)
+    return [{...recipient,root:source.common}]
+  }
+  bridge.call=async(project,action,args)=>{
+    sent.push([project.id,action,args.intent,args.to])
+    return {status:'accepted',id:args.id}
+  }
+  const stop=()=>stopFollowed(actions,f.id,live.id,async()=>openSocket(true))
+  setGroup({...group,id:randomUUID()})
+  await assert.rejects(stop(),/ne confirme plus/)
+  assert.equal(commands.length,0)
+  setGroup(group)
+  store.editProject(source.id,{settings:{bridget:false}})
+  assert.equal(control(),null)
+  store.editProject(source.id,{settings:{bridget:true}})
+  await actions.held({operation:'now',id:waiting})
+  assert.deepEqual(sent,[[source.id,'bridget_send','steer',recipient.address]])
+  await stop()
+  assert.equal(commands.length,1)
+  assert.equal(store.getThread(f.id).project,p.id)
+})
+
+test('une capture en attente suit uniquement la réponse vérifiée, une seule fois',async t=>{
+  const {store,f,actions,send,recipient,calls,control}=sample(t)
+  const files=[{id:randomUUID(),name:'Écran.png'}]
+  store.draft(f.id,store.getThread(f.id).version,{text:'',files})
+  const {waiting}=await send('')
+  const expected={thread:f.id,target:f.target,control:control().id,text:''}
+  const submit=()=>actions.held({operation:'now',id:waiting,expected})
+  let copies=0
+  actions.workspace.content=async(project,entries)=>{
+    assert.equal(project.id,f.project)
+    assert.deepEqual(entries,files)
+    return [{source:entries[0]}]
+  }
+  actions.workspace.deliverParts=async(parts,host,permitted)=>{
+    assert.equal(host,localHost)
+    assert.ok(permitted())
+    copies++
+    parts[0].reference={nom:files[0].name,chemin:'/copie/test.png',octets:30}
+  }
+  recipient.host='autre'
+  await assert.rejects(submit(),/ne confirme plus/)
+  assert.equal(copies,0)
+  assert.equal(calls.length,0)
+  recipient.host=localHost
+  await submit()
+  assert.equal(copies,1)
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.intent,'steer')
+  assert.match(calls[0].args.body,/Écran.png/)
+  assert.deepEqual(store.thread(f.id).messages.at(-1).files,files)
+  await assert.rejects(submit(),/plus en attente/)
+  assert.equal(calls.length,1)
+})

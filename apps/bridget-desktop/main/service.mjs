@@ -451,7 +451,8 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     seen:({id,alerts})=>s.markSeen(id,alerts),
     alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
     catalogue:({id,force})=>bridge.catalogue(project(id),force),
-    directory:async({id,all,thread})=>{
+    directory:async({id,all,thread,terminalQuery})=>{
+      if(typeof terminalQuery==='string')return bridge.terminalNames(project(id),terminalQuery)
       const rows=await bridge.directory(project(id),all===true)
       const f=thread&&s.getThread(thread)
       const origin=f?.project===id?s.desktopThreadProject(f):null

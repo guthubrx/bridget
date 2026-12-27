@@ -18,7 +18,7 @@ const source=join(homedir(),'.t3/userdata')
 const missing='Le poste ne confirme plus la réponse en cours. Actualisez le fil. Aucune commande transmise.'
 const interrupted='Arrêt à vérifier dans le fil. La liaison a été interrompue après la demande. Aucun nouvel envoi.'
 const proof=(f,link,run)=>createHash('sha256').update(JSON.stringify(
-  [f.id,f.target,f.project,link.address,link.root,link.common,link.originRoot,link.remote,run])).digest('hex')
+  [f.id,f.target,f.project,link.address,link.root,link.common,link.originRoot,link.remote,run,...(link.sourceProof||[])])).digest('hex')
 const inProgress=new Set(['running','starting','preparing','waiting'])
 
 // Une seule lecture indexée par fil. Un tour hérité, un autre projet ou
@@ -38,14 +38,26 @@ export function followedTurn(archive,f,previous){
     if(row?.workspace_root!==link.originRoot||!isAbsolute(link.originRoot))return null
     // L'import garde le chemin d'origine mais Workspace.project enregistre
     // sa cible réelle. Un lien déplacé depuis l'import invalide la commande.
-    if(link.originRoot!==link.root&&realpathSync.native(link.originRoot)!==link.root)return null
+    let project=f.project
+    if(link.originRoot!==link.root&&realpathSync.native(link.originRoot)!==link.root){
+      // Un agent peut être classé dans un autre dépôt que son fil. Exiger
+      // le dossier importé exact, déjà ouvert, et le même groupe confirmé.
+      const owner=archive.s.desktopThreadProject(f)
+      const source=archive.s.one('SELECT id FROM projects WHERE root=?',link.originRoot)
+      if(!owner||owner.thread_id!==thread||owner.address!==link.address||!source||
+        realpathSync.native(link.originRoot)!==link.originRoot||!archive.confirmsProject(owner))return null
+      const p=archive.s.must('projects',source.id)
+      if(!enabled(archive.s,p,'bridget')||!enabled(archive.s,archive.s.must('projects',f.project),'bridget'))return null
+      project=p.id
+      link.sourceProof=[p.id,p.identity,p.common,owner.group_id,owner.business_project]
+    }
     const rows=reader.read(`SELECT run_id,status FROM @pruns
       WHERE thread_id=? AND completed_at IS NULL AND status IN ('queued','preparing','starting','running','waiting') AND status<>'queued'
       ORDER BY ordinal DESC LIMIT 2`,thread)
     if(rows.length>1)return null
     const run=rows[0]?.run_id
     const prior=previous&&reader.read('SELECT status,completed_at FROM @pruns WHERE thread_id=? AND run_id=?',thread,previous)[0]
-    return {thread,address:link.address,root:link.root,run,id:run?proof(f,link,run):null,
+    return {thread,address:link.address,root:link.originRoot,project,run,id:run?proof(f,link,run):null,
       stopRequested:!!previous&&archive.s.pref('stop:'+f.id)?.id===proof(f,link,previous),
       previous:prior?.completed_at?prior.status:inProgress.has(prior?.status)?'working':null}
   }catch{return null}
@@ -56,7 +68,7 @@ export async function verifyFollowed({bridge,archive,store},f,expected){
   const valid=()=>followedTurn(archive,store.getThread(f.id))
   const live=valid()
   requireThat(expected&&live?.id===expected,missing)
-  const project=store.must('projects',f.project)
+  const project=store.must('projects',live.project)
   requireThat(enabled(store,project,'bridget'),missing)
   const [[address],agents]=await Promise.all([archive.identify([live.thread]),bridge.directory(project,true,0)])
   const agent=agents.find(a=>a.address===address)

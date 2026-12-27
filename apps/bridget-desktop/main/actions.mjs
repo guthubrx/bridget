@@ -605,9 +605,13 @@ export class Actions {
   async pushHeld(row,expected){
     const {store}=this,f=store.getThread(row.thread)
     // Refuser un clic antérieur à un changement de réponse ou de destinataire.
-    if(expected!==undefined)requireThat(expected?.thread===f.id&&expected.target===f.target&&
-      expected.control===(this.control(store.thread(f.id))?.id??null)&&expected.text===row.text,
-      'La réponse, le texte ou le destinataire a changé. Vérifiez le message en attente.')
+    if(expected!==undefined){
+      requireThat(expected?.thread===f.id&&expected.target===f.target,
+        'Le fil ou le destinataire a changé. Vérifiez le destinataire avant de poursuivre.')
+      requireThat(expected.text===row.text,'Le texte a changé. Relisez le message en attente.')
+      requireThat(expected.control===(this.control(store.thread(f.id))?.id??null),
+        'La réponse a changé. Ce clic n’a rien envoyé. Vérifiez le fil et les messages en attente.')
+    }
     store.waiting.editable(row)
     requireThat(!f.archived,'Rouvrez cet échange avant d’envoyer.')
     requireThat(store.waiting.list(f.id).every(w=>w.state==='held'),'Un autre message est en cours de remise ou à vérifier. Traitez-le d’abord.')
@@ -627,13 +631,30 @@ export class Actions {
     }
     const active=live?null:store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)
     requireThat(row.target===f.target&&(live?.run||active&&uuid(active.child)&&active.payload.target===row.target),'L’agent ne peut pas encore recevoir ce message. Il partira à la fin du travail en cours.')
-    requireThat(!row.files.length,'Un message avec une pièce jointe part à la fin du travail en cours.')
-    const p=store.must('projects',f.project)
+    requireThat(live||!row.files.length,'Un message avec une pièce jointe part à la fin du travail en cours.')
+    const p=store.must('projects',live?.project??f.project)
+    if(live&&live.project!==f.project)requireThat(row.business_project===store.desktopThreadProject(f)?.business_project,
+      'Le classement du fil a changé. Vérifiez le message en attente.')
     requireThat(enabled(store,p,'bridget'),'Activez Bridget pour transmettre cette consigne.')
     guardText(row.text)
     const protection=()=>JSON.stringify(this.silenio?.resolveForThread?.(f.id).effective)
     const protectedBefore=protection()
-    const rawSteer=compose(row.text,{},'',[],referenceText(store,row.refs))
+    const refs=referenceText(store,row.refs)
+    let parts=[]
+    if(row.files.length){
+      // La copie appartient au projet du Bureau. Le fil suivi doit rester
+      // sur ce poste et sur la même réponse pendant toute la remise.
+      await verifyFollowed(this,f,live.id)
+      const permitted=()=>protection()===protectedBefore&&store.pref('stop:'+f.id)?.id!==live.id&&
+        followedTurn(this.archive,store.getThread(f.id))?.id===live.id&&
+        JSON.stringify(store.waiting.one(row.id))===JSON.stringify(row)
+      parts=await this.workspace.content(store.must('projects',f.project),row.files,false,{
+        masked:!!this.silenio?.resolveForThread(f.id).effective?.enabled,
+        room:64000-Buffer.byteLength(compose(row.text,{},'',[],refs))})
+      requireThat(permitted(),'La réponse ou le message a changé. Vérifiez la pièce en attente.')
+      await this.workspace.deliverParts(parts,localHost,permitted)
+    }
+    const rawSteer=compose(row.text,{},'',parts,refs)
     const maskedSteer=this.silenio?await this.silenio.maskForThread(f.id,rawSteer,{isLocal:false}):{protected:false,text:rawSteer}
     const steerMeta=maskedSteer.protected&&!maskedSteer.skippedEmpty?{silenio:{masked:true,mode:maskedSteer.mode,profile:maskedSteer.profile,counts:maskedSteer.counts,reversible:maskedSteer.reversible,maskedText:maskedSteer.text}}:{}
     if(live)await verifyFollowed(this,f,live.id)
@@ -668,7 +689,7 @@ export class Actions {
     const later=value.delivery_mode==='queued_next_turn'
     store.transaction(()=>{
       store.run('DELETE FROM waiting WHERE id=?',row.id)
-      store.message(f.id,'user',row.text,{job:active?.key||null,meta:{target:row.target,during:later?'next':'now',receipt:row.id,...(row.refs.length?{refs:row.refs}:{}),...steerMeta}})
+      store.message(f.id,'user',row.text,{job:active?.key||null,files:row.files,meta:{target:row.target,during:later?'next':'now',receipt:row.id,...(row.refs.length?{refs:row.refs}:{}),...steerMeta}})
     })
     return {sent:true,later}
   }
