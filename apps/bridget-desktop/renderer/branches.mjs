@@ -80,12 +80,19 @@ function heldClock(row,control){
     row.note?'En pause':control?.requested?'Arrêt demandé':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
   return '<span class="heldClock" role="img" tabindex="0" aria-label="'+label+'" data-tip="'+label+'">'+icon('Clock3',14)+'</span>'
 }
+function heldText(row){
+  const text=row.text?'<p>'+esc(row.text)+'</p>':''
+  if(!row.files.length)return text
+  const files=row.files.map(f=>f.id&&!f.missing&&f.mime?.startsWith('image/')?
+    '<span class="heldImage" tabindex="0" role="img" aria-label="'+esc(f.name)+'" data-held-image="'+esc(f.id)+'">'+esc(f.name)+'</span>':
+    esc(f.name)).join(', ')
+  return text?text+'<small class="heldNote">'+icon('Paperclip',13)+'<span>'+files+'</span></small>':'<div class="heldFiles">'+files+'</div>'
+}
 export function heldList(f){
   const rows=f?.waiting||[]
   if(!rows.length)return ''
   return '<section class="heldBox" aria-label="Messages en attente">'+
-    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+'<p>'+esc(r.text||r.files.map(x=>x.name).join(', '))+'</p>'+
-      (r.text&&r.files.length?'<small class="heldNote">'+icon('Paperclip',13)+esc(r.files.map(x=>x.name).join(', '))+'</small>':'')+heldNote(r)+'</div>'+
+    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r)+'</div>'+
       '<div class="heldActions">'+heldClock(r,f.control)+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
         (!f.control||f.control.now&&!f.control.requested&&(!r.files.length||f.control.followed&&r.wait_turn)?

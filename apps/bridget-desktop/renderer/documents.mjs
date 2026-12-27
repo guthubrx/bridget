@@ -58,6 +58,12 @@ export function documentRef(el){
   const action=el.dataset.act
   if(!s.f||!s.p)throw Error('Ouvrez une conversation pour placer ce document à côté.')
   const base={post:here(),id:s.p.id,thread:s.f.id}
+  if(el.dataset.heldImage){
+    const row=s.f.waiting?.find(r=>r.id===el.closest('[data-held]')?.dataset.held)
+    const file=row?.files.find(f=>f.id===el.dataset.heldImage)
+    if(!file||file.missing||!file.mime?.startsWith('image/'))throw Error('Cette image n’est plus en attente.')
+    return {...base,kind:'heldImage',file:file.id,name:file.name}
+  }
   if(action==='showBrowser')return {...opened(),kind:'browser'}
   if(action==='showDiff')return {...base,kind:'diff'}
   if(action==='showRender'){
