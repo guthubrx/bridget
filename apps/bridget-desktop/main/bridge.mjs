@@ -389,8 +389,10 @@ class Link {
     requireThat(!this.closed && this.child.stdin.writable,'Session Bridget interrompue.')
     this.child.stdin.write(JSON.stringify(req)+'\n')
   }
-  async call(action,args) {
-    try{await this.ready}catch(e){throw notWritten(e)}
+  async call(action,args,beforeWrite) {
+    // Une politique peut changer pendant le raccordement. Dernière lecture
+    // synchrone avant écriture, sans sérialiser le contrôle avec les données.
+    try{await this.ready;beforeWrite?.()}catch(e){throw notWritten(e)}
     const id=++this.id
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{
@@ -804,7 +806,7 @@ export class Bridge {
     this.assert(p)
     return link
   }
-  async call(p,action,args={}){
+  async call(p,action,args={},beforeWrite){
     const lease=this.activeRoots.get(p.identity)||{root:p.root,count:0}
     if(lease.root!==p.root)throw notWritten(Error('Une opération est en cours dans un autre dossier du dépôt. Attendez son reçu.'))
     lease.count++
@@ -812,7 +814,7 @@ export class Bridge {
     try{
       let link
       try{link=await this.session(p)}catch(e){throw notWritten(e)}
-      return await link.call(action,args)
+      return await link.call(action,args,beforeWrite)
     }finally{
       if(!--lease.count)this.activeRoots.delete(p.identity)
     }

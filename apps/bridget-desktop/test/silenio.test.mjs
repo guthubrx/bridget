@@ -147,27 +147,25 @@ test('masquage sortant fail-closed, restitution locale, expiration handle et gar
     const store = new Store(join(dir, 'desktop.db'))
     const proj = store.project('/tmp/projet-silenio', '/tmp/projet-silenio', 'Projet Silenio')
     store.editProject(proj.id, { settings: { bridget: true } })
-    const peerAddr = randomUUID()
-    const contact = store.agent(proj.id, { name: 'Contact Externe', kind: 'contact', address: peerAddr })
+    const contact = store.agent(proj.id, {name:'Modèle installé',kind:'local',options:{localModel:'local'}})
     const th = store.newThread(contact.id, 'Échange protégé')
-    const silenio = new SilenioClient({ dir, store, socketPath: mock.socketPath })
+    const silenio = new SilenioClient({dir,store,socketPath:mock.socketPath})
     await silenio.setKey(mock.apiKey)
-
     const sentCalls = []
-    const bridge = {
-      directory: async () => [{ address: peerAddr, name: 'Contact Externe', external: false }],
-      session: async () => ({ address: randomUUID(), closed: false }),
-      call: async (_p, name, args) => {
-        sentCalls.push({ name, args })
-        return { status: 'accepted', id: args.id, delivery_id: randomUUID() }
+    const local = {
+      assert:async model=>assert.equal(model,'local'),
+      history:()=>[],
+      chat:async (_key,input)=>{
+        sentCalls.push(input.messages.at(-1).content)
+        return 'Noté pour [PERSONNE_1] chez [ORGANISATION_1].'
       }
     }
     const workspace = { content: async () => [] }
     const events = []
-    const actions = new Actions({ store, bridge, workspace, silenio, emit: e => events.push(e) })
+    const actions = new Actions({ store, bridge:{}, local, workspace, silenio, emit: e => events.push(e) })
 
     // 1. Protection activée sur le projet
-    store.setSilenioScope('project:' + proj.id, { enabled: true, profile: 'equilibre', mode: 'jetons' })
+    store.setSilenioScope('project:' + proj.id, { enabled: true, maskLocal:true, profile: 'equilibre', mode: 'jetons' })
 
     // Aperçu avant envoi (sans créer de conversation Silenio)
     const preview = await silenio.previewForThread(th.id, 'Rendez-vous avec Jean Dupont chez Acme Corp.')
@@ -175,15 +173,15 @@ test('masquage sortant fail-closed, restitution locale, expiration handle et gar
     assert.equal(preview.texte.includes('[PERSONNE_1]'), true)
     assert.equal(store.getSilenioThread(th.id), null)
 
-    // Envoi réel : le fil reçoit le texte clair localement, Bridget reçoit uniquement le texte masqué
+    // Envoi réel : le fil reçoit le texte clair localement, le modèle local reçoit uniquement le texte masqué
     const k1 = randomUUID()
     const draft1 = 'Bonjour Jean Dupont de Acme Corp à Paris.'
     store.draft(th.id, 0, { text: draft1, files: [] })
     await actions.send({ key: k1, thread: th.id, target: contact.id, text: draft1, version: 1 })
     assert.equal(sentCalls.length, 1)
-    assert.equal(sentCalls[0].args.body.includes('Jean Dupont'), false)
-    assert.equal(sentCalls[0].args.body.includes('[PERSONNE_1]'), true)
-    assert.equal(sentCalls[0].args.body.includes('[ORGANISATION_1]'), true)
+    assert.equal(sentCalls[0].includes('Jean Dupont'), false)
+    assert.equal(sentCalls[0].includes('[PERSONNE_1]'), true)
+    assert.equal(sentCalls[0].includes('[ORGANISATION_1]'), true)
 
     const handle1 = store.getSilenioThread(th.id)?.handle
     assert.ok(handle1 && handle1.length === 32)
@@ -193,7 +191,6 @@ test('masquage sortant fail-closed, restitution locale, expiration handle et gar
     assert.equal(userMsg.meta.silenio.maskedText.includes('[PERSONNE_1]'), true)
 
     // 2. Réponse de l'agent avec jeton masqué -> restitution locale automatique
-    store.receive(proj.id, { id: 'reply-1', replyTo: k1, from: peerAddr, text: 'Noté pour [PERSONNE_1] chez [ORGANISATION_1].' })
     const job1 = store.job(k1)
     await actions.restoreMessage(job1.result)
     const assistantMsg = store.one('SELECT * FROM messages WHERE id=?', job1.result)
@@ -221,7 +218,7 @@ test('masquage sortant fail-closed, restitution locale, expiration handle et gar
     const k3 = randomUUID()
     await actions.send({ key: k3, thread: th.id, target: contact.id, text: draft2, version: curVer + 1 })
     assert.equal(sentCalls.length, 2)
-    assert.equal(sentCalls[1].args.body.includes('Jean Dupont'), false)
+    assert.equal(sentCalls[1].includes('Jean Dupont'), false)
     const handle2 = store.getSilenioThread(th.id)?.handle
     assert.ok(handle2 && handle2 !== handle1)
 
@@ -238,10 +235,8 @@ test('masquage sortant fail-closed, restitution locale, expiration handle et gar
     assert.equal(store.getThread(th.id).draft.text, 'Message bloqué Jean Dupont')
 
     // 6. Réponse reçue pendant que Silenio est arrêté : message conservé avec erreur récupérable
-    store.receive(proj.id, { id: 'reply-offline', replyTo: k3, from: peerAddr, text: 'Réponse pour [PERSONNE_1].' })
-    const job3 = store.job(k3)
-    await actions.restoreMessage(job3.result)
-    const offlineReply = store.one('SELECT * FROM messages WHERE id=?', job3.result)
+    const pending = Number(store.message(th.id,'assistant','Réponse pour [PERSONNE_1].'))
+    const offlineReply = await actions.restoreMessage(pending)
     assert.equal(offlineReply.body, 'Réponse pour [PERSONNE_1].')
     assert.ok(offlineReply.meta.silenioRestoreError)
 
@@ -292,7 +287,7 @@ test('garde confidentialité : prepareBrief bloque le résumé vocal cloud sur u
   }
 })
 
-test('correctifs revue : 404 liste_absente sans rejeu, listMode all efface listes parentes, sérialisation FIFO et respond masqué', async () => {
+test('correctifs revue : 404 liste_absente sans rejeu, listMode all efface listes parentes, sérialisation FIFO et réponse externe refusée', async () => {
   const mock = createMockSilenio()
   const dir = mkdtempSync(join(tmpdir(), 'bridget-silenio-review-'))
   await mock.start()
@@ -336,7 +331,7 @@ test('correctifs revue : 404 liste_absente sans rejeu, listMode all efface liste
     assert.equal(p1.texte.includes('[PERSONNE_1]'), true)
     assert.equal(p2.texte.includes('[ORGANISATION_1]'), true)
 
-    // 4. intervene('respond') masque la réponse texte libre avant bridget_task_respond
+    // Une réponse ou une autorisation pourrait faire reprendre les lectures distantes.
     const taskId = randomUUID()
     const childId = randomUUID()
     const reqId = randomUUID()
@@ -354,7 +349,7 @@ test('correctifs revue : 404 liste_absente sans rejeu, listMode all efface liste
           }
         }
         respondCalls.push({ name, args })
-        return { state: 'answered', request_id: reqId, decision: 'accept' }
+        return { state: 'answered', request_id: reqId, decision: args.decision }
       },
       attention: async () => ({
         rows: [{ id: reqId, request: reqId, options: ['accept', 'decline'], facts: { duration: 'once', command: 'echo', cwd: '/tmp', paths_cited: ['/tmp/a'], effects: { network: false, command: true, file_write: false } } }],
@@ -367,15 +362,103 @@ test('correctifs revue : 404 liste_absente sans rejeu, listMode all efface liste
       JSON.stringify({ round: 1, pending: [{ request_id: reqId, verdict: 'parent', offered: ['accept', 'decline'] }] })
     )
     const actions = new Actions({ store, bridge, workspace: { content: async () => [] }, silenio, emit: () => {} })
-    await actions.intervene(jobKey, 'respond', { id: reqId, decision: 'accept', answer: 'Confirme à Jean Dupont chez Acme Corp.' })
-    assert.equal(respondCalls.length, 1)
-    assert.equal(respondCalls[0].name, 'bridget_task_respond')
-    assert.equal(respondCalls[0].args.answer.includes('Jean Dupont'), false)
-    assert.equal(respondCalls[0].args.answer.includes('[PERSONNE_1]'), true)
+    await assert.rejects(actions.intervene(jobKey,'respond',{id:reqId,decision:'accept',answer:'Exemple'}),/Silenio/)
+    await assert.rejects(actions.intervene(jobKey,'respond',{id:reqId,decision:'accept'}),/Silenio/)
+    await assert.rejects(actions.intervene(jobKey,'guide',{text:'Lire un fichier'}),/Silenio/)
+    assert.deepEqual(respondCalls,[])
+    await actions.intervene(jobKey,'respond',{id:reqId,decision:'decline',answer:'Jamais transmis'})
+    assert.deepEqual(respondCalls.map(c=>c.args),[{task_id:taskId,request_id:reqId,decision:'decline'}])
 
     store.close()
   } finally {
     await mock.stop()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('Silenio hérité du dossier refuse tout agent avant lecture, mise en attente ou remise', async t => {
+  const store = new Store(':memory:')
+  t.after(() => store.close())
+  const p = store.project('/tmp/isolation')
+  store.editProject(p.id, {settings:{bridget:true}})
+  const label = store.ensureLabelPath(['Dossier test'])
+  store.setSilenioScope('label:'+label.id, {enabled:true})
+  const silenio = new SilenioClient({store})
+  const touched = []
+  const trip = async () => { touched.push(true); throw Error('accès inattendu') }
+  const actions = new Actions({store, silenio, emit:()=>{}, workspace:{content:trip,deliverParts:trip},
+    bridge:{call:trip,session:trip,directory:trip,catalogue:trip}})
+  for(const kind of ['contact','auto','local']){
+    const a=store.agent(p.id,{name:'Test '+kind,kind,...(kind==='contact'?{address:randomUUID()}:{})})
+    store.setAgentLabels({agents:[a.id],add:[label.id],manual:true})
+    const f=store.newThread(a.id)
+    const q={key:randomUUID(),thread:f.id,target:a.id,text:'Lire la réunion indiquée dans le lien',version:1}
+    store.draft(f.id,0,{text:q.text,files:[]})
+    const blocked=/Silenio.*modèle local/
+    await assert.rejects(actions.send({...q,delegate:true}),blocked)
+    if(kind==='local')continue
+    await assert.rejects(actions.send(q),blocked)
+    await assert.rejects(actions.queueOffline(q),blocked)
+    assert.equal(store.waiting.list(f.id).length,0)
+    const row=store.waiting.add({id:q.key,thread:f.id,target:a.id,text:q.text,files:[],refs:[]})
+    await assert.rejects(actions.send({...q,key:randomUUID()}),blocked)
+    await actions.releaseNext(f.id,true)
+    assert.match(store.waiting.one(row.id).note,blocked)
+    await assert.rejects(actions.pushHeld(store.waiting.one(row.id)),blocked)
+    assert.equal(store.getThread(f.id).draft.text,q.text)
+    assert.equal(store.job(q.key),undefined)
+    const message=Number(store.message(f.id,'assistant','Exemple'))
+    const branch=store.fork({thread:f.id,message,side:true,quote:'Exemple'})
+    assert.equal(silenio.resolveForThread(branch.id).effective.enabled,true)
+  }
+  assert.deepEqual(touched,[])
+})
+
+test('une activation pendant la préparation annule la remise et conserve le brouillon',async t=>{
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const p=store.project('/tmp/essai')
+  store.editProject(p.id,{settings:{bridget:true}})
+  const address=randomUUID(),a=store.agent(p.id,{name:'Exemple',kind:'contact',address})
+  const f=store.newThread(a.id)
+  const silenio=new SilenioClient({store})
+  const q={key:randomUUID(),thread:f.id,target:a.id,text:'Exemple',version:1}
+  store.draft(f.id,0,{text:q.text,files:[]})
+  let calls=0
+  const actions=new Actions({store,silenio,emit:()=>{},workspace:{content:async()=>[]},bridge:{
+    directory:async()=>[{address}],call:async()=>{calls++},
+    session:async()=>store.setSilenioScope('thread:'+f.id,{enabled:true})
+  }})
+  await assert.rejects(actions.send(q),/Silenio/)
+  assert.equal(calls,0)
+  assert.equal(store.job(q.key),undefined)
+  assert.equal(store.getThread(f.id).draft.text,q.text)
+  store.run("UPDATE silenio_scopes SET config='?'")
+  await assert.rejects(actions.send(q),/Silenio/)
+  assert.equal(calls,0)
+})
+
+test('Silenio activé pendant le raccordement refuse la dernière écriture sans envoi',async t=>{
+  const store=new Store(':memory:')
+  const p=store.project('/tmp/essai')
+  store.editProject(p.id,{settings:{bridget:true}})
+  const address=randomUUID(),a=store.agent(p.id,{name:'Exemple',kind:'contact',address})
+  const f=store.newThread(a.id)
+  const silenio=new SilenioClient({store})
+  const q={key:randomUUID(),thread:f.id,target:a.id,text:'Exemple',version:1}
+  store.draft(f.id,0,{text:q.text,files:[]})
+  let writes=0
+  const actions=new Actions({store,silenio,emit:()=>{},workspace:{content:async()=>[]},bridge:{
+    directory:async()=>[{address}],call:async(_p,_action,_args,beforeWrite)=>{
+      store.setSilenioScope('global',{enabled:true})
+      try{beforeWrite()}catch(error){throw Object.assign(error,{notWritten:true})}
+      writes++
+    }
+  }})
+  t.after(()=>store.close())
+  await actions.send(q)
+  assert.equal(writes,0)
+  assert.equal(store.job(q.key).phase,'refused')
+  assert.match(store.job(q.key).details.reason,/Silenio/)
+  assert.equal(store.one('SELECT body FROM messages WHERE job=?',q.key).body,q.text)
 })

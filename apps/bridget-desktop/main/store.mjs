@@ -281,7 +281,13 @@ export class Store {
   silenioScopes(){
     const out={}
     for(const row of this.all('SELECT scope,config FROM silenio_scopes ORDER BY scope')){
-      try{out[row.scope]=JSON.parse(row.config)}catch{/* Ignorer une entrée corrompue. */}
+      // Une règle illisible ne doit jamais lever la protection de sa portée.
+      try{
+        const config=JSON.parse(row.config)
+        requireThat(config&&typeof config==='object'&&!Array.isArray(config)&&
+          (!('enabled' in config)||typeof config.enabled==='boolean'),'Règle Silenio illisible.')
+        out[row.scope]=config
+      }catch{out[row.scope]={enabled:true,maskLocal:true}}
     }
     return out
   }
@@ -314,7 +320,7 @@ export class Store {
       if(!m)return null
       const meta={...m.meta}
       if(body!==null){
-        meta.silenioRestored=true
+        meta.silenioRestored=raw!==null&&raw!==body
         if(raw!==null&&raw!==body)meta.silenioMasked=raw
         delete meta.silenioRestoreError
         this.run('UPDATE messages SET body=?,summary=NULL,meta=? WHERE id=?',body,json(meta),messageId)

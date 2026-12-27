@@ -1,4 +1,4 @@
-import { $, all, api, state as s, esc, icon, button, menuAction as item, register, go, popup, dismiss,
+import { $, all, api, state as s, target, esc, icon, button, menuAction as item, register, go, popup, dismiss,
   dialog, closeDialog, select, check, note, errorHtml, waiting, toast, fail, clamp } from './ui.mjs'
 
 import { browserAccess } from './client.mjs'
@@ -252,21 +252,32 @@ export function resolveThreadSilenio(threadObj = s.f) {
   return resolveSilenioScope('thread', threadObj.id, threadObj)
 }
 
+export const agentBlocked = 'Silenio bloque cet envoi. Cet agent pourrait lire des fichiers en clair. Choisissez un modèle local Ollama pour ce fil.'
+
 export function composerSilenioMarkup() {
-  if (!silenioDetected() || !s.f) return ''
+  if (!s.f) return ''
   const resolved = resolveThreadSilenio(s.f)
   if (!resolved) return ''
   const eff = resolved.effective
   const ready = Boolean(s.silenio?.authorized && s.silenio?.engineReady)
   if (!eff.enabled) {
+    if (!silenioDetected()) return ''
     const tip = 'Protection Silenio désactivée pour cette conversation (héritée de ' + resolved.sources.enabled.name + '). Cliquer pour régler ou tester.'
     return '<button type="button" class="bt ico silenioPill" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Protection Silenio désactivée" data-tip="' + esc(tip) + '">' +
       icon('Shield', 15) + '</button>'
   }
+  if (target()?.kind !== 'local') {
+    return '<button type="button" class="bt silenioPill isActive isWarn" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio, envoi bloqué" data-tip="' + esc(agentBlocked) + '">' +
+      icon('ShieldAlert', 15) + '<span>Envoi bloqué</span></button>'
+  }
+  if (!eff.maskLocal) {
+    return '<button type="button" class="bt silenioPill isActive" data-act="silenioMenu" data-popup="true" aria-haspopup="true" data-tip="Silenio bloque les agents externes. Le texte reste sur ce poste, sans masquage.">' +
+      icon('Shield', 15) + '<span>Local sans masquage</span></button>'
+  }
   if (!ready) {
     const issue = !s.silenio?.configured ? 'Clé requise' : !s.silenio?.authorized ? 'Clé refusée' : 'Moteur arrêté'
     const tip = 'Protection Silenio active, mais ' + issue.toLowerCase() + '. Tout envoi sera bloqué tant que Silenio n’est pas prêt.'
-    return '<button type="button" class="bt silenioPill isWarn" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio : ' + esc(issue) + '" data-tip="' + esc(tip) + '">' +
+    return '<button type="button" class="bt silenioPill isActive isWarn" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio : ' + esc(issue) + '" data-tip="' + esc(tip) + '">' +
       icon('ShieldAlert', 15) + '<span>Silenio · ' + esc(issue) + '</span></button>'
   }
   const prof = PROFILE_LABELS[eff.profile] || eff.profile
@@ -303,8 +314,8 @@ export function userSilenioBadge(m) {
   const counts = formatCounts(info.counts)
   const prof = PROFILE_LABELS[info.profile] || info.profile || ''
   const mode = MODE_LABELS[info.mode] || info.mode || ''
-  const tip = ['Protégé par Silenio', prof, mode, counts].filter(Boolean).join(' · ') + '. Cliquer pour voir le texte masqué transmis.'
-  return button('silenioShowMasked', 'ShieldCheck', 'Masqué', tip, 'small silenioMsgTag', String(m.id))
+  const tip = ['Texte traité par Silenio', prof, mode, counts || 'Aucun remplacement signalé'].filter(Boolean).join(' · ') + '. Les lectures de fichiers par un agent ne sont pas couvertes. Afficher le texte transmis.'
+  return button('silenioShowMasked', 'FileText', counts ? 'Texte masqué' : 'Texte vérifié', tip, 'small silenioMsgTag', String(m.id))
 }
 
 export function assistantSilenioBadge(m) {
@@ -440,9 +451,9 @@ export async function renderSilenioSettings(host) {
           ['biffure', 'Biffure irréversible']
         ], eff.mode) +
         '</div>' +
-        check('maskLocal', 'Protéger aussi les modèles locaux Ollama', Boolean(eff.maskLocal),
-          'Par défaut, seuls les échanges externes via Bridget sont masqués. Ollama reste sur ce poste.') +
-        note('Mode strict : si Silenio est arrêté ou renvoie une erreur sur une conversation protégée, l’envoi est bloqué et votre brouillon est conservé.') +
+        check('maskLocal', 'Masquer le texte avant envoi à Ollama', Boolean(eff.maskLocal),
+          'Le modèle local reçoit le texte en clair si cette option est désactivée.') +
+        note('Dans un fil protégé, seul un modèle Ollama installé sur le poste peut répondre. Bridget bloque les agents dont les outils pourraient lire des fichiers en clair.') +
         '<div class="line end formEnd"><button type="submit" class="bt ' + (keyPrimary ? 'outlined' : 'primary') + '">Enregistrer</button></div>' +
         '</form>'
 
@@ -776,7 +787,7 @@ async function openSilenioPreviewDialog() {
       note('Profil : ' + (PROFILE_LABELS[res.profil] || res.profil) + ' · Mode : ' + (MODE_LABELS[res.mode] || res.mode) + (counts ? ' · Remplacements : ' + counts : ' · Aucun remplacement détecté')) +
       '<div class="silenioPreviewGrid">' +
       '<div class="silenioPreviewCol"><strong>Texte saisi (local)</strong><pre class="silenioPre">' + esc(text) + '</pre></div>' +
-      '<div class="silenioPreviewCol"><strong>Texte qui sera envoyé</strong><pre class="silenioPre">' + esc(res.texte) + '</pre></div>' +
+      '<div class="silenioPreviewCol"><strong>Aperçu du texte après traitement</strong><pre class="silenioPre">' + esc(res.texte) + '</pre></div>' +
       '</div>' +
       '<div class="line end formEnd">' + button('dismissDialog', '', 'Fermer', 'Revenir au brouillon.', 'primary') + '</div></div>'
   } catch (error) {
@@ -794,6 +805,7 @@ function openSilenioMenu(_id, el) {
     ' · source : ' + esc(resolved.sources.enabled.name) + '</span>'
   const canPreview = Boolean(s.silenio?.authorized && s.silenio?.engineReady)
   const html = head +
+    (eff.enabled && target()?.kind !== 'local' ? '<span class="menuNote">' + esc(agentBlocked) + '</span>' : '') +
     (canPreview ? item('silenioPreviewDraft', 'Eye', 'Aperçu du masquage', 'Tester le masquage Silenio sur votre brouillon sans rien envoyer.', '') : '') +
     item('silenioScope', 'SlidersHorizontal', 'Régler pour cette conversation…', 'Personnaliser ou hériter la protection pour ce fil.', 'thread:' + s.f.id) +
     (s.f.silenioActiveHandle ? item('silenioForgetThread', 'Trash2', 'Oublier la table de ce fil', 'Effacer la table de correspondance Silenio de cette conversation.', s.f.id) : '') +
