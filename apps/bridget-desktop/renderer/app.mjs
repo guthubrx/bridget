@@ -106,8 +106,13 @@ async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,pas
   const ticket=beginView()
   await go('save')
   if(ticket!==viewEpoch||s.sending)return
-  const f=id?await api.thread({id,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
+  const f=id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
   if(ticket!==viewEpoch)return
+  if(restoring&&f?.missing&&f.id===id){
+    if(browser)history.replaceState(null,'',location.pathname+location.search)
+    await selectView({home:s.view.project||s.projects[0]?.id})
+    return
+  }
   if(id&&(!f||f.id!==id||current?.id&&current.id!==f.hostStation))throw Error('Ce fil ne correspond plus au poste choisi.')
   if(link&&(!f||f.offline||f.id!==link.thread||f.agent!==link.agent||f.archived||f.custody!=='active'||
     f.generation!==link.generation||link.target&&f.target!==link.target||
@@ -352,7 +357,7 @@ async function start(){
   else{
     if(id){
       await selectView({id,passage:route?.message,restoring:true})
-      if(browser&&!route&&!location.search)rememberPage(id,current?.id,null,null,true)
+      if(browser&&s.f?.id===id&&!route&&!location.search)rememberPage(id,current?.id,null,null,true)
     }
     else await selectView({home:initial.project||s.projects[0]?.id})
     await restorePanels(initial)

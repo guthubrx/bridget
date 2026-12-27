@@ -60,7 +60,10 @@ export function fixtures(dir){
   const q={request_id:randomUUID(),revision:'a'.repeat(64),state:'pending',can_respond:true,questions:[
     {id:'suite',header:'Reprise du contrôle',question:'Quel relevé faut-il utiliser ?',options:[{label:'Le relevé initial',value:'initial'},{label:'Le nouveau profil',value:'corrige'}]}]}
   const responses={
-    bridget:{'desktop-access':{status:'granted'},task:{items:[delegated]},inbox:{status:'accepted'},'delegate':{options,connection_catalogues:catalogues},usage:{subscriptions,cache_ttl_secs:10000,
+    bridget:{journal:{agent:delegated.child,entries:[
+      {seq:1,event:'turn_start',message_id:'mission',payload:{from:delegated.owner,body:'Contrôler la façade est.'}},
+      {seq:2,event:'update',message_id:'mission',payload:{kind:'text',text:'Les fenêtres sont alignées.'}}
+    ],complete:true,next_seq:3},'desktop-access':{status:'granted'},task:{items:[delegated]},inbox:{status:'accepted'},'delegate':{options,connection_catalogues:catalogues},usage:{subscriptions,cache_ttl_secs:10000,
       arbitrage:[{engine:'codex',mode:'auto',pool:'default',recommended_account_key:'principal',
         ranking:[{account_key:'principal',connection_ids:['codex-Principal'],machines:['monordinateur'],
           eligible:true,enabled:true,logged_in:true,is_recommended:true}]}]},agents:[

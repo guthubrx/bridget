@@ -337,6 +337,9 @@ try{
   page.on('request',track)
   try{
     await page.locator('.childRow [data-act=openChildThread]').filter({hasText:'Alignement des façades'}).first().click()
+    await page.locator('#overview .missionFeed').getByText('Les fenêtres sont alignées.').waitFor()
+    assert.equal(await page.locator('.childRow [aria-current=true]').count(),1)
+    await page.locator('#overview [data-act=openDirect]').click()
     await page.getByText('Fil déjà rattaché',{exact:true}).first().waitFor()
     assert.deepEqual(creates,[],'un ancien poste ne sait pas consulter via newThread')
   }finally{page.off('request',track)}
