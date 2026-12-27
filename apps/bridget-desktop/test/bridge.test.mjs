@@ -1176,3 +1176,18 @@ test('le journal du sous-agent reste lié au projet, au pilote et au premier env
   entries[0].payload.from=randomUUID()
   await assert.rejects(b.subagents({},{parent,mission}),/pilote/)
 })
+
+test('une mission terminée reste identifiable après la fermeture du journal en direct',async()=>{
+  const parent=randomUUID(),mission=randomUUID(),owner=randomUUID(),child=randomUUID()
+  const b=new Bridge({store:{all:q=>q.includes('FROM agents')?[{id:parent,address:owner}]:[]}})
+  b.assert=()=>{}
+  b.directory=async()=>[{address:owner}]
+  let reason='AgentStopped'
+  b.read=async(p,args)=>{
+    if(args[0]==='task')return {items:[{owner,task_id:mission,child,state:'result_available',age_secs:20}]}
+    throw Error('Lecture impossible',{cause:Error('bridget journal : journal_unavailable: journal indisponible ('+reason+')')})
+  }
+  assert.deepEqual(await b.subagents({},{parent,mission}),{phase:'finished',closed:true,events:[]})
+  reason='AccessDenied'
+  await assert.rejects(b.subagents({},{parent,mission}),/Lecture impossible/)
+})

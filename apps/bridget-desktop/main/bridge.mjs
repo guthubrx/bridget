@@ -573,12 +573,21 @@ export class Bridge {
       (t.child!==address&&t.task_id!==task.task_id)||(t.task_id===task.task_id&&t.child===address&&t.owner===task.owner)),
     'Impossible de rattacher ce journal à une seule mission de ce projet.')
     const read=async seq=>{
-      const page=await this.read(p,['journal',address,...(seq?['--from-seq',String(seq)]:['--tail','50'])])
+      let page
+      try{
+        page=await this.read(p,['journal',address,...(seq?['--from-seq',String(seq)]:['--tail','50'])])
+      }catch(error){
+        this.assert(p)
+        if(link.ended&&error.cause?.message?.includes('journal indisponible (AgentStopped)'))return null
+        throw error
+      }
       this.assert(p)
       requireThat(page.agent===address&&Array.isArray(page.entries),'Journal du sous-agent indisponible.')
       return page
     }
+    const closed={phase:link.phase,closed:true,events:[]}
     const first=await read(1)
+    if(!first)return closed
     const start=first.entries[0],ref=start?.message_id
     requireThat(start?.seq===1&&start.event==='turn_start'&&ref&&start.payload?.from===task.owner,
       'La demande d’origine du pilote ne figure pas dans ce journal.')
@@ -588,10 +597,12 @@ export class Bridge {
     const from=query.from??1
     requireThat(Number.isSafeInteger(from)&&from>=1,'Position de lecture invalide.')
     const excerpt=from===1?first:await read(from)
+    if(!excerpt)return closed
     const next=excerpt.next_seq??((excerpt.last_seq??from-1)+1)
     const notices=list(excerpt.notices)
     const more=Number.isSafeInteger(next)&&next>from&&notices.some(n=>String(n).startsWith('excerpt_limit:'))
     const tail=more&&from===1?await read(null):null
+    if(more&&from===1&&!tail)return {...closed,question,events:publicEvents(excerpt.entries,ref)}
     const firstRecent=tail?.entries[0]?.seq
     const latest=firstRecent>next?{from:firstRecent,events:publicEvents(tail.entries,ref),partial:!tail.complete}:null
     return {phase:link.phase,question,events:publicEvents(excerpt.entries,ref),next,more,recent:latest,

@@ -40,7 +40,7 @@ export async function drawMission({area,put,active,more},verdicts){
   const valid=()=>active()&&s.mission===m
   if(!m.data)put(waiting('Lecture de la mission…'))
   const from=more?m.data?.next:undefined
-  const data=await api.subagents({...m.query,from})
+  let data=await api.subagents({...m.query,from})
   if(!valid())return
   const write=button('openDirect','MessageSquareText','Écrire en direct','Ouvrir un échange séparé avec le sous-agent.','small outlined',m.key)
   const intro='<div class="line wrap"><span class="ovQuiet">Mission confiée par '+esc(m.owner)+'</span><span class="gap"></span>'+write+'</div>'
@@ -48,19 +48,32 @@ export async function drawMission({area,put,active,more},verdicts){
     put('<div class="transcript">'+intro+note('Ce poste ne fournit pas encore le journal de mission. Vous pouvez ouvrir un échange direct.')+'</div>')
     return
   }
-  if(from){
+  if(data.closed&&m.data){
+    // Garder uniquement les passages déjà lus dans cette vue de la même mission.
+    data={...m.data,closed:true,phase:data.phase,more:false}
+  }else if(from){
     data.events=m.data.events.concat(data.events)
     if(data.more&&data.next<m.data.recent?.from)data.recent=m.data.recent
   }
   m.data=data
+  const row=s.children.get(m.query.id)?.find(r=>r.id===m.query.mission&&r.agent===m.query.parent)
+  if(row&&row.phase!==data.phase){
+    row.phase=data.phase
+    row.ended=done(data)
+    await go('refreshNav')
+    if(!valid())return
+  }
   const question=data.question?'<div class="mine"><div class="mineText" dir="auto">'+userProse(data.question)+'</div></div>':''
   const extra=data.more?button('moreMission','List',data.recent?'Afficher les étapes intermédiaires':'Lire la suite','Charger les étapes suivantes de cette mission.','outlined small'):''
   const answer=data.answer&&data.answer!==data.events.at(-1)?.text?steps([{text:data.answer}]):''
-  const content=steps(data.events)+extra+steps(data.recent?.events||[])+answer
+  const history=steps(data.events)+extra+steps(data.recent?.events||[])+answer
+  const content=data.closed?history+note(history?
+    'Le journal en direct est fermé. Seuls les passages déjà chargés restent visibles.':
+    'Le journal en direct est fermé. Consultez le fil du pilote pour retrouver le compte rendu de cette mission.'):history
   put('<div class="transcript missionFeed">'+intro+question+'<div class="by"><strong>'+esc(m.name)+'</strong><span>'+
     esc(verdicts[data.phase]||'État à vérifier')+'</span></div>'+
     (content||note(done(data)?'Aucune réponse publiée dans ce journal.':'Le sous-agent n’a pas encore publié de réponse.'))+
-    (data.partial||data.recent?.partial?note('Le journal disponible est incomplet.'):'')+'</div>')
+    (!data.closed&&(data.partial||data.recent?.partial)?note('Le journal disponible est incomplet.'):'')+'</div>')
   if(!done(data)){
     const update=()=>{
       if(!valid())return
