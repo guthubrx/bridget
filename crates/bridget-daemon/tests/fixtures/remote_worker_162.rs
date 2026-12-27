@@ -291,7 +291,7 @@ impl Relay {
                                         first.len(),
                                         matches!(
                                             serde_json::from_str::<WrapperToDaemon>(&first),
-                                            Ok(WrapperToDaemon::WorkerHello { .. })
+                                            Ok(WrapperToDaemon::WorkerHello { .. } | WrapperToDaemon::WorkerHelloWithCapabilities { .. })
                                         )
                                     );
                                 }
@@ -322,10 +322,22 @@ impl Relay {
                                 let reverse = thread::spawn(move || {
                                     if worker_connection && !result_slot_delay.is_zero() {
                                         let mut lines = BufReader::new(back_reader);
+                                        let mut first_reply = true;
                                         loop {
                                             let mut frame = String::new();
                                             if lines.read_line(&mut frame).unwrap_or(0) == 0 { break; }
-                                            if matches!(serde_json::from_str::<DaemonToWrapper>(&frame),
+                                            let decoded = serde_json::from_str::<DaemonToWrapper>(&frame);
+                                            if first_reply {
+                                                first_reply = false;
+                                                match &decoded {
+                                                    Ok(DaemonToWrapper::WorkerAccepted { .. }) => eprintln!("relais162 première réponse WorkerAccepted"),
+                                                    Ok(DaemonToWrapper::WorkerAcceptedWithCapabilities { .. }) => eprintln!("relais162 première réponse WorkerAcceptedWithCapabilities"),
+                                                    Ok(DaemonToWrapper::WorkerRejected { reason }) => eprintln!("relais162 première réponse WorkerRejected {reason:?}"),
+                                                    Ok(DaemonToWrapper::WorkerRequest { .. }) => eprintln!("relais162 commande avant confirmation"),
+                                                    _ => eprintln!("relais162 première réponse inattendue"),
+                                                }
+                                            }
+                                            if matches!(decoded,
                                                 Ok(DaemonToWrapper::WorkerRequest { request: WorkerRequest {
                                                     request: WorkerRequestOperation::ReserveResultSlotUntil { .. }, .. } }))
                                                 && !slot_delayed.swap(true, Ordering::AcqRel)
@@ -2224,10 +2236,19 @@ fn real_master_case(case: &str) {
             Instant::now() < deadline,
             "worker réel non connecté: {result}"
         );
-        assert!(
-            f.worker.as_mut().unwrap().0.try_wait().unwrap().is_none(),
-            "worker162 terminé"
-        );
+        if let Some(status) = f.worker.as_mut().unwrap().0.try_wait().unwrap() {
+            let log = f.fixture.root.join(format!("worker162-{}.log", f.launches));
+            let stderr = fs::read_to_string(log).unwrap_or_default();
+            let reason = ["worker_handshake_invalid", "worker_registration_refused"]
+                .into_iter()
+                .find(|code| {
+                    stderr
+                        .lines()
+                        .any(|line| line == format!("bridget worker: {code}"))
+                })
+                .unwrap_or("cause inconnue");
+            panic!("worker162 terminé avant admission ({case}, {status}, {reason})");
+        }
         thread::sleep(Duration::from_millis(25));
     };
     let mut failed_attempt = None;
