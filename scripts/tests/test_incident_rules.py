@@ -108,6 +108,19 @@ class RulesTests(unittest.TestCase):
                 self.assertEqual(result["verdict"], "send")
                 self.assertIn(hint, result["guidance"])
 
+    def test_graph_capacity_follows_existing_task_without_assuming_stop(self):
+        action = "bridget_delegate_graph"
+        inbound = "remote_start_failed:remote_start:ResourceLimit:cause=inbound_queue"
+        for code in ("routing_candidate_unavailable", "remote_prepare:ResourceLimit", inbound):
+            for opts in ({}, {"blocking": True}, {"recovered": True}):
+                result = evaluate(code, action, **opts)
+                self.assertEqual(result["verdict"], "send")
+                self.assertIn("bridget_task_status", result["guidance"])
+                self.assertIn("Ne rejouez pas le graphe", result["guidance"])
+        self.assertIn("file", evaluate(inbound, action)["guidance"])
+        self.assertFalse(catalog.valid_code(inbound.lower() + ":extra"))
+        self.assertFalse(catalog.valid_code(inbound.lower().replace("inbound_queue", "unknown")))
+
     def test_graph_escalation_requires_confirmed_correction(self):
         code, action = "routing_candidate_unavailable", "bridget_delegate_graph"
         facts = ("escalation_effort_explicit", "effort_not_exposed", "corrected")

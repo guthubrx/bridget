@@ -25,13 +25,16 @@ CATEGORIES = (
     "defaut",
 )
 KEY = re.compile(r"(?:-[0-9]{1,6}|[a-z0-9][a-z0-9_.:-]{0,95})")
-# Seuls les codes de préparation des vues portent ici un suffixe de cause.
+# Seuls la préparation des vues et ce refus précis de file portent un suffixe de cause.
 # Ne pas autoriser les paires clé=valeur libres dans le catalogue.
 VIEW_CODE = re.compile(r"remote_start_failed:remote_commit_view_prepare:[a-z_]{1,32}:cause=[a-z_]{1,32}")
 
 
 def valid_code(code):
-    return bool(KEY.fullmatch(code) or VIEW_CODE.fullmatch(code))
+    return bool(
+        KEY.fullmatch(code) or VIEW_CODE.fullmatch(code)
+        or code == "remote_start_failed:remote_start:resourcelimit:cause=inbound_queue"
+    )
 
 
 # Ces faits sont attestés par l'appelant, jamais devinés dans un récit.

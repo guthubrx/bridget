@@ -4666,6 +4666,28 @@ fn escalation_effort_guidance_requires_explicit_override_and_catalogue_evidence(
     );
 }
 
+// Une étape de map ne garde qu’un détail commun. Préciser le reçu dans
+// chaque erreur avant la troncature pour distinguer les lots de cette étape.
+fn capacity_receipt_hint(result: &Value, code: &str) -> &'static str {
+    let detail = &result["detail"];
+    if code != "routing_candidate_unavailable"
+        || !detail["probe_targets"].as_array().is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|target| target["code"] == "resource_limit")
+        })
+    {
+        return "";
+    }
+    match detail["admission"]["state"].as_str() {
+        Some("pending") => "Admission en attente. Suivez cette demande sans rejouer le graphe. ",
+        Some("not_recorded") => {
+            "Aucun reçu à cette lecture. Vérifiez les appels en cours sans rejouer le graphe. "
+        }
+        _ => "",
+    }
+}
+
 /// Construit un message d'erreur lisible pour un refus d'admission de graphe en
 /// conservant les faits essentiels de `result["detail"]` (`stage`, `project_checks`,
 /// `field`, `cause`) afin que le message ne renvoie jamais vers un détail absent.
@@ -4749,7 +4771,8 @@ fn format_admission_refusal_error(
         Some(p) if !p.is_empty() => format!("{p}:{code}"),
         _ => code.to_owned(),
     };
-    format!("{head}: {msg}{detail_suffix}{hint}")
+    let receipt = capacity_receipt_hint(result, code);
+    format!("{head}: {receipt}{msg}{detail_suffix}{hint}")
         .chars()
         .take(max_chars)
         .collect()
@@ -9602,6 +9625,23 @@ fn recoverable_start_task(response: &DaemonToWrapper) -> Option<(&str, &str)> {
     }
 }
 
+// Le refus de la nouvelle préparation peut masquer une tâche déjà créée.
+// Conserver sa référence dans le diagnostic de chaque lot, sans la lier au
+// créneau d'exécution ni présenter le refus comme une admission réussie.
+fn describe_start_refusal(result: &mut Value, task_id: &str) {
+    let Ok(id) = uuid::Uuid::parse_str(task_id) else {
+        return;
+    };
+    let action = format!(
+        "Suivez la tâche {id} avec bridget_task_status. Vérifiez la remise et l’arrêt. Ne rejouez pas le graphe."
+    );
+    let message = result["message"].as_str().unwrap_or_default();
+    result["message"] = json!(format!("{action} {message}"));
+    if result.get("next_action").is_none() {
+        result["next_action"] = json!(action);
+    }
+}
+
 fn stalled_start_task(
     response: &DaemonToWrapper,
     state: &Arc<Mutex<DaemonState>>,
@@ -9744,21 +9784,23 @@ fn admit_graph_delegation_with_retry(
         }
         if let Some((stalled_tid, err_code)) = stalled_start_task(&resp, state) {
             cancel_if_stalled(&stalled_tid);
-            return DaemonToWrapper::NativeDelegationResult {
-                result: json!({
-                    "version": 1,
-                    "status": "refused",
-                    "code": err_code,
-                    "scope": "this_task",
-                    "message": format!("Le démarrage distant de l'étape a échoué ({err_code}) malgré les reprises start_recovery_v1."),
-                    "next_action": "Vérifiez la capacité du worker cible puis relancez le graphe avec une nouvelle clé. La tâche bloquée avant démarrage a été annulée proprement.",
-                }),
-            };
+            let mut result = json!({
+                "version": 1,
+                "status": "refused",
+                "code": err_code,
+                "scope": "this_task",
+                "message": format!("Le démarrage distant de l’étape a échoué ({err_code}) malgré les reprises."),
+            });
+            describe_start_refusal(&mut result, &stalled_tid);
+            return DaemonToWrapper::NativeDelegationResult { result };
         }
         if refusal_code(&resp).is_some()
             && let Some(tid) = tracked_task_id
         {
             cancel_if_stalled(&tid);
+            if let DaemonToWrapper::NativeDelegationResult { result } = &mut resp {
+                describe_start_refusal(result, &tid);
+            }
         }
         resp
     };
@@ -19599,6 +19641,46 @@ mod tests {
         assert!(cancels.contains(&"task-simple".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_refusal_preserves_first_task_without_claiming_cancellation() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let code = "remote_prepare:ResourceLimit";
+        let mut result = json!({
+            "status":"refused", "code":code, "message":"Préparation refusée.",
+            "detail":{"admission":{"state":"admitted","task_id":id},"stage":"remote_prepare"}
+        });
+        let receipt = result["detail"].clone();
+        describe_start_refusal(&mut result, &id);
+        let text = format_admission_refusal_error(None, &result, code, "", 768);
+        assert!(text.starts_with(code));
+        assert!(text.chars().take(200).collect::<String>().contains(&id));
+        assert!(text.contains("bridget_task_status") && text.contains("Préparation refusée"));
+        assert!(!text.contains("annulée"));
+        assert_eq!(result["detail"], receipt);
+        assert_eq!(result["status"], "refused");
+        assert!(result.get("task_id").is_none());
+        let before = result.clone();
+        describe_start_refusal(&mut result, "nom-privé");
+        assert_eq!(result, before);
+    }
+
+    #[test]
+    fn map_refusal_distinguishes_capacity_receipts_without_an_existing_task() {
+        let code = "routing_candidate_unavailable";
+        for (state, expected) in [("pending", "en attente"), ("not_recorded", "Aucun reçu")] {
+            let mut result = json!({
+                "status":"refused", "message":"Limite de sonde.",
+                "detail":{"admission":{"state":state,"task_id":null},
+                          "probe_targets":[{"code":"resource_limit","machine_id":"m1"}]}
+            });
+            let text = format_admission_refusal_error(None, &result, code, "", 768);
+            assert!(text.contains(expected) && text.contains("m1:resource_limit"));
+            assert!(!text.contains("bridget_task_status"));
+            result["detail"]["probe_targets"][0]["code"] = json!("workspace_unavailable");
+            assert_eq!(capacity_receipt_hint(&result, code), "");
+        }
     }
 
     #[test]
