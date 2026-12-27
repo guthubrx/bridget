@@ -46,10 +46,10 @@ export function threadActivity(agent,jobs=[],offline=false){
   const status=m.status
   if(working(status)&&!m.ended||waiting(status)&&working(m.beforeQueue))return progress.working
   if(pending)return progress[pending.phase]
-  if(m.jobPhase)return m.jobPhase==='finished'&&!m.result?null:progress[m.jobPhase]||null
+  if(m.jobPhase)return m.jobPhase==='finished'&&(!m.result||m.read)?null:progress[m.jobPhase]||null
   if(waiting(status))return progress.queued
   if(['failed','interrupted','cancelled','rolled_back'].includes(status))return progress[status]
   if(m.partial)return progress.partial
-  if(m.role==='assistant'&&status==='completed'&&m.ended>0)return progress.finished
+  if(m.role==='assistant'&&status==='completed'&&m.ended>0&&!m.read)return progress.finished
   return null
 }
