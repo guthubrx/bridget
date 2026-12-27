@@ -58,7 +58,10 @@ pub(crate) const URGENT_AS_ORDINARY_MODE: &str = "urgent_as_ordinary";
 const URGENT_AS_ORDINARY_REASON: &str = "Urgence non retenue : trois urgences par heure au plus vers ce destinataire, ou destinataire en mission ou en pause. Le message est conservé et arrivera à sa prochaine pause, avec les autres. Ne le renvoyez pas";
 const QUEUED_PEER_BUSY_REASON: &str = "Le destinataire est en cours de tour (état busy) : ce message ordinaire est enregistré et mis en file d'attente jusqu'à la fin de son tour en cours. Il n'est pas perdu et sera remis automatiquement dès que le destinataire se libère ; ne le renvoyez pas en doublon.";
 /// Refus passagers juste après une mise à jour de Bridget (reconnexion des liens).
-const RECONNECTION_HINT: &str = "Si le motif commence par « refus provisoire », rejouez ce même envoi (même id et issued_at) dans 10 à 30 s : la clé reste ouverte. Sinon le refus est enregistré pour cette clé et un rejeu identique rend le même refus : vérifiez que l'agent est connecté ou occupé (bridget_who), puis faites un nouvel envoi sans id. Après une mise à jour de Bridget, les liens reviennent en quelques secondes à quelques minutes.";
+pub(crate) const STOPPED_ROUTE_PREFIX: &str =
+    "refus provisoire, non enregistré : destinataire arrêté sans route.";
+pub(crate) const STOPPED_ROUTE_HINT: &str = "Ne renvoyez rien tant que le destinataire est arrêté. Vérifiez dans bridget_who le retour du même agent et de sa route. Si le message reste utile, utilisez le même id et issued_at. La clé reste ouverte.";
+const RECONNECTION_HINT: &str = "Vérifiez la présence du destinataire et le retour de sa route dans bridget_who. Ne renvoyez rien si le destinataire est arrêté. Après un refus provisoire seulement, réutilisez le même id et issued_at. Après un refus enregistré, vérifiez le reçu et la nécessité du message avant un nouvel envoi.";
 pub(crate) const STEER_IN_TURN_MODE: &str = "steer_in_turn_or_next_turn";
 const STEER_IN_TURN_REASON: &str = "Claude lit la consigne à la fin de l'outil en cours et l'intègre au tour actif ; si aucun tour n'est actif, elle ouvre le tour suivant dans la même session. La mission continue, sans perte de contexte ni de worktree.";
 const MAX_IN_FLIGHT_TOOL_CALLS: usize = 8;
@@ -2123,7 +2126,7 @@ fn execute_send_with_context(
         }),
         Err(error) => Err(error),
     }?;
-    if result["status"] == "unknown_recipient" {
+    if result["status"] == "unknown_recipient" && result.get("reconnection_hint").is_none() {
         result["reconnection_hint"] = json!(RECONNECTION_HINT);
     }
     // Aussi sur accusé perdu : intention demandée, jamais effet promis.
@@ -3390,6 +3393,9 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                 "issued_at": issued_at,
                 "reason": reason
             });
+            if category == "recipient_unavailable" && reason.starts_with(STOPPED_ROUTE_PREFIX) {
+                result["reconnection_hint"] = json!(STOPPED_ROUTE_HINT);
+            }
             if category == "expired_before_start" {
                 result["effect"] = json!("not_delivered");
             }

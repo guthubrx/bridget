@@ -326,6 +326,47 @@ fn refus_provisoire_agent_connu_sans_route_laisse_la_cle_rejouable() {
         }
         other => panic!("refus provisoire attendu : {other:?}"),
     }
+    // La même clé reste ouverte, mais un arrêt explicite interdit les nouvelles tentatives automatiques.
+    {
+        let mut st = shared.lock().unwrap();
+        let presence = st
+            .presences
+            .values_mut()
+            .find(|p| p.name == target)
+            .unwrap();
+        presence.state = "stopped".into();
+    }
+    let stopped = send(&shared).unwrap();
+    assert!(!crate::mcp::is_provisional_routing_rejection(&stopped));
+    let DaemonToWrapper::IdempotencyResult { issue, .. } = stopped else {
+        panic!("refus attendu pour un destinataire arrêté");
+    };
+    let result = crate::mcp::send_issue_result("route-provisoire-1", issued_at, issue);
+    assert_eq!(result["status"], "unknown_recipient");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(reason.contains("destinataire arrêté"), "{reason}");
+    assert!(!reason.contains("30 s"));
+    assert!(
+        result["reconnection_hint"]
+            .as_str()
+            .unwrap()
+            .contains("bridget_who")
+    );
+    {
+        let mut st = shared.lock().unwrap();
+        let mut active = st
+            .presences
+            .values()
+            .find(|p| p.name == target)
+            .unwrap()
+            .clone();
+        active.state = "connected".into();
+        active.link_seen += std::time::Duration::from_secs(1);
+        st.presences.insert("instance-plus-recente".into(), active);
+    }
+    assert!(crate::mcp::is_provisional_routing_rejection(
+        &send(&shared).unwrap()
+    ));
     shared
         .lock()
         .unwrap()

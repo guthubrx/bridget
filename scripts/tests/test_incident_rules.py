@@ -138,6 +138,18 @@ class RulesTests(unittest.TestCase):
                 self.assertIn("autres tentatives", result["guidance"])
                 self.assertIn("Ne rejouez pas", result["guidance"])
 
+    def test_stopped_recipient_does_not_get_a_timed_retry(self):
+        for opts in ({}, {"blocking": True}, {"unexpected": True}):
+            result = evaluate("unknown_recipient", "bridget_send", recipient_state="stopped", **opts)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("bridget_who", result["guidance"])
+            self.assertIn("issued_at", result["guidance"])
+            self.assertNotIn("30 s", result["guidance"])
+        closed = evaluate("unknown_recipient", "bridget_send", recipient_state="stopped",
+                          facts=("own_child", "steer", "round_closed", "result_readable"))
+        self.assertEqual(closed["verdict"], "expected")
+        self.assertIn("ronde", closed["guidance"])
+
     def test_graph_capacity_follows_existing_task_without_assuming_stop(self):
         action = "bridget_delegate_graph"
         inbound = "remote_start_failed:remote_start:ResourceLimit:cause=inbound_queue"
