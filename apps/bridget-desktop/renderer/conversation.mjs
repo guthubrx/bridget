@@ -423,7 +423,7 @@ export function renderConversation({end=false,earlier=false}={}){
   const a=target()
   echo=echoes(f)
   const leaving=outgoing(f)
-  const local=localMessages(f)
+  const local=f.hasNewer?[]:localMessages(f)
   if(f.messages.length||leaving||local.length){
     for(const mark of all('.transcript > .workMark',host))mark.remove()
     updateFeed(host,f.id,[
@@ -995,11 +995,12 @@ export function startConversation(){
   },1000)
   register({
     showSending(message){
+      if(s.f?.hasNewer)return
       sending=message
       renderConversation()
     },
     hideSending(){sending=null;renderConversation()},
-    paintOutbox(end=false){renderConversation({end})},
+    paintOutbox(){renderConversation()},
     outboxEdit(key){
       const id=s.f?.id,row=outboxRows(id).find(item=>item.key===key)
       if(!row||row.attempted)return

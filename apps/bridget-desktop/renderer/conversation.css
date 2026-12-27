@@ -201,9 +201,10 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .selectionBar .bt{height:30px;font-size:.78125rem}
 .heldBox{margin:0 0 6px;padding:0 4px;max-height:min(260px,32vh);overflow:auto}
 .heldRow{display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:2px 0}
-.heldText{min-width:0;text-align:right}
-.heldText p{margin:0;font-size:.84375rem;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-line}
+.heldText{flex:1;min-width:0;text-align:right}
+.heldText p{text-align:end;margin:0;font-size:.84375rem;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-line}
 .heldText .refChips{margin-bottom:4px}
+.heldText :is(.refChips,.heldNote){justify-content:flex-end}
 .heldNote{overflow-wrap:anywhere;display:flex;align-items:center;gap:5px;font-size:.75rem;margin-top:3px}
 .heldFiles{font-size:.84375rem;line-height:1.5;overflow-wrap:anywhere}
 .heldImage{cursor:help}
@@ -229,7 +230,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .footbar #send[hidden]{display:none}
 @media(max-width:700px){.footbar .bt.stopTurn{width:36px;height:36px;margin-left:auto}.browser #desktop .turnStop:not(:empty)+#send{margin-left:0}}
 .heldForm{flex:1;display:grid;gap:6px}
-.heldForm textarea{width:100%;resize:vertical;min-height:62px;border:1px solid var(--border);border-radius:8px;background:var(--canvas,var(--bg));color:var(--text);font:inherit;font-size:.84375rem;padding:8px}
+.heldForm textarea{text-align:end;width:100%;resize:vertical;min-height:62px;border:1px solid var(--border);border-radius:8px;background:var(--canvas,var(--bg));color:var(--text);font:inherit;font-size:.84375rem;padding:8px}
 .asideHead{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:.75rem;padding-bottom:10px;border-bottom:1px solid var(--border)}
 .asideHead>span:not(.gap){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .asideFeed{display:flex;flex-direction:column;gap:14px;padding:16px 0;min-height:120px}

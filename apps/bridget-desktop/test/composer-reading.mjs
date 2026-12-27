@@ -1,0 +1,100 @@
+// Deux postes fictifs, aucun envoi à un agent réel.
+import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {evidence} from './evidence.mjs'
+import {chromium} from 'playwright-core'
+import {makeTlsCert,startHttpsFront,pairBrowser} from './portal-fixture.mjs'
+import {stations} from './stations.mjs'
+import {localHost} from '../main/bridge.mjs'
+const cleanup=[]
+const [desk,relay]=await stations({after:fn=>cleanup.push(fn)},['atelier','portable'])
+const front=await startHttpsFront(makeTlsCert(relay.dir),()=>relay.station.portal.address().port)
+const origin='https://127.0.0.1:'+front.address().port,base=origin+'/bureau/'
+relay.config.portal={port:0,origin,requireSSO:false}
+relay.config.initial=desk.id
+let browser
+const errors=[]
+try{
+  await desk.open()
+  await relay.open()
+  const {store,station}=desk
+  const p=store.project(desk.dir)
+  store.editProject(p.id,{settings:{bridget:true}})
+  const address=randomUUID(),agent=store.agent(p.id,{kind:'contact',name:'Relecture',address})
+  const thread=store.newThread(agent.id,'Plan de travail')
+  const recipient={address,root:p.root,name:agent.name,state:'connected',host:localHost,projectHost:localHost}
+  const bridge=station.service.bridge
+  bridge.directory=async()=>[{...recipient}]
+  bridge.session=async()=>({address:randomUUID()})
+  bridge.cursor=async()=>null
+  bridge.call=async(_p,name,args)=>name==='bridget_send'?{status:'stored',id:args.id}:{}
+  for(let n=1;n<=40;n++)store.message(thread.id,'assistant','Relecture du chapitre '+n+' terminée.')
+  browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
+  const {context,page}=await pairBrowser(browser,{station:relay.station,base})
+  page.setDefaultTimeout(15000)
+  page.on('pageerror',e=>errors.push(e.message))
+  await page.goto(base+'#fil='+thread.id)
+  await page.waitForSelector('#msg')
+  await page.setViewportSize({width:1240,height:710})
+  const feed=page.locator('.feed')
+  const measure=()=>feed.evaluate(el=>({top:el.scrollTop,gap:el.scrollHeight-el.clientHeight-el.scrollTop}))
+  const results=[]
+  for(const gap of [0,380,8]){
+    await feed.evaluate((el,g)=>{el.scrollTop=el.scrollHeight-el.clientHeight-g},gap)
+    const start=await measure()
+    const lines='Vérifie les titres.\nRelis le premier paragraphe.\nGarde les exemples.\nPrécise les dates.\nVérifie les notes.\nMerci.'
+    await page.fill('#msg',lines)
+    const typed=await measure()
+    const count=await page.locator('.mine:not(.isSending)').count()
+    await page.click('#send')
+    await page.locator('.mine:not(.isSending)').nth(count).waitFor()
+    await page.waitForFunction(async()=>!(await import('./ui.mjs')).state.sending)
+    results.push({gap,start,typed,sent:await measure()})
+  }
+  // Un extrait trouvé par recherche reste ouvert, même après l'envoi.
+  await page.click('[data-act=findMessages]')
+  await page.fill('dialog input[type=search]','chapitre 1 terminée')
+  await page.click('.historyHits .hit')
+  const recent=page.locator('[data-act=latestMessages]')
+  await recent.waitFor()
+  const reading=await measure()
+  await page.fill('#msg','Conserve le premier chapitre.')
+  await page.press('#msg','Enter')
+  await page.waitForFunction(async()=>!document.querySelector('#msg').value&&!(await import('./ui.mjs')).state.sending)
+  assert.ok(await recent.isVisible())
+  assert.equal((await measure()).top,reading.top)
+  await recent.click()
+  await recent.waitFor({state:'detached'})
+  assert.ok((await measure()).gap<=1)
+  for(const text of ['Vérifie aussi les légendes.','١٢. راجع العناوين أيضًا.'])
+    store.waiting.add({thread:thread.id,target:agent.id,text})
+  await page.evaluate(async()=>{await (await import('./ui.mjs')).go('reload')})
+  const held=await measure()
+  const alignment=await page.locator('.heldText p').evaluateAll(nodes=>nodes.map(p=>{
+    const row=p.closest('.heldRow'),box=row.getBoundingClientRect()
+    const buttons=row.querySelector('.heldActions').getBoundingClientRect()
+    const range=document.createRange()
+    range.selectNodeContents(p)
+    const rect=range.getBoundingClientRect()
+    return {dir:getComputedStyle(p).direction,left:rect.left-box.left,right:buttons.left-rect.right,icons:box.right-buttons.right}
+  }))
+  console.log({alignment,held},JSON.stringify(results))
+  await page.mouse.move(2,2)
+  if(process.env.DESKTOP_EVIDENCE)await evidence(page,process.env.DESKTOP_EVIDENCE,'lecture')
+  for(const {gap,start,typed,sent} of results){
+    assert.ok(start.top>0&&Math.abs(start.gap-gap)<=1)
+    for(const pos of [typed,sent])assert.ok(Math.abs(gap?pos.top-start.top:pos.gap)<=1)
+  }
+  assert.ok(held.gap<=1)
+  assert.equal(alignment.length,2)
+  const [fr,ar]=alignment
+  assert.ok(fr.dir==='ltr'&&fr.right<=7&&ar.dir==='rtl'&&ar.left<=1)
+  assert.ok(alignment.every(item=>Math.abs(item.icons)<=1))
+  assert.deepEqual(errors,[])
+  await context.close()
+}finally{
+  await browser?.close()
+  front.closeAllConnections()
+  front.close()
+  for(const stop of cleanup.reverse())await stop()
+}
