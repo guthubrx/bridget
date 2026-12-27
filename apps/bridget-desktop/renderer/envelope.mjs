@@ -1,5 +1,15 @@
 // Présentation des messages reçus par Bridget. Le texte d'origine reste intact
 // en base : on retire seulement ce qui s'adresse à l'agent, jamais au lecteur.
+// Le serveur de suivi publie aussi des avis avec le rôle agent.
+// L'original reste disponible quand on déplie l'avis.
+export function publicationNotice(m){
+  if(m.role!=='agent'||m.meta?.origin!=='t3'||m.meta.source!=='server')return null
+  const match=/^Update on pull request #([0-9]+) \(https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/pull\/\1\), which T3 Code is watching for you:\r?(?:\n|$)/.exec(m.body)
+  if(!match)return null
+  const passed=/^- All [1-9]\d* checks passed on [a-f0-9]+\.(?:\r?\n|$)/i.test(m.body.slice(match[0].length))
+  return {title:'Suivi GitHub',summary:match[2]+' · PR nº '+match[1]+(passed?' · Contrôles réussis':'')}
+}
+
 const uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 // Reconnaître une consigne à son début. Sa formulation change d'une version de
 // Bridget à l'autre et une comparaison au mot près la laisserait réapparaître.

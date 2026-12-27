@@ -63,3 +63,28 @@ test('aucune fausse fin si le poste manque, si le résultat est incomplet ou hé
   assert.equal(threadActivity(a,[{...job,thread:'avant'}]),null)
   assert.equal(threadActivity(a,[{...job,kind:'delegate'}]),null)
 })
+
+test('une notification en attente ne masque pas le travail du même fil',t=>{
+  const store=new Store(':memory:')
+  t.after(()=>store.close())
+  const p=store.project('/tmp/nav','/tmp/nav'),a=store.agent(p.id,{name:'Plans',kind:'local'})
+  const f=store.newThread(a.id)
+  const save=(sourceId,time,status,extra={})=>store.history.saveMessage(f.id,{
+    role:'agent',body:'Notification',time,files:[],meta:{origin:'t3',turn:sourceId,sourceId,status,...extra}})
+  const state=(jobs=[])=>threadActivity(store.tree().agents[0],jobs)?.[0]
+  save('travail',1,'running')
+  save('avis',2,'waiting')
+  save('suite',2,'queued')
+  assert.equal(state(),'CircleDashed')
+  assert.equal(state([{owner:a.id,thread:f.id,kind:'message',phase:'decision'}]),'CircleHelp')
+  save('travail',1,'completed',{ended:3})
+  assert.equal(state(),'Clock3')
+  save('travail',1,'running',{ended:3})
+  assert.equal(state(),'Clock3')
+  save('travail',1,'running',{inherited:true})
+  assert.equal(state(),'Clock3')
+  save('travail',1,'in_progress')
+  assert.equal(state(),'CircleDashed')
+  store.newThread(a.id)
+  assert.equal(state(),undefined)
+})
