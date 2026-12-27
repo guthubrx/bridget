@@ -21606,9 +21606,63 @@ fn remote_pending(
     }
 }
 
+// Seulement des phases fixes, jamais de texte, de chemin ou d'identifiant de mission.
+struct TickStage {
+    start: Instant,
+    name: &'static str,
+    longest: (&'static str, Duration),
+}
+
+impl TickStage {
+    fn next(&mut self, next: &'static str, now: Instant) {
+        let elapsed = now.duration_since(self.start);
+        if elapsed > self.longest.1 {
+            self.longest = (self.name, elapsed);
+        }
+        self.start = now;
+        self.name = next;
+    }
+}
+
 pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
+    timed_tick(state, Instant::now());
+}
+
+pub(super) fn timed_tick(
+    state: &Arc<Mutex<DaemonState>>,
+    start: Instant,
+) -> (&'static str, Duration) {
+    let mut stage = TickStage {
+        start,
+        name: "resources_wait",
+        longest: ("resources_wait", Duration::ZERO),
+    };
+    tick_inner(state, &mut stage);
+    // Fermer aussi la dernière phase en cas de sortie anticipée, après libération des verrous.
+    stage.next("done", Instant::now());
+    stage.longest
+}
+
+#[test]
+fn slow_tick_distinguishes_lock_wait_work_and_last_phase() {
+    let start = Instant::now();
+    let mut stage = TickStage {
+        start,
+        name: "state_wait",
+        longest: ("state_wait", Duration::ZERO),
+    };
+    let ms = Duration::from_millis;
+    stage.next("tasks", start + ms(27132));
+    stage.next("cleanup", start + ms(33086));
+    assert_eq!(stage.longest, ("state_wait", ms(27132)));
+    stage.next("done", start + ms(63086));
+    assert_eq!(stage.longest, ("cleanup", ms(30000)));
+}
+
+fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
     {
         let mut st = state.lock().recover_poison();
+        stage.next("resources", Instant::now());
         let now = unix_timestamp();
         if st.host_resources.fresh_snapshot(now, 10).is_none() {
             let coordinator = routing_coordinator(&st.registry, &st.host);
@@ -21628,6 +21682,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     // (f entrées, désérialisation BTreeMap O(f log f)), plus le lien SQL indexé.
     // Hors décodage des payloads, aucun facteur n ne multiplie ces lectures ; au plus
     // un envoi par cadence, même si le candidat choisi est invalide ou injoignable.
+    stage.next("start_probe", Instant::now());
     let start_probe = start_probe(state);
     if let Some((worker, command, done)) = start_probe {
         let state = state.clone();
@@ -21665,6 +21720,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     }
     // O(n) tâches triées par SQL, une opération réseau en vol pour tous les ticks.
     // Le canal ne contient qu'un résultat ; aucun thread n'attend dans cette boucle.
+    stage.next("remote_pending", Instant::now());
     let mut remote_proofs = HashMap::new();
     let remote_pending = remote_pending(state, &mut remote_proofs);
     if let Some((task_id, sender)) = remote_pending {
@@ -21687,9 +21743,12 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
         }
     }
     // Les demandes sont fermées AVANT le skip de pause et les arrêts de flotte.
+    stage.next("child_requests", Instant::now());
     super::native_child_requests::tick(state);
     // Avancement autonome des graphes de missions (DAG) sans ronde de garde.
+    stage.next("graphs", Instant::now());
     super::native_graphs::tick(state);
+    stage.next("presence", Instant::now());
     if crate::kairn_bridge::is_kairn_configured() {
         static ACTIVE_STANDALONE_PRESENCE: std::sync::LazyLock<
             Mutex<std::collections::HashMap<String, (String, String, String)>>,
@@ -21785,6 +21844,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             crate::kairn_bridge::emit_presence(ev);
         }
     }
+    stage.next("state_wait", Instant::now());
     let mut controls = Vec::new();
     let mut cancellations = Vec::new();
     let mut cleanups = Vec::new();
@@ -21792,6 +21852,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
     let mut dispatch_events = Vec::new();
     {
         let mut st = state.lock().recover_poison();
+        stage.next("open_requests", Instant::now());
         let control = match crate::referent_control::read(st.store.connection()) {
             Ok(control) => control,
             Err(error) => {
@@ -21837,6 +21898,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                 }
             }
         }
+        stage.next("pending", Instant::now());
         let Ok(mut tasks) = st.delegation_store.pending() else {
             return;
         };
@@ -21861,6 +21923,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
         if let Ok(notices) = st.delegation_store.failed_for_owners(&owners) {
             tasks.extend(notices);
         }
+        stage.next("tasks", Instant::now());
         for mut task in tasks.iter().cloned() {
             if task.result.is_some()
                 && let Err(error) = settle_result_tracked_request(&mut st, &task)
@@ -22860,22 +22923,28 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             }
         }
     }
+    stage.next("diagnostics", Instant::now());
     for event in dispatch_events {
         super::dispatch_diagnostics::emit(event);
     }
+    stage.next("reports", Instant::now());
     for job in reports {
         complete_workspace_report(state, job);
     }
+    stage.next("controls", Instant::now());
     let _ = execute_controls(controls);
+    stage.next("cancellations", Instant::now());
     for task in cancellations {
         cancel_tree(state, &task);
     }
+    stage.next("cleanup", Instant::now());
     for task in cleanups {
         cancel_tree(state, &task);
     }
     // Après la réconciliation des tâches 152/160 de cette cadence, reprendre
     // seulement les reçus auto de l'incarnation précédente. Aucun appel de
     // décision n'est autorisé sur ce chemin d'entretien.
+    stage.next("admissions", Instant::now());
     recover_auto_admissions(state);
 }
 
