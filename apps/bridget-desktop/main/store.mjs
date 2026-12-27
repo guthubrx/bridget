@@ -72,6 +72,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads, role TEXT NOT NULL,
         body TEXT NOT NULL, time INTEGER NOT NULL, job TEXT, files TEXT DEFAULT '[]', summary TEXT, meta TEXT DEFAULT '{}');
       CREATE INDEX IF NOT EXISTS by_thread ON messages(thread,id DESC);
+      CREATE TABLE IF NOT EXISTS read_replies(message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        ended INTEGER NOT NULL);
       CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(thread UNINDEXED,body,tokenize='trigram');
       DROP TRIGGER IF EXISTS message_search;
       CREATE TRIGGER message_search AFTER INSERT ON messages WHEN json_extract(new.meta,'$.copied') IS NULL BEGIN
@@ -754,6 +756,8 @@ export class Store {
         (SELECT json_object('role',m.role,'status',json_extract(m.meta,'$.status'),
           'ended',json_extract(m.meta,'$.ended'),'partial',json_extract(m.meta,'$.partial'),
           'inherited',json_extract(m.meta,'$.inherited'),'jobPhase',j.phase,'result',j.result IS NOT NULL,
+          'read',EXISTS(SELECT 1 FROM read_replies r WHERE r.message=m.id
+            AND r.ended=coalesce(json_extract(m.meta,'$.ended'),0)),
           'beforeQueue',CASE WHEN json_extract(m.meta,'$.status') IN (${queued}) THEN
             (SELECT CASE WHEN NOT coalesce(json_extract(prev.meta,'$.ended'),0)
                           AND NOT coalesce(json_extract(prev.meta,'$.inherited'),0)
@@ -938,7 +942,10 @@ export class Store {
     const turn=around&&messages.find(m=>m.id===around)?.meta?.turn
     const point=turn&&passageReader(this.db)(id,turn)
     const silenioThread=this.getSilenioThread(id)
-    return {...f,messages,jobs,voiceManaged:this.voiceFollow.managed(id),waiting:this.waiting.list(id),silenioActiveHandle:Boolean(silenioThread?.handle),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+    // Une réponse importée peut se terminer sans notification locale.
+    // Ne jamais acquitter un message qui ne figure pas sur la page renvoyée.
+    const unseenReply=!before&&last&&this.unseenReply(id,last.id)
+    return {...f,messages,jobs,...(unseenReply?{unseenReply}:{}),voiceManaged:this.voiceFollow.managed(id),waiting:this.waiting.list(id),silenioActiveHandle:Boolean(silenioThread?.handle),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
       hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
       hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
   }
@@ -1067,8 +1074,23 @@ export class Store {
   unread(thread){
     return this.all('SELECT id FROM alerts WHERE thread=? AND seen=0 ORDER BY rowid DESC LIMIT 80',thread).map(x=>x.id)
   }
-  markSeen(thread,alerts=[]){
+  unseenReply(thread,message){
+    const row=this.one(`SELECT m.id,coalesce(json_extract(m.meta,'$.ended'),0) ended
+      FROM messages m LEFT JOIN jobs j ON j.key=m.job AND j.thread=m.thread
+      WHERE m.id=? AND m.thread=? AND m.role='assistant'
+        AND NOT coalesce(json_extract(m.meta,'$.inherited'),0)
+        AND ((j.phase='finished' AND j.result=m.id) OR (j.phase IS NULL
+          AND json_extract(m.meta,'$.status')='completed' AND json_extract(m.meta,'$.ended')>0
+          AND NOT coalesce(json_extract(m.meta,'$.partial'),0)))
+        AND NOT EXISTS(SELECT 1 FROM read_replies r WHERE r.message=m.id
+          AND r.ended=coalesce(json_extract(m.meta,'$.ended'),0))`,message,thread)
+    return row||undefined
+  }
+  markSeen(thread,alerts=[],reply){
     requireThat(Array.isArray(alerts)&&alerts.length<=80&&alerts.every(id=>typeof id==='string'&&id.length<=512),'Liste de lecture incorrecte.')
+    if(reply&&Number.isSafeInteger(reply.id)&&Number.isSafeInteger(reply.ended)
+      &&this.unseenReply(thread,reply.id)?.ended===reply.ended)
+      this.run('INSERT OR REPLACE INTO read_replies(message,ended) VALUES(?,?)',reply.id,reply.ended)
     if(alerts.length)this.run('UPDATE alerts SET seen=1 WHERE thread=? AND id IN (SELECT value FROM json_each(?))',thread,json(alerts))
   }
   inbox(project){

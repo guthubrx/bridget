@@ -80,15 +80,20 @@ export function restorePosition(){
 }
 export function markVisible(){
   const f=s.f,host=$('.feed',chat)
-  if(!f?.unread?.length||f.hasNewer||s.stopping||s.settingsOpen||s.screen||s.offline||document.hidden||$('#modal')||
+  if(!f||(!f.unread?.length&&!f.unseenReply)||f.hasNewer||s.stopping||s.settingsOpen||s.screen||s.offline||document.hidden||$('#modal')||
      !host?.clientHeight||host.scrollHeight-host.scrollTop-host.clientHeight>42||!same(opened(),board&&activeRef(board)))return
-  const alerts=f.unread.slice(),key=JSON.stringify([here(),f.id,alerts])
+  const alerts=f.unread?.slice()||[],reply=f.unseenReply
+  const key=JSON.stringify([here(),f.id,alerts,reply])
   if(pendingSeen===key)return
   pendingSeen=key
-  api.seen({id:f.id,alerts}).then(()=>{
+  api.seen({id:f.id,alerts,reply}).then(()=>{
     if(s.f!==f)return
     const read=new Set(alerts)
-    f.unread=f.unread.filter(id=>!read.has(id))
+    f.unread=(f.unread||[]).filter(id=>!read.has(id))
+    if(reply){
+      delete f.unseenReply
+      doAction('refresh',{keepRevision:true})
+    }
     s.alerts=s.alerts.filter(a=>!read.has(a.id))
     doAction('header')
   }).catch(fail).finally(()=>{if(pendingSeen===key)pendingSeen=''})

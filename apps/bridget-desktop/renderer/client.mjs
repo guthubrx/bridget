@@ -162,8 +162,14 @@ async function post(path,body,headers,reading=false,retry=false,limitedWrite=fal
     else location.replace('./deconnecte')
     throw Error('Cet appareil n’est plus autorisé.')
   }
-  if(!res.headers.get('content-type')?.startsWith('application/json'))throw Error('Réponse incomplète du poste. Vérifiez le reçu avant de poursuivre.')
-  const result=await res.json().catch(interrupted)
+  const type=res.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+  const result=type==='application/json'?await res.json().catch(()=>null):null
+  if(typeof result?.ok!=='boolean'||retry&&result.ok&&result.value===undefined){
+    // Une coupure du portail peut renvoyer du HTML ou tronquer le JSON.
+    // Seules les lectures déjà rejouables ont droit à un second essai.
+    if(reading&&retry&&!loggingOut&&(res.ok||[502,503,504].includes(res.status)))return post(path,body,headers,true,false)
+    interrupted()
+  }
   if(!res.ok||!result.ok)throw Error(result.error||'Demande refusée par le poste.')
   return result.value
 }
@@ -178,7 +184,7 @@ function call(name,params={},station=''){
   const retry=['stations','changes','tree','thread'].includes(name)
   return native?(station?native.remote(name,params,station):native[name](params)):
     post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
-      retry||name==='overview'||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op),
+      retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','readCode','diff'].includes(name)||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op),
       retry,['queueOffline','voiceFollow'].includes(name))
 }
 // La destination du coffre ne suit jamais une tuile ni un changement de conversation.

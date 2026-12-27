@@ -185,6 +185,8 @@ try{
   const bounds=await root.boundingBox()
   await actor(lead).dragTo(root,{targetPosition:{x:bounds.width-22,y:bounds.height/2}})
   await active(lead)
+  await localRow(lead).locator('.threadState.ok').waitFor({state:'detached'})
+  assert.equal(desk.store.thread(lead.id).unseenReply,undefined)
   assert.equal(await input(),'')
   await page.fill('#msg',txt(lead))
   step='lecture de toute la page, y compris après un clic dans une réponse mise en forme'
