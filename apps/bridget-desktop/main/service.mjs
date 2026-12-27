@@ -293,7 +293,16 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     agent:async({project:projectId,data})=>{
       const cleaned=agentData(data)
       if(!data.id&&data.kind==='contact'){
-        const rows=await bridge.directory(project(projectId),data.external===true)
+        const p=project(projectId)
+        if(typeof data.terminalHost==='string'){
+          // Classer une présence crée uniquement une fiche locale. La remise
+          // reste soumise au répertoire et à la vérification du projet.
+          const rows=await bridge.terminalNames(p,cleaned.name,0)
+          requireThat(rows.some(r=>r.address===data.address&&r.host===data.terminalHost&&r.name===cleaned.name),
+            'La session du terminal a changé. Relancez la recherche.')
+          return s.agent(p.id,{kind:'contact',name:cleaned.name,address:data.address})
+        }
+        const rows=await bridge.directory(p,data.external===true)
         requireThat(rows.some(a=>a.address===data.address),'Cet agent n’est plus annoncé dans le projet. Actualisez le répertoire.')
       }
       return s.agent(projectId,cleaned)

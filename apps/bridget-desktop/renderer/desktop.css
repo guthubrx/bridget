@@ -116,9 +116,6 @@ html[data-mode=dark] #hint,html[data-mode=dark] #toast:not(.bad){color:#242633;b
 .hit strong,.hit small{display:block;line-height:max(16px,.96rem);font-weight:530;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hit small{font-weight:440;margin-top:0}
 button.hit:hover,.hit.on{background:var(--hover)}
-.hit.terminalPresence{align-items:flex-start;padding-block:5px}
-.terminalPresence svg{margin-top:2px}
-.terminalPresence small{white-space:normal;overflow-wrap:anywhere}
 .hit svg{color:var(--muted)}
 .hit .ava{width:27px;height:27px}
 .hit>.grow{flex:1;min-width:0}

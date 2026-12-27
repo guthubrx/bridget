@@ -129,8 +129,8 @@ export async function visibleHistory(ui,post,sample,capture){
   assert.equal(await ui.locator('.feed .emptyHome').count(),0)
 }
 
-// Un résultat de la requête précédente est déjà à l’écran. La frappe suivante
-// et Entrée précèdent la réponse du service, comme sur une liaison distante.
+// La barre latérale filtre les cartes. Le texte des échanges reste
+// accessible par le dialogue Conversations.
 export async function visibleSearch(ui,post,capture){
   const field=ui.locator('#find')
   await ensureProjectsView(ui)
@@ -138,47 +138,29 @@ export async function visibleSearch(ui,post,capture){
   await group.click()
   await ui.locator('.as-nav-stack [data-act="foldGroup"][aria-expanded="false"]').filter({hasText:'Études'}).first().waitFor()
   await field.fill('Contrôle des plans')
-  await ui.locator('.as-nav-stack [data-act=clear]').waitFor()
-  const results=ui.locator('.as-nav-stack .hit,.as-nav-stack .person')
-  assert.equal(await results.filter({hasText:'Contrôle des plans'}).count(),1,'Un fil retrouvé par son nom ne doit pas figurer une deuxième fois sous les agents.')
+  const cards=ui.locator('.as-nav-stack .actorRow')
+  await cards.filter({hasText:'Contrôle des plans'}).first().waitFor()
+  assert.equal(await cards.count(),1)
+  assert.equal(await ui.locator('.as-nav-stack .hit,.as-nav-stack .menuTitle').count(),0)
+  await capture(false)
   const query='Message publié pendant'
-  const {commands}=post.station.service
-  const list=commands.list,requests=[]
-  const gate=Promise.withResolvers()
-  const sent=Promise.withResolvers()
-  const timeout=setTimeout(()=>sent.reject(Error('La demande de recherche manque.')),7000)
   const state=()=>post.store.one('SELECT (SELECT count(*) FROM jobs) missions,(SELECT count(*) FROM threads) fils')
   const before=state()
-  commands.list=async params=>{
-    if(params?.query){
-      requests.push(params.query)
-      if(params.query===query)sent.resolve()
-      await gate.promise
-    }
-    return list(params)
-  }
-  try{
-    await field.evaluate((input,term)=>{
-      input.focus()
-      input.value=''
-      for(const char of term){
-        input.value+=char
-        input.dispatchEvent(new Event('input',{bubbles:true}))
-      }
-      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))
-    },query)
-    await sent.promise
-    await capture(false)
-    assert.equal(await field.inputValue(),query)
-    assert.equal(await results.count(),0)
-  }finally{
-    gate.resolve()
-    clearTimeout(timeout)
-    commands.list=list
-  }
+  await field.fill(query)
+  await field.press('Enter')
+  await ui.getByText('Aucun agent trouvé.',{exact:true}).waitFor()
+  assert.equal(await cards.count(),0)
+  assert.equal(await field.inputValue(),query)
+  await field.press('Escape')
+  await ui.locator('#links [data-act=history]').click()
+  await ui.locator('#modal input[type=search]').fill(query)
+  const target=post.store.one("SELECT thread FROM origins WHERE remote='a'")
+  const hits=ui.locator('#modal .results [data-act=open]')
+  await ui.waitForFunction(()=>document.querySelectorAll('#modal .results [data-act=open]').length===1)
+  assert.equal(await hits.getAttribute('data-id'),target.thread)
+  await hits.click()
   await ui.getByText('Message publié pendant la consultation.',{exact:true}).first().waitFor()
   assert.equal(await field.inputValue(),'')
-  assert.deepEqual(requests,[query])
   assert.deepEqual(state(),before)
   await ui.locator('.as-nav-stack [data-act="foldProject"]').first().waitFor()
   const selected=ui.locator('.as-nav-stack [aria-current="true"]').first()
