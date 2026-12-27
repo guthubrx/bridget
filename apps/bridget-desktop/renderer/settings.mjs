@@ -1,3 +1,5 @@
+import {families,preferred,rememberLink} from './link-choice.mjs'
+import {storage} from './ui.mjs'
 import { fontSettings } from './typography.mjs'
 import { projectsPane } from './project-marks.mjs'
 import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
@@ -58,7 +60,8 @@ function clearOffline(){
 function general(host){
   switcher(host,'Confirmer l’arrêt d’une réponse','Demander confirmation quand vous cliquez sur le bouton Arrêter dans la zone de saisie.',s.prefs.confirmStop===true,v=>write({confirmStop:v}))
   switcher(host,'Aide au survol','Afficher la source et l’effet des commandes lorsque la souris s’arrête dessus.',s.prefs.hints!==false,v=>write({hints:v}))
-  switcher(host,'Ouvrir les liens dans le navigateur habituel','Sinon les liens web s’ouvrent dans le volet droit isolé.',!!s.prefs.externalLinks,v=>write({externalLinks:v}))
+  host.insertAdjacentHTML('beforeend',head('Ouvrir dans le navigateur système','Sur cet appareil, les catégories désactivées restent dans le volet de droite. Maj et clic droit permettent de modifier ce choix depuis un lien.'))
+  for(const [type,label] of Object.entries(families))switcher(host,label,'',preferred(storage,type,s.prefs.externalLinks)==='system',v=>rememberLink(storage,type,v?'system':'pane'))
   host.insertAdjacentHTML('beforeend',head('Liaisons par défaut','Les projets qui ont leur propre réglage le conservent. Le modèle local reste disponible indépendamment des liaisons.'))
   for(const [key,name] of Object.entries(names))switcher(host,name,captions[key],!!s.prefs[key],async v=>{
     await write({[key]:v})

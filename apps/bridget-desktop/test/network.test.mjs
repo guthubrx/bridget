@@ -242,7 +242,7 @@ test('accès expiré, taille des requêtes, cadence et aucun contournement par u
 })
 
 test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
-  for(const name of ['terminal','input','openFiles','vault','vaultOpen','vaultClosed','diffusion','console','page','deviceCode','devicePolicy','deviceRevoke','devices','peer','constructor','__proto__',
+  for(const name of ['terminal','input','openFiles','openDocument','revealDocument','vault','vaultOpen','vaultClosed','diffusion','console','page','deviceCode','devicePolicy','deviceRevoke','devices','peer','constructor','__proto__',
     'transferInfo','prepareTransfer','commitTransfer','abortTransfer']){
     assert.equal(allowedRemote(name,{}),false,name)
     await assert.rejects(handleRemote({commands:{[name]:()=>true}},{name,params:{}}),/poste/)
@@ -255,7 +255,7 @@ test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
   // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
   const window=readFileSync(new URL('../preload.cjs',import.meta.url),'utf8').match(/const methods = \[([\s\S]*?)\]/)[1].match(/'(\w+)'/g).map(x=>x.slice(1,-1))
   assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','browser','browserControl','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','diffusion','displayPosts','external','input',
-    'openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','savePiece','stations','subscription','terminal','transferInfo','vault','vaultOpen','version'])
+    'openDocument','openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','revealDocument','savePiece','stations','subscription','terminal','transferInfo','vault','vaultOpen','version'])
   for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
     assert.equal(allowedRemote(name,{}),true,name)
   }

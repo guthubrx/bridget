@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { configuration, connectWindow, retirementDirectory } from './connection.mjs'
 import { exclusive } from './network.mjs'
 import { desktopService } from './service.mjs'
+import {externalDocument,revealPath} from './external-document.mjs'
 import { cleanUrl } from './links.mjs'
 import { exportPiece } from './workspace.mjs'
 
@@ -199,6 +200,13 @@ function openDesktop(){
       if(canceled||!filePath)return false
       await exportPiece(join(dir,'pieces'),file,item.size,filePath)
       return true
+    },
+    openDocument:payload=>externalDocument(app,payload),
+    async revealDocument({id,path}){
+      const tree=await (shared?service.call('tree'):service.commands.tree())
+      const project=tree.projects.find(p=>p.id===id)
+      if(!project)throw Error('Projet absent de ce Mac.')
+      shell.showItemInFolder(await revealPath(project.root,path))
     },
     external:({url})=>shell.openExternal(cleanUrl(url)),closeReady}
   ipcMain.handle('desktop:call',async(e,name,payload,station)=>{

@@ -300,7 +300,7 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
       res.setHeader('Content-Security-Policy',"sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
     }
     const frames='frame-src '+origin+base+'render.html '+origin+base+'vendor/diagram.html '+origin+base+'vendor/direct.html'
-    if(file==='index.html')res.setHeader('Content-Security-Policy',policy+'; '+frames)
+    if(file==='index.html'||file==='document-tab.html')res.setHeader('Content-Security-Policy',policy+'; '+frames)
     if(file==='index.html')data=data.toString().replace("frame-src 'self'",frames).replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
       .replace('</head>',appManifest+redirect+(shared?'<link rel="stylesheet" href="vendor/service-styles.css">':'')+'</head>')
     send(res,type,data)

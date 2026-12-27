@@ -1,0 +1,42 @@
+export function playFrame(area,source,status,chart,dark){
+  let channel,timeout
+  function close(){
+    clearTimeout(timeout)
+    channel?.close()
+    channel=null
+    frame.remove()
+  }
+  status.textContent='Ouverture…'
+  const frame=document.createElement('iframe')
+  frame.title=chart?'Diagramme':'Aperçu HTML'
+  if(!chart){frame.style.colorScheme='light';frame.style.background='#fff'}
+  frame.referrerPolicy='no-referrer'
+  frame.setAttribute('sandbox','allow-scripts')
+  frame.setAttribute('allow',"camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'")
+  frame.addEventListener('load',()=>{
+    if(!frame.isConnected||!frame.contentWindow||channel)return
+    const {port1,port2}=new MessageChannel()
+    channel=port1
+    let sent=false
+    port1.onmessage=e=>{
+      if(channel!==port1||!frame.isConnected)return
+      if(!sent){
+        if(e.data!=='document-ready')return
+        sent=true
+        port1.postMessage({source,dark})
+        return
+      }
+      clearTimeout(timeout)
+      status.textContent=e.data==='ready'?'':'Vérifiez la syntaxe du diagramme dans la source.'
+      port1.close()
+    }
+    frame.contentWindow.postMessage('start-preview','*',[port2])
+  },{once:true})
+  frame.src=chart?'./vendor/diagram.html':'./render.html'
+  area.append(frame)
+  timeout=setTimeout(()=>{
+    close()
+    status.textContent='Aperçu indisponible. La source reste accessible.'
+  },10000)
+  return close
+}

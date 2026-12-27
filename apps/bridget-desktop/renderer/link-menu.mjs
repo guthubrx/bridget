@@ -1,0 +1,114 @@
+import { $,state as s,api,storage,menuAction,popup,register,toast,go,fail,hideHint } from './ui.mjs'
+import {browser,remote,current} from './client.mjs'
+import {families,linkType,preferred,rememberLink} from './link-choice.mjs'
+import {fileFor,chooseCopy} from './linked-file.mjs'
+
+const selector='[data-act=sourcePath],[data-act=link],[data-act=showBrowser][data-url],[data-act=file][draggable=true],[data-act=showFile]'
+function tab(){
+  const id=crypto.randomUUID()
+  const channel=new BroadcastChannel('document-'+id)
+  const ready=new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{channel.close();reject(Error('Autorisez les nouveaux onglets pour Bridget.'))},12000)
+    channel.onmessage=e=>{if(e.data==='ready'){clearTimeout(timer);resolve()}}
+  })
+  window.open('./document-tab.html#'+id,'_blank','noopener,noreferrer')
+  return async data=>{await ready;channel.postMessage(data);channel.close()}
+}
+async function system({type,url,ref}){
+  if(type==='web')return api.external({url})
+  const send=browser?tab():null
+  try{
+    const data=await fileFor(ref)
+    if(!data.pdf&&!data.src&&typeof data.text!=='string')throw Error('Document illisible.')
+    if(type==='html'&&new TextEncoder().encode(data.text).length>2097152)throw Error('Cette page dépasse 2 Mio.')
+    const content={type,name:data.name,text:data.text,src:data.src,pdf:data.pdf}
+    if(send)return send(content)
+    return api.openDocument(content)
+  }catch(error){
+    if(send)await send({error:error.message})
+    throw error
+  }
+}
+export function startLinks(reference,show){
+  function target(el){
+    const url=el.dataset.url||el.dataset.id
+    if(el.dataset.act==='link'||el.dataset.url)return {type:'web',url,el}
+    const ref=reference(el)
+    return {type:linkType(ref.path),url:ref.path.startsWith('/')?ref.path:s.p.root+'/'+ref.path,ref,el}
+  }
+  async function open(item,choice){
+    if(choice==='system')return system(item)
+    if(item.el.dataset.act==='link'&&(!browser||!s.f))return go('webPanel',item.url)
+    return show(item.url,item.el)
+  }
+  const normal=type=>preferred(storage,type,s.prefs.externalLinks)
+  const click=(_,el)=>{
+    const item=target(el)
+    return open(item,normal(item.type))
+  }
+  let pending
+  register({
+    async linkChoice(choice,button,event){
+      const item=pending
+      if(!item||item.menu!==button.parentElement)return
+      pending=null
+      if(choice==='copy'){
+        await api.copy({text:item.url})
+        return toast('Lien copié.')
+      }
+      if(item.post!==current?.id||item.thread!==s.f?.id||item.project!==s.p?.id)throw Error('Le fil a changé. Rouvrez le menu du lien.')
+      if(choice==='finder')return api.revealDocument({id:item.ref.id,path:item.ref.path})
+      if(choice==='choose'){
+        if(await chooseCopy(item.ref)&&item.thread===s.f?.id&&item.post===current?.id)return show(item.url,item.el,true)
+        return
+      }
+      const remember=event.shiftKey||item.shift
+      await open(item,choice)
+      if(remember){
+        rememberLink(storage,item.type,choice)
+        toast(families[item.type]+(choice==='pane'?' dans le volet de droite.':' dans le navigateur système.'))
+      }
+    }
+  })
+  function update(shift){
+    if(!pending?.menu.isConnected)return
+    pending.shift=shift
+    hideHint()
+    for(const button of pending.menu.querySelectorAll('[data-id=system],[data-id=pane]')){
+      const label=(shift?'Toujours ouvrir':'Ouvrir')+(button.dataset.id==='system'?' dans le navigateur système':' dans le volet de droite')
+      $('span',button).textContent=label
+      button.setAttribute('aria-label',label)
+    }
+  }
+  for(const name of ['keydown','keyup'])window.addEventListener(name,e=>{
+    if(e.key==='Shift')update(e.shiftKey)
+    if(!pending?.menu.isConnected||name!=='keydown'||!['ArrowDown','ArrowUp'].includes(e.key))return
+    const buttons=[...pending.menu.querySelectorAll('button')]
+    e.preventDefault();e.stopImmediatePropagation()
+    buttons[(buttons.indexOf(document.activeElement)+(e.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length].focus()
+  },true)
+  window.addEventListener('blur',()=>update(false))
+  document.addEventListener('contextmenu',event=>{
+    const el=event.target.closest(selector)
+    if(!el||el.disabled||event.defaultPrevented||event.pointerType==='touch'||!window.getSelection().isCollapsed&&window.getSelection().containsNode(el,true))return
+    event.preventDefault()
+    try{
+      const item=target(el)
+      const normalChoice=normal(item.type)
+      const row=(id,icon,label,tip)=>menuAction('linkChoice',normalChoice===id?'Check':icon,label,tip,id)
+      const outside=item.ref?.path.startsWith('/')
+      const r=el.getBoundingClientRect()
+      const menu=popup(el,'<div class="linkFamily"><span>'+families[item.type]+'</span><span>Maj pour mémoriser</span></div>'+
+        row('system','ExternalLink','Ouvrir dans le navigateur système',browser?'Ouvrir dans un nouvel onglet.':'Utiliser le navigateur par défaut du Mac.')+
+        row('pane','PanelRight','Ouvrir dans le volet de droite','Garder la conversation visible.')+'<hr>'+
+        row('copy','Copy','Copier le lien','Copier l’adresse complète.')+
+        (outside?row('choose','FolderOpen','Choisir une copie sur cet appareil','Lire localement un fichier du même nom jusqu’au prochain rechargement.'):
+          item.ref&&!remote()?row('finder','Folder','Afficher dans le Finder','Sélectionner le fichier du projet sur ce Mac.'):''),
+        'linkMenu',event.clientX||event.clientY?{x:event.clientX,y:event.clientY}:{x:r.left,y:r.bottom})
+      pending={...item,menu,thread:s.f?.id,project:s.p?.id,post:current?.id}
+      update(event.shiftKey)
+      $('button',menu).focus({preventScroll:true})
+    }catch(error){fail(error)}
+  },true)
+  return click
+}
