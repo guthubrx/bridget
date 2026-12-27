@@ -133,7 +133,15 @@ def load(path=CATALOG):
     return validate(json.loads(path.read_text(encoding="utf-8")))
 
 
+def advice_code(code, action):
+    # Le délai de lecture seul ne prouve ni l'étape ni la remise.
+    if action == "bridget_send" and code == "réponse_daemon_indisponible_:_délai_de_lecture_jsonl_dépassé":
+        return "daemon_unreachable"
+    return code
+
+
 def lookup(rules, code, action):
+    code = advice_code(code, action)
     if code == "probe_timeout" and action in ("bridget updates status", "bridget clients check"):
         action = action.replace(" ", "_")
     # Le registre remplace les espaces autour des deux-points par des soulignés.
@@ -187,10 +195,13 @@ def dismissal_review(rules, signature, title):
         return manual
     code = signature[6:].lower().removesuffix(":unexpected").removesuffix(":blocking")
     match = re.fullmatch(r"(.+) \((bridget_[a-z0-9_]+)\)", title.lower())
-    if (not match or not valid_code(code) or PRIVATE.search(code)
+    if (not match or PRIVATE.search(code)
             or re.sub(r"\s+", "_", match[1].strip()) != code):
         return manual
     action = match[2]
+    code = advice_code(code, action)
+    if not valid_code(code):
+        return manual
     entry = lookup(rules, code, action)
     result = {"code": code, "action": action}
     conditions = placement_rules(rules, code, action)
