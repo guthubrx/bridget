@@ -205,6 +205,9 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .heldText p{margin:0;font-size:.84375rem;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-line}
 .heldText .refChips{margin-bottom:4px}
 .heldNote{overflow-wrap:anywhere;display:flex;align-items:center;gap:5px;font-size:.75rem;margin-top:3px}
+.heldFiles{font-size:.84375rem;line-height:1.5;overflow-wrap:anywhere}
+.heldImage{cursor:help}
+.heldImage:is(:hover,:focus-visible){color:var(--text);text-decoration:underline;text-underline-offset:2px}
 .heldNote.warn{color:var(--warn)}
 .heldActions{display:flex;align-items:center;flex:none}
 .heldClock,.heldActions .bt.ico{display:inline-flex;align-items:center;justify-content:center;height:30px;width:28px;min-width:28px;padding:0;color:var(--muted);border-radius:8px}

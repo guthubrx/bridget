@@ -1,5 +1,5 @@
 import { $,all,esc,theme,button,api,toast } from './ui.mjs'
-import { readOnStation } from './client.mjs'
+import { picture,readOnStation } from './client.mjs'
 import { prose,highlightCode } from './prose.mjs'
 
 const action=(id,symbol,label,tip)=>button('codeAction',symbol,label,tip,'small',id)
@@ -217,7 +217,9 @@ export function visual(data){
 // Une lecture passive et éphémère. Le survol ne crée ni onglet ni exécution.
 export function watchFiles(root,reference){
   let anchor,timer,card
+  const detached=new MutationObserver(()=>{if(anchor&&!anchor.isConnected)clear()})
   function clear(){
+    detached.disconnect()
     clearTimeout(timer)
     anchor=null
     card?.remove()
@@ -229,27 +231,31 @@ export function watchFiles(root,reference){
     box.className='filePeek'
     box.setAttribute('role','tooltip')
     const label=document.createElement('strong')
-    label.textContent=el.dataset.id.split('/').pop()
+    label.textContent=el.dataset.heldImage?el.textContent:el.dataset.id.split('/').pop()
     const content=document.createElement('div')
     content.textContent='Ouverture…'
     box.append(label,content)
     card=box
+    detached.observe(root,{childList:true,subtree:true})
     const place=()=>{
       const r=el.getBoundingClientRect()
       const left=Math.max(10,Math.min(innerWidth-box.offsetWidth-10,r.left+r.width/2-box.offsetWidth/2))
       box.style.left=left+'px'
-      box.style.top=(r.top>innerHeight-r.bottom?r.top-box.offsetHeight-8:r.bottom+8)+'px'
+      const top=el.closest('.heldBox')?.getBoundingClientRect().top
+      const above=top-box.offsetHeight-8
+      box.style.top=(top!==undefined&&above>=8?above:r.top>innerHeight-r.bottom?Math.max(8,r.top-box.offsetHeight-8):r.bottom+8)+'px'
     }
     document.body.append(box)
     place()
     try{
       const ref=reference(el)
-      if(!['file','visual'].includes(ref.kind))return clear()
-      const data=await fileFor(ref)
+      const held=ref.kind==='heldImage'
+      if(!held&&!['file','visual'].includes(ref.kind))return clear()
+      const data=held?{name:ref.name,src:await picture(ref.id,ref.file)}:await fileFor(ref)
       if(card!==box)return
       if(!el.isConnected)return clear()
       const current=reference(el)
-      if(current.id!==ref.id||current.post!==ref.post||current.path!==ref.path)return clear()
+      if(current.id!==ref.id||current.post!==ref.post||current.path!==ref.path||current.file!==ref.file||current.thread!==ref.thread)return clear()
       content.replaceChildren()
       if(data.src){
         const img=new Image()
@@ -272,7 +278,7 @@ export function watchFiles(root,reference){
     if(card===box)place()
   }
   const enter=e=>{
-    const el=e.target.closest('button.sourcePath')
+    const el=e.target.closest('button.sourcePath,[data-held-image]')
     if(el===anchor||e.pointerType==='touch'||e.type==='focusin'&&!el?.matches(':focus-visible'))return
     clear()
     if(!el)return
