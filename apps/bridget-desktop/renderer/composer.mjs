@@ -13,7 +13,7 @@ import { heldList,refChips } from './branches.mjs'
 import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
 import { canTransfer } from './transfer.mjs'
-import { composerSilenioMarkup, resolveThreadSilenio } from './silenio-ui.mjs'
+import { composerSilenioMarkup, resolveThreadSilenio, directModel, protectedModels } from './silenio-ui.mjs'
 
 import { childrenOf,waitingChildren,dictation,dictationModule,registerDictation } from './composer-tools.mjs'
 
@@ -594,7 +594,7 @@ function approveProtected(preview){
   return new Promise(resolve=>{
     const d=dialog('Vérifier le texte destiné à Claude','<div class="stack">'+
       note('Vérifiez que Silenio a bien masqué les informations sensibles. Claude reçoit ce texte sans l’historique et sans accès à vos fichiers.')+
-      '<label class="field">Abonnement Claude sur '+esc(preview.station)+' <select id="protectedModel"><option value="sonnet">Claude Sonnet</option><option value="opus">Claude Opus</option><option value="haiku">Claude Haiku</option></select></label>'+
+      '<label class="field">Abonnement Claude sur '+esc(preview.station)+' <select id="protectedModel">'+protectedModels.map(([id,label])=>'<option value="'+id+'">'+label+'</option>').join('')+'</select></label>'+
       '<pre class="silenioPre" tabindex="0" dir="auto">'+esc(preview.text)+'</pre>'+
       note(detail+(preview.reversible?' Les noms masqués seront rétablis sur ce poste.':' Les biffures sont définitives.'))+
       '<div class="line end formEnd">'+button('dismissDialog','','Revoir le brouillon','Revenir sans envoyer.','outlined')+
@@ -631,9 +631,10 @@ async function send(){
     const expectedChoice=s.f.choice
     if(needsPreview(s.f)){
       const q={key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version}
+      const direct=directModel()
       const preview=await api.previewProtected(q)
       if(s.f?.id!==ed.id||ed!==editor||field.value!==text)throw Error('Le brouillon a changé. Relisez le texte.')
-      const model=await approveProtected(preview)
+      const model=direct&&direct===directModel()?direct:await approveProtected(preview)
       if(!model)return
       if(s.f?.id!==ed.id||ed!==editor||field.value!==text)throw Error('Le brouillon a changé. Rien n’a été envoyé.')
       await api.sendProtected({...q,model,ticket:preview.ticket})

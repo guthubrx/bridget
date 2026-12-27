@@ -2,7 +2,7 @@ import { resolveSilenioConfig, enforced, canStrengthen } from './silenio-policy.
 import { $, all, api, state as s, target, esc, icon, button, menuAction as item, register, go, popup, dismiss,
   dialog, closeDialog, select, check, note, errorHtml, waiting, toast, fail, clamp } from './ui.mjs'
 
-import { browserAccess } from './client.mjs'
+import { browserAccess, browser, stations, current } from './client.mjs'
 
 const PROFILE_LABELS = { prudent: 'Prudent', equilibre: 'Équilibré', lisible: 'Lisible' }
 const MODE_LABELS = { jetons: 'Jetons réversibles', biffure: 'Biffure irréversible' }
@@ -35,7 +35,24 @@ export function resolveThreadSilenio(threadObj = s.f) {
   return resolveSilenioScope('thread', threadObj.id, threadObj)
 }
 
-const directTip = 'Avant tout envoi, vérifiez le texte destiné à Claude. L’agent du fil ne reçoit ni votre demande ni les pièces.'
+export const protectedModels = [['sonnet', 'Claude Sonnet'], ['opus', 'Claude Opus'], ['haiku', 'Claude Haiku']]
+function reviewKey() {
+  const owner = browser ? stations?.outboxOwner : 'desktop'
+  return owner && current?.id ? JSON.stringify(['bridget.silenio.envoi', owner, current.id]) : null
+}
+export function directModel() {
+  const key = reviewKey()
+  try {
+    const value = key && localStorage.getItem(key)
+    return protectedModels.some(([id]) => id === value) ? value : ''
+  } catch { return '' }
+}
+function directTip() {
+  const choice = directModel()
+  const label = protectedModels.find(([id]) => id === choice)?.[1]
+  return (label ? 'Envoi du texte masqué à ' + label + ' sans relecture.' : 'Avant tout envoi, vérifiez le texte destiné à Claude.') +
+    ' L’agent du fil ne reçoit ni votre demande ni les pièces.'
+}
 
 export function composerSilenioMarkup() {
   if (!s.f) return ''
@@ -50,7 +67,7 @@ export function composerSilenioMarkup() {
       icon('Shield', 15) + '</button>'
   }
   if (ready && target()?.kind !== 'local') {
-    return '<button type="button" class="bt silenioPill isActive" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio, réponse protégée" data-tip="' + esc(directTip) + '">' +
+    return '<button type="button" class="bt silenioPill isActive" data-act="silenioMenu" data-popup="true" aria-haspopup="true" aria-label="Silenio, réponse protégée" data-tip="' + esc(directTip()) + '">' +
       icon('ShieldCheck', 15) + '<span>Réponse protégée</span></button>'
   }
   if (target()?.kind === 'local' && !eff.maskLocal) {
@@ -236,11 +253,17 @@ export async function renderSilenioSettings(host) {
         '</div>' +
         check('maskLocal', 'Masquer le texte avant envoi à Ollama', Boolean(eff.maskLocal),
           'Le modèle local reçoit le texte en clair si cette option est désactivée.') +
-        note('Pour une réponse externe, vérifiez le texte traité avant de le transmettre à Claude. L’agent du fil ne peut pas ouvrir les originaux par cet envoi.') +
         '<div class="line end formEnd"><button type="submit" class="bt ' + (keyPrimary ? 'outlined' : 'primary') + '">Enregistrer</button></div>' +
         '</form>'
 
-      bodyHtml = keyCard + defaultsForm
+      const review = '<div class="silenioCard stack">' +
+        select('silenioReview', 'Envoi du texte anonymisé', [
+          ['', 'Relire et choisir le modèle à chaque envoi'],
+          ...protectedModels.map(([id, label]) => [id, 'Envoyer sans relecture à ' + label])
+        ], directModel(), reviewKey() ? '' : 'disabled') +
+        '<small>Sans relecture, une information non détectée par Silenio peut être transmise. ' +
+        'Ce choix s’applique immédiatement ici, pour le poste sélectionné.</small></div>'
+      bodyHtml = keyCard + review + defaultsForm
     } else if (activeTab === 'dictionaries') {
       if (!st.authorized) {
         bodyHtml = '<div class="silenioCard stack"><strong>Connexion Silenio requise</strong>' +
@@ -308,6 +331,22 @@ export async function renderSilenioSettings(host) {
         toast('Clé API Silenio retirée de ce poste.')
       } catch (e) { fail(e) }
     })
+
+    const review = $('select[name="silenioReview"]', host)
+    const storageKey = reviewKey()
+    if (review) review.onchange = async () => {
+      try {
+        if (!storageKey || storageKey !== reviewKey()) throw Error('Vérifiez le poste sélectionné.')
+        if (review.value) localStorage.setItem(storageKey, review.value)
+        else localStorage.removeItem(storageKey)
+        if (directModel() !== review.value) throw Error()
+      } catch {
+        review.value = directModel()
+        fail(Error('Ce choix n’a pas été enregistré. Vérifiez le stockage local et le poste sélectionné.'))
+        return
+      }
+      await go('composerControls')
+    }
 
     const keyForm = $('[data-silenio-key-form]', host)
     if (keyForm) {
@@ -606,7 +645,7 @@ function openSilenioMenu(_id, el) {
     ' · source : ' + esc(resolved.sources.enabled.name) + '</span>'
   const canPreview = Boolean(s.silenio?.authorized && s.silenio?.engineReady)
   const html = head +
-    (eff.enabled && target()?.kind !== 'local' ? '<span class="menuNote">' + esc(directTip) + '</span>' : '') +
+    (eff.enabled && target()?.kind !== 'local' ? '<span class="menuNote">' + esc(directTip()) + '</span>' : '') +
     (canPreview ? item('silenioPreviewDraft', 'Eye', 'Aperçu du masquage', 'Tester le masquage Silenio sur votre brouillon sans rien envoyer.', '') : '') +
     item('silenioScope', 'SlidersHorizontal', 'Régler pour cette conversation…', 'Personnaliser ou hériter la protection pour ce fil.', 'thread:' + s.f.id) +
     (s.f.silenioActiveHandle ? item('silenioForgetThread', 'Trash2', 'Oublier la table de ce fil', 'Effacer la table de correspondance Silenio de cette conversation.', s.f.id) : '') +
