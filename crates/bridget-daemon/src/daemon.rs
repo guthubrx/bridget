@@ -360,6 +360,34 @@ fn push_withdrawal(withdrawal: Option<(Arc<Mutex<BufWriter<UnixStream>>>, Daemon
 const PRESENCE_RETENTION: Duration = Duration::from_secs(300);
 /// Seuil provisoire : un quart de la période du tour (1 s). À ajuster après mesure réelle (programme 260, D7).
 const NATIVE_TICK_SLOW: Duration = Duration::from_millis(250);
+
+// Une première ouverture cliente peut rester muette cinq secondes. Mesurer
+// seulement le travail avant accept(), jamais le temps sans demande dans poll().
+fn slow_accept_cycle(start: Instant, gate_end: Instant, end: Instant) -> Option<(u128, u128)> {
+    (end.duration_since(start) >= Duration::from_secs(5)).then(|| {
+        (
+            gate_end.duration_since(start).as_millis(),
+            end.duration_since(gate_end).as_millis(),
+        )
+    })
+}
+
+#[test]
+fn slow_accept_separates_gate_wait_from_supervisor_events() {
+    let start = Instant::now();
+    let gate_end = start + Duration::from_millis(4700);
+    let deadline = start + Duration::from_secs(5);
+    assert_eq!(
+        slow_accept_cycle(start, gate_end, deadline - Duration::from_nanos(1)),
+        None
+    );
+    assert_eq!(
+        slow_accept_cycle(start, gate_end, deadline),
+        Some((4700, 300))
+    );
+    assert_eq!(slow_accept_cycle(start, start, deadline), Some((0, 5000)));
+}
+
 /// Code de refus partagé entre l'émetteur et les comparaisons de texte (programme 260, lot 8).
 const CROSS_PROJECT_REASON_REQUIRED: &str = "cross_project_reason_required";
 
@@ -7818,7 +7846,14 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
             let tick_start = Instant::now();
             native_delegation::tick(&st_reminder);
             let tick_elapsed = tick_start.elapsed();
-            if tick_elapsed > NATIVE_TICK_SLOW {
+            get_metrics().record_native_tick_ms(tick_elapsed.as_millis() as u64);
+            if tick_elapsed >= Duration::from_secs(5) {
+                eprintln!(
+                    "bridget_native_tick_slow elapsed_ms={} observed_at={}",
+                    tick_elapsed.as_millis(),
+                    unix_now_secs()
+                );
+            } else if tick_elapsed > NATIVE_TICK_SLOW {
                 warn!("tour de délégation lent : {} ms", tick_elapsed.as_millis());
             }
             let wake_clock = Instant::now();
@@ -8091,8 +8126,18 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
         RESERVED_UNIX_CONNECTIONS,
     ));
     loop {
-        if let Some(_update_activity) = update_activity(&state) {
+        let cycle_start = Instant::now();
+        let activity = update_activity(&state);
+        let gate_end = Instant::now();
+        if let Some(_update_activity) = activity {
             drain_managed_events(&state, &managed_event_rx);
+        }
+        if let Some((gate_ms, events_ms)) = slow_accept_cycle(cycle_start, gate_end, Instant::now())
+        {
+            eprintln!(
+                "bridget_before_accept_slow gate_ms={gate_ms} events_ms={events_ms} observed_at={}",
+                unix_now_secs()
+            );
         }
         // Vérifier si shutdown demandé
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {

@@ -69,6 +69,28 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "send")
         self.assertIn("preuve de reprise", result["guidance"])
 
+    def test_send_read_timeout_never_implies_non_delivery(self):
+        label = "réponse daemon indisponible : délai de lecture JSONL dépassé"
+        for code in (label, "daemon_unreachable"):
+            for opts in ({}, {"recovered": True}, {"blocking": True}, {"unexpected": True}):
+                result = evaluate(code, "bridget_send", **opts)
+                self.assertEqual(result["verdict"], "send")
+                advice = result.get("guidance", "")
+                self.assertIn("explicitement", advice)
+                self.assertIn("bridget_ledger", advice)
+                self.assertIn("sans renvoyer", advice)
+                self.assertIn("bridget_who", advice)
+        for code, action in ((label, "bridget_wake"), (label + " autre", "bridget_send"),
+                             ("outcome_unknown", "bridget_send")):
+            self.assertNotIn("bridget_who", evaluate(code, action).get("guidance", ""))
+        signature = "agent:" + pre.normalize_code(label)
+        title = label + " (bridget_send)"
+        review = catalog.dismissal_review(catalog.load(), signature, title)
+        self.assertEqual(review["status"], "advice_only")
+        for changed in (title.replace("bridget_send", "bridget_wake"), title.replace("JSONL", "RPC")):
+            review = catalog.dismissal_review(catalog.load(), signature, changed)
+            self.assertEqual(review["status"], "manual_review")
+
     def test_wake_timeout_keeps_uncertain_delivery_reportable(self):
         for opts in ({}, {"recovered": True}, {"blocking": True}, {"unexpected": True}):
             result = evaluate("daemon_unreachable", "bridget_wake", **opts)
