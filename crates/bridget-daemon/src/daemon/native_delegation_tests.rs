@@ -28478,6 +28478,8 @@ fn spec192_slow_wrong_digest_still_refuses_without_dispatch() {
     assert!(elapsed >= Duration::from_secs(6) && elapsed < REMOTE_DISPATCH_PROOF_TIMEOUT);
 }
 
+// save() horodate une copie. Pour contrôler une absence de mutation,
+// comparer les deux lectures du stockage, même au changement de seconde.
 fn diagnostics190_fixture() -> (DaemonState, DaemonConfig, Task) {
     let (st, config, mut task, _) = remote162_capture_fixture();
     task.state = "mission_pending".into();
@@ -28578,7 +28580,8 @@ fn spec190_real_paused_tick_retains_refusal_before_early_exit() {
     pauser_150(&st, true);
     let (_sender, receiver) = mpsc::channel();
     st.remote_result_reservation = Some(receiver);
-    let before = serde_json::to_value(&task).unwrap();
+    let before =
+        serde_json::to_value(st.delegation_store.get(&task.task_id).unwrap().unwrap()).unwrap();
     let state = Arc::new(Mutex::new(st));
     tick(&state);
     let st = state.lock().unwrap();
@@ -28610,7 +28613,8 @@ fn spec190_real_worker_observation_refusal_keeps_stage_and_original_code() {
         Path::new(&task.cwd),
     ));
     st.delegation_store.save(&task).unwrap();
-    let before = serde_json::to_value(&task).unwrap();
+    let before =
+        serde_json::to_value(st.delegation_store.get(&task.task_id).unwrap().unwrap()).unwrap();
     let state = Arc::new(Mutex::new(st));
     assert_eq!(
         remote_dispatch_proof(&state, &task).unwrap_err(),
@@ -28640,7 +28644,8 @@ fn spec190_slot_command_guard_keeps_its_real_code_without_network_or_mutation() 
     let (st, config, mut task) = diagnostics190_fixture();
     task.child_instance = Some(Uuid::new_v4().to_string());
     st.delegation_store.save(&task).unwrap();
-    let before = serde_json::to_value(&task).unwrap();
+    let before =
+        serde_json::to_value(st.delegation_store.get(&task.task_id).unwrap().unwrap()).unwrap();
     let state = Arc::new(Mutex::new(st));
     assert_eq!(
         reserve_remote_result_slot(&state, &task.task_id).unwrap_err(),

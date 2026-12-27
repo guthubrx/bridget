@@ -17,13 +17,20 @@ fn fixture_root(label: &str) -> PathBuf {
     ))
 }
 
-fn isolated_binary(root: &Path) -> PathBuf {
+// Sous Linux, un processus lancé pendant la copie d’un autre test peut
+// hériter du fichier ouvert en écriture et empêcher son exécution (ETXTBSY).
+// Garder le verrou par scénario, y compris pendant les deux lancements parallèles.
+fn isolated_binary(root: &Path) -> (PathBuf, std::sync::MutexGuard<'static, ()>) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     fs::create_dir(root).unwrap();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let binary = root.join("bridget-alone");
     fs::copy(env!("CARGO_BIN_EXE_bridget"), &binary).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    binary
+    (binary, guard)
 }
 
 fn run(binary: &Path, root: &Path, args: &[&str]) -> Output {
@@ -41,7 +48,7 @@ fn run(binary: &Path, root: &Path, args: &[&str]) -> Output {
 #[test]
 fn spec096_embedded_help_works_without_adjacent_script_and_cleans_temp() {
     let root = fixture_root("standalone");
-    let binary = isolated_binary(&root);
+    let (binary, _guard) = isolated_binary(&root);
     fs::create_dir(root.join("home")).unwrap();
     fs::create_dir(root.join("tmp")).unwrap();
     let output = run(&binary, &root, &["federate", "--help"]);
@@ -61,7 +68,7 @@ fn spec096_embedded_help_works_without_adjacent_script_and_cleans_temp() {
 #[test]
 fn spec096_invalid_destination_preserves_argument_error() {
     let root = fixture_root("invalid");
-    let binary = isolated_binary(&root);
+    let (binary, _guard) = isolated_binary(&root);
     fs::create_dir(root.join("home")).unwrap();
     fs::create_dir(root.join("tmp")).unwrap();
     let output = run(&binary, &root, &["federate", "http://worker.example.net"]);
@@ -74,7 +81,7 @@ fn spec096_invalid_destination_preserves_argument_error() {
 #[test]
 fn spec096_top_level_help_exposes_federate() {
     let root = fixture_root("help");
-    let binary = isolated_binary(&root);
+    let (binary, _guard) = isolated_binary(&root);
     fs::create_dir(root.join("home")).unwrap();
     fs::create_dir(root.join("tmp")).unwrap();
     let output = run(&binary, &root, &["help"]);
@@ -85,7 +92,7 @@ fn spec096_top_level_help_exposes_federate() {
 #[test]
 fn spec096_concurrent_help_invocations_leave_no_shared_temp_artifact() {
     let root = fixture_root("parallel");
-    let binary = isolated_binary(&root);
+    let (binary, _guard) = isolated_binary(&root);
     fs::create_dir(root.join("home")).unwrap();
     fs::create_dir(root.join("tmp")).unwrap();
     let first = Command::new(&binary)
@@ -115,7 +122,7 @@ fn spec096_concurrent_help_invocations_leave_no_shared_temp_artifact() {
 #[test]
 fn spec096_preserves_the_embedded_manager_exit_code() {
     let root = fixture_root("exit-code");
-    let binary = isolated_binary(&root);
+    let (binary, _guard) = isolated_binary(&root);
     for directory in ["home", "tmp", "tools", "local"] {
         fs::create_dir(root.join(directory)).unwrap();
     }
