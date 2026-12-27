@@ -14,6 +14,7 @@ export const here=()=>current?.id||''
 export const opened=()=>s.f?{post:here(),id:s.f.id}:null
 const source=id=>stations?.stations.find(p=>p.id===id)?.label||id
 export function caption(r){
+  if(r.kind==='textCopy')return {label:r.path.split('/').pop()+' · Copie',post:source(r.post),title:r.path}
   if(r.kind)return {label:r.kind==='browser'?'Navigateur':['visual','file'].includes(r.kind)?r.path.split('/').pop():r.kind==='diff'?'Changements Git':r.kind==='mermaid'?'Diagramme':'Aperçu HTML',
     post:source(r.post),title:r.path||''}
   const f=same(opened(),r)?s.f:null

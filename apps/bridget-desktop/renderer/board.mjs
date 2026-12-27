@@ -1,8 +1,13 @@
-import { safeRelative,isVisual } from './code-text.mjs'
+import { safeRelative,isVisual,isTextCopy } from './code-text.mjs'
 
 // Une référence ne contient que les clés pour rouvrir une vue. Aucun texte ni
 // donnée de saisie n'entre dans une disposition, même à la restauration.
-export const token=r=>JSON.stringify(r.kind?[r.post,r.id,r.kind,r.path,r.message,r.block,r.event]:[r.post,r.id])
+export function token(r){
+  if(!r.kind)return JSON.stringify([r.post,r.id])
+  const keys=[r.post,r.id,r.kind,r.path,r.message,r.block,r.event]
+  if(r.thread&&['textCopy','file'].includes(r.kind))keys.push(r.thread)
+  return JSON.stringify(keys)
+}
 export const same=(a,b)=>a&&b&&token(a)===token(b)
 export const selection=leaf=>leaf.tabs[leaf.index]
 export const activeRef=b=>selection(leaves(b)[b.focus])
@@ -17,6 +22,10 @@ const ref=r=>{
   if(kind==='visual'){
     check(typeof r.path==='string'&&isVisual(r.path)&&safeRelative(r.path.replace(/^\//,'')))
     return {...item,kind,path:r.path}
+  }
+  if(kind==='textCopy'){
+    check(isTextCopy(r.path)&&typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
+    return {...item,kind,path:r.path,thread:r.thread}
   }
   if(kind==='file'){
     check(safeRelative(r.path)&&Number.isSafeInteger(r.line)&&r.line>0)

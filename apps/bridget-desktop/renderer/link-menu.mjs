@@ -1,7 +1,7 @@
 import { $,state as s,api,storage,menuAction,popup,register,toast,go,fail,hideHint } from './ui.mjs'
 import {browser,remote,current} from './client.mjs'
 import {families,linkType,preferred,rememberLink} from './link-choice.mjs'
-import {fileFor,chooseCopy} from './linked-file.mjs'
+import {fileFor,chooseCopy,hasCopy} from './linked-file.mjs'
 
 const selector='[data-act=sourcePath],[data-act=link],[data-act=showBrowser][data-url],[data-act=file][draggable=true],[data-act=showFile]'
 function tab(){
@@ -34,10 +34,17 @@ export function startLinks(reference,show){
     const url=el.dataset.url||el.dataset.id
     if(el.dataset.act==='link'||el.dataset.url)return {type:'web',url,el}
     const ref=reference(el)
-    return {type:linkType(ref.path),url:ref.path.startsWith('/')?ref.path:s.p.root+'/'+ref.path,ref,el}
+    const root=ref.id===s.p.id?s.p.root:s.projects.find(p=>p.id===ref.id)?.root
+    if(!root)throw Error('Le projet du document n’est plus disponible sur ce poste.')
+    return {type:linkType(ref.path),url:ref.path.startsWith('/')?ref.path:root+'/'+ref.path,ref,el}
   }
   async function open(item,choice){
-    if(choice==='system')return system(item)
+    if(choice==='system'){
+      if(item.ref?.kind==='textCopy'&&!hasCopy(item.ref)){
+        if(!await chooseCopy(item.ref))return false
+      }
+      return system(item)
+    }
     if(item.el.dataset.act==='link'&&(!browser||!s.f))return go('webPanel',item.url)
     return show(item.url,item.el)
   }
@@ -63,7 +70,7 @@ export function startLinks(reference,show){
         return
       }
       const remember=event.shiftKey||item.shift
-      await open(item,choice)
+      if(await open(item,choice)===false)return
       if(remember){
         rememberLink(storage,item.type,choice)
         toast(families[item.type]+(choice==='pane'?' dans le volet de droite.':' dans le navigateur système.'))

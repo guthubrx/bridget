@@ -5,28 +5,65 @@ export function safeRelative(path){
     path.split('/').every(part=>part&&!part.startsWith('.'))
 }
 export const isVisual=path=>/\.(?:png|jpe?g|webp|gif|pdf|html?)$/i.test(path)
-export function visualPath(value,root){
-  const pos=locationOf(value,root)
-  if(pos&&isVisual(pos.path)&&pos.line===1)return pos.path
-  if(pos||typeof value!=='string')return null
+const lineSuffix=/(?::(\d{1,8})(?::\d+)?|#L(\d{1,8})(?:-L?\d+)?)$/i
+function parsePath(value){
+  if(typeof value!=='string'||value.length>4096)return null
   let path
   try{path=decodeURIComponent(value.replace(/^file:\/\/(?=\/)/,''))}catch{return null}
-  return path.startsWith('/')&&path.length<=4096&&safeRelative(path.slice(1))&&isVisual(path)?path:null
-}
-export function locationOf(value,root){
-  if(typeof value!=='string'||value.length>4096||!root)return null
-  let path=value.replace(/^file:\/\/(?=\/)/,'')
-  try{path=decodeURIComponent(path)}catch{return null}
-  const index=path.match(/(?::(\d{1,8})(?::\d+)?|#L(\d{1,8})(?:-L?\d+)?)$/i)
+  const index=path.match(lineSuffix)
   const line=index?Number(index[1]||index[2]):1
   if(index)path=path.slice(0,index.index)
-  if(/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(path))return null
   path=path.replace(/^\.\//,'')
+  if(!line||/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(path))return null
+  return {path,line}
+}
+function underRoot(pos,root){
+  if(!pos||!root)return null
+  let {path,line}=pos
   if(path.startsWith('/')){
     if(!path.startsWith(root+'/'))return null
     path=path.slice(root.length+1)
   }
-  return line>0&&safeRelative(path)?{path,line}:null
+  return safeRelative(path)?{path,line}:null
+}
+export function locationOf(value,root){
+  return underRoot(parsePath(value),root)
+}
+export function visualPath(value,root){
+  const pos=parsePath(value)
+  if(!pos||pos.line!==1||!isVisual(pos.path))return null
+  const local=underRoot(pos,root)
+  if(local)return local.path
+  return pos.path.startsWith('/')&&safeRelative(pos.path.slice(1))?pos.path:null
+}
+// Un chemin extérieur sert uniquement à identifier une copie choisie sur cet appareil.
+export function isTextCopy(path){
+  return typeof path==='string'&&path.startsWith('/')&&path.length<=4096&&safeRelative(path.slice(1))&&
+    !isVisual(path)&&/\.[a-z][a-z\d]{0,10}$/i.test(path)
+}
+export function citedDocument(value,current,projects,thread){
+  const pos=parsePath(value)
+  if(!pos||!current?.root)return null
+  // Même poste, racine exacte la plus précise. Jamais de recherche par nom.
+  let owner=current
+  if(pos.path.startsWith('/')){
+    owner=null
+    for(const project of [current,...projects]){
+      const root=project.root
+      if(root?.startsWith('/')&&root!=='/'&&pos.path.startsWith(root+'/')&&(!owner||root.length>owner.root.length))owner=project
+    }
+    if(!owner){
+      const {path}=pos
+      if(isTextCopy(path))return {id:current.id,kind:'textCopy',thread,path}
+      if(isVisual(path)&&safeRelative(path.slice(1)))return {id:current.id,kind:'visual',path}
+      return null
+    }
+  }
+  const local=underRoot(pos,owner.root)
+  if(!local)return null
+  if(isVisual(local.path)&&local.line===1)return {id:owner.id,kind:'visual',path:local.path}
+  // Le droit d'édition d'un fil ne s'applique jamais à un autre projet.
+  return {id:owner.id,kind:'file',...local,...(owner.id===current.id?{thread}:{})}
 }
 export const isFile=word=>/^(?:(?:file:\/\/)?\/|\.\/)?(?:[\p{L}\d_@+-]+\/)*[\p{L}\d_@+.-]+\.[a-z][a-z\d]{0,10}(?::\d+(?::\d+)?|#L\d+)?$/iu.test(word)
 export function excerpt(lines,a,b){

@@ -3,9 +3,14 @@ import {linkType} from './link-choice.mjs'
 
 // Une copie choisie ici reste sur cet appareil jusqu'au rechargement du Bureau.
 const selected=new Map()
-const key=r=>JSON.stringify([r.post,r.id,r.path])
+const key=r=>JSON.stringify([r.post,r.id,r.path,r.kind==='textCopy'?r.thread:null])
+export const hasCopy=r=>selected.has(key(r))
 export async function fileFor(r){
   const copy=selected.get(key(r))
+  if(r.kind==='textCopy'){
+    if(!copy)throw Error('Le message contient seulement le chemin du fichier. Pour le lire ici, choisissez une copie sur cet appareil.')
+    return copy
+  }
   const data=copy||await readOnStation(r.post,'preview',{id:r.id,path:r.path})
   if(data?.src&&!/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(data.src))throw Error('Image non reconnue.')
   if(!data||data.path!==r.path)throw Error('Le poste ne confirme pas ce fichier.')
@@ -28,7 +33,11 @@ export function chooseCopy(r){
         if(file.size>4194304)throw Error('Choisissez une copie de 4 Mio au maximum.')
         const data={path:r.path,name}
         const type=linkType(name)
-        if(type==='html')data.text=await file.text()
+        if(r.kind==='textCopy'){
+          try{data.text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())}
+          catch{throw Error('Choisissez un fichier texte en UTF-8.')}
+          if(data.text.includes('\0'))throw Error('Choisissez un fichier texte sans données binaires.')
+        }else if(type==='html')data.text=await file.text()
         else{
           const base64=await new Promise((ok,fail)=>{
             const reader=new FileReader()

@@ -3,7 +3,7 @@ import { all,state as s,register,go,toast,fail,agent } from './ui.mjs'
 import { stations,documentAction } from './client.mjs'
 import { here,opened,checkTile,destination,caption } from './tiles.mjs'
 import { same,token,leaves,selection,lookup } from './board.mjs'
-import { locationOf,safeRelative,visualPath } from './code-text.mjs'
+import { citedDocument,safeRelative,visualPath } from './code-text.mjs'
 import { createBrowser } from './browser-tile.mjs'
 import { createReader } from './code-reader.mjs'
 import { createPreview,watchFiles } from './code-preview.mjs'
@@ -79,11 +79,9 @@ export function documentRef(el){
     if(!safeRelative(el.dataset.id))throw Error('Ce chemin n’est pas accessible dans le projet.')
     return visualPath(el.dataset.id,s.p.root)?{post:base.post,id:base.id,kind:'visual',path:el.dataset.id}:{...base,kind:'file',path:el.dataset.id,line:1}
   }
-  const path=visualPath(el.dataset.id,s.p.root)
-  if(path)return {post:base.post,id:base.id,kind:'visual',path}
-  const pos=locationOf(el.dataset.id,s.p.root)
-  if(!pos)throw Error('Ce chemin ne se trouve pas dans le projet du fil. Ouvrez le dossier correspondant.')
-  return {...base,kind:'file',...pos}
+  const doc=citedDocument(el.dataset.id,s.p,s.projects,s.f.id)
+  if(!doc)throw Error('Chemin non reconnu. Vérifiez le lien dans le message.')
+  return {post:base.post,...doc}
 }
 export const docSelector='[data-act=showBrowser],[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true]'
 function docEntry(el){return [...items.values()].find(d=>d.node.contains(el))}
@@ -96,7 +94,8 @@ export function startDocuments(root,layout,display,open){
     if(layout()!==b)return
     const slot=lookup(b,ref)
     const cells=leaves(b)
-    const reuse=(ref.kind==='visual'||ref.event)?cells.findIndex(cell=>['visual','html'].includes(selection(cell).kind)):-1
+    const preview=r=>['visual','textCopy','html'].includes(r.kind)||r.kind==='file'&&!r.thread
+    const reuse=(preview(ref)||ref.event)?cells.findIndex(cell=>preview(selection(cell))):-1
     await open(ref,slot?.index??(reuse>=0?reuse:b.focus),slot||reuse>=0||cells.length>=4?'center':'right')
     if(reload===true&&slot)await items.get(token(ref))?.reload?.()
     if(ref.event&&el.dataset.publication)items.get(token(ref))?.activate?.()
