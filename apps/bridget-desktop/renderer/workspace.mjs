@@ -1,4 +1,5 @@
 import { $,state as s,api,esc,theme,icon,button,go,register,note,input,dialog,actForm,submit,fail,empty,errorHtml,webVisibility,toast } from './ui.mjs'
+import {isVisual} from './code-text.mjs'
 import { terminalFonts } from './typography.mjs'
 import { fit,saveView } from './layout.mjs'
 import { header } from './navigation.mjs'
@@ -77,7 +78,7 @@ function web({host,t}){
   bounds()
 }
 async function webLink(url){
-  if(s.prefs.externalLinks||remote())return api.external({url})
+  if(!s.f&&remote())return api.external({url})
   const existing=s.tabs.find(v=>v.type==='web')
   if(existing)existing.url=url
   return go('panel',{type:'web',url})
@@ -209,7 +210,7 @@ export function startWorkspace(){
   register({
     'paint-files':files,'paint-diff':diff,'paint-file':file,'paint-piece':file,'paint-web':web,
     folder(path){s.panel.path=path;return go('renderPanel')},
-    file:id=>go('panel',{type:'file',id,label:nameOf(id)}),
+    file:(id,el)=>el&&s.f&&isVisual(id)?go('openLinkedFile',id,el):go('panel',{type:'file',id,label:nameOf(id)}),
     async attachment(id){
       const f=await api.piece({id:s.p.id,file:id,infoOnly:true})
       return go('panel',{type:'piece',id,label:f.name})
@@ -222,7 +223,7 @@ export function startWorkspace(){
     },
     zoom(_id,b){dialog($('img',b).alt,$('img',b).outerHTML,'wide lightbox')},
     insertDiff:()=>go('insert',allText()),
-    link:webLink,webBack:()=>api.page({action:'back'}),webRefresh:()=>api.page({action:'reload'}),
+    webPanel:webLink,webBack:()=>api.page({action:'back'}),webRefresh:()=>api.page({action:'reload'}),
     webExternal:()=>api.external({url:$('.webControls input').value}),
     terminal,hideTerminal,
     expandTerminal(){

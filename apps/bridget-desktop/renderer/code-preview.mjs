@@ -1,15 +1,11 @@
+import {playFrame} from './preview-frame.mjs'
+import {fileFor,chooseCopy} from './linked-file.mjs'
+import {pdfView} from './pdf-view.mjs'
 import { $,all,esc,theme,button,api,toast } from './ui.mjs'
 import { picture,readOnStation } from './client.mjs'
 import { prose,highlightCode } from './prose.mjs'
 
 const action=(id,symbol,label,tip)=>button('codeAction',symbol,label,tip,'small',id)
-async function fileFor(r){
-  const data=await readOnStation(r.post,'preview',{id:r.id,path:r.path})
-  if(data?.src&&!/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(data.src))throw Error('Image non reconnue.')
-  if(!data||data.path!==r.path)throw Error('Le poste ne confirme pas ce fichier.')
-  if(r.kind==='visual'&&data.text!==undefined&&!/\.html?$/i.test(r.path))throw Error('Image non reconnue.')
-  return data
-}
 async function sourceFor(r){
   if(r.kind==='visual')return fileFor(r)
   const q={id:r.id,message:r.message}
@@ -80,7 +76,6 @@ export function createPreview(entry){
     if(source===undefined)requested=true
     else show(true)
   }
-  entry.close=close
   entry.suspend=()=>{
     requested=false
     if($('iframe',node)){close();suspended=true}
@@ -97,21 +92,46 @@ export function createPreview(entry){
       $('.renderArea',node).style.setProperty('--diagram-size',scale*100+'%')
     }else if(id==='source'||id==='activate')show(id==='activate')
   }
-  sourceFor(r).then(data=>{
-    const text=r.kind==='visual'?data.text:data
-    if(r.kind==='visual'&&data.src){
-      source=data
-      if(node.isConnected)show()
-      else suspended=true
-      return
-    }
-    if(typeof text!=='string')throw Error('Format indisponible pour cet aperçu.')
-    if(chart&&text.length>32000)throw Error('Diagramme trop long pour un aperçu.')
-    if(!chart&&new TextEncoder().encode(text).length>2097152)throw Error('Cette page dépasse la limite de 2 Mio. Ouvrez le fichier original.')
-    source=text
-    if(!node.isConnected){suspended=true;return}
-    show(chart||requested)
-  }).catch(e=>{node.innerHTML='<p class="codeWarn">'+esc(e.message)+'</p>'})
+  let closed=false,generation=0,closePdf
+  entry.close=()=>{closed=true;closePdf?.();close()}
+  function load(){
+    const attempt=++generation
+    closePdf?.()
+    close()
+    return sourceFor(r).then(data=>{
+      if(closed||attempt!==generation)return
+      if(data.pdf){closePdf=pdfView(node,data);return}
+      const text=r.kind==='visual'?data.text:data
+      if(r.kind==='visual'&&data.src){
+        source=data
+        if(node.isConnected)show()
+        else suspended=true
+        return
+      }
+      if(typeof text!=='string')throw Error('Format indisponible pour cet aperçu.')
+      if(chart&&text.length>32000)throw Error('Diagramme trop long pour un aperçu.')
+      if(!chart&&new TextEncoder().encode(text).length>2097152)throw Error('Cette page dépasse la limite de 2 Mio. Ouvrez le fichier original.')
+      source=text
+      if(!node.isConnected){suspended=true;return}
+      show(chart||requested)
+    }).catch(e=>{
+      if(closed||attempt!==generation)return
+      if(r.kind!=='visual'||!r.path.startsWith('/')){
+        node.innerHTML='<p class="codeWarn">'+esc(e.message)+'</p>'
+        return
+      }
+      node.innerHTML='<div class="selectCopy"><strong>'+esc(r.path.split('/').pop())+'</strong><p role="status">'+esc(e.message)+'</p><small>La copie reste sur cet appareil jusqu’au rechargement du Bureau.</small></div>'
+      const pick=document.createElement('button')
+      pick.type='button';pick.className='bt outlined';pick.textContent='Choisir le fichier'
+      pick.onclick=async()=>{
+        try{if(await chooseCopy(r)&&!closed)await load()}
+        catch(error){$('.selectCopy p',node).textContent=error.message}
+      }
+      $('.selectCopy',node).append(pick)
+    })
+  }
+  entry.reload=load
+  load()
 }
 
 // Images incorporées uniquement. Ne pas évaluer le code pour produire une vignette.
@@ -142,48 +162,7 @@ function passive(area,doc){
   frame.srcdoc=doc
   area.append(frame)
 }
-export function play(area,source,status,chart){
-  let channel,timeout
-  function close(){
-    clearTimeout(timeout)
-    channel?.close()
-    channel=null
-    frame.remove()
-  }
-  status.textContent='Ouverture…'
-  const frame=document.createElement('iframe')
-  frame.title=chart?'Diagramme':'Aperçu HTML'
-  if(!chart){frame.style.colorScheme='light';frame.style.background='#fff'}
-  frame.referrerPolicy='no-referrer'
-  frame.setAttribute('sandbox','allow-scripts')
-  frame.setAttribute('allow',"camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'")
-  frame.addEventListener('load',()=>{
-    if(!frame.isConnected||!frame.contentWindow||channel)return
-    const {port1,port2}=new MessageChannel()
-    channel=port1
-    let sent=false
-    port1.onmessage=e=>{
-      if(channel!==port1||!frame.isConnected)return
-      if(!sent){
-        if(e.data!=='document-ready')return
-        sent=true
-        port1.postMessage({source,dark:theme.etat().estSombre})
-        return
-      }
-      clearTimeout(timeout)
-      status.textContent=e.data==='ready'?'':'Vérifiez la syntaxe du diagramme dans la source.'
-      port1.close()
-    }
-    frame.contentWindow.postMessage('start-preview','*',[port2])
-  },{once:true})
-  frame.src=chart?'./vendor/diagram.html':'./render.html'
-  area.append(frame)
-  timeout=setTimeout(()=>{
-    close()
-    status.textContent='Aperçu indisponible. La source reste accessible.'
-  },10000)
-  return close
-}
+export const play=(area,source,status,chart)=>playFrame(area,source,status,chart,theme.etat().estSombre)
 // Le contenu non fiable reste dans un modèle inerte puis dans un cadre à origine
 // opaque, sans script, réseau, navigation du parent, formulaire ni accès natif.
 export function visual(data){
@@ -226,7 +205,8 @@ export function watchFiles(root,reference){
     card=null
   }
   async function peek(el){
-    if(!el.isConnected||anchor!==el||!el.matches(':hover,:focus-visible'))return
+    if(!el.isConnected||anchor!==el||!el.matches(':hover,:focus-visible')||$('#popup'))return
+    if(el.dataset.id&&$('.selectCopy strong')?.textContent===el.dataset.id.split('/').pop())return
     const box=document.createElement('aside')
     box.className='filePeek'
     box.setAttribute('role','tooltip')
@@ -264,7 +244,8 @@ export function watchFiles(root,reference){
         img.onerror=()=>{if(card===box){content.textContent='Image illisible.';place()}}
         img.src=data.src
         content.append(img)
-      }else if(typeof data.text!=='string')content.textContent='Aperçu indisponible.'
+      }else if(data.pdf)content.textContent='Ouvrir pour parcourir le PDF.'
+      else if(typeof data.text!=='string')content.textContent='Aperçu indisponible.'
       else if(ref.kind==='visual'){
         const {doc,dynamic}=visual({html:data.text})
         if(dynamic)cover(content,data.text)

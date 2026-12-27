@@ -4,7 +4,7 @@ export function safeRelative(path){
   return typeof path==='string'&&path.length<=4096&&!/[\p{Cc}\p{Cf}\\]/u.test(path)&&
     path.split('/').every(part=>part&&!part.startsWith('.'))
 }
-export const isVisual=path=>/\.(?:png|jpe?g|webp|gif|html?)$/i.test(path)
+export const isVisual=path=>/\.(?:png|jpe?g|webp|gif|pdf|html?)$/i.test(path)
 export function visualPath(value,root){
   const pos=locationOf(value,root)
   if(pos&&isVisual(pos.path)&&pos.line===1)return pos.path

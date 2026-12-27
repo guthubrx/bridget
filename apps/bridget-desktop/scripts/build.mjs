@@ -56,6 +56,9 @@ for(const name of ['playwright-core','ws','ipaddr.js']){
   cpSync(join(deps,name),dest,{recursive:true,dereference:false,filter:p=>!p.includes('/types/')})
 }
 const assets = {
+  'pdf.mjs':'pdfjs-dist/build/pdf.min.mjs',
+  'pdf.worker.mjs':'pdfjs-dist/build/pdf.worker.min.mjs',
+  'pdf-license.txt':'pdfjs-dist/LICENSE',
   'diff.js':'diff/dist/diff.min.js',
   'lucide.js': 'lucide/dist/umd/lucide.min.js',
   'inter.woff2':'@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',

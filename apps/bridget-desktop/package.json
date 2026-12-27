@@ -1,7 +1,7 @@
 {
   "name": "bridget-desktop",
   "productName": "Bridget Desktop",
-  "version": "1.4.85",
+  "version": "1.4.86",
   "description": "Conversations, missions et outils du poste",
   "private": true,
   "license": "UNLICENSED",
@@ -34,6 +34,7 @@
     "lucide": "1.94.0",
     "mermaid": "13.0.0",
     "oxlint": "1.98.0",
+    "pdfjs-dist": "5.4.624",
     "playwright-core": "1.66.1",
     "ws": "8.23.4"
   }

@@ -270,6 +270,13 @@ export function createBrowser(entry){
     const button=e.target.closest('[data-browse]')
     if(button&&!button.disabled){e.preventDefault();run(button).catch(fail)}
   }
+  entry.visit=value=>{
+    const url=new URL(value)
+    const post=posts.find(p=>p.id===activePost)
+    if(!post||url.protocol!=='https:'||url.port||url.username||url.password)
+      throw Error('Cette adresse nécessite le navigateur système. Utilisez le clic droit sur le lien.')
+    return launch({post,url:url.href,label:url.hostname},'shared')
+  }
   entry.suggest=value=>{
     const proposal=asLocal(value)
     if(!proposal)return

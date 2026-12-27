@@ -1,0 +1,52 @@
+import {readOnStation} from './client.mjs'
+import {linkType} from './link-choice.mjs'
+
+// Une copie choisie ici reste sur cet appareil jusqu'au rechargement du Bureau.
+const selected=new Map()
+const key=r=>JSON.stringify([r.post,r.id,r.path])
+export async function fileFor(r){
+  const copy=selected.get(key(r))
+  const data=copy||await readOnStation(r.post,'preview',{id:r.id,path:r.path})
+  if(data?.src&&!/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(data.src))throw Error('Image non reconnue.')
+  if(!data||data.path!==r.path)throw Error('Le poste ne confirme pas ce fichier.')
+  if(r.kind==='visual'&&data.text!==undefined&&!/\.html?$/i.test(r.path))throw Error('Image non reconnue.')
+  if((data.pdf||/\.pdf$/i.test(r.path))&&(!/\.pdf$/i.test(r.path)||!data.pdf?.startsWith('JVBERi0')))throw Error('PDF non reconnu.')
+  return data
+}
+export function chooseCopy(r){
+  const name=r.path.split('/').pop()
+  const input=document.createElement('input')
+  input.type='file'
+  input.accept='.'+name.split('.').pop()
+  return new Promise((resolve,reject)=>{
+    input.oncancel=()=>resolve(false)
+    input.onchange=async()=>{
+      try{
+        const file=input.files[0]
+        if(!file)return resolve(false)
+        if(file.name.normalize()!==name.normalize())throw Error('Choisissez le fichier « '+name+' ».')
+        if(file.size>4194304)throw Error('Choisissez une copie de 4 Mio au maximum.')
+        const data={path:r.path,name}
+        const type=linkType(name)
+        if(type==='html')data.text=await file.text()
+        else{
+          const base64=await new Promise((ok,fail)=>{
+            const reader=new FileReader()
+            reader.onerror=()=>fail(Error('Lecture impossible.'))
+            reader.onload=()=>ok(reader.result.split(',')[1])
+            reader.readAsDataURL(file)
+          })
+          if(type==='pdf'){
+            if(!base64.startsWith('JVBERi0'))throw Error('PDF non reconnu.')
+            data.pdf=base64
+          }else if(type==='image')data.src='data:image/'+name.split('.').pop().toLowerCase().replace(/^jpg$/,'jpeg')+';base64,'+base64
+          else throw Error('Format non reconnu.')
+        }
+        if(selected.size>=8)selected.delete(selected.keys().next().value)
+        selected.set(key(r),data)
+        resolve(true)
+      }catch(e){reject(e)}
+    }
+    input.click()
+  })
+}

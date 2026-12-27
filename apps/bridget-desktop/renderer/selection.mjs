@@ -41,7 +41,7 @@ async function correct(word,voice){
 export function startSelection(speak){
   document.addEventListener('contextmenu',event=>{
     // Au doigt, l'appui long sert à régler la sélection : garder le menu du téléphone.
-    if(event.pointerType==='touch')return
+    if(event.defaultPrevented||event.pointerType==='touch')return
     picked=read(event)
     if(!picked)return
     event.preventDefault()

@@ -238,3 +238,15 @@ dialog details.contextPreview[open]>summary::before{content:"▾"}
 .ctxMeta{font-size:.75rem;color:var(--muted)}
 dialog .ctxPager+label textarea,dialog .contextPreview textarea{min-height:clamp(100px,19vh,230px)}
 .smallSelect{width:auto;min-width:130px;padding:4px 8px;font-size:.75rem}
+
+.menu.linkMenu{width:min(360px,calc(100vw - 16px))}
+.linkMenu .linkFamily{display:flex;justify-content:space-between;padding:5px 10px 7px;font-size:.75rem;color:var(--muted)}
+.menu.linkMenu>.bt{height:auto;min-height:36px;text-align:left;white-space:normal}
+.linkMenu .bt>span{white-space:normal}
+.pdfPages{flex:1;min-height:0;overflow:auto;background:var(--tint)}
+.pdfPages canvas{display:block;margin:10px auto}
+.codeHeader:has(+.pdfPages){flex-wrap:wrap}
+.codeHeader:has(+.pdfPages) strong{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:auto}
+.selectCopy{display:grid;justify-items:center;gap:14px;margin:auto;padding:28px;max-width:400px;text-align:center;overflow:auto;overflow-wrap:anywhere}
+.selectCopy p{margin:0;line-height:1.55}
+.selectCopy small{color:var(--muted);line-height:1.5}

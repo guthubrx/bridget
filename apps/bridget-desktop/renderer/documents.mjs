@@ -1,3 +1,4 @@
+import {startLinks} from './link-menu.mjs'
 import { all,state as s,register,go,toast,fail,agent } from './ui.mjs'
 import { stations,documentAction } from './client.mjs'
 import { here,opened,checkTile,destination,caption } from './tiles.mjs'
@@ -64,7 +65,7 @@ export function documentRef(el){
     if(!file||file.missing||!file.mime?.startsWith('image/'))throw Error('Cette image n’est plus en attente.')
     return {...base,kind:'heldImage',file:file.id,name:file.name}
   }
-  if(action==='showBrowser')return {...opened(),kind:'browser'}
+  if(action==='showBrowser'||action==='link')return {...opened(),kind:'browser'}
   if(action==='showDiff')return {...base,kind:'diff'}
   if(action==='showRender'){
     const message=Number(el.closest('[data-message]')?.dataset.message)
@@ -76,7 +77,7 @@ export function documentRef(el){
   }
   if(action==='file'||action==='showFile'){
     if(!safeRelative(el.dataset.id))throw Error('Ce chemin n’est pas accessible dans le projet.')
-    return {...base,kind:'file',path:el.dataset.id,line:1}
+    return visualPath(el.dataset.id,s.p.root)?{post:base.post,id:base.id,kind:'visual',path:el.dataset.id}:{...base,kind:'file',path:el.dataset.id,line:1}
   }
   const path=visualPath(el.dataset.id,s.p.root)
   if(path)return {post:base.post,id:base.id,kind:'visual',path}
@@ -88,16 +89,18 @@ export const docSelector='[data-act=showBrowser],[data-act=sourcePath],[data-act
 function docEntry(el){return [...items.values()].find(d=>d.node.contains(el))}
 export function startDocuments(root,layout,display,open){
   watchFiles(root,documentRef)
-  const show=async(_,el)=>{
+  const show=async(_,el,reload=false)=>{
     const ref=documentRef(el),b=layout()
     if(!b)return
-    if(s.panel&&['showFile','showDiff'].includes(el.dataset.act))await go('closePanel')
+    if(s.panel&&['file','showFile','showDiff'].includes(el.dataset.act))await go('closePanel')
     if(layout()!==b)return
     const slot=lookup(b,ref)
     const cells=leaves(b)
     const reuse=(ref.kind==='visual'||ref.event)?cells.findIndex(cell=>['visual','html'].includes(selection(cell).kind)):-1
     await open(ref,slot?.index??(reuse>=0?reuse:b.focus),slot||reuse>=0||cells.length>=4?'center':'right')
+    if(reload===true&&slot)await items.get(token(ref))?.reload?.()
     if(ref.event&&el.dataset.publication)items.get(token(ref))?.activate?.()
+    if(el.dataset.act==='link')return items.get(token(ref))?.visit(el.dataset.id)
     if(ref.kind==='browser'&&el.dataset.id)items.get(token(ref))?.suggest?.(el.dataset.id)
     if(ref.line)items.get(token(ref))?.reveal?.(ref.line)
   }
@@ -123,8 +126,11 @@ export function startDocuments(root,layout,display,open){
       toast('Sélection ajoutée au brouillon de '+label+'.')
     }
   }
+  const click=startLinks(documentRef,show)
   register({
-    showBrowser:show,sourcePath:show,showFile:show,showDiff:show,showRender:show,
+    openLinkedFile:click,
+    link:(url,el)=>el?click(url,el):go('webPanel',url),
+    showBrowser:(id,el)=>el.dataset.url?click(id,el):show(id,el),sourcePath:click,showFile:click,showDiff:show,showRender:show,
     codeAction:(id,el)=>docEntry(el)?.action?.(id),
     citeHere:text=>cite(text,opened())
   })

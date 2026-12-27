@@ -41,6 +41,7 @@ export async function bounded(path,limit=fileLimit,slice) {
   }finally{await fd.close()}
 }
 function describe(name,data){
+  if(/\.pdf$/i.test(name)&&data.subarray(0,5).toString()==='%PDF-')return {name,mime:'application/pdf',pdf:data.toString('base64')}
   const image=imageTypes[extname(name).toLowerCase()]
   if(image)return {name,mime:image,src:'data:'+image+';base64,'+data.toString('base64')}
   const text=asText(data)
@@ -133,10 +134,10 @@ export class Workspace {
   async preview(p,path){
     // Hors projet, le chemin cité sert seulement de clé. Ne jamais le lire sur disque.
     if(typeof path==='string'&&isAbsolute(path)){
-      requireThat(path.length<=4096&&/\.(?:png|jpe?g|gif|webp|html?)$/i.test(path),'Visuel non reconnu.')
+      requireThat(path.length<=4096&&/\.(?:png|jpe?g|gif|webp|pdf|html?)$/i.test(path),'Visuel non reconnu.')
       const source='citation:'+createHash('sha256').update(path).digest('hex')
       const row=this.store.one('SELECT file FROM file_sources WHERE project=? AND source=?',p.id,source)
-      requireThat(row&&this.file(p,row.file).size<=4*1024*1024,'Ce visuel est hors du projet. Demandez une copie dans le projet ou en pièce jointe.')
+      requireThat(row&&this.file(p,row.file).size<=4*1024*1024,'Ce document est hors du projet. Sélectionnez une copie sur votre appareil.')
       return {path,...await this.piece(p,row.file)}
     }
     const full=await this.inside(p,path)

@@ -48,7 +48,7 @@ function scoped(name,params){
   return generations.has(owner)?{...params,generation:generations.get(owner)}:params
 }
 const localOnly=new Set(['stations','browserControl','devices','deviceCode','devicePolicy','deviceRevoke','ready','copy','version','closeReady','listen',
-  'pageBounds','page','external','savePiece','diffusion'])
+  'pageBounds','page','external','openDocument','revealDocument','savePiece','diffusion'])
 // Le terminal s'ouvre seulement dans l'application du poste.
 const forbidden=new Set(['input','terminal'])
 // Le portail qui a ouvert la page gère les appareils de tous les postes.
