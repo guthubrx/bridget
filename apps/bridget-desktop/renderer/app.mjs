@@ -67,7 +67,7 @@ async function reload({resetDraft=false,end=false,background=false}={}){
   if(f?.id!==before.id||current?.id&&current.id!==f.hostStation)throw Error('Impossible de confirmer le poste de cette conversation.')
   if(before.generation!==f.generation){
     s.streams.clear()
-  }else if(before.hasNewer&&!end&&!resetDraft){
+  }else if(before.hasNewer&&!end){
     f.messages=before.messages
     f.jobs=before.jobs
     f.hasOlder=before.hasOlder

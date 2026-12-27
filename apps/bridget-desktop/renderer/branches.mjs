@@ -1,6 +1,7 @@
 // Gestes sur les messages : répondre, citer, bifurquer, lire d'ici, question
 // annexe et messages en attente. Aucun de ces gestes ne lance un travail seul.
 import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done,askDialog } from './ui.mjs'
+import {atBottom} from './feed.mjs'
 import {activeTurn} from './turn-states.mjs'
 import { prose,userProse } from './prose.mjs'
 
@@ -81,12 +82,12 @@ function heldClock(row,control){
   return '<span class="heldClock" role="img" tabindex="0" aria-label="'+label+'" data-tip="'+label+'">'+icon('Clock3',14)+'</span>'
 }
 function heldText(row){
-  const text=row.text?'<p>'+esc(row.text)+'</p>':''
+  const text=row.text?'<p dir="auto">'+esc(row.text)+'</p>':''
   if(!row.files.length)return text
   const files=row.files.map(f=>f.id&&!f.missing&&f.mime?.startsWith('image/')?
     '<span class="heldImage" tabindex="0" role="img" aria-label="'+esc(f.name)+'" data-held-image="'+esc(f.id)+'">'+esc(f.name)+'</span>':
     esc(f.name)).join(', ')
-  return text?text+'<small class="heldNote">'+icon('Paperclip',13)+'<span>'+files+'</span></small>':'<div class="heldFiles">'+files+'</div>'
+  return text?text+'<small class="heldNote">'+icon('Paperclip',13)+'<span>'+files+'</span></small>':'<div class="heldFiles" dir="auto">'+files+'</div>'
 }
 export function heldList(f){
   const rows=f?.waiting||[]
@@ -111,7 +112,7 @@ async function editHeld(id){
   await held(id,'beginEdit',{expected})
   const host=$('[data-held="'+id+'"]')
   if(!host||s.f?.id!==f.id||s.f.generation!==f.generation)return
-  host.innerHTML='<form class="heldForm"><textarea aria-label="Modifier le message en attente" maxlength="150000" rows="3">'+esc(row.text)+'</textarea><div class="line end">'+
+  host.innerHTML='<form class="heldForm"><textarea dir="auto" aria-label="Modifier le message en attente" maxlength="150000" rows="3">'+esc(row.text)+'</textarea><div class="line end">'+
     '<button type="button" class="bt small" data-cancel>Annuler</button><button type="submit" class="bt small primary">Enregistrer</button></div></form>'
   const form=$('form',host),field=$('textarea',form)
   field.focus()
@@ -173,21 +174,21 @@ async function ask(form,field){
     const {version}=await api.draft({id:f.id,version:f.version,generation:f.generation,text,files:f.draft.files,refs:f.draft.refs})
     await api.send({key:crypto.randomUUID(),thread:f.id,target:f.target,generation:f.generation,version,text})
     field.value=''
-    await refreshAside(true)
+    await refreshAside()
   }finally{delete form.dataset.busy;field.readOnly=false;field.focus()}
 }
-export async function refreshAside(end=false){
+export async function refreshAside(){
   const view=aside
   if(!view?.host.isConnected||s.panel?.type!=='side')return
   const f=await api.thread({id:view.id}).catch(()=>null)
   if(!f||aside!==view||!view.host.isConnected)return
   const body=$('.asideBody',view.host),page=$('#page')
-  const near=page.scrollHeight-page.scrollTop-page.clientHeight<90
+  const near=atBottom(page)
   const html=asideBody(f)
   if(view.html!==html)body.innerHTML=html
   view.html=html
   view.f=f
-  if(end||near)page.scrollTop=page.scrollHeight
+  if(near)page.scrollTop=page.scrollHeight
 }
 
 async function branch(id,options={}){

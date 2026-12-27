@@ -3,6 +3,7 @@ import {preceding} from './passage.mjs'
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
 import { browser,stations,current,uploadFile,remote } from './client.mjs'
+import { atBottom } from './feed.mjs'
 import { fit } from './layout.mjs'
 import { displayMachine } from './subscriptions.mjs'
 import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepareQuota,finishChoice } from './picker.mjs'
@@ -51,7 +52,18 @@ export function clearEditor(){
   editor?.controller.detruire()
   editor=null
 }
-function size(){
+// Mesurer avant la hauteur provisoire du champ et avant l'ajout d'une attente.
+// Ne jamais garder cette décision pendant une requête : la lecture peut reprendre.
+function resizeComposer(change){
+  const feed=$('.feed')
+  if(!feed?.clientHeight)return change()
+  const top=feed.scrollTop,follow=!s.f?.hasNewer&&atBottom(feed)
+  change()
+  const next=follow?Math.max(0,feed.scrollHeight-feed.clientHeight):top
+  if(Math.abs(feed.scrollTop-next)>.5)feed.scrollTop=next
+}
+function size(){resizeComposer(sizeField)}
+function sizeField(){
   const m=$('#msg')
   if(!m)return
   m.style.height='0'
@@ -227,7 +239,8 @@ async function childRequest(key){
   }
   await go('receipt',key)
 }
-export function controls(){
+export function controls(){resizeComposer(paintControls)}
+function paintControls(){
   if(!editor||editor.id!==s.f?.id)return
   const f=s.f
   dictationControl()
@@ -331,7 +344,8 @@ async function persist(){
     if(previous===ed.saved&&ed.saved!==ed.count)throw Error('Le brouillon est toujours en cours d’enregistrement.')
   }
 }
-export function mountComposer(){
+export function mountComposer(){resizeComposer(buildComposer)}
+function buildComposer(){
   clearEditor()
   const f=s.f,host=$('.foot')
   if(f.archived){
@@ -437,8 +451,8 @@ export function mountComposer(){
       if(!e.repeat&&!$('#send').disabled)doAction('send')
     }
   }
-  controls()
-  size()
+  paintControls()
+  sizeField()
   if(ed.local&&!s.offline)reconcileDraft(f)
 }
 export function reconcileDraft(f){
@@ -585,7 +599,7 @@ async function send(){
       ed.rich?.refreshTokens()
       updateButtons()
       size()
-      await go('paintOutbox',true)
+      await go('paintOutbox')
       return
     }
     await save()
@@ -617,7 +631,7 @@ async function send(){
       }
     }catch(error){await giveBack();throw error}
     if(s.f?.id===f.id){
-      await go('reload',{resetDraft:true,end:Boolean(f.hasNewer)})
+      await go('reload',{resetDraft:true})
     }
   }finally{
     s.sending=false
@@ -773,7 +787,7 @@ export function startComposer(){
       await save()
     },
     dropRef(index){editor.refs.splice(Number(index),1);changed();controls();$('#msg').focus();return save()},
-    refreshHeld:()=>paintHeld(true),
+    refreshHeld:()=>resizeComposer(()=>paintHeld(true)),
     detach(id){editor.files=editor.files.filter(f=>f.id!==id);changed();controls();return save()},
     async insert(text){
       const f=$('#msg')
