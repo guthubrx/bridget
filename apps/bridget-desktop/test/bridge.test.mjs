@@ -4,6 +4,7 @@ import { hostname } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { Bridge, bridgeProblem, childLinks, catalogue, projectAgents, publicEvents, missionArgs, taskProgress, respondArgs } from '../main/bridge.mjs'
 import { Store } from '../main/store.mjs'
+import { stations } from './stations.mjs'
 import { Actions } from '../main/actions.mjs'
 import { subscriptionSummary,suggestion } from '../renderer/subscriptions.mjs'
 
@@ -1075,15 +1076,38 @@ test('recherche du nom en terminal sans dossier confirmé ni ouverture de droits
     display_name:'D3D | Batiments',communication_project:null,domain:'atelier'}
   b.read=async()=>[a,{...a,agent_id:randomUUID(),state:'stopped'}]
   assert.deepEqual(await b.terminalNames(p,'D3D | Bâtiments'),[
-    {name:a.display_name,host:'poste',busy:true,confirmed:false,contacts:[]}
+    {address:id,name:a.display_name,host:'poste',busy:true,confirmed:false,engine:'codex',model:'',effort:''}
   ])
   assert.deepEqual(await b.directory(p,true),[])
   const profile=store.agent(p.id,{kind:'contact',name:'Nom personnel',address:id})
   const [found]=await b.terminalNames(p,'batiments')
-  assert.deepEqual(found.contacts,[profile.id])
+  assert.equal(found.address,profile.address)
   assert.equal(store.must('agents',profile.id).name,'Nom personnel')
   assert.deepEqual(await b.terminalNames(p,'autre'),[])
   b.read=async()=>[a,a]
   await b.directory(p)
   assert.deepEqual(await b.terminalNames(p,'batiments'),[])
+})
+
+test('une carte du terminal requiert un choix de classement et une identité encore présente',async t=>{
+  const [desk]=await stations(t,['atelier'])
+  await desk.open()
+  const {store}=desk
+  const p=store.editProject(store.project(desk.dir).id,{settings:{bridget:true}})
+  const {bridge,commands}=desk.station.service
+  const a={agent_id:randomUUID(),mode:'cli',agent_type:'codex',state:'busy',
+    display_name:'Bâtiments',host:'poste',communication_project:null}
+  bridge.read=async()=>[a]
+  const [row]=await commands.directory({id:p.id,terminalQuery:'batiments'})
+  const data={kind:'contact',name:row.name,terminalHost:row.host,address:row.address}
+  const attach=()=>commands.agent({project:p.id,data})
+  bridge.read=async()=>[{...a,agent_id:randomUUID()}]
+  await assert.rejects(attach,/session du terminal a changé/)
+  assert.equal(store.tree().agents.length,0)
+  bridge.read=async()=>[a]
+  const saved=await attach()
+  assert.equal((await attach()).id,saved.id)
+  assert.equal(store.tree().agents.length,1)
+  assert.equal(store.tree().agents[0].latest,null)
+  assert.deepEqual(await commands.directory({id:p.id,all:true}),[])
 })

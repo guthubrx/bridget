@@ -27,7 +27,11 @@ function draw(host,html){
   resetRows(host)
   host.innerHTML=html
   rendered.set(host,html)
-  if(host===nav()){navDirectDraw=true;lastNavPartsSig=''}
+  if(host===nav()){
+    navDirectDraw=true
+    lastNavPartsSig=''
+    refreshCards()
+  }
   return true
 }
 let navViewPref=null // 'labels' | 'projects' | null (auto)
@@ -95,8 +99,9 @@ function describeState(tree,a){
   const state=threadActivity(a,tree.jobs,s.offline||tree.offline)
   return state?' aria-description="'+esc(state[1])+'"':''
 }
-function federated(query,others=false,listed=null){
+function federated(query,others=false,terminals=new Map()){
   const q=fold(query),rows=[]
+  const primary=hasLabels()&&activeNavMode()==='labels'?primaryGroups(s.labels,s.agentLabels):null
   for(const post of posts()){
     if(others&&post.id===stationNow?.id)continue
     if(selectedStation&&selectedStation!==post.id)continue
@@ -104,17 +109,29 @@ function federated(query,others=false,listed=null){
     if(!here&&s.offline)continue
     const tree=here?s:peers.get(post.id)
     if(!tree){
-      if(!here&&!s.offline)rows.push(button('reloadPeer','RefreshCw',post.label+(tree===null?' · Réessayer':' · Lecture…'),'Actualiser les agents de ce poste.','fill',post.id))
+      if(!q&&!here&&!s.offline)rows.push(button('reloadPeer','RefreshCw',post.label+(tree===null?' · Réessayer':' · Lecture…'),'Actualiser les agents de ce poste.','fill',post.id))
       continue
     }
-    const matches=tree.agents.filter(a=>!shelved(a)&&allowed(tree,here?stationNow:post,a)&&(!q||fold([a.name,a.mandate,post.label,projectOf(tree,a),...(tree.agentLabels||[]).filter(l=>l.agent===a.id).map(l=>tree.labels?.find(x=>x.id===l.label)?.name),...ancestry(tree,'agent',a.id).map(x=>x.name)].join(' ')).includes(q)))
+    const matches=tree.agents.filter(a=>{
+      if(shelved(a)||!allowed(tree,here?stationNow:post,a))return false
+      if(!q||here&&terminals.has(a.address))return true
+      const labels=(tree.agentLabels||[]).filter(l=>l.agent===a.id).map(l=>tree.labels?.find(x=>x.id===l.label)?.name)
+      return fold([a.name,a.mandate,post.label,projectOf(tree,a),...labels,...ancestry(tree,'agent',a.id).map(x=>x.name)].join(' ')).includes(q)
+    })
     for(const [name,list] of Map.groupBy(matches,a=>projectOf(tree,a))){
-      rows.push('<div class="menuTitle">'+esc(name)+' · '+esc(post.label)+'</div>')
+      if(!q)rows.push('<div class="menuTitle">'+esc(name)+' · '+esc(post.label)+'</div>')
       for(const a of list){
-        if(here){rows.push(person(a,true));if(a.latest)listed?.add(a.latest)}
+        if(here){
+          const terminal=terminals.get(a.address)
+          const parentLabel=a.root_order==null?primary?.get(a.id)?.label:null
+          rows.push(person(terminal?{...a,name:terminal.name,terminal}:a,true,{parentLabel,useBadge:hasLabels()}))
+        }
         else rows.push('<div class="aRow actorRow"'+rowData(post,a)+'><button class="person" data-act="visitPeer"'+describeState(tree,a)+' aria-label="'+esc(a.name+' · '+post.label)+'" data-id="'+esc(JSON.stringify([post.id,a.id]))+'">'+emblem(tree,post,'agent',a.id,'UserRound')+agentBody(tree,post,a,(a.pilot?icon('Crown',15):'')+(a.hasDraft?icon('PencilLine',15):'')+(a.favorite?icon('Pin',15):''))+'</button></div>')
       }
     }
+  }
+  if(!selectedProject&&!listening&&!onlyPinned)for(const r of terminals.values()){
+    if(!s.agents.some(a=>a.address===r.address))rows.push(person({id:r.address,name:r.name,terminal:r},true))
   }
   return rows.join('')
 }
@@ -145,14 +162,11 @@ function scope(key,el){
     (!projects&&stations?'<hr>'+item('stations','Laptop','Ouvrir un poste…','Consulter ses conversations ou déconnecter cet appareil.'):''))
 }
 function person(a,short=false,opts={}){
-  const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false,branches=!short}=opts
-  const current=s.f?.agent===a.id
+  const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false}=opts
+  const unfiled=a.terminal&&!a.project
+  const current=!unfiled&&s.f?.agent===a.id
   const isMulti=selectedIds.size>=2&&selectedIds.has(a.id)
   const links=agentLabelLinks(a.id)
-  const jobs=s.jobs.filter(j=>j.owner===a.id)
-  const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
-  const tasks=jobs.filter(j=>j.kind==='delegate').concat(observed.filter(r=>!r.ended),
-    (s.recent||[]).filter(j=>j.owner===a.id),observed.filter(r=>r.ended))
   const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',15)+'</i>':''
   const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
   const role=advisorScope(a)
@@ -161,14 +175,20 @@ function person(a,short=false,opts={}){
     (snoozed?'<span class="snoozeFlag" role="img" aria-label="En veille jusqu’à '+esc(formatSnoozeUntil(a.snoozedUntil))+'" data-tip="En veille jusqu’à '+esc(formatSnoozeUntil(a.snoozedUntil))+'. Aucune notification sauf question bloquante ou échec.">'+icon('Clock3',12)+'</span>':'')+
     (a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
     (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
-  const dndAttrs=!s.offline&&useBadge?' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
+  const dndAttrs=!short&&!s.offline&&useBadge?' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
   const rowCls='aRow actorRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
-  let result='<div class="'+rowCls+'"'+rowData(stationNow,a)+rightMenu('agent',a.id,parentLabel||'')+dndAttrs+'>'+
-    '<button class="person" data-act="agent" data-id="'+a.id+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
+  const kind=unfiled?'terminalCard':'agent'
+  const tools=unfiled?'<span class="agentTools">'+button('classTerminal','Pin','','Épingler dans un dossier','pinToggle','pinAgent:'+a.id)+contextButton(kind,a.id,a.name)+'</span>':agentTools(a,parentLabel)
+  let result='<div class="'+rowCls+'"'+(unfiled?'':rowData(stationNow,a))+rightMenu(kind,a.id,parentLabel||'')+dndAttrs+'>'+
+    '<button class="person" data-act="'+kind+'" data-id="'+esc(a.id)+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
     describeState(s,a)+' aria-keyshortcuts="F2">'+
     (isMulti?'<span class="multiCheck" aria-hidden="true">✓</span>':'')+
-    (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':emblem(s,stationNow,'agent',a.id,'UserRound',parentLabel))+agentBody(s,stationNow,a,flags+badge,snoozed?' · '+formatSnoozeUntil(a.snoozedUntil):'')+'</button>'+agentTools(a,parentLabel)+'</div>'
-  if(!short&&tasks.length){
+    (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':emblem(s,stationNow,'agent',a.id,'UserRound',parentLabel))+agentBody(s,stationNow,a,flags+badge,snoozed?' · '+formatSnoozeUntil(a.snoozedUntil):'')+'</button>'+tools+'</div>'
+  if(short)return result
+  const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
+  const tasks=s.jobs.filter(j=>j.owner===a.id&&j.kind==='delegate').concat(observed.filter(r=>!r.ended),
+    (s.recent||[]).filter(j=>j.owner===a.id),observed.filter(r=>r.ended))
+  if(tasks.length){
     const open=!(remote()?folded:s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
       '" data-tip="Missions déléguées dans les conversations de cet agent. Ouvrir une ligne permet de lire son reçu et d’intervenir."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>!done(j)).length||'')+'</button></div>'+
@@ -180,7 +200,7 @@ function person(a,short=false,opts={}){
           link.replace('</button>',status(j)+'</button>')+(s.f?button('tileChild','PanelsTopLeft','','Ouvrir le sous-agent à côté. Une session existante est rattachée sans envoi.', 'childTile',child):'')+'</div>'
       }).join('')+'</div>':'')+'</div>'
   }
-  if(branches)result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
+  result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
   return result
 }
 // Une branche suit son agent d'origine. Sans lui, ou avec le seul filtre des
@@ -281,46 +301,41 @@ function hit(f,quiet=false){
     icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
     esc(quiet?f.name:[f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
 }
-async function terminalHits(query,listed){
-  if(query.length<3||s.offline||selectedStation||selectedProject||listening||onlyPinned)return ''
-  const p=s.projects.find(row=>enabled('bridget',row))
-  if(!p)return ''
-  const rows=await api.directory({id:p.id,terminalQuery:query})
-  const hits=[]
-  for(const row of rows){
-    if(!Array.isArray(row.contacts))continue
-    for(const id of row.contacts){
-      const a=agent(id)
-      if(!a||shelved(a)||listed.has(a.latest)||fold(a.name).includes(fold(query)))continue
-      hits.push(person({...a,name:row.name},true))
-      if(a.latest)listed.add(a.latest)
-    }
-    if(!row.contacts.length){
-      const detail=[row.host,row.busy?'En cours':'Connecté'].filter(Boolean).join(' · ')
-      hits.push('<div class="hit terminalPresence" data-tip="'+esc(row.confirmed?'Rattachez cet agent depuis son projet.':'Visible dans le terminal. Envoi indisponible tant que le projet reste à confirmer.')+'">'+
-        icon('Terminal')+'<span class="grow"><strong>'+esc(row.name)+'</strong><small>'+esc(detail)+'</small><small>'+(row.confirmed?'Sans fiche dans le Bureau':'Projet non confirmé')+'</small></span></div>')
-    }
-  }
-  return hits.length?'<div class="menuTitle">Sessions en terminal</div>'+hits.join(''):''
+// Une recherche ne crée aucune fiche. Seul un geste explicite classe
+// une session sans fiche, après vérification de son identité par le service.
+let terminalCards=new Map()
+function fileTerminal(id,action='agent'){
+  const row=terminalCards.get(id)
+  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
+  const projects=s.projects.filter(p=>enabled('bridget',p)).map(p=>[p.id,p.name])
+  formDialog(row.name,
+    note('Choisissez où classer cette fiche dans le Bureau. La session reste sur son poste.'+
+      (row.confirmed?'':' L’envoi reste indisponible tant que le projet du terminal n’est pas confirmé.'))+
+    select('project','Projet du Bureau',[['','Choisir un projet',true],...projects],'','required'),
+    action==='pinAgent'?'Classer et épingler':action==='agent'?'Classer et ouvrir':'Classer et continuer',async v=>{
+      const a=await api.agent({project:v.project,data:{kind:'contact',address:id,name:row.name,terminalHost:row.host}})
+      await go('refresh')
+      if(action==='pinAgent'&&agent(a.id)?.favorite)return
+      closeDialog()
+      await go(action,a.id)
+    })
 }
-let searchTask,shownQuery='',shownOffset=0
-const firstHit=()=>$('.person[data-act=visitPeer],.person[data-act=agent],.hit[data-act=open]',nav())
+let searchTask,shownQuery=''
+const firstHit=()=>$('.person[data-act=visitPeer],.person[data-act=agent],.person[data-act=terminalCard]',nav())
 function cancelSearch(){
   clearTimeout(searchTask?.timer)
   searchTask=null
 }
-function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
-  if(searchTask?.query===query&&searchTask.offset===offset)return
+function paintSearch(query,defer=false){
+  if(searchTask?.query===query)return
   cancelSearch()
   const field=$('#find'),panel=nav()
-  const task=searchTask={query,offset}
+  const task=searchTask={query}
   const current=()=>searchTask===task&&field.value.trim()===query
-  const changed=query!==shownQuery||offset!==shownOffset
-  // Ne laisser aucun résultat de la saisie précédente sous le pointeur.
-  if(changed){
+  if(query!==shownQuery){
     shownQuery=query
-    shownOffset=offset
-    draw(panel,waiting('Recherche…'))
+    terminalCards.clear()
+    draw(panel,federated(query)||waiting('Recherche…'))
     panel.scrollTop=0
   }
   task.run=async()=>{
@@ -328,21 +343,12 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
     task.started=true
     clearTimeout(task.timer)
     try{
-      const listed=new Set()
-      let people=offset?'':federated(query,false,listed)
-      if(changed&&people)draw(panel,people+waiting('Recherche dans les conversations…'))
-      const terminals=offset?'':terminalHits(query,listed).catch(()=>'')
-      const page=selectedStation&&stationNow?.id!==selectedStation?{rows:[],previous:null,next:null}:await api.list({query,archived:null,offset})
+      const p=query.length>=3&&!s.offline&&(!selectedStation||stationNow?.id===selectedStation)&&s.projects.find(row=>enabled('bridget',row))
+      const rows=p?await api.directory({id:p.id,terminalQuery:query}).catch(()=>[]):[]
       if(!current())return
-      people+=await terminals
-      if(!current())return
-      if(listed.size)page.rows=page.rows.filter(f=>!listed.has(f.id))
-      if(selectedProject||listening||onlyPinned)page.rows=page.rows.filter(f=>agent(f.agent)&&allowed(s,stationNow,agent(f.agent)))
-      if(!current())return
-      const content=page.rows.length?'<div class="menuTitle">Conversations</div>'+page.rows.map(f=>hit(f)).join(''):
-        offset?note('Les résultats ont changé. Revenez à la page précédente.'):people?'':note('Aucun agent ou message trouvé.')
+      terminalCards=new Map(rows.filter(r=>r.address).map(r=>[r.address,r]))
       const top=panel.scrollTop
-      draw(panel,people+content+pages('searchPage',page)+button('clear','X','Effacer','Revenir aux projets sans changer de fil.','navTool fill'))
+      draw(panel,federated(query,false,terminalCards)||note('Aucun agent trouvé.'))
       panel.scrollTop=top
       if(task.open&&document.activeElement===field)firstHit()?.click()
     }catch(error){
@@ -354,10 +360,10 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
   if(defer)task.timer=setTimeout(task.run,180)
   else return task.run()
 }
-function pages(action,{previous,next}){
+function historyPages({previous,next}){
   if(previous===null&&next===null)return ''
-  return '<div class="bar">'+button(action,'ChevronLeft','Précédents','Revenir à la page précédente.','small',previous??0,previous===null?'disabled':'')+
-    button(action,'ChevronRight','Suivants','Afficher la page suivante.','small',next??0,next===null?'disabled':'')+'</div>'
+  return '<div class="bar">'+button('historyPage','ChevronLeft','Précédents','Revenir à la page précédente.','small',previous??0,previous===null?'disabled':'')+
+    button('historyPage','ChevronRight','Suivants','Afficher la page suivante.','small',next??0,next===null?'disabled':'')+'</div>'
 }
 function visibleAgentOrder(){
   const seen=new Set(),order=[]
@@ -368,8 +374,11 @@ function visibleAgentOrder(){
   }
   return order
 }
+function refreshCards(){
+  loadMarks(nav())
+  preview?.refresh()
+}
 export function navigation(){
-  queueMicrotask(()=>{if(nav()){loadMarks(nav());preview?.refresh()}})
   if(s.panel?.type==='profile'){
     const a=agent(s.panel.id),title=$('.profile .profileProject')
     if(a&&title){
@@ -393,7 +402,7 @@ export function navigation(){
     cancelSearch()
     const scroll=shownQuery?0:nav().scrollTop
     shownQuery=''
-    shownOffset=0
+    terminalCards.clear()
     const mode=activeNavMode()
     const showControls=hasLabels()||s.projects.length>1||mode==='labels'
     const controlsHtml=showControls?'<div class="navControls"><div class="navSeg" role="group" aria-label="Mode d’organisation">'+
@@ -494,6 +503,7 @@ export function navigation(){
         changed=true
       }
     }
+    if(!navDirectDraw)refreshCards()
     if(nav().scrollTop!==scroll)nav().scrollTop=scroll
     if(changed&&!scoped&&!s.offline&&mode==='labels'&&hasLabels()){
       attachSidebarDnd(nav(),{
@@ -646,6 +656,16 @@ async function context(value,el,event){
       item('batchQuick','Zap','Accès rapides','Ajouter ou retirer ces '+n+' fils des accès rapides.',id)+
       (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Retirer ces '+n+' fils de « '+esc(label(ctxLabel)?.name||'ce dossier')+' » sans supprimer les conversations.',id+':'+ctxLabel):'')
     return popup(el,html,'',pos)
+  }
+  if(type==='terminalCard'){
+    const row=terminalCards.get(id)
+    if(!row)return
+    const choice=(action,symbol,title)=>item('classTerminal',symbol,title,'Classer cette session dans le Bureau pour continuer.',action+':'+id)
+    html=head(row.name)+choice('openLabelsMenu','Tags','Libellés…')+
+      choice('profile','Contact','Modifier la fiche')+choice('agent','MessagesSquare','Ouvrir dans le Bureau')+
+      '<hr>'+choice('pinAgent','Pin','Épingler dans son dossier')+
+      choice('toggleQuickAccess','Zap','Ajouter aux accès rapides')+
+      choice('agentGroup','FolderInput','Changer de groupe')
   }
   const move=a&&canTransfer()?item('transfer','ArrowRightLeft',transferText(a),'Déplacer les fils, les pièces et les brouillons. La session et le dossier restent sur leur machine.',id):''
   if(type==='agent'&&a&&moving(a))html=head(a.name)+
@@ -1003,7 +1023,7 @@ function history(id){
     if(token!==epoch||!d.isConnected)return
     result.innerHTML=page.rows.map(f=>'<div class="line">'+hit(f)+button('context','Ellipsis','','Actions de cette conversation.','', 'thread:'+f.id)+'</div>').join('')+
       (page.rows.length?'':empty('Aucun fil trouvé',offset?'Revenez à la page précédente.':'Essayez un autre mot ou changez le classement.'))+
-      pages('historyPage',page)
+      historyPages(page)
     for(const b of all('[data-act=historyPage]',d)){
       b.removeAttribute('data-act')
       b.onclick=()=>show(Number(b.dataset.id)).catch(fail)
@@ -1356,8 +1376,8 @@ export function startNavigation(){
     async archive(id){await edit(id,{archived:!(await api.thread({id})).archived})},
     async pinThread(id){await edit(id,{favorite:!(await api.thread({id})).favorite})},
     async rename(id){const f=await api.thread({id});formDialog('Renommer le fil',input('title','Titre',f.title,'required maxlength="180"'),'Renommer',v=>edit(id,v))},
-    clear(){ $('#find').value='';navigation();$('#msg')?.focus() },
-    searchPage:offset=>paintSearch($('#find').value.trim(),Number(offset)),
+    terminalCard:id=>fileTerminal(id),
+    classTerminal(value){const [action,id]=value.split(':');fileTerminal(id,action)},
     search(){if(s.compact){s.rail.basculerRail(false);if(s.panel&&innerWidth<1030)doAction('closePanel');fit()}$('#find').focus();$('#find').select()}
   })
   document.addEventListener('keydown',e=>{
@@ -1398,13 +1418,13 @@ export function startNavigation(){
   })
   $('#find').oninput=e=>{
     const query=e.target.value.trim()
-    if(query)paintSearch(query,undefined,true)
+    if(query)paintSearch(query,true)
     else navigation()
   }
   $('#find').onblur=()=>{if(searchTask)searchTask.open=false}
   $('#find').onkeydown=e=>{
     if(e.isComposing)return
-    if(e.key==='Escape'){e.preventDefault();doAction('clear')}
+    if(e.key==='Escape'){e.preventDefault();e.target.value='';navigation();$('#msg')?.focus()}
     if(e.key==='Enter'&&!e.repeat&&e.target.value.trim()){
       e.preventDefault()
       const hit=firstHit()

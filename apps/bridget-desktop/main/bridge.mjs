@@ -464,11 +464,11 @@ export class Bridge {
     return projectAgents(await this.rosterRows(p,maxAge),projectRoots(p),localHost,all)
   }
   // Une annonce de terminal est consultable sans devenir une adresse de remise.
-  async terminalNames(p,query){
+  async terminalNames(p,query,maxAge=3000){
     const fold=v=>v.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
     const q=fold(cut(query,140).trim())
     if(q.length<3)return []
-    const rows=await this.rosterRows(p,3000)
+    const rows=await this.rosterRows(p,maxAge)
     const byId=new Map()
     for(const a of rows){
       if(uuid(a?.agent_id))byId.set(a.agent_id,byId.has(a.agent_id)?null:a)
@@ -478,9 +478,9 @@ export class Bridge {
       if(a?.mode!=='cli'||['operator','desktop'].includes(a.agent_type)||!['busy','connected'].includes(a.state))continue
       const name=cut(a.display_name,160)
       if(!fold(name).includes(q))continue
-      const contacts=this.store.all("SELECT id FROM agents WHERE kind='contact' AND address=?",a.agent_id).map(r=>r.id)
-      matches.push({name,host:cut(a.host,80),busy:a.state==='busy',
-        confirmed:!!(a.communication_project?.root&&a.communication_project.host),contacts})
+      matches.push({address:a.agent_id,name,host:cut(a.host,80),busy:a.state==='busy',
+        confirmed:!!(a.communication_project?.root&&a.communication_project.host),
+        engine:cut(a.agent_type,48),model:cut(a.model,120),effort:cut(a.effort,32)})
       if(matches.length>=24)break
     }
     return matches

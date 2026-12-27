@@ -9,6 +9,7 @@ const line=(symbol,title,value)=>value?'<div>'+icon(symbol,15)+'<span>'+esc(titl
 const safe=r=>Number.isSafeInteger(r?.number)&&r.number>0&&['Iris','GitHub'].includes(r.via)&&
   typeof r.url==='string'&&/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(r.url)&&r.url.endsWith('/'+r.number)
 function runtime(tree,a){
+  if(a.terminal)return a.terminal
   const p=tree.projects.find(x=>x.id===a.project)
   const selected=tree===s&&s.f?.id===a.latest&&s.f?.target===a.id?s.f.options:null
   return {...tree.prefs?.runtime,...p?.settings?.runtime,...a.options,...a.lastChoice,...selected}
@@ -32,7 +33,7 @@ export function agentBody(tree,post,a,flags,when=''){
   const state=threadActivity(a,tree.jobs,s.offline||tree.offline)
   const activity=state?'<span class="threadState '+state[2]+'" role="img" aria-label="'+esc(state[1])+'" data-tip="'+esc(state[1])+'">'+icon(state[0],16)+'</span>':''
   return '<span class="agentLines"><span class="agentFirst"><span class="nm">'+esc(a.name)+'</span><span class="agentFlags">'+flags+'</span>'+activity+'</span>'+
-    '<span class="agentLast"><span class="machine">'+icon(post?.local?'Laptop':'Monitor',12)+'<span>'+esc(post?.label||'Ce poste')+esc(when)+'</span></span>'+
+    '<span class="agentLast"><span class="machine">'+icon(post?.local?'Laptop':'Monitor',12)+'<span>'+esc(a.terminal?.host||post?.label||'Ce poste')+esc(when)+'</span></span>'+
     '<span class="prPlace">'+(pub?chip(pub):'')+'</span>'+meta(runtime(tree,a))+'</span></span>'
 }
 export function rowData(post,a){

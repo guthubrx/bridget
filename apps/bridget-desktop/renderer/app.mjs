@@ -100,7 +100,7 @@ async function reload({resetDraft=false,end=false,background=false}={}){
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
 }
-async function selectView({id,index,home,link,keepReturn,receipt,passage,restoring=false,layout}){
+async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,passage,restoring=false,layout}){
   if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
   if(!id)keepEdits(null)
   const ticket=beginView()
@@ -118,7 +118,7 @@ async function selectView({id,index,home,link,keepReturn,receipt,passage,restori
   const next=project(f?.project||home)
   // Un passage retrouvé dans les messages peut appartenir à un agent caché
   // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
-  const found=f&&(link||$('#find').value.trim())&&agent(f.agent)
+  const found=f&&(link||fromHistory||$('#find').value.trim())&&agent(f.agent)
   if(found&&next)await reveal(next,found.groupId,found.id)
   if(ticket!==viewEpoch)return
   // Une frappe ou un dépôt peut arriver pendant la lecture du fil suivant.
@@ -328,7 +328,7 @@ async function start(){
     if(!s.offline)await saveView()
     await go('save')
     if(turn===viewEpoch&&!s.sending)changeStation(id)
-  },open:q=>selectView(typeof q==='string'?{id:q}:q),home:home=>selectView({home})})
+  },open:(q,el)=>selectView(typeof q==='string'?{id:q,fromHistory:Boolean(el?.closest?.('#modal .results'))}:q),home:home=>selectView({home})})
   startVault()
   await startDiffusion()
   startPicker()
