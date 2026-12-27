@@ -4140,21 +4140,22 @@ fn push_control_message_until(
     push_control_message_until_checked(writer, message, deadline, || Ok(None))
 }
 
+fn control_timeout() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "budget de notification dépassé",
+    )
+}
+
 fn push_control_message_until_checked(
     writer: &Arc<Mutex<BufWriter<UnixStream>>>,
     message: &DaemonToWrapper,
     deadline: Instant,
     mut before_emit: impl FnMut() -> std::io::Result<Option<DaemonToWrapper>>,
 ) -> std::io::Result<()> {
-    let timeout = || {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "budget de notification dépassé",
-        )
-    };
     let (mut writer, replacement_message) = loop {
         if Instant::now() >= deadline {
-            return Err(timeout());
+            return Err(control_timeout());
         }
         match writer.try_lock() {
             Ok(writer) => match before_emit() {
@@ -4185,14 +4186,26 @@ fn push_control_message_until_checked(
     };
     // Le contrôle intervient après acquisition du writer. Le callback peut
     // conserver le verrou métier jusqu'à la fin de l'écriture.
-    let mut json = encode(replacement_message.as_ref().unwrap_or(message))
+    write_control_locked(
+        &mut writer,
+        replacement_message.as_ref().unwrap_or(message),
+        deadline,
+    )
+}
+
+fn write_control_locked(
+    writer: &mut BufWriter<UnixStream>,
+    message: &DaemonToWrapper,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut json = encode(message)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     json.push('\n');
     // Reprendre le tampon EXISTANT sans le perdre ni le rejouer. into_parts
     // ne flush pas : chaque write ci-dessous reçoit le temps encore disponible.
     // Ne pas changer O_NONBLOCK, qui affecterait aussi le lecteur du wrapper.
     let replacement = BufWriter::with_capacity(writer.capacity(), writer.get_ref().try_clone()?);
-    let old = std::mem::replace(&mut *writer, replacement);
+    let old = std::mem::replace(writer, replacement);
     let (old_socket, pending) = old.into_parts();
     let result = (|| {
         let pending = pending.map_err(|_| std::io::Error::other("tampon du writer indéterminé"))?;
@@ -4203,7 +4216,7 @@ fn push_control_message_until_checked(
                     let remaining = deadline
                         .checked_duration_since(Instant::now())
                         .filter(|remaining| !remaining.is_zero())
-                        .ok_or_else(timeout)?;
+                        .ok_or_else(control_timeout)?;
                     writer.get_ref().set_write_timeout(Some(remaining))?;
                     match writer.get_mut().write(bytes) {
                         Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
@@ -17410,10 +17423,20 @@ fn remote_worker_contact_tick(state: &Arc<Mutex<DaemonState>>) {
     }
 }
 
+#[cfg(test)]
 fn handle_worker_message(
     state: &Arc<Mutex<DaemonState>>,
     conn_id: &str,
     message: WrapperToDaemon,
+) -> Option<DaemonToWrapper> {
+    handle_worker_message_with_peer(state, conn_id, message, None)
+}
+
+fn handle_worker_message_with_peer(
+    state: &Arc<Mutex<DaemonState>>,
+    conn_id: &str,
+    message: WrapperToDaemon,
+    peer: Option<&UnixStream>,
 ) -> Option<DaemonToWrapper> {
     use bridget_transport::protocol::*;
     // Projection fermée : aucun corps de commande ni credential dans le diagnostic.
@@ -17549,6 +17572,20 @@ fn handle_worker_message(
         if old.is_some_and(|worker| worker.identity != hello.identity) {
             return refused(WorkerRefusal::PlacementMismatch);
         }
+        // Réserver la première trame avant de rendre le poste visible. Ne pas
+        // attendre le canal sous le verrou global, ni écrire en le détenant.
+        let channel = if peer.is_some() {
+            let Some(channel) = st.connections.get(conn_id) else {
+                return refused(WorkerRefusal::StaleConnection);
+            };
+            Some(channel.clone())
+        } else {
+            None
+        };
+        let confirmation = match channel.as_ref().map(|w| w.try_lock()).transpose() {
+            Ok(guard) => guard,
+            Err(_) => return refused(WorkerRefusal::ResourceLimit),
+        };
         let previous_conn = old.map(|worker| worker.conn_id.clone());
         let previous_epoch = old.map(|worker| worker.epoch.clone());
         if old.is_none_or(|worker| worker.contact != WorkerContactState::Connected)
@@ -17605,20 +17642,12 @@ fn handle_worker_message(
                 hello.identity.machine_id, hello.identity.worker_id, previous_epoch, epoch
             );
         }
-        // Le remplacement est déjà publié ; fermer le socket hors verrou global.
-        if let Some(writer) = old_writer {
-            let _ = writer
-                .lock()
-                .recover_poison()
-                .get_ref()
-                .shutdown(std::net::Shutdown::Both);
-        }
         let accepted = WorkerAccepted {
             version: REMOTE_WORKER_VERSION,
             identity: hello.identity,
             connection_epoch: epoch,
         };
-        return Some(if capabilities.is_empty() {
+        let reply = if capabilities.is_empty() {
             DaemonToWrapper::WorkerAccepted { accepted }
         } else {
             DaemonToWrapper::WorkerAcceptedWithCapabilities {
@@ -17627,7 +17656,29 @@ fn handle_worker_message(
                     capabilities,
                 },
             }
-        });
+        };
+        let deferred = if let Some(mut writer) = confirmation {
+            if let Err(error) = write_control_locked(
+                &mut writer,
+                &reply,
+                Instant::now() + CANCEL_NOTIFICATION_BUDGET,
+            ) {
+                let _ = writer.get_ref().shutdown(std::net::Shutdown::Both);
+                log::warn!("confirmation du poste impossible : {}", error.kind());
+            }
+            None
+        } else {
+            Some(reply)
+        };
+        // Le remplacement est déjà publié ; fermer le socket hors verrou global.
+        if let Some(writer) = old_writer {
+            let _ = writer
+                .lock()
+                .recover_poison()
+                .get_ref()
+                .shutdown(std::net::Shutdown::Both);
+        }
+        return deferred;
     }
     let Some(machine) = st
         .remote_workers
@@ -18758,7 +18809,7 @@ fn handle_wrapper_message_with_peer(
                 && !st.service_negotiations.contains_key(conn_id))
         };
         if allowed {
-            return handle_worker_message(state, conn_id, msg);
+            return handle_worker_message_with_peer(state, conn_id, msg, peer);
         }
     } else {
         state
@@ -18837,7 +18888,7 @@ fn handle_wrapper_message_with_peer(
 
     if state.lock().recover_poison().connection_roles.get(conn_id) == Some(&ConnectionRole::Worker)
     {
-        return handle_worker_message(state, conn_id, msg);
+        return handle_worker_message_with_peer(state, conn_id, msg, peer);
     }
 
     let attach_refusal = {

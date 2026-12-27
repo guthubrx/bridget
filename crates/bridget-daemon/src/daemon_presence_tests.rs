@@ -18118,6 +18118,133 @@ fn spec237_managed_observation_without_delegation_keeps_channel() {
 }
 
 #[test]
+fn remote162_worker_acceptance_precedes_first_request() {
+    use bridget_transport::protocol::*;
+    use sha2::{Digest, Sha256};
+    let (mut state, config) = state_with_registered_agent("worker162-order");
+    state.registry = AgentRegistry::from_json(
+        &serde_json::json!({"machines":{"cartae":{
+            "enabled":true,"worker_id":"worker-cartae","provisioning_revision":1,
+            "credential_fingerprint":format!("{:x}", Sha256::digest(b"worker-secret")),
+            "allowed_agent_types":["codex"],"mappings":{}
+        }}})
+        .to_string(),
+        "/tmp/worker162-order.json",
+    )
+    .unwrap();
+    let shared = Arc::new(Mutex::new(state));
+    for (conn, modern) in [("plain", false), ("extended", true)] {
+        let (writer, mut reader) = control_socket(conn);
+        {
+            let mut st = shared.lock().unwrap();
+            st.connections.insert(conn.into(), writer.clone());
+            st.peer_uids
+                .insert(conn.into(), bridget_transport::fsutil::effective_uid());
+        }
+        let hello = WorkerHello {
+            version: REMOTE_WORKER_VERSION,
+            identity: WorkerIdentity {
+                machine_id: "cartae".into(),
+                worker_id: "worker-cartae".into(),
+                provisioning_revision: 1,
+            },
+            credential: IdentityCredential::new("worker-secret".into()),
+            build: "test".into(),
+            capability: ClientCapability::RemoteWorkerV1,
+        };
+        let peer = writer.lock().unwrap().get_ref().try_clone().unwrap();
+        {
+            let _busy = writer.lock().unwrap();
+            let refused = handle_wrapper_message_with_peer(
+                conn,
+                WrapperToDaemon::WorkerHello {
+                    hello: hello.clone(),
+                },
+                &shared,
+                Some(&peer),
+            );
+            assert!(matches!(
+                refused,
+                Some(DaemonToWrapper::WorkerRejected {
+                    reason: WorkerRefusal::ResourceLimit
+                })
+            ));
+            assert!(
+                !shared
+                    .lock()
+                    .unwrap()
+                    .remote_workers
+                    .values()
+                    .any(|worker| worker.conn_id == conn)
+            );
+        }
+        let greeting = if modern {
+            WrapperToDaemon::WorkerHelloWithCapabilities {
+                hello: WorkerHelloWithCapabilities {
+                    hello,
+                    capabilities: vec![WorkerCapability::CandidateProbeV1],
+                },
+            }
+        } else {
+            WrapperToDaemon::WorkerHello { hello }
+        };
+        let reply = handle_wrapper_message_with_peer(conn, greeting, &shared, Some(&peer));
+        // Une autre tâche utilise le poste dès sa publication, avant que la
+        // boucle de connexion ne puisse écrire une éventuelle réponse différée.
+        let request = {
+            let st = shared.lock().unwrap();
+            let remote = &st.remote_workers["cartae"];
+            assert_eq!(remote.conn_id, conn);
+            WorkerRequest {
+                version: REMOTE_WORKER_VERSION,
+                correlation_id: "first".into(),
+                connection_epoch: remote.epoch.clone(),
+                worker: remote.identity.clone(),
+                command: WorkerCommandIdentity {
+                    command_id: "cmd".into(),
+                    task_id: "task".into(),
+                    instance_id: "instance".into(),
+                    generation: 1,
+                },
+                request: WorkerRequestOperation::Reconcile {},
+            }
+        };
+        let epoch = request.connection_epoch.clone();
+        let command = DaemonToWrapper::WorkerRequest { request };
+        push_control_message_until(
+            &writer,
+            &command,
+            Instant::now() + CANCEL_NOTIFICATION_BUDGET,
+        )
+        .unwrap();
+        if let Some(reply) = reply {
+            push_control_message_until(
+                &writer,
+                &reply,
+                Instant::now() + CANCEL_NOTIFICATION_BUDGET,
+            )
+            .unwrap();
+        }
+        match read_control(&mut reader) {
+            DaemonToWrapper::WorkerAccepted { accepted } if !modern => {
+                assert_eq!(accepted.connection_epoch, epoch)
+            }
+            DaemonToWrapper::WorkerAcceptedWithCapabilities { accepted } if modern => {
+                assert_eq!(accepted.accepted.connection_epoch, epoch)
+            }
+            DaemonToWrapper::WorkerRequest { .. } => panic!("commande reçue avant confirmation"),
+            _ => panic!("confirmation inattendue"),
+        }
+        assert!(matches!(
+            read_control(&mut reader),
+            DaemonToWrapper::WorkerRequest { .. }
+        ));
+    }
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
 fn remote162_worker_auth_epoch_et_contact_sans_presence_fournisseur() {
     use bridget_transport::protocol::*;
     use sha2::{Digest, Sha256};
