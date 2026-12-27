@@ -47,8 +47,8 @@ export function readEnvelope(text){
         text:body.replace(/^\[Bridget : synthèse compacte\][^\n]*\n(?:rapport_complet:[^\n]*\n)?(?:Extrait \([^)\n]*\) :\n)?/u,'').replace(/\n?\[\.\.\. rapport complet conservé[^\n]*\]\s*$/u,'').trim()}
     return {type:'message',title:sender(m[1]),kind:m[3]?'Message':'Réponse attendue',text:body}
   }
-  m=/^💬 Instruction de l['’]utilisateur \(id=[^)\n]+\)\n<([^>\n]+)>\n([\s\S]*?)\n<\/\1>/u.exec(raw)
-  if(m)return {type:'message',title:m[2].startsWith('Sentinelle proactive Bridget')?'Sentinelle Bridget':'Consigne transmise',kind:'',text:m[2].trim()}
+  m=/^💬 Instruction de l['’]utilisateur \(id=([^)\n]+)\)\n<([^>\n]+)>\n([\s\S]*?)\n<\/\2>/u.exec(raw)
+  if(m)return {type:'message',receipt:m[1],title:m[3].startsWith('Sentinelle proactive Bridget')?'Sentinelle Bridget':'Consigne transmise',kind:'',text:m[3].trim()}
   m=/^🧵 Sollicitation Bridget dans le fil (\S+) \(nouveautés jusqu['’]à (\d+), id [^)\n]+\) :\n\n(?:Titre du fil Bridget : (".*")\n\n)?/u.exec(raw)
   if(m){
     let title='Fil partagé'

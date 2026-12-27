@@ -904,9 +904,21 @@ export class Store {
         const results=this.history.publications(id,m.meta.turn)
         if(results.length)m.results=results
       }
-      if(m.meta?.steps>0&&m.meta?.turn&&['running','queued','pending'].includes(m.meta.status)){
-        m.meta={...m.meta,story:this.history.story({id,turn:m.meta.turn}).blocks}
-      }
+    }
+    // Les étapes suivent l'ordre de la source, même quand les heures sont identiques.
+    // Seule la dernière portion conserve le témoin de travail en cours.
+    const live=messages.filter(m=>m.meta?.turn&&['running','queued','pending','waiting'].includes(m.meta.status))
+    for(const [turn,parts] of Map.groupBy(live,m=>m.meta.turn)){
+      const anchor=parts.find(m=>m.meta.steps)||parts.at(-1)
+      if(parts.length>1&&parts.every(m=>Number.isSafeInteger(m.meta.position))){
+        parts.sort((a,b)=>a.meta.position-b.meta.position)
+        const cuts=parts.slice(1).map(m=>m.meta.position)
+        const {sections}=this.history.story({id,turn,cuts})
+        parts.forEach((m,i)=>{
+          m.meta.story=sections[i]
+          if(i<parts.length-1)m.meta.continues=true
+        })
+      }else if(anchor.meta.steps)anchor.meta.story=this.history.story({id,turn}).blocks
     }
     const keys=[...new Set(messages.map(m=>m.job).filter(Boolean))]
     const jobs=keys.length?this.all('SELECT * FROM jobs WHERE thread=? AND key IN ('+keys.map(()=>'?').join(',')+') ORDER BY started',id,...keys):[]
