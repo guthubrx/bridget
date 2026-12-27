@@ -2,7 +2,7 @@ import { FileWrites,readCode } from './code-file.mjs'
 import { constants } from 'node:fs'
 import { realpath, readdir, stat, lstat, open, mkdir, writeFile, rm } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep, isAbsolute, extname } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
@@ -131,6 +131,14 @@ export class Workspace {
   async readCode(p,path,variant){return readCode(this.store,p,path,variant)}
   async writeCode(p,q,permitted){return this.fileWrites.write(this.store,p,q,permitted)}
   async preview(p,path){
+    // Hors projet, le chemin cité sert seulement de clé. Ne jamais le lire sur disque.
+    if(typeof path==='string'&&isAbsolute(path)){
+      requireThat(path.length<=4096&&/\.(?:png|jpe?g|gif|webp|html?)$/i.test(path),'Visuel non reconnu.')
+      const source='citation:'+createHash('sha256').update(path).digest('hex')
+      const row=this.store.one('SELECT file FROM file_sources WHERE project=? AND source=?',p.id,source)
+      requireThat(row&&this.file(p,row.file).size<=4*1024*1024,'Ce visuel est hors du projet. Demandez une copie dans le projet ou en pièce jointe.')
+      return {path,...await this.piece(p,row.file)}
+    }
     const full=await this.inside(p,path)
     const name=basename(full)
     return {path,...describe(name,await bounded(full,4*1024*1024))}

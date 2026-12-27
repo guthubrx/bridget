@@ -75,20 +75,23 @@ function taken(){
 
 const heldNote=row=>row.state==='unknown'?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note||'Remise à vérifier.')+'</small>':
   row.note?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note)+'</small>':''
+function heldClock(row,control){
+  const label=row.state==='unknown'?'À vérifier':row.state==='sending'?'Envoi en cours':
+    row.note?'En pause':control?.requested?'Arrêt demandé':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
+  return '<span class="heldClock" role="img" tabindex="0" aria-label="'+label+'" data-tip="'+label+'">'+icon('Clock3',14)+'</span>'
+}
 export function heldList(f){
   const rows=f?.waiting||[]
   if(!rows.length)return ''
-  return '<section class="heldBox" aria-label="Messages en attente"><div class="heldHead">'+icon('Clock3',13)+'<span>En attente'+(rows.length>1?' · '+rows.length:'')+'</span>'+
-    '<small>'+(rows.some(r=>r.state==='unknown')?'À vérifier':rows[0].note||f.control?.requested?'En pause':f.control?'Après la réponse':'')+'</small></div>'+
+  return '<section class="heldBox" aria-label="Messages en attente">'+
     rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+'<p>'+esc(r.text||r.files.map(x=>x.name).join(', '))+'</p>'+
       (r.text&&r.files.length?'<small class="heldNote">'+icon('Paperclip',13)+esc(r.files.map(x=>x.name).join(', '))+'</small>':'')+heldNote(r)+'</div>'+
-      '<div class="heldActions">'+
+      '<div class="heldActions">'+heldClock(r,f.control)+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
         (!f.control||f.control.now&&!f.control.requested&&(!r.files.length||f.control.followed&&r.wait_turn)?
-          button('heldNow','Zap','Envoyer maintenant','Transmettre cette consigne au travail en cours. Si le moteur doit attendre, le reçu le précise.','small',r.id):
-          '<small>'+(r.files.length?'Pièce jointe · après la réponse':f.control.requested?'Arrêt demandé':'Ce moteur attend la fin de la réponse')+'</small>')+
-        button('heldEdit','Pencil','','Modifier ce message avant son envoi.','small',r.id):'')+
-      button('heldRemove','X','','Retirer ce message. Son texte revient dans la saisie si elle est vide.','small',r.id)+'</div></div>').join('')+'</section>'
+          button('heldNow','Zap','','Envoyer maintenant','small',r.id):'')+
+        button('heldEdit','Pencil','','Modifier le message','small',r.id):'')+
+      button('heldRemove','X','','Retirer le message','small',r.id)+'</div></div>').join('')+'</section>'
 }
 async function held(id,operation,more={}){
   const result=await api.held({id,operation,generation:s.f?.generation,...more}).finally(()=>go('reload'))

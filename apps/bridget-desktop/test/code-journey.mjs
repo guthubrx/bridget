@@ -17,11 +17,14 @@ export function prepareCode(s,dir,url){
   mkdirSync(root)
   const file=join(root,'bilan.js')
   writeFileSync(file,'// Avant\nconst postes = 3\nconst essais = 7\n')
+  writeFileSync(join(root,'plan.png'),Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64'))
+  writeFileSync(join(root,'galerie.html'),'<strong>Images</strong><script>document.body.dataset.actif="oui"</script>'+' '.repeat(850000))
   const project=s.project(root)
   const agent=s.agent(project.id,{kind:'local',name:'Édition'})
   const f=s.newThread(agent.id,'Relire le bilan')
   s.message(f.id,'assistant',[
     'Voici la valeur à vérifier dans ' + String.fromCharCode(96) + 'bilan.js:2' + String.fromCharCode(96) + '.',
+    '[Plan](plan.png) [Galerie](galerie.html)',
     '~~~mermaid','flowchart LR','  A[Entrée] --> B[Sortie]','~~~',
     '~~~html',
     '<button>Vérifier</button><output></output><script>',
@@ -40,7 +43,7 @@ export function prepareCode(s,dir,url){
   return {file,f,project,agent}
 }
 export const tool=(page,id)=>page.locator('.tile.focused .codeReader [data-id="'+id+'"]').first().click()
-export const closeCode=page=>page.click('.tile.focused [data-act=tileClose]')
+export const closeCode=page=>page.click('.tile.focused .tileTab.selected [data-act=tileClose]')
 export async function visitCode(page,{file},witness){
   const current=page.url()
   await page.fill('#msg','Gardons le premier essai.')
@@ -72,6 +75,27 @@ export async function visitCode(page,{file},witness){
   await tool(page,'save')
   await page.waitForSelector('.codeList')
   assert.equal(readFileSync(file,'utf8'),proposal)
+  await closeCode(page)
+  const plan=page.locator('button.sourcePath[data-id="plan.png"]')
+  await plan.hover()
+  await page.waitForSelector('.filePeek img')
+  await plan.focus()
+  await page.keyboard.press('Tab')
+  await page.waitForSelector('.filePeek iframe[sandbox=""]')
+  await page.keyboard.press('Escape')
+  assert.equal(await page.evaluate(()=>document.activeElement.dataset.id),'galerie.html')
+  await plan.click()
+  await page.waitForSelector('.imageView img')
+  assert.equal(await page.locator('.filePeek').count(),0)
+  await page.click('button.sourcePath[data-id="galerie.html"]')
+  const html=page.frameLocator('.renderArea iframe')
+  await html.locator('strong').waitFor()
+  assert.equal(await html.locator('body').getAttribute('data-actif'),null)
+  assert.equal(await page.locator('.tileDocument').count(),1)
+  await tool(page,'activate')
+  await html.locator('body[data-actif=oui]').waitFor()
+  await closeCode(page)
+  await page.waitForSelector('.imageView img')
   await closeCode(page)
   await page.click('[data-render=mermaid]')
   const diagram=page.frameLocator('iframe[title="Diagramme"]')

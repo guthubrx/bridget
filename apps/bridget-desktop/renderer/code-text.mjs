@@ -4,6 +4,15 @@ export function safeRelative(path){
   return typeof path==='string'&&path.length<=4096&&!/[\p{Cc}\p{Cf}\\]/u.test(path)&&
     path.split('/').every(part=>part&&!part.startsWith('.'))
 }
+export const isVisual=path=>/\.(?:png|jpe?g|webp|gif|html?)$/i.test(path)
+export function visualPath(value,root){
+  const pos=locationOf(value,root)
+  if(pos&&isVisual(pos.path)&&pos.line===1)return pos.path
+  if(pos||typeof value!=='string')return null
+  let path
+  try{path=decodeURIComponent(value.replace(/^file:\/\/(?=\/)/,''))}catch{return null}
+  return path.startsWith('/')&&path.length<=4096&&safeRelative(path.slice(1))&&isVisual(path)?path:null
+}
 export function locationOf(value,root){
   if(typeof value!=='string'||value.length>4096||!root)return null
   let path=value.replace(/^file:\/\/(?=\/)/,'')

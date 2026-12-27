@@ -56,3 +56,23 @@ test('la colonne de gauche rouvre le bon fil sans fermer un fichier sélectionn�
   const away=openThread(place(single({...a,post:'autre'}),file,0,'right'),c,b)
   assert.ok(lookup(away,file)&&lookup(away,c))
 })
+
+test('images et pages citées sont consultables, sans navigation native',()=>{
+  const text=prose('[Image 1](</dossier avec espaces/plan.png>) · [Page](file:///exemple.html)')
+  assert.equal((text.match(/data-act="sourcePath"/g)||[]).length,2)
+  assert.doesNotMatch(text,/href=|fichier local/)
+})
+
+test('un aperçu garde la référence du visuel et refuse les chemins ambigus',async()=>{
+  const {visualPath}=await import('../renderer/code-text.mjs')
+  const t={post:'atelier',id:'essai'}
+  assert.equal(visualPath('file:///projet/nom%20court.png','/projet'),'nom court.png')
+  assert.equal(visualPath('/images/maquette.html','/projet'),'/images/maquette.html')
+  for(const path of ['/projet/../plan.png','//autre/exemple.html','/secrets/.cache/a.png','https://site/a.jpg','/hors/secret.txt']){
+    assert.equal(visualPath(path,'/projet'),null)
+    assert.throws(()=>place(single(t),{...t,kind:'visual',path},0,'right'))
+  }
+  const b=place(single(t),{...t,kind:'visual',path:'/images/a.png',text:'privé'},0,'right')
+  assert.deepEqual(parseBoard(serializeBoard(b)),b)
+  assert.ok(!serializeBoard(b).includes('privé'))
+})

@@ -3,7 +3,15 @@ import { readOnStation } from './client.mjs'
 import { prose,highlightCode } from './prose.mjs'
 
 const action=(id,symbol,label,tip)=>button('codeAction',symbol,label,tip,'small',id)
+async function fileFor(r){
+  const data=await readOnStation(r.post,'preview',{id:r.id,path:r.path})
+  if(data?.src&&!/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(data.src))throw Error('Image non reconnue.')
+  if(!data||data.path!==r.path)throw Error('Le poste ne confirme pas ce fichier.')
+  if(r.kind==='visual'&&data.text!==undefined&&!/\.html?$/i.test(r.path))throw Error('Image non reconnue.')
+  return data
+}
 async function sourceFor(r){
+  if(r.kind==='visual')return fileFor(r)
   const q={id:r.id,message:r.message}
   if(r.event){
     const row=await readOnStation(r.post,'publication',{...q,event:r.event})
@@ -23,18 +31,30 @@ async function sourceFor(r){
 export function createPreview(entry){
   const {ref:r,node,station}=entry
   const chart=r.kind==='mermaid'
-  let source,channel,timeout,scale=1,suspended=false
-  const title=chart?'Diagramme':'Aperçu HTML'
+  let source,stop,scale=1,suspended=false
   function close(){
-    clearTimeout(timeout)
-    channel?.close()
-    channel=null
+    stop?.()
+    stop=null
     $('iframe',node)?.remove()
   }
   function show(live=false){
+    if(source?.src){
+      node.innerHTML='<header class="codeHeader"><div><strong>'+esc(source.name)+'</strong><small>'+esc(station)+'</small></div></header><div class="renderArea imageView"></div>'
+      const img=new Image()
+      img.alt=source.name
+      img.onerror=()=>{$('.renderArea',node).textContent='Cette image ne peut pas être lue.'}
+      img.src=source.src
+      const zoom=document.createElement('button')
+      zoom.type='button'
+      zoom.setAttribute('aria-label','Agrandir ou ajuster l’image')
+      zoom.onclick=()=>zoom.classList.toggle('original')
+      zoom.append(img)
+      $('.renderArea',node).append(zoom)
+      return
+    }
     close()
     node.innerHTML='<header class="codeHeader"><div><strong>'+esc(station)+'</strong></div>'+
-      (live?action('source','CodeXml',chart?'Source':'Arrêter',chart?'Voir le code du diagramme.':'Arrêter cette page et retrouver sa source.'):
+      (live?action('source','CodeXml',chart?'Source':'Arrêter',chart?'Voir le code du diagramme.':'Arrêter le contenu interactif.'):
         action('activate','Play',chart?'Afficher':'Activer','Exécuter le contenu intégré dans une vue isolée, sans accès au Bureau.'))+
       (live&&chart?action('zoomOut','ZoomOut','','Réduire.')+action('zoomIn','ZoomIn','','Agrandir.'):'')+
       action('copy','Copy','','Copier la source.')+'</header>'+
@@ -42,44 +62,27 @@ export function createPreview(entry){
       '<div class="renderArea"></div><small class="renderStatus" role="status"></small>'
     const area=$('.renderArea',node)
     if(!live){
+      if(r.kind==='visual'||r.event){
+        const {doc,dynamic}=visual({html:source})
+        if(dynamic)cover(area,source)
+        else passive(area,doc)
+        return
+      }
       area.innerHTML='<pre class="gk-prose">'+highlightCode(source,r.kind)+'</pre>'
       return
     }
-    const status=$('.renderStatus',node)
-    status.textContent='Ouverture…'
-    const frame=document.createElement('iframe')
-    frame.title=title
-    frame.referrerPolicy='no-referrer'
-    frame.setAttribute('sandbox','allow-scripts')
-    frame.setAttribute('allow',"camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'")
-    frame.addEventListener('load',()=>{
-      if(!frame.isConnected||!frame.contentWindow||channel)return
-      const {port1,port2}=new MessageChannel()
-      channel=port1
-      let sent=false
-      port1.onmessage=e=>{
-        if(channel!==port1||!frame.isConnected)return
-        if(!sent){
-          if(e.data!=='document-ready')return
-          sent=true
-          port1.postMessage({source,dark:theme.etat().estSombre})
-          return
-        }
-        clearTimeout(timeout)
-        status.textContent=e.data==='ready'?'':'Vérifiez la syntaxe du diagramme dans la source.'
-        port1.close()
-      }
-      frame.contentWindow.postMessage('start-preview','*',[port2])
-    },{once:true})
-    frame.src=chart?'./vendor/diagram.html':'./render.html'
-    area.append(frame)
-    timeout=setTimeout(()=>{
-      close()
-      status.textContent='Aperçu indisponible. La source reste accessible.'
-    },10000)
+    stop=play(area,source,$('.renderStatus',node),chart)
+  }
+  // Un clic explicite peut activer une publication. Une disposition restaurée reste passive.
+  let requested=false
+  entry.activate=()=>{
+    if(!node.isConnected||stop)return
+    if(source===undefined)requested=true
+    else show(true)
   }
   entry.close=close
   entry.suspend=()=>{
+    requested=false
     if($('iframe',node)){close();suspended=true}
   }
   entry.resume=()=>{
@@ -94,10 +97,201 @@ export function createPreview(entry){
       $('.renderArea',node).style.setProperty('--diagram-size',scale*100+'%')
     }else if(id==='source'||id==='activate')show(id==='activate')
   }
-  sourceFor(r).then(text=>{
-    if(text.length>(chart?32000:800000))throw Error('Source trop longue pour un aperçu. Copiez le code depuis la conversation.')
+  sourceFor(r).then(data=>{
+    const text=r.kind==='visual'?data.text:data
+    if(r.kind==='visual'&&data.src){
+      source=data
+      if(node.isConnected)show()
+      else suspended=true
+      return
+    }
+    if(typeof text!=='string')throw Error('Format indisponible pour cet aperçu.')
+    if(chart&&text.length>32000)throw Error('Diagramme trop long pour un aperçu.')
+    if(!chart&&new TextEncoder().encode(text).length>2097152)throw Error('Cette page dépasse la limite de 2 Mio. Ouvrez le fichier original.')
     source=text
     if(!node.isConnected){suspended=true;return}
-    show(chart)
+    show(chart||requested)
   }).catch(e=>{node.innerHTML='<p class="codeWarn">'+esc(e.message)+'</p>'})
+}
+
+// Images incorporées uniquement. Ne pas évaluer le code pour produire une vignette.
+export function cover(host,html){
+  const strip=document.createElement('div')
+  strip.className='pageImages'
+  for(const [src] of html.matchAll(/data:image\/(?:png|jpeg|webp);base64,[a-zA-Z0-9+/]{64,}={0,2}/gi)){
+    const img=new Image()
+    img.alt=''
+    img.onerror=()=>img.remove()
+    img.src=src
+    strip.append(img)
+    if(strip.childElementCount===3)break
+  }
+  if(strip.childElementCount)host.append(strip)
+  else{
+    const note=document.createElement('p')
+    note.className='codeHint'
+    note.textContent='Activez la page pour voir son contenu.'
+    host.append(note)
+  }
+}
+function passive(area,doc){
+  const frame=document.createElement('iframe')
+  frame.title='Aperçu protégé'
+  frame.setAttribute('sandbox','')
+  frame.referrerPolicy='no-referrer'
+  frame.srcdoc=doc
+  area.append(frame)
+}
+export function play(area,source,status,chart){
+  let channel,timeout
+  function close(){
+    clearTimeout(timeout)
+    channel?.close()
+    channel=null
+    frame.remove()
+  }
+  status.textContent='Ouverture…'
+  const frame=document.createElement('iframe')
+  frame.title=chart?'Diagramme':'Aperçu HTML'
+  if(!chart){frame.style.colorScheme='light';frame.style.background='#fff'}
+  frame.referrerPolicy='no-referrer'
+  frame.setAttribute('sandbox','allow-scripts')
+  frame.setAttribute('allow',"camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'")
+  frame.addEventListener('load',()=>{
+    if(!frame.isConnected||!frame.contentWindow||channel)return
+    const {port1,port2}=new MessageChannel()
+    channel=port1
+    let sent=false
+    port1.onmessage=e=>{
+      if(channel!==port1||!frame.isConnected)return
+      if(!sent){
+        if(e.data!=='document-ready')return
+        sent=true
+        port1.postMessage({source,dark:theme.etat().estSombre})
+        return
+      }
+      clearTimeout(timeout)
+      status.textContent=e.data==='ready'?'':'Vérifiez la syntaxe du diagramme dans la source.'
+      port1.close()
+    }
+    frame.contentWindow.postMessage('start-preview','*',[port2])
+  },{once:true})
+  frame.src=chart?'./vendor/diagram.html':'./render.html'
+  area.append(frame)
+  timeout=setTimeout(()=>{
+    close()
+    status.textContent='Aperçu indisponible. La source reste accessible.'
+  },10000)
+  return close
+}
+// Le contenu non fiable reste dans un modèle inerte puis dans un cadre à origine
+// opaque, sans script, réseau, navigation du parent, formulaire ni accès natif.
+export function visual(data){
+  const t=document.createElement('template')
+  t.innerHTML=data.html
+  const root=t.content
+  const theme=root.querySelector('style#t3-theme')
+  if(theme)theme.textContent=theme.textContent.replace(/@media\s*\(prefers-color-scheme:\s*light\)/g,
+    document.documentElement.dataset.mode==='light'?'@media all':'@media not all')
+  const scripted=[...root.querySelectorAll('script')].some(node=>!node.textContent.includes('ui/notifications/host-context-changed'))
+  for(const node of root.querySelectorAll('script,base,meta,link,iframe,frame,object,embed,portal,form,template,noscript,foreignObject,animate,set,animateTransform'))node.remove()
+  for(const node of root.querySelectorAll('*')){
+    for(const a of Array.from(node.attributes).reverse()){
+      if(/^on|^(?:href|src|srcset|action|formaction|target|ping|autofocus|poster|background|nonce|is)$/i.test(a.localName)){
+        if(a.name==='src'&&node.localName==='img'&&/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(a.value))continue
+        node.removeAttributeNode(a)
+      }
+    }
+  }
+  const dynamic=scripted&&!root.querySelector('img[src],svg,table')&&!!root.querySelector('section:empty,main:empty,canvas,div:empty')
+  const doc=`<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"><style>
+    :root{color-scheme:light dark;--font-sans:system-ui;--chart-1:#517df0;--chart-2:#22b69d;--secondary:#80808022;--foreground:CanvasText;--muted-foreground:GrayText;--border:#80808044}
+    body{margin:0;font:14px system-ui;overflow-wrap:anywhere}img,svg{max-width:100%}
+    </style>`+t.innerHTML
+  for(const el of root.querySelectorAll('style,[hidden],svg,canvas'))el.remove()
+  for(const node of root.querySelectorAll('section,div,p,tr,td,th,li,span,strong'))node.append(' ')
+  const text=root.textContent.replace(/\s+/g,' ').trim()
+  return {doc,scripted,text,dynamic}
+}
+
+// Une lecture passive et éphémère. Le survol ne crée ni onglet ni exécution.
+export function watchFiles(root,reference){
+  let anchor,timer,card
+  function clear(){
+    clearTimeout(timer)
+    anchor=null
+    card?.remove()
+    card=null
+  }
+  async function peek(el){
+    if(!el.isConnected||anchor!==el||!el.matches(':hover,:focus-visible'))return
+    const box=document.createElement('aside')
+    box.className='filePeek'
+    box.setAttribute('role','tooltip')
+    const label=document.createElement('strong')
+    label.textContent=el.dataset.id.split('/').pop()
+    const content=document.createElement('div')
+    content.textContent='Ouverture…'
+    box.append(label,content)
+    card=box
+    const place=()=>{
+      const r=el.getBoundingClientRect()
+      const left=Math.max(10,Math.min(innerWidth-box.offsetWidth-10,r.left+r.width/2-box.offsetWidth/2))
+      box.style.left=left+'px'
+      box.style.top=(r.top>innerHeight-r.bottom?r.top-box.offsetHeight-8:r.bottom+8)+'px'
+    }
+    document.body.append(box)
+    place()
+    try{
+      const ref=reference(el)
+      if(!['file','visual'].includes(ref.kind))return clear()
+      const data=await fileFor(ref)
+      if(card!==box)return
+      if(!el.isConnected)return clear()
+      const current=reference(el)
+      if(current.id!==ref.id||current.post!==ref.post||current.path!==ref.path)return clear()
+      content.replaceChildren()
+      if(data.src){
+        const img=new Image()
+        img.alt=data.name
+        img.onload=()=>{if(card===box)place()}
+        img.onerror=()=>{if(card===box){content.textContent='Image illisible.';place()}}
+        img.src=data.src
+        content.append(img)
+      }else if(typeof data.text!=='string')content.textContent='Aperçu indisponible.'
+      else if(ref.kind==='visual'){
+        const {doc,dynamic}=visual({html:data.text})
+        if(dynamic)cover(content,data.text)
+        else passive(content,doc)
+      }else{
+        const pre=document.createElement('pre')
+        pre.textContent=data.text.slice(0,128*1024).split('\n',ref.line+10).slice(Math.max(0,ref.line-3)).join('\n').slice(0,3000)||'Ouvrir pour lire cette ligne.'
+        content.append(pre)
+      }
+    }catch(error){content.textContent=error.message}
+    if(card===box)place()
+  }
+  const enter=e=>{
+    const el=e.target.closest('button.sourcePath')
+    if(el===anchor||e.pointerType==='touch'||e.type==='focusin'&&!el?.matches(':focus-visible'))return
+    clear()
+    if(!el)return
+    anchor=el
+    timer=setTimeout(()=>peek(el),300)
+  }
+  for(const name of ['pointerover','focusin'])root.addEventListener(name,enter)
+  for(const name of ['pointerout','focusout'])root.addEventListener(name,e=>{
+    if(anchor&&!anchor.contains(e.relatedTarget))clear()
+  })
+  document.addEventListener('scroll',e=>{
+    if(anchor&&(e.target===document||e.target.contains?.(anchor))&&!anchor.matches(':hover,:focus-visible'))clear()
+    else if(card&&anchor&&e.target.contains?.(anchor))clear()
+  },true)
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&card&&anchor===e.target)e.preventDefault()
+    clear()
+  },true)
+  for(const name of ['pointerdown','click','dragstart'])document.addEventListener(name,clear,true)
+  window.addEventListener('blur',clear)
+  window.addEventListener('resize',clear)
 }
