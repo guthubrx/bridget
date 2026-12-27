@@ -30,12 +30,12 @@ import { configuration, socketPath, verifiedRetirements } from './connection.mjs
 import { Tracer } from './tracer.mjs'
 import { defaultSystemCacheRoot, isStandardProfileDir, runRetention } from './retention.mjs'
 
-const modifying=new Set(['writeCode','agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
+const modifying=new Set(['writeCode','agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
   'send','previewProtected','sendProtected','fork','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
   'silenioSetKey','silenioClearKey','silenioSaveScope','silenioForget','silenioRestoreMessage'])
 const threadFieldByCommand=new Map([
   ['send','thread'],['previewProtected','thread'],['sendProtected','thread'],['held','thread'],['queueOffline','thread'],['attachIncoming','thread'],
-  ['draft','id'],['appendExcerpt','id'],['editThread','id'],['changeTarget','id'],['back','id'],['link','id'],['fork','id']
+  ['draft','id'],['appendExcerpt','id'],['editThread','id'],['removeThread','id'],['changeTarget','id'],['back','id'],['link','id'],['fork','id']
 ])
 const MAX_STREAMS_PER_DEVICE=6
 

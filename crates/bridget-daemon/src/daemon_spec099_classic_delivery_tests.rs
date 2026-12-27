@@ -1855,3 +1855,52 @@ fn spec099_reponse_immediate_reste_correlable() {
     drop(peers);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn spec358_human_rename_updates_only_the_selected_directory_entry() {
+    let (state, root, _peers) = fixture();
+    let _cleanup = FixtureRoot(root);
+    let name = |id: &str| {
+        agent_tracking::directory(&mut state.lock().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|a| a.agent.agent_id == id)
+            .unwrap()
+            .agent
+            .display_name
+    };
+    let other = name(SENDER);
+    let request = bridget_transport::agent_tracking::AgentTrackingRequest::Rename {
+        agent_id: TARGET.into(),
+        expected_name: name(TARGET),
+        display_name: "Atelier de dessin".into(),
+    };
+    let refused = agent_tracking::human("sender", &request, &state);
+    assert!(
+        matches!(refused,DaemonToWrapper::AgentTrackingResult{result} if result["code"]=="human_principal_required")
+    );
+    {
+        let mut st = state.lock().unwrap();
+        st.connection_roles
+            .insert("desk".into(), ConnectionRole::Client);
+        st.peer_uids
+            .insert("desk".into(), bridget_transport::fsutil::effective_uid());
+    }
+    let hello = WrapperToDaemon::ClientHello {
+        contract_version: CLIENT_CONTRACT_VERSION,
+        issuer_scope: crate::communication::issuer_scope("bridget-control-cli"),
+        capabilities: vec![ClientCapability::AgentTrackingV1],
+    };
+    assert!(matches!(
+        handle_wrapper_message("desk", hello, &state),
+        Some(DaemonToWrapper::ClientWelcome { .. })
+    ));
+    let reply =
+        handle_wrapper_message("desk", WrapperToDaemon::AgentTracking { request }, &state).unwrap();
+    assert!(
+        matches!(&reply,DaemonToWrapper::AgentTrackingResult{result} if result["status"]=="ok"),
+        "{reply:?}"
+    );
+    assert_eq!(name(TARGET), "Atelier de dessin");
+    assert_eq!(name(SENDER), other);
+}

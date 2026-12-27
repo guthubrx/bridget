@@ -165,7 +165,8 @@ export class ArchiveSync {
       this.checked=now
       return
     }
-    const source=await reader.index()
+    const removed=new Set(this.s.all("SELECT remote FROM removed_sources WHERE source='t3'").map(r=>r.remote))
+    const source=(await reader.index()).filter(r=>!removed.has(r.thread_id))
     const groupRoots=groupProjectRoots(source)
     const index=new Map(source.map(r=>[r.thread_id,JSON.stringify([
       r.updated_at,r.project_id,r.groupName,r.pin,r.title,importedProject(r,groupRoots)
@@ -252,6 +253,12 @@ export class ArchiveSync {
   async copy(entry){
     const reader=this.reader
     const {row,head}=entry
+    if(this.s.one("SELECT 1 FROM removed_sources WHERE source='t3' AND remote=?",row.thread_id)){
+      this.priority.delete(entry)
+      this.backlog.delete(entry)
+      this.entries.delete(row.thread_id)
+      return
+    }
     const {p,f}=await this.target(entry)
     if(this.stopped||this.mode!=='on')return
     const urgent=this.priority.delete(entry)

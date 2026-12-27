@@ -17,6 +17,11 @@ pub struct AgentTrackingView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentTrackingRequest {
+    Rename {
+        agent_id: String,
+        expected_name: String,
+        display_name: String,
+    },
     Set {
         request_id: String,
         agent_id: String,

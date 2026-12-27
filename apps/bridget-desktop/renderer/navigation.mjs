@@ -1,3 +1,4 @@
+import {inlineNames} from './inline-name.mjs'
 import {vaultButtons} from './vault-ui.mjs'
 import { agentBody,rowData,previewAgents } from './agent-peek.mjs'
 import { ancestry, projectOf } from './identity.mjs'
@@ -6,7 +7,7 @@ import { follows } from './follow-voice.mjs'
 import { peerTree,changeStation,beginView,viewEpoch } from './client.mjs'
 import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
-  popup,dismiss, dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
+  popup,dismiss, askDialog,dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote } from './client.mjs'
 import { moving,canTransfer,transferText } from './transfer.mjs'
@@ -175,7 +176,9 @@ function person(a,short=false,opts={}){
     (snoozed?'<span class="snoozeFlag" role="img" aria-label="En veille jusqu’à '+esc(formatSnoozeUntil(a.snoozedUntil))+'" data-tip="En veille jusqu’à '+esc(formatSnoozeUntil(a.snoozedUntil))+'. Aucune notification sauf question bloquante ou échec.">'+icon('Clock3',12)+'</span>':'')+
     (a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
     (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
-  const dndAttrs=!short&&!s.offline&&useBadge?' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
+  const section=inQuick?'quick':inside?'branches':inUngrouped?'unclassified':opts.projectList?'project':''
+  const scope=section==='quick'?'quick':JSON.stringify([section,a.project,inside?a.parent:opts.projectList?a.groupId:null])
+  const dndAttrs=!short&&!s.offline&&!onlyPinned&&!moving(a)?(section?' data-order-section="'+section+'" data-order-scope="'+esc(scope)+'"':'')+' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
   const rowCls='aRow actorRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
   const kind=unfiled?'terminalCard':'agent'
   const tools=unfiled?'<span class="agentTools">'+button('classTerminal','Pin','','Épingler dans un dossier','pinToggle','pinAgent:'+a.id)+contextButton(kind,a.id,a.name)+'</span>':agentTools(a,parentLabel)
@@ -209,8 +212,9 @@ const nested=a=>!a.quick_access&&!onlyPinned&&!!a.parent&&agent(a.parent)?.proje
 // Une conversation ouverte ici quitte la colonne une fois archivée. Elle reste
 // dans Conversations, avec le filtre Archives, et revient si on la rouvre.
 const isSnoozed=a=>Boolean(a?.latest&&Number(a?.snoozedUntil)>Date.now())
-const shelved=a=>!a.latest&&(Boolean(a.relation)||Boolean(a.hasArchived))
-const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b)&&!isSnoozed(b))
+const byPosition=(a,b)=>(a.sidebar_order??Infinity)-(b.sidebar_order??Infinity)
+const shelved=a=>!a.latest&&(a.hide_empty||Boolean(a.relation)||Boolean(a.hasArchived))
+const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b)&&!isSnoozed(b)).sort(byPosition)
 const topAgents=()=>s.agents.filter(a=>!a.quick_access&&!nested(a)&&matchesPin(a))
 function matchesPin(a){return !shelved(a)&&!isSnoozed(a)&&(!onlyPinned||a.favorite)}
 function formatSnoozeUntil(ts){
@@ -272,7 +276,7 @@ function branch(p,g=null){
   const children=s.groups.filter(v=>v.project===p.id&&v.parent===(g?.id||null))
   const profiles=agents(p).filter(a=>!a.quick_access&&!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
   if(onlyPinned&&!profiles.length&&!children.some(v=>branch(p,v)))return ''
-  const childrenHtml=open?profiles.map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels()})+'</div>').join('')+
+  const childrenHtml=open?profiles.sort(byPosition).map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels(),projectList:true})+'</div>').join('')+
     children.map(v=>{const h=branch(p,v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
   const tip=(open?'Replier ':'Déplier ')+name+'. Clic droit pour classer les agents ou créer un sous-groupe.'
   return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+'>'+
@@ -379,6 +383,7 @@ function refreshCards(){
   preview?.refresh()
 }
 export function navigation(){
+  if(nav()?.querySelector('.inlineName:not([readonly])'))return
   if(s.panel?.type==='profile'){
     const a=agent(s.panel.id),title=$('.profile .profileProject')
     if(a&&title){
@@ -451,7 +456,7 @@ export function navigation(){
         const ungrBody=isUngrOpen?[...byRepo.entries()].map(([pid,rows])=>{
           const p=project(pid)
           return '<div class="treeNode"><div class="ungrRepo"><strong>'+esc(p?.name||'Projet')+'</strong><span class="folderCount">'+rows.length+'</span></div>'+
-            rows.map(a=>person(a,false,{useBadge:true,inUngrouped:true})).join('')+'</div>'
+            rows.sort(byPosition).map(a=>person(a,false,{useBadge:true,inUngrouped:true})).join('')+'</div>'
         }).join(''):''
         bodyParts.push(['unclassified','<div class="ungrSection"><div class="gRow"'+(!s.offline?' data-unclassify-drop="1"':'')+'><button class="fold" aria-expanded="'+isUngrOpen+'" data-act="foldUngrouped">'+
           '<i class="arrow"></i><span class="nm">Non classés</span></button><span class="folderCount">'+unclassified.length+'</span></div>'+
@@ -505,9 +510,13 @@ export function navigation(){
     }
     if(!navDirectDraw)refreshCards()
     if(nav().scrollTop!==scroll)nav().scrollTop=scroll
-    if(changed&&!scoped&&!s.offline&&mode==='labels'&&hasLabels()){
+    if(changed&&!scoped&&!s.offline&&!onlyPinned){
       attachSidebarDnd(nav(),{
         state:s,selectedIds,selectedFrom,visibleOrder:visibleAgentOrder,
+        onSort:async(section,ids)=>{
+          try{await api.reorderTree({section,ids});await go('refresh')}
+          catch(error){fail(error)}
+        },
         onSpringOpen:async lid=>{
           const l=label(lid)
           if(remote()){expanded['lbl:'+lid]=true;showFolds();return}
@@ -703,8 +712,10 @@ async function context(value,el,event){
     item('newGroup','FolderPlus','Créer un sous-groupe','Ajouter un groupe dans ce groupe.',g.project+':'+id)+
     item('editGroup','Pencil','Renommer ou déplacer','Changer le nom ou le groupe parent.',id)+
     item('ungroup','FolderMinus','Dissoudre le groupe','Conserver les agents et les sous-groupes au niveau supérieur.',id)
+  let owner=a
   if(type==='thread'){
     const f=id===s.f?.id?s.f:await api.thread({id})
+    owner=agent(f.agent)
     if(moving(agent(f.agent)))html=head(f.title)+item('history','History','Ses conversations','Consulter les autres fils de cet agent.',f.agent)
     else html=head(f.title)+item('resultLibrary','Library','Résultats','Retrouver les résultats du fil et les épingles de cet appareil.',id)+item('rename','Pencil','Renommer','Choisir le titre. Le renommage automatique ne le remplacera plus.',id)+
       item('pinThread','Star',f.favorite?'Retirer des favoris':'Ajouter aux favoris','Classer ce fil dans les conversations favorites.',id)+
@@ -719,6 +730,9 @@ async function context(value,el,event){
   if(silenioDetected()&&['agent','group','project','bp','label','thread'].includes(type)&&!s.offline){
     html=(html||'')+item('silenioScope','ShieldCheck','Protection Silenio…','Régler ou hériter la protection Silenio pour cet élément.',type+':'+id)
   }
+  const current=type==='thread'?id:type==='agent'&&a?(s.f?.agent===a.id?s.f.id:a.latest):null
+  if(current&&!s.offline&&!moving(owner))
+    html+='<hr>'+item('deleteConversation','Trash2','Supprimer le fil','Retirer cette conversation du Bureau uniquement.',current)
   if(html)popup(el,html,'',pos)
 }
 function openLabelDialog(parentId='',assignIds=[],existing=null){
@@ -1164,6 +1178,22 @@ function foldHere(row,prefix=''){
 export function startNavigation(){
   readFolds()
   preview=previewAgents(nav(),id=>peers.get(id))
+  inlineNames(nav(),{
+    find:id=>{
+      const a=agent(id)
+      if(!a||s.offline||moving(a))return null
+      return {...a,thread:s.f?.agent===id?s.f.id:a.latest,station:stationNow?.id}
+    },
+    fail,open:(id,button)=>doAction('agent',id,button),
+    save:async(a,title)=>{
+      if(stationNow?.id!==a.station)throw Error('Le poste a changé. Renommage annulé.')
+      if(a.thread){
+        const saved=await api.editThread({id:a.thread,generation:a.generation,patch:{renameCard:a.id,previous:a.name,title}})
+        if(s.f?.id===saved.id)s.f.title=saved.title
+      }else await api.agent({project:a.project,data:{id:a.id,name:title},renameCard:true,previous:a.name})
+      await go('refresh')
+    }
+  })
   register({mobileWork,closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
     filterStation(id){selectedStation=id;cancelSearch();navigation()},
@@ -1375,6 +1405,17 @@ export function startNavigation(){
     },
     async archive(id){await edit(id,{archived:!(await api.thread({id})).archived})},
     async pinThread(id){await edit(id,{favorite:!(await api.thread({id})).favorite})},
+    async deleteConversation(id){
+      const post=stationNow?.id
+      if(id===s.f?.id)await go('save')
+      const {agent,title,project,version,updated}=await api.thread({id})
+      if(!await askDialog('Supprimer ce fil ?', '« '+title+' » sera supprimé de Bridget avec ses messages, son brouillon et ses copies de pièces non partagées. L’agent, les autres fils et les fichiers du projet restent intacts. Cette suppression est définitive.', 'Supprimer le fil'))return
+      if(post!==stationNow?.id)throw Error('Le poste a changé. Suppression annulée.')
+      const result=await api.removeThread({id,agent,title,version,updated})
+      if(id===s.f?.id)await go('home',project)
+      await go('refresh')
+      toast(result.kept?'Fil supprimé. Certaines copies locales n’ont pas pu être retirées.':'Fil supprimé.')
+    },
     async rename(id){const f=await api.thread({id});formDialog('Renommer le fil',input('title','Titre',f.title,'required maxlength="180"'),'Renommer',v=>edit(id,v))},
     terminalCard:id=>fileTerminal(id),
     classTerminal(value){const [action,id]=value.split(':');fileTerminal(id,action)},

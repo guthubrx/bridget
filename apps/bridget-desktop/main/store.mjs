@@ -162,6 +162,12 @@ export class Store {
       this.db.exec('ALTER TABLE agents ADD COLUMN quick_access INTEGER NOT NULL DEFAULT 0')
     if(!hasCol('agents','quick_access_order'))
       this.db.exec('ALTER TABLE agents ADD COLUMN quick_access_order INTEGER NOT NULL DEFAULT 0')
+    if(!hasCol('agents','sidebar_order'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN sidebar_order INTEGER')
+    if(!hasCol('agents','hide_empty'))
+      this.db.exec('ALTER TABLE agents ADD COLUMN hide_empty INTEGER NOT NULL DEFAULT 0')
+    this.db.exec('CREATE TABLE IF NOT EXISTS removed_sources(source TEXT,remote TEXT,PRIMARY KEY(source,remote)) WITHOUT ROWID')
+    this.db.exec('CREATE TABLE IF NOT EXISTS deleted_receipts(project TEXT,id TEXT,PRIMARY KEY(project,id)) WITHOUT ROWID')
     if(!hasCol('agents','root_order'))
       this.db.exec('ALTER TABLE agents ADD COLUMN root_order INTEGER DEFAULT NULL')
     if(!hasCol('agents','t3_pin'))
@@ -573,7 +579,26 @@ export class Store {
       return true
     })
   }
-  reorderTree({parent=null,moving=null,order=null,items=[],removeFromLabel=null,unclassify=false,copy=false}){
+  reorderTree({section,ids,parent=null,moving=null,order=null,items=[],removeFromLabel=null,unclassify=false,copy=false}){
+    if(section!==undefined){
+      requireThat(['quick','project','unclassified','branches'].includes(section)&&Array.isArray(ids)
+        &&ids.length>=2&&ids.length<=500&&new Set(ids).size===ids.length,'Classement invalide.')
+      return this.transaction(()=>{
+        const first=this.must('agents',ids[0])
+        const column=section==='quick'?'quick_access_order':'sidebar_order'
+        for(const [index,id] of ids.entries()){
+          const a=this.must('agents',id)
+          writable(this,id)
+          requireThat(section==='quick'?a.quick_access:!a.quick_access&&a.project===first.project
+            &&(section!=='project'||a.groupId===first.groupId)
+            &&(section!=='branches'||a.parent&&a.parent===first.parent)
+            &&(section!=='unclassified'||a.root_order==null&&!this.one('SELECT 1 FROM agent_labels WHERE agent=?',id)),
+          'La liste a changé. Actualisez le classement.')
+          this.run('UPDATE agents SET '+column+'=? WHERE id=?',10*(index+1),id)
+        }
+        return {updated:ids.length}
+      })
+    }
     // B2 & M3 : séparer strictement les éléments déplacés (`moving`) des voisins simplement réordonnés (`order`).
     const list=Array.isArray(order)&&order.length?order:(Array.isArray(items)&&items.length?items:(Array.isArray(moving)?moving:[]))
     requireThat(Array.isArray(list)&&list.length>=1&&list.length<=500,'Ordre d’arborescence invalide.')
@@ -1140,6 +1165,7 @@ export class Store {
   receive(project,m){
     return this.transaction(()=>{
       requireThat(m.id && typeof m.text==='string','Retour sans référence.')
+      if(this.one('SELECT 1 FROM deleted_receipts WHERE project=? AND id=?',project,m.id))return null
       const result=this.run('INSERT OR IGNORE INTO incoming(project,id,payload,time) VALUES(?,?,?,?)',project,m.id,json(m),Date.now())
       if(!result.changes) return this.one('SELECT thread FROM incoming WHERE project=? AND id=?',project,m.id).thread
       return this.route(project,m)

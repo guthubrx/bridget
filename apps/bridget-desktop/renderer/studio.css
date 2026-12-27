@@ -437,3 +437,7 @@ body:not(.browser) #diffusion header{padding-left:88px}
 
 .pageImages{display:flex;align-items:center;gap:6px;margin-top:8px;max-height:140px}
 .pageImages img{min-width:0;max-width:100%;flex:1;max-height:140px;object-fit:contain;border-radius:6px}
+.actorRow:has(>.inlineName){position:relative}
+.actorRow:has(>.inlineName) :is(.agentLines,.agentTools){visibility:hidden}
+#desktop .actorRow>.inlineName{position:absolute;inset-inline:30px 5px;top:50%;transform:translateY(-50%);width:calc(100% - 35px);min-width:0;height:30px;padding:3px 6px;font:inherit;z-index:2;background:var(--surface);color:var(--text);border:1px solid var(--accent);border-radius:6px;outline-offset:0;outline-width:1px}
+#desktop #popup [data-act="deleteConversation"]{color:var(--err)}

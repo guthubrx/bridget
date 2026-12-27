@@ -632,6 +632,16 @@ impl AgentProfileStore {
         name: &str,
         holder_is_live: impl Fn(&str) -> bool,
     ) -> Result<AgentDisplayName, AgentProfileError> {
+        self.rename_if_current(agent_id, name, None, holder_is_live)
+    }
+
+    pub(crate) fn rename_if_current(
+        &mut self,
+        agent_id: &str,
+        name: &str,
+        expected: Option<&str>,
+        holder_is_live: impl Fn(&str) -> bool,
+    ) -> Result<AgentDisplayName, AgentProfileError> {
         if name.chars().any(char::is_control) {
             return Err(AgentProfileError::Invalid(
                 "caractère de contrôle dans le nom",
@@ -652,6 +662,9 @@ impl AgentProfileStore {
             .optional()
             .map_err(AgentProfileError::Sqlite)?
             .ok_or(AgentProfileError::NotFound)?;
+        if expected.is_some_and(|old| old != current_name && current_name != display_name) {
+            return Err(AgentProfileError::RevisionConflict);
+        }
         if current_name != display_name {
             // Le détenteur éteint cède son nom dans la MÊME transaction : soit
             // les deux profils changent, soit aucun.
@@ -1575,6 +1588,39 @@ mod tests {
             "le vivant garde son nom"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spec358_rename_preserves_other_and_rejects_stale_name() {
+        let (mut store, path) = store();
+        let id = Uuid::new_v4().to_string();
+        let other = Uuid::new_v4().to_string();
+        store.ensure_agent_ids([&id, &other]).unwrap();
+        store.rename_display_name(&id, "Avant", |_| true).unwrap();
+        store
+            .rename_display_name(&other, "Déjà pris", |_| true)
+            .unwrap();
+        let saved = store
+            .rename_if_current(&id, "Après", Some("Avant"), |_| true)
+            .unwrap();
+        assert_eq!(saved.display_name, "Après");
+        let same = store
+            .rename_if_current(&id, "Après", Some("Avant"), |_| true)
+            .unwrap();
+        assert_eq!(same.revision, saved.revision);
+        assert!(matches!(
+            store.rename_if_current(&id, "Écart", Some("Avant"), |_| true),
+            Err(AgentProfileError::RevisionConflict)
+        ));
+        assert!(matches!(
+            store.rename_if_current(&id, "Déjà pris", Some("Après"), |_| true),
+            Err(AgentProfileError::DisplayNameConflict)
+        ));
+        assert_eq!(
+            store.agent_id_for_display_name("Déjà pris").unwrap(),
+            Some(other)
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     /// Reprendre son propre nom ne déclenche aucun transfert.

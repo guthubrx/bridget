@@ -28,7 +28,7 @@ export function takeSentRequest(thread,request){
 }
 // Demandes parties de cette fenêtre dont la réponse n'est pas encore arrivée.
 export const sentRequests=thread=>[...requestsSentHere].filter(([,to])=>to===thread).map(([key])=>key)
-const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','previewProtected','sendProtected','attachIncoming','intervene','decision','fork','held','silenioForget','silenioRestoreMessage','silenioSaveScope'])
+const critical=new Set(['agent','newThread','draft','editThread','removeThread','back','changeTarget','link','transform','send','previewProtected','sendProtected','attachIncoming','intervene','decision','fork','held','silenioForget','silenioRestoreMessage','silenioSaveScope'])
 function remember(name,data){
   if(name==='tree')for(const a of data.agents)generations.set(a.id,a.generation||0)
   if(name==='thread'||name==='newThread'){

@@ -610,6 +610,19 @@ export class Bridge {
     const address=this.addressOf(agentRecord)
     return uuid(address)&&(this.trackingChanges.has(address)||!!this.store.pref('frozenByBureau:'+address,null))
   }
+  async renameContact(p,a,name){
+    this.assert(p)
+    requireThat(uuid(a.address),'Agent sans identité vérifiée.')
+    const rows=list(await this.read(p,['agents','--global','--all','--json'])).filter(r=>r.agent_id===a.address)
+    requireThat(rows.length===1&&rows[0].display_name,'Agent introuvable dans l’annuaire. Nom conservé.')
+    if(rows[0].display_name===name)return name
+    const saved=await run(this.cli||program('bridget'),['agents','rename',a.address,rows[0].display_name,name,'--json'],
+      {cwd:p.root,structured:true,env:this.env,timeout:15000})
+    requireThat(saved?.status==='ok'&&saved.agent_id===a.address&&saved.display_name===name,
+      'Bridget n’a pas confirmé le nom. Vérifiez l’annuaire.')
+    this.roster=null
+    return saved.display_name
+  }
   async setAgentDormant(p,agentRecord,dormant){
     if(!p||!agentRecord||!enabled(this.store,p,'bridget'))return {synced:false,reason:'local_only'}
     const address=this.addressOf(agentRecord)
