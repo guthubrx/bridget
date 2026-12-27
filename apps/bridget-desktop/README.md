@@ -272,7 +272,7 @@ Pour transmettre une erreur du projet, cliquez sur le détail sous la page ou gl
 
 ## Utiliser le coffre du Mac
 
-Le Mac demande une validation avec Touch ID ou un appareil associé à chaque ouverture, y compris depuis le Web ou pour une saisie temporaire. Il demande aussi cette validation avant de partager le coffre ou de mémoriser un navigateur. Un refus, un délai dépassé ou une méthode indisponible laisse la demande sans effet. Vous pouvez toujours verrouiller le coffre et retirer un accès. Refusez toute demande que vous n’avez pas initiée.
+À la première ouverture du coffre ou autorisation Web, utilisez Touch ID ou le mot de passe de votre session dans la fenêtre de macOS. Cette validation vaut pour le coffre et les autorisations Web sur ce Mac jusqu’au verrouillage, à la veille, au changement de session ou à l’arrêt du service. Le mot de passe de la base KeePassXC reste distinct. Un navigateur doit toujours être associé séparément et aucun accès n’est accordé à la place de l’utilisateur. Refusez toute demande que vous n’avez pas initiée.
 
 Dans le Bureau du Mac, ouvrez **Coffre** avec la clé en haut ou tapez `/secret` dans le message. Entrez le mot de passe, puis choisissez votre fichier KDBX. Recherchez un titre ou un groupe. Les entrées en double ou impossibles à distinguer ne sont pas proposées. Le lecteur local accepte les bases personnelles protégées par mot de passe seul, sans fichier-clé ni clé physique. Fermer la fenêtre qui a déverrouillé le coffre sur le Mac met fin à cet accès. Après douze heures d'inactivité, ouvrez à nouveau le coffre.
 
@@ -289,18 +289,20 @@ Le contrat d'installation et les cas à vérifier figurent dans [le parcours du 
 
 ### Contrôle du Bureau du Mac depuis le Web
 
-Dans l’application du Mac, ouvrez **Paramètres > Appareils**. Sur la ligne du navigateur déjà associé au portail authentifié, activez **Contrôle complet du Mac**. Vérifiez le nom du navigateur, son portail et sa dernière activité avant de valider sur le Mac avec Touch ID ou un appareil associé. Cette validation ne déverrouille pas le coffre. En cas de doute, retirez l’association et créez-en une nouvelle. Actualisez le navigateur. Vous pouvez alors gérer la clé Silenio, les appareils et les transferts du Mac dans le portail habituel.
+Dans l’application du Mac, ouvrez **Paramètres > Appareils**. Sur la ligne du navigateur déjà associé au portail authentifié, activez **Contrôle complet du Mac**. Vérifiez le nom du navigateur, son portail et sa dernière activité avant de valider sur le Mac avec Touch ID ou le mot de passe de votre session si macOS vous le demande. Cette validation ne déverrouille pas le coffre. En cas de doute, retirez l’association et créez-en une nouvelle. Actualisez le navigateur. Vous pouvez alors gérer la clé Silenio, les appareils et les transferts du Mac dans le portail habituel.
 
 Le droit est désactivé par défaut. Le retirer sur le Mac bloque la commande suivante, même dans un onglet ouvert. Une nouvelle association, même sous le même nom, ne récupère aucun droit. Le portail authentifié conserve une preuve privée par navigateur et par destination. Le Mac contrôle cette preuve à chaque opération. Le portail fait partie des services de confiance. La clé Silenio transite par le portail et la liaison privée vers le Mac, qui la vérifie et la conserve. Le coffre garde sa propre autorisation. Le terminal reste dans l’application.
 
 ### Réponses externes avec Silenio
 
-Dans un fil protégé, joignez un extrait en texte brut ou citez un passage. Cliquez sur Envoyer pour relire le texte après masquage, puis choisissez le modèle de votre abonnement Claude sur le poste du fil. Si une information sensible reste visible, revenez au brouillon. Une détection automatique peut manquer un nom, même quand d’autres éléments ont été remplacés.
+Dans un fil protégé, joignez un extrait en texte brut ou citez un passage. Par défaut, cliquez sur Envoyer pour relire le texte après masquage, puis choisissez le modèle de votre abonnement Claude sur le poste du fil. Si une information sensible reste visible, revenez au brouillon. Une détection automatique peut manquer un nom, même quand d’autres éléments ont été remplacés.
 
-Le poste du fil envoie uniquement le texte validé, sans transmettre la conversation à l’agent habituel. Chaque réponse part d’une session neuve, sans outils. Le modèle ne va pas chercher les documents sur disque. Un lien ne fournit pas son contenu. Les pièces non textuelles et les références locales sont refusées. En mode jetons, Silenio rétablit les valeurs sur le poste du fil. En mode biffure, le masquage est définitif. Un échec ne provoque aucun renvoi automatique.
+Dans **Paramètres > Silenio > Protection > Envoi du texte anonymisé**, vous pouvez choisir un modèle pour envoyer sans relecture. Ce choix est propre à ce navigateur ou à cette installation et au poste sélectionné. Pour rétablir la vérification, sélectionnez **Relire et choisir le modèle à chaque envoi**. Le masquage reste obligatoire. En cas d’échec, rien ne part.
+
+Le poste du fil envoie uniquement le texte traité, sans transmettre la conversation à l’agent habituel. Chaque réponse part d’une session neuve, sans outils. Le modèle ne va pas chercher les documents sur disque. Un lien ne fournit pas son contenu. Les pièces non textuelles et les références locales sont refusées. En mode jetons, Silenio rétablit les valeurs sur le poste du fil. En mode biffure, le masquage est définitif. Un échec ne provoque aucun renvoi automatique.
 
 ### Silenio sur un projet
 
 Activer Silenio sur un projet métier ou un répertoire impose son masquage aux échanges du Bureau dans ce projet, y compris les fils existants et les modèles locaux. Un dossier, un agent ou une conversation peut renforcer le profil et choisir la biffure définitive. Les dictionnaires et les exceptions restent ceux du projet. Les anciens réglages contradictoires restent enregistrés et sont ignorés pendant la protection.
 
-Le Bureau refuse la remise ordinaire à un agent avec outils, y compris les délégations et les messages en attente. La réponse isolée ne reçoit que le texte masqué et relu. Les pièces non lisibles en texte sont refusées. Cette règle ne retire pas les accès d’un programme déjà lancé hors du Bureau et ne rappelle pas un document antérieurement transmis.
+Le Bureau refuse la remise ordinaire à un agent avec outils, y compris les délégations et les messages en attente. La réponse isolée ne reçoit que le texte masqué. Les pièces non lisibles en texte sont refusées. Cette règle ne retire pas les accès d’un programme déjà lancé hors du Bureau et ne rappelle pas un document antérieurement transmis.

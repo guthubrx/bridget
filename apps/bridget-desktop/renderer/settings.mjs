@@ -641,7 +641,7 @@ function settings(id='',node){
       ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],devices),
       section('sync','Synchronisation','Bureau','database',6,['T3','historique','copie','suivi','import','fils','pause'],synchronization)]:[]),
     section('responses','Réponses et écoute','Bureau','sparkles',3,['voix','modèle','Ollama','réponse','résumé','jauge','essentiel','court','détaillé','titres','audio','vitesse','prononciation','dictionnaire','mot'],generation),
-    section('silenio','Silenio','Bureau','shield',4,['silenio','confidentialité','protection','masquage','dictionnaires','exceptions','clé','api'],renderSilenioSettings,silenioDetected),
+    section('silenio','Silenio','Bureau','shield',4,['silenio','confidentialité','protection','masquage','relecture','anonymisé','validation','dictionnaires','exceptions','clé','api'],renderSilenioSettings,silenioDetected),
     notices(),
     section('project','Projets','Travail','compass',10,['liaisons','agents','groupe','icône','logo','voix','Bridget','Kairn','Iris','connexion','autorisation'],(host,ctx)=>projectsPane(host,ctx,selectedProject,project)),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser','rétention','ménage','stockage','purge'],execution),

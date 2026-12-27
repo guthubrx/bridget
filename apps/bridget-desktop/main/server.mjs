@@ -73,6 +73,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     clearTimeout(timer)
     clearTimeout(retentionTimer)
     clearInterval(retentionInterval)
+    presence?.close?.()
     await vault?.close()
     await sync?.close()
     for(const close of Array.from(portalClosers))close(true)
