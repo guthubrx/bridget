@@ -16,7 +16,7 @@ export async function windowKey(bytes,id){
   try{
     const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',data))
     const mark=Array.from(hash.subarray(0,6),n=>n.toString(16).padStart(2,'0')).join('').match(/.{4}/g).join(' ').toUpperCase()
-    return {key,mark}
+    return {key,mark,binding:encode(hash)}
   }finally{data.fill(0)}
 }
 export async function seal(key,scope,value){
@@ -37,9 +37,9 @@ export async function exchange(request){
   const {id,publicKey}=await request({op:'begin'})
   const publicPart=await crypto.subtle.importKey('spki',unpack(publicKey),rsa,false,['encrypt'])
   const raw=crypto.getRandomValues(new Uint8Array(32))
-  let key,mark,boxed
+  let key,mark,boxed,binding
   try{
-    ;({key,mark}=await windowKey(raw,id))
+    ;({key,mark,binding}=await windowKey(raw,id))
     boxed=encode(await crypto.subtle.encrypt({name:rsa.name,label:tag(id)},publicPart,raw))
   }finally{raw.fill(0)}
   const first=await request({op:'receive',id,boxed})
@@ -54,7 +54,7 @@ export async function exchange(request){
     if(!body.ok)throw Error(body.hint||'Accès au coffre suspendu.')
     return body.value
   }
-  return {mark,local:welcome.local,ask(message,pick){
+  return {mark,binding,local:welcome.local,ask(message,pick){
     if(message.op==='lock'){version++;return send(message)}
     const current=version
     const pending=tail.then(()=>{
@@ -72,4 +72,21 @@ export async function receiveKey(privateKey,id,boxed){
     if(clear.length!==32)throw Error('Enveloppe incorrecte.')
     return await windowKey(clear,id)
   }finally{clear.fill(0)}
+}
+
+// Lier les deux preuves au condensat complet de la clé fraîche et de la
+// fenêtre, avec des usages distincts. Le code court reste réservé à l’écran.
+export async function importBrowserKey(value){
+  const bytes=unpack(value)
+  try{
+    if(bytes.length!==32)throw Error('Autorisation incorrecte.')
+    return await crypto.subtle.importKey('raw',bytes,{name:'HMAC',hash:'SHA-256'},false,['sign','verify'])
+  }finally{bytes.fill(0)}
+}
+const proofData=(role,binding)=>tag('KeePassXC/'+role+'/'+binding)
+export async function browserProof(key,role,binding){
+  return encode(await crypto.subtle.sign('HMAC',key,proofData(role,binding)))
+}
+export async function verifyBrowser(key,role,binding,proof){
+  return typeof proof==='string'&&proof.length===44&&crypto.subtle.verify('HMAC',key,unpack(proof),proofData(role,binding))
 }

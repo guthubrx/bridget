@@ -2,7 +2,8 @@
 // contenu confidentiel n'est placé dans la conversation ou son stockage.
 import { $,state as s,agent,icon,esc,button,go,register,toast,dialog,closeDialog,input,select,
   submit,note,waiting,stamp,errorHtml,row } from './ui.mjs'
-import { current,viewEpoch,stations,vaultRequest } from './client.mjs'
+import { browser,current,viewEpoch,stations,vaultRequest } from './client.mjs'
+import { enroll,authenticate } from './vault-browser.mjs'
 import { exchange } from './vault-packet.mjs'
 import { guardText,scanSecrets } from './secret-text.mjs'
 
@@ -17,8 +18,8 @@ export function vaultButtons(){
   if(!stations?.vault&&!stations?.vaultIssue)return ''
   return button('vault','KeyRound','',request?'Une autorisation attend votre décision dans le coffre.':tip,
     'vaultTool'+(request?' needsReply':access?' isOn':''),'','','Coffre')+
-    (access?button('vaultLock','LockKeyhole','',stations.vault.local?'Verrouiller le coffre sur tous les appareils.':'Fermer l’accès au coffre sur cet appareil.',
-      'vaultLock','','',stations.vault.local?'Verrouiller':'Fermer l’accès'):'')
+    (access?button('vaultLock','LockKeyhole','',stations.vault.local||link?.verified?'Verrouiller le coffre sur tous les appareils.':'Fermer l’accès au coffre sur cet appareil.',
+      'vaultLock','','',stations.vault.local||link?.verified?'Verrouiller':'Fermer l’accès'):'')
 }
 export function vaultNotice(){
   if(!stations?.vault?.local)return
@@ -55,7 +56,7 @@ export async function lockVault(){
     const ch=previous||await connect()
     await ch.ask({op:'lock'})
     if(link===ch)reset()
-    return ch.local?'Coffre verrouillé.':'Accès fermé sur cette fenêtre.'
+    return ch.local||ch.verified?'Coffre verrouillé.':'Accès fermé sur cette fenêtre.'
   }catch{
     reset()
     throw Error('Verrouillage non confirmé. Vérifiez le coffre sur '+label()+'.')
@@ -125,6 +126,7 @@ class VaultPanel {
   dispose(cancel=true){
     if(this.disposed)return
     this.disposed=true
+    this.pendingKey=null
     clearInterval(this.interval)
     this.pasted=null
     this.entry=null
@@ -182,6 +184,10 @@ class VaultPanel {
       this.ch=await connect()
       this.same()
       this.status=await this.ch.ask({op:'status'})
+      if(browser){
+        if(this.status.local)throw Error('Vérifiez la liaison au Mac.')
+        if(!this.ch.verified)this.status=await authenticate(this.ch,this.status)
+      }
     }catch(error){
       if(this.valid())reset()
       throw error
@@ -194,18 +200,35 @@ class VaultPanel {
   async poll(){
     if(!this.valid()||this.busy||this.polling||!this.ch||document.hidden||this.finished)return
     const old=this.status
-    if(!old||!(old.join||old.open||request))return
+    if(!old||!(old.join||old.open||old.webOpen||request))return
     this.polling=true
     try{
       const data=await this.ch.ask({op:'status'})
       if(!this.valid()||this.status!==old||this.busy)return
+      if(this.pairing&&old.join&&!data.join){
+        if(data.grant===old.invite)return this.compare()
+        this.pairing=false
+        this.pendingKey=null
+      }
       this.status=data
-      if(old.open!==data.open||old.reader!==data.reader||old.join!==data.join||old.hold?.id!==data.hold?.id||
+      if(old.webOpen!==data.webOpen||old.open!==data.open||old.reader!==data.reader||old.join!==data.join||old.hold?.id!==data.hold?.id||
          old.hold?.approved!==data.hold?.approved||this.waitDecision&&!data.requests?.length||
          data.requests?.length&&this.body.querySelector('[name=find]')?.value==='')this.show()
       else this.banner()
     }catch{
       if(!this.valid()||this.busy||this.status!==old)return
+      if(this.pairing){
+        // Le Mac a pu verrouiller sa fenêtre juste après l’accord.
+        try{
+          reset()
+          const next=await connect()
+          const info=await next.ask({op:'status'})
+          if(this.valid()&&info.grant===old.invite)return this.compare()
+        }catch{/* La fermeture seule ne confirme aucune autorisation. */}
+      }
+      if(!this.valid()||this.status!==old)return
+      this.pendingKey=null
+      this.pairing=false
       this.pasted=null
       this.status=null
       this.ch=null
@@ -214,21 +237,40 @@ class VaultPanel {
       this.error(Error('Accès interrompu. Vérifiez la session du coffre sur '+label()+'.'))
     }finally{this.polling=false}
   }
+  paired(){
+    this.status=null
+    reset()
+    this.paint(note('Navigateur autorisé. Verrouillez le coffre dans l’autre fenêtre avant de l’ouvrir ici.')+
+      line(command('reconnect','Continuer','KeyRound','primary')))
+  }
+  compare(){
+    this.pairing=false
+    this.status=null
+    reset()
+    this.paint(note('Sur le Mac, vérifiez que vous avez autorisé ce même code pour ce navigateur.')+
+      '<code class="vaultPair">'+esc(this.ch.mark)+'</code>'+
+      line(command('close','Annuler'),command('match','Les codes correspondent','Check','primary')))
+  }
   banner(){
     const st=this.status
     setStatus(st)
     const head=$('.vaultBanner',this.d)
     const info=line(icon(st.open?'LockKeyholeOpen':'LockKeyhole',17),
       '<strong>'+esc(label())+'</strong><span class="vaultKind">'+(st.open?(st.reader?'KeePassXC':'Usage temporaire'):'Verrouillé')+'</span>',
-      st.open?command('lock',st.local?'Verrouiller':'Fermer l’accès','LockKeyhole','small outlined'):'')
+      st.open?command('lock',st.local||st.webOwner?'Verrouiller':'Fermer l’accès','LockKeyhole','small outlined'):'')
     if(this.lastInfo!==info){head.innerHTML=info;this.lastInfo=info}
     const pending=$('.vaultAlerts',this.d)
-    const items=(st.requests||[]).map(r=>'<section class="vaultReview"><h3>'+esc(r.source)+'</h3>'+
-      (r.mode?describe(r,st.targets):note('Vérifiez que ce code est affiché sur l’autre appareil.'))+
+    const browsers=(st.browsers||[]).map(b=>line('<span>'+esc(b.source)+' · '+esc(stamp(b.at))+'</span>',
+      '<code>'+esc(b.mark)+'</code>',command('revoke','Révoquer','','small outlined',b.id))).join('')
+    const items=(browsers?'<section class="vaultReview"><h3>Navigateurs autorisés pour KeePassXC</h3>'+browsers+'</section>':'')+
+      (st.requests||[]).map(r=>'<section class="vaultReview"><h3>'+esc(r.source)+'</h3>'+
+      (r.mode?describe(r,st.targets):r.enroll?note('Comparez le code. Ce navigateur pourra ouvrir cette base avec son mot de passe et confirmer les utilisations sans revenir sur le Mac.'):note('Vérifiez que ce code est affiché sur l’autre appareil.'))+
       line('<code>'+esc(r.mark)+'</code>','<small>Expire à '+esc(hour(r.expires))+'</small>')+
-      (st.open?line(command('refuse','Refuser','','outlined small',r.id),command('approve',r.mode?'Autoriser une fois':'Autoriser la fenêtre','','primary small',r.id)):'')+'</section>').join('')+
+      (st.open?line(command('refuse','Refuser','','outlined small',r.id),r.enroll?
+        (st.reader?command('remember','Autoriser ce navigateur','','primary small',r.id):note('Ouvrez une base sur le Mac pour autoriser ce navigateur.')):
+        command('approve',r.mode?'Autoriser une fois':'Autoriser la fenêtre','','primary small',r.id)):'')+'</section>').join('')+
       (st.unknown||[]).map(r=>'<section class="vaultReview">'+note('Action du '+stamp(r.started)+' sans confirmation. Vérifiez son résultat à destination.')+
-        (st.local?command('ack','J’ai vérifié','','outlined small',r.id):note('Confirmez cette vérification sur '+label()+'.'))+'</section>').join('')
+        (st.local||st.webOwner?command('ack','J’ai vérifié','','outlined small',r.id):note('Confirmez cette vérification sur '+label()+'.'))+'</section>').join('')
     if(this.lastAlerts!==items){pending.innerHTML=items;this.lastAlerts=items}
   }
   async read(){
@@ -259,11 +301,24 @@ class VaultPanel {
   closed(){
     const st=this.status
     const pasted=this.pasted?'<div class="vaultSuccess">'+icon('ShieldCheck')+'Clé isolée du message</div>':''
+    if(st.webOpen)return this.paint(note('Le coffre est ouvert depuis un navigateur. Vous pouvez verrouiller la base à distance.')+
+      line(command('lock','Verrouiller','LockKeyhole')))
+    if(browser&&this.ch.verified&&!st.join){
+      if(st.occupied)return this.paired()
+      return this.paint(pasted+'<form class="stack" data-form="webUnlock" autocomplete="off">'+
+        secretField('Mot de passe de la base KeePassXC')+
+        note('Vous confirmerez chaque utilisation ici. Le coffre se verrouille après 30 minutes sans activité.')+
+        line(submit('Déverrouiller'))+'</form>')
+    }
     if(!st.local)return this.paint(pasted+(st.join?
-      note('Dans le Bureau sur '+label()+', ouvrez le coffre et comparez ce code avant d’autoriser cette fenêtre.')+
+      note(this.pairing?'Sur le Mac, ouvrez la base et comparez ce code avant d’autoriser le navigateur.':'Sur le Mac, ouvrez le coffre et comparez ce code avant d’autoriser cette fenêtre.')+
         '<code class="vaultPair">'+esc(this.ch.mark)+'</code>'+note('Cette demande expire à '+hour(st.join)+'.')+line(command('close','Annuler')):
-      note(st.refused?'Accès refusé ou expiré.':'Ouvrez le coffre sur '+label()+'. Vous confirmerez chaque utilisation sur ce poste et sur '+label()+'.')+
-        line(command('join','Demander l’accès','KeyRound','primary'))))
+      note(st.refused?'Accès refusé ou expiré.':st.missing?'Clé locale absente. Révoquez ce navigateur sur le Mac avant de l’associer à nouveau.':
+        'Pour un accès ponctuel, ouvrez le coffre sur le Mac et comparez les codes.')+
+        line(command('join','Demander l’accès','KeyRound','primary'))+
+        (browser&&st.browser&&!st.grant?'<div class="vaultDivider"><h3>Sur un navigateur personnel</h3>'+
+          note('Après votre accord sur le Mac, vous pourrez ouvrir cette base et confirmer chaque utilisation ici.')+
+          line(command('enroll','Associer ce navigateur','KeyRound'))+'</div>':'')))
     this.paint(pasted+'<form class="stack" data-form="unlock" autocomplete="off">'+
       secretField('Mot de passe de la base KeePassXC')+note('Choisissez votre fichier .kdbx sur ce Mac. Le coffre se verrouille à la fermeture de la fenêtre du Bureau.')+
       line(submit('Choisir le fichier et ouvrir'))+'</form>'+
@@ -356,7 +411,7 @@ class VaultPanel {
     this.same()
     const field=f.elements
     const action=f.dataset.form
-    if(action==='unlock'||action==='manual'){
+    if(action==='unlock'||action==='webUnlock'||action==='manual'){
       const value=field.value.value
       field.value.value=''
       checkValue(value)
@@ -364,7 +419,12 @@ class VaultPanel {
         this.pasted=value
         return this.choices()
       }
-      this.status=await this.ch.ask({op:'unlock',password:value},true)
+      if(browser&&(action!=='webUnlock'||!this.ch.verified))throw Error('Vérifiez votre navigateur sur le Mac.')
+      try{this.status=await this.ch.ask({op:'unlock',password:value},!browser)}
+      catch(e){
+        if(browser){this.status=null;this.ch=null;reset();this.clean()}
+        throw e
+      }
       if(!this.valid())return this.ch.ask({op:'lock'})
       return this.show()
     }
@@ -389,6 +449,25 @@ class VaultPanel {
     if(key==='retry')return this.start()
     this.same()
     switch(key){
+      case 'match':
+        await this.pendingKey()
+        this.pendingKey=null
+        if(!this.valid())return
+        this.ch=null
+        return this.start()
+      case 'reconnect':
+        this.ch=null
+        return this.start()
+      case 'enroll':
+        this.preparing=true
+        try{
+          const {result,save}=await enroll(this.ch)
+          this.status=result
+          this.pendingKey=save
+          this.pairing=true
+          if(!this.valid())return this.ch.ask({op:'cancel'})
+          return this.show()
+        }finally{this.preparing=false}
       case 'temporary':
       case 'join':
         this.preparing=true
@@ -397,6 +476,10 @@ class VaultPanel {
           if(!this.valid()&&key==='temporary')return this.ch.ask({op:'lock'})
           return this.show()
         }finally{this.preparing=false}
+      case 'remember':
+        await this.ch.ask({op:'remember',id,yes:true})
+        return this.read()
+      case 'revoke':
       case 'remove':
       case 'ack':
       case 'approve':
@@ -464,8 +547,8 @@ export function startVault(){
   })
   window.addEventListener('pagehide',()=>{
     panel?.dispose()
-    const old=link
+    const old=link,oldAccess=access
     reset()
-    if(old)old.ask({op:'lock'}).catch(()=>{})
+    if(old&&(!old.local||oldAccess))old.ask({op:'lock'}).catch(()=>{})
   })
 }
