@@ -141,6 +141,10 @@ try{
   assert.equal(directed[0].to,address)
   assert.equal(directed[0].id,id)
   assert.equal(directed[0].intent,'steer')
+  const instruction=page.locator('.mine').filter({hasText:'Vérifie aussi le plan'})
+  await instruction.waitFor()
+  assert.equal(await instruction.count(),1)
+  assert.equal(await instruction.locator('.mineActions small').count(),0)
   step='demande d’arrêt et brouillon, depuis un navigateur sur un autre poste'
   const writer=store.agent(p.id,{kind:'local',name:'Rédaction'})
   const work=store.newThread(writer.id),key=randomUUID()
