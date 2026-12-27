@@ -862,10 +862,13 @@ fn is_readonly_hot_reload_relink_tool(
             Some("list" | "show" | "read" | "history")
         );
     }
+    if name == "bridget_wake" {
+        return arguments.get("action").and_then(Value::as_str) == Some("list");
+    }
     if name == "bridget_specialists" {
         return matches!(
             arguments.get("action").and_then(Value::as_str),
-            Some("list" | "get")
+            Some("list" | "get" | "search")
         );
     }
     matches!(
@@ -907,6 +910,38 @@ fn is_transient_hot_reload_relink_error(name: &str, err: &ToolError) -> bool {
     }
 }
 
+// Une lecture de fil ou de rappels peut recevoir un refus métier après
+// l'inscription. Seuls ces refus précis précèdent la lecture. Ne jamais
+// interpréter un texte libre, ni relancer une écriture ou un acquittement.
+fn execute_with_read_relink(
+    name: &str,
+    arguments: &serde_json::Map<String, Value>,
+    mut execute: impl FnMut() -> Result<Value, ToolError>,
+) -> Result<Value, ToolError> {
+    let mut outcome = execute();
+    if !is_readonly_hot_reload_relink_tool(name, arguments) {
+        return outcome;
+    }
+    for delay in READONLY_HOT_RELOAD_BACKOFFS {
+        let retry = match &outcome {
+            Err(error) => is_transient_hot_reload_relink_error(name, error),
+            Ok(payload) => {
+                payload.get("code").and_then(Value::as_str) == Some("identity_unavailable")
+                    && matches!(
+                        (name, payload.get("status").and_then(Value::as_str)),
+                        ("bridget_thread", Some("error")) | ("bridget_wake", Some("refused"))
+                    )
+            }
+        };
+        if !retry {
+            break;
+        }
+        sleep_interruptible_mcp(*delay)?;
+        outcome = execute();
+    }
+    outcome
+}
+
 fn execute_tool(
     identity: &crate::mcp_identity::ResolvedIdentity,
     name: &str,
@@ -919,23 +954,9 @@ fn execute_tool(
         return execute_tool_schema(arguments);
     }
     let socket = crate::daemon::DaemonConfig::default().socket_path;
-    let mut outcome = execute_tool_at_with_identity(identity, name, arguments, &socket);
-    if is_readonly_hot_reload_relink_tool(name, arguments) {
-        // Pendant une bascule a chaud du daemon ou d'un worker (~2 a 9 s), absorber
-        // silencieusement primary_absent / origin_binding_unavailable sur les seules
-        // lectures idempotentes, sans jamais rejouer une mutation.
-        for delay in READONLY_HOT_RELOAD_BACKOFFS {
-            let should_retry = outcome
-                .as_ref()
-                .err()
-                .is_some_and(|err| is_transient_hot_reload_relink_error(name, err));
-            if !should_retry {
-                break;
-            }
-            sleep_interruptible_mcp(*delay)?;
-            outcome = execute_tool_at_with_identity(identity, name, arguments, &socket);
-        }
-    }
+    let mut outcome = execute_with_read_relink(name, arguments, || {
+        execute_tool_at_with_identity(identity, name, arguments, &socket)
+    });
     if let Ok(payload) = outcome.as_mut()
         && carries_information_notices(name)
     {
@@ -2065,6 +2086,14 @@ fn execute_send_with_context(
                 if let Some(warning) = crate::build_info::stale_daemon_warning(&build_id) {
                     eprintln!("{warning}");
                 }
+            }
+            DaemonToWrapper::ClientRejected {
+                reason: bridget_transport::protocol::ClientRefusal::RoleHandshakeRequired,
+            } => {
+                return Err(ToolError::Technical {
+                    code: "daemon_protocol",
+                    message: "RoleHandshakeRequired : négociation interrompue avant transmission de cet envoi. Vérifiez bridget_status puis le journal avec la clé d’origine. Conservez la clé et l’heure, ne renvoyez rien si une remise reste incertaine. Signalez tout refus persistant. Les autres travaux peuvent continuer.".into(),
+                });
             }
             DaemonToWrapper::ClientRejected { reason } => {
                 return Err(ToolError::Technical {

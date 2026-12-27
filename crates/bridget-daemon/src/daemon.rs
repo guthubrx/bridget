@@ -6053,7 +6053,16 @@ impl DaemonState {
         let dangling: Vec<String> = self
             .conn_instances
             .iter()
-            .filter(|(_, instance_id)| !self.presences.contains_key(instance_id.as_str()))
+            .filter(|(conn, instance)| {
+                if self.presences.contains_key(instance.as_str()) {
+                    return false;
+                }
+                // Une liaison auxiliaire attestée peut précéder le retour de
+                // sa présence. La consultation de l'annuaire ne doit pas
+                // révoquer son rôle entre l'inscription et la négociation.
+                !(self.auxiliary_connections.contains(conn.as_str())
+                    && live_connection_identity(self, conn).is_some())
+            })
             .map(|(conn_id, _)| conn_id.clone())
             .collect();
         for conn_id in dangling {
@@ -11999,9 +12008,8 @@ fn live_connection_identity(st: &DaemonState, conn_id: &str) -> Option<(String, 
     let instance = st.conn_instances.get(conn_id)?;
     let Some(route) = st.router.get_agent(agent) else {
         if st.auxiliary_connections.contains(conn_id)
-            && let Some(grace) = st.hot_reload_grace_sessions.get(agent)
+            && let Some(grace) = active_hot_reload_grace_session(st, agent)
             && grace.instance_id == *instance
-            && unix_timestamp().saturating_sub(grace.saved_at) <= HOT_RELOAD_SESSION_GRACE_SECS
         {
             return Some((agent.clone(), instance.clone()));
         }
@@ -22184,6 +22192,23 @@ fn spec472_hot_reload_grace_sessions_accepts_matching_auxiliary_and_rejects_mism
         Some((agent_id.clone(), instance_id.clone()))
     );
 
+    // inc ca3fcd7f : une lecture concurrente de l'annuaire entre
+    // RegisterAuxiliary et ClientHello ne doit pas oublier le rôle négocié.
+    new_state
+        .connection_roles
+        .insert("aux-ok".into(), ConnectionRole::Client);
+    new_state.agent_infos();
+    assert_eq!(
+        new_state.connection_roles.get("aux-ok"),
+        Some(&ConnectionRole::Client)
+    );
+    assert_eq!(
+        live_connection_identity(&new_state, "aux-ok"),
+        Some((agent_id.clone(), instance_id.clone()))
+    );
+    assert!(new_state.router.get_agent(&agent_id).is_none());
+    assert!(!new_state.presences.contains_key(&instance_id));
+
     // 3. Apres expiration (> 60 s) -> refuse primary_absent et identite plus vivante.
     new_state
         .hot_reload_grace_sessions
@@ -22191,6 +22216,9 @@ fn spec472_hot_reload_grace_sessions_accepts_matching_auxiliary_and_rejects_mism
         .unwrap()
         .saved_at = unix_timestamp() - HOT_RELOAD_SESSION_GRACE_SECS - 5;
     assert_eq!(live_connection_identity(&new_state, "aux-ok"), None);
+    new_state.agent_infos();
+    assert!(!new_state.auxiliary_connections.contains("aux-ok"));
+    assert!(!new_state.connection_roles.contains_key("aux-ok"));
     let r_exp = register_auxiliary(&mut new_state, "aux-exp", agent_id, instance_id, cred);
     assert!(matches!(
         r_exp,

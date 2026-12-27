@@ -23701,6 +23701,22 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
                         fleet.equipiers.get(&name),
                     )
                 };
+                // Une clôture peut reprendre après l'arrêt de certains membres.
+                // Le reçu doit appartenir à cette tâche, pas à un homonyme
+                // dans le bilan du parent. Recontrôler tout membre encore actif.
+                let remote = remote.filter(|entry| {
+                    let stopped_here = entry.terminal()
+                        && entry.child_instance.is_some()
+                        && entry.cancel_stopped.contains(&name)
+                        && (!entry.guarded || entry.guard_released)
+                        && entry.idle_deadline_at.is_none()
+                        && !records.contains_key(name.as_str())
+                        && !present_names.values().any(|current| *current == name)
+                        && !tasks
+                            .iter()
+                            .any(|other| other.child == name && other.task_id != entry.task_id);
+                    !stopped_here
+                });
                 (name, kind, remote)
             })
             .collect();

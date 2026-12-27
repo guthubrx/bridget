@@ -33476,3 +33476,71 @@ fn spec347_pool_sans_mesure_recente_refuse_la_cible_et_conserve_la_cause() {
         error
     );
 }
+
+#[test]
+fn inc603a8d08_cloture_distante_reutilise_uniquement_les_arrets_attestes() {
+    // Un résultat ne prouve pas l'arrêt. Tester la même arborescence sans
+    // worker connecté, avec puis sans les reçus de la racine et de l'enfant.
+    for (parent_stopped, child_stopped) in [(true, true), (true, false), (false, true)] {
+        let (mut st, config, _rx, _reader) = fixture("fin-distante");
+        let mut root = tache_151(&mut st, "root-fold");
+        let mut child = root.clone();
+        child.task_id = Uuid::new_v4().to_string();
+        child.child = Uuid::new_v4().to_string();
+        child.mission = Uuid::new_v4().to_string();
+        child.parent_task_id = Some(root.task_id.clone());
+        for (task, stopped) in [(&mut root, parent_stopped), (&mut child, child_stopped)] {
+            task.child_instance = Some(Uuid::new_v4().to_string());
+            task.state = "result_available".into();
+            task.result_sent = true;
+            task.remote_placement = Some(bridget_transport::protocol::RemotePlacement {
+                machine_id: "cartae".into(),
+                worker_id: "worker-cartae".into(),
+                provisioning_revision: 1,
+                project_id: "project".into(),
+                mapping_revision: 1,
+                origin_host: "mac".into(),
+                origin_cwd: task.cwd.clone(),
+                source_root_identity: "git:fixture162".into(),
+                relative_cwd: ".".into(),
+                execution_cwd: "/tmp".into(),
+                base_commit: None,
+                definition_digest: "a".repeat(64),
+                permission_digest: "b".repeat(64),
+            });
+            if stopped {
+                task.cancel_stopped.push(task.child.clone());
+            }
+        }
+        child.owner = root.child.clone();
+        child.owner_instance = root.child_instance.clone().unwrap();
+        child.origin_owner_instance = child.owner_instance.clone();
+        // L'accusé du parent seul ne prouve rien pour ce descendant.
+        root.cancel_stopped.push(child.child.clone());
+        child.cleanup_done = child_stopped;
+        st.delegation_store.save(&root).unwrap();
+        st.delegation_store
+            .insert(
+                &child,
+                "child-fold",
+                &serde_json::to_vec(&child.request).unwrap(),
+            )
+            .unwrap();
+        let children = st.delegation_store.descendants(&root.task_id).unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].task_id, child.task_id);
+        let shared = Arc::new(Mutex::new(st));
+        cancel_tree(&shared, &root);
+        let st = shared.lock().unwrap();
+        let saved = st.delegation_store.get(&root.task_id).unwrap().unwrap();
+        assert_eq!(
+            saved.cleanup_done,
+            parent_stopped && child_stopped,
+            "parent={parent_stopped}, enfant={child_stopped}"
+        );
+        assert_eq!(saved.state, "result_available");
+        assert!(saved.result_sent);
+        drop(st);
+        cleanup(&config);
+    }
+}
