@@ -3,7 +3,7 @@ import { current,browser,stations,changeStation,beginView,viewEpoch } from './cl
 
 const label=id=>stations?.stations.find(p=>p.id===id)?.label||'Poste non associé'
 export const moving=a=>['frozen','retired'].includes(a?.custody)
-export const canTransfer=()=>!browser&&stations?.stations.length>1
+export const canTransfer=()=>(!browser||current?.control===true)&&stations?.stations.length>1
 export const transferText=a=>moving(a)?'Voir le transfert':'Transférer sur un autre poste'
 const title={frozen:'Copie à terminer',ready:'Copie vérifiée',retired:'Activation à confirmer',done:'Transfert terminé',aborted:'Transfert annulé'}
 const action=(id,text,cls='outlined')=>'<button type="button" class="bt '+cls+'" id="'+id+'">'+esc(text)+'</button>'

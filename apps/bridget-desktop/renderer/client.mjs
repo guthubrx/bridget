@@ -47,7 +47,7 @@ function scoped(name,params){
     name==='intervene'||name==='decision'?jobs.get(params.key):threads.get(params.thread||params.id)
   return generations.has(owner)?{...params,generation:generations.get(owner)}:params
 }
-const localOnly=new Set(['stations','devices','deviceCode','devicePolicy','deviceRevoke','ready','copy','version','closeReady','listen',
+const localOnly=new Set(['stations','browserControl','devices','deviceCode','devicePolicy','deviceRevoke','ready','copy','version','closeReady','listen',
   'pageBounds','page','external','savePiece','diffusion'])
 // Le terminal s'ouvre seulement dans l'application du poste.
 const forbidden=new Set(['input','terminal'])
@@ -193,12 +193,22 @@ export async function vaultRequest(packet,pick=false){
   if(pick&&(browser||!stations.vault.local))throw Error('Ouvrez le fichier sur le Mac propriétaire.')
   return call(pick?'vaultOpen':'vault',{owner:stations.vault.id,packet})
 }
+export async function browserAccess(){
+  const post=current
+  if(!browser||!post||post.local)return {silenio:true,enabled:false}
+  try{
+    const access=await call('browserAccess',{_expectedStation:post.id},post.id)
+    post.control=access?.enabled===true
+    return access
+  }catch{post.control=false;return null}
+}
 export async function initialize(){
   stations=await call('stations')
   if(stations){
     const id=(browser&&destinationOf(location.hash)?.post)||sessionStorage.getItem(key)||(browser?stations.initial:null)
     current=stations.stations.find(r=>id?r.id===id:r.local)
     if(!current)throw Error('Le poste sélectionné n’est plus associé. Sélectionnez un poste pour continuer.')
+    if(browser&&!current.local&&stations.tools)void browserAccess()
   }
   document.body.classList.toggle('browser',browser)
   document.body.classList.toggle('remote',remote())
