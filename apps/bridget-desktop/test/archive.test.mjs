@@ -159,3 +159,17 @@ test('un même outil hérité dans trois conversations garde une seule sortie et
   s.run("delete from steps where kind='command_execution'")
   assert.equal(s.one('select count(*) n from outputs').n,1)
 })
+
+test('une consigne reçue en cours de travail garde les phrases de part et d’autre après synchronisation',async t=>{
+  const {s,p,db,archive,ids,turn,user,final}=sample(t)
+  const instruction={...user,creationSource:'mcp',text:'Précision'}
+  const note={...final,phase:'commentary'}
+  turn('a',3,[user,{...note,text:'Avant.'},instruction,{...note,text:'Après.'}],'running')
+  db.prepare('UPDATE '+prefix+'runs SET completed_at=NULL WHERE run_id=?').run('a3')
+  const q={project:p.id,addresses:[ids.a]}
+  const {threads:[{id}]}=await archive.import(q)
+  const fragments=()=>s.thread(id).messages.filter(m=>m.meta.turn==='t3:a3').map(m=>m.meta.story?.map(b=>b.text))
+  assert.deepEqual(fragments(),[['Avant.'],['Après.']])
+  await archive.import(q)
+  assert.deepEqual(fragments(),[['Avant.'],['Après.']])
+})

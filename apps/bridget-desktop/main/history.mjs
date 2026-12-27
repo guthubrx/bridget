@@ -127,7 +127,7 @@ export class History {
     return {after:read(rows.slice(0,cut)),before:first<0?'':read(rows.slice(first,stop<0?rows.length:stop)),from:last<0?0:rows[last].position+1}
   }
   // Les derniers passages d'abord. Un long travail se remonte par morceaux.
-  story({id,turn,before=null},size=60){
+  story({id,turn,before=null,cuts=[]},size=60){
     const rows=this.s.all(`SELECT id,position,time,kind,status,label,detail FROM steps WHERE thread=? AND turn=? AND position<? ORDER BY position,id`,
       id,turn,before??Number.MAX_SAFE_INTEGER)
     const seen=new Map(this.s.all('SELECT ref,file,f.name FROM step_images i JOIN files f ON f.id=i.file WHERE i.thread=? AND i.turn=?',id,turn).map(r=>[r.ref,{id:r.file,name:r.name}]))
@@ -139,11 +139,20 @@ export class History {
     const starts=[]
     rows.forEach((r,i)=>{if(!i||r.kind==='assistant_message'||rows[i-1].kind==='assistant_message')starts.push(i)})
     const at=starts.length>size?starts.at(-size):0
-    const blocks=tell(rows.slice(at),hash=>{
+    const read=hash=>{
       const out=this.s.one('SELECT bytes FROM outputs WHERE hash=?',hash)
       return out&&unpack(out.bytes)
-    })
-    return {blocks,before:at?rows[at].position:null}
+    }
+    // Une seule lecture du tour et une seule limite, quel que soit le nombre de consignes.
+    if(cuts.length){
+      let first=at
+      return {sections:[...cuts,Infinity].map(end=>{
+        const start=first
+        while(first<rows.length&&rows[first].position<end)first++
+        return tell(rows.slice(start,first),read)
+      })}
+    }
+    return {blocks:tell(rows.slice(at),read),before:at?rows[at].position:null}
   }
   // Toutes les images montrées entre deux questions, dans l'ordre d'apparition.
   shown({id,file}){

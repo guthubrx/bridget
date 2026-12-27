@@ -55,3 +55,20 @@ test('un lot rattache chaque message, et reste visible s’il porte ceux d’aut
   e=echoes(f)
   assert.equal(e.silent.has(9),false)
 })
+
+test('une consigne ne masque que sa propre confirmation, même avec la clé du travail en cours',()=>{
+  const f=exchange(),receipt=randomUUID()
+  const original=f.messages[0]
+  const steer={id:61,role:'user',time:min(2),job:original.job,body:'Garde la version signée.',meta:{during:'now',receipt}}
+  const report={id:62,role:'integration',time:min(2.1),meta:{turn:'t1'},
+    body:'💬 Instruction de l’utilisateur (id='+receipt+')\n<BRIDGET_MSG_123>\n'+steer.body+'\n</BRIDGET_MSG_123>'}
+  f.messages=[original,f.messages[1],steer,report]
+  const e=echoes(f)
+  assert.ok(e.silent.has(report.id))
+  assert.deepEqual(e.order.map(m=>m.id),[1,2,61,62])
+  assert.equal(e.byTurn.get('t1'),original.job)
+  for(const other of [{body:report.body.replace(receipt,randomUUID())},{files:[{id:'a'}]},{body:report.body.replace('signée','actuelle')}]){
+    f.messages[3]={...report,...other}
+    assert.ok(!echoes(f).silent.has(report.id))
+  }
+})

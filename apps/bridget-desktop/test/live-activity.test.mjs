@@ -73,3 +73,24 @@ describe('activité en cours : récit sur thread()', () => {
     s.close()
   })
 })
+
+it('deux consignes séparent les opérations déjà publiées du travail qui suit, même à heure identique', t=>{
+  const s=new Store(':memory:')
+  t.after(()=>s.close())
+  const p=s.project('/tmp/ordre','/tmp/ordre','Ordre')
+  const a=s.agent(p.id,{name:'Pilote',kind:'contact',address:'11111111-1111-4111-8111-111111111111'})
+  const f=s.newThread(a.id,'Suivi')
+  const time=Date.now(),turn='t3:travail'
+  for(const position of [1,4,6]){
+    s.history.saveMessage(f.id,{role:'integration',body:'Demande '+position,time,files:[],
+      meta:{origin:'t3',turn,position,status:'running',sourceId:'src'+position,...(position===6?{steps:4}:{})}})
+  }
+  for(const position of [2,3,5,7]){
+    s.history.saveStep(f.id,turn,{ref:'p'+position,position,time,kind:position===2?'assistant_message':'command_execution',
+      status:'completed',label:'Lecture',detail:{text:'Déjà publié'}})
+  }
+  const rows=s.thread(f.id).messages
+  assert.deepEqual(rows.map(m=>m.meta.story?.map(b=>b.text||[b.from,b.to])),[['Déjà publié',[3,3]],[[5,5]],[[7,7]]])
+  assert.deepEqual(rows.map(m=>!!m.meta.continues),[true,true,false])
+  assert.equal(s.history.story({id:f.id,turn}).blocks.at(-1).n,3)
+})

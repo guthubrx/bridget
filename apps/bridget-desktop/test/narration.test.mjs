@@ -46,3 +46,13 @@ describe('phrases lues pendant le travail',()=>{
     assert.deepEqual(newPhrases(f,['m'],echoes(f),new Set(),now),[])
   })
 })
+
+it('la lecture vocale se poursuit après une consigne sans répéter la phrase précédente',()=>{
+  const f=synced([say(10,'Première phrase.'),work(11)]),seen=new Set()
+  const read=()=>texts(newPhrases(f,['cle'],echoes(f),seen,now))
+  assert.deepEqual(read(),['Première phrase.'])
+  f.messages[1].meta.story=f.messages[2].meta.story
+  f.messages[2].meta.story=[say(12,'Phrase suivante.'),work(13)]
+  assert.deepEqual(read(),['Phrase suivante.'])
+  assert.deepEqual(read(),[])
+})

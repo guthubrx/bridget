@@ -191,6 +191,8 @@ function findMessages(){
 }
 
 export function priorActivity(m,openStates){
+  if(m.meta.continues)return m.meta.story?.length?
+    '<div class="liveActivity" data-live-story="'+m.id+'"><div class="story"></div></div>':''
   if(!m.meta.steps&&!activeTurn(m.meta.status))return ''
   const {started,ended,status}=m.meta
   const key='journal-'+m.id
@@ -279,7 +281,7 @@ export function wiredSteps(host,f,{openStates,afterStory,voice}={}){
   for(const live of all('[data-live-story]',host)){
     const m=f.messages.find(v=>v.id===Number(live.dataset.liveStory))
     if(!m)continue
-    updateRows($('.story',live),storyParts(m.meta.story||[],{key:'t'+m.id,live:working(m.meta.status),openStates,voice}))
+    updateRows($('.story',live),storyParts(m.meta.story||[],{key:'t'+m.id,live:!m.meta.continues&&working(m.meta.status),openStates,voice}))
     const timer=$('[data-since]',live)
     if(timer)timer.textContent=timer.dataset.sincePrefix+duration(Math.max(0,Date.now()-Number(timer.dataset.since)))
     if(m.meta.turn)wireGroups(live,f.id,m.meta.turn)

@@ -583,7 +583,7 @@ export class Archive {
       const role=r.legacy&&p.type==='user_message'&&p.createdBy==='user'&&!p.notification?'user':author(p)
       const sourceId=origin+':'+(p.messageId||p.id)
       messages.push({role,body:String(p.text??''),time:date(p.startedAt)||date(p.createdAt)||meta.started,
-        files:pieces,meta:{...meta,sourceId,target:f.agent,source:p.creationSource,phase:p.phase,
+        files:pieces,meta:{...meta,sourceId,position:p.ordinal,target:f.agent,source:p.creationSource,phase:p.phase,
           partial:!!p.streaming||['interrupted','failed','cancelled','rolled_back'].includes(p.status)}})
     }
     let anchor=messages.findLast(m=>m.role==='assistant')||messages.at(-1)

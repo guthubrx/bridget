@@ -27,7 +27,7 @@ export function phrasesOf(f,key,echo){
   if(!j)return null
   const incoming=echo.byKey.get(key)
   const turn=incoming?.meta?.turn
-  const blocks=turn?f.messages.find(m=>m.meta?.turn===turn&&m.meta.story)?.meta.story:
+  const blocks=turn?f.messages.flatMap(m=>m.meta?.turn===turn?m.meta.story||[]:[]):
     // Une note sans numéro est un reçu d'intervention, pas une phrase de l'agent.
     j.ended?null:wholeNotes(j.events).filter(e=>e.type!=='note'||e.seq!=null).map(e=>({type:e.type==='note'?'say':'work',id:e.seq,text:e.text,time:e.time}))
   const question=incoming||f.messages.find(m=>m.job===key&&m.role==='user')

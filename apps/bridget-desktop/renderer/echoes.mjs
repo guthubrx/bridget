@@ -1,7 +1,7 @@
 // Un message écrit ici à un agent revient par la synchronisation, avec son
 // enveloppe de transport. Rattacher ce retour à la bulle d'origine, retirer les
 // doubles et ranger chaque message là où l'agent l'a lu.
-import { withoutRelay } from './envelope.mjs'
+import { readEnvelope,withoutRelay } from './envelope.mjs'
 
 const single=/^💬 Message Bridget de [^\n]*\(id ([^\s)]+)\)/u
 const group=/^📥 (\d+) messages Bridget group/u
@@ -19,7 +19,14 @@ export function sameAnswer(relay,answer){
 export function echoes(f){
   const byKey=new Map(),byTurn=new Map(),answers=new Map(),hidden=new Set(),silent=new Set()
   const sent=new Map(f.jobs.filter(j=>j.kind==='message').map(j=>[j.key,j]))
+  const instructions=new Map(f.messages.filter(m=>m.role==='user'&&m.meta?.during&&m.meta.receipt)
+    .map(m=>[m.meta.receipt,m]))
   for(const m of f.messages)if(m.role==='integration'){
+    if(instructions.size&&!m.files?.length){
+      const envelope=readEnvelope(m.body)
+      const own=instructions.get(envelope?.receipt)
+      if(own&&own.body.trim()===envelope.text){silent.add(m.id);continue}
+    }
     const one=single.exec(m.body)?.[1],many=Number(group.exec(m.body)?.[1])
     const keys=one?[one].filter(k=>sent.has(k)):many?[...sent.keys()].filter(k=>m.body.includes('(id '+k)):[]
     if(!keys.length)continue
@@ -47,7 +54,7 @@ export function echoes(f){
 function reading(messages,sent,byKey){
   const before=new Map(),last=[],moved=new Set(),readAt=new Map()
   for(const m of messages){
-    const j=m.role==='user'&&sent.get(m.job)
+    const j=m.role==='user'&&!m.meta?.during&&sent.get(m.job)
     if(!j)continue
     const read=byKey.get(j.key)
     if(read){
