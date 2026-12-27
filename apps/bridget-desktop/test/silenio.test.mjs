@@ -394,7 +394,7 @@ test('Silenio hérité du dossier refuse tout agent avant lecture, mise en atten
     const f=store.newThread(a.id)
     const q={key:randomUUID(),thread:f.id,target:a.id,text:'Lire la réunion indiquée dans le lien',version:1}
     store.draft(f.id,0,{text:q.text,files:[]})
-    const blocked=/Silenio.*modèle local/
+    const blocked=/Silenio.*originaux/
     await assert.rejects(actions.send({...q,delegate:true}),blocked)
     if(kind==='local')continue
     await assert.rejects(actions.send(q),blocked)

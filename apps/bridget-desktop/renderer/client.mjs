@@ -28,7 +28,7 @@ export function takeSentRequest(thread,request){
 }
 // Demandes parties de cette fenêtre dont la réponse n'est pas encore arrivée.
 export const sentRequests=thread=>[...requestsSentHere].filter(([,to])=>to===thread).map(([key])=>key)
-const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','attachIncoming','intervene','decision','fork','held','silenioForget','silenioRestoreMessage','silenioSaveScope'])
+const critical=new Set(['agent','newThread','draft','editThread','back','changeTarget','link','transform','send','previewProtected','sendProtected','attachIncoming','intervene','decision','fork','held','silenioForget','silenioRestoreMessage','silenioSaveScope'])
 function remember(name,data){
   if(name==='tree')for(const a of data.agents)generations.set(a.id,a.generation||0)
   if(name==='thread'||name==='newThread'){
@@ -177,7 +177,7 @@ function call(name,params={},station=''){
   if(['draft','appendExcerpt','queueOffline','send'].includes(name))guardText(params.text)
   if(name==='intervene'){guardText(params.args?.text);guardText(params.args?.answer)}
   // La clé de l’envoi reste dans la fenêtre émettrice, même si le reçu tarde.
-  if(name==='send'&&params.key&&params.thread){
+  if((name==='send'||name==='sendProtected')&&params.key&&params.thread){
     requestsSentHere.set(params.key,params.thread)
     if(requestsSentHere.size>200)requestsSentHere.delete(requestsSentHere.keys().next().value)
   }

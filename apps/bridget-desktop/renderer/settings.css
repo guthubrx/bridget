@@ -128,6 +128,7 @@
 .silenioScopeLists h4{margin:4px 0 0;font-size:.78125rem;color:var(--muted);font-weight:560}
 .silenioPreviewGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .silenioPreviewCol{display:grid;gap:6px;min-width:0}
+.protectedText{white-space:pre-wrap;overflow-wrap:anywhere}
 .silenioPre{margin:0;padding:12px;border-radius:9px;border:var(--line);background:var(--surface);white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:.78125rem;line-height:1.5;max-height:360px;overflow:auto}
 @media(max-width:680px){.silenioPreviewGrid{grid-template-columns:minmax(0,1fr)}}
 .silenioBar{display:inline-flex;align-items:center}

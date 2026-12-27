@@ -120,7 +120,7 @@ function maybePrepareBrief(){
     return
   }
   const level=activeBriefLevel()
-  if(level==='complet')return
+  if(last.meta?.protectedReply||level==='complet')return
   const recent=Date.now()-Number(last.time||0)<5*60*1000
   if(!arrived&&!recent)return
   const key=[last.id,level,s.prefs?.briefModel||'auto',last.body?.length||0].join('|')
@@ -301,16 +301,16 @@ function playerControls(m){
 }
 function assistant(m,j,receipt=j){
   const a=agent(m.meta.target)||{name:s.agents.find(a=>a.address===m.meta.sender)?.name||'Correspondant Bridget'}
-  const name=botName(j)||a.name
-  const otherSpeaker=j?.kind==='delegate'||Boolean(m.meta.target&&s.f?.agent&&m.meta.target!==s.f.agent)
+  const name=m.meta.protectedReply?'Claude '+m.meta.protectedModel+' · Réponse protégée':botName(j)||a.name
+  const otherSpeaker=m.meta.protectedReply||j?.kind==='delegate'||Boolean(m.meta.target&&s.f?.agent&&m.meta.target!==s.f.agent)
   const header=otherSpeaker?'<div class="by">'+avatar({...a,name})+'<b>'+esc(name)+'</b></div>':''
   const brief=activeVersion(m)
-  const canWrite=!!(s.prefs.writer||j?.kind==='local')
+  const canWrite=!m.meta.protectedReply&&!!(s.prefs.writer||j?.kind==='local')
   const text=brief?m.summary:m.body
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
   return '<article data-message="'+m.id+'">'+header+
-    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+publications(m)+'<div class="responseText gk-prose" data-gk-prose="true">'+prose(text,{hasFiles:Boolean(m.files?.length)})+'</div>'+files(m.files)+
+    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+publications(m)+'<div class="responseText gk-prose" data-gk-prose="true">'+ (m.meta.protectedReply?'<div class="protectedText">'+esc(text)+'</div>':prose(text,{hasFiles:Boolean(m.files?.length)}))+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+

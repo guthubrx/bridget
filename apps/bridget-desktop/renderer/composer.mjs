@@ -13,7 +13,7 @@ import { heldList,refChips } from './branches.mjs'
 import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
 import { canTransfer } from './transfer.mjs'
-import { agentBlocked, composerSilenioMarkup, resolveThreadSilenio } from './silenio-ui.mjs'
+import { composerSilenioMarkup, resolveThreadSilenio } from './silenio-ui.mjs'
 
 import { childrenOf,waitingChildren,dictation,dictationModule,registerDictation } from './composer-tools.mjs'
 
@@ -89,6 +89,7 @@ function fixedRoute(a){
 }
 function route(){
   const a=target()
+  if(needsPreview(s.f))return '<span class="routeFixed">Claude sans outils</span>'
   if(a.kind==='contact')return fixedRoute(a)
   const opts=runtime()
   const help=a.kind==='local'?'Choisir un modèle installé sur ce poste.':
@@ -129,8 +130,9 @@ function updateButtons(){
   send.disabled=disabled
   send.hidden=!!work&&!$('#msg').value.trim()&&!editor.files.length
   const queued=(work||f.waiting?.length)&&!f.handoff&&!s.offline
-  send.dataset.tip=queued?'Mettre en attente après la réponse en cours. Entrée.':'Envoyer le message et les pièces au destinataire choisi. Entrée.'
-  send.setAttribute('aria-label',queued?'Mettre le message en attente':'Envoyer le message et les pièces au destinataire choisi')
+  const review=needsPreview(f)
+  send.dataset.tip=review?'Vérifier le texte avec Silenio avant envoi.':queued?'Mettre en attente après la réponse en cours. Entrée.':'Envoyer le message et les pièces au destinataire choisi. Entrée.'
+  send.setAttribute('aria-label',review?'Vérifier le texte avec Silenio':queued?'Mettre le message en attente':'Envoyer le message et les pièces au destinataire choisi')
   const pending=work&&(work.requested||stopping.has(work.id))
   paintBlock($('.turnStop'),work?button('stopTurn',pending?'Clock3':'Square','',
     pending?'Arrêt demandé. La fin de la réponse reste à confirmer.':
@@ -583,12 +585,30 @@ async function contactScope(a,project,fresh=false){
     $('textarea',d).focus()
   })
 }
+function needsPreview(f){
+  return target()?.kind!=='local'&&resolveThreadSilenio(f)?.effective.enabled
+}
+function approveProtected(preview){
+  const count=Object.values(preview.counts).reduce((sum,n)=>sum+Number(n),0)
+  const detail=count>0?(count===1?'Un remplacement.':count+' remplacements.'):'Aucun remplacement détecté. Vérifiez les données sensibles.'
+  return new Promise(resolve=>{
+    const d=dialog('Vérifier le texte destiné à Claude','<div class="stack">'+
+      note('Vérifiez que Silenio a bien masqué les informations sensibles. Claude reçoit ce texte sans l’historique et sans accès à vos fichiers.')+
+      '<label class="field">Abonnement Claude sur '+esc(preview.station)+' <select id="protectedModel"><option value="sonnet">Claude Sonnet</option><option value="opus">Claude Opus</option><option value="haiku">Claude Haiku</option></select></label>'+
+      '<pre class="silenioPre" tabindex="0" dir="auto">'+esc(preview.text)+'</pre>'+
+      note(detail+(preview.reversible?' Les noms masqués seront rétablis sur ce poste.':' Les biffures sont définitives.'))+
+      '<div class="line end formEnd">'+button('dismissDialog','','Revoir le brouillon','Revenir sans envoyer.','outlined')+
+      '<button class="bt primary" type="button" id="approveProtected">Envoyer à Claude</button></div></div>',
+      'wide',()=>resolve(false))
+    $('#approveProtected',d).addEventListener('click',()=>{resolve($('#protectedModel',d).value);closeDialog()},{once:true})
+  })
+}
 async function send(){
   editor?.speech?.stop()
   if(!editor||s.sending||$('#send').disabled)return
   guardText($('#msg').value)
   const ed=editor,f=s.f
-  if(target()?.kind!=='local'&&resolveThreadSilenio(f)?.effective.enabled)throw Error(agentBlocked)
+  if(s.offline&&needsPreview(f))throw Error('Reconnectez ce poste pour vérifier le texte avec Silenio. Le brouillon reste ici.')
   s.sending=true
   updateButtons()
   try{
@@ -609,6 +629,17 @@ async function send(){
     const key=crypto.randomUUID(),field=$('#msg'),text=field.value
     guardText(text)
     const expectedChoice=s.f.choice
+    if(needsPreview(s.f)){
+      const q={key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version}
+      const preview=await api.previewProtected(q)
+      if(s.f?.id!==ed.id||ed!==editor||field.value!==text)throw Error('Le brouillon a changé. Relisez le texte.')
+      const model=await approveProtected(preview)
+      if(!model)return
+      if(s.f?.id!==ed.id||ed!==editor||field.value!==text)throw Error('Le brouillon a changé. Rien n’a été envoyé.')
+      await api.sendProtected({...q,model,ticket:preview.ticket})
+      if(s.f?.id===ed.id)await go('reload',{resetDraft:true})
+      return
+    }
     const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope})
     // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
     await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})

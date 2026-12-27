@@ -558,6 +558,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       s.setSilenioScope(valid,clean)
       return {scope:valid,config:clean,scopes:s.silenioScopes()}
     },
+    previewProtected:q=>{checkChoice(q.thread,q.expectedChoice);return actions.previewProtected(q)},
+    sendProtected:q=>{checkChoice(q.thread,q.expectedChoice);return actions.sendProtected(q)},
     silenioPreview:({thread,text})=>silenio.previewForThread(thread,text),
     silenioForget:({thread})=>silenio.forgetThread(thread),
     silenioRestoreMessage:({id})=>actions.restoreMessage(Number(id)),
