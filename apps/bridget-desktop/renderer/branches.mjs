@@ -94,21 +94,33 @@ async function held(id,operation,more={}){
   const result=await api.held({id,operation,generation:s.f?.generation,...more}).finally(()=>go('reload'))
   return result
 }
-function editHeld(id){
-  const row=s.f?.waiting?.find(r=>r.id===id),host=$('[data-held="'+id+'"]')
-  if(!row||!host)return
+async function editHeld(id){
+  const f=s.f,row=f?.waiting?.find(r=>r.id===id)
+  if(!row||$('.heldForm'))return
+  const expected={thread:f.id,target:f.target,text:row.text}
+  await held(id,'beginEdit',{expected})
+  const host=$('[data-held="'+id+'"]')
+  if(!host||s.f?.id!==f.id||s.f.generation!==f.generation)return
   host.innerHTML='<form class="heldForm"><textarea aria-label="Modifier le message en attente" maxlength="150000" rows="3">'+esc(row.text)+'</textarea><div class="line end">'+
     '<button type="button" class="bt small" data-cancel>Annuler</button><button type="submit" class="bt small primary">Enregistrer</button></div></form>'
   const form=$('form',host),field=$('textarea',form)
   field.focus()
   field.setSelectionRange(field.value.length,field.value.length)
   const close=()=>go('refreshHeld')
-  $('[data-cancel]',form).onclick=close
+  const finish=async operation=>{
+    if(field.disabled||s.f?.id!==f.id||s.f.generation!==f.generation)return
+    field.disabled=true
+    try{
+      await held(id,operation,{text:field.value,expected})
+      if(form.isConnected)close()
+    }catch(error){field.disabled=false;fail(error)}
+  }
+  $('[data-cancel]',form).onclick=()=>finish('cancelEdit')
   field.onkeydown=e=>{
-    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close()}
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();finish('cancelEdit')}
     if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();form.requestSubmit()}
   }
-  form.onsubmit=e=>{e.preventDefault();held(id,'edit',{text:field.value}).then(close).catch(fail)}
+  form.onsubmit=e=>{e.preventDefault();finish('edit')}
 }
 
 // Le volet droit a sa propre conversation. Le fil principal ne reçoit rien.

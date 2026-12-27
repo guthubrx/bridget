@@ -12,6 +12,7 @@ const sureRefusals=new Set(['delegation_grant_required','development_grant_requi
   'cwd_outside_parent_grant','cwd_outside_parent_project','cwd_unavailable','routing_candidate_unavailable','provider_quota_exhausted',
   'child_requests_reviewer_unsupported','project_preparation_git_remote_missing','delegations_halted','referent_paused','effort_unavailable','model_unavailable','task_limit','resume_task_active'])
 const LAST_WORDS_MS=3000
+const editingNote='Modification en pause. Reprenez le crayon pour terminer ou annuler.'
 const clean=text=>String(text||'').trim()
 const now=()=>Math.floor(Date.now()/1000)
 
@@ -596,7 +597,19 @@ export class Actions {
     const {waiting}=this.store,row=waiting.one(id),thread=row.thread
     let result=null
     try{
-    if(operation==='edit'){guardText(text);result=waiting.edit(id,text)}
+    if(['beginEdit','edit','cancelEdit'].includes(operation)&&expected!==undefined){
+      requireThat(expected?.thread===thread&&expected.target===this.store.getThread(thread).target&&expected.text===row.text,
+        'Le message ou le destinataire a changé. Vérifiez la file avant de modifier le texte.')
+    }
+    if(operation==='beginEdit'){
+      waiting.editable(row)
+      // Persister la pause avant d’ouvrir le champ, même si la réponse finit
+      // ou que la fenêtre se ferme pendant la modification.
+      if(!row.note)waiting.mark(id,'held',editingNote)
+    }else if(operation==='cancelEdit'){
+      waiting.editable(row)
+      if(row.note===editingNote)waiting.mark(id,'held')
+    }else if(operation==='edit'){guardText(text);result=waiting.edit(id,text)}
     else if(operation==='move')waiting.move(id,before||null)
     else if(operation==='remove')waiting.remove(id)
     // Le travail a pu finir pendant la tentative : ne pas laisser le message bloqué.

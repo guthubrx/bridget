@@ -365,3 +365,35 @@ test('un clic pendant la confirmation précédente conserve la file sans annonce
   assert.deepEqual(calls.map(c=>c.args.id),[first.waiting,second.waiting])
   assert.equal(store.waiting.list(f.id).length,0)
 })
+
+test('le crayon suspend la remise automatique jusqu’à la validation du nouveau texte',async t=>{
+  const {send,actions,store,calls,f,end}=sample(t)
+  const {waiting:id}=await send('Version courte')
+  const expected={text:'Version courte',thread:f.id,target:f.target}
+  await actions.held({operation:'beginEdit',id,expected})
+  end()
+  await actions.release(f.id)
+  assert.equal(calls.length,0)
+  assert.match(store.waiting.one(id).note,/modification/i)
+  await actions.held({operation:'edit',id,expected,text:'Version complétée'})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.body,'Version complétée')
+  assert.equal(store.waiting.list(f.id).length,0)
+})
+
+test('annuler la modification rend le texte initial sans effacer une pause après interruption',async t=>{
+  const {send,actions,store,calls,f,end}=sample(t)
+  const {waiting:id}=await send('Initial')
+  const expected={text:'Initial',thread:f.id,target:f.target}
+  const run=operation=>actions.held({operation,id,expected})
+  await run('beginEdit')
+  await run('cancelEdit')
+  assert.equal(store.waiting.one(id).note,'')
+  end('interrupted')
+  await actions.release(f.id)
+  await run('beginEdit')
+  await run('cancelEdit')
+  assert.match(store.waiting.one(id).note,/interrompue/)
+  assert.equal(calls.length,0)
+})
