@@ -4119,6 +4119,7 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::Availability { .. }
                 | WrapperToDaemon::ControlStateRead { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
+                | WrapperToDaemon::DelegationJournalRead { .. }
                 | WrapperToDaemon::DelegationHaltSet { .. }
                 | WrapperToDaemon::DelegationCancel { .. }
                 | WrapperToDaemon::WakeRequest { .. }
@@ -4220,6 +4221,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::HumanInboxList { .. }
                 | WrapperToDaemon::HumanInboxResolve { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
+                | WrapperToDaemon::DelegationJournalRead { .. }
                 | WrapperToDaemon::DelegationHaltSet { .. }
                 | WrapperToDaemon::DelegationCancel { .. }
 
@@ -4243,6 +4245,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::HumanInboxList { .. }
                 | WrapperToDaemon::HumanInboxResolve { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
+                | WrapperToDaemon::DelegationJournalRead { .. }
                 | WrapperToDaemon::DelegationHaltSet { .. }
                 | WrapperToDaemon::DelegationCancel { .. }
 
@@ -4262,6 +4265,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::HumanInboxList { .. }
                 | WrapperToDaemon::HumanInboxResolve { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
+                | WrapperToDaemon::DelegationJournalRead { .. }
                 | WrapperToDaemon::DelegationHaltSet { .. }
                 | WrapperToDaemon::DelegationCancel { .. }
  => None,
@@ -4464,6 +4468,7 @@ pub(super) fn client_refusal(
                     | WrapperToDaemon::HumanInboxList { .. }
                     | WrapperToDaemon::HumanInboxResolve { .. }
                     | WrapperToDaemon::DelegationOverviewRead { .. }
+                    | WrapperToDaemon::DelegationJournalRead { .. }
                     | WrapperToDaemon::DelegationHaltSet { .. }
                     | WrapperToDaemon::DelegationCancel { .. }
             ) =>

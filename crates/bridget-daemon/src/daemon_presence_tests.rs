@@ -4706,6 +4706,14 @@ fn control158_overview_client_agent_negocie_refuse() {
             if capabilities.contains(&ClientCapability::ControlStateV1))
     );
     for request in [
+        WrapperToDaemon::DelegationJournalRead {
+            version: 1,
+            task_id: tasks[0].task_id.clone(),
+            owner: tasks[0].owner.clone(),
+            child: tasks[0].child.clone(),
+            project_root: "/tmp".into(),
+            from_seq: 1,
+        },
         WrapperToDaemon::DelegationOverviewRead {
             version: 1,
             state: "all".into(),
@@ -27560,4 +27568,118 @@ fn spec306_desktop_project_accepts_only_the_authenticated_operator_and_exact_t3_
     ));
     drop(st);
     let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn spec360_journal_clos_reste_lie_au_projet_et_a_la_mission() {
+    let (state, config, tasks) = control158_state_with_tasks("j360");
+    let mut t = tasks[0].clone();
+    let read = |task: &crate::delegation::Task, root: &str, seq| {
+        handle_wrapper_message(
+            "human158",
+            WrapperToDaemon::DelegationJournalRead {
+                version: 1,
+                task_id: task.task_id.clone(),
+                child: task.child.clone(),
+                owner: task.owner.clone(),
+                project_root: root.into(),
+                from_seq: seq,
+            },
+            &state,
+        )
+    };
+    t.state = "result_available".into();
+    t.result = Some("Réponse conservée".into());
+
+    state.lock().unwrap().delegation_store.save(&t).unwrap();
+    let saved = state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .get(&t.task_id)
+        .unwrap()
+        .unwrap();
+    let mut journal = bridget_transport::journal::SessionJournal::new(
+        config.db_path.parent().unwrap().join("sessions"),
+        &t.child,
+        "session-360",
+    )
+    .unwrap();
+    for id in [&t.mission, &tasks[1].mission, &t.mission] {
+        journal
+            .append(
+                "update",
+                Some(id),
+                serde_json::json!({"kind":"tool","text":"Lecture"}),
+            )
+            .unwrap();
+    }
+    drop(journal);
+    for seq in [1, 3] {
+        let Some(DaemonToWrapper::NativeDelegationResult { result }) = read(&t, "/tmp", seq) else {
+            panic!("lecture refusée")
+        };
+        assert_eq!(result["journal"]["entries"][0]["seq"], seq);
+        assert_eq!(
+            result["journal"]["entries"].as_array().unwrap().len(),
+            if seq == 1 { 2 } else { 1 }
+        );
+        assert_eq!(result["answer"], "Réponse conservée");
+        assert_eq!(result["ended"], saved.completed_at.unwrap());
+    }
+    // La même tâche peut être prolongée. Seule la liaison durable ouvre une consigne antérieure.
+    let old_id = uuid::Uuid::new_v4().to_string();
+    let mut previous = bridget_transport::journal::SessionJournal::new(
+        config.db_path.parent().unwrap().join("sessions"),
+        &t.child,
+        "session-360",
+    )
+    .unwrap();
+    previous
+        .append(
+            "update",
+            Some(&old_id),
+            serde_json::json!({"kind":"text","text":"Avant"}),
+        )
+        .unwrap();
+    previous
+        .append(
+            "turn_end",
+            Some(&old_id),
+            serde_json::json!({"text":"Non publié"}),
+        )
+        .unwrap();
+    drop(previous);
+    state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .test_connection()
+        .execute(
+            "INSERT INTO native_delegation_past_missions(mission,task_id) VALUES(?1,?2)",
+            [&old_id, &t.task_id],
+        )
+        .unwrap();
+    let Some(DaemonToWrapper::NativeDelegationResult { result }) = read(&t, "/tmp", 1) else {
+        panic!("lecture refusée")
+    };
+    assert_eq!(result["references"][0], old_id);
+    assert_eq!(result["journal"]["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(result["journal"]["entries"][2]["payload"]["text"], "Avant");
+    let mut wrong = t.clone();
+    wrong.child = tasks[1].child.clone();
+    let mut wrong_owner = t.clone();
+    wrong_owner.owner = tasks[1].owner.clone();
+    for denied in [
+        read(&t, "/ailleurs", 1),
+        read(&t, "/tmp", 0),
+        read(&wrong, "/tmp", 1),
+        read(&wrong_owner, "/tmp", 1),
+        read(&tasks[1], "/tmp", 1),
+    ] {
+        assert!(matches!(
+            denied,
+            Some(DaemonToWrapper::DelegationControlRejected { .. })
+        ));
+    }
 }

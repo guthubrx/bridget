@@ -1,4 +1,4 @@
-import { $,all,api,esc,icon,errorHtml,waiting,time } from './ui.mjs'
+import { $,all,api,esc,icon,errorHtml,waiting,messageTime } from './ui.mjs'
 import { prose } from './prose.mjs'
 import { withoutRelay } from './envelope.mjs'
 
@@ -36,13 +36,13 @@ export function storyParts(blocks,{key,live=false,openStates,detail,voice,fullPr
   const render=b=>{
     const id=key+'-'+b.id
     const enter=live?fresh(id):''
-    if(b.type==='say')return '<div class="storySay responseText gk-prose'+enter+'" data-gk-prose="true"'+(b.time?' data-tip="'+esc(time(b.time,true))+'"':'')+'>'+fullProse(withoutRelay(b.text))+(voice?.(b)||'')+'</div>'
+    if(b.type==='say')return '<div class="storySay responseText gk-prose'+enter+'" data-gk-prose="true">'+messageTime(b.time)+fullProse(withoutRelay(b.text))+(voice?.(b)||'')+'</div>'
     const main=order.find(k=>b.counts[k]===Math.max(...Object.values(b.counts)))||'tool'
     const running=b===lastWork
     const open=openStates?.has('work-'+id)?' open':''
     return '<div class="storyWork'+enter+(running?' isRunning':'')+'"><details class="storyOps" data-collapse="work-'+esc(id)+'"'+open+(detail?'':' data-from="'+b.from+'" data-to="'+b.to+'"')+'>'+
       '<summary data-tip="Voir le détail des opérations. Rien ne sera relancé.">'+icon(icons[main],15)+'<span>'+esc(workTitle(b.counts,b.images?.length))+'</span>'+
-      (b.failed?'<em>'+b.failed+(b.failed>1?' échecs':' échec')+'</em>':'')+icon('ChevronRight',13)+'</summary><div class="storyDetail">'+(detail?detail(b):'')+'</div></details>'+
+      (b.failed?'<em>'+b.failed+(b.failed>1?' échecs':' échec')+'</em>':'')+messageTime(b.time)+icon('ChevronRight',13)+'</summary><div class="storyDetail">'+(detail?detail(b):'')+'</div></details>'+
       (running&&b.last?.label&&b.last.running?'<div class="storyNow"><i></i><span>'+esc(b.last.label)+'</span></div>':'')+imageStrip(b.images)+'</div>'
   }
   const parts=blocks.map(b=>[b.id,render(b)])
@@ -69,3 +69,34 @@ export async function loadStory(host,id,turn,{key,openStates,wire,before=null}){
   }catch(error){if(host.isConnected)host.innerHTML=errorHtml(error)}
 }
 export const storyGroups=host=>all('.storyOps[data-from]',host)
+
+function eventFamily(e){
+  if(e.type==='file')return 'edit'
+  if(e.kind==='plan')return 'plan'
+  if(e.kind==='approval')return 'question'
+  if(/command/.test(e.kind||''))return 'command'
+  const name=String(e.text||'')
+  return /^(?:read|grep|glob|ls|view)\b/i.test(name)?'read':/^(?:edit|write)\b/i.test(name)?'edit':/^web/i.test(name)?'web':'tool'
+}
+export function publishedSteps(events,{key,live=false,openStates,voice}){
+  // Même récit que les fils synchronisés : phrases, puis groupes d'opérations.
+  const blocks=[]
+  events.forEach((e,i)=>{
+    if(e.type==='note'){blocks.push({type:'say',id:i,seq:e.seq,time:e.time,text:e.text});return}
+    let g=blocks.at(-1)
+    if(g?.type!=='work')blocks.push(g={type:'work',id:i,time:e.time,n:0,counts:{},failed:0,events:[]})
+    const kind=eventFamily(e)
+    g.n++;g.counts[kind]=(g.counts[kind]||0)+1
+    if(e.failed)g.failed++
+    g.last={kind,label:String(e.text||'').replace(/\s+/g,' ').slice(0,140),running:live}
+    g.events.push([e,i])
+  })
+  const entries=b=>b.events.map(([ev,i])=>{
+    const title=icon(ev.type==='file'?'FileCode2':'SquareTerminal',14)+'<span>'+(ev.failed?'Échec · ':'')+esc(ev.text)+'</span>'+messageTime(ev.time)
+    const detail=[ev.input!==ev.text&&ev.input,ev.output].filter(Boolean).map(t=>'<pre>'+esc(t)+'</pre>').join('')
+    const item=key+'-step-'+i
+    return detail?'<details class="publicStep" data-collapse="'+esc(item)+'"'+(openStates?.has(item)?' open':'')+'><summary data-tip="Afficher les détails publiés. Aucune commande ne sera relancée.">'+icon('ChevronRight',14)+title+'</summary>'+detail+'</details>':
+      '<div class="publicStep line">'+title+'</div>'
+  }).join('')
+  return events.length||live?storyHtml(blocks,{key,live,openStates,detail:entries,voice}):''
+}

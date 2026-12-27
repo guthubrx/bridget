@@ -10,6 +10,11 @@ export const clamp=(n,min,max)=>Math.max(min,Math.min(max,n))
 export const unique=items=>Array.from(new Set(items.filter(Boolean)))
 export const time=(ts,seconds=false)=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit',...(seconds?{second:'2-digit'}:{})})
 export const stamp=ts=>ts?new Date(ts).toLocaleString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):''
+export function messageTime(ts){
+  if(!Number.isFinite(ts)||ts<=0||!Number.isFinite(new Date(ts).getTime()))return ''
+  const exact=new Date(ts).toLocaleString('fr-FR',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+  return '<time class="msgTime" datetime="'+new Date(ts).toISOString()+'" data-tip="'+esc(exact)+'">'+time(ts)+'</time>'
+}
 export function duration(ms){
   const sec=Math.max(0,Math.floor(ms/1000))
   if(!sec)return 'moins d’une seconde'

@@ -3,14 +3,14 @@ import {address} from './passage.mjs'
 import { browser,current as post,picture,limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
 import { mountResults,publications,startResults } from './results.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
-import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,stamp,duration,
+import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,messageTime,duration,
   done,note,toast,enabled,formDialog,area,clamp,fail } from './ui.mjs'
 import { otherMessage,priorActivity,sourceNotice,wiredSteps,ensureVisibleInFeed } from './history.mjs'
 import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
 import { prose,userProse } from './prose.mjs'
 import { mountMinimap } from './minimap.mjs'
-import { storyHtml } from './story.mjs'
+import { publishedSteps } from './story.mjs'
 import { openLightbox } from './lightbox.mjs'
 import { readEnvelope,relayTarget,withoutRelay } from './envelope.mjs'
 import { echoes } from './echoes.mjs'
@@ -204,12 +204,6 @@ function disclosure(key,summary,body,cls='',tip=''){
   return '<details class="'+cls+'" data-collapse="'+esc(key)+'" '+(openStates.has(key)?'open':'')+'><summary data-tip="'+esc(tip)+'">'+
     icon('ChevronRight',14)+summary+'</summary>'+body+'</details>'
 }
-function eventFamily(e){
-  if(e.type==='file')return 'edit'
-  if(/command/.test(e.kind||''))return 'command'
-  const name=String(e.text||'')
-  return /^(?:read|grep|glob|ls|view)\b/i.test(name)?'read':/^(?:edit|write)\b/i.test(name)?'edit':/^web/i.test(name)?'web':'tool'
-}
 function publicActivity(j){
   if(!j)return ''
   const events=wholeNotes(j.events)
@@ -219,24 +213,7 @@ function publicActivity(j){
   const publicLines=(j.details.lines||[]).map(line=>'<p>'+esc(line)+'</p>').join('')
   const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
   if(!events.length&&!reported&&!publicLines&&!j.ended)return ''
-  // Même récit que les fils synchronisés : phrases, puis groupes d'opérations.
-  const blocks=[]
-  events.forEach((e,i)=>{
-    if(e.type==='note'){blocks.push({type:'say',id:i,seq:e.seq,time:e.time,text:e.text});return}
-    let g=blocks.at(-1)
-    if(g?.type!=='work')blocks.push(g={type:'work',id:i,time:e.time,n:0,counts:{},failed:0,events:[]})
-    const kind=eventFamily(e)
-    g.n++;g.counts[kind]=(g.counts[kind]||0)+1
-    if(e.failed)g.failed++
-    g.last={kind,label:String(e.text||'').replace(/\s+/g,' ').slice(0,140),running:!j.ended}
-    g.events.push([e,i])
-  })
-  const entries=b=>b.events.map(([ev,i])=>{
-    const title=icon(ev.type==='file'?'FileCode2':'SquareTerminal',14)+'<span>'+(ev.failed?'Échec · ':'')+esc(ev.text)+'</span>'+(ev.time?'<time>'+time(ev.time,true)+'</time>':'')
-    return ev.output?disclosure(j.key+'-step-'+i,title,'<pre>'+esc(ev.output)+'</pre>','publicStep','Afficher la sortie publiée par cet outil. Le bureau ne relance pas la commande.'):
-      '<div class="publicStep line">'+title+'</div>'
-  }).join('')
-  const segments=blocks.length||!j.ended?storyHtml(blocks,{key:j.key,live:!j.ended&&j.phase==='working',openStates,detail:entries,voice:phraseControls}):''
+  const segments=publishedSteps(events,{key:j.key,live:!j.ended&&j.phase==='working',openStates,voice:phraseControls})
   const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Travail en cours · '+dt
   const full=j.details.steps&&(j.details.more||j.details.steps>(j.events||[]).length)
   const details=full?'<details class="ops" data-record="'+esc(j.key)+'"><summary data-tip="Ouvrir les opérations conservées par Bridget, par pages de cinquante.">'+
@@ -317,7 +294,7 @@ function assistant(m,j,receipt=j){
     (receipt?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
     '<span class="gap"></span>'+assistantSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     messageGestures(m)+
-    '<time class="msgTime" data-tip="'+esc(stamp(m.time))+'">'+time(m.time)+'</time>'+
+    messageTime(m.time)+
     '</div>'+(fallbackNotice?'<div class="audioFallback" role="status">'+icon('Info',14)+'<span>'+esc(fallbackNotice)+'</span></div>':'')+
     assistantSilenioWarning(m)+
     '</div></article>'
@@ -383,10 +360,10 @@ function display(m){
   }
   if(m.role==='assistant')return assistant(m,j)
   if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
-  return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
+  return '<div class="mine" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
-    '<div class="mineActions">'+(m.meta?.during==='next'&&echo.waiting.has(m.id)?'<small>En file pour le prochain tour</small>':'')+
+    messageTime(m.time)+'<div class="mineActions">'+(m.meta?.during==='next'&&echo.waiting.has(m.id)?'<small>En file pour le prochain tour</small>':'')+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
 wakeNote(j)+priorActivity(m,openStates)+

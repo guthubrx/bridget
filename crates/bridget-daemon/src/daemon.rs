@@ -19112,6 +19112,10 @@ fn handle_wrapper_message_with_peer(
             wrapper_dispatch::on_observed_activity(seq, event, file, conn_id, state)
         }
         WrapperToDaemon::RoleHandshake { .. } => unreachable!("handshake traité avant le dispatch"),
+        request @ WrapperToDaemon::DelegationJournalRead { .. } => Some(
+            native_delegation::closed_journal(state, conn_id, request)
+                .unwrap_or_else(|reason| DaemonToWrapper::DelegationControlRejected { reason }),
+        ),
         WrapperToDaemon::DelegationOverviewRead {
             version,
             state: filter,

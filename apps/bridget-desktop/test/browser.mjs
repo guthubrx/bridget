@@ -338,6 +338,12 @@ try{
   try{
     await page.locator('.childRow [data-act=openChildThread]').filter({hasText:'Alignement des façades'}).first().click()
     await page.locator('#overview .missionFeed').getByText('Les fenêtres sont alignées.').waitFor()
+    const missionFeed=page.locator('#overview .missionFeed')
+    assert.equal(await missionFeed.locator('time.msgTime[datetime]:visible').count(),3)
+    await missionFeed.locator('summary').first().click()
+    await missionFeed.locator('.publicStep summary').click()
+    await missionFeed.getByText('Deux fenêtres',{exact:true}).waitFor()
+    assert.equal(await missionFeed.locator('time.msgTime[datetime]:visible').count(),4)
     assert.equal(await page.locator('.childRow [aria-current=true]').count(),1)
     await page.locator('#overview [data-act=openDirect]').click()
     await page.getByText('Fil déjà rattaché',{exact:true}).first().waitFor()

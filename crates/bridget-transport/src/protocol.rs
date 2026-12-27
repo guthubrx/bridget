@@ -7305,6 +7305,16 @@ pub enum WrapperToDaemon {
         state: String,
         limit: u32,
     },
+    /// Consultation humaine d'une mission close, liée au dossier d'origine.
+    #[serde(rename = "delegation_journal_read")]
+    DelegationJournalRead {
+        version: u16,
+        task_id: String,
+        owner: String,
+        child: String,
+        project_root: String,
+        from_seq: u64,
+    },
     #[serde(rename = "delegation_halt_set")]
     DelegationHaltSet {
         version: u16,

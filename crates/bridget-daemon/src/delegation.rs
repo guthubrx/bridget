@@ -3692,6 +3692,12 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         Ok(found)
     }
 
+    /// Les anciennes consignes autorisées pour cette tâche, dans l'ordre des relèves.
+    pub(crate) fn past_missions(&self, task_id: &str) -> rusqlite::Result<Vec<String>> {
+        self.conn.prepare("SELECT mission FROM native_delegation_past_missions WHERE task_id=?1 ORDER BY rowid LIMIT ?2")?
+            .query_map(rusqlite::params![task_id,MAX_TASK_ROUNDS], |row| row.get(0))?.collect()
+    }
+
     /// O(log h + log n + B), h missions passées, n tâches et B octets du payload.
     pub fn past_mission_task(&self, mission: &str) -> Result<Option<Task>, String> {
         let payload: Option<String> = self.conn.query_row(

@@ -242,20 +242,33 @@ export function missionArgs({root,text,head,key,lifetime},options,models,policy=
   return args
 }
 
+function missionText(body){
+  const raw=cut(body,100000)
+  const mark='\n\nMission Bridget :\n'
+  return (raw.includes(mark)?raw.slice(raw.indexOf(mark)+mark.length):raw).split('\n\nExécute la mission ci-dessus')[0]
+}
+function journalTime(ts){
+  const date=typeof ts==='number'?(ts>1e12?ts:ts*1000):Date.parse(ts)
+  return Number.isFinite(date)&&date>0?date:undefined
+}
 // L'absence de référence de message est volontairement traitée comme une absence de preuve.
-export function publicEvents(entries,ref) {
+export function publicEvents(entries,ref,rounds) {
   if(!ref)return []
   const events=[]
   for(const entry of list(entries)){
-    if(entry.message_id!==ref)continue
+    if(entry.message_id!==ref&&!rounds?.includes(entry.message_id))continue
     const p=entry.payload||{}
-    const date=typeof entry.ts==='number'?(entry.ts>1e12?entry.ts:entry.ts*1000):Date.parse(entry.ts)
-    const time=Number.isFinite(date)?date:undefined
+    const time=journalTime(entry.ts)
     const kind=entry.event==='update'?p.kind:entry.event
     let type,text,output,input
     const raw=value=>typeof value==='string'?value:''
-    if(['text','commentary','progress','assistant_message'].includes(kind)) {
+    if(rounds&&kind==='turn_start'&&entry.message_id!==rounds[0]){
+      type='question';text=missionText(raw(p.body))
+    }else if(['text','commentary','progress','assistant_message','assistant'].includes(kind)) {
       type='note';text=raw(p.content??p.text)
+    }else if(kind==='plan'||kind==='approval'){
+      type='tool';text=raw(p.text||p.title||p.content)||(kind==='plan'?'Plan de travail':'Demande d’autorisation')
+      output=raw(p.description||p.output)
     }else if(['tool','tool_call','tool_result','command','command_execution'].includes(kind)){
       type='tool';text=raw(p.text||p.title||p.command||p.name||p.tool_type||p.content||'Outil')
       input=raw(p.input??p.command)
@@ -586,16 +599,37 @@ export class Bridge {
       return page
     }
     const closed={phase:link.phase,closed:true,events:[]}
+    const from=query.from??1
+    requireThat(Number.isSafeInteger(from)&&from>=1,'Position de lecture invalide.')
+    if(link.ended){
+      let archive
+      try{
+        archive=await this.read(p,['task','journal',task.task_id,task.owner,address,String(from),'--json'],8000)
+      }catch(error){
+        this.assert(p)
+        // Un ancien service peut encore servir le journal direct.
+        if(!/usage: bridget task|invalid_arguments/i.test(error.cause?.message||''))throw error
+      }
+      if(archive!==undefined){
+        requireThat(archive?.task_id,'Le service ne fournit pas le journal demandé.')
+        const {journal,owner,agent,message_id:ref,references=[ref]}=archive
+        requireThat(archive.task_id===task.task_id&&owner===task.owner&&agent===address&&ref&&Array.isArray(references)&&references.at(-1)===ref&&
+          (journal===null||journal?.agent===address&&journal.task_id===task.task_id&&Array.isArray(journal.entries)),
+          'Ce journal ne correspond plus à la mission sélectionnée.')
+        const next=journal?.next_seq
+        const notices=list(journal?.notices)
+        const more=Number.isSafeInteger(next)&&next>from&&notices.some(n=>String(n).startsWith('excerpt_limit:'))
+        return {...closed,archived:true,question:archive.question,questionTime:journalTime(archive.started),
+          answer:archive.answer,answerTime:journalTime(archive.ended),events:publicEvents(journal?.entries,ref,references),next,more,
+          partial:!journal||archive.round>references.length||(!more&&!journal.complete)||notices.some(n=>!String(n).startsWith('excerpt_limit:'))}
+      }
+    }
     const first=await read(1)
     if(!first)return closed
     const start=first.entries[0],ref=start?.message_id
     requireThat(start?.seq===1&&start.event==='turn_start'&&ref&&start.payload?.from===task.owner,
       'La demande d’origine du pilote ne figure pas dans ce journal.')
-    const raw=cut(start.payload.body,100000)
-    const mark='\n\nMission Bridget :\n'
-    const question=(raw.includes(mark)?raw.slice(raw.indexOf(mark)+mark.length):raw).split('\n\nExécute la mission ci-dessus')[0]
-    const from=query.from??1
-    requireThat(Number.isSafeInteger(from)&&from>=1,'Position de lecture invalide.')
+    const question=missionText(start.payload.body)
     const excerpt=from===1?first:await read(from)
     if(!excerpt)return closed
     const next=excerpt.next_seq??((excerpt.last_seq??from-1)+1)
@@ -605,7 +639,7 @@ export class Bridge {
     if(more&&from===1&&!tail)return {...closed,question,events:publicEvents(excerpt.entries,ref)}
     const firstRecent=tail?.entries[0]?.seq
     const latest=firstRecent>next?{from:firstRecent,events:publicEvents(tail.entries,ref),partial:!tail.complete}:null
-    return {phase:link.phase,question,events:publicEvents(excerpt.entries,ref),next,more,recent:latest,
+    return {phase:link.phase,question,questionTime:journalTime(start.ts),events:publicEvents(excerpt.entries,ref),next,more,recent:latest,
       partial:!more&&(excerpt.complete===false||notices.length>0)}
   }
   async attention(p,task){

@@ -11728,49 +11728,19 @@ fn needs_startup_diagnostic(task: &Task) -> bool {
         && task.remote_placement.is_some()
 }
 
-fn task_journal_with_worker_observation(
-    conn: &str,
-    request: &NativeDelegationRequest,
-    thread: Option<&str>,
+fn preserved_journal(
     state: &Arc<Mutex<DaemonState>>,
-) -> Result<Value, String> {
+    task: &Task,
+    from_seq: Option<u64>,
+    tail: Option<u32>,
+) -> Result<
+    (
+        crate::attach::JournalExcerpt,
+        Option<bridget_transport::protocol::WorkerCommandIdentity>,
+    ),
+    String,
+> {
     use std::collections::VecDeque;
-
-    let NativeDelegationRequest::TaskJournal {
-        target,
-        from_seq,
-        tail,
-    } = request
-    else {
-        return Err("invalid_request".into());
-    };
-    if target.is_empty()
-        || target.len() > 256
-        || target.chars().any(char::is_control)
-        || (from_seq.is_some() && tail.is_some())
-        || matches!(from_seq, Some(0))
-        || matches!(tail, Some(n) if !(1..=200).contains(n))
-    {
-        return Err("invalid_request".into());
-    }
-    let (owner, instance, task) = {
-        let st = state.lock().recover_poison();
-        recheck_attested_thread(&st, conn, thread)?;
-        let (owner, instance) =
-            live_connection_identity(&st, conn).ok_or("identity_unavailable")?;
-        let task = match st.delegation_store.get(target)? {
-            Some(task) => task,
-            None => st
-                .delegation_store
-                .for_child(target)?
-                .ok_or("task_unavailable")?,
-        };
-        if !can_own_task(&st, &task, &owner, &instance)? {
-            return Err("task_unavailable".into());
-        }
-        (owner, instance, task)
-    };
-
     let mut excerpt = crate::attach::JournalExcerpt::new(&task.child);
     excerpt.task_id = Some(task.task_id.clone());
     excerpt.source = Some("preserved_task_journal".into());
@@ -11789,7 +11759,7 @@ fn task_journal_with_worker_observation(
             }
         };
 
-    if let Some(start) = *from_seq {
+    if let Some(start) = from_seq {
         let mut cursor = start.saturating_sub(1);
         let mut through = cursor;
         let mut hit_limit = false;
@@ -11799,7 +11769,7 @@ fn task_journal_with_worker_observation(
                 break;
             }
             let (page, cmd) =
-                super::native_lineage::read_task_journal_until(state, &task, cursor, 100, deadline)
+                super::native_lineage::read_task_journal_until(state, task, cursor, 100, deadline)
                     .map_err(|_| "journal_unavailable")?;
             track_command(cmd)?;
             let page_next = page["next_seq"].as_u64().unwrap_or(cursor);
@@ -11850,7 +11820,7 @@ fn task_journal_with_worker_observation(
                 break;
             }
             let (page, cmd) =
-                super::native_lineage::read_task_journal_until(state, &task, cursor, 100, deadline)
+                super::native_lineage::read_task_journal_until(state, task, cursor, 100, deadline)
                     .map_err(|_| "journal_unavailable")?;
             track_command(cmd)?;
             if let Some(gap) = page.get("gap").filter(|g| !g.is_null())
@@ -11915,6 +11885,174 @@ fn task_journal_with_worker_observation(
         excerpt.next_seq = Some(excerpt.next_seq.unwrap_or(0).max(floor_next));
     }
 
+    Ok((excerpt, observed_command))
+}
+
+/// Ne lit ni chemin fourni par le client ni journal d'un agent homonyme.
+/// Un journal expiré ne doit pas faire disparaître le résultat durable.
+pub(super) fn closed_journal(
+    state: &Arc<Mutex<DaemonState>>,
+    conn: &str,
+    request: WrapperToDaemon,
+) -> Result<DaemonToWrapper, bridget_transport::protocol::DelegationControlRefusal> {
+    use bridget_transport::protocol::DelegationControlRefusal as E;
+    let WrapperToDaemon::DelegationJournalRead {
+        version: 1,
+        task_id,
+        owner,
+        child,
+        project_root,
+        from_seq,
+    } = request
+    else {
+        return Err(E::InvalidRequest);
+    };
+    if from_seq == 0
+        || from_seq > bridget_transport::protocol::HUMAN_LINEAGE_MAX_SEQ
+        || !std::path::Path::new(&project_root).is_absolute()
+        || project_root == "/"
+    {
+        return Err(E::InvalidRequest);
+    }
+    let snapshot = |st: &DaemonState| {
+        if control_client_actor(st, conn).is_none() {
+            return Err(E::HumanActorRequired);
+        }
+        let task = st
+            .delegation_store
+            .get(&task_id)
+            .map_err(|_| E::StoreUnavailable)?
+            .ok_or(E::TaskUnavailable)?;
+        let origin = if let Some(remote) = &task.remote_placement {
+            &remote.origin_cwd
+        } else if let Some(workspace) = &task.workspace {
+            &workspace.toplevel
+        } else {
+            &task.cwd
+        };
+        if !task.terminal()
+            || task.owner != owner
+            || task.child != child
+            || *origin != project_root
+            || task.mission.is_empty()
+        {
+            return Err(E::TaskUnavailable);
+        }
+        Ok(task)
+    };
+    let task = snapshot(&state.lock().recover_poison())?;
+    // Aucun verrou du maître pendant la lecture du poste.
+    let page = preserved_journal(state, &task, Some(from_seq), None);
+    let mut references = {
+        let st = state.lock().recover_poison();
+        let now = snapshot(&st)?;
+        if now.child_instance != task.child_instance
+            || now.owner_instance != task.owner_instance
+            || now.mission != task.mission
+            || now.remote_placement != task.remote_placement
+            || now.round != task.round
+            || matches!(&page,Ok((_,Some(c))) if remote_command_identity(&st,&now).ok().as_ref()!=Some(c))
+        {
+            return Err(E::TaskUnavailable);
+        }
+
+        st.delegation_store
+            .past_missions(&task_id)
+            .map_err(|_| E::StoreUnavailable)?
+    };
+    references.push(task.mission.clone());
+    let question = match &task.request {
+        NativeDelegationRequest::Delegate { task, .. } => Some(task),
+        NativeDelegationRequest::AutoDelegate(a) => Some(&a.task),
+        NativeDelegationRequest::AutoDelegateV2(a) => Some(&a.task),
+        _ => None,
+    };
+    let journal = page.ok().map(|(mut excerpt, _)| {
+        excerpt.entries.retain(|e| {
+            let Some(id) = e["message_id"].as_str() else {
+                return false;
+            };
+            if !references.iter().any(|r| r == id) {
+                return false;
+            }
+            let payload = &e["payload"];
+            match e["event"].as_str() {
+                Some("turn_start") => payload["from"].as_str() == Some(owner.as_str()),
+                Some("update") => matches!(
+                    payload["kind"].as_str(),
+                    Some(
+                        "text"
+                            | "commentary"
+                            | "progress"
+                            | "plan"
+                            | "approval"
+                            | "assistant_message"
+                            | "tool"
+                            | "tool_call"
+                            | "tool_result"
+                            | "command"
+                            | "command_execution"
+                            | "file"
+                            | "file_change"
+                            | "file_edit"
+                            | "artifact"
+                            | "refusal"
+                    )
+                ),
+                Some("assistant" | "tool_call" | "tool_result" | "file_change" | "refusal") => true,
+                _ => false,
+            }
+        });
+        excerpt
+    });
+    let result = serde_json::json!({"task_id":task_id,"agent":child,"owner":owner,"message_id":task.mission,
+        "references":references, "question":question,"started":if task.round_no()>1 {task.created_at} else {task.mission_issued_at.unwrap_or(task.created_at)},
+        "answer":task.result,"ended":task.completed_at,"journal":journal,"round":task.round_no()});
+    Ok(DaemonToWrapper::NativeDelegationResult { result })
+}
+
+fn task_journal_with_worker_observation(
+    conn: &str,
+    request: &NativeDelegationRequest,
+    thread: Option<&str>,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Result<Value, String> {
+    let NativeDelegationRequest::TaskJournal {
+        target,
+        from_seq,
+        tail,
+    } = request
+    else {
+        return Err("invalid_request".into());
+    };
+    if target.is_empty()
+        || target.len() > 256
+        || target.chars().any(char::is_control)
+        || (from_seq.is_some() && tail.is_some())
+        || matches!(from_seq, Some(0))
+        || matches!(tail, Some(n) if !(1..=200).contains(n))
+    {
+        return Err("invalid_request".into());
+    }
+    let (owner, instance, task) = {
+        let st = state.lock().recover_poison();
+        recheck_attested_thread(&st, conn, thread)?;
+        let (owner, instance) =
+            live_connection_identity(&st, conn).ok_or("identity_unavailable")?;
+        let task = match st.delegation_store.get(target)? {
+            Some(task) => task,
+            None => st
+                .delegation_store
+                .for_child(target)?
+                .ok_or("task_unavailable")?,
+        };
+        if !can_own_task(&st, &task, &owner, &instance)? {
+            return Err("task_unavailable".into());
+        }
+        (owner, instance, task)
+    };
+
+    let (excerpt, observed_command) = preserved_journal(state, &task, *from_seq, *tail)?;
     {
         let st = state.lock().recover_poison();
         recheck_attested_thread(&st, conn, thread)?;
