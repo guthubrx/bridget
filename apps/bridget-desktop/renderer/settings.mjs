@@ -481,13 +481,15 @@ function durationFields(policy,index){
 }
 async function devices(host){
   const data=await api.devices()
-  const portals=data.stations.filter(row=>row.origin)
+  const portals=data.stations.filter(row=>row.origin&&!row.unavailable)
   host.innerHTML=head('Associer un navigateur','Repérez le nom indiqué dans le navigateur. Cliquez sur « Afficher un code » sur la même ligne. Le code est valable cinq minutes, une seule fois.')+
     (data.incoming===false?note('Votre poste reste accessible ici. Les autres postes pourront le joindre dès que la connexion privée sera disponible.'):'')+
     portals.map((r,i)=>'<div class="device block"><div class="line wrap"><strong>'+esc(r.label)+'</strong><span class="gap"></span>'+
       '<button class="bt outlined" data-code="'+i+'">Afficher un code</button></div><p class="copyable">'+esc(r.origin)+'/bureau/</p><div class="pairCode" role="status"></div>'+durationFields(r.policy,i)+'</div>').join('')+
     '<div class="stack"><h3>Appareils associés</h3>'+(data.devices.length?data.devices.map((r,i)=>
       '<div class="line wrap device"><span class="grow"><b>'+esc(r.name)+'</b><small>'+esc(r.stationLabel||current.label)+' · '+esc(stamp(r.last))+'</small></span>'+
+      (!browser&&typeof r.control==='boolean'?check('control'+i,'Contrôle complet du Mac',r.control,
+        'Permet de gérer Silenio, les appareils et les transferts depuis ce navigateur. Le coffre garde sa propre autorisation.'):'')+
       '<button class="bt danger" data-revoke="'+i+'">Retirer</button></div>').join(''):note('Aucun navigateur associé.'))+'</div>'+
     (data.unavailable?.length?note('Appareils non vérifiés sur '+data.unavailable.join(', ')+'.'):'')+
     (browser?'<div class="stack"><h3>Ce navigateur</h3>'+note('Il ouvre votre bureau par '+window.location.host+'. Après déconnexion, il faudra un nouveau code. Vos fils et les brouillons enregistrés restent sur leurs postes.')+
@@ -518,6 +520,19 @@ async function devices(host){
       box.dataset.expires=String(data.expires)
     }catch(error){box.innerHTML=errorHtml(error)}finally{el.disabled=false}
   }
+  if(!browser)data.devices.forEach((row,i)=>{
+    const el=host.querySelector('input[name="control'+i+'"]')
+    if(!el)return
+    el.onchange=async()=>{
+      el.disabled=true
+      try{
+        const result=await api.browserControl({station:row.station,id:row.id,enabled:el.checked})
+        row.control=el.checked=result.enabled
+        toast(result.enabled?'Contrôle autorisé. Actualisez le navigateur.':'Contrôle retiré.')
+      }catch(error){el.checked=row.control;fail(error)}
+      finally{el.disabled=false}
+    }
+  })
   for(const el of host.querySelectorAll('[data-revoke]'))el.onclick=async()=>{
     el.disabled=true
     const row=data.devices[Number(el.dataset.revoke)]

@@ -17,6 +17,7 @@ import { requireThat } from './store.mjs'
 import { enabled } from './bridge.mjs'
 import { createReceiptReader } from '../renderer/checks.mjs'
 import { readRequest, checkRequest, checkAnchors, json, replyFailure, handleRemote, deviceCommands, exclusive, whileListening } from './network.mjs'
+import { browserControls } from './browser-control.mjs'
 import { Devices, createPortal } from './web.mjs'
 import { anchorScope,localReferences,verifiedLinks } from './anchors.mjs'
 import { accountManager } from './accounts.mjs'
@@ -122,6 +123,7 @@ export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli
     navigation=new BrowserHub({id,roots:()=>service.store.all('SELECT root,name FROM projects'),
       banned:[portal?.origin,...(config.peers||[]).map(p=>p.origin)].filter(Boolean).map(s=>new URL(s).hostname)})
     const devices=new Devices(service.store)
+    const controls=browserControls(service.store,config,manage)
     devices.onRevoke=device=>{
       mesh?.forget(device)
       vault?.forget(device)
@@ -206,6 +208,17 @@ export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli
       requireThat(q&&typeof q==='object','Opération inconnue.')
       const sender=config.peers?.find(p=>p.id===from)
       const control=from===id||sender?.control===true
+      if(q.action==='browserProof'){
+        requireThat(control&&sender,'Seul un poste de contrôle peut autoriser le navigateur.')
+        return controls.proof(from,q.device,true)
+      }
+      if(q.action==='browserCommand'){
+        requireThat(sender,'Poste non associé.')
+        return controls.accept(from,q,control,{rpc,devices,transfer:(name,params)=>{
+          requireThat(transferCommands.includes(name),'Commande inconnue.')
+          return transfer.command(name,params)
+        }})
+      }
       if(q.action==='vault'||q.action==='vaultDeliver'){
         requireThat(vault,'Le coffre est indisponible sur ce poste.')
         return vault.admin(from,q)
@@ -295,7 +308,7 @@ export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli
         requireThat(portal,'L’accès par navigateur n’est pas configuré sur ce poste.')
         return q.value===undefined?devices.policy():devices.configure(q.value)
       }
-      if(q.action==='list')return devices.list()
+      if(q.action==='list')return devices.list().map(row=>({...row,canGrant:config.tools===true&&portal?.requireSSO===true}))
       if(q.action==='revoke')return devices.revoke(q.id)
       if(q.action==='issue'){
         requireThat(portal,'L’accès par navigateur n’est pas configuré sur ce poste.')
@@ -388,7 +401,22 @@ export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli
       const target=q.station||id
       requireThat(!Object.hasOwn(q.params,'_expectedStation')||q.params._expectedStation===target,
         'Le poste demandé ne correspond plus au destinataire. Action annulée, rouvrez le fil.')
-      if(device&&deviceCommands.has(q.name)&&(!q.station||q.station===id))return service.commands[q.name](q.params)
+      if(q.name==='browserControl'){
+        requireThat(!device&&!q.station,'Autorisez le navigateur sur le Mac.')
+        return controls.set(q.params)
+      }
+      if(device&&deviceCommands.has(q.name)&&(!q.station||q.station===id)){
+        const dest=q.params.station
+        if(q.name==='devices')return service.commands.devices(device)
+        if(dest&&dest!==id&&controls.proof(dest,device))
+          return controls.request(dest,device,q.name,{...q.params,_expectedStation:dest})
+        return service.commands[q.name](q.params)
+      }
+      if(q.name==='browserAccess'&&target===id)return {enabled:false,silenio:true}
+      if(device&&target!==id&&(q.name==='browserAccess'||transferCommands.includes(q.name)||
+        ['silenioSetKey','silenioClearKey'].includes(q.name)&&controls.proof(target,device))){
+        return controls.request(target,device,q.name,{...q.params,_expectedStation:target})
+      }
       q={...q,params:{...q.params,_expectedStation:target}}
       if(q.station&&q.station!==id){
         requireThat(mesh,'Poste inaccessible.')
@@ -406,13 +434,20 @@ export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli
       syncControl:({action})=>sync.control(action),
       changes:()=>({revision}),
       hasTerminal:service.hasTerminal,
-      devices:async()=>{
+      devices:async(input)=>{
+        const device=typeof input==='string'?input:null
         const stations=list()
         const entries=await Promise.all(stations.map(async row=>{
           try{
+            if(device&&row.id!==id&&controls.proof(row.id,device)){
+              const data=await controls.request(row.id,device,'devices',{_expectedStation:row.id})
+              row.policy=data.policy
+              return data.entries.map(item=>({...item,station:row.id,stationLabel:row.label}))
+            }
             const entries=await manage(row.id,{action:'list'})
             if(row.origin)row.policy=await Promise.resolve().then(()=>manage(row.id,{action:'policy'})).catch(()=>null)
-            return entries.map(item=>({...item,station:row.id,stationLabel:row.label}))
+            return entries.map(item=>({...item,station:row.id,stationLabel:row.label,
+              ...(!device&&row.id!==id&&item.canGrant?{control:controls.enabled(row.id,item.id)}:{})}))
           }catch{row.unavailable=true;return []}
         }))
         return {stations,devices:entries.flat(),incoming:mesh?.incoming?.(),unavailable:stations.filter(row=>row.unavailable).map(row=>row.label)}

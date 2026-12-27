@@ -12,6 +12,7 @@ import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 import { heldList,refChips } from './branches.mjs'
 import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
+import { canTransfer } from './transfer.mjs'
 import { composerSilenioMarkup } from './silenio-ui.mjs'
 
 import { childrenOf,waitingChildren,dictation,dictationModule,registerDictation } from './composer-tools.mjs'
@@ -269,7 +270,7 @@ function paintControls(){
     (localDraft()?'Hors ligne. Les messages texte restent sur cet appareil.':
       'Hors ligne · Lecture seule au '+new Date(s.offline).toLocaleString('fr-FR'))+'</span>':
     locked()?'<div class="line wrap">'+icon('LockKeyhole')+'<span>Lecture seule · '+(moved?'Transfert vers ':'Préparation pour ')+esc(peer?.label||'l’autre poste')+'</span>'+
-      (!browser?button('transfer','ArrowRightLeft','Voir le transfert','Vérifier le poste responsable et reprendre la même passation.','small outlined',owner.id):
+      (canTransfer()?button('transfer','ArrowRightLeft','Voir le transfert','Vérifier le poste responsable et reprendre la même passation.','small outlined',owner.id):
         moved&&peer?button('follow','ArrowRight','Ouvrir','Retrouver le fil sur son nouveau poste.','small outlined',owner.id):'')+'</div>':
     disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Paramètres > Projets pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):
     unlaunched?'<span>Bridget Desktop n’a pas encore le droit de lancer des agents.</span>'+launchNote():'')

@@ -1,6 +1,8 @@
 import { $, all, api, state as s, esc, icon, button, menuAction as item, register, go, popup, dismiss,
   dialog, closeDialog, select, check, note, errorHtml, waiting, toast, fail, clamp } from './ui.mjs'
 
+import { browserAccess } from './client.mjs'
+
 const PROFILE_LABELS = { prudent: 'Prudent', equilibre: 'Équilibré', lisible: 'Lisible' }
 const MODE_LABELS = { jetons: 'Jetons réversibles', biffure: 'Biffure irréversible' }
 const NATURE_LABELS = { manuel: 'Manuel', personnel: 'Personnel', annuaire: 'Annuaire', auto: 'Automatique', exceptions: 'Exceptions' }
@@ -369,6 +371,9 @@ export async function renderSilenioSettings(host) {
     return
   }
 
+  const access = async () => (await browserAccess())?.silenio ?? null
+  let canManage = await access()
+  if (!host.isConnected) return
   let activeTab = 'protection'
   let editingKey = !s.silenio.configured
 
@@ -400,7 +405,10 @@ export async function renderSilenioSettings(host) {
     let bodyHtml = ''
     if (activeTab === 'protection') {
       const keyPrimary = !st.configured
-      const keyCard = editingKey
+      const keyCard = !canManage
+        ? note(canManage === null ? 'Accès à la clé non vérifié. Actualisez Silenio avant de saisir une clé.'
+          : 'Pour gérer la clé ici, ouvrez Paramètres puis Appareils dans le Bureau du Mac. Activez « Contrôle complet du Mac » pour ce navigateur, puis cliquez sur Actualiser.')
+        : editingKey
           ? '<form class="silenioCard stack" data-silenio-key-form>' +
             '<h3>Clé API Silenio</h3>' +
             note('Créez une clé projet dans Silenio (onglet Accès API), puis collez-la ici. Bridget la valide et la conserve sur le poste sélectionné.') +
@@ -486,6 +494,7 @@ export async function renderSilenioSettings(host) {
 
     $('[data-silenio-refresh]', host)?.addEventListener('click', async () => {
       try {
+        canManage = await access()
         s.silenio = await api.silenioStatus({ force: true })
         paint()
         await go('composerControls')

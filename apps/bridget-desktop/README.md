@@ -284,3 +284,9 @@ Dans le Bureau du Mac, ouvrez **Coffre** avec la clé en haut ou tapez `/secret`
 Utilisez directement le coffre pour un mot de passe ordinaire. Le repérage automatique ne reconnaît pas toute valeur privée et ne couvre pas les images, les pièces ou le presse-papiers du système. Ne partagez que la fenêtre du Bureau. Les autres applications et les dialogues du système restent en dehors de son contrôle. Choisissez un service et un poste de confiance. Verrouiller interdit le prochain usage, mais ne peut pas retirer une valeur déjà transmise.
 
 Le contrat d'installation et les cas à vérifier figurent dans [le parcours du coffre](../../specs/351-keepassxc-diffusion/quickstart.md).
+
+### Contrôle du Bureau du Mac depuis le Web
+
+Dans l’application du Mac, ouvrez **Paramètres > Appareils**. Sur la ligne du navigateur déjà associé au portail authentifié, activez **Contrôle complet du Mac**. Vérifiez le nom du navigateur, son portail et sa dernière activité. En cas de doute, retirez l’association et créez-en une nouvelle. Actualisez le navigateur. Vous pouvez alors gérer la clé Silenio, les appareils et les transferts du Mac dans le portail habituel.
+
+Le droit est désactivé par défaut. Le retirer sur le Mac bloque la commande suivante, même dans un onglet ouvert. Une nouvelle association, même sous le même nom, ne récupère aucun droit. Le portail authentifié conserve une preuve privée par navigateur et par destination. Le Mac contrôle cette preuve à chaque opération. Le portail fait partie des services de confiance. La clé Silenio transite par le portail et la liaison privée vers le Mac, qui la vérifie et la conserve. Le coffre garde sa propre autorisation. Le terminal reste dans l’application.
