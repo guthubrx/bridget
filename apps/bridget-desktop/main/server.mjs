@@ -1,3 +1,4 @@
+import {macKit} from './voix-mac.mjs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { vaultHost } from './vault-host.mjs'
@@ -55,7 +56,7 @@ function configOf(dir){
   const config=JSON.parse(readFileSync(file,'utf8'))
   return {...config,retirements:verifiedRetirements(dir,config)}
 }
-export async function startStation({dir,config=configOf(dir),binary,cli,env,network,measure,accountRequest=localAccounts,cacheRoot}){
+export async function startStation({dir,voiceKit,config=configOf(dir),binary,cli,env,network,measure,accountRequest=localAccounts,cacheRoot}){
   const {id,label,portal}=config
   requireThat(stationId(id)&&typeof label==='string','Nom de poste invalide.')
   const effectiveCacheRoot=cacheRoot??config.cacheRoot??(isStandardProfileDir(dir)?defaultSystemCacheRoot():join(dir,'cache'))
@@ -114,7 +115,7 @@ export async function startStation({dir,config=configOf(dir),binary,cli,env,netw
   }
   try{
     let transfer
-    service=desktopService({dir,binary,cli,env,emit,stationLabel:label,tracer,cacheRoot:effectiveCacheRoot,
+    service=desktopService({dir,binary,voiceKit,cli,env,emit,stationLabel:label,tracer,cacheRoot:effectiveCacheRoot,
       isTransferActive:()=>Boolean(transfer?.pending?.size),isClosing:()=>closing,checkpoint:()=>sync?.checkpoint,
       pick:async()=>local.getStore()?.files||(local.getStore()?.folder?[await service.browse(local.getStore().folder)]:[]),
       confirm:async()=>local.getStore()?.confirmed===true})
@@ -555,7 +556,9 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   process.umask(0o077)
   const dir=resolve(process.argv[2])
   const binary=join(dirnameOfServer(),'../../bridget-desktop-link')
-  const station=await startStation({dir,binary})
+  const resources=resolve(dirnameOfServer(),'../..')
+  const voiceKit=resources.endsWith('/Contents/Resources')?macKit(resources):null
+  const station=await startStation({dir,binary,voiceKit})
   for(const signal of ['SIGTERM','SIGINT'])process.once(signal,()=>station.stop().catch(()=>{process.exitCode=1}))
 }
 function dirnameOfServer(){return fileURLToPath(new URL('.',import.meta.url))}

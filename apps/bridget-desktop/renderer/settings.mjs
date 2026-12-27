@@ -56,6 +56,7 @@ function clearOffline(){
   if(enabled('bridget'))api.connect({id:s.p.id}).then(r=>s.online.set(s.p?.id,r.connected)).catch(e=>toast(e.message,true))
 }
 function general(host){
+  switcher(host,'Confirmer l’arrêt d’une réponse','Demander confirmation quand vous cliquez sur le bouton Arrêter dans la zone de saisie.',s.prefs.confirmStop===true,v=>write({confirmStop:v}))
   switcher(host,'Aide au survol','Afficher la source et l’effet des commandes lorsque la souris s’arrête dessus.',s.prefs.hints!==false,v=>write({hints:v}))
   switcher(host,'Ouvrir les liens dans le navigateur habituel','Sinon les liens web s’ouvrent dans le volet droit isolé.',!!s.prefs.externalLinks,v=>write({externalLinks:v}))
   host.insertAdjacentHTML('beforeend',head('Liaisons par défaut','Les projets qui ont leur propre réglage le conservent. Le modèle local reste disponible indépendamment des liaisons.'))
@@ -616,7 +617,7 @@ function settings(id='',node){
   const p=()=>!!s.p
   const appearance=window.ThemeKit.creerSectionApparence(theme,{groupe:'Bureau',ordre:2,description:'Choisir les thèmes clair et sombre et la présentation des icônes.'})
   let sections=[
-    section('general','Général','Bureau','gear',1,['liens','dossiers','ouverture','survol','liaisons'],general),appearance,
+    section('general','Général','Bureau','gear',1,['liens','dossiers','ouverture','survol','liaisons','stop','arrêt','confirmation'],general),appearance,
     section('fonts','Polices','Bureau','book',2.5,['taille','lecture','caractères','texte','code','terminal','zoom','saisie'],fontSettings),
     ...(stations?[section('devices','Appareils','Bureau','key',5,
       ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],devices),

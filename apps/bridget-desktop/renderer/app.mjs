@@ -309,7 +309,7 @@ async function incoming(e){
 }
 async function start(){
   startTypography()
-  setAsker(askDialog)
+  setAsker(askDialog,()=>s.prefs?.confirmStop===true)
   await initialize()
   if(browser)openOutbox(stations?.outboxOwner,current?.id)
   try{Object.assign(s,await api.tree())}

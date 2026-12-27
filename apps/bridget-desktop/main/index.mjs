@@ -1,3 +1,4 @@
+import {macKit,localDictation} from './voix-mac.mjs'
 import { BrowserHub } from './browser.mjs'
 import { app, clipboard, BrowserWindow, ipcMain, dialog, Menu, Notification, shell, WebContentsView, session } from 'electron'
 import { basename, join, resolve } from 'node:path'
@@ -98,11 +99,16 @@ function webPanel(win,emit) {
   }}
 }
 
-function desktopMenu(emit) {
+function desktopMenu(emit,kit) {
   const cmd=(label,accelerator,action)=>({label,accelerator,click:()=>emit({type:'shortcut',action})})
   const menus=[
     {label:'Bridget Desktop',submenu:[
       {label:'À propos de Bridget Desktop',role:'about'},
+      ...(kit?[{label:'Ouvrir Voix…',click:async()=>{
+        const client=kit.ouvrir('Bridget')
+        try{await client.gerer()}catch{dialog.showErrorBox('Voix','Ouverture de Voix impossible sur ce Mac.')}
+        finally{await client.fermer()}
+      }}]:[]),
       cmd('Paramètres…','CmdOrCtrl+,','settings'),{type:'separator'},
       {role:'hide',label:'Masquer Bridget Desktop'},{role:'hideOthers',label:'Masquer les autres'},
       {role:'unhide',label:'Tout afficher'},{type:'separator'},{role:'quit',label:'Quitter Bridget Desktop'}]},
@@ -120,9 +126,11 @@ function desktopMenu(emit) {
 }
 
 function openDesktop(){
+  const kit=app.isPackaged&&!checking?macKit(process.resourcesPath):null
+  const microphone=kit&&localDictation(kit)
   const win=new BrowserWindow({width:1420,height:908,minWidth:780,minHeight:560,title:'Bridget Desktop',
     show:false,backgroundColor:'#F7F8FC',titleBarStyle:'hiddenInset',trafficLightPosition:{x:16,y:17},
-    webPreferences:{...security,preload:join(root,'preload.cjs'),spellcheck:true}})
+    webPreferences:{...security,additionalArguments:kit?['--bridget-voix']:[],preload:join(root,'preload.cjs'),spellcheck:true}})
   let closing=false,ending=false,ready=false,service
   const activate=()=>{if(!checking&&!win.isDestroyed()){if(win.isMinimized())win.restore();win.show();win.focus()}}
   const notifications=new Set()
@@ -143,12 +151,18 @@ function openDesktop(){
   const pick=async kind=>kind==='vault'?(await dialog.showOpenDialog(win,{properties:['openFile'],
     title:'Ouvrir mon coffre KeePassXC',filters:[{name:'Coffre KeePassXC',extensions:['kdbx']}]})).filePaths:(await dialog.showOpenDialog(win,{properties:kind==='directory'?['openDirectory']:['openFile','multiSelections'],
     title:kind==='directory'?'Ouvrir un projet':'Joindre au message'})).filePaths
-  const confirm=async(message,detail,action)=>(await dialog.showMessageBox(win,{message,detail,buttons:['Annuler',action],defaultId:0,cancelId:0,
-    type:'question',noLink:true})).response===1
+  const confirm=async(message,detail,action,responseStop=false)=>{
+    if(responseStop){
+      const prefs=shared?(await service.call('tree')).prefs:service.store.pref('prefs')
+      if(prefs?.confirmStop!==true)return true
+    }
+    return (await dialog.showMessageBox(win,{message,detail,buttons:['Annuler',action],defaultId:0,cancelId:0,
+      type:'question',noLink:true})).response===1
+  }
   const web=webPanel(win,emit)
   const shared=existsSync(configuration(dir))||existsSync(retirementDirectory(dir))
   const release=shared?null:exclusive(dir)
-  service=shared?connectWindow({dir,emit,pick,confirm}):desktopService({dir,binary,emit,pick,confirm})
+  service=shared?connectWindow({dir,emit,pick,confirm}):desktopService({dir,binary,voiceKit:kit,emit,pick,confirm})
   if(!shared){
     const localBrowser=new BrowserHub({id:'local',roots:()=>service.store.all('SELECT root,name FROM projects')})
     service.commands.browser=q=>localBrowser.handle({...q,_expectedStation:'local'},'desktop')
@@ -201,7 +215,19 @@ function openDesktop(){
     }
     catch(e){return {ok:false,error:String(e.message||'La commande a échoué.').slice(0,2000)}}
   })
-  desktopMenu(emit)
+  desktopMenu(emit,kit)
+  if(microphone){
+    ipcMain.handle('desktop:dictation',async(e,action)=>{
+      if(ending||e.sender!==win.webContents||!e.senderFrame||e.senderFrame!==win.webContents.mainFrame||e.senderFrame.url!==entry)throw Error('Fenêtre non autorisée.')
+      if(action==='cancel')return microphone.cancel()
+      if(action!=='listen')throw Error('Action inconnue.')
+      try{return await microphone.listen(()=>!ending&&!win.isDestroyed()&&win.isFocused())}
+      catch{throw Error('Impossible de dicter. Vérifiez Voix et l’accès au micro.')}
+    })
+    win.on('blur',microphone.cancel)
+    win.webContents.on('render-process-gone',microphone.cancel)
+    win.webContents.on('did-start-loading',microphone.cancel)
+  }
   const closeVault=()=>{if(shared)service.call('vaultClosed').catch(()=>{})}
   win.webContents.on('render-process-gone',closeVault)
   win.webContents.on('did-start-navigation',event=>{if(ready&&event.isMainFrame&&!event.isSameDocument)closeVault()})
@@ -236,6 +262,8 @@ function openDesktop(){
   })
   win.on('closed',()=>{
     ending=true
+    microphone?.cancel()
+    ipcMain.removeHandler('desktop:dictation')
     ipcMain.removeHandler('desktop:call')
     web.close()
     Promise.resolve(service.close()).then(()=>release?.()).catch(e=>console.error(e.message))

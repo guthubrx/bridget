@@ -14,7 +14,7 @@ import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } 
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
 import { composerSilenioMarkup } from './silenio-ui.mjs'
 
-import { childrenOf,waitingChildren,dictation,dictationModule } from './composer-tools.mjs'
+import { childrenOf,waitingChildren,dictation,dictationModule,registerDictation } from './composer-tools.mjs'
 
 let editor=null
 let cachedVoices=null
@@ -165,7 +165,7 @@ function dictationControl(){
   const slot=$('.dictationSlot')
   if(!slot)return
   const html=dictationModule()?button('dictate',editor?.recording?'Square':'Mic','',
-    editor?.recording?'Annuler la dictée. Le texte en cours sera ignoré.':'Dicter avec votre module. Le texte sera ajouté ici sans envoi.',
+    editor?.recording?'Annuler la dictée. Le texte en cours sera ignoré.':'Dicter une phrase avec Voix. Le texte sera ajouté ici sans envoi.',
     'dictationButton',null,'aria-pressed="'+!!editor?.recording+'"'):''
   paintBlock(slot,html)
 }
@@ -760,6 +760,11 @@ function mobileComposerTools(_id,el){
   popup(el,model+voice+mission)
 }
 export function startComposer(){
+  if(!browser&&window.desktop.dictateNative)registerDictation(async({signal})=>{
+    const cancel=()=>window.desktop.cancelDictation().catch(()=>{})
+    signal.addEventListener('abort',cancel,{once:true})
+    try{return await window.desktop.dictateNative()}finally{signal.removeEventListener('abort',cancel)}
+  })
   document.addEventListener('typography',size)
   document.addEventListener('dictation-change',()=>{editor?.speech?.stop();dictationControl()})
   register({dictate,childRequest,stopTurn})

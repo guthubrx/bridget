@@ -1,3 +1,4 @@
+import {sharedSpeech} from './voix-mac.mjs'
 import { layouts } from './layouts.mjs'
 import { readMarks,updateMark,markPicture } from './marks.mjs'
 import { createHash,randomUUID } from 'node:crypto'
@@ -40,7 +41,7 @@ function runtimeFields(data={}){
 }
 function safeSettings(value={}) {
   const o={}
-  for(const k of ['bridget','kairn','iris','readOnly','autoSummary','autoTitle','brief','hints','notify','externalLinks','desktopNotifications','spokenBriefDisabled']){
+  for(const k of ['bridget','kairn','iris','readOnly','autoSummary','autoTitle','brief','hints','notify','externalLinks','desktopNotifications','confirmStop','spokenBriefDisabled']){
     if(typeof value[k]==='boolean')o[k]=value[k]
   }
   for(const k of ['writer','voice','summaryInstructions','titleInstructions','kairnProject','kairnUrl','consoleUrl']){
@@ -85,7 +86,7 @@ export function permission(job,id,choice,shown) {
   return {...h,kind:'permission',choice}
 }
 
-export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabel,tracer=null,cacheRoot,isTransferActive=null,isClosing,checkpoint}) {
+export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,stationLabel,tracer=null,cacheRoot,isTransferActive=null,isClosing,checkpoint}) {
   const s=new Store(join(dir,'desktop.db'))
   const workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,binary})
@@ -102,7 +103,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       return Boolean(eff.enabled&&eff.maskLocal)
     }catch{return false}
   }
-  const local=new Local(workspace,{cli,env,audioCacheDir:join(dir,'audio-cache'),isSilenioProtected,isSilenioLocalMasked})
+  const local=new Local(workspace,{cli,env,sharedVoice:sharedSpeech(voiceKit),audioCacheDir:join(dir,'audio-cache'),isSilenioProtected,isSilenioLocalMasked})
   const links=new Links(s)
   let stopping=false,prompt=null,preparing=null,draining=null
   const safeEmit=msg=>{
@@ -387,7 +388,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
     receipt:({key})=>publicJob(s.job(key)),
     inspect:async({key})=>publicJob(await actions.inspect(key)),
     intervene:async({key,operation,args,thread:threadId,control})=>{
-      if(operation==='cancel'&&!await confirm('Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt'))return null
+      if(operation==='cancel'&&!await confirm('Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt',!!control))return null
       if(control!==undefined){
         requireThat(operation==='cancel'&&uuid(threadId)&&!key,'Action inconnue pour cette réponse.')
         return actions.stop(threadId,control)
@@ -442,6 +443,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       // Une fenêtre antérieure peut ignorer ce réglage. Seul un choix
       // explicite peut raccourcir la protection des résultats techniques.
       const saved=s.setPref('prefs',safeSettings({...prefs,
+        confirmStop:typeof prefs.confirmStop==='boolean'?prefs.confirmStop:previous.confirmStop,
         retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays}))
       disconnect()
       if(String(saved.voice||'').trim()!==prevVoice){
@@ -619,7 +621,7 @@ export function desktopService({dir,binary,emit,pick,confirm,env,cli,stationLabe
       await closeTerminals()
       stopping=true
       workspace.uploads.close()
-      bridge.close();local.close()
+      bridge.close();await local.close()
       s.close()
     },
     importing:()=>archive.busy,
