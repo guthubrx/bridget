@@ -198,9 +198,10 @@ export function childLinks(rows,contacts,jobs,directory) {
     const candidates=[...new Set(parent.length?parent:linked)]
     if(candidates.length!==1)continue
     const member=members.get(row.child)
+    const saved=member?null:contacts.find(a=>a.address===row.child)
     const phase=ended||({queued:'accepted',starting:'accepted',running:'working',working:'working',
       waiting_for_children:'working',suspended:'paused',quota_wait:'paused'})[row.state]||'unknown'
-    result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,phase,ended:!!ended,name:member?.name||'Mission de l’agent',
+    result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,linked:saved?.id,phase,ended:!!ended,name:member?.name||saved?.name||'Mission de l’agent',
       machine:member?.host,model:member?.model,age:row.age_secs,deadline:row.deadline_in_secs})
     known.add(row.task_id)
   }
@@ -549,7 +550,7 @@ export class Bridge {
   }
   async subagents(p){
     this.assert(p)
-    const contacts=this.store.all("SELECT id,address FROM agents WHERE project=? AND kind='contact'",p.id)
+    const contacts=this.store.all("SELECT id,address,name FROM agents WHERE project=? AND kind='contact'",p.id)
     const jobs=this.store.all(`SELECT DISTINCT j.task,j.child,
       CASE j.kind WHEN 'delegate' THEN substr(json_extract(j.payload,'$.question'),1,120) END AS 'by',
       CASE j.kind WHEN 'mission' THEN json_extract(j.payload,'$.target') ELSE t.agent END AS owner

@@ -319,7 +319,16 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       }
       return s.agent(projectId,cleaned)
     },
-    newThread:async({agent,title})=>{
+    newThread:async({agent,title,childAddress})=>{
+      if(childAddress!==undefined){
+        // Consultation du fil direct, sans réveil de l’agent. Deux ouvertures
+        // concurrentes retrouvent le même fil, même après une passation.
+        const a=s.must('agents',agent)
+        requireThat(a.kind==='contact'&&uuid(childAddress)&&a.address===childAddress,'Ce sous-agent a changé. Actualisez la liste.')
+        const direct=s.one('SELECT id FROM threads WHERE agent=? AND target=? AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1',agent,agent)
+        if(direct)return s.getThread(direct.id)
+        return s.newThread(agent,title)
+      }
       const created=s.newThread(agent,title)
       if(typeof bridge.setAgentDormant==='function'){
         const a=s.one('SELECT * FROM agents WHERE id=?',created.agent)

@@ -402,7 +402,8 @@ export function startMosaic(){
       const {key,index,position}=typeof q==='string'?{key:q,index:board?.focus||0,position:'right'}:q
       if(board&&leaves(board).length>=4&&position!=='center')throw Error('Ajoutez un onglet au centre de la zone.')
       const r=await go('childThread',key)
-      if(!r||snapshot!==board)return
+      if(snapshot!==board)return
+      if(!r)throw Error('Aucun fil direct disponible. Consultez les détails de la mission.')
       await split({post:here(),id:r},index,position)
     }
   })

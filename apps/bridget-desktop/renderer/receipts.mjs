@@ -1,10 +1,10 @@
-import { $,all,state as s,api,esc,icon,button,go,register,toast,formDialog,dialog,closeDialog,actForm,enabled,
+import { $,all,state as s,api,agent,project,esc,icon,button,go,register,toast,formDialog,dialog,closeDialog,actForm,enabled,
   note,row,waiting,errorHtml,empty,fail,stamp,statusNames,done,submit,fold,duration } from './ui.mjs'
 import { heading } from './integrations.mjs'
 import { effortName,engineName,modelLabel } from './picker.mjs'
 import { workLink } from './mission.mjs'
 import { accountName,displayMachine } from './subscriptions.mjs'
-import { remote,current } from './client.mjs'
+import { remote,current,viewEpoch } from './client.mjs'
 
 const verdicts={decision:'Décision attendue',unknown:'Issue à vérifier',accepted:'Admis par Bridget',delivered:'Message remis',finished:'Fin confirmée',
   working:'En cours',failed:'Interruption confirmée',cancelled:'Annulation confirmée',refused:'Demande refusée',paused:'Travail suspendu',emitted:'Envoi en cours',prepared:'Préparation'}
@@ -267,16 +267,40 @@ async function chooseRole(value){
 function contact(p,address){
   return address&&s.agents.find(a=>a.project===p.id&&a.address===address)
 }
+// Les anciens postes créent un fil à chaque appel de newThread, même
+// pour une simple consultation. Chercher dans la liste en lecture seule.
+async function directThread(record){
+  let offset=0,latest
+  do{
+    const page=await api.list({agent:record.id,project:record.project,archived:false,offset})
+    for(const f of page.rows){
+      if(f.agent!==record.id||f.target!==record.id||f.project!==record.project||f.archived)continue
+      if(f.id===record.latest)return f.id
+      if(!latest||f.updated>latest.updated)latest=f
+    }
+    offset=page.next
+  }while(offset!=null)
+  return latest?.id
+}
+const attaching=new Map()
+async function attachChild(p,entry,groupId){
+  const key=JSON.stringify([current?.id,p.id,entry.address])
+  if(attaching.has(key))return attaching.get(key)
+  const pending=openContact(p,entry,groupId,true)
+  attaching.set(key,pending)
+  try{return await pending}finally{attaching.delete(key)}
+}
 async function openContact(p,entry,groupId,aside=false){
-  if(p.id!==s.p?.id)throw Error('Le projet a changé. Rouvrez le répertoire.')
+  if(!aside&&p.id!==s.p?.id)throw Error('Le projet a changé. Rouvrez le répertoire.')
   const linked=contact(p,entry.address)
   const a=linked||await api.agent({project:p.id,data:{kind:'contact',name:entry.name,address:entry.address,external:entry.external,
     groupId,lifetime:entry.persistent?'persistent':'temporary'}})
   if(!linked)await go('refresh')
   if(!aside)return go('agent',a.id)
   const record=agent(a.id)
-  if(!record||s.p?.id!==p.id||record.address!==entry.address)throw Error('Rouvrez le sous-agent depuis son projet.')
-  return record.latest||(await api.newThread({agent:a.id})).id
+  if(!record||record.project!==p.id||record.address!==entry.address)throw Error('Rouvrez le sous-agent depuis son projet.')
+  const direct=await directThread(record)
+  return direct||(await api.newThread({agent:a.id,childAddress:entry.address})).id
 }
 async function directory({host,p,f}){
   if(!enabled('bridget',p))throw Error('La liaison Bridget est coupée pour ce projet.')
@@ -330,9 +354,64 @@ async function subagent({host,p,t}){
   host.innerHTML+='<div>'+row('Confiée par',found.by||parent.name)+(found.by?row('Dans le fil de',parent.name):'')+row('État',verdicts[found.phase])+row('Machine',found.machine&&displayMachine(found.machine))+row('Modèle',found.model&&modelLabel(found.model))+
     (Number.isFinite(found.age)?row('Depuis',duration(found.age*1000)):'')+'</div>'+
     note('L’agent qui a délégué reçoit le résultat et les décisions de cette mission. Un message direct ouvre un fil séparé.')+
-    (found.address?button('openChild','MessageSquareText','Écrire au sous-agent','Rattacher la session existante sans nouvel agent ni message automatique.','primary',found.id):'')+
+    (found.address?button('openChild','MessageSquareText','Écrire au sous-agent','Rattacher la session existante sans nouvel agent ni message automatique.','primary',parent.id+':'+found.id):'')+
     button('agent','MessagesSquare','Ouvrir le fil de '+parent.name,'Retrouver votre dernier échange avec cet agent.','outlined',parent.id)+
     button('serviceView','List','Journal des missions','Consulter le détail dans le Bureau.','small','activity')
+}
+// Le nom affiché peut être partagé par plusieurs agents. Ne rattacher
+// qu’une adresse vérifiée dans le projet de la mission sélectionnée.
+async function childThread(key){
+  const local=key.startsWith('job:')
+  const [,ref,id]=key.split(':')
+  const jobRow=local&&[...s.jobs,...s.recent].find(j=>j.key===ref)
+  const owner=agent(local?jobRow?.owner:ref)
+  const p=project(owner?.project)
+  const row=jobRow||s.children.get(p?.id)?.find(r=>r.id===id&&r.agent===ref)
+  if(!p||!row||!enabled('bridget',p))throw Error('Actualisez la liste des missions du projet.')
+  let entry,address
+  if(local){
+    if(row.kind!=='delegate'||row.project!==p.id)throw Error('Cette mission ne correspond plus au projet.')
+    if(!row.child||!row.task)return null
+    const job=await api.receipt({key:row.key})
+    if(job?.kind!=='delegate'||job.child!==row.child||job.task!==row.task||job.thread!==row.thread||job.project!==p.id)
+      throw Error('La mission a changé. Relisez son reçu.')
+    address=job.child
+  }else{
+    const matches=(await api.subagents({id:p.id})).filter(a=>a.agent===owner.id&&a.id===row.id)
+    if(matches.length!==1)throw Error('Cette mission n’est plus annoncée par Bridget.')
+    const fresh=matches[0]
+    address=fresh.address||agent(fresh.linked)?.address
+    if(address!==(row.address||agent(row.linked)?.address))throw Error('Le sous-agent a changé. Actualisez la liste.')
+    if(fresh.address)entry=fresh
+  }
+  const saved=contact(p,address)
+  if(saved?.latest){
+    const direct=await directThread(saved)
+    if(direct)return direct
+  }
+  if(local){
+    const matches=(await api.directory({id:p.id})).filter(a=>a.address===address)
+    if(matches.length!==1)return null
+    const check=await api.receipt({key:row.key})
+    if(check?.child!==address||check.task!==row.task||check.thread!==row.thread||check.project!==p.id)
+      throw Error('La mission a changé. Relisez son reçu.')
+    entry=matches[0]
+  }
+  return entry?attachChild(p,entry,owner.groupId):null
+}
+let opening=0
+async function openChildThread(key){
+  const ticket=++opening,view=viewEpoch
+  const id=await childThread(key)
+  if(ticket!==opening||view!==viewEpoch)return
+  if(!id){
+    if(key.startsWith('job:'))await go('job',key.slice(4))
+    else await go('subagent',key.slice(6))
+    toast('Aucun fil direct disponible. Vous pouvez consulter les détails de la mission.')
+    return
+  }
+  if(['subagent','receipts'].includes(s.panel?.type))await go('closePanel')
+  if(ticket===opening&&view===viewEpoch)await go('open',id)
 }
 export function startReceipts(){
   document.addEventListener('native',event=>confirmed(event.detail))
@@ -340,32 +419,8 @@ export function startReceipts(){
     launchAccess,advisor:id=>chooseRole(id),advisorAll:id=>chooseRole(id),advisorEnd:id=>chooseRole(id+':revoke'),
     readProjectQuestions:({container,project})=>questions(container,{project}),
     'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
-    async childThread(key){
-      const job=key.startsWith('job:')?await api.receipt({key:key.slice(4)}):null
-      const record=job?null:[...s.children.values()].flat().find(r=>r.id===key.slice(6))
-      const owner=agent(record?.agent||job?.owner||job?.payload?.target)
-      const p=s.p
-      if(!owner||!p||p.id!==owner.project||!enabled('bridget',p))throw Error('Ouvrez d’abord le projet de cette mission.')
-      // Les missions créées ici sont déjà dans les reçus. La liste des
-      // missions découvertes les exclut pour ne pas les compter deux fois.
-      let matches
-      if(job){
-        if(job.kind!=='delegate'||job.project!==p.id||!job.child||!job.task)throw Error('La mission n’a pas encore de session joignable.')
-        const roster=await api.directory({id:p.id})
-        const check=await api.receipt({key:job.key})
-        if(check?.child!==job.child||check?.task!==job.task||check?.thread!==job.thread||check?.project!==p.id)throw Error('La mission a changé. Relisez son reçu.')
-        matches=roster.filter(row=>row.address===job.child)
-      }else matches=(await api.subagents({id:p.id})).filter(row=>row.agent===owner.id&&row.id===record.id&&row.address===record.address)
-      if(matches.length!==1||!matches[0].address)throw Error('Le sous-agent n’a pas de session joignable. Son reçu reste disponible dans le fil du parent.')
-      return openContact(p,matches[0],owner.groupId,true)
-    },
-    async openChild(id){
-      const p=s.p
-      const child=(await api.subagents({id:p.id})).find(row=>row.id===id)
-      const owner=s.agents.find(a=>a.id===child?.agent&&a.project===p.id)
-      if(!child?.address||!owner||p.id!==s.p?.id)throw Error('Actualisez la mission. Ce sous-agent n’est plus annoncé dans le projet.')
-      await openContact(p,child,owner.groupId)
-    },
+    childThread,openChildThread,
+    openChild:id=>openChildThread('child:'+id),
     async finishConfirmation(){closeDialog();await go('reload');if(s.panel?.type==='directory')await go('renderPanel')},
     async copyReceipt(key){
       const j=await api.receipt({key})

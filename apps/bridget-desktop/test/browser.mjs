@@ -332,6 +332,16 @@ try{
   await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
   await page.waitForFunction(t=>document.querySelector('#msg')?.value===t,draft)
   if(await page.locator('#right').isVisible())await page.click('[data-act=togglePanel]')
+  const creates=[]
+  const track=r=>{if(r.method()==='POST'&&r.url().endsWith('/api')&&r.postDataJSON()?.name==='newThread')creates.push(r.url())}
+  page.on('request',track)
+  try{
+    await page.locator('.childRow [data-act=openChildThread]').filter({hasText:'Alignement des façades'}).first().click()
+    await page.getByText('Fil déjà rattaché',{exact:true}).first().waitFor()
+    assert.deepEqual(creates,[],'un ancien poste ne sait pas consulter via newThread')
+  }finally{page.off('request',track)}
+  await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
+  await page.waitForFunction(t=>document.querySelector('#msg')?.value===t,draft)
   await call('draft',{id:ids.f,version:old.version,text:'Un autre texte écrit depuis le Mac.'})
   await page.waitForFunction(()=>document.querySelector('#msg').value.startsWith('Un autre texte'))
   // Le flux en direct peut détecter le conflit avant la sauvegarde du téléphone.

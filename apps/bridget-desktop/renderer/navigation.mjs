@@ -194,13 +194,14 @@ function person(a,short=false,opts={}){
   if(tasks.length){
     const open=!(remote()?folded:s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
-      '" data-tip="Missions déléguées dans les conversations de cet agent. Ouvrir une ligne permet de lire son reçu et d’intervenir."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>!done(j)).length||'')+'</button></div>'+
+      '" data-tip="Missions déléguées dans les conversations de cet agent. Cliquez sur le nom pour ouvrir la conversation ou sur les détails pour consulter la mission."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>!done(j)).length||'')+'</button></div>'+
       (open?'<div class="branch">'+tasks.map(j=>{
-        const link=j.key?button('job','',j.question||'Mission','Voir la demande et son état dans le fil d’origine. '+j.question,'person',j.key):
-          button('subagent','',j.name,'Mission confiée par '+(j.by||a.name)+', annoncée par Bridget. Voir son état et les moyens de joindre le sous-agent.','person',j.id)
-        const child=(j.key?'job:':'child:')+(j.key||j.id)
+        const child=j.key?'job:'+j.key:'child:'+a.id+':'+j.id
+        const name=j.key?j.question||'Mission':j.name
+        const link=button('openChildThread','',name,'Ouvrir la conversation du sous-agent. '+name,'person',child)
+        const info=button(j.key?'job':'subagent','Info','','Détails de la mission. Voir la demande et son état.','childTile',j.key||child.slice(6))
         return '<div class="aRow childRow'+(done(j)?' ended':'')+'" data-child-tile="'+esc(child)+'" draggable="true">'+
-          link.replace('</button>',status(j)+'</button>')+(s.f?button('tileChild','PanelsTopLeft','','Ouvrir le sous-agent à côté. Une session existante est rattachée sans envoi.', 'childTile',child):'')+'</div>'
+          link.replace('</button>',status(j)+'</button>')+info+(s.f?button('tileChild','PanelsTopLeft','','Ouvrir le sous-agent à côté. Une session existante est rattachée sans envoi.', 'childTile',child):'')+'</div>'
       }).join('')+'</div>':'')+'</div>'
   }
   result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
@@ -1182,7 +1183,7 @@ export function startNavigation(){
     find:id=>{
       const a=agent(id)
       if(!a||s.offline||moving(a))return null
-      return {...a,thread:s.f?.agent===id?s.f.id:a.latest,station:stationNow?.id}
+      return {...a,thread:s.f?.agent===id?s.f.id:a.latest,station:stationNow?.id,view:viewEpoch}
     },
     fail,open:(id,button)=>doAction('agent',id,button),
     save:async(a,title)=>{
@@ -1219,10 +1220,11 @@ export function startNavigation(){
   loadPeers()
   window.addEventListener('focus',loadPeers)
   register({
-    async subagent(id){
-      const record=[...s.children.values()].flat().find(r=>r.id===id)
-      const owner=agent(record?.agent)
-      if(!owner)throw Error('Cette mission n’est plus annoncée par Bridget.')
+    async subagent(ref){
+      const [parent,id]=ref.split(':')
+      const owner=agent(parent)
+      const record=s.children.get(owner?.project)?.find(r=>r.id===id&&r.agent===parent)
+      if(!record)throw Error('Cette mission n’est plus annoncée par Bridget.')
       if(s.p?.id!==owner.project)await go('agent',owner.id)
       await go('panel',{type:'subagent',id,label:record.name})
     },

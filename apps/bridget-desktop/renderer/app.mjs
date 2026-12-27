@@ -201,7 +201,7 @@ async function refreshChildren(){
   if(observed.get(p.id)!==time||s.stopping||!enabled('bridget',project(p.id)))return
   const before=s.children.get(p.id)||[]
   s.children.set(p.id,rows)
-  const labels=values=>values.map(({id,name,phase})=>[id,name,phase])
+  const labels=values=>values.map(({id,agent,address,linked,name,phase})=>[id,agent,address,linked,name,phase])
   if(JSON.stringify(labels(before))!==JSON.stringify(labels(rows))&&!$('#find').value)navigation()
 }
 const checking=new Set()
