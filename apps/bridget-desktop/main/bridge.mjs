@@ -453,11 +453,37 @@ export class Bridge {
   }
   // maxAge évite une relecture au moment d'écrire. Le service vérifie de toute
   // façon le destinataire à la réception du message.
-  async directory(p,all=false,maxAge=0) {
+  async rosterRows(p,maxAge){
+    this.assert(p)
     const saved=this.roster
     const rows=maxAge&&saved&&Date.now()-saved.time<maxAge?saved.rows:await this.read(p,['agents','--global','--json'])
     if(rows!==saved?.rows)this.roster={rows,time:Date.now()}
-    return projectAgents(rows,projectRoots(p),localHost,all)
+    return list(rows)
+  }
+  async directory(p,all=false,maxAge=0) {
+    return projectAgents(await this.rosterRows(p,maxAge),projectRoots(p),localHost,all)
+  }
+  // Une annonce de terminal est consultable sans devenir une adresse de remise.
+  async terminalNames(p,query){
+    const fold=v=>v.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
+    const q=fold(cut(query,140).trim())
+    if(q.length<3)return []
+    const rows=await this.rosterRows(p,3000)
+    const byId=new Map()
+    for(const a of rows){
+      if(uuid(a?.agent_id))byId.set(a.agent_id,byId.has(a.agent_id)?null:a)
+    }
+    const matches=[]
+    for(const a of byId.values()){
+      if(a?.mode!=='cli'||['operator','desktop'].includes(a.agent_type)||!['busy','connected'].includes(a.state))continue
+      const name=cut(a.display_name,160)
+      if(!fold(name).includes(q))continue
+      const contacts=this.store.all("SELECT id FROM agents WHERE kind='contact' AND address=?",a.agent_id).map(r=>r.id)
+      matches.push({name,host:cut(a.host,80),busy:a.state==='busy',
+        confirmed:!!(a.communication_project?.root&&a.communication_project.host),contacts})
+      if(matches.length>=24)break
+    }
+    return matches
   }
   async rights(p){
     this.assert(p)

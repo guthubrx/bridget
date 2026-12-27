@@ -1066,3 +1066,24 @@ test('un poste chargé : la vérification des droits est relue seule, puis expli
   for(const problem of [['permission_attestation_unavailable: x'],['origin_proof_unavailable: x'],['délai','daemon_unreachable']])
     assert.doesNotMatch(bridgeProblem(...problem),/réessayez/i)
 })
+
+test('recherche du nom en terminal sans dossier confirmé ni ouverture de droits',async t=>{
+  const store=new Store(':memory:'),b=new Bridge({store}),id=randomUUID()
+  t.after(()=>{b.close();store.close()})
+  const p=store.editProject(store.project('/atelier').id,{settings:{bridget:true}})
+  const a={agent_id:id,mode:'cli',agent_type:'codex',state:'busy',host:'poste',
+    display_name:'D3D | Batiments',communication_project:null,domain:'atelier'}
+  b.read=async()=>[a,{...a,agent_id:randomUUID(),state:'stopped'}]
+  assert.deepEqual(await b.terminalNames(p,'D3D | Bâtiments'),[
+    {name:a.display_name,host:'poste',busy:true,confirmed:false,contacts:[]}
+  ])
+  assert.deepEqual(await b.directory(p,true),[])
+  const profile=store.agent(p.id,{kind:'contact',name:'Nom personnel',address:id})
+  const [found]=await b.terminalNames(p,'batiments')
+  assert.deepEqual(found.contacts,[profile.id])
+  assert.equal(store.must('agents',profile.id).name,'Nom personnel')
+  assert.deepEqual(await b.terminalNames(p,'autre'),[])
+  b.read=async()=>[a,a]
+  await b.directory(p)
+  assert.deepEqual(await b.terminalNames(p,'batiments'),[])
+})

@@ -12,6 +12,7 @@ const sureRefusals=new Set(['delegation_grant_required','development_grant_requi
   'cwd_outside_parent_grant','cwd_outside_parent_project','cwd_unavailable','routing_candidate_unavailable','provider_quota_exhausted',
   'child_requests_reviewer_unsupported','project_preparation_git_remote_missing','delegations_halted','referent_paused','effort_unavailable','model_unavailable','task_limit','resume_task_active'])
 const LAST_WORDS_MS=3000
+const editingNote='Modification en pause. Reprenez le crayon pour terminer ou annuler.'
 const clean=text=>String(text||'').trim()
 const now=()=>Math.floor(Date.now()/1000)
 
@@ -551,7 +552,11 @@ export class Actions {
       const lastMessage=store.one(`SELECT phase FROM jobs WHERE thread=? AND kind='message'
         AND started>=? ORDER BY started DESC,rowid DESC LIMIT 1`,thread,row.created)
       if(lastMessage&&lastMessage.phase!=='finished'){
-        if(!closed.has(lastMessage.phase))return
+        if(!closed.has(lastMessage.phase)){
+          if(force&&lastMessage.phase==='unknown')return 'uncertain'
+          if(force&&['prepared','emitted','accepted','delivered'].includes(lastMessage.phase))return 'waitingForReceipt'
+          return
+        }
         if(!force){
           store.waiting.mark(row.id,'held','Le message précédent n’a pas abouti. Vérifiez le reçu avant de poursuivre.')
           this.emit({type:'text',thread})
@@ -592,7 +597,19 @@ export class Actions {
     const {waiting}=this.store,row=waiting.one(id),thread=row.thread
     let result=null
     try{
-    if(operation==='edit'){guardText(text);result=waiting.edit(id,text)}
+    if(['beginEdit','edit','cancelEdit'].includes(operation)&&expected!==undefined){
+      requireThat(expected?.thread===thread&&expected.target===this.store.getThread(thread).target&&expected.text===row.text,
+        'Le message ou le destinataire a changé. Vérifiez la file avant de modifier le texte.')
+    }
+    if(operation==='beginEdit'){
+      waiting.editable(row)
+      // Persister la pause avant d’ouvrir le champ, même si la réponse finit
+      // ou que la fenêtre se ferme pendant la modification.
+      if(!row.note)waiting.mark(id,'held',editingNote)
+    }else if(operation==='cancelEdit'){
+      waiting.editable(row)
+      if(row.note===editingNote)waiting.mark(id,'held')
+    }else if(operation==='edit'){guardText(text);result=waiting.edit(id,text)}
     else if(operation==='move')waiting.move(id,before||null)
     else if(operation==='remove')waiting.remove(id)
     // Le travail a pu finir pendant la tentative : ne pas laisser le message bloqué.
@@ -605,9 +622,13 @@ export class Actions {
   async pushHeld(row,expected){
     const {store}=this,f=store.getThread(row.thread)
     // Refuser un clic antérieur à un changement de réponse ou de destinataire.
-    if(expected!==undefined)requireThat(expected?.thread===f.id&&expected.target===f.target&&
-      expected.control===(this.control(store.thread(f.id))?.id??null)&&expected.text===row.text,
-      'La réponse, le texte ou le destinataire a changé. Vérifiez le message en attente.')
+    if(expected!==undefined){
+      requireThat(expected?.thread===f.id&&expected.target===f.target,
+        'Le fil ou le destinataire a changé. Vérifiez le destinataire avant de poursuivre.')
+      requireThat(expected.text===row.text,'Le texte a changé. Relisez le message en attente.')
+      requireThat(expected.control===(this.control(store.thread(f.id))?.id??null),
+        'La réponse a changé. Ce clic n’a rien envoyé. Vérifiez le fil et les messages en attente.')
+    }
     store.waiting.editable(row)
     requireThat(!f.archived,'Rouvrez cet échange avant d’envoyer.')
     requireThat(store.waiting.list(f.id).every(w=>w.state==='held'),'Un autre message est en cours de remise ou à vérifier. Traitez-le d’abord.')
@@ -620,20 +641,39 @@ export class Actions {
       store.run("UPDATE waiting SET target=?,note='' WHERE id=?",f.target,row.id)
       const first=store.waiting.list(f.id)[0]
       if(first.id!==row.id)store.waiting.move(row.id,first.id)
-      await this.release(f.id,true)
+      const pending=await this.release(f.id,true)
       const left=store.waiting.list(f.id).find(w=>w.id===row.id)
-      requireThat(!left,left?.note||'Ce message attend encore. Vérifiez la demande précédente.')
+      if(left&&pending==='waitingForReceipt')return {waitingForReceipt:true}
+      requireThat(!left||pending!=='uncertain','La remise du message précédent est incertaine. Vérifiez son reçu avant de poursuivre.')
+      requireThat(!left,left?.note||'Le Bureau ne confirme pas encore l’envoi. Vérifiez la file sans renvoyer le message.')
       return {sent:true}
     }
     const active=live?null:store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)
     requireThat(row.target===f.target&&(live?.run||active&&uuid(active.child)&&active.payload.target===row.target),'L’agent ne peut pas encore recevoir ce message. Il partira à la fin du travail en cours.')
-    requireThat(!row.files.length,'Un message avec une pièce jointe part à la fin du travail en cours.')
-    const p=store.must('projects',f.project)
+    requireThat(live||!row.files.length,'Un message avec une pièce jointe part à la fin du travail en cours.')
+    const p=store.must('projects',live?.project??f.project)
+    if(live&&live.project!==f.project)requireThat(row.business_project===store.desktopThreadProject(f)?.business_project,
+      'Le classement du fil a changé. Vérifiez le message en attente.')
     requireThat(enabled(store,p,'bridget'),'Activez Bridget pour transmettre cette consigne.')
     guardText(row.text)
     const protection=()=>JSON.stringify(this.silenio?.resolveForThread?.(f.id).effective)
     const protectedBefore=protection()
-    const rawSteer=compose(row.text,{},'',[],referenceText(store,row.refs))
+    const refs=referenceText(store,row.refs)
+    let parts=[]
+    if(row.files.length){
+      // La copie appartient au projet du Bureau. Le fil suivi doit rester
+      // sur ce poste et sur la même réponse pendant toute la remise.
+      await verifyFollowed(this,f,live.id)
+      const permitted=()=>protection()===protectedBefore&&store.pref('stop:'+f.id)?.id!==live.id&&
+        followedTurn(this.archive,store.getThread(f.id))?.id===live.id&&
+        JSON.stringify(store.waiting.one(row.id))===JSON.stringify(row)
+      parts=await this.workspace.content(store.must('projects',f.project),row.files,false,{
+        masked:!!this.silenio?.resolveForThread(f.id).effective?.enabled,
+        room:64000-Buffer.byteLength(compose(row.text,{},'',[],refs))})
+      requireThat(permitted(),'La réponse ou le message a changé. Vérifiez la pièce en attente.')
+      await this.workspace.deliverParts(parts,localHost,permitted)
+    }
+    const rawSteer=compose(row.text,{},'',parts,refs)
     const maskedSteer=this.silenio?await this.silenio.maskForThread(f.id,rawSteer,{isLocal:false}):{protected:false,text:rawSteer}
     const steerMeta=maskedSteer.protected&&!maskedSteer.skippedEmpty?{silenio:{masked:true,mode:maskedSteer.mode,profile:maskedSteer.profile,counts:maskedSteer.counts,reversible:maskedSteer.reversible,maskedText:maskedSteer.text}}:{}
     if(live)await verifyFollowed(this,f,live.id)
@@ -668,7 +708,7 @@ export class Actions {
     const later=value.delivery_mode==='queued_next_turn'
     store.transaction(()=>{
       store.run('DELETE FROM waiting WHERE id=?',row.id)
-      store.message(f.id,'user',row.text,{job:active?.key||null,meta:{target:row.target,during:later?'next':'now',receipt:row.id,...(row.refs.length?{refs:row.refs}:{}),...steerMeta}})
+      store.message(f.id,'user',row.text,{job:active?.key||null,files:row.files,meta:{target:row.target,during:later?'next':'now',receipt:row.id,...(row.refs.length?{refs:row.refs}:{}),...steerMeta}})
     })
     return {sent:true,later}
   }

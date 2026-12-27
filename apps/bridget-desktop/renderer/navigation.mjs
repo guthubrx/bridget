@@ -281,6 +281,28 @@ function hit(f,quiet=false){
     icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
     esc(quiet?f.name:[f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
 }
+async function terminalHits(query,listed){
+  if(query.length<3||s.offline||selectedStation||selectedProject||listening||onlyPinned)return ''
+  const p=s.projects.find(row=>enabled('bridget',row))
+  if(!p)return ''
+  const rows=await api.directory({id:p.id,terminalQuery:query})
+  const hits=[]
+  for(const row of rows){
+    if(!Array.isArray(row.contacts))continue
+    for(const id of row.contacts){
+      const a=agent(id)
+      if(!a||shelved(a)||listed.has(a.latest)||fold(a.name).includes(fold(query)))continue
+      hits.push(person({...a,name:row.name},true))
+      if(a.latest)listed.add(a.latest)
+    }
+    if(!row.contacts.length){
+      const detail=[row.host,row.busy?'En cours':'Connecté'].filter(Boolean).join(' · ')
+      hits.push('<div class="hit terminalPresence" data-tip="'+esc(row.confirmed?'Rattachez cet agent depuis son projet.':'Visible dans le terminal. Envoi indisponible tant que le projet reste à confirmer.')+'">'+
+        icon('Terminal')+'<span class="grow"><strong>'+esc(row.name)+'</strong><small>'+esc(detail)+'</small><small>'+(row.confirmed?'Sans fiche dans le Bureau':'Projet non confirmé')+'</small></span></div>')
+    }
+  }
+  return hits.length?'<div class="menuTitle">Sessions en terminal</div>'+hits.join(''):''
+}
 let searchTask,shownQuery='',shownOffset=0
 const firstHit=()=>$('.person[data-act=visitPeer],.person[data-act=agent],.hit[data-act=open]',nav())
 function cancelSearch(){
@@ -307,9 +329,13 @@ function paintSearch(query,offset=query===shownQuery?shownOffset:0,defer=false){
     clearTimeout(task.timer)
     try{
       const listed=new Set()
-      const people=offset?'':federated(query,false,listed)
+      let people=offset?'':federated(query,false,listed)
       if(changed&&people)draw(panel,people+waiting('Recherche dans les conversations…'))
+      const terminals=offset?'':terminalHits(query,listed).catch(()=>'')
       const page=selectedStation&&stationNow?.id!==selectedStation?{rows:[],previous:null,next:null}:await api.list({query,archived:null,offset})
+      if(!current())return
+      people+=await terminals
+      if(!current())return
       if(listed.size)page.rows=page.rows.filter(f=>!listed.has(f.id))
       if(selectedProject||listening||onlyPinned)page.rows=page.rows.filter(f=>agent(f.agent)&&allowed(s,stationNow,agent(f.agent)))
       if(!current())return

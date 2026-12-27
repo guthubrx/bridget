@@ -268,3 +268,132 @@ test('le texte modifié pendant le contrôle et le destinataire périmé ne sont
   await assert.rejects(actions.held({id:waiting,operation:'now'}),/ne confirme plus/)
   assert.equal(calls.length,0)
 })
+
+test('fil classé ailleurs : arrêt et consigne ciblent uniquement le dossier source confirmé',async t=>{
+  const {store,src,recipient,f,a,p,control,actions,send,openSocket,commands,bridge}=sample(t)
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'source-pilote-')))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const source=store.project(root,join(root,'.git'))
+  store.editProject(source.id,{settings:{bridget:true}})
+  store.run('UPDATE origins SET originRoot=? WHERE thread=?',root,f.id)
+  src.db.prepare("UPDATE projection_projects SET workspace_root=? WHERE project_id='one'").run(root)
+  assert.equal(control(),null)
+  const group={id:randomUUID(),name:'Équipe'}
+  store.syncAgentProjectFromT3(a.id,group)
+  const setGroup=g=>src.db.prepare("UPDATE "+prefix+"threads SET payload_json=? WHERE thread_id='a'").run(JSON.stringify({group:g}))
+  setGroup(group)
+  const live=control()
+  assert.ok(live?.now)
+  const {waiting}=await send('Vérifier la façade')
+  const sent=[]
+  bridge.directory=async project=>{
+    assert.equal(project.id,source.id)
+    return [{...recipient,root:source.common}]
+  }
+  bridge.call=async(project,action,args)=>{
+    sent.push([project.id,action,args.intent,args.to])
+    return {status:'accepted',id:args.id}
+  }
+  const stop=()=>stopFollowed(actions,f.id,live.id,async()=>openSocket(true))
+  setGroup({...group,id:randomUUID()})
+  await assert.rejects(stop(),/ne confirme plus/)
+  assert.equal(commands.length,0)
+  setGroup(group)
+  store.editProject(source.id,{settings:{bridget:false}})
+  assert.equal(control(),null)
+  store.editProject(source.id,{settings:{bridget:true}})
+  await actions.held({operation:'now',id:waiting})
+  assert.deepEqual(sent,[[source.id,'bridget_send','steer',recipient.address]])
+  await stop()
+  assert.equal(commands.length,1)
+  assert.equal(store.getThread(f.id).project,p.id)
+})
+
+test('une capture en attente suit uniquement la réponse vérifiée, une seule fois',async t=>{
+  const {store,f,actions,send,recipient,calls,control}=sample(t)
+  const files=[{id:randomUUID(),name:'Écran.png'}]
+  store.draft(f.id,store.getThread(f.id).version,{text:'',files})
+  const {waiting}=await send('')
+  const expected={thread:f.id,target:f.target,control:control().id,text:''}
+  const submit=()=>actions.held({operation:'now',id:waiting,expected})
+  let copies=0
+  actions.workspace.content=async(project,entries)=>{
+    assert.equal(project.id,f.project)
+    assert.deepEqual(entries,files)
+    return [{source:entries[0]}]
+  }
+  actions.workspace.deliverParts=async(parts,host,permitted)=>{
+    assert.equal(host,localHost)
+    assert.ok(permitted())
+    copies++
+    parts[0].reference={nom:files[0].name,chemin:'/copie/test.png',octets:30}
+  }
+  recipient.host='autre'
+  await assert.rejects(submit(),/ne confirme plus/)
+  assert.equal(copies,0)
+  assert.equal(calls.length,0)
+  recipient.host=localHost
+  await submit()
+  assert.equal(copies,1)
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.intent,'steer')
+  assert.match(calls[0].args.body,/Écran.png/)
+  assert.deepEqual(store.thread(f.id).messages.at(-1).files,files)
+  await assert.rejects(submit(),/plus en attente/)
+  assert.equal(calls.length,1)
+})
+
+test('un clic pendant la confirmation précédente conserve la file sans annoncer un échec ni une remise',async t=>{
+  const {send,actions,store,calls,f,end}=sample(t)
+  const first=await send('Premier')
+  const second=await send('Deuxième')
+  end()
+  await actions.release(f.id)
+  await actions.running.get(first.waiting)
+  assert.equal(calls.length,1)
+  assert.equal(store.job(first.waiting).phase,'accepted')
+  const now=()=>actions.held({operation:'now',id:second.waiting})
+  assert.deepEqual(await now(),{waitingForReceipt:true})
+  assert.equal(store.waiting.one(second.waiting).state,'held')
+  assert.equal(calls.length,1)
+  store.run("UPDATE jobs SET phase='unknown' WHERE key=?",first.waiting)
+  await assert.rejects(now(),/incertaine/)
+  assert.equal(calls.length,1)
+  store.run("UPDATE jobs SET phase='finished' WHERE key=?",first.waiting)
+  await actions.release(f.id)
+  await actions.running.get(second.waiting)
+  assert.deepEqual(calls.map(c=>c.args.id),[first.waiting,second.waiting])
+  assert.equal(store.waiting.list(f.id).length,0)
+})
+
+test('le crayon suspend la remise automatique jusqu’à la validation du nouveau texte',async t=>{
+  const {send,actions,store,calls,f,end}=sample(t)
+  const {waiting:id}=await send('Version courte')
+  const expected={text:'Version courte',thread:f.id,target:f.target}
+  await actions.held({operation:'beginEdit',id,expected})
+  end()
+  await actions.release(f.id)
+  assert.equal(calls.length,0)
+  assert.match(store.waiting.one(id).note,/modification/i)
+  await actions.held({operation:'edit',id,expected,text:'Version complétée'})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.body,'Version complétée')
+  assert.equal(store.waiting.list(f.id).length,0)
+})
+
+test('annuler la modification rend le texte initial sans effacer une pause après interruption',async t=>{
+  const {send,actions,store,calls,f,end}=sample(t)
+  const {waiting:id}=await send('Initial')
+  const expected={text:'Initial',thread:f.id,target:f.target}
+  const run=operation=>actions.held({operation,id,expected})
+  await run('beginEdit')
+  await run('cancelEdit')
+  assert.equal(store.waiting.one(id).note,'')
+  end('interrupted')
+  await actions.release(f.id)
+  await run('beginEdit')
+  await run('cancelEdit')
+  assert.match(store.waiting.one(id).note,/interrompue/)
+  assert.equal(calls.length,0)
+})

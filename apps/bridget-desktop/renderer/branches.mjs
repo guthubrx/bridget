@@ -80,10 +80,11 @@ export function heldList(f){
   if(!rows.length)return ''
   return '<section class="heldBox" aria-label="Messages en attente"><div class="heldHead">'+icon('Clock3',13)+'<span>En attente'+(rows.length>1?' · '+rows.length:'')+'</span>'+
     '<small>'+(rows.some(r=>r.state==='unknown')?'À vérifier':rows[0].note||f.control?.requested?'En pause':f.control?'Après la réponse':'')+'</small></div>'+
-    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+'<p>'+esc(r.text||r.files.map(x=>x.name).join(', '))+'</p>'+heldNote(r)+'</div>'+
+    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+'<p>'+esc(r.text||r.files.map(x=>x.name).join(', '))+'</p>'+
+      (r.text&&r.files.length?'<small class="heldNote">'+icon('Paperclip',13)+esc(r.files.map(x=>x.name).join(', '))+'</small>':'')+heldNote(r)+'</div>'+
       '<div class="heldActions">'+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
-        (!f.control||f.control.now&&!f.control.requested&&!r.files.length?
+        (!f.control||f.control.now&&!f.control.requested&&(!r.files.length||f.control.followed&&r.wait_turn)?
           button('heldNow','Zap','Envoyer maintenant','Transmettre cette consigne au travail en cours. Si le moteur doit attendre, le reçu le précise.','small',r.id):
           '<small>'+(r.files.length?'Pièce jointe · après la réponse':f.control.requested?'Arrêt demandé':'Ce moteur attend la fin de la réponse')+'</small>')+
         button('heldEdit','Pencil','','Modifier ce message avant son envoi.','small',r.id):'')+
@@ -93,21 +94,33 @@ async function held(id,operation,more={}){
   const result=await api.held({id,operation,generation:s.f?.generation,...more}).finally(()=>go('reload'))
   return result
 }
-function editHeld(id){
-  const row=s.f?.waiting?.find(r=>r.id===id),host=$('[data-held="'+id+'"]')
-  if(!row||!host)return
+async function editHeld(id){
+  const f=s.f,row=f?.waiting?.find(r=>r.id===id)
+  if(!row||$('.heldForm'))return
+  const expected={thread:f.id,target:f.target,text:row.text}
+  await held(id,'beginEdit',{expected})
+  const host=$('[data-held="'+id+'"]')
+  if(!host||s.f?.id!==f.id||s.f.generation!==f.generation)return
   host.innerHTML='<form class="heldForm"><textarea aria-label="Modifier le message en attente" maxlength="150000" rows="3">'+esc(row.text)+'</textarea><div class="line end">'+
     '<button type="button" class="bt small" data-cancel>Annuler</button><button type="submit" class="bt small primary">Enregistrer</button></div></form>'
   const form=$('form',host),field=$('textarea',form)
   field.focus()
   field.setSelectionRange(field.value.length,field.value.length)
   const close=()=>go('refreshHeld')
-  $('[data-cancel]',form).onclick=close
+  const finish=async operation=>{
+    if(field.disabled||s.f?.id!==f.id||s.f.generation!==f.generation)return
+    field.disabled=true
+    try{
+      await held(id,operation,{text:field.value,expected})
+      if(form.isConnected)close()
+    }catch(error){field.disabled=false;fail(error)}
+  }
+  $('[data-cancel]',form).onclick=()=>finish('cancelEdit')
   field.onkeydown=e=>{
-    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close()}
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();finish('cancelEdit')}
     if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();form.requestSubmit()}
   }
-  form.onsubmit=e=>{e.preventDefault();held(id,'edit',{text:field.value}).then(close).catch(fail)}
+  form.onsubmit=e=>{e.preventDefault();finish('edit')}
 }
 
 // Le volet droit a sa propre conversation. Le fil principal ne reçoit rien.
@@ -225,6 +238,7 @@ export function startBranches(){
           'Ce message était destiné à '+(agent(row.target)?.name||'un autre agent')+'. Il sera transmis à '+(agent(f.target)?.name||'l’agent actuel')+', avec ses éventuelles pièces jointes.','Envoyer'))return
         if(s.f?.id!==f.id||s.f?.generation!==f.generation)return
         const r=await held(id,'now',{expected})
+        if(r?.waitingForReceipt)return toast('Le Bureau attend la confirmation du message précédent. Votre message reste en file, inutile de le renvoyer.')
         toast(r?.later?'Le moteur a gardé ce message pour le tour suivant.':r?.sent?'Transmission demandée. La lecture reste à confirmer.':'Remise à vérifier. Rien n’est renvoyé.',r?.sent===false)
       }finally{if(el?.isConnected)el.disabled=false}
     },
