@@ -551,7 +551,11 @@ export class Actions {
       const lastMessage=store.one(`SELECT phase FROM jobs WHERE thread=? AND kind='message'
         AND started>=? ORDER BY started DESC,rowid DESC LIMIT 1`,thread,row.created)
       if(lastMessage&&lastMessage.phase!=='finished'){
-        if(!closed.has(lastMessage.phase))return
+        if(!closed.has(lastMessage.phase)){
+          if(force&&lastMessage.phase==='unknown')return 'uncertain'
+          if(force&&['prepared','emitted','accepted','delivered'].includes(lastMessage.phase))return 'waitingForReceipt'
+          return
+        }
         if(!force){
           store.waiting.mark(row.id,'held','Le message précédent n’a pas abouti. Vérifiez le reçu avant de poursuivre.')
           this.emit({type:'text',thread})
@@ -624,9 +628,11 @@ export class Actions {
       store.run("UPDATE waiting SET target=?,note='' WHERE id=?",f.target,row.id)
       const first=store.waiting.list(f.id)[0]
       if(first.id!==row.id)store.waiting.move(row.id,first.id)
-      await this.release(f.id,true)
+      const pending=await this.release(f.id,true)
       const left=store.waiting.list(f.id).find(w=>w.id===row.id)
-      requireThat(!left,left?.note||'Ce message attend encore. Vérifiez la demande précédente.')
+      if(left&&pending==='waitingForReceipt')return {waitingForReceipt:true}
+      requireThat(!left||pending!=='uncertain','La remise du message précédent est incertaine. Vérifiez son reçu avant de poursuivre.')
+      requireThat(!left,left?.note||'Le Bureau ne confirme pas encore l’envoi. Vérifiez la file sans renvoyer le message.')
       return {sent:true}
     }
     const active=live?null:store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)

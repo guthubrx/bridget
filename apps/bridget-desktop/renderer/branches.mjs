@@ -226,6 +226,7 @@ export function startBranches(){
           'Ce message était destiné à '+(agent(row.target)?.name||'un autre agent')+'. Il sera transmis à '+(agent(f.target)?.name||'l’agent actuel')+', avec ses éventuelles pièces jointes.','Envoyer'))return
         if(s.f?.id!==f.id||s.f?.generation!==f.generation)return
         const r=await held(id,'now',{expected})
+        if(r?.waitingForReceipt)return toast('Le Bureau attend la confirmation du message précédent. Votre message reste en file, inutile de le renvoyer.')
         toast(r?.later?'Le moteur a gardé ce message pour le tour suivant.':r?.sent?'Transmission demandée. La lecture reste à confirmer.':'Remise à vérifier. Rien n’est renvoyé.',r?.sent===false)
       }finally{if(el?.isConnected)el.disabled=false}
     },
