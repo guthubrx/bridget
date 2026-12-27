@@ -4,7 +4,7 @@ import { writable } from './custody.mjs'
 
 const json=JSON.stringify
 const limit=20
-const parse=row=>row&&({...row,refs:JSON.parse(row.refs)})
+const parse=row=>row&&({...row,refs:JSON.parse(row.refs),next_choice:JSON.parse(row.next_choice)})
 
 // Messages retenus sur le poste pendant que l'agent travaille. Ils ne sont
 // transmis qu'une fois : le retrait et l'émission partagent une transaction.
@@ -18,12 +18,12 @@ export class Waiting {
     requireThat(row,'Ce message n’est plus en attente. Consultez la conversation.')
     return row
   }
-  add({id=randomUUID(),thread,target,text,files,refs,businessProject=null,waitTurn=null}){
+  add({id=randomUUID(),thread,target,text,files,refs,businessProject=null,waitTurn=null,nextChoice=null}){
     requireThat(uuid(id),'Référence de message invalide.')
     requireThat(this.list(thread).length<limit,'Vingt messages attendent déjà. Retirez-en un avant d’en ajouter.')
-    this.store.run(`INSERT INTO waiting(id,thread,target,text,files,refs,position,created,business_project,wait_turn)
-      VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(position),0)+10 FROM waiting WHERE thread=?),?,?,?)`,
-      id,thread,target,text,json(files||[]),json(refs||[]),thread,Date.now(),businessProject,waitTurn)
+    this.store.run(`INSERT INTO waiting(id,thread,target,text,files,refs,position,created,business_project,wait_turn,next_choice)
+      VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(position),0)+10 FROM waiting WHERE thread=?),?,?,?,?)`,
+      id,thread,target,text,json(files||[]),json(refs||[]),thread,Date.now(),businessProject,waitTurn,nextChoice?json(nextChoice):null)
     return this.one(id)
   }
   edit(id,text){

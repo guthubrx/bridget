@@ -152,6 +152,7 @@ export class Store {
       this.db.exec('ALTER TABLE projects ADD COLUMN business_project TEXT REFERENCES business_projects')
     if(!hasCol('waiting','business_project'))
       this.db.exec('ALTER TABLE waiting ADD COLUMN business_project TEXT')
+    if(!hasCol('waiting','next_choice'))this.db.exec('ALTER TABLE waiting ADD COLUMN next_choice TEXT')
     if(!hasCol('waiting','wait_turn'))
       this.db.exec('ALTER TABLE waiting ADD COLUMN wait_turn TEXT')
 

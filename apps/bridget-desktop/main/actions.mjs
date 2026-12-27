@@ -26,6 +26,14 @@ function runtime(store,thread) {
   if(project.settings.readOnly)options.access='read'
   return {agent,project,prefs,options}
 }
+// Une consigne immédiate ne peut pas changer le moteur d’une mission lancée.
+// Comparer les choix demandés, y compris le passage du choix automatique à un modèle précis.
+function modelChoice(options={}){
+  return JSON.stringify([options.engine||'',options.model||'',options.account||''])
+}
+function changesModel(job,options){
+  return job?.kind==='mission'&&modelChoice(job.payload.options)!==modelChoice(options)
+}
 function receipt(response) {
   const status=response.status
   let phase='unknown'
@@ -321,10 +329,10 @@ export class Actions {
   async send(q,wait=true,again=false){
     guardText(q.text)
     const {store}=this
-    // Un message mis en attente suit les réglages de la conversation. Un extrait
-    // en préparation dans la saisie reste réservé au message suivant.
+    // Seul l’extrait confié à cette ligne peut l’accompagner. Un extrait
+    // préparé ensuite reste réservé au prochain message du brouillon.
     const held=q.held||null
-    const read=()=>{const row=store.getThread(q.thread);return held?{...row,handoff:null}:row}
+    const read=()=>{const row=store.getThread(q.thread);return held?{...row,handoff:held.next_choice?.context??null}:row}
     const f=read()
     const {agent,project,options,prefs}=runtime(store,f)
     const desktop=store.desktopThreadProject(f)
@@ -343,12 +351,17 @@ export class Actions {
     requireThat(text||files.length,'Écrivez un message ou ajoutez une pièce.')
     requireThat(held||delegating||!f.draft.text||text===clean(f.draft.text),'Votre brouillon a changé. Vérifiez le message.')
     const followed=kind==='message'&&!held&&!q.scope&&enabled(store,project,'bridget')&&followedTurn(this.archive,f)
-    if(!held&&!delegating&&f.handoff==null&&(followed?.id||kind!=='message'&&this.occupied(f.id)||!q.scope&&store.waiting.list(f.id).length)){
+    const currentJob=!held&&kind==='mission'&&store.one(`SELECT key,kind,payload FROM jobs
+      WHERE thread=? AND kind='mission' AND json_extract(payload,'$.target')=?
+      AND phase IN ('prepared','emitted','accepted','working','decision','paused') ORDER BY rowid DESC LIMIT 1`,f.id,f.target)
+    const nextChoice=changesModel(currentJob,opts)?{after:currentJob.key,model:modelChoice(opts),context:f.handoff}:null
+    if(!held&&!delegating&&(f.handoff==null||nextChoice)&&(followed?.id||kind!=='message'&&this.occupied(f.id)||!q.scope&&store.waiting.list(f.id).length)){
       // L'agent travaille : le même agent recevra ce message à sa prochaine pause.
       const row=store.transaction(()=>{
         requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
-          waitTurn:followed?.run||null,businessProject:desktop?.business_project})
+          waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice})
+        if(nextChoice&&f.handoff!=null)store.run("UPDATE threads SET handoff='null' WHERE id=?",f.id)
         store.draft(f.id,q.version,{text:'',files:[]})
         return added
       })
@@ -591,7 +604,7 @@ export class Actions {
   control(f){
     if(f.archived||f.custody!=='active')return null
     const {store}=this
-    const [job,other]=store.all(`SELECT key,kind,phase,task,child FROM jobs
+    const [job,other]=store.all(`SELECT key,kind,phase,task,child,payload FROM jobs
       WHERE thread=? AND kind IN ('mission','local') AND phase IN ('working','decision','accepted','emitted')
       AND json_extract(payload,'$.target')=? LIMIT 2`,f.id,f.target)
     if(other)return null
@@ -599,6 +612,7 @@ export class Actions {
       const local=job.kind==='local'
       if(local?!this.local?.active?.has(job.key):!job.task)return null
       const requested=local?this.local.active.get(job.key).signal.aborted:!!store.pref('action:'+job.key+':cancel',null)
+      if(changesModel(job,runtime(store,f).options))return {id:job.key,requested,now:false,modelChange:true}
       return {id:job.key,requested,now:!local&&job.phase==='working'&&!!job.child}
     }
     if(!f.origin||!enabled(store,store.must('projects',f.project),'bridget'))return null
@@ -657,7 +671,20 @@ export class Actions {
     // Conserver la file au repos, y compris si le poste redémarre entre les deux.
     if(!force&&this.bridge?.trackingPending?.(store.must('agents',f.target)))return
     const last=store.one("SELECT key,phase,details FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
-    if(!force&&!row.wait_turn&&last&&!last.details.replaced&&(last.phase!=='finished'||store.pref('action:'+last.key+':cancel',null))){
+    const choice=row.next_choice
+    if(!force&&choice&&choice.model!==modelChoice(runtime(store,f).options)){
+      store.waiting.mark(row.id,'held','Le modèle a changé à nouveau. Vérifiez le choix avant d’envoyer.')
+      this.emit({type:'text',thread})
+      return
+    }
+    const stop=last&&store.pref('action:'+last.key+':cancel',null)
+    // Seule la fin vérifiée de la réponse visée libère le message réservé au nouveau modèle.
+    const transition=choice&&choice.after===last?.key
+    const stopped=transition&&last.phase==='cancelled'&&stop?.stage==='received'&&
+      ['cancelled','cancelling'].includes(stop.value?.status)
+    if(!force&&transition&&last.phase==='cancelled'&&this.decisions.has(last.key+':cancel'))return
+    if(!force&&!row.wait_turn&&last&&!last.details.replaced&&!stopped&&
+      (last.phase!=='finished'||stop&&!transition)){
       store.waiting.mark(row.id,'held','Le travail précédent s’est arrêté avant la fin. Choisissez « Envoyer maintenant » pour poursuivre.')
       this.emit({type:'text',thread})
       return
@@ -728,6 +755,8 @@ export class Actions {
     if(!this.occupied(f.id)&&!live?.run){
       requireThat(!this.occupied(f.id,true),'L’issue de la demande précédente est inconnue. Vérifiez son reçu avant d’envoyer la suite.')
       // Un clic explicite confirme aussi le destinataire actuel du fil.
+      requireThat(!row.next_choice?.context||row.target===f.target,
+        'Cet extrait appartient à un autre destinataire. Retirez le message et préparez un nouvel envoi.')
       store.run("UPDATE waiting SET target=?,note='' WHERE id=?",f.target,row.id)
       const first=store.waiting.list(f.id)[0]
       if(first.id!==row.id)store.waiting.move(row.id,first.id)
@@ -740,6 +769,9 @@ export class Actions {
     }
     const active=live?null:store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)
     requireThat(row.target===f.target&&(live?.run||active&&uuid(active.child)&&active.payload.target===row.target),'L’agent ne peut pas encore recevoir ce message. Il partira à la fin du travail en cours.')
+    requireThat(live||!row.next_choice?.context&&!changesModel(active,runtime(store,f).options)&&
+      (!row.next_choice||row.next_choice.after!==active.key&&row.next_choice.model===modelChoice(active.payload.options)),
+      'Le modèle a changé. Le message attend la fin de la réponse ou son arrêt.')
     requireThat(live||!row.files.length,'Un message avec une pièce jointe part à la fin du travail en cours.')
     const p=store.must('projects',live?.project??f.project)
     if(live&&live.project!==f.project)requireThat(row.business_project===store.desktopThreadProject(f)?.business_project,
@@ -1102,6 +1134,9 @@ export class Actions {
       this.inspect(key).catch(()=>{})
       requireThat(!note.problem,note.text)
       return result
-    }finally{this.decisions.delete(lock)}
+    }finally{
+      this.decisions.delete(lock)
+      if(operation==='cancel'&&this.store.db.isOpen&&this.store.job(key)?.phase==='cancelled')this.release(j.thread)
+    }
   }
 }

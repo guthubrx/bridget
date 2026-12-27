@@ -78,7 +78,9 @@ const heldNote=row=>row.state==='unknown'?'<small class="heldNote warn">'+icon('
   row.note?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note)+'</small>':''
 function heldClock(row,control){
   const label=row.state==='unknown'?'À vérifier':row.state==='sending'?'Envoi en cours':
-    row.note?'En pause':control?.requested?'Arrêt demandé':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
+    row.note?'En pause':row.next_choice&&row.next_choice.after===control?.id?
+      (control.requested?'Envoi au nouveau modèle après confirmation de l’arrêt':'Nouveau modèle après la réponse ou son arrêt'):
+      control?.requested?'Arrêt demandé':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
   return '<span class="heldClock" role="img" tabindex="0" aria-label="'+label+'" data-tip="'+label+'">'+icon('Clock3',14)+'</span>'
 }
 function heldText(row){
@@ -96,7 +98,7 @@ export function heldList(f){
     rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r)+'</div>'+
       '<div class="heldActions">'+heldClock(r,f.control)+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
-        (!f.control||f.control.now&&!f.control.requested&&(!r.files.length||f.control.followed&&r.wait_turn)?
+        (!f.control||r.next_choice?.after!==f.control.id&&f.control.now&&!f.control.requested&&(!r.files.length||f.control.followed&&r.wait_turn)?
           button('heldNow','Zap','','Envoyer maintenant','small',r.id):'')+
         button('heldEdit','Pencil','','Modifier le message','small',r.id):'')+
       button('heldRemove','X','','Retirer le message','small',r.id)+'</div></div>').join('')+'</section>'
