@@ -386,7 +386,7 @@ function display(m){
   return '<div class="mine" data-tip="Votre message · '+esc(stamp(m.time))+'" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
-    '<div class="mineActions">'+(m.meta?.during==='next'?'<small>En file pour le prochain tour</small>':'')+
+    '<div class="mineActions">'+(m.meta?.during==='next'&&echo.waiting.has(m.id)?'<small>En file pour le prochain tour</small>':'')+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
 wakeNote(j)+priorActivity(m,openStates)+
