@@ -130,6 +130,14 @@ class RulesTests(unittest.TestCase):
                 self.assertEqual(result["verdict"], "send")
                 self.assertIn(hint, result["guidance"])
 
+    def test_closed_map_admission_never_promises_a_new_key_is_safe(self):
+        for action in ("bridget_auto_delegate", "bridget_delegate_graph"):
+            for opts in ({}, {"blocking": True}, {"unexpected": True}):
+                result = evaluate("graph_step_closed", action, **opts)
+                self.assertEqual(result["verdict"], "send")
+                self.assertIn("autres tentatives", result["guidance"])
+                self.assertIn("Ne rejouez pas", result["guidance"])
+
     def test_graph_capacity_follows_existing_task_without_assuming_stop(self):
         action = "bridget_delegate_graph"
         inbound = "remote_start_failed:remote_start:ResourceLimit:cause=inbound_queue"

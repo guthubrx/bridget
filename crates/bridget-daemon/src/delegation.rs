@@ -4017,6 +4017,24 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
         Ok(out)
     }
 
+    pub(crate) fn graph_requests_with_prefix(
+        &self,
+        owner: &str,
+        prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT request_id FROM native_delegation_graphs
+             WHERE owner=?1 AND substr(request_id,1,length(?2))=?2",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_map(params![owner, prefix], |row| row.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
     pub fn graph_by_owner_request(
         &self,
         owner: &str,

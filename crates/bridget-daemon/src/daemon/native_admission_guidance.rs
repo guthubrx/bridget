@@ -245,8 +245,8 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             None,
         ),
         "graph_step_closed" => (
-            "Soumettez une nouvelle étape sous une nouvelle clé si ce travail reste utile.",
-            "Le graphe parent a déjà classé cette étape en échec avant toute tâche. Cette admission est close : aucune mission ne sera lancée sous cette clé, et une nouvelle clé ne crée donc pas de doublon. Conserver l’ancienne clé pour l’historique.",
+            "Consultez le graphe et les tentatives suivantes avant toute nouvelle demande.",
+            "Le graphe a clos cette étape ou cet élément, ou remplacé sa tentative. Aucune mission ne démarrera sous cette clé. Conservez le reçu et vérifiez les tâches et résultats associés au même travail. Une nouvelle clé exige de confirmer que le travail reste nécessaire et sans doublon. Les autres éléments gardent leur propre état.",
             None,
         ),
         "task_unavailable" => (

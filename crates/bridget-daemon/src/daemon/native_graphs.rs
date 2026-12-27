@@ -4935,7 +4935,7 @@ fn apply_admission_response_locked(
                 // Le graphe ne rejoue pas cette clé et l'entretien clôt son admission :
                 // le dire au parent, qui sinon ignore s'il peut relancer sans doublon.
                 detail["graph_step_closed"] = json!(
-                    "Étape close par le graphe avant toute tâche : aucune mission ne sera lancée sous cette clé. Pour reprendre ce travail, soumettre une nouvelle étape sous une nouvelle clé ; cela ne crée pas de doublon."
+                    "Étape close avant toute tâche sous cette clé. Consultez le graphe et les autres tentatives avant de décider si le travail reste nécessaire."
                 );
                 graph.steps[idx].error_detail = Some(detail);
                 graph.steps[idx].finished_at = Some(now);
@@ -5501,7 +5501,7 @@ fn cancel_graph_phase1(
                                     &graph.request_id,
                                     &step.step_id,
                                     item.index,
-                                    "new",
+                                    &map_item_new_mode(item.key_generation),
                                 );
                                 st.delegation_store
                                     .find_task_id_by_owner_and_request_id(&graph.owner, &req)
@@ -13606,21 +13606,77 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
     }
 }
 
-/// Vrai quand `request_id` désigne une étape d'un graphe de `owner` déjà close sans
-/// tâche (échec d'admission, annulation, saut). Le graphe a rendu son issue au parent :
-/// aucune reprise d'admission orpheline ne doit lancer de mission sous cette clé.
+/// Une étape peut avoir une tâche pour un autre élément. Vérifier la clé exacte
+/// de chaque admission, y compris les anciennes générations remplacées.
+fn graph_admission_closed(graph: &NativeGraphRecord, request_id: &str) -> bool {
+    graph.steps.iter().any(|step| {
+        let closed = step_is_terminal(&step.state) || step.state == "skipped";
+        if step.delegation.request_id == request_id {
+            return step.task_id.is_none() && closed;
+        }
+        let Some(map) = &step.map_state else {
+            return false;
+        };
+        let Some((_, suffix)) = request_id.rsplit_once(":map:") else {
+            return false;
+        };
+        let Some(index) = suffix
+            .split(':')
+            .next()
+            .and_then(|i| i.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        map.items.get(index).is_some_and(|item| {
+            let item_key = |generation| {
+                map_item_request_id(
+                    &graph.request_id,
+                    &step.step_id,
+                    item.index,
+                    &map_item_new_mode(generation),
+                )
+            };
+            // Le nombre de générations est borné par la politique de reprise.
+            let previous =
+                (item.key_generation as usize).min(MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len());
+            if (0..previous).any(|g| item_key(g as u32) == request_id) {
+                return true;
+            }
+            item.task_id.is_none()
+                && (graph.state != "running" || closed || map_item_is_terminal(&item.state))
+                && item_key(item.key_generation) == request_id
+        })
+    })
+}
+
+/// Une reprise d'admission orpheline ne doit jamais recréer un travail clos.
+/// Les continuations de travailleurs existants ne sont pas des admissions.
 pub(super) fn graph_step_closed_without_task(
     store: &crate::delegation::DelegationStore,
     owner: &str,
     request_id: &str,
 ) -> Result<bool, String> {
     for (pos, _) in request_id.rmatch_indices(':') {
-        if let Some(graph) = store.graph_by_owner_request(owner, &request_id[..pos])? {
-            return Ok(graph.steps.iter().any(|step| {
-                step.delegation.request_id == request_id
-                    && step.task_id.is_none()
-                    && matches!(step.state.as_str(), "failed" | "cancelled" | "skipped")
-            }));
+        if let Some(graph) = store.graph_by_owner_request(owner, &request_id[..pos])?
+            && graph_admission_closed(&graph, request_id)
+        {
+            return Ok(true);
+        }
+    }
+    // Une clé condensée peut couper le nom du graphe lui-même. Le préfixe
+    // réduit la recherche, seule la clé reconstruite avec son suffixe fait foi.
+    if request_id.len() >= 128
+        && let Some((prefix, suffix)) = request_id.rsplit_once(":map:")
+        && let Some((_, digest)) = suffix.rsplit_once(':')
+        && digest.len() == 12
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        for key in store.graph_requests_with_prefix(owner, prefix)? {
+            if let Some(graph) = store.graph_by_owner_request(owner, &key)?
+                && graph_admission_closed(&graph, request_id)
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -19060,89 +19116,135 @@ mod tests {
         );
     }
 
+    fn admission_graph(step_state: &str, task_id: Option<&str>) -> NativeGraphRecord {
+        let mut delegation = sample_auto("A");
+        delegation.request_id = "req-g:controles_m1".into();
+        NativeGraphRecord {
+            graph_id: "graph-garees".into(),
+            owner: "owner-g".into(),
+            owner_instance: "inst-g".into(),
+            request_id: "req-g".into(),
+            title: None,
+            roadmap_ref: None,
+            bridget_build_id: String::new(),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            budget_usage: NativeGraphBudgetUsage::default(),
+            on_complete_handoff: None,
+            handoff_receipt: None,
+            on_approve_land: None,
+            land_receipt: None,
+            blackboard: BTreeMap::new(),
+            state: "partial_failure".into(),
+            topological_order: vec!["controles_m1".into()],
+            steps: vec![NativeGraphStepRecord {
+                step_id: "controles_m1".into(),
+                depends_on: vec![],
+                base_from_step: None,
+                origin_base_commit: None,
+                pass_dependency_results: true,
+                when: GraphStepCondition::AllSucceeded,
+                when_outcomes: Vec::new(),
+                model_tier: None,
+                owned_paths: Vec::new(),
+                merge_from_steps: Vec::new(),
+                git_join_only: false,
+                joined_commit: None,
+                joined_placement: None,
+                blackboard_reads: Vec::new(),
+                blackboard_writes: Vec::new(),
+                blackboard_reads_injected: 0,
+                blackboard_writes_applied: 0,
+                metrics_recorded: false,
+                delegation,
+                convergence: None,
+                convergence_state: None,
+                map: None,
+                map_state: None,
+                state: step_state.into(),
+                task_id: task_id.map(Into::into),
+                error: None,
+                error_detail: None,
+                result_excerpt: None,
+                factual_summary: None,
+                started_at: Some(10),
+                finished_at: Some(20),
+                start_capacity_waits: 0,
+                start_worker_waits: 0,
+                start_not_before: None,
+            }],
+            attested_permissions: None,
+            parent_thread: None,
+            communication_project: None,
+            notice_sent: false,
+            canonical: b"{}".to_vec(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn inc652fcacf_reprise_exclut_uniquement_les_admissions_de_map_closes() {
+        let store = DelegationStore::open(std::path::Path::new(":memory:")).unwrap();
+        let mut graph = admission_graph("running", Some("autre-tache"));
+        graph.state = "running".into();
+        let mut map = init_map_state(&GraphMapSpec {
+            items: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            max_concurrency: 2,
+            reuse_workers: false,
+            fail_fast: false,
+        });
+        map.items[0].state = "launching".into();
+        map.items[1].state = "failed".into();
+        map.items[1].task_id = Some("autre-tache".into());
+        map.items[2].key_generation = 2;
+        map.items[3].state = "failed".into();
+        graph.steps[0].map_state = Some(map);
+        let closed = |id: &str| graph_step_closed_without_task(&store, "owner-g", id).unwrap();
+        store.save_graph(&graph).unwrap();
+        assert!(closed("req-g:controles_m1:map:3:new"));
+        assert!(
+            !graph_step_closed_without_task(&store, "autre", "req-g:controles_m1:map:3:new")
+                .unwrap()
+        );
+        assert!(!closed("req-g:controles_m1:map:0:new"));
+        assert!(!closed("req-g:controles_m1:map:1:new"));
+        assert!(closed("req-g:controles_m1:map:2:new-g1"));
+        assert!(!closed("req-g:controles_m1:map:2:new-g2"));
+        assert!(!closed("req-g:controles_m1:map:3:new-g1"));
+        assert!(!closed("req-g:autre:map:3:new"));
+        graph.state = "partial_failure".into();
+        graph.steps[0].state = "failed".into();
+        store.save_graph(&graph).unwrap();
+        assert!(closed("req-g:controles_m1:map:0:new"));
+        assert!(closed("req-g:controles_m1:map:2:new-g2"));
+        graph.graph_id = "graph-long".into();
+        graph.request_id = "x".repeat(126);
+        store.save_graph(&graph).unwrap();
+        let key = |step| map_item_request_id(&graph.request_id, step, 3, "new");
+        assert!(closed(&key("controles_m1")));
+        assert!(!closed(&key("autre")));
+    }
+
     #[test]
     fn inc_garees_admission_etape_graphe_close_sans_tache_n_est_plus_reprise() {
         let store = DelegationStore::open(std::path::Path::new(":memory:")).unwrap();
-        let make = |step_state: &str, task_id: Option<&str>| {
-            let mut delegation = sample_auto("A");
-            delegation.request_id = "req-g:controles_m1".into();
-            NativeGraphRecord {
-                graph_id: "graph-garees".into(),
-                owner: "owner-g".into(),
-                owner_instance: "inst-g".into(),
-                request_id: "req-g".into(),
-                title: None,
-                roadmap_ref: None,
-                bridget_build_id: String::new(),
-                on_failure: GraphFailurePolicy::StopDependents,
-                notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
-                budget: None,
-                budget_usage: NativeGraphBudgetUsage::default(),
-                on_complete_handoff: None,
-                handoff_receipt: None,
-                on_approve_land: None,
-                land_receipt: None,
-                blackboard: BTreeMap::new(),
-                state: "partial_failure".into(),
-                topological_order: vec!["controles_m1".into()],
-                steps: vec![NativeGraphStepRecord {
-                    step_id: "controles_m1".into(),
-                    depends_on: vec![],
-                    base_from_step: None,
-                    origin_base_commit: None,
-                    pass_dependency_results: true,
-                    when: GraphStepCondition::AllSucceeded,
-                    when_outcomes: Vec::new(),
-                    model_tier: None,
-                    owned_paths: Vec::new(),
-                    merge_from_steps: Vec::new(),
-                    git_join_only: false,
-                    joined_commit: None,
-                    joined_placement: None,
-                    blackboard_reads: Vec::new(),
-                    blackboard_writes: Vec::new(),
-                    blackboard_reads_injected: 0,
-                    blackboard_writes_applied: 0,
-                    metrics_recorded: false,
-                    delegation,
-                    convergence: None,
-                    convergence_state: None,
-                    map: None,
-                    map_state: None,
-                    state: step_state.into(),
-                    task_id: task_id.map(Into::into),
-                    error: None,
-                    error_detail: None,
-                    result_excerpt: None,
-                    factual_summary: None,
-                    started_at: Some(10),
-                    finished_at: Some(20),
-                    start_capacity_waits: 0,
-                    start_worker_waits: 0,
-                    start_not_before: None,
-                }],
-                attested_permissions: None,
-                parent_thread: None,
-                communication_project: None,
-                notice_sent: false,
-                canonical: b"{}".to_vec(),
-                created_at: 1,
-                updated_at: 1,
-            }
-        };
         let closed = |store: &DelegationStore, id: &str| {
             graph_step_closed_without_task(store, "owner-g", id).unwrap()
         };
-        store.save_graph(&make("failed", None)).unwrap();
+        store.save_graph(&admission_graph("failed", None)).unwrap();
         assert!(closed(&store, "req-g:controles_m1"));
         assert!(!closed(&store, "req-g:autre"));
         assert!(
             !graph_step_closed_without_task(&store, "autre-owner", "req-g:controles_m1").unwrap()
         );
         assert!(!closed(&store, "sans-graphe"));
-        store.save_graph(&make("running", None)).unwrap();
+        store.save_graph(&admission_graph("running", None)).unwrap();
         assert!(!closed(&store, "req-g:controles_m1"));
-        store.save_graph(&make("failed", Some("tache-1"))).unwrap();
+        store
+            .save_graph(&admission_graph("failed", Some("tache-1")))
+            .unwrap();
         assert!(!closed(&store, "req-g:controles_m1"));
     }
 
