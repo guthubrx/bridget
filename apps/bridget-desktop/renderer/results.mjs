@@ -1,3 +1,4 @@
+import { visual,play,cover } from './code-preview.mjs'
 // Le résultat reste dans son fil. Seuls des repères sont épinglés sur cet appareil.
 import { $,all,api,state as s,dialog,closeDialog,go,register,stamp,storage,fail,toast,esc,popup,dismiss } from './ui.mjs'
 import { current,stations } from './client.mjs'
@@ -100,34 +101,6 @@ function tableControls(table,ref,speak){
   bar.prepend(order)
 }
 
-// Le contenu non fiable reste dans un modèle inerte puis dans un cadre à origine
-// opaque, sans script, réseau, navigation du parent, formulaire ni accès natif.
-function visual(data){
-  const t=document.createElement('template')
-  t.innerHTML=data.html
-  const root=t.content
-  const theme=root.querySelector('style#t3-theme')
-  if(theme)theme.textContent=theme.textContent.replace(/@media\s*\(prefers-color-scheme:\s*light\)/g,
-    document.documentElement.dataset.mode==='light'?'@media all':'@media not all')
-  const scripted=[...root.querySelectorAll('script')].some(node=>!node.textContent.includes('ui/notifications/host-context-changed'))
-  for(const node of root.querySelectorAll('script,base,meta,link,iframe,frame,object,embed,portal,form,template,noscript,foreignObject,animate,set,animateTransform'))node.remove()
-  for(const node of root.querySelectorAll('*')){
-    for(const a of Array.from(node.attributes).reverse()){
-      if(/^on|^(?:href|src|srcset|action|formaction|target|ping|autofocus|poster|background|nonce|is)$/i.test(a.localName)){
-        if(a.name==='src'&&node.localName==='img'&&/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(a.value))continue
-        node.removeAttributeNode(a)
-      }
-    }
-  }
-  const doc=`<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"><style>
-    :root{color-scheme:light dark;--font-sans:system-ui;--chart-1:#517df0;--chart-2:#22b69d;--secondary:#80808022;--foreground:CanvasText;--muted-foreground:GrayText;--border:#80808044}
-    body{margin:0;font:14px system-ui;overflow-wrap:anywhere}img,svg{max-width:100%}
-    </style>`+t.innerHTML
-  for(const el of root.querySelectorAll('style,[hidden],svg,canvas'))el.remove()
-  for(const node of root.querySelectorAll('section,div,p,tr,td,th,li,span,strong'))node.append(' ')
-  const text=root.textContent.replace(/\s+/g,' ').trim()
-  return {doc,scripted,text}
-}
 function frame(host,data,doc,large=false){
   const el=document.createElement('iframe')
   el.title=data.title
@@ -142,22 +115,50 @@ function frame(host,data,doc,large=false){
   host.append(el)
 }
 function show(host,data,ref,speak){
-  const {doc,text,scripted}=visual(data)
-  host.replaceChildren()
-  frame(host,data,doc)
-  if(scripted){
-    const note=document.createElement('small')
-    note.textContent='Aperçu protégé. Les scripts du document sont désactivés.'
-    host.append(note)
-  }
+  const {doc,text,scripted,dynamic}=visual(data)
+  const area=document.createElement('div')
+  host.replaceChildren(area)
+  if(!dynamic||!host.closest('[data-message]'))frame(area,data,doc)
   const bar=tools(host,ref,text?()=>text:null,speak,data.html)
   if(scripted&&host.closest('[data-message]')){
+    const status=document.createElement('small')
+    status.setAttribute('role','status')
+    host.insertBefore(status,bar)
+    let stop
+    const inline=action(bar,'Activer ici',b=>{
+      if(stop){
+        stop()
+        show(host,data,ref,speak)
+        $('[data-inline-play]',host)?.focus({preventScroll:true})
+        return
+      }
+      area.className=''
+      area.replaceChildren()
+      stop=play(area,data.html,status,false)
+      $('iframe',area).style.height='min(60dvh, 550px)'
+      delete b.dataset.inlinePlay
+      b.dataset.inlineStop=''
+      b.textContent='Arrêter l’aperçu'
+      b.dataset.tip='Fermer la page interactive et revenir à l’aperçu protégé.'
+      expand.hidden=true
+      host.prepend(bar)
+      host.scrollIntoView({block:'start',behavior:'instant'})
+    })
+    inline.dataset.inlinePlay=''
+    inline.dataset.tip='Utiliser les commandes dans une vue isolée, sans accès au Bureau.'
+    bar.prepend(inline)
+    if(dynamic){
+      area.className='resultCover'
+      area.textContent=data.title
+      cover(area,data.html)
+      inline.textContent='Afficher ici'
+    }
     const control=document.createElement('button')
     control.type='button'
     control.className='bt small'
-    control.textContent='Aperçu interactif'
+    control.textContent='Ouvrir à droite'
     control.draggable=true
-    Object.assign(control.dataset,{act:'showRender',render:'html',publication:'true',tip:'Voir la source dans une zone et choisir si elle doit s’exécuter.'})
+    Object.assign(control.dataset,{act:'showRender',render:'html',publication:'true',tip:'Activer cette page à côté du fil, dans une vue isolée.'})
     bar.append(control)
   }
   const expand=action(bar,'Agrandir',()=>{
@@ -170,7 +171,8 @@ function show(host,data,ref,speak){
     frame(area,data,doc,true)
     zoom.focus()
   })
-  bar.prepend(expand)
+  if(dynamic)expand.remove()
+  else bar.prepend(expand)
 
 }
 export const publications=m=>(m.results||[]).map(event=>

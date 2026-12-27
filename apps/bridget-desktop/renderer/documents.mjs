@@ -2,10 +2,10 @@ import { all,state as s,register,go,toast,fail,agent } from './ui.mjs'
 import { stations,documentAction } from './client.mjs'
 import { here,opened,checkTile,destination,caption } from './tiles.mjs'
 import { same,token,leaves,selection,lookup } from './board.mjs'
-import { locationOf,safeRelative } from './code-text.mjs'
+import { locationOf,safeRelative,visualPath } from './code-text.mjs'
 import { createBrowser } from './browser-tile.mjs'
 import { createReader } from './code-reader.mjs'
-import { createPreview } from './code-preview.mjs'
+import { createPreview,watchFiles } from './code-preview.mjs'
 
 const items=new Map()
 const allRefs=b=>b?leaves(b).flatMap(cell=>cell.tabs):[]
@@ -72,6 +72,8 @@ export function documentRef(el){
     if(!safeRelative(el.dataset.id))throw Error('Ce chemin n’est pas accessible dans le projet.')
     return {...base,kind:'file',path:el.dataset.id,line:1}
   }
+  const path=visualPath(el.dataset.id,s.p.root)
+  if(path)return {post:base.post,id:base.id,kind:'visual',path}
   const pos=locationOf(el.dataset.id,s.p.root)
   if(!pos)throw Error('Ce chemin ne se trouve pas dans le projet du fil. Ouvrez le dossier correspondant.')
   return {...base,kind:'file',...pos}
@@ -79,13 +81,17 @@ export function documentRef(el){
 export const docSelector='[data-act=showBrowser],[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true]'
 function docEntry(el){return [...items.values()].find(d=>d.node.contains(el))}
 export function startDocuments(root,layout,display,open){
+  watchFiles(root,documentRef)
   const show=async(_,el)=>{
     const ref=documentRef(el),b=layout()
     if(!b)return
     if(s.panel&&['showFile','showDiff'].includes(el.dataset.act))await go('closePanel')
     if(layout()!==b)return
     const slot=lookup(b,ref)
-    await open(ref,slot?.index??b.focus,slot||leaves(b).length>=4?'center':'right')
+    const cells=leaves(b)
+    const reuse=(ref.kind==='visual'||ref.event)?cells.findIndex(cell=>['visual','html'].includes(selection(cell).kind)):-1
+    await open(ref,slot?.index??(reuse>=0?reuse:b.focus),slot||reuse>=0||cells.length>=4?'center':'right')
+    if(ref.event&&el.dataset.publication)items.get(token(ref))?.activate?.()
     if(ref.kind==='browser'&&el.dataset.id)items.get(token(ref))?.suggest?.(el.dataset.id)
     if(ref.line)items.get(token(ref))?.reveal?.(ref.line)
   }

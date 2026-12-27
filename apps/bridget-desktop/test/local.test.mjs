@@ -225,3 +225,17 @@ test('fermer le bureau attend la dernière notification des terminaux, même rep
   await w.close()
   assert.equal(finished.length,1)
 })
+
+test('un lien de maquette externe ne lit que la copie publiée pour ce projet',async t=>{
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'exposition-')))
+  const s=new Store(':memory:'),p=s.project(join(dir,'a')),other=s.project(join(dir,'b'))
+  t.after(()=>{s.close();rmSync(dir,{recursive:true,force:true})})
+  const work=new Workspace(s,join(dir,'pieces')),path=join(dir,'maquette.html')
+  writeFileSync(path,'privé')
+  await assert.rejects(work.preview(p,path))
+  const {createHash}=await import('node:crypto')
+  await work.saveBytes(p,'maquette.html',Buffer.from('publication'),'citation:'+createHash('sha256').update(path).digest('hex'))
+  assert.equal((await work.preview(p,path)).text,'publication')
+  await assert.rejects(work.preview(other,path))
+  await assert.rejects(work.preview(p,join(dir,'autre.html')))
+})

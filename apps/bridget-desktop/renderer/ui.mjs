@@ -226,11 +226,15 @@ function showHint(el){
     const above=r.top-10-hint.offsetHeight
     const below=r.bottom+8
     hint.style.left=clamp(r.left+r.width/2-hint.offsetWidth/2,10,innerWidth-hint.offsetWidth-10)+'px'
-    hint.style.top=(below+hint.offsetHeight>innerHeight-8?Math.max(8,above):below)+'px'
+    hint.style.top=(el.closest('.heldActions')||below+hint.offsetHeight>innerHeight-8?Math.max(8,above):below)+'px'
   },480)
 }
 export function events(){
   register({dismissDialog:closeDialog,dismiss})
+  document.addEventListener('focusin',e=>{
+    if(e.target.matches('.heldActions [data-tip]:focus-visible'))showHint(e.target)
+  })
+  document.addEventListener('focusout',e=>{if(e.target===hintFor)hideHint()})
   document.addEventListener('pointerover',e=>{
     if(e.pointerType==='touch'||matchMedia('(hover: none)').matches)return
     const help=e.target.closest('[data-tip]')

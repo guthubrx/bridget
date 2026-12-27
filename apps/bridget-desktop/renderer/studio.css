@@ -422,3 +422,16 @@ body:not(.browser) #diffusion header{padding-left:88px}
  #diffusion .bt{font-size:.75rem}
  #shareTitle{font-size:.875rem;gap:6px}
 }
+.filePeek{position:fixed;pointer-events:none;z-index:10000;max-width:min(500px,calc(100vw - 20px));max-height:46dvh;overflow:hidden;padding:10px 12px;border:1px solid var(--border);background:var(--panel);color:var(--text);border-radius:11px;box-shadow:0 10px 36px #0004;font-size:.8125rem}
+.filePeek strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px}
+.filePeek img,.filePeek iframe{display:block;max-width:100%;max-height:36dvh;object-fit:contain;border:0}
+.filePeek iframe{width:min(470px,85vw);height:34dvh}
+.filePeek pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.imageView button{display:grid;place-items:center;width:100%;height:100%;padding:8px;cursor:zoom-in;background:none;border:0}
+.imageView img{display:block;min-width:0;max-width:100%;max-height:100%;object-fit:contain}
+.imageView .original{display:block;width:max-content;height:max-content;cursor:zoom-out}
+.imageView .original img{max-width:none;max-height:none}
+.resultCover{padding:10px 0;font-weight:600}
+
+.pageImages{display:flex;align-items:center;gap:6px;margin-top:8px;max-height:140px}
+.pageImages img{min-width:0;max-width:100%;flex:1;max-height:140px;object-fit:contain;border-radius:6px}

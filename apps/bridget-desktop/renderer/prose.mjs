@@ -90,10 +90,10 @@ export function stripT3ContextMarkers(text, { hasFiles = false } = {}) {
 }
 
 function pathLink(label,path) {
-  if(/\.(?:zip|tar|gz|7z|dmg|app|mp[34]|mov|png|jpe?g|gif|webp|pdf|docx?|xlsx?)$/i.test(path))
+  if(/\.(?:zip|tar|gz|7z|dmg|app|mp[34]|mov|pdf|docx?|xlsx?)$/i.test(path))
     return '<span class="gk-chip-file" data-tip="'+esc(path)+'">'+FILE_SVG+esc(label)+' · fichier local</span>'
   return '<button type="button" class="gk-chip-file sourcePath" draggable="true" data-act="sourcePath" data-id="'+esc(path)+
-    '" data-tip="Ouvrir le fichier du projet à côté du fil ou le glisser dans une zone. '+esc(path)+'">'+FILE_SVG+esc(label)+'</button>'
+    '">'+FILE_SVG+esc(label)+'</button>'
 }
 
 function applicationLink(url,label=url){
@@ -114,7 +114,7 @@ export function renderInline(text, { hasFiles = false } = {}) {
   }
 
   // 1. Protéger d'abord le code inline (permet `code` dans **gras** ou *italique*)
-  let work = input.replace(/`([^`\n]+)`/g, (_, code) => stash(applicationLink(code)||(isFile(code)&&!/\.(?:sqlite\d*|db|zip|bin|so|dll|dmg|app|mp[34]|mov|gif|webp|png|pdf|jpe?g)$/i.test(code)?pathLink(code,code):'<code>' + esc(code) + '</code>')))
+  let work = input.replace(/`([^`\n]+)`/g, (_, code) => stash(applicationLink(code)||(isFile(code)&&!/\.(?:sqlite\d*|db|zip|bin|so|dll|dmg|app|mp[34]|mov|pdf)$/i.test(code)?pathLink(code,code):'<code>' + esc(code) + '</code>')))
 
   // 2. Nettoyer ou transformer les références internes t3-context://
   work = work.replace(/!\[([^\]\n]{1,180})\]\(t3-context:\/\/v1\/image\/[^)\s]+\)/g, (_, label) =>

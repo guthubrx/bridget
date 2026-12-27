@@ -26,7 +26,7 @@ if(parent!==window){
     port.onmessage=async message=>{
       port.onmessage=null
       const {source,dark}=message.data
-      if(typeof source!=='string'||source.length>800000)return
+      if(typeof source!=='string'||source.length>2097152)return
       if(!document.documentElement.hasAttribute('data-diagram')){
         port.postMessage('ready')
         port.close()

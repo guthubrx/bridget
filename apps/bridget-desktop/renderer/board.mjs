@@ -1,4 +1,4 @@
-import { safeRelative } from './code-text.mjs'
+import { safeRelative,isVisual } from './code-text.mjs'
 
 // Une référence ne contient que les clés pour rouvrir une vue. Aucun texte ni
 // donnée de saisie n'entre dans une disposition, même à la restauration.
@@ -14,6 +14,10 @@ const ref=r=>{
   const item={post:r.post,id:r.id}
   if(r.kind===undefined)return item
   const kind=r.kind
+  if(kind==='visual'){
+    check(typeof r.path==='string'&&isVisual(r.path)&&safeRelative(r.path.replace(/^\//,'')))
+    return {...item,kind,path:r.path}
+  }
   if(kind==='file'){
     check(safeRelative(r.path)&&Number.isSafeInteger(r.line)&&r.line>0)
     if(r.thread!==undefined)check(typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
