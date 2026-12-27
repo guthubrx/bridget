@@ -1,5 +1,5 @@
 import { updateRows } from './feed.mjs'
-import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,closeDialog,note,stamp,
+import { $,all,state as s,api,agent,project,esc,icon,go,register,toast,dialog,closeDialog,note,stamp,messageTime,
   duration,errorHtml,empty,waiting,fail } from './ui.mjs'
 import { stations } from './client.mjs'
 import {activeTurn,working} from './turn-states.mjs'
@@ -219,7 +219,7 @@ export function otherMessage(m,files,openStates){
   const title=e?.title||byline(m,notice),text=e?e.text:m.body
   const line=e?.type==='thread'?'':notice?.summary||preview(text)
   const row=mark+'<b>'+esc(title)+'</b><span>'+esc(line)+'</span>'+(e?.kind?'<em>'+esc(e.kind)+'</em>':'')
-  const when='<time>'+esc(stamp(m.time))+'</time>'
+  const when=messageTime(m.time)
   // Rien à déplier : une simple ligne, sans flèche trompeuse.
   if(!text.trim()&&!files)return '<section class="autoMessage bridgeCard" data-message="'+m.id+'"><div class="cardLine">'+row+when+'</div>'+work+'</section>'
   const key='card-'+m.id

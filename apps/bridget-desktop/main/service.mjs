@@ -517,8 +517,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       const j=s.job(q.job)
       requireThat(j?.kind==='delegate'&&j.project===q.id&&s.getThread(j.thread).agent===q.parent,
         'Cette mission ne correspond plus au fil.')
-      const answer=j.result&&s.one('SELECT body FROM messages WHERE id=? AND thread=? AND job=?',j.result,j.thread,j.key)
-      return {phase:j.phase,question:j.payload.question,events:j.events,answer:answer?.body}
+      const answer=j.result&&s.one('SELECT body,time FROM messages WHERE id=? AND thread=? AND job=?',j.result,j.thread,j.key)
+      return {phase:j.phase,question:j.payload.question,questionTime:j.started,events:j.events,answer:answer?.body,answerTime:answer?.time}
     },
     rights:({id})=>bridge.rights(project(id)),
     advisors:async()=>{

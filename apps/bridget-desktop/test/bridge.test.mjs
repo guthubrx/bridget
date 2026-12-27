@@ -1184,10 +1184,50 @@ test('une mission terminée reste identifiable après la fermeture du journal en
   b.directory=async()=>[{address:owner}]
   let reason='AgentStopped'
   b.read=async(p,args)=>{
+    if(args[1]==='journal')throw Error('Ancien client',{cause:Error('invalid_arguments')})
     if(args[0]==='task')return {items:[{owner,task_id:mission,child,state:'result_available',age_secs:20}]}
     throw Error('Lecture impossible',{cause:Error('bridget journal : journal_unavailable: journal indisponible ('+reason+')')})
   }
   assert.deepEqual(await b.subagents({},{parent,mission}),{phase:'finished',closed:true,events:[]})
   reason='AccessDenied'
   await assert.rejects(b.subagents({},{parent,mission}),/Lecture impossible/)
+})
+
+test('mission close : question, résultat, heures et outils de la seule demande autorisée',async()=>{
+  const parent=randomUUID(),mission=randomUUID(),owner=randomUUID(),child=randomUUID()
+  const b=new Bridge({store:{all:q=>q.includes('FROM agents')?[{id:parent,address:owner}]:[]}})
+  b.assert=()=>{}
+  b.directory=async()=>[{address:owner}]
+  const task={owner,task_id:mission,child,state:'result_available',age_secs:20}
+  const journal={task_id:mission,agent:child,entries:[
+    {seq:2,event:'update',ts:'2026-12-27T18:41:00Z',message_id:'initial',payload:{kind:'command',command:'date',output:'dimanche'}},
+    {seq:3,event:'update',message_id:'autre',payload:{kind:'text',text:'Hors mission'}}
+  ],next_seq:4,notices:['excerpt_limit: suite']}
+  const archive={owner,agent:child,task_id:mission,message_id:'initial',started:1798407000,ended:1798407100,
+    question:'Question du pilote',answer:'Compte rendu',journal}
+  b.read=async(p,args)=>{
+    if(args[1]==='list')return {items:[task]}
+    assert.deepEqual(args,['task','journal',mission,owner,child,'1','--json'])
+    return archive
+  }
+  const read=()=>b.subagents({},{parent,mission})
+  const r=await read()
+  assert.equal(r.questionTime,1798407000000)
+  assert.equal(r.answerTime,1798407100000)
+  assert.equal(r.answer,'Compte rendu')
+  assert.equal(r.question,'Question du pilote')
+  assert.equal(r.events.length,1)
+  assert.equal(r.events[0].output,'dimanche')
+  assert.equal(r.events[0].time,Date.parse('2026-12-27T18:41:00Z'))
+  assert.ok(r.more&&r.archived)
+  archive.references=['première','initial']
+  journal.entries.unshift({seq:1,event:'turn_start',message_id:'initial',payload:{body:'Suite'}})
+  const continued=await read()
+  assert.equal(continued.events[0].type,'question')
+  assert.equal(continued.events[0].text,'Suite')
+  archive.journal=null
+  const gap=await read()
+  assert.ok(gap.partial&&!gap.more&&gap.answer==='Compte rendu')
+  archive.owner=randomUUID()
+  await assert.rejects(read(),/mission sélectionnée/)
 })

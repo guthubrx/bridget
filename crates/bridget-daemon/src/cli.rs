@@ -3612,6 +3612,7 @@ authentifié qui exécute la commande. Utilisez --request-id pour un rejeu contr
 
 const TASK_USAGE: &str = "usage: bridget task \\
   list [--state active|all] [--limit 1..100] [--json] | \\
+  journal TASK_ID PILOTE AGENT PREMIERE_SEQUENCE --json | \\
   status TASK_ID [--json] | wait TASK_ID... [--timeout SECONDES] [--json] | \\
   repair-workspace TASK_ID DOSSIER --expected-head SHA --request-id ID [--json] | \\\n  continue TASK_ID MISSION [--request-id ID] [--brief JSON] [--json] | \\
   respond TASK_ID REQUEST_ID accept|decline|cancel [--answer JSON] [--json] | \\
@@ -3642,6 +3643,12 @@ struct ParsedNativeCli {
 
 #[derive(Debug, Clone, PartialEq)]
 enum TaskCliAction {
+    Journal {
+        task_id: String,
+        owner: String,
+        child: String,
+        from_seq: u64,
+    },
     List(Vec<String>),
     Native(ParsedNativeCli),
 }
@@ -3781,6 +3788,29 @@ fn parse_task_args(
         .first()
         .map(String::as_str)
         .ok_or_else(|| TASK_USAGE.to_string())?;
+    if operation == "journal" {
+        let [_, task_id, owner, child, seq, format] = args else {
+            return Err(TASK_USAGE.into());
+        };
+        if format != "--json"
+            || [task_id, owner, child]
+                .iter()
+                .any(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            return Err(TASK_USAGE.into());
+        }
+        let from_seq = seq
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or(TASK_USAGE)?;
+        return Ok(TaskCliAction::Journal {
+            task_id: task_id.clone(),
+            owner: owner.clone(),
+            child: child.clone(),
+            from_seq,
+        });
+    }
     if operation == "list" {
         let mut control = vec!["delegations".to_string(), "list".to_string()];
         control.extend_from_slice(&args[1..]);
@@ -4298,6 +4328,35 @@ fn cmd_task(args: &[String]) {
         }
         exit_coordination_error("task", json, "invalid_arguments", &error, None, 2)
     }) {
+        TaskCliAction::Journal {
+            task_id,
+            owner,
+            child,
+            from_seq,
+        } => {
+            let project_root = std::env::current_dir()
+                .ok()
+                .and_then(|p| p.into_os_string().into_string().ok())
+                .unwrap_or_default();
+            match send_control_request(WrapperToDaemon::DelegationJournalRead {
+                version: 1,
+                task_id,
+                owner,
+                child,
+                project_root,
+                from_seq,
+            }) {
+                Ok(DaemonToWrapper::NativeDelegationResult { result }) => println!("{result}"),
+                _ => exit_coordination_error(
+                    "task",
+                    true,
+                    "journal_unavailable",
+                    "Vérifiez le projet, le pilote et la version du service pour consulter cette mission terminée.",
+                    None,
+                    1,
+                ),
+            }
+        }
         TaskCliAction::List(args) => cmd_control(&args),
         TaskCliAction::Native(parsed) => run_native_cli("task", parsed),
     }

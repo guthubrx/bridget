@@ -76,7 +76,8 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .activity>summary>i,.elapsed>i{flex:1;background:var(--border);height:1px;margin:0 4px;min-width:12px}
 .transcript time{flex:none;margin-left:auto;font-size:.71875rem;font-weight:475;font-variant-numeric:tabular-nums;color:var(--muted)}
 .transcript .by time{margin-left:0}
-.transcript .answerActions .msgTime{margin-left:4px;font-size:.71875rem;color:var(--muted);font-variant-numeric:tabular-nums}
+.transcript .answerActions .msgTime{margin-left:4px}
+.transcript .msgTime{font-size:.71875rem;color:var(--muted);font-variant-numeric:tabular-nums}
 .activityBody{margin:10px 0 17px;border-left:var(--line);padding-left:15px;user-select:text;font-size:.8125rem;color:var(--text-2)}
 .activityBody>*+*{margin-top:10px}
 .progressNote time{float:right;padding:0 0 4px 8px}
@@ -244,7 +245,12 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 /* Récit du travail : la parole en premier plan, les opérations en retrait. */
 .story{display:flex;flex-direction:column;gap:13px;min-width:0}
 .liveActivity .liveHead{margin-top:3px}
-.storySay{margin:0;min-width:0}
+.storySay{margin:0;min-width:0;display:flow-root}
+.transcript .msgTime{white-space:nowrap;line-height:1.5;user-select:none;direction:ltr}
+.transcript .mine>.msgTime{display:block;width:fit-content;margin-top:3px}
+.transcript .storySay>.msgTime{float:inline-end;margin:3px 0 2px 12px}
+.transcript .storySay>.msgTime+*{margin-top:0}
+.transcript .storyOps>summary>.msgTime{margin-left:2px}
 .storyVoice.answerActions{margin-top:6px}
 .storyWork{min-width:0;color:var(--muted);font-size:.8125rem}
 .transcript .storyOps>summary{display:inline-flex;align-items:center;gap:9px;min-height:26px;font-weight:500;color:var(--muted);max-width:100%}
@@ -300,8 +306,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .transcript .bridgeCard .cardLine>b{flex:0 1 auto;min-width:0;max-width:62%;font-weight:540;color:var(--text-2,var(--text));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .transcript .bridgeCard .cardLine>span{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bridgeCard .cardLine>em{font-style:normal;font-size:.75rem;flex:none}
-.transcript .bridgeCard .cardLine>time{margin-left:0;opacity:0;transition:opacity .12s}
-.bridgeCard .cardLine:hover>time,.bridgeCard details[open]>.cardLine>time,.bridgeCard .cardLine:focus-visible>time{opacity:1!important}
+.transcript .bridgeCard .cardLine>time{margin-left:0}
 .bridgeCard .cardLine>svg:last-child,.cardMember summary>svg{flex:none;transition:transform .12s}
 .transcript .bridgeCard details[open]>summary>svg:first-child{transform:none}
 .transcript .bridgeCard details[open]>summary>svg:last-child{transform:rotate(90deg)}
@@ -312,8 +317,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .cardMember>div{padding:2px 0 12px}
 .replyTo{display:flex;align-items:center;gap:8px;margin:0 0 9px;color:var(--muted);font-size:.78125rem}
 .replyTo .cardLogo{width:16px;height:16px}
-@media(hover:none){.transcript .bridgeCard .cardLine>time{opacity:1}}
-@container(max-width:550px){.transcript .bridgeCard .cardLine>time,.transcript .bridgeCard .cardLine>span{display:none}.transcript .bridgeCard .cardLine>b{flex:1;max-width:none}}
+@container(max-width:550px){.transcript .bridgeCard .cardLine>span{display:none}.transcript .bridgeCard .cardLine>b{flex:1;max-width:none}}
 .bridgeCard details[open]>.cardLine>span,.cardMember[open]>summary>span{visibility:hidden}
 .mine.isSending{animation:storyIn .16s ease-out}
 @media(prefers-reduced-motion:reduce){.mine.isSending{animation:none}}
