@@ -59,7 +59,8 @@ const questions=(name,p)=>name==='spawn'?['Lancer cet agent dans Bridget ?',(p.d
   name==='intervene'&&p.operation==='switch'?['Changer de compte ?','Ce travail s’arrête et la même demande repart sur un autre compte, avec un résumé.','Changer de compte']:
   name==='intervene'&&p.operation==='respond'&&p.args?.decision==='accept'?['Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser']:null
 let ask=async()=>false
-export const setAsker=fn=>{ask=fn}
+let confirmStop=()=>false
+export const setAsker=(fn,preference=()=>false)=>{ask=fn;confirmStop=preference}
 async function original(id,file){
   const initial=current,station=current&&!current.local?current.id:'',parts=[]
   let piece,offset=0,size
@@ -416,7 +417,10 @@ export const client=new Proxy({},{
       if(deviceCommands.has(name))return (args={})=>call(name,args)
       return async(args={})=>{
         const station=current,params=scoped(name,args),question=questions(name,args)
-        if(question&&!await ask(...question))return null
+        // Le clic explicite suffit pour le bouton du fil. Conserver la preuve
+        // d’accord du client et toutes les autres confirmations.
+        const direct=name==='intervene'&&args.operation==='cancel'&&args.control&&!confirmStop()
+        if(question&&!direct&&!await ask(...question))return null
         if(question&&station?.id!==current?.id)throw Error('Le poste a changé. Aucune commande transmise.')
         return remember(name,await call(name,{...params,...(question?{confirmed:true}:{})},station&&!station.local?station.id:''))
       }

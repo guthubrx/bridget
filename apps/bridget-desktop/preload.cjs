@@ -16,6 +16,21 @@ const data=Object.fromEntries(methods.map(name=>[name,async(params={})=>{
   if(!result.ok)throw Error(result.error)
   return result.value
 }]))
+// Un clic réel sur le micro autorise une seule prise pendant cet événement.
+// Aucune méthode de capture dans la liste des appels distants.
+if(process.argv.includes('--bridget-voix')){
+  let gesture=false
+  window.addEventListener('click',event=>{
+    gesture=event.isTrusted&&!!event.target.closest?.('button.dictationButton[data-act="dictate"]:not(:disabled)')
+    if(gesture)setTimeout(()=>{gesture=false},0)
+  },true)
+  data.dictateNative=()=>{
+    if(!gesture||!navigator.userActivation.isActive)throw Error('Cliquez sur le micro pour dicter.')
+    gesture=false
+    return ipcRenderer.invoke('desktop:dictation','listen')
+  }
+  data.cancelDictation=()=>ipcRenderer.invoke('desktop:dictation','cancel')
+}
 contextBridge.exposeInMainWorld('desktop',Object.freeze({
  ...data,
  async remote(name,params,station){

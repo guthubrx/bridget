@@ -1,6 +1,7 @@
 // Construit un paquet privé local. Aucun exemplaire compilé n’entre dans Git.
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { writeFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
+import { homedir } from 'node:os'
 import { join,resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -61,6 +62,21 @@ try{
   const pty='node_modules/node-pty'
   for(const item of ['package.json','LICENSE','lib','prebuilds/darwin-'+process.arch]){
     cpSync(join(root,pty,item),join(app,pty,item),{recursive:true})
+  }
+  if(process.arch==='arm64'){
+    const kit=join(root,'dist','voix')
+    const modules=process.env.BRIDGET_MODULES||join(homedir(),'Nextcloud/10.Scripts/77.modules-prives')
+    if(!process.argv.includes('--assembler'))run('/bin/bash',[join(modules,'scripts/integrer-voix-mac.sh'),kit])
+    const native=join(kit,'Vocabulaire.app')
+    verify(native)
+    const version=execFileSync('/usr/bin/plutil',['-extract','CFBundleShortVersionString','raw',join(native,'Contents/Info.plist')],{encoding:'utf8'}).trim()
+    if(version!=='3.1.0')throw Error('Le kit Voix 3.1.0 est requis.')
+    const out=join(resources,'voix')
+    mkdirSync(out)
+    // Les fichiers .js privés restent CommonJS même sous un projet de type module.
+    writeFileSync(join(out,'package.json'),'{"private":true,"type":"commonjs"}\n')
+    for(const item of ['client','Vocabulaire.app','voix.cjs'])cpSync(join(kit,item),join(out,item),{recursive:true,verbatimSymlinks:true})
+    verify(join(out,'Vocabulaire.app'))
   }
   const link=join(resources,'bridget-desktop-link')
   cpSync(rust,link)

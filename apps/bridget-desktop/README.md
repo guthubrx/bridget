@@ -2,6 +2,14 @@
 
 Chaque agent a un poste qui conserve ses conversations et reçoit les modifications. La fenêtre Mac et le navigateur accèdent au même service. En mode autonome, une seule fenêtre peut ouvrir le profil sans service permanent. L’ouverture du bureau ne lance ni mission ni installation de modèle. Le modèle local, Bridget, Kairn et Iris s’activent selon les besoins du projet.
 
+## Voix et arrêt de la réponse
+
+Sur Mac Apple Silicon, ouvrez **Bridget Desktop > Ouvrir Voix…** puis **Paramètres > Applications**. Le service du Bureau apparaît sous le nom **Bridget**. Il peut rester actif fenêtre fermée. Voix prépare séparément les moteurs de lecture et de dictée à la première demande. La première préparation peut télécharger des fichiers. Les réglages communs s’appliquent en l’absence de choix propre à Bridget. Une voix choisie dans le Bureau garde la priorité.
+
+Dans la fenêtre Mac, cliquez sur le micro et dictez une phrase. Le premier accès peut nécessiter l’autorisation de macOS. Le texte arrive dans le brouillon, à relire avant envoi. Un second clic pendant la prise l’annule. Le navigateur ne peut pas déclencher le micro du Mac.
+
+Dans le fil, le carré rouge demande directement l’arrêt de la réponse. Pour rétablir le dialogue, activez **Paramètres > Général > Confirmer l’arrêt d’une réponse**. La confirmation d’arrêt d’une mission distincte est conservée.
+
 ## Premier échange
 
 1. Ouvrir un dossier avec ⌘O. Créer un profil local et choisir un modèle conversationnel déjà installé. Pour utiliser un agent du réseau, ouvrir les paramètres avec ⌘, et activer Bridget dans **Projets**.

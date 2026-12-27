@@ -176,8 +176,9 @@ async function request(path,body,signal){
 }
 
 export class Local {
-  constructor(workspace,{cli,env,briefRunner,audioCacheDir,audioCacheMaxBytes,isSilenioProtected,isSilenioLocalMasked}={}){
+  constructor(workspace,{cli,env,sharedVoice,briefRunner,audioCacheDir,audioCacheMaxBytes,isSilenioProtected,isSilenioLocalMasked}={}){
     this.workspace=workspace
+    this.sharedVoice=sharedVoice
     this.active=new Map()
     this.voiceLangs=new Map()
     this.isSilenioProtected=isSilenioProtected||null
@@ -216,7 +217,7 @@ export class Local {
     const text=checkSpoken(spoken)
     const requested=String(voice||prefs.voice||'').trim()
     if(!requested||requested.startsWith('kyutai:')){
-      try{return await this.speakWithKyutai(text+'.',requested||'kyutai:estelle',normalizeTempoRate(prefs.speed))}
+      try{return await this.speakWithKyutai(text+'.',requested,normalizeTempoRate(prefs.speed))}
       catch(error){if(error?.fatal||process.platform!=='darwin')throw error}
     }
     return this.speakWithMac(text,requested.startsWith('kyutai:')?'':requested,prefs.speed)
@@ -271,7 +272,10 @@ export class Local {
     }finally{this.active.delete(key)}
   }
   cancel(key){this.active.get(key)?.abort()}
-  close(){for(const abort of this.active.values())abort.abort()}
+  async close(){
+    for(const abort of this.active.values())abort.abort()
+    await this.sharedVoice?.close()
+  }
   async generate(body) {
     await this.assert(body.model)
     const response=await request('chat',body,AbortSignal.timeout(180000))
@@ -352,6 +356,12 @@ export class Local {
     }
   }
   async speakWithKyutai(text,voice,tempoRate=1){
+    if(this.sharedVoice){
+      const result=await this.sharedVoice.speak(text,voice)
+      requireThat(result?.wav?.length>44,'Son vide reçu du service vocal.')
+      const tempo=await applyWavTempo(result.wav,tempoRate)
+      return {audio:tempo.buffer.toString('base64'),voice:result.voice,engine:'kyutai',durationMs:result.durationMs,speedApplied:tempo.applied}
+    }
     const res=await fetchKyutai('/synthesize',{text,voice:voice||'kyutai:estelle'},25000)
     if(!res.ok){
       let detail=''
@@ -456,7 +466,8 @@ export class Local {
     const chunk=intro+segments[index]
     const wantKyutai=!requested||requested.startsWith('kyutai:')
     const expectedEngine=wantKyutai?'kyutai':'macos'
-    const expectedVoice=wantKyutai?(requested||'kyutai:estelle'):requested
+    const expectedVoice=wantKyutai&&this.sharedVoice?'voix/'+this.sharedVoice.revision()+'/'+requested:
+      wantKyutai?(requested||'kyutai:estelle'):requested
     const tempoRate=normalizeTempoRate(prefs.speed)
     const speedKey=expectedEngine==='macos'?(Number(prefs.speed)||175):Math.round(tempoRate*100)
     const meta={
@@ -494,7 +505,7 @@ export class Local {
     }
     if(wantKyutai){
       try{
-        const out=await this.speakWithKyutai(chunk,requested||'kyutai:estelle',tempoRate)
+        const out=await this.speakWithKyutai(chunk,requested,tempoRate)
         if(this.audioCache&&expectedKey&&out.speedApplied)await this.audioCache.write(ownerId,expectedKey,out.audio)
         return {...out,audioCached:false,...meta}
       }catch(error){
