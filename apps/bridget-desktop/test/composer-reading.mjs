@@ -88,8 +88,16 @@ try{
   assert.ok(held.gap<=1)
   assert.equal(alignment.length,2)
   const [fr,ar]=alignment
-  assert.ok(fr.dir==='ltr'&&fr.right<=7&&ar.dir==='rtl'&&ar.left<=1)
+  assert.ok(fr.dir==='ltr'&&Math.abs(fr.left)<=1&&ar.dir==='rtl'&&Math.abs(ar.right-6)<=1)
   assert.ok(alignment.every(item=>Math.abs(item.icons)<=1))
+  await page.locator('[data-act=heldEdit]').last().click()
+  const edit=page.locator('.heldForm textarea')
+  const direction=()=>edit.evaluate(el=>[getComputedStyle(el).direction,getComputedStyle(el).textAlign])
+  assert.deepEqual(await direction(),['rtl','start'])
+  await edit.fill('Relis les titres.')
+  assert.deepEqual(await direction(),['ltr','start'])
+  await edit.press('Escape')
+  await edit.waitFor({state:'detached'})
   assert.deepEqual(errors,[])
   await context.close()
 }finally{

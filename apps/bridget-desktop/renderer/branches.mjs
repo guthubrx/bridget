@@ -87,7 +87,7 @@ function heldText(row){
   const files=row.files.map(f=>f.id&&!f.missing&&f.mime?.startsWith('image/')?
     '<span class="heldImage" tabindex="0" role="img" aria-label="'+esc(f.name)+'" data-held-image="'+esc(f.id)+'">'+esc(f.name)+'</span>':
     esc(f.name)).join(', ')
-  return text?text+'<small class="heldNote">'+icon('Paperclip',13)+'<span>'+files+'</span></small>':'<div class="heldFiles">'+files+'</div>'
+  return text?text+'<small class="heldNote">'+icon('Paperclip',13)+'<span>'+files+'</span></small>':'<div class="heldFiles" dir="auto">'+files+'</div>'
 }
 export function heldList(f){
   const rows=f?.waiting||[]
