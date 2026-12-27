@@ -140,7 +140,7 @@ export function renderInline(text, { hasFiles = false } = {}) {
       return link?original.slice(0,original.length-url.length)+stash(link):original
     })
   // 4. Mentions de compétences ($be-ambitious, $my-specify-all)
-  work = work.replace(/(^|[\s([{"'«])\$([a-z][a-z0-9-]{2,40})\b/g, (_, prefix, skill) =>
+  work = work.replace(/(^|[\s([{"'«.,:;!?…])\$([a-z][a-z0-9-]{2,40})\b/g, (_, prefix, skill) =>
     prefix + stash('<span class="gk-chip-skill">' + CUBE_SVG + esc(skill) + '</span>'))
 
   return renderInlineInner(work, slots)

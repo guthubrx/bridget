@@ -6,6 +6,7 @@ import {
   extractComposerTokens,
   detectTrigger,
   filterSuggestions,
+  suggestSkills,
   applySuggestion,
   nextListContinuation,
   renderAttachmentStrip,
@@ -54,4 +55,31 @@ describe('renderer/rich-composer.mjs', () => {
     assert.match(html, /class="thumbDetach"/)
     assert.match(html, /<div class="chip">notes\.txt<\/div>/)
   })
+})
+
+it('complète une compétence après la ponctuation sans confondre prix, mots et fichiers', () => {
+  for (const prefix of ['…', 'Encore....', 'Oui,', 'Note:', '«', '']) {
+    const text = prefix + '$be-ambitous'
+    const trigger = detectTrigger(text, text.length)
+    assert.equal(trigger?.kind, 'skill')
+    assert.equal(suggestSkills(trigger.query)[0]?.id, 'be-ambitious')
+    const { text: result } = applySuggestion(text, trigger, 'be-ambitious')
+    assert.equal(result, prefix + '$be-ambitious ')
+    assert.deepEqual(extractComposerTokens(result).skills, ['be-ambitious'])
+  }
+  for(const text of ['mot$be','...@note','prix $42','a@b'])assert.equal(detectTrigger(text,text.length),null)
+  assert.deepEqual(filterSuggestions([{id:'be-ambitious'}], 'be-ambitous'), [])
+})
+
+it('conserve la proposition au fil des lettres et ne crée pas de nom sans correspondance', () => {
+  const name='be-ambitous'
+  for(let i=1;i<=name.length;i++){
+    assert.equal(suggestSkills(name.slice(0,i))[0]?.id,'be-ambitious')
+  }
+  assert.deepEqual(suggestSkills('zzz'),[])
+  for (const draft of ['$zzz', '...$be-ambitous', '$be-am']) {
+    assert.deepEqual(extractComposerTokens(draft, draft.length).skills, [])
+  }
+  assert.deepEqual(extractComposerTokens('$audit', 6).skills, ['audit'])
+  assert.deepEqual(extractComposerTokens('$locale $bri', 12).skills, ['locale'])
 })
