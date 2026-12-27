@@ -39,7 +39,10 @@ fn le_texte_ne_passe_jamais_par_les_arguments() {
     // Les outils et réglages personnels restent hors de portée du modèle.
     assert!(arguments("codex", "m").contains(&"--ignore-user-config".into()));
     assert!(arguments("glm", "m").contains(&"--setting-sources".into()));
-    let asked = prompt(Level::Short, "secret du projet");
+    let asked = prompt(Level::Short, "secret du projet", false);
+    assert!(asked.contains("Omets les annonces"));
+    let explicit = prompt(Level::Short, "réponse", true);
+    assert!(explicit.contains("explicitement demandé") && !explicit.contains("Omets les annonces"));
     assert!(asked.contains("<texte>\nsecret du projet\n</texte>") && asked.contains("80 mots"));
 }
 

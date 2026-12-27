@@ -8,7 +8,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { Store } from '../main/store.mjs'
 import { Local } from '../main/local.mjs'
-import { SpokenBriefService, spokenWordCount } from '../main/spoken-brief.mjs'
+import { SpokenBriefService, spokenWordCount, skillsRequested } from '../main/spoken-brief.mjs'
 import { AudioCache, trimWavSilence, concatWavs, parseWavPcm, applyWavTempo, normalizeTempoRate } from '../main/audio-cache.mjs'
 import { desktopService } from '../main/service.mjs'
 import { allowedRemote } from '../main/network.mjs'
@@ -585,4 +585,49 @@ test('commandes distantes autorisées pour Web sans exposer settings',()=>{
   assert.equal(allowedRemote('voicePrefs',{briefLevel:'detaille',briefModel:'auto'}),true)
   assert.equal(allowedRemote('agentVoice',{id:'a',voice:'kyutai:custom:yves',autoSpeak:true}),true)
   assert.equal(allowedRemote('settings',{}),true)
+})
+
+test('résumé vocal local et distant, méthodes omises sauf question explicite',async()=>{
+  const text='texte '.repeat(100)
+  const m={id:1,body:text,thread:'fil',job:'tour'}
+  const prefs={briefLevel:'court'}
+  let question='Fais une synthèse privée. Utilise la compétence de ton choix.'
+  const store={must:()=>m,job:()=>({payload:{question}}),pref:()=>prefs}
+  const appels=[]
+  const brief=new SpokenBriefService({
+    cli:'test',
+    runner:async(_bin,args,{input})=>{
+      appels.push({args,input})
+      return {data:{status:'ok',text:'Fini.',engine:'test'}}
+    },
+    local:{generate:async body=>{
+      appels.push(body)
+      return {texte:'Fini.'}
+    }}
+  })
+  for(const mention of [false,true]){
+    if(mention)question='Quelles compétences as-tu utilisées pour cette synthèse privée ?'
+    prefs.briefModel='auto'
+    assert.equal((await brief.resolve(store,1)).mode,'brief')
+    const cli=appels.pop()
+    assert.equal(cli.args.includes('--inclure-competences'),mention)
+    assert.equal(cli.input,text)
+    prefs.briefModel='ollama:test'
+    assert.equal((await brief.resolve(store,1)).mode,'brief')
+    const local=appels.pop()
+    assert.equal(local.messages[0].content.includes('Omets les annonces'),!mention)
+    assert.equal(local.messages[0].content.includes('explicitement demandé'),mention)
+    assert.equal(JSON.stringify(local).includes('synthèse privée'),false)
+  }
+  assert.equal((await brief.resolve(store,1,{forceFull:true})).text,text)
+  assert.equal(appels.length,0)
+})
+
+test('une compétence prescrite ne signifie pas que son nom doit être lu',()=>{
+  for(const q of ['Utilise la skill de ton choix','Donne le bilan avec la compétence habituelle','Ne cite pas les skills','Pas besoin de me dire quelles compétences tu utilises']){
+    assert.equal(skillsRequested(q),false,q)
+  }
+  for(const q of ['Liste-moi les compétences utilisées','Quelles sont tes skills ?','Donne-moi la liste des compétences','Cite les noms des skills utilisées']){
+    assert.equal(skillsRequested(q),true,q)
+  }
 })

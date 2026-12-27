@@ -22,6 +22,15 @@ for (const [name, expected] of Object.entries(releases)) {
   if (meta.name !== '@guthubrx/' + name || meta.version !== expected.version) {
     throw Error(name + ' nécessite la version ' + expected.version)
   }
+  if (expected.voix) {
+    const browser=name==='voice-kit'
+    const src=join(pkg,'dist',browser?'navigateur-esm/index.mjs':'serveur/resume.js')
+    if(digest(src)!==expected.voix)throw Error('Module vocal modifié, vérifier '+name)
+    const folder=browser?vendor:join(root,'main','vendor')
+    mkdirSync(folder,{recursive:true})
+    copyFileSync(src,join(folder,name+(browser?'.mjs':'.cjs')))
+    continue
+  }
   if (expected.serveur) {
     const src = join(pkg,'dist','serveur','securite.js')
     if (digest(src) !== expected.serveur) throw Error('Distribution serveur modifiée, vérifier '+name)

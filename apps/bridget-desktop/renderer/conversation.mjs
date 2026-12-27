@@ -1,4 +1,4 @@
-import {runway} from './buffer.mjs'
+import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
 import { browser,current as post,picture,limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
 import { mountResults,publications,startResults } from './results.mjs'
@@ -850,6 +850,7 @@ function releaseVoice(){
   if(!player)return
   const current=player
   player=null
+  current.bufferWait?.abort()
   freeSpeaker(current)
   current.attempt=null
   if(current.kind==='webaudio'){
@@ -932,7 +933,7 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
       const firstBuf=await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
       if(preparing!==request||s.f?.id!==m.thread){ctx.close().catch(()=>{});return}
       const current={
-        kind:'webaudio',id:request.id,auto,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',
+        kind:'webaudio',bufferWait:new AbortController(),id:request.id,auto,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',
         segment,total,ctx,buffers:new Map([[segment,firstBuf]]),loading:new Map(),scheduled:new Map(),
         nextToSchedule:segment,cursorTime:ctx.currentTime+0.01,seekSegment:-1,seekOffset:0,
         paused:false,ended:false,timer:null,attempt:null
@@ -942,7 +943,7 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
       renderConversation()
       current.buffering=true
       prefetchAhead(current,segment+1)
-      await runway(firstBuf.duration,started,[current.loading.get(segment+1),current.loading.get(segment+2)])
+      await runway(firstBuf.duration,started,[current.loading.get(segment+1),current.loading.get(segment+2)],current.bufferWait.signal)
       current.buffering=false
       if(player===current&&!current.paused&&!current.attempt)await playVoice(current,{auto})
       return
@@ -953,11 +954,11 @@ export async function speakMessage(id,{full=false,auto=false,from=null,selection
   if(player||preparing&&preparing!==request)return
   const {audio,url}=buildHtmlAudio(voice)
   preparing=null
-  player={kind:'html',id:request.id,auto,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
+  player={kind:'html',bufferWait:new AbortController(),id:request.id,auto,phrase,thread:m.thread,source:actualSource,from:voice.from??null,selection,mode,briefLevel:voice.briefLevel||'',segment,total,audio,url,cache:new Map(),advancing:false,attempt:null}
   renderConversation()
   if(segment+1<total)prefetchAhead(player,segment+1)
   const pending=player
-  await runway(audio.duration||0,started,[pending.cache.get(segment+1)])
+  await runway(audio.duration||0,started,[pending.cache.get(segment+1)],pending.bufferWait.signal)
   if(player===pending&&!pending.attempt)await playVoice(pending,{auto})
 }
 async function withWriter(id,b,listen,{full=false}={}){

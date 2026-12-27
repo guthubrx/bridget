@@ -1,5 +1,5 @@
 import { takeSpeaker,freeSpeaker,canFollow } from './speaker.mjs'
-import {runway} from './buffer.mjs'
+import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import { api,state as s,go,toast } from './ui.mjs'
 import { limitedUntil,current,followOnStation } from './client.mjs'
 
@@ -61,6 +61,7 @@ function schedule(){
   if(active.size||panes.size||failures.size)timer=setTimeout(poll,Math.max(active.size||panes.size?interval:30000,limitedUntil-Date.now()))
 }
 function release(item){
+  item.bufferWait?.abort()
   freeSpeaker(item)
   item.audio?.pause()
   if(item.audio){
@@ -139,7 +140,7 @@ export function resumeFollow(){
 }
 async function prepare(next){
   const speaker=JSON.stringify([next.post,next.agent||next.thread])
-  const item=reading={...next,speaker,announce:speaker!==lastSpeaker&&(!!lastSpeaker||active.size>1||panes.size>0)}
+  const item=reading={...next,bufferWait:new AbortController(),speaker,announce:speaker!==lastSpeaker&&(!!lastSpeaker||active.size>1||panes.size>0)}
   try{
     if(!await takeSpeaker(item,true)||reading!==item||busy()||!allowed(item))return finish(item)
     await load(item,0)
@@ -151,7 +152,7 @@ async function prepare(next){
     if(reply.claimed&&reading===item&&allowed(item)){
       retryVoiceAt=0
       anticipate(item,0)
-      await runway((item.audio?.duration||0)/(item.audio?.playbackRate||1),item.started,[item.pending])
+      await runway((item.audio?.duration||0)/(item.audio?.playbackRate||1),item.started,[item.pending],item.bufferWait.signal)
       await play(item)
     }
     else finish(item)
