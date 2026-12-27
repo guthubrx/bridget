@@ -738,3 +738,43 @@ IFS= read -r _close || true
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn incfed56c3a_reobserve_le_meme_compte_apres_une_sonde_interrompue() {
+    use CatalogueCause::*;
+    use CatalogueState::*;
+    let read = |previous: Option<&Entry>, stamp: &str, state, cause, account: Option<&str>| {
+        let mut v = observation("main", "digest", state, cause);
+        let entry = Entry::record(previous, 1, stamp.into(), &mut v, account.map(String::from));
+        if state == Unavailable {
+            assert!(!entry.success);
+            assert!(v.account_scope.is_none() && v.models.is_empty());
+        }
+        (entry, v.account_scope)
+    };
+    let (first, original) = read(None, "s", Observed, None, Some("A"));
+    assert!(original.is_some());
+    let (timeout, _) = read(Some(&first), "s", Unavailable, Some(TimedOut), None);
+    let (stop, _) = read(
+        Some(&timeout),
+        "s",
+        Unavailable,
+        Some(StopUnconfirmed),
+        None,
+    );
+    let again = |prev: &Entry, stamp: &str, id| read(Some(prev), stamp, Observed, None, Some(id)).1;
+    assert_eq!(again(&stop, "s", "A"), original);
+    assert_ne!(again(&stop, "s", "B"), original);
+    assert_ne!(again(&stop, "different", "A"), original);
+    for (state, cause) in [
+        (SignInRequired, None),
+        (Observed, Some(AccountUnidentified)),
+        (Unavailable, Some(AccountChanged)),
+        (Unavailable, Some(DefinitionChanged)),
+    ] {
+        let (lost, _) = read(Some(&first), "s", state, cause, None);
+        assert_ne!(again(&lost, "s", "A"), original);
+    }
+    let (new_stamp, _) = read(Some(&first), "different", Unavailable, Some(TimedOut), None);
+    assert_ne!(again(&new_stamp, "different", "A"), original);
+}

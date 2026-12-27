@@ -836,11 +836,25 @@ fn spec221_c05_option_requires_current_model_connection_account_and_profile() {
         "model_options_not_permitted",
         "model_options_launcher_ambiguous",
         "model_options_not_announced",
+        "model_options_account_unverified",
         "model_options_account_changed",
         "model_options_account_unidentified",
         "model_options_observation_unavailable",
     ] {
         let refusal = failure(code);
+        if matches!(
+            code,
+            "model_options_account_changed" | "model_options_account_unverified"
+        ) {
+            let message = refusal["message"].as_str().unwrap();
+            assert!(message.contains("ne prouve pas") && message.contains("garde une place"));
+            assert!(
+                refusal["detail"]["human_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bridget_cancel")
+            );
+        }
         assert_eq!(refusal["detail"]["scope"], "this_admission");
         assert!(
             refusal["message"]

@@ -45,6 +45,50 @@ struct Entry {
     account_nonce: Option<String>,
 }
 
+impl Entry {
+    fn record(
+        previous: Option<&Self>,
+        generation: u64,
+        stamp: String,
+        value: &mut ProviderCatalogue,
+        key: Option<String>,
+    ) -> Self {
+        // Une sonde interrompue publie son échec sans identité. Le repère privé de la
+        // même configuration peut servir à comparer la prochaine lecture.
+        let same_source = previous.filter(|entry| entry.stamp == stamp);
+        let (key, nonce) = match (value.state, value.cause, key) {
+            (CatalogueState::Observed, None, Some(key)) => {
+                let nonce = previous
+                    .filter(|entry| entry.success || entry.stamp == stamp)
+                    .filter(|entry| entry.account_key.as_ref() == Some(&key))
+                    .and_then(|entry| entry.account_nonce.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                value.account_scope = Some(nonce.clone());
+                (Some(key), Some(nonce))
+            }
+            (
+                CatalogueState::Unavailable,
+                Some(CatalogueCause::TimedOut | CatalogueCause::StopUnconfirmed),
+                _,
+            ) => same_source
+                .map(|e| (e.account_key.clone(), e.account_nonce.clone()))
+                .unwrap_or_default(),
+            _ => (None, None),
+        };
+        Self {
+            generation,
+            stamp,
+            checked: Instant::now(),
+            success: matches!(
+                value.state,
+                CatalogueState::Observed | CatalogueState::SignInRequired
+            ),
+            account_key: key,
+            account_nonce: nonce,
+        }
+    }
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -502,7 +546,6 @@ impl CatalogueService {
                     None,
                 );
                 let mut key = None;
-                let mut nonce = None;
                 match outcome {
                     Ok((models, account)) => {
                         if models.is_empty() && account.is_none() {
@@ -511,14 +554,7 @@ impl CatalogueService {
                             value.state = CatalogueState::Observed;
                             value.models = models;
                             key = account;
-                            if let Some(k) = &key {
-                                nonce = entries
-                                    .get(&connection.connection_id)
-                                    .filter(|e| e.account_key.as_ref() == Some(k))
-                                    .and_then(|e| e.account_nonce.clone())
-                                    .or_else(|| Some(uuid::Uuid::new_v4().simple().to_string()));
-                                value.account_scope = nonce.clone();
-                            } else {
+                            if key.is_none() {
                                 value.cause = Some(CatalogueCause::AccountUnidentified);
                             }
                         }
@@ -530,9 +566,8 @@ impl CatalogueService {
                 }
                 // Ni un changement de fichier pendant la sonde, ni un résultat
                 // d'une ancienne connexion ne deviennent une observation neuve.
-                if config_stamp(def, &resolved.digest, &source) != stamp
-                    && value.cause != Some(CatalogueCause::StopUnconfirmed)
-                {
+                let stable = config_stamp(def, &resolved.digest, &source) == stamp;
+                if !stable && value.cause != Some(CatalogueCause::StopUnconfirmed) {
                     value = observation(
                         &connection.connection_id,
                         &resolved.digest,
@@ -540,22 +575,17 @@ impl CatalogueService {
                         Some(CatalogueCause::DefinitionChanged),
                     );
                 }
-                let success = matches!(
-                    value.state,
-                    CatalogueState::Observed | CatalogueState::SignInRequired
+                let entry = Entry::record(
+                    entries.get(&connection.connection_id).filter(|_| {
+                        stable && (is_codex || value.state == CatalogueState::Observed)
+                    }),
+                    generation,
+                    stamp,
+                    &mut value,
+                    key,
                 );
                 self.publish(generation, &mut sequence, value);
-                entries.insert(
-                    connection.connection_id.clone(),
-                    Entry {
-                        generation,
-                        stamp,
-                        checked: Instant::now(),
-                        success,
-                        account_key: key,
-                        account_nonce: nonce,
-                    },
-                );
+                entries.insert(connection.connection_id.clone(), entry);
                 if retained.is_some() {
                     break;
                 }

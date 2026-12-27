@@ -7966,17 +7966,18 @@ fn failure(code: &str) -> Value {
                 "Faire actualiser puis relire les options annoncées pour ce modèle sur cette connexion de ce serveur. Le niveau demandé n'y figure pas ; cela ne prouve pas une interdiction de l'abonnement.",
                 "Si la liste actuelle reste différente, demander à l'utilisateur quel choix annoncé et autorisé il souhaite. Aucun remplacement ni achat automatique.",
             )
-        } else if code == "model_options_account_unverified" {
+        } else if matches!(
+            code,
+            "model_options_account_unverified" | "model_options_account_changed"
+        ) {
             (
-                "observed_account_continuity_unverified",
-                "Conserver cette tâche et sa clé : le worker a changé d'époque, donc son nonce local ne permet plus de vérifier la continuité du compte choisi. Cela ne prouve pas un changement de compte.",
-                "Demander au responsable Bridget de vérifier l'ancienne tâche, son arrêt et le compte prévu avant toute décision de nouvelle admission. Aucun rejeu, achat ou remplacement automatique.",
-            )
-        } else if code == "model_options_account_changed" {
-            (
-                "observed_account_changed",
-                "Conserver cette tâche et sa clé : le compte observé n'est plus celui figé pendant sa décision. Vérifier son état et l'arrêt avant toute nouvelle admission.",
-                "Demander à l'utilisateur quel compte était prévu. Ne pas reconnecter, changer de compte ou relancer cette mission automatiquement.",
+                if code == "model_options_account_unverified" {
+                    "observed_account_continuity_unverified"
+                } else {
+                    "observed_account_changed"
+                },
+                "Conservez la clé et vérifiez le reçu sans relancer. Le repère du profil a changé. Cela ne prouve pas un changement de compte. Une admission en attente sans tâche garde une place. Si une tâche existe, suivez son état.",
+                "Faites vérifier le profil initial par le responsable Bridget. Uniquement si l’abandon est autorisé, le propriétaire peut annuler une admission sans tâche avec bridget_cancel, kind=admission et id=request_id. Cette clé ne pourra plus lancer de mission. Ne changez ni compte ni droits.",
             )
         } else if code == "model_options_account_unidentified" {
             (

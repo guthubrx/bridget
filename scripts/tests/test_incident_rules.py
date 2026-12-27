@@ -205,6 +205,14 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(evaluate(code, action, facts=facts, unexpected=True)["verdict"], "send")
         self.assertEqual(evaluate(code, "bridget_send", facts=facts)["verdict"], "send")
 
+    def test_lost_account_scope_keeps_the_alert_and_reservation(self):
+        for suffix in ("changed", "unverified"):
+            code = "model_options_account_" + suffix
+            result = evaluate(code, "bridget_auto_delegate", blocking=True)
+            self.assertEqual(result["verdict"], "send")
+            for hint in ("place", "sans tâche", "bridget_cancel", "ne prouve pas"):
+                self.assertIn(hint, result["guidance"])
+
     def test_missing_options_keep_the_alert_and_distinguish_admission_from_task(self):
         code = "model_options_observation_unavailable"
         for key, action, hint in (
