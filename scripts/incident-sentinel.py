@@ -433,6 +433,7 @@ def detect_stuck_dispatching(
     max_age_secs: int = DEFAULT_MAX_STUCK_AGE_SECS,
     live_agents: dict[str, dict[str, str]] | None = None,
     require_live: bool = False,
+    progressing: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Detecte les livraisons bloquees en dispatching vers un agent connecte non occupe.
 
@@ -464,6 +465,8 @@ def detect_stuck_dispatching(
                 d.idempotency_key,
                 d.recipient_agent,
                 d.turn_gate,
+                d.recipient_instance_id,
+                d.queue_rank,
                 i.issued_at,
                 a.snapshot
             FROM send_deliveries d
@@ -488,6 +491,8 @@ def detect_stuck_dispatching(
                 d.idempotency_key,
                 d.recipient_agent,
                 d.turn_gate,
+                d.recipient_instance_id,
+                d.queue_rank,
                 i.issued_at,
                 NULL AS snapshot
             FROM send_deliveries d
@@ -552,8 +557,13 @@ def detect_stuck_dispatching(
                 "count": 0,
                 "max_age_secs": 0,
                 "delivery_ids": [],
+                "heads": {},
             },
         )
+        lane = (row["recipient_instance_id"], row["turn_gate"])
+        rank = row["queue_rank"]
+        heads = bucket["heads"]
+        heads[lane] = min(heads.get(lane, rank), rank)
         bucket["count"] += 1
         bucket["max_age_secs"] = max(bucket["max_age_secs"], age_secs)
         if len(bucket["delivery_ids"]) < 3:
@@ -562,6 +572,28 @@ def detect_stuck_dispatching(
     anomalies: list[dict[str, Any]] = []
     for recipient, info in sorted(grouped.items()):
         age_min = info["max_age_secs"] // 60
+        # Un accusé passé devant la tête, ou celui d'une autre instance,
+        # ne prouve aucune progression de cette file. En cas de doute, alerter.
+        recent = con.execute(
+            """
+            SELECT recipient_instance_id, turn_gate, MAX(queue_rank) AS last_rank,
+                   MAX(acked_at) AS last_ack
+            FROM send_deliveries
+            WHERE recipient_agent = ? AND phase = 'acked' AND acked_at > ? AND acked_at <= ?
+            GROUP BY recipient_instance_id, turn_gate
+            """,
+            (recipient, cutoff, now),
+        )
+        receipts = {(r["recipient_instance_id"], r["turn_gate"]): r for r in recent}
+        heads = info["heads"]
+        if all(lane[0] and lane in receipts and receipts[lane]["last_rank"] < rank
+               for lane, rank in heads.items()):
+            if progressing is not None:
+                progressing.append({
+                    "recipient": recipient, "waiting": info["count"], "max_age_minutes": age_min,
+                    "last_ack_at": min(receipts[lane]["last_ack"] for lane in heads),
+                })
+            continue
         anomalies.append(
             {
                 "key": f"stuck_dispatching:{recipient}",
@@ -1079,6 +1111,7 @@ def run_sentinel(
         anomalies: list[dict[str, Any]] = []
         anomalies.extend(detect_repeated_refusals(con, now_ts, window_secs=window_secs, min_count=min_refusals))
         anomalies.extend(detect_prepare_failures(con, now_ts, window_secs=window_secs))
+        progressing: list[dict[str, Any]] = []
         anomalies.extend(
             detect_stuck_dispatching(
                 con,
@@ -1086,6 +1119,7 @@ def run_sentinel(
                 stuck_secs=stuck_secs,
                 live_agents=resolved_live,
                 require_live=require_live_for_stuck,
+                progressing=progressing,
             )
         )
         anomalies.extend(
@@ -1181,6 +1215,7 @@ def run_sentinel(
             "build_id": build_id,
             "maintainer": maintainer,
             "detected_count": len(anomalies),
+            "progressing_queues": progressing,
             "wake_count": len(to_wake),
             "suppressed_count": len(suppressed),
             "to_wake": to_wake,
@@ -1275,6 +1310,9 @@ def main(argv: list[str] | None = None) -> int:
             f"detected={report['detected_count']} to_wake={report['wake_count']} "
             f"suppressed={report['suppressed_count']} maintainer={report['maintainer']['status']}"
         )
+        for queue in report["progressing_queues"]:
+            print(f"  File en progression pour {queue['recipient']}, {queue['waiting']} messages "
+                  f"en retard, attente maximale {queue['max_age_minutes']} min.")
         for item in report["to_wake"]:
             inc = item["incident"]
             print(f"  - [{inc['incident_id']}] [{inc['severity']}] {inc['summary']}")

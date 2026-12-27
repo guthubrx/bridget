@@ -299,6 +299,62 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(back["wake_result"]["mode"], "direct_queue")
             self.assertEqual(passage(now + 36_300, "connected")["wake_count"], 0)
 
+    def test_inc446dfa5f_old_queue_advances_only_on_ordered_receipts(self):
+        now = 1_798_390_776
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        live = {"agent": {"state": "connected"}}
+        con.execute(
+            "INSERT INTO idempotency_records VALUES ('sc','send','pending',?,'dispatching',NULL,NULL,NULL,?,?)",
+            (b"x", now - 508 * 60, now + 3600),
+        )
+        con.executemany(
+            "INSERT INTO send_deliveries VALUES (?,?,'sc','send',?,'instance',1,?,?,NULL,'agent',0,?)",
+            [(1, "done", "done", "acked", now + 3600, now - 8),
+             (2, "pending", "pending", "dispatching", now + 3600, None)],
+        )
+        def detect():
+            return sentinel.detect_stuck_dispatching(con, now=now, live_agents=live)
+
+        self.assertEqual(detect(), [])
+        progress = []
+        sentinel.detect_stuck_dispatching(con, now=now, live_agents=live, progressing=progress)
+        self.assertEqual(progress, [{"recipient": "agent", "waiting": 1, "max_age_minutes": 508,
+                                     "last_ack_at": now - 8}])
+        receipt = {"agent": "agent", "instance": "instance", "gate": 0,
+                   "phase": "acked", "ack": now - 8, "rank": 1}
+        for change in (
+            {"agent": "other"}, {"instance": "other"}, {"gate": 1},
+            {"phase": "indeterminate"}, {"ack": None}, {"ack": now - 900},
+            {"ack": now + 1}, {"rank": 3},
+        ):
+            with self.subTest(change=change):
+                con.execute("SAVEPOINT example")
+                con.execute(
+                    "UPDATE send_deliveries SET recipient_agent=:agent, recipient_instance_id=:instance, "
+                    "turn_gate=:gate, phase=:phase, acked_at=:ack, queue_rank=:rank WHERE delivery_id='done'",
+                    {**receipt, **change},
+                )
+                self.assertEqual(detect()[0]["references"], ["pending"])
+                con.execute("ROLLBACK TO example")
+                con.execute("RELEASE example")
+
+        # Une autre instance bloquée du même destinataire reste visible.
+        con.execute("SAVEPOINT old_instance")
+        con.execute("INSERT INTO idempotency_records VALUES ('sc','send','other',?,'dispatching',NULL,NULL,NULL,?,?)",
+                    (b"x", now - 1200, now + 3600))
+        con.execute("INSERT INTO send_deliveries VALUES (3,'other','sc','send','other','old',1,"
+                    "'dispatching',?,NULL,'agent',0,NULL)", (now + 3600,))
+        self.assertIn("other", detect()[0]["references"])
+        con.execute("ROLLBACK TO old_instance")
+        con.execute("RELEASE old_instance")
+
+        # Une remise plus récente passée devant ne prouve rien pour la tête.
+        con.execute("INSERT INTO send_deliveries VALUES (3,'later','sc','send','later','instance',1,"
+                    "'acked',?,NULL,'agent',0,?)", (now + 3600, now - 2))
+        self.assertEqual(detect()[0]["severity"], "blocking")
+
     def test_native_result_uses_completed_at_not_task_created_at(self) -> None:
         now = 1_796_397_100
         with tempfile.TemporaryDirectory() as tmp:
