@@ -206,10 +206,10 @@ function disclosure(key,summary,body,cls='',tip=''){
 }
 function publicActivity(j){
   if(!j)return ''
-  const events=wholeNotes(j.events)
+  const events=wholeNotes(echo.activity.get(j.key)?.tail??j.events)
   const reportedDuration=j.ended&&Number.isFinite(j.details.duration)&&j.details.duration>=0
   const dt=duration(reportedDuration?j.details.duration*1000:(j.ended||Date.now())-j.started)
-  const times='<time>'+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
+  const times='<time>'+(j.ended?'':'Début à ')+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
   const publicLines=(j.details.lines||[]).map(line=>'<p>'+esc(line)+'</p>').join('')
   const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
   if(!events.length&&!reported&&!publicLines&&!j.ended)return ''
@@ -326,7 +326,7 @@ let echo=echoes({messages:[],jobs:[]})
 function sentState(j){
   const text={emitted:'Envoi…',prepared:'Envoi…',accepted:'Envoyé',delivered:'Remis à l’agent'}[j.phase]
   if(!text)return active(j)
-  if(!echo.byKey.has(j.key)&&String(j.details.mode||'').startsWith('queued')&&text!=='Envoi…')return '<div class="sentState" data-tip="L’agent termine son travail en cours, puis lira ce message.">'+icon('Clock3',13)+'<span>En attente de la fin du travail</span></div>'
+  if(!echo.byKey.has(j.key)&&String(j.details.mode||'').startsWith('queued')&&text!=='Envoi…')return ''
   return echo.byKey.has(j.key)?'':'<div class="sentState" data-tip="La réponse s’affichera ici.">'+icon(j.phase==='delivered'?'CheckCheck':'Check',13)+'<span>'+text+'</span></div>'
 }
 // Dire en clair à qui s'adresse une réponse, avec le nom connu dans ce fil.
@@ -345,6 +345,12 @@ function wakeNote(j){
     j?.payload?.recap==='account'?['Shuffle','Repris sur un autre compte, avec un résumé']:null
   return note?'<div class="sentState">'+icon(note[0],13)+'<span>'+note[1]+'</span></div>':''
 }
+function userTime(m){
+  const received=echo.readAt.get(m.id)
+  if(!received&&!echo.waiting.has(m.id))return messageTime(m.time)
+  return '<div class="line wrap"><span class="msgTime">Envoyé à '+messageTime(m.time)+'</span>'+
+    (received?'<span class="msgTime">Reçu dans le fil à '+messageTime(received)+'</span>':'')+'</div>'
+}
 function display(m){
   const j=job(m.job)
   // La même demande est repartie : une seule bulle, celle qui a abouti.
@@ -360,14 +366,19 @@ function display(m){
   }
   if(m.role==='assistant')return assistant(m,j)
   if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
-  return '<div class="mine" data-message="'+m.id+'">'+
+  const split=echo.activity.get(m.job)
+  const prior=split?.before.get(m.id)
+  const steps=prior?.length?publishedSteps(wholeNotes(prior),{key:j.key+'-before-'+m.id,openStates,voice:phraseControls}):''
+  const showJob=j&&!j.result&&(split?split.last===m.id:!m.meta?.during)
+  const queueTitle=echo.waiting.values().next().value===m.id
+    ?'<div class="day">'+icon('Clock3',14)+'En attente du prochain tour</div>':''
+  return steps+queueTitle+'<div class="mine" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
-    messageTime(m.time)+'<div class="mineActions">'+(m.meta?.during==='next'&&echo.waiting.has(m.id)?'<small>En file pour le prochain tour</small>':'')+
+    userTime(m)+'<div class="mineActions">'+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
-    (echo.readAt.has(m.id)?'<div class="sentState" data-tip="L’agent terminait un autre travail quand vous l’avez envoyé.">'+icon('CheckCheck',13)+'<span>Envoyé à '+hour(m.time)+', lu à '+hour(echo.readAt.get(m.id))+'</span></div>':'')+
-wakeNote(j)+priorActivity(m,openStates)+
-    (j&&!j.result&&!m.meta?.during?j.kind==='message'?sentState(j):active(j):'')
+    wakeNote(j)+priorActivity(m,openStates)+
+    (showJob?j.kind==='message'?sentState(j):active(j):'')
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
 let sending=null
