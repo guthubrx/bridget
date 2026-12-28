@@ -611,14 +611,17 @@ function showIssue(ed,issue){
   if(ed!==editor||s.f?.id!==ed.id)return
   ed.issue=issue
   const destination=issue?.choice
+  const content=ed.files.length?'le résumé et les pièces':'le résumé du fil'
   const html=destination?'<div class="problem" role="alert"><div>'+
-    'Aucun message envoyé. Le poste « '+esc(displayMachine(destination.original))+' » ne reçoit pas les pièces. '+
-    'Une nouvelle session sur « '+esc(displayMachine(destination.host))+' » recevra le résumé et les pièces. Les fichiers de la session précédente resteront sur place.'+
-    '<div class="line">'+button('sendWithPieces','Paperclip','Envoyer avec le résumé','Ouvrir une nouvelle session dans ce fil et envoyer les pièces et le message.','small outlined')+'</div></div></div>':
+    'Aucun message envoyé. Le poste « '+esc(displayMachine(destination.original))+' » '+
+    (destination.modelUnavailable?'ne peut pas confirmer le modèle pour cette reprise. ':'ne reçoit pas les pièces. ')+
+    'Une nouvelle session sur « '+esc(displayMachine(destination.host))+' » recevra '+content+'. Les fichiers de la session précédente resteront sur place.'+
+    '<div class="line">'+button('sendWithPieces',ed.files.length?'Paperclip':'BookOpenText','Envoyer avec le résumé','Ouvrir une nouvelle session dans ce fil et envoyer le message avec '+content+'.','small outlined')+'</div></div></div>':
     issue?errorHtml(issue.error):''
   resizeComposer(()=>paintBlock($('.sendProblem'),html))
 }
 async function send(pieceChoice=null){
+  const clicked=performance.now()
   editor?.speech?.stop()
   if(!editor||s.sending||$('#send').disabled)return
   guardText($('#msg').value)
@@ -660,7 +663,7 @@ async function send(pieceChoice=null){
       return
     }
     const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope,
-      ...(ed.files.length?{reviewPieces:true,pieceChoice}:{})})
+      editorMs:performance.now()-clicked,reviewRoute:true,pieceChoice,...(ed.files.length?{reviewPieces:true}:{})})
     // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
     await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
     field.value=''
@@ -674,20 +677,19 @@ async function send(pieceChoice=null){
       const scope=await contactScope(agent(f.target),f.project)
       if(scope===null)return giveBack()
       if(s.f?.id!==ed.id||s.f.target!==f.target)throw Error('Le destinataire a changé. Vérifiez le brouillon.')
-      try{
-        const result=await post(scope)
-        if(result?.pieceChoice){
-          await giveBack()
-          showIssue(ed,{choice:result.pieceChoice,version:ed.version,expectedChoice})
-          return
-        }
-      }
+      let result
+      try{result=await post(scope)}
       catch(error){
         if(scope||!/autre projet/.test(error.message))throw error
         nearby.clear()
         const chosen=await contactScope(agent(f.target),f.project,true)
         if(!chosen)return giveBack()
-        await post(chosen)
+        result=await post(chosen)
+      }
+      if(result?.pieceChoice){
+        await giveBack()
+        showIssue(ed,{choice:result.pieceChoice,version:ed.version,expectedChoice})
+        return
       }
     }catch(error){
       await giveBack()

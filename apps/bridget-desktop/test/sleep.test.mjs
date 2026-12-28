@@ -79,7 +79,8 @@ test('après huit tours, l’agent s’endort puis se réveille avec sa mémoire
   assert.ok(b.calls.some(c=>c[0]==='bridget_task_cancel'))
   assert.equal(b.started().at(-1)[1].resume_task_id,s_task(b,first))
 })
-for(const [when,lose] of [['refusée à l’admission',b=>{b.sim.refuse='resume_session_missing'}],
+for(const [when,lose] of [['impossible après arrêt confirmé',b=>{b.sim.refuse='resume_capability_unavailable'}],
+  ['refusée à l’admission',b=>{b.sim.refuse='resume_session_missing'}],
   ['perdue au démarrage du moteur',b=>{b.sim.extra={status:'failed',error:'resume_session_missing: aucune conversation'}}]])
 test('conversation '+when+' : la demande repart seule avec un résumé, une seule fois',async t=>{
   const b=bench(t),first=await b.send('Le mot secret est libellule')
@@ -187,4 +188,55 @@ test('le code de dossier seul ne prouve pas un refus sans départ',async t=>{
   b.actions.bridge.call=async()=>null
   assert.equal((await b.actions.inspect(next.key)).phase,'unknown')
   assert.equal(b.started().length,2)
+})
+
+for(const panne of ['statut absent','mauvais reçu','délai dépassé'])test('aucun départ implicite après '+panne,async t=>{
+  const b=bench(t),first=await b.send('Premier')
+  await b.finish(first)
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,name,args)=>{
+    if(name!=='bridget_task_status')return call(p,name,args)
+    if(panne==='délai dépassé')throw Error('délai')
+    return panne==='statut absent'?null:{task_id:randomUUID(),continuable:true}
+  }
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Second',files:[]})
+  await assert.rejects(b.send('Second'),/état.*brouillon/i)
+  assert.equal(b.s.getThread(b.f.id).draft.text,'Second')
+  assert.equal(b.started().length,1)
+})
+
+test('après redémarrage, distinguer un refus de reprise et une absence de preuve sans renvoyer',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  const old=b.s.job(first.key),key=randomUUID()
+  const args={...old.payload.args,request_id:key,resume_task_id:old.task}
+  b.s.begin({key,thread:b.f.id,kind:'mission',payload:{...old.payload,args},text:'Deux',version:b.s.getThread(b.f.id).version})
+  b.s.claim(key)
+  b.s.progress(key,'unknown',{details:{code:'resume_capability_unavailable'}})
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Brouillon suivant',files:[]})
+  const call=b.actions.bridge.call
+  let proof={}
+  b.actions.bridge.call=async(p,name,a)=>name==='admission_receipt'?proof:call(p,name,a)
+  assert.equal((await b.actions.inspect(key)).phase,'unknown')
+  proof=null
+  assert.equal((await b.actions.inspect(key)).phase,'refused')
+  assert.equal(b.s.getThread(b.f.id).draft.text,'Brouillon suivant')
+  assert.equal(b.started().length,1)
+  await b.send('Brouillon suivant')
+  assert.equal(b.started().length,2)
+  assert.equal(b.started()[1][1].resume_task_id,undefined)
+  assert.match(b.started()[1][1].task,/Un/)
+})
+
+test('une panne de transport pendant une reprise ne crée jamais une deuxième mission',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,n,a)=>{
+    if(n==='bridget_auto_delegate')throw Object.assign(Error('connexion perdue'),{code:'daemon_unreachable',refusal:'resume_session_missing'})
+    return call(p,n,a)
+  }
+  const j=await b.send('Deux')
+  assert.equal(j.phase,'unknown')
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
 })

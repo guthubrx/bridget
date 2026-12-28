@@ -251,14 +251,21 @@ function matchingModels(options,models){
 
 // Garder le dossier partagé sur son poste. Une destination distante exige
 // un modèle compatible et une liaison de pièces autorisée, puis sa preuve.
-export function pieceHost(options,models,head,paired){
-  if(options.machine)return options.machine
-  const {matching}=matchingModels(options,models)
-  const ready=matching.filter(m=>!m.disabled&&!m.exhausted)
-  if(ready.some(m=>m.machine===localHost))return localHost
-  if(!head||options.workspace==='shared'||!paired)return null
-  const hosts=new Set(ready.filter(m=>m.machine!==localHost&&paired(m.machine)).map(m=>m.machine))
-  return hosts.size===1?[...hosts][0]:null
+export function deliveryPlan(options,models,head,{original,paired,attachment,resume}){
+  const {matching,filters}=matchingModels(options,models)
+  const ready=matching.filter(m=>!m.disabled&&!m.exhausted&&!m.ended)
+  const here=ready.some(m=>m.machine===localHost)
+  // Une session vivante utilise le modèle déjà chargé. Une reprise doit encore
+  // pouvoir l'ouvrir sur le poste qui détient le dossier.
+  const modelUnavailable=Boolean(resume&&original&&filters.length&&
+    !ready.some(m=>m.machine===original))
+  const unpaired=Boolean(attachment&&original&&original!==localHost&&paired&&!paired(original))
+  const blocked=modelUnavailable||unpaired
+  const allowed=m=>m.machine!==localHost&&(!attachment||paired?.(m.machine))
+  const hosts=new Set(ready.filter(allowed).map(m=>m.machine))
+  const remote=head&&options.workspace!=='shared'&&hosts.size===1?[...hosts][0]:null
+  const destination=options.machine||(here?localHost:remote)
+  return {blocked,modelUnavailable,unpaired,destination}
 }
 
 export function missionArgs({root,text,head,key,lifetime},options,models,policy={}) {

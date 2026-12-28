@@ -398,3 +398,14 @@ test('cache LRU prose() : sur 250 messages, un 251e message évite 250 recalculs
   assert.equal(afterIncremental.misses-afterInitial.misses,1,'Seul le nouveau message est mis en forme')
   assert.ok(elapsed<16,`Re-rendu des 250 messages + 1 nouveau attendu < 16 ms, observé ${elapsed.toFixed(2)} ms`)
 })
+
+test('les délais de préparation et de file ont la même clé, sans texte ni chemin',()=>{
+  const tracer=new Tracer({dir:':memory:'}),key=randomUUID()
+  const details={editorMs:40,preparationMs:10,text:'Ne jamais conserver ce texte',path:'/privé/image.png'}
+  tracer.recordSubmission(key,'queued',details)
+  tracer.recordSubmission(key,'submitted',{preparationMs:80,queuedMs:700})
+  tracer.recordSubmission('clé invalide','submitted',details)
+  assert.deepEqual(tracer.spans.map(r=>[r.jobKey,r.state,r.editorMs,r.preparationMs,r.queuedMs]),
+    [[key,'queued',40,10,undefined],[key,'submitted',undefined,80,700]])
+  assert.doesNotMatch(JSON.stringify(tracer.spans),/privé|conserver|invalide/)
+})

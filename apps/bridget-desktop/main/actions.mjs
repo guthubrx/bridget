@@ -3,7 +3,7 @@ import { resolveStoredThread } from './silenio.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { requireThat, uuid } from './store.mjs'
-import { enabled, localHost, missionArgs, pieceHost, respondArgs, taskProgress } from './bridge.mjs'
+import { enabled, localHost, missionArgs, deliveryPlan, respondArgs, taskProgress } from './bridge.mjs'
 import { branchContext, referenceText } from './branches.mjs'
 import { followedTurn, verifyFollowed, stopFollowed } from './followed-turn.mjs'
 
@@ -30,6 +30,18 @@ function runtime(store,thread) {
 // Comparer les choix demandés, y compris le passage du choix automatique à un modèle précis.
 function modelChoice(options={}){
   return JSON.stringify([options.engine||'',options.model||'',options.account||''])
+}
+// Même décision au clic, à la sortie de file et avant une intervention immédiate.
+// Les trois premiers axes restent lisibles pour les files des versions précédentes.
+function routeChoice(options={}){
+  const {machine,workspace,access,effort,service,resume}=options
+  return JSON.stringify([modelChoice(options),machine,workspace,access,effort,service,resume])
+}
+function queuedChoice(options,after=null,context=null){
+  return {after,context,model:modelChoice(options),route:routeChoice(options)}
+}
+function choiceMatches(choice,options){
+  return !choice||(choice.route?choice.route===routeChoice(options):choice.model===modelChoice(options))
 }
 function changesModel(job,options){
   return job?.kind==='mission'&&modelChoice(job.payload.options)!==modelChoice(options)
@@ -169,7 +181,12 @@ function lastTask(store,thread,agent,options,reference) {
   return last
 }
 // Bridget refuse la reprise avant tout départ : le résumé de la conversation prend le relais.
-const lostSession=new Set(['resume_session_missing','resume_route_unavailable','resume_workspace_missing','resume_task_unavailable'])
+const lostSession=new Set(['resume_session_missing','resume_route_unavailable','resume_workspace_missing','resume_task_unavailable','resume_capability_unavailable'])
+function refusedResume(j,code){
+  const {args,call}=j.payload
+  return j.kind==='mission'&&!j.payload.transferred&&!j.task&&!j.child&&!j.remoteId&&
+    call==='bridget_auto_delegate'&&args?.request_id===j.key&&uuid(args.resume_task_id)&&lostSession.has(code)
+}
 
 function compose(text,agent,context,parts,refs='') {
   const items=[]
@@ -342,6 +359,22 @@ export class Actions {
     }
     return receipt()
   }
+  // Un identifiant relie le clic, la file, la préparation et le reçu, sans le contenu.
+  async submit(q,wait=false){
+    const start=performance.now()
+    const queuedMs=q.held?Date.now()-q.held.created:undefined
+    const trace=(state,error)=>this.tracer?.recordSubmission?.(q.key,state,{
+      preparationMs:performance.now()-start,editorMs:q.editorMs,
+      queuedMs,error})
+    try{
+      const result=await this.send(q,wait)
+      trace(result?.waiting?'queued':result?.pieceChoice?'choice':'submitted')
+      return result
+    }catch(error){
+      trace('interrupted',error)
+      throw error
+    }
+  }
   async send(q,wait=true,again=false){
     guardText(q.text)
     const {store}=this
@@ -372,15 +405,15 @@ export class Actions {
       AND phase IN ('prepared','emitted','accepted','working','decision','paused') ORDER BY rowid DESC LIMIT 1`,f.id,f.target)
     const alternative=q.pieceChoice
     const staleChoice='La conversation ou les postes disponibles ont changé. Vérifiez le brouillon avant d’envoyer.'
-    if(alternative)requireThat(kind==='mission'&&!held&&!currentJob&&!store.waiting.list(f.id).length&&files.length&&
-      q.version===f.version&&q.reviewPieces===true&&!opts.machine,staleChoice)
-    const nextChoice=changesModel(currentJob,opts)?{after:currentJob.key,model:modelChoice(opts),context:f.handoff}:null
+    if(alternative)requireThat(kind==='mission'&&!held&&!currentJob&&!store.waiting.list(f.id).length&&
+      q.version===f.version&&(q.reviewRoute===true||files.length&&q.reviewPieces===true)&&!opts.machine,staleChoice)
+    const nextChoice=changesModel(currentJob,opts)?queuedChoice(opts,currentJob.key,f.handoff):null
     if(!held&&!delegating&&(f.handoff==null||nextChoice)&&(followed?.id||kind!=='message'&&this.occupied(f.id)||!q.scope&&store.waiting.list(f.id).length)){
       // L'agent travaille : le même agent recevra ce message à sa prochaine pause.
       const row=store.transaction(()=>{
         requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
-          waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice})
+          waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
         if(nextChoice&&f.handoff!=null)store.run("UPDATE threads SET handoff='null' WHERE id=?",f.id)
         store.draft(f.id,q.version,{text:'',files:[]})
         return added
@@ -475,7 +508,7 @@ export class Actions {
       }else{
         const checks=this.bridge.authorize?.(project,opts)
         // Ces trois lectures sont indépendantes. Un refus de droits passe d'abord.
-        const reads=Promise.all([this.bridge.catalogue(project),this.workspace.head(project)])
+        const reads=Promise.all([this.bridge.catalogue(project,Boolean(attachment||alternative)),this.workspace.head(project)])
         reads.catch(()=>{})
         const known=Boolean(store.pref('launch',null))
         const rights=await checks
@@ -490,28 +523,31 @@ export class Actions {
             'La tâche Kairn diffère de celle présentée. Rouvrez la délégation.')
         }
         payload.reference=share?{project_id:f.kairn.project,item_id:f.kairn.item}:null
-        const replaced=kind==='mission'&&store.one("SELECT json_extract(details,'$.replaced') why FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",f.id)?.why
+        const replaced=kind==='mission'&&store.one("SELECT CASE WHEN json_extract(details,'$.resumeBlocked') THEN 'memory' ELSE json_extract(details,'$.replaced') END why FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",f.id)?.why
         if(replaced)payload.recap=replaced
         // Une reprise qui vient d'échouer n'est jamais retentée : ce nouveau départ part du résumé.
         const last=kind==='mission'&&!replaced?lastTask(store,f,agent,opts,payload.reference):null
         const paired=this.workspace.delivery?.paired
         const original=last?.details.machine
-        const blocked=attachment&&original&&original!==localHost&&paired&&!paired(original)
-        if(alternative)requireThat(blocked&&alternative.after===last.key,staleChoice)
-        if(blocked&&!opts.machine&&q.reviewPieces===true&&!held){
-          const [models,head]=await reads
-          const host=pieceHost(opts,models,head,paired)
-          if(host&&!alternative){
+        // Éviter de toucher à une session encore ouverte si sa machine ne peut
+        // de toute façon pas recevoir le fichier. Confirmer le choix au second clic.
+        const unavailable=attachment&&original&&original!==localHost&&paired&&!paired(original)
+        const route=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true):null
+        const [models,head]=route==='continue'?[[],null]:await reads
+        const plan=deliveryPlan(opts,models,head,{original,paired,attachment,resume:route==='resume'})
+        if(alternative)requireThat(plan.blocked&&alternative.after===last?.key&&plan.destination&&
+          plan.destination===alternative.host&&alternative.original===original&&
+          Boolean(alternative.modelUnavailable)===plan.modelUnavailable,staleChoice)
+        if(plan.blocked&&!alternative){
+          if(!opts.machine&&!held&&plan.destination&&(q.reviewRoute===true||attachment&&q.reviewPieces===true)){
             requireThat(permitted(),staleChoice)
-            return {pieceChoice:{after:last.key,host,original}}
+            return {pieceChoice:{after:last.key,host:plan.destination,original,...(plan.modelUnavailable?{modelUnavailable:true}:{})}}
           }
-          if(alternative){
-            requireThat(host&&host===alternative.host&&alternative.original===original,staleChoice)
-            payload.recap='piece'
-          }
+          if(plan.unpaired)throw Object.assign(Error('Aucun message envoyé. Ce poste ne reçoit pas les pièces et aucune autre destination compatible n’est confirmée. Gardez le brouillon ou retirez les pièces pour envoyer le texte seul.'),{code:'piece_peer_unpaired'})
+          throw Object.assign(Error('Aucun message envoyé. La disponibilité du modèle sur le poste d’origine n’est pas confirmée. Vérifiez le choix du modèle. Votre message est conservé.'),{code:'resume_model_unavailable'})
         }
-        if(blocked&&!alternative)throw Object.assign(Error('Aucun message envoyé. Ce poste ne reçoit pas les pièces et aucune autre destination compatible n’est confirmée. Gardez le brouillon ou retirez les pièces pour envoyer le texte seul.'),{code:'piece_peer_unpaired'})
-        const next=last&&!alternative?await this.continuation(project,last,rights?.resumable===true):null
+        if(alternative)payload.recap=attachment?'piece':'route'
+        const next=alternative?null:route
         const continuing=next==='continue'?last.task:null
         let routing=opts
         if(next==='resume'&&!opts.workspace){
@@ -520,12 +556,12 @@ export class Actions {
           const strategy=initialWorkspace(store,f.id,last.task,agent.id)
           if(strategy)routing={...opts,workspace:strategy}
         }
+        if(alternative&&!attachment)routing={...routing,machine:plan.destination,reason:'Ouvrir une session avec le modèle choisi sur le poste confirmé.'}
         if(attachment){
           // Une reprise et une continuation retrouvent la machine de la mission.
           // Pour un nouveau travail, respecter le choix manuel. En automatique
           // le dépôt de la pièce fixe uniquement la machine, jamais le modèle.
-          const [models,head]=continuing?[]:await reads
-          const host=next?original:pieceHost(opts,models,head,paired)
+          const host=next?original:plan.destination
           requireThat(host,'Aucun message envoyé. Aucun poste unique ne réunit le modèle choisi et la réception des pièces. Votre brouillon est conservé.')
           requireThat(!next||!opts.machine||opts.machine===host,'Le poste de la mission a changé. Vérifiez la machine avant de joindre la pièce.')
           if(!next&&!opts.machine)routing={...routing,machine:host,reason:'Recevoir les pièces jointes avec le modèle choisi.'}
@@ -544,7 +580,6 @@ export class Actions {
           payload.call='bridget_task_continue'
           payload.args={task_id:continuing,request_id:key,task}
         }else{
-          const [models,head]=await reads
           payload.call='bridget_auto_delegate'
           payload.args=missionArgs({root:project.root,text:task,head,key,lifetime:delegating?'temporary':agent.lifetime},routing,models,project.settings)
           if(payload.reference)payload.args.roadmap_ref=payload.reference
@@ -578,7 +613,7 @@ export class Actions {
     }
     requireThat(JSON.stringify(protection())===silenioBefore,
       'La protection Silenio a changé pendant la préparation. Vérifiez votre message avant d’envoyer.')
-    if(alternative)requireThat(payload.recap==='piece'&&lastTask(store,fresh,agent,opts,payload.reference)?.key===alternative.after&&
+    if(alternative)requireThat(payload.recap===(attachment?'piece':'route')&&lastTask(store,fresh,agent,opts,payload.reference)?.key===alternative.after&&
       !this.occupied(f.id)&&!store.waiting.list(f.id).length,staleChoice)
     if(kind==='message')payload.args.issued_at=now()
     store.begin({key,thread:f.id,kind,payload,text,version:q.version,consume:!delegating&&!held,files,refs,held:held?.id,meta:silenioMeta})
@@ -594,11 +629,16 @@ export class Actions {
   // « continue » : l'agent est encore éveillé. « resume » : il dort, Bridget
   // rouvre sa conversation. Sinon, un nouvel agent reçoit un résumé.
   async continuation(project,last,resumable){
-    const read=()=>this.bridge.call(project,'bridget_task_status',{task_id:last.task})
     if(!resumable)return last.phase==='finished'&&last.details.available?'continue':null
-    let live
-    try{live=await read()}catch{return null}
-    if(live?.task_id!==last.task)return null
+    const read=async()=>{
+      const note='Impossible de confirmer l’état de la session précédente. Aucun nouveau départ. Le message reste dans le brouillon ou la file.'
+      let value
+      try{value=await this.bridge.call(project,'bridget_task_status',{task_id:last.task})}
+      catch{throw Error(note)}
+      requireThat(value?.task_id===last.task,note)
+      return value
+    }
+    let live=await read()
     if(live.continuable===true)return 'continue'
     const stopped=v=>v.factual_summary?.stop_confirmed===true&&!v.idle_deadline_at
     // Huit tours au plus par éveil : le laisser s'endormir, puis le réveiller.
@@ -617,7 +657,8 @@ export class Actions {
     const asked=store.one("SELECT * FROM messages WHERE thread=? AND job=? AND role='user' ORDER BY id LIMIT 1",job.thread,job.key)
     requireThat(asked,'La demande d’origine est introuvable. Récupérez son texte puis renvoyez-la.')
     const first=store.waiting.list(job.thread)[0]
-    const row=store.waiting.add({thread:job.thread,target:job.payload.target,text:asked.body,files:asked.files||[],refs:asked.meta?.refs||[]})
+    const row=store.waiting.add({thread:job.thread,target:job.payload.target,text:asked.body,files:asked.files||[],refs:asked.meta?.refs||[],
+      nextChoice:queuedChoice(job.payload.options)})
     if(first)store.waiting.move(row.id,first.id)
     return row
   }
@@ -719,8 +760,8 @@ export class Actions {
     if(!force&&this.bridge?.trackingPending?.(store.must('agents',f.target)))return
     const last=store.one("SELECT key,phase,details FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
     const choice=row.next_choice
-    if(!force&&choice&&choice.model!==modelChoice(runtime(store,f).options)){
-      store.waiting.mark(row.id,'held','Le modèle a changé à nouveau. Vérifiez le choix avant d’envoyer.')
+    if(!force&&!choiceMatches(choice,runtime(store,f).options)){
+      store.waiting.mark(row.id,'held','Le modèle ou les réglages ont changé. Vérifiez votre choix avant d’envoyer.')
       this.emit({type:'text',thread})
       return
     }
@@ -744,7 +785,7 @@ export class Actions {
     this.releasing.add(thread)
     try{
       store.waiting.mark(row.id,'sending')
-      await this.send({key:row.id,thread,target:f.target,text:row.text,held:row},false)
+      await this.submit({key:row.id,thread,target:f.target,text:row.text,held:row},false)
     }catch(error){
       // Une demande enregistrée a son propre reçu. Sinon le texte reste ici.
       if(store.db.isOpen&&!store.job(row.id)){
@@ -817,7 +858,7 @@ export class Actions {
     const active=live?null:store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)
     requireThat(row.target===f.target&&(live?.run||active&&uuid(active.child)&&active.payload.target===row.target),'L’agent ne peut pas encore recevoir ce message. Il partira à la fin du travail en cours.')
     requireThat(live||!row.next_choice?.context&&!changesModel(active,runtime(store,f).options)&&
-      (!row.next_choice||row.next_choice.after!==active.key&&row.next_choice.model===modelChoice(active.payload.options)),
+      (!row.next_choice||row.next_choice.after!==active.key&&choiceMatches(row.next_choice,active.payload.options)),
       'Le modèle a changé. Le message attend la fin de la réponse ou son arrêt.')
     requireThat(live||!row.files.length,'Un message avec une pièce jointe part à la fin du travail en cours.')
     const p=store.must('projects',live?.project??f.project)
@@ -967,7 +1008,7 @@ export class Actions {
       // Un refus d'attestation peut masquer une admission. Seuls les contrôles
       // préalables dont le rejet est établi autorisent une autre demande.
       // Refus prouvé avant tout lancement : la même demande repart avec un résumé.
-      if(payload.args?.resume_task_id&&lostSession.has(error.refusal)){
+      if(error.code==='native_delegation_refused'&&refusedResume(job,error.refusal)){
         this.again(job)
         return this.update(key,'refused',{details:{code:error.refusal,replaced:'memory'}})
       }
@@ -975,7 +1016,7 @@ export class Actions {
         || error.code==='native_delegation_refused'&&sureRefusals.has(error.refusal)
       const phase=kind==='local'?(error.name==='AbortError'?'cancelled':'failed'):known||error.notWritten?'refused':'unknown'
       const reason=error.notWritten?'Interruption avant transmission. '+error.message:error.message
-      return this.update(key,phase,{details:{reason,notWritten:error.notWritten===true,code:error.refusal||error.code}})
+      return this.update(key,phase,{details:{reason,notWritten:error.notWritten===true,code:error.code==='native_delegation_refused'?error.refusal||error.code:error.code}})
     }
   }
   complete(key,{phase,...changes}) {
@@ -1076,6 +1117,12 @@ export class Actions {
       // La clé de la demande est connue avant l'envoi. Seule la liaison peut
       // avoir conservé l'admission si la fenêtre n'a pas reçu la réponse.
       const proof=await bridge.call(p,'admission_receipt',{request_id:j.key})
+      // Pour les envois anciens, lever le blocage sans réémettre ni libérer la file.
+      if(proof===null&&j.phase==='unknown'&&refusedResume(j,j.details.code)){
+        const current=store.job(key)
+        if(current.phase!==j.phase||!refusedResume(current,current.details.code))return current
+        return this.update(key,'refused',{details:{reason:'Reprise refusée avant le démarrage. Le prochain message ouvrira une session avec le résumé du fil.',resumeBlocked:true}})
+      }
       if(proof===null&&incompatibleResume(store,j))
         return this.update(key,'refused',{details:{reason:'La reprise a été refusée avant le démarrage car le dossier ne correspondait pas au dossier initial. Vous pouvez envoyer votre message.'}})
       if(!uuid(proof?.task_id) || !Number.isSafeInteger(proof.round) || proof.round<1)

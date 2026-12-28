@@ -298,3 +298,57 @@ test('après un premier tour distant, proposer la reprise avec pièces sans envo
   await assert.rejects(actions.send({...q,pieceChoice}))
   assert.equal(calls.length,1)
 })
+
+test('une reprise vérifie le modèle sur le poste du dossier avant toute copie',async t=>{
+  const {actions,workspace:w,store,p,a,f,calls,message,bridge}=sample(t,{kind:'auto',lifetime:'persistent',options:{workspace:'worktree',model:'dessin'}})
+  const previous=randomUUID(),task=randomUUID()
+  const options={...store.pref('prefs').runtime,...a.options,...store.getThread(f.id).options}
+  store.begin({key:previous,thread:f.id,kind:'mission',payload:{target:a.id,options,mandate:a.mandate},text:'Comparer les toits',version:0})
+  store.claim(previous)
+  store.progress(previous,'finished',{task,body:'Nous avons le plan.',details:{available:false,machine:'distant'}})
+  w.delivery.paired=()=>true
+  w.head=async()=>'1'.repeat(40)
+  bridge.authorize=async()=>({resumable:true})
+  bridge.catalogue=async()=>[{machine:localHost,model:'dessin'},{machine:'distant',model:'autre'}]
+  bridge.call=async(_p,name)=>{
+    if(name==='bridget_task_status')return {task_id:task,factual_summary:{stop_confirmed:true}}
+    calls.push(name)
+  }
+  let copies=0
+  w.delivery.deliver=async()=>{copies++;return {path:'/exemple/lecture.png'}}
+  const photo=await w.saveBytes(p,'Vue.png',Buffer.alloc(50000,9))
+  const q={...message([photo]),reviewPieces:true}
+  const choice=await actions.send(q)
+  assert.equal(copies,0)
+  assert.deepEqual(calls,[])
+  assert.equal(choice.pieceChoice.host,localHost)
+  assert.equal(choice.pieceChoice.original,'distant')
+  assert.equal(choice.pieceChoice.modelUnavailable,true)
+  assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  assert.equal(store.job(q.key),undefined)
+})
+
+test('même contrôle sans pièce, résumé explicite quand le modèle manque sur le poste initial',async t=>{
+  const {actions,workspace:w,store,a,f,calls,message,bridge}=sample(t,{kind:'auto',lifetime:'persistent',options:{workspace:'worktree',model:'dessin'}})
+  const previous=randomUUID(),task=randomUUID()
+  const options={...store.pref('prefs').runtime,...a.options,...store.getThread(f.id).options}
+  store.begin({key:previous,thread:f.id,kind:'mission',payload:{target:a.id,options,mandate:a.mandate},text:'Comparer les toits',version:0})
+  store.claim(previous)
+  store.progress(previous,'finished',{task,body:'Nous avons le plan.',details:{available:false,machine:'distant'}})
+  w.head=async()=>'1'.repeat(40)
+  bridge.authorize=async()=>({resumable:true})
+  bridge.catalogue=async()=>[{machine:localHost,model:'dessin'}]
+  const call=bridge.call
+  bridge.call=async(p,name,args)=>name==='bridget_task_status'?{task_id:task,factual_summary:{stop_confirmed:true}}:call(p,name,args)
+  const q={...message([],'Question suivante'),reviewRoute:true}
+  const {pieceChoice}=await actions.send(q)
+  assert.equal(pieceChoice.host,localHost)
+  assert.equal(calls.length,0)
+  assert.equal(store.getThread(f.id).draft.text,q.text)
+  await actions.send({...q,pieceChoice})
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.resume_task_id,undefined)
+  assert.equal(calls[0].args.model,'dessin')
+  assert.equal(calls[0].args.pin.machine_id,localHost)
+  assert.match(calls[0].args.task,/Nous avons le plan[\s\S]*Question suivante/)
+})
