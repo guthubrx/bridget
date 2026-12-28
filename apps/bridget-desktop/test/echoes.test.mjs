@@ -110,3 +110,29 @@ test('deux consignes identiques suivent leurs reçus et la consigne immédiate r
   assert.deepEqual(part.order.map(m=>m.id),[1,2,3,4])
   assert.equal(part.waiting.size,0)
 })
+
+test('les interventions immédiates séparent les étapes de la même mission avant et après sa fin',()=>{
+  const ask=(id,at,during)=>({id,time:min(at),role:'user',job:'m',meta:{during}})
+  const messages=[ask(1,0),ask(2,2,'now'),ask(3,3,'next'),ask(4,4,'now')]
+  const events=[1,2,2.1,5].map((at,i)=>({seq:i,type:'note',time:min(at),text:'étape '+i}))
+  const job={key:'m',kind:'mission',phase:'working',events}
+  for(const ended of [false,true]){
+    const f={messages:ended?[...messages,{id:5,time:min(6),role:'assistant',job:'m',body:'Fin',meta:{}}]:messages,
+      jobs:[ended?{...job,phase:'finished',result:5}:job]}
+    const split=echoes(f).activity.get('m')
+    assert.deepEqual(split.before.get(2),events.slice(0,1))
+    assert.deepEqual(split.before.get(4),events.slice(1,3))
+    assert.ok(!split.before.has(3))
+    assert.equal(split.last,4)
+    assert.deepEqual(split.tail,events.slice(3))
+    assert.deepEqual([...split.before.values()].flat().concat(split.tail),events)
+  }
+  assert.equal(echoes({messages:messages.slice(1),jobs:[job]}).activity.size,0)
+  assert.equal(echoes({messages,jobs:[{...job,phase:'finished',result:5}]}).activity.size,0)
+  assert.equal(echoes({messages,jobs:[{...job,kind:'message'}]}).activity.size,0)
+  const undated={type:'tool',kind:'command'}
+  const mixed=echoes({messages,jobs:[{...job,events:[undated,events[0],undated,events[1],undated]}]}).activity.get('m')
+  assert.deepEqual(mixed.before.get(2),[undated,events[0]])
+  assert.deepEqual(mixed.before.get(4),[undated,events[1]])
+  assert.deepEqual(mixed.tail,[undated])
+})

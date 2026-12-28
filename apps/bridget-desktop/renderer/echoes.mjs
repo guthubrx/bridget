@@ -50,7 +50,39 @@ export function echoes(f){
       hidden.add(relay.id)
     }
   }
-  return {byKey,byTurn,answers,hidden,silent,...reading(f,sent,byKey,deferred)}
+  const readingOrder=reading(f,sent,byKey,deferred)
+  return {byKey,byTurn,answers,hidden,silent,...readingOrder,activity:splitActivity(readingOrder.order,f.jobs)}
+}
+
+// Découper avant le regroupement des notes et des commandes, sans trier
+// le journal ni déplacer les messages différés vers le travail en cours.
+function splitActivity(messages,jobs){
+  const groups=new Map(),activity=new Map()
+  for(const m of messages){
+    if(!m.job||m.role!=='user'||m.meta?.during==='next')continue
+    if(!m.meta?.during)groups.set(m.job,[])
+    else if(m.meta.during==='now'&&Number.isFinite(m.time))groups.get(m.job)?.push(m)
+  }
+  const visible=new Set(messages.map(m=>m.id))
+  for(const j of jobs){
+    const cuts=groups.get(j.key)
+    if(!cuts?.length||j.kind==='message'||(j.result&&!visible.has(j.result)))continue
+    const events=j.events||[],before=new Map()
+    let cursor=0,end=0
+    for(const m of cuts){
+      const start=end
+      // Une étape non datée suit le prochain repère fiable.
+      while(cursor<events.length){
+        const at=events[cursor].time
+        if(Number.isFinite(at)&&at>=m.time)break
+        cursor++
+        if(Number.isFinite(at))end=cursor
+      }
+      before.set(m.id,events.slice(start,end))
+    }
+    activity.set(j.key,{before,last:cuts.at(-1).id,tail:events.slice(end)})
+  }
+  return activity
 }
 // Un message envoyé pendant un travail est lu après lui. Le montrer juste avant
 // le travail qu'il a lancé, ou en bas tant que l'agent ne l'a pas lu.
