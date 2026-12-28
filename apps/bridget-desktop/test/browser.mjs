@@ -642,6 +642,16 @@ async function checkReading(page){
     const append=()=>messages.push({id:90000+messages.length,role:'assistant',
       body:'Vérification du dossier '+messages.length,time:Date.now(),meta:{partial:true},files:[]})
     try{
+      // La reprise concerne le départ, même si les interventions partagent son identifiant.
+      const job={key:'reprise',kind:'mission',phase:'finished',result:89999,
+        payload:{recap:'memory'},details:{},events:[]}
+      const inputs=[{}, {during:'now'}, {during:'next'}].map((meta,i)=>({
+        id:89990+i,role:'user',body:'Demande '+i,time:Date.now()+i,job:job.key,meta,files:[]
+      }))
+      state.f={...original,messages:inputs,jobs:[job]}
+      renderConversation({end:true})
+      const notices=[...feed.querySelectorAll('.sentState')].filter(el=>el.textContent.includes('Reprise indisponible'))
+      const onlyStart=notices.length===1&&notices[0].previousElementSibling?.dataset.message==='89990'
       state.f={...original,messages}
       for(let i=0;i<30;i++)append()
       renderConversation({end:true})
@@ -667,14 +677,14 @@ async function checkReading(page){
       const height=feed.scrollHeight
       block.counts.read=1
       renderConversation()
-      return [...positions,img.isConnected&&feed.scrollHeight===height]
+      return [onlyStart,...positions,img.isConnected&&feed.scrollHeight===height]
     }finally{
       getSelection().removeAllRanges()
       state.f=original
       renderConversation({end:true})
     }
   })
-  assert.deepEqual(checks,[true,true,true,true,true,true])
+  assert.deepEqual(checks,[true,true,true,true,true,true,true])
 }
 
 async function checkRateLimitRecovery(ctx,origin,output){
