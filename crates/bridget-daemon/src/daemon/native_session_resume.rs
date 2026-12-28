@@ -11,10 +11,33 @@ pub(super) const WORKSPACE: &str = "resume_workspace_missing";
 const UNAVAILABLE: &str = "resume_task_unavailable";
 const ACTIVE: &str = "resume_task_active";
 
+// Après un refus de négociation confirmé avant tout envoi, le nouveau
+// processus n'a pas enregistré de session. Seule la référence précédente
+// est réutilisable. Les droits et le dossier restent contrôlés par source et check.
+pub(super) fn session_child(task: &Task) -> &str {
+    if let Some(prior) = &task.session_resume
+        && task.remote_placement.is_some()
+        && task.state == "failed"
+        && task.cleanup_done
+        && (!task.guarded || task.guard_released)
+        && task.round == 1
+        && task.session_resumed.is_none()
+        && !task.remote_session_saved
+        && task.started_at.is_none()
+        && task.mission_issued_at.is_none()
+        && task.result.is_none()
+        && task.error.as_deref() == Some("remote_start_failed:negotiation_failed:exit=1")
+        && uuid::Uuid::parse_str(&prior.child_id).is_ok()
+    {
+        return &prior.child_id;
+    }
+    &task.child
+}
+
 pub(super) fn link(task: &Task) -> SessionResume {
     SessionResume {
         root_task_id: task.conversation().into(),
-        child_id: task.child.clone(),
+        child_id: session_child(task).into(),
     }
 }
 

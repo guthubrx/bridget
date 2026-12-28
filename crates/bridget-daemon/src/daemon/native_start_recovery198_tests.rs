@@ -2057,3 +2057,51 @@ fn spec274_recovery_uses_prepared_context_after_worktree_materialization() {
         }
     }
 }
+
+#[test]
+fn reprise_geree_garde_la_session_source_uniquement_avant_toute_remise() {
+    let (state, config, mut task, _, _) = fixture();
+    let source = uuid::Uuid::new_v4().to_string();
+    let root = uuid::Uuid::new_v4().to_string();
+    task.session_resume = Some(crate::delegation::SessionResume {
+        root_task_id: root.clone(),
+        child_id: source.clone(),
+    });
+    task.session_resumed = None;
+    task.remote_session_saved = false;
+    task.started_at = None;
+    task.mission_issued_at = None;
+    task.result = None;
+    task.state = "failed".into();
+    task.round = 1;
+    task.guarded = true;
+    task.guard_released = true;
+    task.cleanup_done = true;
+    task.error = Some("remote_start_failed:negotiation_failed:exit=1".into());
+    let saved = session_resume::link(&task);
+    assert_eq!(saved.child_id, source);
+    assert_eq!(saved.root_task_id, root);
+    assert_eq!(
+        session_resume::worker_request(session_resume::session_child(&task), &task).child_id,
+        source
+    );
+    let unchanged = |alter: fn(&mut Task)| {
+        let mut candidate = task.clone();
+        alter(&mut candidate);
+        assert_eq!(session_resume::link(&candidate).child_id, task.child);
+    };
+    unchanged(|t| t.error = Some("remote_start_failed".into()));
+    unchanged(|t| t.state = "running".into());
+    unchanged(|t| t.guard_released = false);
+    unchanged(|t| t.cleanup_done = false);
+    unchanged(|t| t.round = 2);
+    unchanged(|t| t.started_at = Some(1));
+    unchanged(|t| t.mission_issued_at = Some(1));
+    unchanged(|t| t.session_resumed = Some(false));
+    unchanged(|t| t.session_resumed = Some(true));
+    unchanged(|t| t.remote_session_saved = true);
+    unchanged(|t| t.remote_placement = None);
+    unchanged(|t| t.session_resume = None);
+    drop(state);
+    cleanup(&config);
+}

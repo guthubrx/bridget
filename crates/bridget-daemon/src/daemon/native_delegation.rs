@@ -7799,7 +7799,7 @@ mod incident240_tests {
         assert!(
             remote_start_error_message("remote_start_failed:negotiation_failed:exit=1")
                 .unwrap()
-                .contains("thread/start")
+                .contains("Ne renvoyez rien avant confirmation de l’arrêt")
         );
         assert!(
             remote_start_error_message("remote_start_failed:negotiation_failed:exit=secret")
@@ -9136,7 +9136,7 @@ fn remote_start_error_message(error: &str) -> Option<&'static str> {
         }
         if code == "negotiation_failed" {
             return Some(
-                "Faites lire le diagnostic de démarrage du worker corrélé à cette tâche, commande, instance et génération. La négociation du client a échoué avant la disponibilité native ; le détail exact, notamment une éventuelle échéance thread/start, reste à vérifier dans ce diagnostic. Ce constat ne prouve ni quota ni manque de capacité. Conservez tâche, clé et fichiers ; aucun remplacement avant confirmation de l’arrêt. Les autres travaux autorisés suivent leur propre état.",
+                "Le programme de l’agent n’a pas pu ouvrir la conversation. Gardez le reçu et les fichiers. Ne renvoyez rien avant confirmation de l’arrêt. Le mainteneur peut vérifier la raison exacte dans le journal de démarrage de cette tentative. Les autres travaux peuvent continuer.",
             );
         }
         if code == "remote_start_timeout" {
@@ -13726,7 +13726,7 @@ fn delegate_remote_with_routing(
         let prepare = WorkerPrepare {
             resume: resumed
                 .as_ref()
-                .map(|old| session_resume::worker_request(&old.child, old)),
+                .map(|old| session_resume::worker_request(session_resume::session_child(old), old)),
             service_tier: routing
                 .as_ref()
                 .and_then(|(auto, _, _)| auto.service_tier.clone()),

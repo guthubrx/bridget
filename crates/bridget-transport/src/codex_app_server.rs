@@ -324,6 +324,29 @@ fn sandbox_posture_from_args(args: &[String]) -> &'static str {
     }
 }
 
+// Le drapeau global ne figure pas toujours dans config/read. Ne le
+// projeter que si la mission courante atteste exactement les mêmes droits.
+// Une configuration partielle ou un autre choix de profil reste hors de ce cas.
+fn confirmed_launch_policy(args: &[String], policy: Option<&Value>, response: &Value) -> bool {
+    let [mode, command, overrides @ ..] = args else {
+        return false;
+    };
+    let Some(config) = response.get("config").and_then(Value::as_object) else {
+        return false;
+    };
+    command == "app-server"
+        && matches!(mode.as_str(), "--dangerously-bypass-approvals-and-sandbox" | "--yolo")
+        && overrides.chunks(2).all(|pair| matches!(pair, [flag, setting]
+            if matches!(flag.as_str(), "-c" | "--config")
+                && setting.split_once('=').is_some_and(|(key,_)| matches!(key, "model" | "model_reasoning_effort" | "service_tier") || key.starts_with("mcp_servers."))))
+        && ["approval_policy","sandbox_mode","approvals_reviewer","approvalPolicy","sandboxMode","approvalsReviewer","sandbox","sandboxPolicy","profile","default_permissions"]
+            .iter().all(|key| config.get(*key).is_none_or(Value::is_null))
+        && policy == Some(&json!({
+            "kind":"codex","approval_policy":"never","approvals_reviewer":"user",
+            "sandbox_policy":{"type":"dangerFullAccess"}
+        }))
+}
+
 pub struct CodexAppServerTransport {
     permission_observation: Arc<Mutex<Option<(String, Value, u64, Option<String>)>>>,
     connection_id: String,
@@ -622,6 +645,13 @@ impl CodexAppServerTransport {
             },
         );
 
+        let native_policy: Option<Value> = environment
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "BRIDGET_NATIVE_CHILD_POLICY")
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var("BRIDGET_NATIVE_CHILD_POLICY").ok())
+            .and_then(|raw| serde_json::from_str(&raw).ok());
         let setup = (|| -> Result<String, TransportError> {
             let initialization = initialization_parameters();
             let initialize = request(&writer, &waiters, &next_id, "initialize", initialization)?;
@@ -665,21 +695,33 @@ impl CodexAppServerTransport {
                     "config/read",
                     json!({"includeLayers": false, "cwd": cwd}),
                 )?;
-                for (key, field) in [
-                    ("approval_policy", "approvalPolicy"),
-                    ("sandbox_mode", "sandbox"),
-                ] {
-                    if let Some(value) = config
-                        .value
-                        .get("config")
-                        .and_then(|config| config.get(key))
-                        .filter(|value| !value.is_null())
-                    {
-                        thread_params[field] = value.clone();
-                    } else if interactive_socket.is_none() {
-                        return Err(TransportError::DeliveryFailed(format!(
-                            "reprise gérée refusée : configuration effective {key} absente"
-                        )));
+                let inherited = interactive_socket.is_none()
+                    && confirmed_launch_policy(
+                        &options.args,
+                        native_policy.as_ref(),
+                        &config.value,
+                    );
+                if inherited {
+                    thread_params["approvalPolicy"] = json!("never");
+                    thread_params["approvalsReviewer"] = json!("user");
+                    thread_params["sandbox"] = json!("danger-full-access");
+                } else {
+                    for (key, field) in [
+                        ("approval_policy", "approvalPolicy"),
+                        ("sandbox_mode", "sandbox"),
+                    ] {
+                        if let Some(value) = config
+                            .value
+                            .get("config")
+                            .and_then(|config| config.get(key))
+                            .filter(|value| !value.is_null())
+                        {
+                            thread_params[field] = value.clone();
+                        } else if interactive_socket.is_none() {
+                            return Err(TransportError::DeliveryFailed(format!(
+                                "reprise gérée refusée : configuration effective {key} absente"
+                            )));
+                        }
                     }
                 }
                 if interactive_socket.is_none() {
@@ -802,13 +844,7 @@ impl CodexAppServerTransport {
         let child = Arc::new(Mutex::new(child));
         let busy = Arc::new(AtomicBool::new(false));
         let worker_handle = spawn_worker(Worker {
-            native_policy: environment
-                .iter()
-                .rev()
-                .find(|(key, _)| key == "BRIDGET_NATIVE_CHILD_POLICY")
-                .map(|(_, value)| value.clone())
-                .or_else(|| std::env::var("BRIDGET_NATIVE_CHILD_POLICY").ok())
-                .and_then(|raw| serde_json::from_str(&raw).ok()),
+            native_policy,
             queue: queue.clone(),
             writer: writer.clone(),
             waiters: waiters.clone(),

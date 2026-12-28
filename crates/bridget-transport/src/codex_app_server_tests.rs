@@ -5122,8 +5122,58 @@ fn reprise_et_bifurcation_codex_emettent_la_requete_attestee_ou_refusent() {
 }
 
 #[test]
+fn reprise_geree_ne_complete_aucune_politique_ambigue() {
+    let policy = json!({"kind":"codex","approval_policy":"never","approvals_reviewer":"user",
+        "sandbox_policy":{"type":"dangerFullAccess"}});
+    let args = [
+        "--yolo",
+        "app-server",
+        "-c",
+        "model=exemple",
+        "-c",
+        "mcp_servers.exemple.enabled=false",
+    ]
+    .map(String::from);
+    let absent = json!({"config":{"approval_policy":null,"sandbox_mode":null}});
+    assert!(confirmed_launch_policy(&args, Some(&policy), &absent));
+    for config in [
+        json!({"approval_policy":"on-request"}),
+        json!({"sandbox_mode":"read-only"}),
+        json!({"approvalPolicy":"untrusted"}),
+        json!({"profile":"limite"}),
+        json!({"sandboxPolicy":{"type":"readOnly"}}),
+        Value::Null,
+    ] {
+        assert!(!confirmed_launch_policy(
+            &args,
+            Some(&policy),
+            &json!({"config":config})
+        ));
+    }
+    for flag in [
+        "sandbox_mode=read-only",
+        "approval_policy=never",
+        "profile=autre",
+    ] {
+        let mut conflict = args.to_vec();
+        conflict.extend(["-c".into(), flag.into()]);
+        assert!(!confirmed_launch_policy(&conflict, Some(&policy), &absent));
+    }
+    assert!(!confirmed_launch_policy(&args, None, &absent));
+    assert!(!confirmed_launch_policy(&args, Some(&policy), &json!({})));
+}
+
+#[test]
 fn reprise_geree_projette_les_restrictions_effectives_ou_refuse_avant_le_fil() {
-    for sandbox in ["read-only", "workspace-write", "missing"] {
+    for sandbox in [
+        "read-only",
+        "workspace-write",
+        "missing",
+        "inherited",
+        "flag-alone",
+        "policy-alone",
+        "restricted",
+    ] {
         for bootstrap in [
             CodexThreadBootstrap::Start,
             CodexThreadBootstrap::Resume {
@@ -5146,7 +5196,9 @@ fn reprise_geree_projette_les_restrictions_effectives_ou_refuse_avant_le_fil() {
                 contract_version: "codex-app-server-fixture-v1".into(),
                 operations: vec![ProviderOperation::Resume, ProviderOperation::Fork],
             });
-            options.args = vec!["-c".into(), r#"
+            use std::os::unix::fs::PermissionsExt;
+            let program = root.join("serveur");
+            fs::write(&program, r#"#!/bin/sh
                     while IFS= read -r line; do
                         printf '%s\n' "$line" >> "$BRIDGET_CODEX_TRACE"
                         id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
@@ -5162,19 +5214,45 @@ fn reprise_geree_projette_les_restrictions_effectives_ou_refuse_avant_le_fil() {
                             *'"method":"account/rateLimits/read"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
                         esac
                     done
-                "#.into()];
-            let result = CodexAppServerTransport::spawn_with_environment(
-                options,
-                &[
-                    (
-                        "BRIDGET_CODEX_TRACE".into(),
-                        trace.to_string_lossy().into_owned(),
-                    ),
-                    ("POLICY_SANDBOX".into(), sandbox.into()),
-                ],
-                false,
-            );
-            if sandbox == "missing" && !is_start {
+                "#).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            options.command = program.to_string_lossy().into_owned();
+            options.args.clear();
+            let missing = !matches!(sandbox, "read-only" | "workspace-write");
+            let inherited = sandbox == "inherited";
+            if matches!(sandbox, "inherited" | "flag-alone" | "restricted") {
+                options.args.extend([
+                    "--dangerously-bypass-approvals-and-sandbox".into(),
+                    "app-server".into(),
+                ]);
+            }
+            let mut env = vec![
+                (
+                    "BRIDGET_CODEX_TRACE".into(),
+                    trace.to_string_lossy().into_owned(),
+                ),
+                (
+                    "POLICY_SANDBOX".into(),
+                    if missing { "missing" } else { sandbox }.into(),
+                ),
+            ];
+            if matches!(sandbox, "inherited" | "policy-alone" | "restricted") {
+                let mode = if sandbox == "restricted" {
+                    "readOnly"
+                } else {
+                    "dangerFullAccess"
+                };
+                env.push((
+                    "BRIDGET_NATIVE_CHILD_POLICY".into(),
+                    json!({
+                        "kind":"codex","approval_policy":"never","approvals_reviewer":"user",
+                        "sandbox_policy":{"type":mode}
+                    })
+                    .to_string(),
+                ));
+            }
+            let result = CodexAppServerTransport::spawn_with_environment(options, &env, false);
+            if missing && !inherited && !is_start {
                 assert!(
                     matches!(result, Err(TransportError::DeliveryFailed(ref reason)) if reason.contains("configuration effective approval_policy absente"))
                 );
@@ -5191,7 +5269,7 @@ fn reprise_geree_projette_les_restrictions_effectives_ou_refuse_avant_le_fil() {
                     .as_str()
                     .is_some_and(|method| method.starts_with("thread/"))
             });
-            if sandbox == "missing" && !is_start {
+            if missing && !inherited && !is_start {
                 assert!(
                     thread.is_none(),
                     "aucun fil ne démarre sans politique attestée"
@@ -5202,7 +5280,17 @@ fn reprise_geree_projette_les_restrictions_effectives_ou_refuse_avant_le_fil() {
                 if is_start {
                     assert!(!frames.iter().any(|frame| frame["method"] == "config/read"));
                 } else {
-                    assert_eq!(params["sandbox"], sandbox);
+                    assert_eq!(
+                        params["sandbox"],
+                        if inherited {
+                            "danger-full-access"
+                        } else {
+                            sandbox
+                        }
+                    );
+                    if inherited {
+                        assert_eq!(params["approvalsReviewer"], "user");
+                    }
                     assert_eq!(params["approvalPolicy"], "never");
                 }
             }
