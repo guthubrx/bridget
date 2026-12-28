@@ -58,6 +58,8 @@ FACTS = (
     "engine_not_declared",
     "separate_repo_missing_commit",
     "schema_confirmed",
+    "empty_arguments",
+    "no_declaration_requested",
     "deadline_confirmed",
     "journal_recovered",
     "strict_replay_confirmed",

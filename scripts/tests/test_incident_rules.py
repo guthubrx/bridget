@@ -41,6 +41,20 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_runtime_empty_declaration_needs_explicit_read_only_intent(self):
+        facts = ("schema_confirmed", "empty_arguments", "no_declaration_requested")
+        action = "bridget_runtime"
+        answer = evaluate("-32602", action, facts=facts)
+        self.assertEqual(answer["verdict"], "expected")
+        for text in ("model", "bridget_status"):
+            self.assertIn(text, answer["next_action"])
+        for missing in facts:
+            partial = tuple(f for f in facts if f != missing)
+            self.assertEqual(evaluate("-32602", action, facts=partial)["verdict"], "send")
+        for opts in (dict(blocking=True), dict(unexpected=True)):
+            self.assertEqual(evaluate("-32602", action, facts=facts, **opts)["verdict"], "send")
+        self.assertEqual(evaluate("-32602", "bridget_send", facts=facts)["verdict"], "send")
+
     def test_send_receipt_362_consult_without_replaying(self):
         for code, facts in (("-32602", ("schema_confirmed", "corrected")),
                             ("envelope_mismatch", ("envelope_changed",))):

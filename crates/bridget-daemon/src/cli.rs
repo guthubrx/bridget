@@ -368,6 +368,11 @@ fn run_with_args(args: Vec<String>) {
         return;
     }
 
+    if cmd == "wake" && args.len() == 3 && matches!(args[2].as_str(), "--help" | "-h" | "help") {
+        println!("{WAKE_USAGE}");
+        return;
+    }
+
     if cmd == "send" && args.len() == 3 && matches!(args[2].as_str(), "--help" | "-h" | "help") {
         print_send_help();
         return;
@@ -1480,10 +1485,20 @@ Après lecture complète et ack, refaire le même read sur le même fil jusqu'à
 --id est une clé de rejeu à préparer avant l'appel (uuidgen) et à réutiliser à l'identique après une coupure.\n\
 Sorties JSON ; code de sortie 0 succès, 2 validation ou refus, 1 panne technique.";
 
+const WAKE_USAGE: &str = "Usage :
+  bridget wake <agent|fil> [--label TEXTE] [--id CLÉ]
+  bridget wake list [--all]
+  bridget wake cancel UUID
+  bridget wake pause|resume|permanent UUID...
+
+Le premier appel déclenche un réveil immédiat. Pour une nouvelle tentative, gardez la même clé et le même contenu.
+La commande list affiche vos rappels. Avec --all, elle demande la liste complète.
+Les commandes cancel, pause, resume et permanent exigent un terminal interactif.";
+
 /// Grammaire CLI158B fermée ; validation avant tout socket ou contrôle TTY.
 fn parse_wake_args(args: &[String]) -> Result<bridget_transport::protocol::WakeAction, String> {
     use bridget_transport::protocol::WakeAction;
-    let usage = "wake : <agent|fil> [--label T] [--id K] | list [--all] | cancel <UUID> | pause|resume|permanent <UUID>...";
+    let usage = WAKE_USAGE;
     match args.first().map(String::as_str) {
         Some("list") if args.len() == 1 => return Ok(WakeAction::List {}),
         Some("list") if args.len() == 2 && args[1] == "--all" => {
