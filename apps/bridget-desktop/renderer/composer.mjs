@@ -283,6 +283,7 @@ function paintControls(){
 }
 function changed(){
   const ed=editor
+  if(ed?.issue)showIssue(ed,null)
   ed?.speech?.stop()
   const msg=$('#msg')
   const value=scanSecrets(msg.value)
@@ -357,7 +358,7 @@ function buildComposer(){
     host.innerHTML='<div class="closed">'+icon('Archive')+'Ce fil est archivé.'+button('archive','ArchiveRestore','Rouvrir','Réactiver cet échange. Le brouillon et les pièces sont conservés.','outlined',f.id)+'</div>'
     return
   }
-  host.innerHTML='<div class="draftConflict" role="status"></div><div class="connectionNote"></div><div class="childRequests" aria-live="polite"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
+  host.innerHTML='<div class="draftConflict" role="status"></div><div class="sendProblem"></div><div class="connectionNote"></div><div class="childRequests" aria-live="polite"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
     '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre brouillon reste dans ce fil. Vous pouvez aussi coller une image. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
     '<div class="line footbar">'+button('attach','Paperclip','','Joindre un fichier ou une photo de 32 Mio au maximum. Le poste du fil en conserve une copie.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
@@ -483,6 +484,7 @@ export function reconcileDraft(f){
     const field=$('#msg')
     if(!field||f.archived){mountComposer();return}
     // Garder le même champ pour que le clavier mobile reste ouvert.
+    if(ed.issue)showIssue(ed,null)
     ed.version=f.version
     ed.generation=f.generation
     ed.files=f.draft.files.slice()
@@ -605,7 +607,18 @@ function approveProtected(preview){
     $('#approveProtected',d).addEventListener('click',()=>{resolve($('#protectedModel',d).value);closeDialog()},{once:true})
   })
 }
-async function send(){
+function showIssue(ed,issue){
+  if(ed!==editor||s.f?.id!==ed.id)return
+  ed.issue=issue
+  const destination=issue?.choice
+  const html=destination?'<div class="problem" role="alert"><div>'+
+    'Aucun message envoyé. Le poste « '+esc(displayMachine(destination.original))+' » ne reçoit pas les pièces. '+
+    'Une nouvelle session sur « '+esc(displayMachine(destination.host))+' » recevra le résumé et les pièces. Les fichiers de la session précédente resteront sur place.'+
+    '<div class="line">'+button('sendWithPieces','Paperclip','Envoyer avec le résumé','Ouvrir une nouvelle session dans ce fil et envoyer les pièces et le message.','small outlined')+'</div></div></div>':
+    issue?errorHtml(issue.error):''
+  resizeComposer(()=>paintBlock($('.sendProblem'),html))
+}
+async function send(pieceChoice=null){
   editor?.speech?.stop()
   if(!editor||s.sending||$('#send').disabled)return
   guardText($('#msg').value)
@@ -615,6 +628,7 @@ async function send(){
   let settled
   s.sending=new Promise(resolve=>{settled=resolve})
   try{
+    if(ed.issue)showIssue(ed,null)
     updateButtons()
     if(localDraft()){
       const field=$('#msg')
@@ -645,7 +659,8 @@ async function send(){
       if(s.f?.id===ed.id)await go('reload',{resetDraft:true})
       return
     }
-    const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope})
+    const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope,
+      ...(ed.files.length?{reviewPieces:true,pieceChoice}:{})})
     // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
     await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
     field.value=''
@@ -659,7 +674,14 @@ async function send(){
       const scope=await contactScope(agent(f.target),f.project)
       if(scope===null)return giveBack()
       if(s.f?.id!==ed.id||s.f.target!==f.target)throw Error('Le destinataire a changé. Vérifiez le brouillon.')
-      try{await post(scope)}
+      try{
+        const result=await post(scope)
+        if(result?.pieceChoice){
+          await giveBack()
+          showIssue(ed,{choice:result.pieceChoice,version:ed.version,expectedChoice})
+          return
+        }
+      }
       catch(error){
         if(scope||!/autre projet/.test(error.message))throw error
         nearby.clear()
@@ -667,7 +689,12 @@ async function send(){
         if(!chosen)return giveBack()
         await post(chosen)
       }
-    }catch(error){await giveBack();throw error}
+    }catch(error){
+      await giveBack()
+      if(ed!==editor||s.f?.id!==f.id)throw error
+      showIssue(ed,{error})
+      return
+    }
     if(s.f?.id===f.id){
       await go('reload',{resetDraft:true})
     }
@@ -809,7 +836,12 @@ export function startComposer(){
   register({dictate,childRequest,stopTurn})
   window.addEventListener('resize',size)
   register({
-    save,send,delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceRouteMenu:openVoiceRouteMenu,setFollow,resumeFollow,voiceMenu:openVoiceMenu,mobileComposerTools,
+    save,send:()=>send(),sendWithPieces:()=>{
+      const issue=editor?.issue
+      if(!issue?.choice||issue.version!==editor.version||issue.expectedChoice!==s.f?.choice)
+        throw Error('La conversation a changé. Vérifiez le brouillon avant d’envoyer.')
+      return send(issue.choice)
+    },delegate,composerControls:controls,resolveDraft,toggleAutoSpeak,voiceRouteMenu:openVoiceRouteMenu,setFollow,resumeFollow,voiceMenu:openVoiceMenu,mobileComposerTools,
     mobilePicker:()=>go('picker','',$('#mobileComposerTools')),
     mobileVoice:()=>openVoiceMenu('',$('#mobileComposerTools')),
     async attach(){

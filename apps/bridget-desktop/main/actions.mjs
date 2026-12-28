@@ -3,7 +3,7 @@ import { resolveStoredThread } from './silenio.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { requireThat, uuid } from './store.mjs'
-import { enabled, localHost, missionArgs, respondArgs, taskProgress } from './bridge.mjs'
+import { enabled, localHost, missionArgs, pieceHost, respondArgs, taskProgress } from './bridge.mjs'
 import { branchContext, referenceText } from './branches.mjs'
 import { followedTurn, verifyFollowed, stopFollowed } from './followed-turn.mjs'
 
@@ -370,6 +370,10 @@ export class Actions {
     const currentJob=!held&&kind==='mission'&&store.one(`SELECT key,kind,payload FROM jobs
       WHERE thread=? AND kind='mission' AND json_extract(payload,'$.target')=?
       AND phase IN ('prepared','emitted','accepted','working','decision','paused') ORDER BY rowid DESC LIMIT 1`,f.id,f.target)
+    const alternative=q.pieceChoice
+    const staleChoice='La conversation ou les postes disponibles ont changé. Vérifiez le brouillon avant d’envoyer.'
+    if(alternative)requireThat(kind==='mission'&&!held&&!currentJob&&!store.waiting.list(f.id).length&&files.length&&
+      q.version===f.version&&q.reviewPieces===true&&!opts.machine,staleChoice)
     const nextChoice=changesModel(currentJob,opts)?{after:currentJob.key,model:modelChoice(opts),context:f.handoff}:null
     if(!held&&!delegating&&(f.handoff==null||nextChoice)&&(followed?.id||kind!=='message'&&this.occupied(f.id)||!q.scope&&store.waiting.list(f.id).length)){
       // L'agent travaille : le même agent recevra ce message à sa prochaine pause.
@@ -490,7 +494,24 @@ export class Actions {
         if(replaced)payload.recap=replaced
         // Une reprise qui vient d'échouer n'est jamais retentée : ce nouveau départ part du résumé.
         const last=kind==='mission'&&!replaced?lastTask(store,f,agent,opts,payload.reference):null
-        const next=last?await this.continuation(project,last,rights?.resumable===true):null
+        const paired=this.workspace.delivery?.paired
+        const original=last?.details.machine
+        const blocked=attachment&&original&&original!==localHost&&paired&&!paired(original)
+        if(alternative)requireThat(blocked&&alternative.after===last.key,staleChoice)
+        if(blocked&&!opts.machine&&q.reviewPieces===true&&!held){
+          const [models,head]=await reads
+          const host=pieceHost(opts,models,head,paired)
+          if(host&&!alternative){
+            requireThat(permitted(),staleChoice)
+            return {pieceChoice:{after:last.key,host,original}}
+          }
+          if(alternative){
+            requireThat(host&&host===alternative.host&&alternative.original===original,staleChoice)
+            payload.recap='piece'
+          }
+        }
+        if(blocked&&!alternative)throw Object.assign(Error('Aucun message envoyé. Ce poste ne reçoit pas les pièces et aucune autre destination compatible n’est confirmée. Gardez le brouillon ou retirez les pièces pour envoyer le texte seul.'),{code:'piece_peer_unpaired'})
+        const next=last&&!alternative?await this.continuation(project,last,rights?.resumable===true):null
         const continuing=next==='continue'?last.task:null
         let routing=opts
         if(next==='resume'&&!opts.workspace){
@@ -503,16 +524,18 @@ export class Actions {
           // Une reprise et une continuation retrouvent la machine de la mission.
           // Pour un nouveau travail, respecter le choix manuel. En automatique
           // le dépôt de la pièce fixe uniquement la machine, jamais le modèle.
-          const host=next?last.details.machine:(opts.machine||localHost)
+          const [models,head]=continuing?[]:await reads
+          const host=next?original:pieceHost(opts,models,head,paired)
+          requireThat(host,'Aucun message envoyé. Aucun poste unique ne réunit le modèle choisi et la réception des pièces. Votre brouillon est conservé.')
           requireThat(!next||!opts.machine||opts.machine===host,'Le poste de la mission a changé. Vérifiez la machine avant de joindre la pièce.')
-          if(!next&&!opts.machine)routing={...opts,machine:host,reason:'Les pièces jointes de ce message sont sur le poste du fil.'}
+          if(!next&&!opts.machine)routing={...routing,machine:host,reason:'Recevoir les pièces jointes avec le modèle choisi.'}
           if(!continuing){
-            const [models,head]=await reads
             missionArgs({root:project.root,text,head,key,lifetime:agent.lifetime},routing,models,project.settings)
           }
           await deliver(host)
         }
         const context=delegating?clean(q.context):(f.handoff??(continuing?'':this.sameAgentContext(f,65536-Buffer.byteLength(compose(text,agent,'',parts,refText)))))
+        if(alternative)requireThat(context,'Le résumé ne tient pas dans le message. Votre brouillon est conservé. Raccourcissez le texte avant de reprendre.')
         // L'agent endormi reprend sa propre conversation : ne pas la lui répéter.
         const waking=next==='resume'
         const task=compose(text,delegating?{}:agent,waking?'':context,parts,refText)
@@ -555,6 +578,8 @@ export class Actions {
     }
     requireThat(JSON.stringify(protection())===silenioBefore,
       'La protection Silenio a changé pendant la préparation. Vérifiez votre message avant d’envoyer.')
+    if(alternative)requireThat(payload.recap==='piece'&&lastTask(store,fresh,agent,opts,payload.reference)?.key===alternative.after&&
+      !this.occupied(f.id)&&!store.waiting.list(f.id).length,staleChoice)
     if(kind==='message')payload.args.issued_at=now()
     store.begin({key,thread:f.id,kind,payload,text,version:q.version,consume:!delegating&&!held,files,refs,held:held?.id,meta:silenioMeta})
     requireThat(store.claim(key),'Demande déjà transmise.')

@@ -242,12 +242,29 @@ export function childLinks(rows,contacts,jobs,directory) {
   return result
 }
 
-export function missionArgs({root,text,head,key,lifetime},options,models,policy={}) {
-  const access=options.access||'read'
-  requireThat(access==='read'||(access==='edit'&&!policy.readOnly),'Ce niveau d’accès n’est pas autorisé pour le projet.')
+function matchingModels(options,models){
   const filters=Object.keys(axes).filter(k=>options[k])
   const matching=models.filter(m=>filters.every(k=>k==='effort'?m.efforts.includes(options.effort):
     k==='service'?m.services.includes(options.service):m[k]===options[k]))
+  return {filters,matching}
+}
+
+// Garder le dossier partagé sur son poste. Une destination distante exige
+// un modèle compatible et une liaison de pièces autorisée, puis sa preuve.
+export function pieceHost(options,models,head,paired){
+  if(options.machine)return options.machine
+  const {matching}=matchingModels(options,models)
+  const ready=matching.filter(m=>!m.disabled&&!m.exhausted)
+  if(ready.some(m=>m.machine===localHost))return localHost
+  if(!head||options.workspace==='shared'||!paired)return null
+  const hosts=new Set(ready.filter(m=>m.machine!==localHost&&paired(m.machine)).map(m=>m.machine))
+  return hosts.size===1?[...hosts][0]:null
+}
+
+export function missionArgs({root,text,head,key,lifetime},options,models,policy={}) {
+  const access=options.access||'read'
+  requireThat(access==='read'||(access==='edit'&&!policy.readOnly),'Ce niveau d’accès n’est pas autorisé pour le projet.')
+  const {filters,matching}=matchingModels(options,models)
   const candidates=matching.filter(m=>!m.disabled)
   // Une machine déjà choisie, des pièces locales ou un dossier partagé ne
   // doivent jamais basculer sur une autre machine à cause de cette échéance.

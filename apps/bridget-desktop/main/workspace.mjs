@@ -258,7 +258,11 @@ export class Workspace {
         piece.reference={nom:f.name,chemin:path,octets:f.size}
       }catch(error){
         const reason=error.syscall?'Vérifiez la copie et l’espace libre sur le poste.':error.message
-        throw Error('« '+f.name+' » reste dans le fil. '+reason+' Aucun message envoyé.')
+        if(error.code==='piece_peer_unpaired'){
+          const where=/^[a-zA-Z0-9._-]{1,80}$/.test(host)?'« '+host+' »':'le poste de cet agent'
+          throw Object.assign(Error('Aucun message envoyé. Le transfert de fichiers vers '+where+' n’est pas autorisé. Pour envoyer le texte seul, retirez les pièces du brouillon.'),{code:error.code})
+        }
+        throw Object.assign(Error('« '+f.name+' » reste dans le fil. '+reason+' Aucun message envoyé.'),{code:'piece_delivery_failed'})
       }
     }
   }
