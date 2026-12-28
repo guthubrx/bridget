@@ -143,6 +143,22 @@ export function recentContext(store,id,opts={}) {
   return win.text
 }
 
+function initialWorkspace(store,thread,task,target){
+  const origin=store.one(`SELECT payload FROM jobs WHERE thread=? AND kind='mission' AND task=?
+    AND json_extract(payload,'$.call')='bridget_auto_delegate' ORDER BY rowid DESC LIMIT 1`,thread,task)
+  return origin?.payload.target===target?origin?.payload.args?.workspace?.strategy:undefined
+}
+
+// Le moteur refuse avant admission une reprise partagée d'un dossier isolé.
+// Le même code peut aussi venir d'une étape ultérieure. Exiger les deux demandes.
+function incompatibleResume(store,j){
+  const {args,call,target}=j.payload
+  return j.phase==='unknown'&&j.kind==='mission'&&!j.payload.transferred&&!j.remoteId&&!j.child&&
+    j.details.code==='workspace_path_unsafe'&&call==='bridget_auto_delegate'&&args?.request_id===j.key&&
+    uuid(args.resume_task_id)&&args.workspace?.strategy==='shared'&&
+    initialWorkspace(store,j.thread,args.resume_task_id,target)==='worktree'
+}
+
 // Dernier travail du même agent, avec les mêmes réglages : sa conversation peut se poursuivre.
 function lastTask(store,thread,agent,options,reference) {
   if(agent.lifetime!=='persistent' || thread.handoff!=null)return null
@@ -480,10 +496,8 @@ export class Actions {
         if(next==='resume'&&!opts.workspace){
           // Une continuation ne porte plus le dossier. Reprendre le choix du
           // départ de cette mission, même si le catalogue local a changé.
-          const origin=store.one(`SELECT payload FROM jobs WHERE thread=? AND kind='mission' AND task=?
-            AND json_extract(payload,'$.call')='bridget_auto_delegate' ORDER BY rowid DESC LIMIT 1`,f.id,last.task)
-          const strategy=origin?.payload.args?.workspace?.strategy
-          if(strategy&&origin.payload.target===agent.id)routing={...opts,workspace:strategy}
+          const strategy=initialWorkspace(store,f.id,last.task,agent.id)
+          if(strategy)routing={...opts,workspace:strategy}
         }
         if(attachment){
           // Une reprise et une continuation retrouvent la machine de la mission.
@@ -1037,6 +1051,8 @@ export class Actions {
       // La clé de la demande est connue avant l'envoi. Seule la liaison peut
       // avoir conservé l'admission si la fenêtre n'a pas reçu la réponse.
       const proof=await bridge.call(p,'admission_receipt',{request_id:j.key})
+      if(proof===null&&incompatibleResume(store,j))
+        return this.update(key,'refused',{details:{reason:'La reprise a été refusée avant le démarrage car le dossier ne correspondait pas au dossier initial. Vous pouvez envoyer votre message.'}})
       if(!uuid(proof?.task_id) || !Number.isSafeInteger(proof.round) || proof.round<1)
         return !proof&&sureRefusals.has(j.details.code)?this.update(key,'refused',{details:{reason:'Bridget a refusé cette demande. Aucun agent n’a démarré : vous pouvez la renvoyer.'}}):j
       requireThat(!j.payload.args?.task_id||j.payload.args.task_id===proof.task_id,'Le reçu indique une autre mission. Aucun renvoi.')

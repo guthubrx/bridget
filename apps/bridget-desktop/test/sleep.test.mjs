@@ -147,3 +147,44 @@ test('le réveil reste possible avec chaque niveau d’accès, et se retient pou
     assert.equal(s.pref('reprise'),resume_task_id)
   }
 })
+
+test('un ancien refus de reprise partagée du dossier isolé libère le fil sans renvoi',async t=>{
+  const b=bench(t)
+  b.s.setPref('prefs',{...b.s.pref('prefs'),runtime:{access:'edit'}})
+  const first=await b.send('Un')
+  await b.finish(first)
+  const old=b.s.job(first.key),key=randomUUID()
+  assert.equal(old.payload.args.workspace.strategy,'worktree')
+  const args={...old.payload.args,request_id:key,resume_task_id:old.task,workspace:{strategy:'shared'}}
+  b.s.begin({key,thread:b.f.id,kind:'mission',payload:{...old.payload,args},text:'Deux',version:b.s.getThread(b.f.id).version})
+  b.s.claim(key)
+  b.s.progress(key,'unknown',{details:{code:'workspace_path_unsafe'}})
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Trois',files:[]})
+  const read=b.actions.bridge.call
+  let proof={}
+  b.actions.bridge.call=async(p,name,a)=>{
+    if(name!=='admission_receipt')return read(p,name,a)
+    assert.equal(a.request_id,key)
+    return proof
+  }
+  assert.equal((await b.actions.inspect(key)).phase,'unknown')
+  proof=null
+  assert.equal((await b.actions.inspect(key)).phase,'refused')
+  assert.equal(b.s.getThread(b.f.id).draft.text,'Trois')
+  assert.equal(b.started().length,1)
+  await b.send('Trois')
+  assert.equal(b.started().length,2)
+  assert.equal(b.started()[1][1].workspace.strategy,'worktree')
+  assert.equal(b.started()[1][1].resume_task_id,old.task)
+})
+
+test('le code de dossier seul ne prouve pas un refus sans départ',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.sim.refuse='workspace_path_unsafe'
+  const next=await b.send('Deux')
+  await until(()=>b.s.job(next.key).phase==='unknown')
+  b.actions.bridge.call=async()=>null
+  assert.equal((await b.actions.inspect(next.key)).phase,'unknown')
+  assert.equal(b.started().length,2)
+})
