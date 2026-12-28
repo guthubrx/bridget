@@ -48,6 +48,7 @@ FACTS = (
     "round_closed",
     "steer",
     "wrong_project_id",
+    "source_route_unavailable",
     "corrected",
     "head_differs",
     "not_recorded",
