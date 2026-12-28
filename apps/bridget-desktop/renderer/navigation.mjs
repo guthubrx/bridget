@@ -6,7 +6,7 @@ import { emblem,loadMarks } from './project-marks.mjs'
 import { follows } from './follow-voice.mjs'
 import { peerTree,changeStation,beginView,viewEpoch } from './client.mjs'
 import { attentionJobs } from './worklist.mjs'
-import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, doAction,
+import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, saveForView, doAction,
   popup,dismiss, askDialog,dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote } from './client.mjs'
@@ -1171,28 +1171,35 @@ async function editScope(id,section){
   if(!s.p||s.p.id!==id)await go('home',id)
   return section==='directory'?go('panel','directory'):go('settings','project')
 }
-let creating=false
+const creating=new Set()
 async function openAgent(id,force){
-  if(creating)return
-  creating=true
+  const a=agent(id||s.f?.target)
+  if(!a)return addAgent(s.p?.id||'')
+  // Les anciennes versions ont parfois créé une fiche directe vide.
+  if(!force&&a.emptyCandidate&&!a.lastActivity&&!a.hasDraft&&a.address){
+    const rows=s.children.get(a.project)?.filter(r=>r.address===a.address||r.linked===a.id)
+    if(rows?.length===1)return go('openChildThread','child:'+rows[0].agent+':'+rows[0].id)
+  }
+  // La ligne désigne déjà son fil. Seule la création exige de relire
+  // l’arbre et de protéger le bouton contre un double clic.
+  if(!force&&a.latest)return go('open',{id:a.latest,fromAgent:a.id})
+  if(creating.has(a.id))return
+  const turn=beginView()
+  creating.add(a.id)
   try{
-    const a=agent(id||s.f?.target)
-    if(!a)return addAgent(s.p?.id||'')
-    // Les anciennes versions ont parfois créé une fiche directe vide.
-    if(!force&&a.emptyCandidate&&!a.lastActivity&&!a.hasDraft&&a.address){
-      const rows=s.children.get(a.project)?.filter(r=>r.address===a.address||r.linked===a.id)
-      if(rows?.length===1)return go('openChildThread','child:'+rows[0].agent+':'+rows[0].id)
-    }
-    await go('save')
+    await saveForView(turn)
+    if(turn!==viewEpoch)return
     $('#find').value=''
     await reveal(project(a.project),a.groupId,a.id)
     await go('refresh')
-    const previous=force?null:agent(a.id).latest
+    if(turn!==viewEpoch)return
+    const previous=force?null:agent(a.id)?.latest
     if(!previous&&moving(a))return history(a.id)
     const created=previous?null:await api.newThread({agent:a.id})
+    if(turn!==viewEpoch)return
     await go('open',previous||created.id)
     if(created?.serverFreeze?.notice)toast(created.serverFreeze.notice)
-  }finally{creating=false}
+  }finally{creating.delete(a.id)}
 }
 
 function foldHere(row,prefix=''){

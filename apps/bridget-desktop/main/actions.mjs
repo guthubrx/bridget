@@ -477,6 +477,14 @@ export class Actions {
         const next=last?await this.continuation(project,last,rights?.resumable===true):null
         const continuing=next==='continue'?last.task:null
         let routing=opts
+        if(next==='resume'&&!opts.workspace){
+          // Une continuation ne porte plus le dossier. Reprendre le choix du
+          // départ de cette mission, même si le catalogue local a changé.
+          const origin=store.one(`SELECT payload FROM jobs WHERE thread=? AND kind='mission' AND task=?
+            AND json_extract(payload,'$.call')='bridget_auto_delegate' ORDER BY rowid DESC LIMIT 1`,f.id,last.task)
+          const strategy=origin?.payload.args?.workspace?.strategy
+          if(strategy&&origin.payload.target===agent.id)routing={...opts,workspace:strategy}
+        }
         if(attachment){
           // Une reprise et une continuation retrouvent la machine de la mission.
           // Pour un nouveau travail, respecter le choix manuel. En automatique

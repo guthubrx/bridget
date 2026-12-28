@@ -611,9 +611,11 @@ async function send(){
   guardText($('#msg').value)
   const ed=editor,f=s.f
   if(s.offline&&needsPreview(f))throw Error('Reconnectez ce poste pour vérifier le texte avec Silenio. Le brouillon reste ici.')
-  s.sending=true
-  updateButtons()
+  // Les changements de fil attendent la fin de l’enregistrement, jamais la réponse de l’agent.
+  let settled
+  s.sending=new Promise(resolve=>{settled=resolve})
   try{
+    updateButtons()
     if(localDraft()){
       const field=$('#msg')
       await stageOutbox({...f,version:ed.version,generation:ed.generation,
@@ -671,6 +673,7 @@ async function send(){
     }
   }finally{
     s.sending=false
+    settled()
     updateButtons()
     $('#msg')?.focus()
   }

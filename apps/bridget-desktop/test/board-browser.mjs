@@ -115,7 +115,45 @@ try{
   await page.locator('[data-act=scope][data-id=posts]').click()
   assert.ok(await page.locator('#popup [data-act=stations]').isVisible())
   await page.keyboard.press('Escape')
+  step='le dernier clic dans la colonne passe devant une lecture lente'
+  const switchWhileBusy=async kind=>page.evaluate(async({kind,first,last})=>{
+    const {state,go}=await import('./ui.mjs')
+    const raw=window.fetch,blocked=Promise.withResolvers(),release=Promise.withResolvers()
+    let count=0
+    window.fetch=async (url,options)=>{
+      const q=url==='./api'&&typeof options?.body==='string'?JSON.parse(options.body):null
+      if(kind==='send'&&q?.name==='send'){
+        count++
+        blocked.resolve()
+        await release.promise
+        return Response.json({ok:false,error:'Refus simulé'})
+      }
+      const result=await raw(url,options)
+      if(kind==='thread'&&q?.name==='thread'&&q.params.id===first.id){
+        blocked.resolve()
+        await release.promise
+      }
+      return result
+    }
+    try{
+      const prior=kind==='thread'?go('agent',first.agent):go('send').catch(e=>e.message)
+      await Promise.race([blocked.promise,new Promise((_,reject)=>setTimeout(()=>reject(Error('requête attendue')),3500))])
+      const next=kind==='thread'?go('agent',last.agent):go('open',last.id)
+      if(kind==='thread')await next
+      release.resolve()
+      const [result]=await Promise.all([prior,next])
+      return {id:state.f.id,count,error:kind==='send'?result:null}
+    }finally{release.resolve();window.fetch=raw}
+  },{kind,first:lead,last:check})
   await page.fill('#msg',txt(pilot))
+  assert.deepEqual(await switchWhileBusy('thread'),{id:check.id,count:0,error:null})
+  await page.evaluate(async id=>(await import('./ui.mjs')).go('open',id),pilot.id)
+  assert.equal(await input(),txt(pilot))
+  step='un clic pendant un envoi est conservé sans double envoi ni perte du brouillon'
+  assert.deepEqual(await switchWhileBusy('send'),{id:check.id,count:1,error:'Refus simulé'})
+  assert.equal(await input(),'')
+  await page.evaluate(async id=>(await import('./ui.mjs')).go('open',id),pilot.id)
+  assert.equal(await input(),txt(pilot))
   step='quatre polices distinctes, mémorisées au rechargement'
   const size=key=>page.locator('.fontChoice[data-font='+key+'] select[data-size]')
   const font=key=>page.locator('.fontChoice[data-font='+key+'] select:not([data-size])')

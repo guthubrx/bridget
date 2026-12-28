@@ -1,21 +1,16 @@
 import {state as s,api,agent,project,enabled,button,go,done,esc,waiting,note,fail,messageTime} from './ui.mjs'
 import {publishedSteps} from './story.mjs'
 import {userProse} from './prose.mjs'
-import {viewEpoch} from './client.mjs'
 
-let selection=0
 export async function openMission(key){
-  const ticket=++selection,epoch=viewEpoch
   const [kind,ref,id]=key.split(':')
   const job=kind==='job'&&[...s.jobs,...s.recent].find(j=>j.key===ref&&j.kind==='delegate')
   const parent=agent(job?job.owner:ref),p=project(parent?.project)
   const row=job||s.children.get(p?.id)?.find(r=>r.agent===ref&&r.id===id)
   if(!row||!p||!enabled('bridget',p))throw Error('Actualisez la liste des missions du projet.')
   const query={id:p.id,parent:parent.id,...(job?{job:ref}:{mission:id})}
-  await go('save')
-  if(ticket!==selection||epoch!==viewEpoch)return
-  s.mission={key,query,name:row.name||row.question||'Mission',owner:row.by||parent.name}
-  await go('destination','mission')
+  const mission={key,query,name:row.name||row.question||'Mission',owner:row.by||parent.name}
+  await go('destination','mission',{mission})
 }
 
 export async function drawMission({area,put,active,more},verdicts){

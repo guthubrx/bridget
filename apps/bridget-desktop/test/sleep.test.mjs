@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
-import { Bridge,missionArgs,taskProgress } from '../main/bridge.mjs'
+import { Bridge,missionArgs,taskProgress,localHost } from '../main/bridge.mjs'
 
 const head='b'.repeat(40)
 const until=async f=>{for(let i=0;i<400&&!f();i++)await new Promise(r=>setTimeout(r,5));assert.ok(f(),'état attendu non atteint')}
@@ -50,6 +50,28 @@ test('un agent encore éveillé poursuit sans nouveau départ',async t=>{
   await b.send('Deux')
   assert.equal(b.started().at(-1)[0],'bridget_task_continue')
 })
+for(const isolated of [true,false]){
+  test('une reprise après continuation garde le dossier '+(isolated?'isolé':'partagé')+' malgré un changement du catalogue',async t=>{
+    const b=bench(t)
+    b.s.setPref('prefs',{...b.s.pref('prefs'),runtime:{access:'edit'}})
+    const here=[{machine:localHost}]
+    b.actions.bridge.catalogue=async()=>isolated?[]:here
+    const first=await b.send('Un')
+    await b.finish(first)
+    b.sim.awake=true
+    const second=await b.send('Deux')
+    assert.equal(b.started()[1][0],'bridget_task_continue')
+    await b.finish(second)
+    b.sim.awake=false
+    b.actions.bridge.catalogue=async()=>isolated?here:[]
+    await b.send('Trois')
+    const args=b.started()[2][1]
+    assert.equal(args.resume_task_id,s_task(b,first))
+    assert.equal(args.workspace.strategy,isolated?'worktree':'shared')
+    if(isolated)assert.equal(args.machine_id,undefined)
+    assert.equal(b.started().length,3)
+  })
+}
 test('après huit tours, l’agent s’endort puis se réveille avec sa mémoire',async t=>{
   const b=bench(t),first=await b.send('Un')
   await b.finish(first);b.sim.guard=true
