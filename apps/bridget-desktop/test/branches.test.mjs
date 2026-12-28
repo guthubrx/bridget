@@ -518,3 +518,15 @@ test('après un premier refus, la question récupérée ne devient pas sa propre
   assert.equal(task.split('Reprenons ici').length,2)
   assert.equal(s.thread(branch.id).messages.filter(m=>m.body==='Reprenons ici').length,2)
 })
+
+test('après un refus le texte repris ne figure pas aussi dans le contexte du fil',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const prior=await e.send(f,'Premier échange')
+  s.progress(prior.key,'finished',{body:'Réponse précédente'})
+  const refused=await e.send(f,'Question à reprendre')
+  s.progress(refused.key,'refused',{details:{code:'invalid_arguments'}})
+  const context=e.actions.sameAgentContext(s.getThread(f.id))
+  assert.match(context,/Premier échange/)
+  assert.doesNotMatch(context,/Question à reprendre/)
+  assert.ok(s.one('SELECT 1 FROM messages WHERE job=?',refused.key))
+})

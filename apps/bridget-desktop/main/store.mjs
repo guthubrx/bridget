@@ -884,7 +884,7 @@ export class Store {
     // franchit donc pas la limite posée lors de la passation.
     if(thread.handoff!=null)return []
     return this.all(`SELECT m.role,m.body,m.meta FROM messages m JOIN jobs j ON m.job=j.key
-      WHERE m.thread=?1 AND j.thread=?1 AND j.kind IN ('local','mission')
+      WHERE m.thread=?1 AND j.thread=?1 AND j.kind IN ('local','mission') AND j.phase<>'refused'
         AND json_extract(j.payload,'$.target')=?2
         AND j.rowid>=COALESCE((SELECT rowid FROM jobs
           WHERE thread=?1 AND kind IN ('local','mission')

@@ -12,10 +12,18 @@ export const engineName=id=>choice(engines,id)||'Automatique'
 export const effortName=id=>choice(efforts,id)||''
 export const provider=(id,n=17)=>Object.hasOwn(marks,id)?
   '<img class="provider '+id+'" width="'+n+'" height="'+n+'" alt="" src="vendor/'+marks[id]+'.svg">':icon(id==='contact'?'UserRound':'Shuffle',n)
+// Seul un clic sur la ligne du modèle atteste ce choix. Le dernier modèle
+// mémorisé et le simple réglage de l’effort ne valent pas confirmation.
+const manualModel='Le modèle a été choisi manuellement dans le sélecteur. Une substitution ne respecterait pas ce choix.'
 function deltas(o,base){
   const out={}
   for(const key of keys){
     if((o[key]??'')!==(base[key]??''))out[key]=o[key]??(key==='resume'?false:'')
+  }
+  if(o.reason===manualModel&&o.model){
+    out.engine=o.engine
+    out.model=o.model
+    out.reason=manualModel
   }
   return out
 }
@@ -96,11 +104,12 @@ export function modelFamilies(rows,engine){
   for(const m of list)m.recent=!foreign[engine]?.test(m.name)&&(m.version?!list.some(n=>n.version&&n.family===m.family&&newer(n.version,m.version)):!versioned)
   return list.sort((a,b)=>b.recent-a.recent||(a.version&&b.version&&newer(a.version,b.version)?-1:a.version&&b.version&&newer(b.version,a.version)?1:0)||a.label.localeCompare(b.label,'fr'))
 }
-function choose(m,effort,o){
+function choose(m,effort,o,clicked=false){
   const levels=[...m.levels.keys()]
   const wanted=levels.includes(effort)?effort:levels.includes('high')?'high':levels.at(-1)||''
   const model=m.levels.get(wanted)||m.name
-  return {...o,engine:m.engine,model,effort:model===m.name?wanted:'',service:'',machine:'',reason:''}
+  const confirmed=clicked||o.reason===manualModel&&o.engine===m.engine&&modelChoice(o).name===m.name
+  return {...o,engine:m.engine,model,effort:model===m.name?wanted:'',service:'',machine:'',reason:confirmed?manualModel:''}
 }
 const rights={read:['Lecture seule','Eye','Lit les fichiers et répond. Ne modifie rien.'],
   edit:['Accès complet','ShieldOff','Modifie les fichiers, lance les commandes et utilise le réseau sans demander.']}
@@ -285,7 +294,7 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     if(pick==='model'){
       const [engine,name]=JSON.parse(value),m=modelFamilies(rows,engine).find(m=>m.name===name)
       const same=m.rows.some(r=>r.account===o.account)
-      o={...choose(m,modelChoice(o).effort,o),account:same?o.account:''}
+      o={...choose(m,modelChoice(o).effort,o,true),account:same?o.account:''}
       tab=engine
       query=''
       keep()

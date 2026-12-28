@@ -34,6 +34,9 @@ function routingProblem(detail){
 export function bridgeProblem(message,code='') {
   const text=cut(message,2100).trim()
   const status=text.split(/[ :{]/,1)[0]
+  if(code==='invalid_arguments'&&text.startsWith('bridget_auto_delegate : le modèle ')&&text.includes(' est de classe S, la plus coûteuse en quota.')){
+    return 'Aucun agent n’a démarré. Ce modèle consomme davantage de quota. Pour confirmer votre choix, cliquez sur son nom dans le sélecteur, puis sur « Récupérer le texte ».'
+  }
   if(status==='routing_candidate_unavailable'||code==='routing_candidate_unavailable'){
     let detail
     if(typeof message==='string'&&message.length<=65536){
@@ -257,7 +260,11 @@ export function missionArgs({root,text,head,key,lifetime},options,models,policy=
   // Comme un agent ouvert dans le projet : même dossier, donc même poste. Ailleurs,
   // ou pour une copie demandée, le travail se fait dans un dossier Git isolé.
   const here=access==='edit'&&!options.machine&&options.workspace!=='worktree'&&candidates.some(m=>m.machine===localHost)
-  if(here)options={...options,machine:localHost,reason:String(options.reason||'').trim().length>=12?options.reason:'Travail dans le dossier de cette conversation.'}
+  if(here){
+    const why=String(options.reason||'').trim()
+    const folder='Travail dans le dossier de cette conversation.'
+    options={...options,machine:localHost,reason:why.length<12?folder:why.length+1+folder.length<=240?why+' '+folder:why}
+  }
   const strategy=options.workspace||(head&&access==='edit'&&!here?'worktree':'shared')
   requireThat(['shared','worktree'].includes(strategy) && (strategy==='shared'||head),'Un dossier de travail isolé exige un dépôt Git avec un commit.')
   const args={request_id:key,task:text,cwd:root,posture:access==='edit'?'development':'discovery',
