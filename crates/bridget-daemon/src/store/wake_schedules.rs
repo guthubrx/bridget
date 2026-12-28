@@ -24,7 +24,15 @@ fn decode(payload: &str) -> Result<WakeSchedule, StoreError> {
 }
 impl Store {
     /// O(128+B), admission et retrait des seules annulées soldées dans une TX.
+    #[cfg(test)]
     pub(crate) fn create_wake_schedule(&self, schedule: &WakeSchedule) -> Result<(), StoreError> {
+        self.insert_wake(schedule, None)
+    }
+    pub(crate) fn insert_wake(
+        &self,
+        schedule: &WakeSchedule,
+        managed: Option<Option<i64>>,
+    ) -> Result<(), StoreError> {
         validate_schedule(schedule).map_err(StoreError::Invariant)?;
         if schedule.cancelled_at.is_some()
             || schedule.occurrence.is_some()
@@ -61,6 +69,9 @@ impl Store {
         let payload = serde_json::to_string(schedule)
             .map_err(|_| StoreError::Invariant("invalid_request"))?;
         tx.execute("INSERT INTO wake_schedules(schedule_id,owner,next_at,cancelled_at,payload) VALUES(?1,?2,?3,NULL,?4)",params![schedule.schedule_id,schedule.owner,schedule.next_at,payload]).map_err(StoreError::Sqlite)?;
+        if let Some(once) = managed {
+            super::wake_limits::admit(&tx, schedule, once)?;
+        }
         tx.commit().map_err(StoreError::Sqlite)
     }
     /// O(128+B). owner=None réservé au chemin humain attesté, jamais MCP.
@@ -450,6 +461,9 @@ impl Store {
         if !wake.canonical_bytes.is_empty() && frozen.canonical_bytes != wake.canonical_bytes {
             return Err(StoreError::Invariant("envelope_mismatch"));
         }
+        if !super::wake_limits::reserve(&tx, &schedule, &wake.id, wake.issued_at)? {
+            return Ok(false);
+        }
         schedule.occurrence = Some(frozen);
         if matches!(
             &schedule.cadence,
@@ -504,6 +518,13 @@ impl Store {
                 && !matches!(phase, WakePhase::Confirmed | WakePhase::OutcomeUnknown))
         {
             return Err(StoreError::Invariant("invalid_request"));
+        }
+        if matches!(phase, WakePhase::Confirmed | WakePhase::CommittedThread) {
+            tx.execute(
+                "UPDATE wake_limits SET confirmed=confirmed+1 WHERE schedule_id=?1",
+                [id],
+            )
+            .map_err(StoreError::Sqlite)?;
         }
         wake.phase = phase;
         if wake.phase.terminal() {

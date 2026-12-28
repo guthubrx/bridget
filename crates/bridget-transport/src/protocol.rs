@@ -5751,6 +5751,7 @@ pub enum WakeTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WakeCadence {
+    Once { at: i64 },
     Interval { seconds: u64 },
     At { time: String, weekdays: Vec<u8> },
 }
@@ -5840,6 +5841,14 @@ pub struct WakeWatchSpec {
     pub auto_recover_technical: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeManagement {
+    Pause,
+    Resume,
+    Permanent,
+}
+
 /// Actions fermées : la connexion, jamais un booléen client, donne l'autorité.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -5888,6 +5897,11 @@ pub enum WakeAction {
         id: String,
     },
     AdminList {},
+    AdminOverview {},
+    AdminManage {
+        schedule_ids: Vec<String>,
+        operation: WakeManagement,
+    },
     AdminCancel {
         schedule_id: String,
     },

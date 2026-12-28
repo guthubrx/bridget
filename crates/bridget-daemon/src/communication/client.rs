@@ -1076,7 +1076,10 @@ pub(crate) fn wake_request(
     }
     if matches!(
         &request.request,
-        WakeAction::AdminList {} | WakeAction::AdminCancel { .. }
+        WakeAction::AdminList {}
+            | WakeAction::AdminOverview {}
+            | WakeAction::AdminCancel { .. }
+            | WakeAction::AdminManage { .. }
     ) {
         return Err(ClientError::InvalidParams(
             "action de contrôle réservée au chemin CLI humain".into(),

@@ -1,3 +1,4 @@
+import { apiRequest } from "../api.js";
 import {
   DECLINAISONS_BRIDGET,
   lireIdGrammaireActif,
@@ -33,6 +34,7 @@ const RAIL_TABS = [
   ["quotas_cache", "Quotas & Cache"],
   ["guards_git", "Gardes & Git"],
   ["fleet_kairn", "Flotte & Kairn"],
+  ["wakes", "Réveils"],
   ["incidents", "Incidents & Support"],
   ["introspection", "Introspection 24 h"],
 ];
@@ -700,6 +702,8 @@ export function renderSettingsView(ctx) {
       </div>
       <div class="settings-foot"><button class="btn primary" type="button" id="saveIntrospectCfgBtn">Enregistrer l'Observateur</button></div>
     </section>`;
+  } else if (activeTab === "wakes") {
+    paneHtml = '<section class="settings-card wake-settings"></section>';
   } else if (activeTab === "incidents") {
     paneHtml = `<section class="settings-card">
       <div class="machine-head">
@@ -1252,8 +1256,149 @@ export function renderSettingsView(ctx) {
       enabled: b.getAttribute("data-next") === "true",
     });
   }
+  if (activeTab === "wakes") {
+    const host = root.querySelector(".wake-settings");
+    // Les réglages du Bureau peuvent être reconstruits deux fois avant le premier affichage.
+    requestAnimationFrame(() => { if (host.isConnected) mountWakeSettings(host); });
+  }
   if (activeTab === "incidents" && onMountIncidentsSection) {
     const ikHost = document.getElementById("incidentsKitHost");
     if (ikHost) onMountIncidentsSection(ikHost);
   }
+}
+
+function mountWakeSettings(host) {
+  const title = { watch: "Surveillance", probe: "Sonde", once: "Date unique", reminder: "Rappel" };
+  const labels = { pause: "Mettre en pause", resume: "Reprendre", permanent: "Autoriser sans échéance" };
+  const q = selector => host.querySelector(selector);
+  const number = value => value.toLocaleString("fr-FR");
+  const shortTime = at => at > 0 && at < 8640000000000 ? formatTs(at) : "Non prévue";
+  let rows = [];
+  let selected = new Set();
+  let proposal = null;
+  let busy = false;
+
+  function status(row) {
+    if (row.pending) return "Remise en cours";
+    if (!row.policy) return "Ancien rappel";
+    if (row.policy.paused) return "En pause";
+    if (!row.eligible) return "Fin en cours";
+    if (row.policy.resume_at) return "Plafond atteint";
+    return row.policy.expires_at ? "Temporaire" : "Permanent";
+  }
+  function draw() {
+    const visible = rows.filter(r => {
+      switch (q("select").value) {
+        case "absent": return !r.connected;
+        case "managed": return r.eligible;
+        case "legacy": return !r.policy;
+        default: return true;
+      }
+    });
+    const editable = visible.filter(r => r.eligible);
+    const all = q("[data-all]");
+    all.disabled = busy || !editable.length;
+    q("[data-list]").innerHTML = visible.map(row => {
+      const p = row.policy;
+      const end = p?.expires_at ? "Fin le " + shortTime(p.expires_at) : p ? "Sans échéance" : "Calendrier conservé";
+      const at = Math.max(row.next, p?.resume_at || 0);
+      const next = row.pending || p?.paused || (p?.expires_at && at >= p.expires_at) ? "" :
+        (at <= Date.now() / 1000 ? "Échéance le " : "Prochain passage le ") + shortTime(at);
+      const silent = row.silent ? number(row.silent) + (row.silent === 1 ? " contrôle silencieux" : " contrôles silencieux") : "";
+      const confirmed = p?.confirmed ? number(p.confirmed) + (p.confirmed === 1 ? " remise confirmée" : " remises confirmées") : "Aucune remise confirmée";
+      const cycle = row.cadence?.kind === "interval" ? " · Intervalle de " + number(row.cadence.seconds) + " s" :
+        row.cadence?.kind === "at" ? " · À " + esc(row.cadence.time) : "";
+      return '<label class="wake-row"><input type="checkbox" ' + (row.eligible && !busy ? "" : "disabled ") +
+        (selected.has(row.id) ? "checked " : "") + '><span><strong>' + esc(row.owner || "Auteur non identifié") + '</strong>' +
+        (row.connected ? "" : " · Hors ligne") + '<small>' + esc(title[row.source]) + " · " + esc(status(row)) + cycle +
+        '</small><small>Création le ' + shortTime(row.created) + '</small></span><span>' + next + '<small>' + end +
+        '</small></span><span>' + silent +
+        (p ? '<small>' + confirmed + '</small><small>Auteur sur 24 h · ' +
+          number(p.owner_prepared_24h) + ' / ' + number(p.owner_limit_24h) + ' préparations</small>' : '<small>Remises non mesurées</small>') +
+        '</span></label>';
+    }).join("") || '<p>Aucun réveil dans cette sélection.</p>';
+    q("[data-list]").querySelectorAll("input").forEach((box, i) => {
+      box.onchange = () => {
+        if (box.checked) selected.add(visible[i].id);
+        else selected.delete(visible[i].id);
+        proposal = null;
+        controls();
+      };
+    });
+    all.onchange = () => {
+      selected = new Set(all.checked ? editable.map(r => r.id) : []);
+      proposal = null;
+      draw();
+    };
+    function controls() {
+      const chosen = rows.filter(r => selected.has(r.id));
+      all.checked = editable.length > 0 && chosen.length === editable.length;
+      all.indeterminate = !all.checked && chosen.length > 0;
+      q("[data-count]").textContent = chosen.length ? number(chosen.length) + " en sélection" : "Sélectionner les réveils modifiables";
+      for (const button of host.querySelectorAll("[data-operation]")) {
+        const op = button.dataset.operation;
+        button.disabled = busy || !chosen.length || chosen.some(r => op === "permanent" ? !r.can_extend :
+          op === "resume" ? !r.policy.paused : r.policy.paused);
+        button.onclick = () => { proposal = op; controls(); q("[data-abort]").focus(); };
+      }
+      q("[data-confirm]").hidden = !proposal;
+      q("[data-question]").textContent = proposal ? labels[proposal] + " pour " + chosen.length +
+        (chosen.length > 1 ? " réveils ?" : " réveil ?") +
+        (proposal === "permanent" ? " Les contrôles continueront jusqu’à leur annulation. Le plafond reste actif." : "") : "";
+    }
+    controls();
+  }
+  async function load(operation) {
+    if (busy) return;
+    busy = true;
+    const ids = [...selected];
+    selected.clear();
+    proposal = null;
+    q("fieldset").disabled = true;
+    q("[data-refresh]").disabled = true;
+    q("[data-confirm]").hidden = true;
+    const note = q("[role=status]");
+    note.textContent = operation ? "Enregistrement…" : "Lecture des réveils…";
+    let confirmed = false;
+    try {
+      if (operation) {
+        const receipt = await apiRequest("/api/settings/wakes", { method: "POST", body: JSON.stringify({ schedule_ids: ids, operation }) });
+        if (!receipt?.updated) throw Error();
+        confirmed = true;
+      }
+      const result = await apiRequest("/api/settings/wakes", { cache: "no-store" });
+      if (!host.isConnected || !Array.isArray(result?.rows)) throw Error();
+      rows = result.rows.sort((a, b) => a.next - b.next);
+      q("[data-total]").textContent = rows.length ? number(rows.length) + (rows.length === 1 ? " réveil" : " réveils") : "Aucun réveil";
+      note.textContent = confirmed ? "Modification enregistrée." : "";
+      busy = false;
+      draw();
+      q("fieldset").disabled = false;
+      q("fieldset").hidden = !rows.length;
+    } catch {
+      q("[data-total]").textContent = "";
+      q("fieldset").hidden = true;
+      note.textContent = confirmed ? "Modification enregistrée. Actualisez pour vérifier la liste." :
+        operation ? "Modification non confirmée. Actualisez avant toute autre action." :
+        "Lecture indisponible. Actualisez pour vérifier les réveils.";
+    } finally {
+      busy = false;
+      q("[data-refresh]").disabled = false;
+    }
+  }
+  host.innerHTML = '<div class="machine-head"><h2>Réveils</h2><strong data-total></strong><button type="button" class="btn" data-refresh>Actualiser</button></div>' +
+    '<p>Les nouvelles surveillances expirent après 24 h, avec un délai pour le premier passage. Un rappel simple ne part qu’une fois, sauf autorisation permanente.</p>' +
+    '<p>Les contrôles silencieux ne sollicitent aucun modèle. Le plafond de 24 préparations par auteur sur 24 h concerne les nouveaux réveils. Les jetons par réveil ne sont pas mesurés.</p>' +
+    '<div role="status"></div><fieldset hidden><legend>Gestion des réveils</legend>' +
+    '<div class="wake-tools"><select aria-label="Filtrer les réveils"><option value="all">Tous les réveils</option><option value="absent">Auteur hors ligne</option>' +
+    '<option value="managed">Modifiables</option><option value="legacy">Anciens rappels en lecture seule</option></select>' +
+    '<label><input type="checkbox" data-all> <span data-count></span></label></div>' +
+    '<div class="wake-tools">' + Object.entries(labels).map(([op, label]) => '<button class="btn" type="button" data-operation="' + op + '">' + label + '</button>').join("") +
+    '</div><div data-confirm hidden><p data-question></p><button class="btn" type="button" data-abort>Annuler</button> <button class="btn primary" type="button" data-apply>Confirmer</button></div>' +
+    '<div data-list></div></fieldset>';
+  q("select").onchange = () => { selected.clear(); proposal = null; draw(); };
+  q("[data-abort]").onclick = () => { proposal = null; draw(); };
+  q("[data-apply]").onclick = () => { if (proposal) load(proposal); };
+  q("[data-refresh]").onclick = () => load(null);
+  load(null);
 }

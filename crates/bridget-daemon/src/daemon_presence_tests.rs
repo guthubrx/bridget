@@ -27294,6 +27294,224 @@ fn envoi_vers_enfant_de_mission_terminee_nomme_le_proprietaire() {
     let _ = std::fs::remove_file(config.db_path);
 }
 
+#[test]
+fn wake361_watch_absence_suspend_sans_perdre_le_rappel() {
+    use bridget_transport::protocol::{
+        WakeAction, WakeCadence, WakeRequest, WakeTarget, WakeWatchSpec,
+    };
+    let (mut st, config) = state_with_registered_agent("wake-offline361");
+    let (writer, _reader) = control_socket("wake-offline361");
+    st.connections.insert("conn-1".into(), writer.clone());
+    let state = Arc::new(Mutex::new(st));
+    let now = unix_now_secs();
+    let response = handle_wake_request(
+        "conn-1",
+        WakeRequest {
+            version: 1,
+            request: WakeAction::Schedule {
+                target: WakeTarget::SelfTarget {},
+                cadence: WakeCadence::Interval { seconds: 60 },
+                label: None,
+                probe: None,
+                watch: Some(WakeWatchSpec {
+                    missions: true,
+                    ..Default::default()
+                }),
+            },
+        },
+        &state,
+        now,
+    );
+    assert!(matches!(response, DaemonToWrapper::WakeResult { .. }));
+    let get = || {
+        state
+            .lock()
+            .unwrap()
+            .store
+            .list_wake_schedules(None)
+            .unwrap()
+            .remove(0)
+    };
+    state.lock().unwrap().connections.remove("conn-1");
+    scheduled_wakes_tick(&state, now + 60, Instant::now());
+    assert_eq!(get().last_probe_at, None);
+    assert_eq!(get().cancelled_at, None);
+    state
+        .lock()
+        .unwrap()
+        .connections
+        .insert("conn-1".into(), writer);
+    scheduled_wakes_tick(&state, now + 61, Instant::now());
+    assert_eq!(get().last_probe_at, Some(now + 61));
+    assert_eq!(get().probe_suppressed_count, 1);
+    state.lock().unwrap().connections.remove("conn-1");
+    scheduled_wakes_tick(&state, now + 86400, Instant::now());
+    assert_eq!(get().cancelled_at, Some(now + 86400));
+    drop(state);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn wake361_unique_sans_repetition_ni_permanence_agent() {
+    use bridget_transport::protocol::{
+        WakeAction, WakeCadence, WakeManagement, WakeRequest, WakeTarget,
+    };
+    let (mut st, config) = state_with_registered_agent("wake-once361");
+    let (writer, _reader) = control_socket("wake-once361");
+    st.connections.insert("conn-1".into(), writer);
+    let state = Arc::new(Mutex::new(st));
+    let now = unix_now_secs();
+    let clock = Instant::now();
+    let send = |request| {
+        let response = handle_wake_request(
+            "conn-1",
+            WakeRequest {
+                version: 1,
+                request,
+            },
+            &state,
+            now,
+        );
+        let DaemonToWrapper::WakeResult { result } = response else {
+            panic!("réponse de programmation attendue")
+        };
+        result.result
+    };
+    let once = |at| WakeAction::Schedule {
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Once { at },
+        label: Some("Contrôle unique".into()),
+        probe: None,
+        watch: None,
+    };
+    assert_eq!(send(once(now))["code"], "invalid_once");
+    let due = now + 120;
+    let created = send(once(due));
+    assert_eq!(created["status"], "scheduled");
+    let id = created["schedule"]["schedule_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send(WakeAction::List {})["schedules"][0]["cadence"],
+        serde_json::json!({"kind":"once","at":due})
+    );
+    assert_eq!(
+        send(WakeAction::AdminManage {
+            schedule_ids: vec![id.clone()],
+            operation: WakeManagement::Permanent
+        })["status"],
+        "refused"
+    );
+    assert_eq!(send(WakeAction::AdminOverview {})["status"], "refused");
+    {
+        let mut st = state.lock().unwrap();
+        st.connection_roles
+            .insert("console".into(), ConnectionRole::Client);
+        st.client_negotiations.insert(
+            "console".into(),
+            NegotiatedClient {
+                version: CLIENT_CONTRACT_VERSION,
+                issuer_scope: crate::communication::issuer_scope("bridget-ui-control"),
+                capabilities: vec![ClientCapability::ControlStateV1],
+            },
+        );
+    }
+    let admin = |request| {
+        let DaemonToWrapper::WakeResult { result } = handle_wake_request(
+            "console",
+            WakeRequest {
+                version: 1,
+                request,
+            },
+            &state,
+            now,
+        ) else {
+            panic!("réponse de gestion attendue")
+        };
+        result.result
+    };
+    let view = admin(WakeAction::AdminOverview {});
+    assert_eq!(view["rows"][0]["id"], id);
+    assert_eq!(view["rows"][0]["source"], "once");
+    assert_eq!(view["rows"][0]["can_extend"], false);
+    assert!(view["tokens"].is_null());
+    assert!(!view.to_string().contains("Contrôle unique"));
+    for (operation, paused) in [
+        (WakeManagement::Pause, true),
+        (WakeManagement::Resume, false),
+    ] {
+        assert_eq!(
+            admin(WakeAction::AdminManage {
+                schedule_ids: vec![id.clone()],
+                operation
+            })["status"],
+            "updated"
+        );
+        assert_eq!(
+            admin(WakeAction::AdminOverview {})["rows"][0]["policy"]["paused"],
+            paused
+        );
+    }
+    assert_eq!(
+        admin(WakeAction::AdminManage {
+            schedule_ids: vec![id.clone()],
+            operation: WakeManagement::Permanent
+        })["code"],
+        "temporary_only"
+    );
+    let far = send(WakeAction::Schedule {
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval {
+            seconds: 365 * 86400,
+        },
+        watch: None,
+        probe: None,
+        label: None,
+    });
+    let far_id = far["schedule"]["schedule_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        send(WakeAction::Update {
+            schedule_id: far_id.clone(),
+            cadence: Some(WakeCadence::Interval { seconds: 60 }),
+            watch: None,
+            label: None
+        })["code"],
+        "wake_immutable"
+    );
+    assert_eq!(
+        send(WakeAction::Cancel {
+            schedule_id: far_id
+        })["status"],
+        "cancelled"
+    );
+    let get = || {
+        state
+            .lock()
+            .unwrap()
+            .store
+            .wake_schedule(&id)
+            .unwrap()
+            .unwrap()
+    };
+    scheduled_wakes_tick(&state, due - 1, clock);
+    assert!(get().occurrence.is_none());
+    scheduled_wakes_tick(&state, due, clock);
+    let initial = get().occurrence.unwrap();
+    assert_eq!(initial.id, format!("wake:{id}:{due}"));
+    scheduled_wakes_tick(&state, due + 600, clock + Duration::from_secs(600));
+    scheduled_wakes_tick(&state, due + 601, clock + Duration::from_secs(601));
+    assert!(get().cancelled_at.is_some());
+    scheduled_wakes_tick(&state, due + 604800, clock + Duration::from_secs(604800));
+    assert_eq!(get().occurrence.unwrap().id, initial.id);
+    assert_eq!(
+        send(WakeAction::List {})["limits"][&id]["policy"]["prepared"],
+        1
+    );
+    drop(state);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
 /// Action `update` de bridget_wake : même identifiant, cadence/label/watch modifiés sur place,
 /// refus pour un autre propriétaire ou une demande vide.
 #[test]

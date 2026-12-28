@@ -772,9 +772,15 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_PROJECT_IDENTITY_JS.lines().count()
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
+    // Spec 361. Avant le panneau Réveils, les réglages occupaient 1 259 lignes
+    // et la feuille de style 1 816. Une ligne inutilisée du panneau ne donne
+    // pas de marge supplémentaire aux autres vues.
+    let settings_delta = VIEW_SETTINGS_JS.lines().count().saturating_sub(1_259);
+    let styles_delta = STYLES_CSS.lines().count().saturating_sub(1_816);
+    let budget = 12_300 + settings_delta.min(145) + styles_delta.min(17);
     assert!(
-        ui_lines <= 12_300,
-        "budget UI dépassé : {ui_lines} lignes (max 12300 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail, Spec 327 grammaire-kit + CSP stricte, refonte Énergie & Routage, cockpit Efficacité et incident-kit 1.5.0 : pastille, boîte Mes incidents, échéance et résiliation des abonnements, connexion d'un compte par machine et lien dirigé du bureau)"
+        ui_lines <= budget,
+        "budget UI dépassé : {ui_lines} lignes (max {budget}, dont au plus 145 lignes de réglages et 17 de styles pour les réveils)"
     );
 }
 
@@ -2042,6 +2048,41 @@ fn spec326_settings_and_project_identity_have_zero_inline_styles_and_zero_rest_c
             "le compteur {id} doit etre masque et vide au repos dans index.html"
         );
     }
+}
+
+#[tokio::test]
+async fn wake361_console_refuse_lecture_et_modification_sans_autorisation() {
+    let dir = temp_private_dir("wake361");
+    let (port, _, state) = spawn_test_server(None, None, dir.join("prefs.json"), SESSION_TTL).await;
+    let path = "/api/settings/wakes";
+    let cookie = format!("bridget_console_sid_{port}={}", state.session_id);
+    let origin = format!("http://127.0.0.1:{port}");
+    let session = ("cookie", cookie.as_str());
+    let token = ("x-bridget-token", state.client_token.as_str());
+    let valid_origin = ("origin", origin.as_str());
+    // Une sélection vide ne peut jamais atteindre le service de production,
+    // même en cas de régression du contrôle HTTP.
+    let body = Some(r#"{"schedule_ids":[],"operation":"permanent"}"#);
+    for headers in [vec![], vec![session], vec![token]] {
+        let read = raw_http(port, "GET", path, &headers, None).await;
+        assert!(matches!(read.status, 401 | 403));
+        let mut write = headers;
+        write.push(valid_origin);
+        let denied = raw_http(port, "POST", path, &write, body).await;
+        assert!(matches!(denied.status, 401 | 403));
+    }
+    for headers in [
+        vec![session, token],
+        vec![session, token, ("origin", "https://exemple.invalid")],
+    ] {
+        let denied = raw_http(port, "POST", path, &headers, body).await;
+        assert_eq!(denied.status, 403);
+        assert!(denied.body.contains("invalid_origin"));
+    }
+    let empty = raw_http(port, "POST", path, &[session, token, valid_origin], body).await;
+    assert_eq!(empty.status, 400);
+    assert!(empty.body.contains("invalid_request"));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

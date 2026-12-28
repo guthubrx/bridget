@@ -495,6 +495,22 @@ fn spec607_watch_missions_double_detente_stale_autocancel_and_paths() {
         "Wake inactivite attendu, recu {d_stale:?}"
     );
 
+    let mut observed = sched.clone();
+    observed.last_wake_at = Some(1750);
+    assert!(matches!(
+        evaluate_watch_policy(
+            true,
+            &observed,
+            &watch,
+            std::slice::from_ref(&running_task),
+            &[],
+            Some(&path_v2),
+            Some("monordinateur"),
+            3600
+        ),
+        WatchDecision::Suppress { .. }
+    ));
+
     // 4) Double detente : si l'activite reste fraiche mais fallback_after_secs (900s) est atteint -> reveil de secours.
     let mut fresh_task = running_task.clone();
     fresh_task.updated_at = 1_900;
@@ -954,4 +970,41 @@ fn watch_path_error_keeps_last_valid_state() {
         r[2..].iter().flatten().any(|r| r.contains("inactivité")),
         "{r:?}"
     );
+}
+
+#[test]
+fn wake361_stable_failure_is_silent_until_recovery_and_relapse() {
+    let failed = |prev, managed| {
+        probe_due(
+            managed,
+            WakeProbeTrigger::Nonzero,
+            prev,
+            Some(1),
+            false,
+            None,
+            "error",
+        )
+    };
+    assert!(failed(None, true));
+    assert!(!failed(Some("error"), true));
+    assert!(failed(Some("error"), false));
+    assert!(!probe_due(
+        true,
+        WakeProbeTrigger::Nonzero,
+        Some("error"),
+        Some(0),
+        false,
+        None,
+        "ok"
+    ));
+    assert!(failed(Some("ok"), true));
+    assert!(!probe_due(
+        true,
+        WakeProbeTrigger::Always,
+        Some("ok"),
+        Some(0),
+        false,
+        None,
+        "ok"
+    ));
 }
