@@ -174,7 +174,12 @@ export function catalogue(raw,usage={}) {
       (Number.isFinite(Number(sub?.credits_balance))&&Number(sub.credits_balance)>0))
     const empty=!old&&windows.some(w=>(w.blocked||w.percent===0) && (!w.resets||w.resets>at))
     const renewal=quotaRenewal(usage,sub)
-    const ended=renewal?.cancelled===true&&renewal.at<=at
+    // Une date de fin déclarée peut précéder un nouveau relevé valide pour ce modèle.
+    // Les refus explicites de la connexion restent prioritaires.
+    const elapsed=renewal?.cancelled===true&&renewal.at<=at
+    const confirmed=elapsed&&!stale&&sub?.logged_in===true&&observed>renewal.at&&observed<=at&&
+      (hasCredits||(!empty&&activeWindows.some(w=>w.percent>0&&w.observed>renewal.at&&w.observed<=at)))
+    const ended=elapsed&&!confirmed
     const disabled=ended||['disabled','unavailable','sign_in_required'].includes(source?.status)||source?.auth==='reported_absent'||
       Boolean(sub?.logged_in===false)
     const label=cut(sub?.account_label,100)
@@ -491,13 +496,14 @@ export class Bridge {
         this.assert(p)
         return catalogue(models,usage)
       })
-    const entry={data,until:Date.now()+45000}
+    const started=Date.now()
+    const entry={data,until:started+45000}
     this.cache.set(p.id,entry)
     try {
       const rows=await data
       for(const row of rows){
         if(!row.stale&&row.validUntil)entry.until=Math.min(entry.until,row.validUntil*1000)
-        if(row.renewal?.cancelled&&!row.ended)entry.until=Math.min(entry.until,row.renewal.at*1000)
+        if(row.renewal?.cancelled&&row.renewal.at*1000>started)entry.until=Math.min(entry.until,row.renewal.at*1000)
       }
       return rows
     }
