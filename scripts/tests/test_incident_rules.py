@@ -1,5 +1,6 @@
 """Contrôles hors réseau des conseils et des conditions de filtrage."""
 
+from contextlib import closing
 import importlib.util
 import json
 from pathlib import Path
@@ -798,7 +799,7 @@ class RulesTests(unittest.TestCase):
         self.assertIn("Pistes du catalogue", alert)
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "incidents.db"
-            with sqlite3.connect(path) as con:
+            with closing(sqlite3.connect(path)) as con, con:
                 con.execute(
                     "create table incidents(signature,title,summary,created_at)"
                 )

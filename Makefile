@@ -100,7 +100,7 @@ test-remise-portable:
 test-remise-suivi:
 	@$(environnement_fiabilite) \
 	export HOME="$$TMPDIR"; \
-	python3 -B -m unittest -v scripts.tests.test_incident_sentinel scripts.tests.test_incident_rules \
+	python3 -B -m scripts.tests.suivi_remise scripts.tests.test_suivi_remise scripts.tests.test_incident_sentinel scripts.tests.test_incident_rules \
 	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_lost_receipt_preserves_directory_and_lease \
 	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_lock_wait_counts_towards_deadline \
 	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_single_receipt_for_exact_command \
@@ -118,31 +118,34 @@ test-remise-suivi:
 	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_return_pointer_must_be_readable_and_private \
 	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_unverified_return_never_confirms_or_notifies \
 	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_return_never_restores_an_incompatible_coordinator \
-	  >"$$root/suivi.log" 2>&1 || { cat "$$root/suivi.log"; exit 1; }; \
-	cat "$$root/suivi.log"; \
-	for name in managed_362_old_is_not_orphan_without_exact_closed_mission \
-	  guardian362_lost_receipt_preserves_directory_and_lease \
-	  guardian362_lock_wait_counts_towards_deadline \
-	  guardian362_single_receipt_for_exact_command \
-	  guardian362_metadata_default_and_opt_in \
-	  guardian362_deadline_even_with_open_input \
-	  guardian362_explicit_owner_and_extended_budget \
-	  guardian362_refuses_unbounded_duration_before_start \
-	  guardian362_no_survivor_after_parent_exit \
-	  guardian_kills_child_group_on_stdin_eof_and_serializes_with_flock \
-	  delivery362_return_requires_current_report_and_exact_binary \
-	  delivery362_return_pointer_must_be_readable_and_private \
-	  delivery362_unverified_return_never_confirms_or_notifies \
-	  return_never_restores_an_incompatible_coordinator \
-	  managed_362_macos_identity_group_and_birth_are_required \
-	  managed_362_kernel_reads_own_test_process \
-	  managed_362_linux_age_rejects_recycled_group_zombie_and_other_users managed_362_worker_mode_never_writes_or_sends \
-	  send_receipt_362_only_closed_with_independent_evidence send_receipt_362_consult_without_replaying \
-	  expired_before_start_362_needs_exact_evidence_and_resolved_report pression362_ne_purge_pas_target_si_observation_incomplete \
-	  delivery362_no_confirmation_or_cleanup_after_sync_failure delivery362_stale_unknown_or_unloaded_never_notifies \
-	  delivery362_mac_metadata_must_match_the_loaded_signed_bundle delivery362_hook_failure_keeps_incidents_open delivery362_rechecks_existing_installation_before_confirming; do \
-	  grep -Eq "^test_$$name .* [.][.][.] ok$$" "$$root/suivi.log" || { echo "Contrôle manquant ou ignoré : $$name" >&2; exit 1; }; \
-	done
+	  --required \
+	  scripts.tests.test_incident_sentinel.IncidentSentinelTests.test_managed_362_old_is_not_orphan_without_exact_closed_mission \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_lost_receipt_preserves_directory_and_lease \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_lock_wait_counts_towards_deadline \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_single_receipt_for_exact_command \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_metadata_default_and_opt_in \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_deadline_even_with_open_input \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_explicit_owner_and_extended_budget \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_refuses_unbounded_duration_before_start \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian362_no_survivor_after_parent_exit \
+	  scripts.tests.test_heavy_work_312.HeavyWork312Tests.test_guardian_kills_child_group_on_stdin_eof_and_serializes_with_flock \
+	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_return_requires_current_report_and_exact_binary \
+	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_return_pointer_must_be_readable_and_private \
+	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_unverified_return_never_confirms_or_notifies \
+	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_return_never_restores_an_incompatible_coordinator \
+	  scripts.tests.test_incident_sentinel.IncidentSentinelTests.test_managed_362_macos_identity_group_and_birth_are_required \
+	  scripts.tests.test_incident_sentinel.IncidentSentinelTests.test_managed_362_kernel_reads_own_test_process \
+	  scripts.tests.test_incident_sentinel.IncidentSentinelTests.test_managed_362_linux_age_rejects_recycled_group_zombie_and_other_users \
+	  scripts.tests.test_incident_sentinel.IncidentSentinelTests.test_managed_362_worker_mode_never_writes_or_sends \
+	  scripts.tests.test_incident_sentinel.IncidentSentinelTests.test_send_receipt_362_only_closed_with_independent_evidence \
+	  scripts.tests.test_incident_rules.RulesTests.test_send_receipt_362_consult_without_replaying \
+	  scripts.tests.test_incident_sentinel.IncidentSentinelTests.test_expired_before_start_362_needs_exact_evidence_and_resolved_report \
+	  scripts.tests.test_post_delivery.PostDeliveryTests.test_pression362_ne_purge_pas_target_si_observation_incomplete \
+	  scripts.tests.test_post_delivery.PostDeliveryTests.test_delivery362_no_confirmation_or_cleanup_after_sync_failure \
+	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_stale_unknown_or_unloaded_never_notifies \
+	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_mac_metadata_must_match_the_loaded_signed_bundle \
+	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_hook_failure_keeps_incidents_open \
+	  scripts.tests.test_deploy_fleet.DeployFleetTests.test_delivery362_rechecks_existing_installation_before_confirming
 
 # Sur le Mac de qualification, employer les deux exécutables du même passage.
 # Les comptes et les racines des projets de test sont éphémères.
