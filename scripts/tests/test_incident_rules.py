@@ -95,6 +95,9 @@ class RulesTests(unittest.TestCase):
                 self.assertIn("explicitement", advice)
                 self.assertIn("bridget_ledger", advice)
                 self.assertIn("sans renvoyer", advice)
+                self.assertIn("déjà couverte", advice)
+                self.assertIn("issued_at", advice)
+                self.assertIn("journal vide", advice)
                 self.assertIn("bridget_who", advice)
         for code, action in ((label, "bridget_wake"), (label + " autre", "bridget_send"),
                              ("outcome_unknown", "bridget_send")):

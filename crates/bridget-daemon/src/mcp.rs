@@ -1939,9 +1939,11 @@ fn execute_send_with_context(
     if uuid_prefix && bridget_core::router::validate_agent_id(&to).is_err() {
         // Session 127 : début d'UUID unique, résolu par l'annuaire ; un nom
         // reste transmis tel quel au daemon, comme avant.
-        let mut directory = DaemonConnection::connect(socket)?;
-        let DaemonToWrapper::AgentList { agents } =
-            directory.exchange(&WrapperToDaemon::ListAgents)?
+        let mut directory = DaemonConnection::connect(socket)
+            .map_err(|e| e.before_send("connexion à l’annuaire"))?;
+        let DaemonToWrapper::AgentList { agents } = directory
+            .exchange(&WrapperToDaemon::ListAgents)
+            .map_err(|e| e.before_send("résolution du destinataire"))?
         else {
             return Err(ToolError::InvalidParams(
                 "annuaire indisponible : donner l'UUID".to_string(),
@@ -2022,10 +2024,14 @@ fn execute_send_with_context(
     // ouvrir une seconde dans le même budget, comme `registered_connection_until`.
     // Un refus reste terminal et l'envoi lui-même n'est jamais retenté ici.
     let prepare = |until: std::time::Instant| -> Result<DaemonConnection, ToolError> {
-        let mut connection = DaemonConnection::connect_until(socket, until)?;
-        match connection.exchange(&WrapperToDaemon::RoleHandshake {
-            role: ConnectionRole::Client,
-        })? {
+        let mut connection = DaemonConnection::connect_until(socket, until)
+            .map_err(|e| e.before_send("connexion au service"))?;
+        match connection
+            .exchange(&WrapperToDaemon::RoleHandshake {
+                role: ConnectionRole::Client,
+            })
+            .map_err(|e| e.before_send("confirmation du rôle client"))?
+        {
             DaemonToWrapper::RoleAccepted {
                 role: ConnectionRole::Client,
             } => {}
@@ -2036,7 +2042,8 @@ fn execute_send_with_context(
             principal,
             instance_id,
             socket,
-        )?;
+        )
+        .map_err(|e| e.before_send("vérification de la session"))?;
         let issuer_scope = issuer_scope(instance_id);
         let mut requested_capabilities = vec![ClientCapability::SendIdempotent];
         if message.cross_project_reason.is_some() {
@@ -2048,11 +2055,14 @@ fn execute_send_with_context(
         if requested_intent == Some("information") {
             requested_capabilities.push(ClientCapability::SendInformationV1);
         }
-        match connection.exchange(&WrapperToDaemon::ClientHello {
-            contract_version: CLIENT_CONTRACT_VERSION,
-            issuer_scope,
-            capabilities: requested_capabilities,
-        })? {
+        match connection
+            .exchange(&WrapperToDaemon::ClientHello {
+                contract_version: CLIENT_CONTRACT_VERSION,
+                issuer_scope,
+                capabilities: requested_capabilities,
+            })
+            .map_err(|e| e.before_send("négociation des capacités"))?
+        {
             DaemonToWrapper::ClientWelcome {
                 capabilities,
                 build_id,

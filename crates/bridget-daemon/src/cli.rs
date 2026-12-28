@@ -6224,12 +6224,13 @@ pub(crate) fn send_idempotent_to_daemon_at_with_project(
     if loop_file.is_some() && (identity.is_some() || project_root.is_none()) {
         return Err("loop_control_requires_autonomous_client_and_project : aucun envoi".into());
     }
-    let mut connection = DaemonConnection::connect(path).map_err(|error| error.to_string())?;
+    let mut connection = DaemonConnection::connect(path)
+        .map_err(|error| error.before_send("connexion au service").to_string())?;
     match connection
         .exchange(&WrapperToDaemon::RoleHandshake {
             role: ConnectionRole::Client,
         })
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.before_send("confirmation du rôle client").to_string())?
     {
         DaemonToWrapper::RoleAccepted {
             role: ConnectionRole::Client,
@@ -6247,7 +6248,7 @@ pub(crate) fn send_idempotent_to_daemon_at_with_project(
             &identity.instance_id,
             path,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.before_send("vérification de la session").to_string())?;
     }
 
     let mut requested_capabilities = vec![ClientCapability::SendIdempotent];
@@ -6266,7 +6267,7 @@ pub(crate) fn send_idempotent_to_daemon_at_with_project(
             issuer_scope: options.issuer_scope.clone(),
             capabilities: requested_capabilities,
         })
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.before_send("négociation des capacités").to_string())?
     {
         DaemonToWrapper::ClientWelcome {
             capabilities,
@@ -6303,7 +6304,7 @@ pub(crate) fn send_idempotent_to_daemon_at_with_project(
         && let Some(root) = project_root
     {
         crate::communication::client::announce_client_project(&mut connection, root)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.before_send("déclaration du projet").to_string())?;
     }
 
     if let Some(file) = loop_file {

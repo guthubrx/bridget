@@ -5683,6 +5683,80 @@ fn spec133_send_signe_par_le_parent_et_transporte_la_provenance() {
     std::fs::remove_file(socket).unwrap();
 }
 
+#[test]
+fn incb6a9ba20_send_preparation_does_not_reclassify_an_uncertain_outcome_or_refusal() {
+    for expected in [
+        "outcome_unknown",
+        "daemon_protocol",
+        "auxiliary_identity_unproven",
+    ] {
+        let error = ToolError::Technical {
+            code: expected,
+            message: "original".into(),
+        };
+        assert!(matches!(error.before_send("négociation des capacités"),
+            ToolError::Technical { code, message } if code == expected && message == "original"));
+    }
+}
+
+#[test]
+fn incb6a9ba20_send_timeout_during_negotiation_never_sends_the_message() {
+    let socket = test_socket("b6a9");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        reply_caller_scope(&listener, json!({"version":1,"caller_read_only":false}));
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = BufWriter::new(stream);
+            assert!(matches!(
+                read_command(&mut reader),
+                WrapperToDaemon::RoleHandshake { .. }
+            ));
+            write_command(
+                &mut writer,
+                DaemonToWrapper::RoleAccepted {
+                    role: ConnectionRole::Client,
+                },
+            );
+            assert!(matches!(
+                read_command(&mut reader),
+                WrapperToDaemon::ClientHello { .. }
+            ));
+            // Pas de bienvenue. Seule la fin de connexion est attendue.
+            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+        }
+    });
+    let err = execute_tool_at(
+        "owner",
+        "bridget_send",
+        json!({"to":"dest", "body":"corps-prive", "reply":false, "intent":"queue"})
+            .as_object()
+            .unwrap(),
+        &socket,
+    )
+    .unwrap_err();
+    server.join().unwrap();
+    std::fs::remove_file(socket).unwrap();
+    let ToolError::Technical { code, message } = err else {
+        panic!("erreur technique attendue")
+    };
+    assert_eq!(code, "daemon_unreachable");
+    assert!(
+        message.contains("délai de lecture JSONL dépassé"),
+        "{message}"
+    );
+    assert!(
+        message.contains("négociation") && message.contains("n'a pas été transmise"),
+        "{message}"
+    );
+    assert!(message.contains("bridget_ledger") && message.contains("issued_at"));
+    assert!(!message.contains("corps-prive"));
+}
+
 /// inc-20261222-e652d7c0 : connexion muette avant toute transmission.
 #[test]
 fn send_reopens_a_silent_connection_and_transmits_once() {
@@ -6285,6 +6359,14 @@ fn coupure_apres_transmission_devient_outcome_unknown_et_le_retry_reste_identiqu
     )
     .unwrap();
     assert_eq!(first["status"], "outcome_unknown");
+    assert_eq!(first["id"], "retry-cut");
+    assert_eq!(first["issued_at"], 1_700_000_000);
+    assert!(
+        !first["reason"]
+            .as_str()
+            .unwrap()
+            .contains("n'a pas été transmise")
+    );
     let retry = execute_tool_at_with_scope(
         "agent-renamed",
         "instance",
