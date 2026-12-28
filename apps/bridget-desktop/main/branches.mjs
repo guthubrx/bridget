@@ -126,7 +126,12 @@ export function nameBranch(store,thread,text) {
 export function branchContext(store,thread,budget=40000) {
   const parts=[]
   let left=budget,cut=false
-  for(const m of store.all(`SELECT role,body FROM messages WHERE thread=? AND role IN ('user','assistant') ORDER BY time DESC,id DESC LIMIT 200`,thread)){
+  // Garder le reçu à l’écran, sans redonner une demande refusée à l’agent.
+  const rows=store.all(`SELECT m.role,m.body FROM messages m
+    WHERE m.thread=? AND m.role IN ('user','assistant') AND NOT EXISTS (
+      SELECT 1 FROM jobs j WHERE j.key=m.job AND j.thread=m.thread AND j.phase='refused')
+    ORDER BY m.time DESC,m.id DESC LIMIT 201`,thread)
+  for(const m of rows.slice(0,200)){
     const text=(m.role==='user'?'Demande':'Réponse')+'\n'+m.body
     const size=Buffer.byteLength(text)+2
     if(size>left){
@@ -138,6 +143,6 @@ export function branchContext(store,thread,budget=40000) {
     parts.unshift(text)
     left-=size
   }
-  if(!cut)cut=store.one(`SELECT count(*) n FROM messages WHERE thread=? AND role IN ('user','assistant')`,thread).n>parts.length
+  if(!cut)cut=rows.length>parts.length
   return (cut?'Les échanges plus anciens ne sont pas recopiés ici.\n\n':'')+parts.join('\n\n')
 }

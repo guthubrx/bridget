@@ -500,3 +500,21 @@ test('un reçu de Stop perdu ne déclenche pas la relève',async t=>{
   assert.ok(s.waiting.one(waiting).note)
   assert.equal(s.job(waiting),undefined)
 })
+
+test('après un premier refus, la question récupérée ne devient pas sa propre consigne passée',async t=>{
+  const {s,f,say}=setup(t,{kind:'contact'})
+  const cut=say('assistant','Texte transmis par la source',10)
+  const branch=s.fork({thread:f.id,message:cut}),e=engine(s)
+  const call=e.actions.bridge.call
+  e.actions.bridge.call=async()=>{throw Object.assign(Error('Refus'),{code:'native_delegation_refused',refusal:'routing_candidate_unavailable'})}
+  const first=await e.send(branch,'Reprenons ici')
+  assert.equal(first.phase,'refused')
+  assert.equal(e.calls.length,0)
+  e.actions.bridge.call=call
+  await e.send(branch,s.job(first.key).payload.question)
+  assert.equal(e.calls.length,1)
+  const task=e.calls[0][1].task
+  assert.match(task,/Texte transmis par la source/)
+  assert.equal(task.split('Reprenons ici').length,2)
+  assert.equal(s.thread(branch.id).messages.filter(m=>m.body==='Reprenons ici').length,2)
+})

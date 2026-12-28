@@ -103,3 +103,16 @@ test('supprimer en arrière-plan conserve les pièces partagées entre messages 
   assert.equal(api.thread({id:fork.id,restoring:true}).missing,true)
   assert.throws(()=>api.thread({id:fork.id}),/introuvable/)
 })
+
+test('un ancien refus de placement reste dans le fil avec une indication de reprise sans nouvel envoi',t=>{
+  const {s,api,f}=sample(t),key=randomUUID()
+  const reason='Aucune combinaison compatible dans le catalogue. Actualisez le sélecteur avant de choisir une autre exécution.'
+  s.begin({key,thread:f.id,kind:'mission',payload:{target:f.agent,question:'Suite ?'},text:'Suite ?',version:f.version})
+  s.claim(key)
+  s.progress(key,'refused',{details:{code:'routing_candidate_unavailable',reason}})
+  const receipt=api.receipt({key})
+  assert.match(receipt.details.reason,/Récupérer le texte/)
+  assert.doesNotMatch(receipt.details.reason,/compatible/)
+  assert.equal(s.job(key).details.reason,reason)
+  assert.equal(s.thread(f.id).jobs.length,1)
+})

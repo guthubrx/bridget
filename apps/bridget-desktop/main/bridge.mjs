@@ -13,9 +13,34 @@ const cut=(v,n=6000)=>typeof v==='string'?v.slice(0,n):''
 // Le message affiché ne doit contenir ni trame brute ni identifiant de session.
 const busyStation='Ce poste n’a pas répondu à temps à Bridget. Il est sans doute très chargé, ou Bridget y redémarre. Votre texte est conservé : réessayez dans un instant.'
 const passing=new Set(['daemon_unreachable','daemon_protocol','permission_attestation_unavailable','origin_worker_unavailable','origin_proof_unavailable','catalogue_changed'])
+// Le service joint au code un diagnostic privé. Ne reprendre que des motifs connus.
+function routingProblem(detail){
+  if(detail?.stage==='catalogue_selection'){
+    const axes={machine_id:'la machine',engine:'le fournisseur',connection_id:'le compte',model:'le modèle',effort:'l’effort',tier:'la classe'}
+    if(Object.hasOwn(axes,detail.blocking_axis))return 'Vérifiez '+axes[detail.blocking_axis]+' dans le sélecteur. Ce choix exclut toutes les possibilités pour cette demande.'
+  }
+  const reasons=list(detail?.reasons)
+  if(reasons.length&&reasons.every(r=>r?.kind==='candidate'&&r.code===reasons[0].code)){
+    const advice={
+      workspace_busy:'Le dossier est occupé. Attendez la fin du travail en cours ou choisissez un dossier isolé.',
+      workspace_dirty:'Le dossier contient des modifications. Vérifiez-les avant de poursuivre.',
+      workspace_base_unavailable:'La version du projet demandée est absente du poste. Vérifiez la synchronisation du projet.',
+      permissions_changed:'Les autorisations ont changé. Vérifiez les droits du projet avant de poursuivre.'
+    }
+    if(Object.hasOwn(advice,reasons[0].code))return advice[reasons[0].code]
+  }
+  return 'Bridget n’a pas pu démarrer cette mission. Le reçu ne donne pas la cause précise. Vérifiez le compte et la machine dans le sélecteur.'
+}
 export function bridgeProblem(message,code='') {
   const text=cut(message,2100).trim()
   const status=text.split(/[ :{]/,1)[0]
+  if(status==='routing_candidate_unavailable'||code==='routing_candidate_unavailable'){
+    let detail
+    if(typeof message==='string'&&message.length<=65536){
+      try{detail=JSON.parse(message.slice(status.length).trim())}catch{}
+    }
+    return routingProblem(detail)
+  }
   const known={
     task_unavailable:'Bridget ne retrouve pas cette mission pour ce bureau. Vérifiez le projet et la mission dans le journal avant toute intervention.',
     quota_exhausted:'Le quota est épuisé. Vérifiez les abonnements disponibles avant de poursuivre.',
@@ -26,7 +51,6 @@ export function bridgeProblem(message,code='') {
     permission_attestation_unavailable:'La vérification des droits a été interrompue. Vérifiez le reçu sans renvoyer la demande.',
     cwd_outside_parent_grant:'Ce dossier est hors du périmètre autorisé. Vérifiez la racine dans Répertoire Bridget puis Autorisations du bureau.',
     cwd_outside_parent_project:'Le dossier ne correspond pas au projet reconnu par Bridget. Vérifiez le projet avant tout envoi.',
-    routing_candidate_unavailable:'Aucune combinaison compatible dans le catalogue. Actualisez le sélecteur avant de choisir une autre exécution.',
     project_preparation_git_remote_missing:'Ce projet utilise Git sans adresse distante (origin). Bridget en a besoin pour reconnaître le projet. Aucun agent n’a démarré.',
     child_requests_reviewer_unsupported:'Bridget a refusé cette demande. Aucun agent n’a démarré.',
     stale_request:'La demande a changé. Actualisez le reçu avant de décider.',
@@ -149,13 +173,15 @@ export function catalogue(raw,usage={}) {
     const hasCredits=!old&&engine==='codex'&&(sub?.credits_unlimited===true||
       (Number.isFinite(Number(sub?.credits_balance))&&Number(sub.credits_balance)>0))
     const empty=!old&&windows.some(w=>(w.blocked||w.percent===0) && (!w.resets||w.resets>at))
-    const disabled=['disabled','unavailable','sign_in_required'].includes(source?.status)||source?.auth==='reported_absent'||
+    const renewal=quotaRenewal(usage,sub)
+    const ended=renewal?.cancelled===true&&renewal.at<=at
+    const disabled=ended||['disabled','unavailable','sign_in_required'].includes(source?.status)||source?.auth==='reported_absent'||
       Boolean(sub?.logged_in===false)
     const label=cut(sub?.account_label,100)
     return {account,model,engine,machine,here:machine===localHost,quotaGroup,usageUnavailable:usage===null,efforts:list(option.supported_efforts),defaultEffort:option.default_effort,
       services:list(cap?.authorized_service_tiers),disabled,observed,stale,windows,
       label:label && !label.includes('@')?label:account.replace(/^account-/,''),
-      renewal:quotaRenewal(usage,sub),observationsStale:old,ttl:usage?.cache_ttl_secs||300,
+      renewal,ended,observationsStale:old,ttl:usage?.cache_ttl_secs||300,
       exhausted:empty&&!hasCredits,hasCredits,empty,
       recommended:!!sub&&!disabled&&!stale&&recommended(usage,engine,model,machine,account),
       fresh:source?.auth==='reported_present' && source.age_secs<=source.ttl_secs,validUntil}
@@ -212,8 +238,15 @@ export function missionArgs({root,text,head,key,lifetime},options,models,policy=
   const access=options.access||'read'
   requireThat(access==='read'||(access==='edit'&&!policy.readOnly),'Ce niveau d’accès n’est pas autorisé pour le projet.')
   const filters=Object.keys(axes).filter(k=>options[k])
-  const candidates=models.filter(m=>!m.disabled && filters.every(k=>k==='effort'?m.efforts.includes(options.effort):
+  const matching=models.filter(m=>filters.every(k=>k==='effort'?m.efforts.includes(options.effort):
     k==='service'?m.services.includes(options.service):m[k]===options[k]))
+  const candidates=matching.filter(m=>!m.disabled)
+  // Une machine déjà choisie, des pièces locales ou un dossier partagé ne
+  // doivent jamais basculer sur une autre machine à cause de cette échéance.
+  const localRequired=access==='edit'&&!options.machine&&(options.workspace==='shared'||!head)
+  const required=localRequired?matching.filter(m=>m.machine===localHost):matching
+  requireThat(!required.length||!required.every(m=>m.ended),
+    'L’abonnement pour ce choix est arrivé à échéance. Choisissez un compte actif ou vérifiez la date de fin dans Consommation. Votre texte reste dans le brouillon.')
   requireThat(!filters.length||candidates.length,'Aucune combinaison disponible pour cette machine, ce compte et ce modèle.')
   requireThat(!options.account||candidates.some(m=>!m.exhausted),'Quota épuisé sur le compte choisi. Laissez Bridget choisir ou attendez le renouvellement.')
   // Comme un agent ouvert dans le projet : même dossier, donc même poste. Ailleurs,
@@ -310,7 +343,10 @@ export function taskProgress(v) {
     receipt:state,summary:cut(v.summary,1200),reason:cut(v.error?.message||v.error||v.detail?.message||v.detail||v.reason||v.message,1600),
     quota:cut(v.quota_wait?.message||v.quota_wait?.reason,450),quotaWait:Boolean(v.quota_wait),resumesAt:Number(v.quota_wait?.resumes_at)||0,fallback:f.fallback?.used===true,
     lines:list(f.lines).map(l=>cut(l,400)),duration:f.duration_secs}
-  if(v.error_message||details.reason)details.reason=bridgeProblem(v.error_message||details.reason,v.error?.code)
+  if(phase==='refused'&&v.code==='routing_candidate_unavailable'){
+    details.code=v.code
+    details.reason=routingProblem(v.detail)
+  }else if(v.error_message||details.reason)details.reason=bridgeProblem(v.error_message||details.reason,v.error?.code)
   if(v.quota_switch_report?.kind)details.switched=v.quota_switch_report.kind
   details.waiting=waiting
   if(typeof v.session_resumed==='boolean')details.resumed=v.session_resumed
@@ -459,7 +495,10 @@ export class Bridge {
     this.cache.set(p.id,entry)
     try {
       const rows=await data
-      for(const row of rows)if(!row.stale&&row.validUntil)entry.until=Math.min(entry.until,row.validUntil*1000)
+      for(const row of rows){
+        if(!row.stale&&row.validUntil)entry.until=Math.min(entry.until,row.validUntil*1000)
+        if(row.renewal?.cancelled&&!row.ended)entry.until=Math.min(entry.until,row.renewal.at*1000)
+      }
       return rows
     }
     catch(e){
