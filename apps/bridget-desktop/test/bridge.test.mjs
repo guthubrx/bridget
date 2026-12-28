@@ -1258,6 +1258,32 @@ test('un abonnement résilié à échéance ne fixe plus la mission sur le poste
   }
 })
 
+test('une connexion confirmée après la date de fin conserve le dossier du fil',()=>{
+  const here=hostname().split('.')[0], engine='antigravity',model='gemini-4-neon-high'
+  const option={...row,engine,model,machine_id:here}
+  const win={window:'gemini-5h',remaining_percent:64,resets_at:now+3600}
+  const sub={...usage.subscriptions[0],engine,machines:[here],logged_in:true,windows:[win]}
+  const ranking=[{account_key:sub.account_email,renewal_at:now-120,subscription_cancelled:true}]
+  const check=(patch={},source={})=>catalogue({options:[option],connection_catalogues:[{...option,...source}]},
+    {...usage,subscriptions:[{...sub,...patch}],arbitrage:[{engine,ranking}]})[0]
+  const local=check()
+  assert.equal(local.disabled,false)
+  assert.equal(local.ended,false)
+  assert.equal(local.renewal.cancelled,true)
+  const args=missionArgs(base,{engine,model,access:'edit'},[local])
+  assert.equal(args.machine_id,here)
+  assert.equal(args.workspace.strategy,'shared')
+  assert.equal(args.quota_fallback_authorized,false)
+  for(const patch of [{logged_in:false},{logged_in:undefined},{observed_at:now-121},{source_state:'cached'},
+    {windows:[]},...[{window:'3p-5h'},{observed_at:now-121},{resets_at:now-1},{remaining_percent:0},
+      {status:'rejected'}].map(change=>({windows:[{...win,...change}]}))]){
+    assert.equal(check(patch).disabled,true,JSON.stringify(patch))
+  }
+  for(const source of [{auth:'reported_absent'},{status:'disabled'},{status:'sign_in_required'}]){
+    assert.equal(check({},source).disabled,true)
+  }
+})
+
 test('le refus distingue les motifs attestés sans publier de diagnostic privé',()=>{
   const problem=detail=>bridgeProblem('routing_candidate_unavailable '+JSON.stringify({...detail,message:'privé@example.invalid'}))
   assert.match(problem({stage:'catalogue_selection',blocking_axis:'model'}),/modèle/)
