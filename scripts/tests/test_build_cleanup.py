@@ -409,7 +409,8 @@ class CleanupTests(unittest.TestCase):
 
     def test_staging_existant_ne_change_pas_de_droits(self):
         stage = self.cache / "bridget-build-existing"
-        stage.mkdir(mode=0o755)
+        stage.mkdir()
+        stage.chmod(0o755)  # Fixture indépendante du masque de création du compte.
         with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(stage)}):
             build.register_staging(self.repo, ["test"])
         self.assertEqual(stage.stat().st_mode & 0o777, 0o755)

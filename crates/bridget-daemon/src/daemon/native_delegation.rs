@@ -139,23 +139,30 @@ pub(super) fn preflight_auto_delegate_static(
     registry: &AgentRegistry,
     host: &str,
     request: &AutoDelegateV2,
-) -> Result<(), (String, String)> {
+) -> Result<std::collections::BTreeSet<String>, (String, String)> {
     let Some(policy) = registry.routing_policy().filter(|p| p.enabled) else {
-        return Ok(());
+        return Ok(Default::default());
     };
     let coordinator = routing_coordinator(registry, host);
     if !policy.machine_policies.contains_key(&coordinator) {
-        return Ok(());
+        return Ok(Default::default());
     }
     match routing_admission_plan(registry, &coordinator, request) {
         Ok(plan) => {
-            let has_permitted = plan.candidates.iter().any(|candidate| {
-                routing_is_local(&candidate.machine_id, host)
-                    || registry
-                        .machine(&candidate.machine_id)
-                        .is_ok_and(|provision| provision.permits_agent_type(&candidate.agent_type))
-            });
-            if !has_permitted {
+            let permitted: std::collections::BTreeSet<_> = plan
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    routing_is_local(&candidate.machine_id, host)
+                        || registry
+                            .machine(&candidate.machine_id)
+                            .is_ok_and(|provision| {
+                                provision.permits_agent_type(&candidate.agent_type)
+                            })
+                })
+                .map(|candidate| candidate.machine_id.clone())
+                .collect();
+            if permitted.is_empty() {
                 let machines: Vec<String> = plan
                     .candidates
                     .iter()
@@ -171,7 +178,7 @@ pub(super) fn preflight_auto_delegate_static(
                     ),
                 ));
             }
-            Ok(())
+            Ok(permitted)
         }
         Err(code) if code.starts_with("routing_candidate_unavailable:") => {
             let filters = admission_filters(request);
@@ -228,7 +235,7 @@ pub(super) fn preflight_auto_delegate_static(
                 ),
             ))
         }
-        Err(_) => Ok(()),
+        Err(_) => Ok(Default::default()),
     }
 }
 
@@ -2562,9 +2569,7 @@ fn observe_routing_candidates_for_project(
         .map_err(|error| error.to_string())?;
     let admission_id = auto_admission_id(&canonical);
     let now = unix_timestamp();
-    let auto_model_selection = request.model.is_none()
-        && request.resume_task_id.is_none()
-        && request.pin.as_ref().is_none_or(|p| p.model.is_none());
+    let auto_model_selection = routing_model_is_free(request);
     let (required_tools, requires_workspace_write) = if producer_source.is_some()
         && request.posture == Some(SpawnPosture::Discovery)
         && matches!(request.workspace, Some(WorkspaceRequest::CommitView {}))
@@ -4019,8 +4024,18 @@ fn provider_quota_exhausted_refusal_detailed(
     )
 }
 
+fn routing_model_is_free(request: &AutoDelegateV2) -> bool {
+    request.model.is_none()
+        && request.resume_task_id.is_none()
+        && request.pin.as_ref().is_none_or(|p| p.model.is_none())
+}
+
 /// Contexte léger d'arbitrage multi-comptes (Lot 2) et paliers qualité (Lot 3).
 struct RoutingYieldContext {
+    // Une autre connexion peut accepter ce modèle. Son refus ailleurs
+    // sert à départager les choix équivalents, jamais à les interdire.
+    refused_models: HashSet<(String, String)>,
+    model_classes: HashMap<String, bridget_transport::protocol::CapabilityClass>,
     deadlines: HashMap<(String, String, String), Option<i64>>,
     /// Rang intra-fournisseur par `(engine, pool, connection_id)` (0 = meilleur compte sur ce pool).
     intra_ranks: HashMap<(String, String, String), usize>,
@@ -4054,7 +4069,7 @@ fn build_routing_yield_context(
     if plan.candidates.is_empty() {
         return None;
     }
-    let (usage_cache_path, arb_path, db_path, profile_dirs) = {
+    let (usage_cache_path, arb_path, db_path, profile_dirs, refused_models) = {
         let st = state.lock().recover_poison();
         let cache = usage_cache_path_for_registry(&st.registry);
         let arb = crate::account_yield::arbitrage_path_for_registry(st.registry.source());
@@ -4068,7 +4083,17 @@ fn build_routing_yield_context(
                 );
             }
         }
-        (cache, arb, db, pdirs)
+        let mut refused_models = HashSet::new();
+        if routing_model_is_free(request) {
+            for (machine, profile, model) in st.provider_limits.active_model_refusals(now) {
+                for conn in &plan.policy.connections {
+                    if conn.enabled && conn.machine_id == machine && conn.agent_type == profile {
+                        refused_models.insert((conn.engine.to_ascii_lowercase(), model.to_owned()));
+                    }
+                }
+            }
+        }
+        (cache, arb, db, pdirs, refused_models)
     };
 
     let mut deadlines = HashMap::new();
@@ -4217,7 +4242,28 @@ fn build_routing_yield_context(
         None
     };
 
+    let mut model_classes = HashMap::new();
+    if !refused_models.is_empty() {
+        let models = plan
+            .candidates
+            .iter()
+            .map(|c| c.model.clone())
+            .collect::<Vec<_>>();
+        for model in &models {
+            if let Some(class) = effective_routable_class_for_model(
+                &settings,
+                from_file,
+                model,
+                &models,
+                request.effort.as_deref(),
+                now,
+            ) {
+                model_classes.insert(model.clone(), class);
+            }
+        }
+    }
     if intra_ranks.is_empty()
+        && refused_models.is_empty()
         && yield_scores.is_empty()
         && tier_ranks.is_empty()
         && affinity_hit_pair.is_none()
@@ -4227,6 +4273,8 @@ fn build_routing_yield_context(
         return None;
     }
     Some(RoutingYieldContext {
+        refused_models,
+        model_classes,
         deadlines,
         intra_ranks,
         yield_scores,
@@ -4685,6 +4733,36 @@ fn score_routing_candidates_with_yield(
         )
     };
     ordered.sort_by(|(a, _, sa), (b, _, sb)| sort_key(a, *sa).cmp(&sort_key(b, *sb)));
+    // Après les exclusions de capacité et de quota, avant la mémorisation
+    // du gagnant. Garder le gagnant initial si aucune alternative ne convient.
+    if let Some(ctx) = yield_ctx
+        && let Some((first, _, score)) = ordered.first()
+        && ctx
+            .refused_models
+            .contains(&(first.engine.to_ascii_lowercase(), first.model.clone()))
+        && let Some(class) = ctx.model_classes.get(&first.model)
+    {
+        let priority = sort_key(first, *score);
+        if let Some(index) = ordered.iter().position(|(other, _, rank)| {
+            if !other.engine.eq_ignore_ascii_case(&first.engine)
+                || ctx.model_classes.get(&other.model) != Some(class)
+                || ctx
+                    .refused_models
+                    .contains(&(other.engine.to_ascii_lowercase(), other.model.clone()))
+            {
+                return false;
+            }
+            let key = sort_key(other, *rank);
+            // Palier, échéance et proximité de la limite restent prioritaires.
+            (priority.0, priority.1, priority.2) == (key.0, key.1, key.2)
+        }) {
+            ordered[..=index].rotate_right(1);
+            if plan.decision_notes.len() < MAX_ROUTING_PROBE_REFUSAL_NOTES {
+                plan.decision_notes
+                    .push("recent_model_refusal_alternative".into());
+            }
+        }
+    }
     if let Some(ctx) = yield_ctx
         && let Some(arb_path) = ctx.arbitrage_path.as_deref()
         && let Some((winner, _, _)) = ordered.first()
@@ -14301,6 +14379,18 @@ pub(super) fn recheck_remote_dispatch(
     task: &Task,
     proof: &Task,
 ) -> Result<(), String> {
+    remote_dispatch_decision(st, task, proof).map_err(|code| {
+        if code == "parent_turn_changed" {
+            "permission_not_inherited".into()
+        } else {
+            code
+        }
+    })
+}
+
+// La voie de remise conserve la cause au moment de la décision, sous le même
+// verrou. Les autres appelants gardent leur contrat de refus historique.
+fn remote_dispatch_decision(st: &DaemonState, task: &Task, proof: &Task) -> Result<(), String> {
     if task.state == "working" {
         // Travail déjà remis : son client peut être fermé, seul un retrait l'arrête.
         operator_grant::still_recorded(st, task)?;
@@ -14332,15 +14422,31 @@ pub(super) fn recheck_remote_dispatch(
         let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
             return Err("invalid_record".into());
         };
-        if parent_fact(
+        if let Some(current) = parent_fact(
             st,
             &task.owner,
             &task.owner_instance,
             Some(request_id),
             None,
-        )?
-        .is_some_and(|current| current.source == "native_wrapper" && current != snapshot.parent)
+        )? && current.source == "native_wrapper"
+            && current != snapshot.parent
         {
+            // Le tour d'un parent géré peut désigner une autre mission.
+            // Le diagnostic ne renouvelle jamais la preuve d'une tâche admise.
+            if !snapshot.parent.run_id.is_empty()
+                && !current.run_id.is_empty()
+                && !current.provider_session_id.is_empty()
+                && current.provider_instance_id == task.owner_instance
+                && current.run_id != snapshot.parent.run_id
+                && !st.managed_by_instance.contains_key(&task.owner_instance)
+                && matches!(st.delegation_store.for_child(&task.owner), Ok(None))
+            {
+                let mut expected = snapshot.parent.clone();
+                expected.run_id.clone_from(&current.run_id);
+                if current == expected {
+                    return Err("parent_turn_changed".into());
+                }
+            }
             return Err("permission_not_inherited".into());
         }
     }
@@ -17293,6 +17399,37 @@ fn handle_locked_with_remote_proof(
             current_task_view(st, &task, true)
         }
         NativeDelegationRequest::TaskJournal { .. } => Err("invalid_request".into()),
+        NativeDelegationRequest::ReleaseIdle {
+            task_id,
+            round,
+            idle_deadline_at,
+        } => {
+            // Le contrôle et la libération doivent partager le verrou de Continue.
+            // Un tour repris entre la lecture et la demande ne doit jamais être arrêté.
+            let mut task = st
+                .delegation_store
+                .get(task_id)?
+                .ok_or("task_unavailable")?;
+            if !can_own_task(st, &task, &owner, &instance)? {
+                return Err("task_unavailable".into());
+            }
+            if !task.guarded
+                || !task.continuation_guard_open()
+                || task.round_no() != *round
+                || task.idle_deadline_at != Some(*idle_deadline_at)
+                // Une observation absente ne constitue jamais une preuve de fin.
+                || !matches!(
+                    current_task_view(st, &task, false)?["continuation"]["code"].as_str(),
+                    Some("round_limit" | "idle_deadline_elapsed" | "remote_execution_ended")
+                )
+            {
+                return Err("idle_guard_changed".into());
+            }
+            task.guard_released = true;
+            task.idle_deadline_at = None;
+            st.delegation_store.save(&task)?;
+            Ok(json!({"task_id":task_id,"round":round,"released":true}))
+        }
         NativeDelegationRequest::Cancel { task_id } => {
             // Un conseiller connaît l'agent, pas forcément sa mission.
             let known = st.delegation_store.get(task_id)?;
@@ -22726,7 +22863,7 @@ fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
                     let Some(proof) = remote_proofs.get(&task.task_id) else {
                         continue;
                     };
-                    if let Err(code) = recheck_remote_dispatch(&st, &task, proof) {
+                    if let Err(code) = remote_dispatch_decision(&st, &task, proof) {
                         if let Some(event) =
                             record_locked(&mut st, &task, Stage::FinalPermissions, &code, None)
                         {

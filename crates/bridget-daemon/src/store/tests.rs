@@ -1077,19 +1077,100 @@ fn usage_sans_echantillon_reste_inconnu_et_n_invente_pas_zero() {
     let _ = std::fs::remove_file(path);
 }
 
-const RECENT_MESSAGES_PLAN_SQL: &str = "SELECT l.id, l.ts, l.sender, l.target, l.body,
-            (SELECT d.phase FROM send_deliveries d
-             WHERE d.operation_kind = 'send' AND d.idempotency_key = l.id
-             ORDER BY CASE d.phase
-                 WHEN 'acked' THEN 0
-                 WHEN 'orphaned' THEN 1
-                 WHEN 'dispatching' THEN 2
-                 ELSE 3
-             END
-             LIMIT 1) AS delivery_phase
-     FROM ledger l
-     ORDER BY l.ts DESC
-     LIMIT ?1";
+#[test]
+fn ledger362_exact_read_beyond_window_preserves_participation() {
+    use bridget_transport::protocol::{
+        LedgerDeliveryStatus, LedgerReadOutcomeV1, LedgerReadRequest,
+    };
+    let path = std::env::temp_dir().join(format!("bridget-deep-{}.db", Uuid::new_v4()));
+    seed_ledger_with_deliveries(&path, 201);
+    let store = Store::open(&path).unwrap();
+    let messages = store.recent_messages_for(Some("a"), 200).unwrap();
+    assert_eq!(messages.len(), 200);
+    assert!(!messages.iter().any(|entry| entry.id == "msg-00000"));
+    drop(store);
+    let digest = crate::artifact_types::sha256_hex("corps".as_bytes());
+    let request = LedgerReadRequest {
+        id: "msg-00000".into(),
+        target: "b".into(),
+        digest: Some(digest),
+        offset: 0,
+    };
+    for actor in ["a", "b"] {
+        let result = crate::ledger::search::read(&path, actor, &request);
+        let LedgerReadOutcomeV1::Ok(fragment) = result else {
+            panic!("lecture attendue : {result:?}")
+        };
+        assert_eq!(fragment.delivery_status, Some(LedgerDeliveryStatus::Recu));
+        let mut legacy = serde_json::to_value(&fragment).unwrap();
+        legacy.as_object_mut().unwrap().remove("delivery_status");
+        let parsed: bridget_transport::protocol::LedgerReadFragment =
+            serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.delivery_status, None);
+    }
+    let refused = |actor: &str, request: &LedgerReadRequest| {
+        matches!(
+            crate::ledger::search::read(&path, actor, request),
+            LedgerReadOutcomeV1::Error { .. }
+        )
+    };
+    assert!(refused("c", &request));
+    let mut wrong = request.clone();
+    wrong.target = "c".into();
+    assert!(refused("a", &wrong));
+    wrong = request;
+    wrong.digest = Some("0".repeat(64));
+    assert!(refused("a", &wrong));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ledger362_status_requires_one_matching_envelope() {
+    let path = std::env::temp_dir().join(format!("bridget-ledger-{}.db", Uuid::new_v4()));
+    seed_ledger_with_deliveries(&path, 1);
+    let store = Store::open(&path).unwrap();
+    let status = || {
+        let rows = store.recent_messages_for(Some("b"), 50).unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.into_iter().next().unwrap().delivery_phase
+    };
+    assert_eq!(status().as_deref(), Some("acked"));
+    let set = |sender: &str, target: &str, body: &str| {
+        let mut message = bridget_core::BridgetMessage::new(sender, target, body);
+        message.id = "msg-00000".into();
+        store
+            .conn
+            .execute(
+                "UPDATE send_deliveries SET message_bytes=?1, recipient_agent=?2",
+                rusqlite::params![serde_json::to_vec(&message).unwrap(), target],
+            )
+            .unwrap();
+    };
+    for (from, to, body) in [
+        ("a", "c", "corps"),
+        ("c", "b", "corps"),
+        ("a", "b", "autre"),
+    ] {
+        set(from, to, body);
+        assert_eq!(status(), None);
+    }
+    set("a", "b", "corps");
+    assert_eq!(status().as_deref(), Some("acked"));
+    store.conn.execute_batch(
+        "INSERT INTO idempotency_records (issuer_scope,operation_kind,idempotency_key,canonical_bytes,state,issued_at,expires_at)
+         SELECT '012_scope_bbbbbbbbbbbb',operation_kind,idempotency_key,canonical_bytes,state,issued_at,expires_at FROM idempotency_records;
+         INSERT INTO send_deliveries (delivery_id,issuer_scope,operation_kind,idempotency_key,recipient_instance_id,delivery_generation,phase,expires_at,message_bytes,recipient_agent)
+         SELECT 'autre','012_scope_bbbbbbbbbbbb',operation_kind,idempotency_key,recipient_instance_id,delivery_generation,'dispatching',expires_at,message_bytes,recipient_agent FROM send_deliveries;"
+    ).unwrap();
+    assert_eq!(status(), None);
+    store
+        .conn
+        .execute("UPDATE send_deliveries SET message_bytes=X'FF'", [])
+        .unwrap();
+    assert_eq!(status(), None);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
 
 fn seed_ledger_with_deliveries(path: &Path, n: usize) {
     use crate::idempotency::IdempotencyStore;
@@ -1117,13 +1198,16 @@ fn seed_ledger_with_deliveries(path: &Path, n: usize) {
         } else {
             "indeterminate"
         };
+        let mut message = bridget_core::BridgetMessage::new("a", "b", "corps");
+        message.id = id.clone();
+        let envelope = serde_json::to_vec(&message).unwrap();
         tx.execute(
             "INSERT INTO send_deliveries (
                     delivery_id, issuer_scope, operation_kind, idempotency_key,
                     recipient_instance_id, delivery_generation, phase, expires_at, message_bytes,
                     recipient_agent
-                 ) VALUES (?1, ?2, 'send', ?3, 'instance-1', 1, ?4, 9_999_999_999, X'7B7D', 'b')",
-            rusqlite::params![format!("del-{i:05}"), scope, id, phase],
+                 ) VALUES (?1, ?2, 'send', ?3, 'instance-1', 1, ?4, 9_999_999_999, ?5, 'b')",
+            rusqlite::params![format!("del-{i:05}"), scope, id, phase, envelope],
         )
         .unwrap();
         tx.execute(
@@ -1137,13 +1221,14 @@ fn seed_ledger_with_deliveries(path: &Path, n: usize) {
 }
 
 fn explain_recent_messages_plan(conn: &Connection) -> Vec<String> {
-    let mut stmt = conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {RECENT_MESSAGES_PLAN_SQL}"))
-        .unwrap();
-    stmt.query_map(rusqlite::params![50_i64], |row| row.get::<_, String>(3))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
+    let sql = super::ledger_requests::RECENT_MESSAGES_SQL;
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    stmt.query_map(rusqlite::params![50_i64, Option::<String>::None], |row| {
+        row.get::<_, String>(3)
+    })
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap()
 }
 
 fn plan_searches_kind_key(plan: &[String]) -> bool {

@@ -790,3 +790,688 @@ fn spec222_temporary_profile_is_frozen_before_native_admission_and_not_reused() 
     );
     assert!(st.managed_by_instance.is_empty());
 }
+
+#[test]
+fn desktop362_role_reassigned_does_not_restore_pending_authority() {
+    let (st, _) = super::super::presence_tests::state_with_registered_agent("362-attribution");
+    let profile = Uuid::new_v4().to_string();
+    let grant = prepare(&st, &profile, true).grant.unwrap();
+    let canonical = br#"{"role_id":"recherche","project_id":"project"}"#;
+    let key = "avant-retrait";
+    let mut message = bridget_core::BridgetMessage::new("human", AGENT, "Lecture fictive");
+    message.id =
+        crate::execution_store::specialists::specialist_submission_id("human", key, canonical);
+    let select = || {
+        profiles(&st)
+            .unwrap()
+            .versioned_candidates("recherche", Some("project"))
+            .unwrap()[0]
+            .2
+    };
+    let revision = select();
+    let snapshot = json!({"role_official":false,"role_revision":revision});
+    st.execution_store
+        .reserve_specialist_request(
+            "human",
+            key,
+            canonical,
+            AGENT,
+            1,
+            Some(&grant.grant_id),
+            grant.revision,
+            &message,
+            &snapshot,
+            unix_timestamp(),
+        )
+        .unwrap();
+    let send = SpecialistSendAuthority {
+        issuer_scope: "human".into(),
+        request_id: key.into(),
+        project_id: "project".into(),
+    };
+    let launch = crate::lifecycle::SpecialistLaunchAuthority {
+        db_path: st.db_path.clone(),
+        agent_id: AGENT.into(),
+        grant_id: grant.grant_id,
+        grant_revision: grant.revision,
+        profile_revision: 1,
+        profile_id: profile,
+        project_id: "project".into(),
+        submission_id: message.id.clone(),
+        human_approval_ref: None,
+    };
+    authorize_prepared_send(&st, &send, &message).unwrap();
+    launch.lock().unwrap().finish().unwrap();
+    let db = st.store.connection();
+    // L'attribution redevient identique, y compris la référence de désignation.
+    db.execute(
+        "UPDATE specialist_roles SET official=1 WHERE agent_id=?1 AND role_id='recherche'",
+        [AGENT],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE specialist_roles SET official=0 WHERE agent_id=?1 AND role_id='recherche'",
+        [AGENT],
+    )
+    .unwrap();
+    assert_eq!(select(), revision + 2);
+    assert_eq!(
+        authorize_prepared_send(&st, &send, &message).unwrap_err(),
+        "role_changed"
+    );
+    assert!(launch.lock().is_err());
+    assert!(!role_revision_matches(db, AGENT, "recherche", &json!({})).unwrap());
+    assert!(!role_revision_matches(db, AGENT, "recherche", &json!({"role_revision":"0"})).unwrap());
+    let latest = json!({"role_revision":select()});
+    assert!(role_revision_matches(db, AGENT, "recherche", &latest).unwrap());
+    db.execute(
+        "UPDATE specialist_roles SET label='Nouvelle présentation' WHERE agent_id=?1",
+        [AGENT],
+    )
+    .unwrap();
+    assert!(role_revision_matches(db, AGENT, "recherche", &latest).unwrap());
+    db.execute_batch(
+        "CREATE TEMP TABLE saved_roles AS SELECT * FROM specialist_roles;
+        DELETE FROM specialist_roles WHERE role_id='recherche';
+        INSERT INTO specialist_roles SELECT * FROM saved_roles WHERE role_id='recherche'",
+    )
+    .unwrap();
+    assert!(!role_revision_matches(db, AGENT, "recherche", &latest).unwrap());
+    assert_eq!(select(), revision + 3);
+    assert!(st.managed_by_instance.is_empty());
+}
+
+const SECOND362: &str = "89000000-0000-4000-8000-000000000103";
+const THIRD362: &str = "89000000-0000-4000-8000-000000000104";
+
+fn declare362(st: &DaemonState, id: &str, official: bool) {
+    let actor = SpecialistPrincipal {
+        agent_id: Some(id.to_owned()),
+        human_approval_ref: None,
+        allowed_projects: vec!["project".into()],
+    };
+    let claim=serde_json::from_value(json!({"version":1,"action":"declare_roles","request_id":Uuid::new_v4().to_string(),"expected_revision":0,
+        "roles":[{"role_id":"recherche","label":"Recherche","scope":{"projects":["project"]}}]})).unwrap();
+    profiles(st)
+        .unwrap()
+        .specialist_apply(&claim, &actor, 10)
+        .unwrap();
+    if official {
+        assert_eq!(st.store.connection().execute("UPDATE specialist_roles SET official=1 WHERE agent_id=?1 AND role_id='recherche'",[id]).unwrap(),1)
+    }
+}
+fn query362(mode: &str) -> SpecialistRequest {
+    serde_json::from_value(json!({"version":1,"action":"request_role","distribution":mode,"request_id":"question","role_id":"recherche","project_id":"project","task":"Quel est votre avis ?"})).unwrap()
+}
+
+#[test]
+fn desktop362_role_function_rechecks_exclusivity_and_person_never_substitutes() {
+    let (mut st, _) = super::super::presence_tests::state_with_registered_agent("362-function");
+    declare362(&st, AGENT, true);
+    let list = || {
+        profiles(&st)
+            .unwrap()
+            .versioned_candidates("recherche", Some("project"))
+            .unwrap()
+    };
+    let req = query362("function");
+    let ((person, _, revision), proof) = crate::agent_profile::specialists::substitution::resolve(
+        st.store.connection(),
+        "recherche",
+        "project",
+        unix_timestamp(),
+    )
+    .unwrap();
+    assert_eq!(person.agent_id, AGENT);
+    let snapshot = json!({"role_revision":revision,"role_project":"project","distribution":"function","function_assignment":proof});
+    assert!(role_revision_matches(st.store.connection(), AGENT, "recherche", &snapshot).unwrap());
+    declare362(&st, SECOND362, true);
+    assert!(!role_revision_matches(st.store.connection(), AGENT, "recherche", &snapshot).unwrap());
+    let mut person = query362("person");
+    assert!(person.validate().is_err());
+    if let SpecialistRequest::RequestRole {
+        specialist_agent_id,
+        ..
+    } = &mut person
+    {
+        *specialist_agent_id = Some(SECOND362.into())
+    }
+    person.validate().unwrap();
+    let dormant = std::collections::HashSet::from([SECOND362.to_owned()]);
+    assert_eq!(
+        distribution::pick(&st, &person, "recherche", "project", list(), &dormant)
+            .err()
+            .as_deref(),
+        Some("role_dormant")
+    );
+    let mut controls = vec![];
+    assert_eq!(
+        apply(&mut st, "control", &req, &human(), &mut controls).unwrap_err(),
+        "role_ambiguous"
+    );
+    assert!(controls.is_empty());
+    assert!(
+        st.execution_store
+            .specialist_request("human", "question", None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn desktop362_role_group_freezes_recipients_and_keeps_each_receipt() {
+    let (mut st, _) = super::super::presence_tests::state_with_registered_agent("362-group");
+    let (writer, _reader) = super::super::presence_tests::control_socket("362-group");
+    st.connections.insert("conn-1".into(), writer);
+    declare362(&st, AGENT, true);
+    declare362(&st, SECOND362, true);
+    declare362(&st, THIRD362, false);
+    let mut controls = vec![];
+    let req = query362("group");
+    let first = apply(&mut st, "control", &req, &human(), &mut controls).unwrap();
+    let members = first["data"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["key"], AGENT);
+    assert_eq!(members[1]["key"], SECOND362);
+    assert_ne!(members[0]["request_id"], members[1]["request_id"]);
+    assert_eq!(
+        first["attempts"][0]["result"]["status"], "submitted",
+        "{first}"
+    );
+    assert_eq!(first["attempts"][1]["result"]["status"], "refused");
+    let original = members[0]["native"]["native_submission_id"]
+        .as_str()
+        .unwrap();
+    let mut answer = bridget_core::BridgetMessage::new(AGENT, "human", "Réponse personnelle.");
+    answer.in_reply_to = Some(original.into());
+    assert!(capture_human_reply(&st, "conn-1", &answer).unwrap());
+    let sent = controls.len();
+    st.store
+        .connection()
+        .execute(
+            "UPDATE specialist_roles SET official=1 WHERE agent_id=?1",
+            [THIRD362],
+        )
+        .unwrap();
+    st.store
+        .connection()
+        .execute(
+            "UPDATE specialist_roles SET official=0 WHERE agent_id=?1",
+            [SECOND362],
+        )
+        .unwrap();
+    let second = apply(&mut st, "control", &req, &human(), &mut controls).unwrap();
+    assert_eq!(second["data"]["members"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        second["data"]["members"][0]["native"]["native_submission_id"],
+        original
+    );
+    assert_eq!(second["data"]["members"][0]["response_state"], "answered");
+    assert_eq!(
+        second["data"]["members"][1]["response_state"],
+        "not_observed"
+    );
+    assert_eq!(second["attempts"][0]["result"]["status"], "known");
+    assert_eq!(second["attempts"][1]["result"]["code"], "role_changed");
+    assert_eq!(second["attempts"][1]["key"], SECOND362);
+    assert_eq!(sent, controls.len());
+    assert_eq!(
+        apply(
+            &mut st,
+            "control",
+            &query362("service"),
+            &human(),
+            &mut controls
+        )
+        .unwrap_err(),
+        "envelope_mismatch"
+    );
+    let mut changed = req;
+    if let SpecialistRequest::RequestRole { task, .. } = &mut changed {
+        task.push('!')
+    }
+    assert_eq!(
+        apply(&mut st, "control", &changed, &human(), &mut controls).unwrap_err(),
+        "envelope_mismatch"
+    );
+}
+
+#[test]
+fn desktop362_role_service_rotates_only_among_authorized_holders() {
+    let (st, _) = super::super::presence_tests::state_with_registered_agent("362-service");
+    let profile = Uuid::new_v4().to_string();
+    prepare(&st, &profile, true);
+    let activate=serde_json::from_value(json!({"version":1,"action":"activate","request_id":Uuid::new_v4().to_string(),"specialist_agent_id":SECOND362,"profile_id":profile,"profile_revision":1,
+        "expected_revision":0,"scope":{"projects":["project"]},"durable":true,"auto_start":true,
+        "launch_policy":{"agent_type":"claude","cwd":"/tmp","posture":"discovery"}})).unwrap();
+    profiles(&st)
+        .unwrap()
+        .specialist_apply(&activate, &human(), 12)
+        .unwrap();
+    st.store
+        .connection()
+        .execute(
+            "UPDATE specialist_roles SET official=1 WHERE role_id='recherche'",
+            [],
+        )
+        .unwrap();
+    let req = query362("service");
+    let pick = |dormant| {
+        distribution::pick(
+            &st,
+            &req,
+            "recherche",
+            "project",
+            profiles(&st)
+                .unwrap()
+                .versioned_candidates("recherche", Some("project"))
+                .unwrap(),
+            &dormant,
+        )
+        .map(|v| v.0.agent_id)
+    };
+    assert_eq!(pick(Default::default()).unwrap(), AGENT);
+    let canonical = serde_json::to_vec(&req).unwrap();
+    let mut message = bridget_core::BridgetMessage::new("human", AGENT, "Essai local");
+    message.id = crate::execution_store::specialists::specialist_submission_id(
+        "human", "question", &canonical,
+    );
+    st.execution_store
+        .reserve_specialist_request(
+            "human",
+            "question",
+            &canonical,
+            AGENT,
+            1,
+            None,
+            0,
+            &message,
+            &json!({}),
+            unix_timestamp(),
+        )
+        .unwrap();
+    assert_eq!(pick(Default::default()).unwrap(), SECOND362);
+    assert_eq!(
+        pick(std::collections::HashSet::from([SECOND362.into()])).unwrap(),
+        AGENT
+    );
+    assert!(st.managed_by_instance.is_empty());
+}
+
+#[test]
+fn desktop362_role_substitution_ends_exclusively_and_never_grants_rights() {
+    use crate::agent_profile::specialists::substitution::resolve;
+    let (st, _) = super::super::presence_tests::state_with_registered_agent("362-deputy");
+    declare362(&st, AGENT, true);
+    declare362(&st, SECOND362, false);
+    let mut store = profiles(&st).unwrap();
+    let now = unix_timestamp();
+    let db = st.store.connection();
+    let current = |time| resolve(db, "recherche", "project", time);
+    let snapshot = |revision, proof: Value| json!({"role_revision":revision,"role_project":"project","distribution":"function","function_assignment":proof});
+    let ((_, _, revision), before) = current(now).unwrap();
+    let pending = snapshot(revision, before);
+    let change = |id: &str, expected: u64, expires: i64| {
+        serde_json::from_value::<SpecialistRequest>(json!({"version":1,"action":"set_role_substitute","request_id":id,"role_id":"recherche","specialist_agent_id":AGENT,"substitute_agent_id":SECOND362,"project_id":"project","expected_revision":expected,"expires_at":expires})).unwrap()
+    };
+    let command = change("relay", 0, now + 600);
+    let actor = SpecialistPrincipal {
+        agent_id: Some(AGENT.into()),
+        human_approval_ref: None,
+        allowed_projects: vec!["project".into()],
+    };
+    assert_eq!(
+        store.specialist_apply(&command, &actor, now).unwrap_err().0,
+        "human_principal_required"
+    );
+    let other = SpecialistPrincipal {
+        allowed_projects: vec!["other".into()],
+        ..human()
+    };
+    assert_eq!(
+        store.specialist_apply(&command, &other, now).unwrap_err().0,
+        "role_scope_denied"
+    );
+    assert_eq!(
+        store
+            .specialist_apply(&change("expired", 0, now), &human(), now)
+            .unwrap_err()
+            .0,
+        "invalid_request"
+    );
+    let first = store.specialist_apply(&command, &human(), now).unwrap();
+    assert_eq!(first["data"]["revision"], 1);
+    assert!(!role_revision_matches(db, AGENT, "recherche", &pending).unwrap());
+    assert_eq!(
+        store.specialist_apply(&command, &human(), now + 5).unwrap(),
+        first
+    );
+    assert_eq!(
+        store
+            .specialist_apply(&change("conflict", 0, now + 500), &human(), now + 5)
+            .unwrap_err()
+            .0,
+        "profile_version_conflict"
+    );
+    let ((deputy, official, revision), proof) = current(now + 599).unwrap();
+    assert_eq!(deputy.agent_id, SECOND362);
+    assert!(!official);
+    assert!(deputy.grant.is_none());
+    assert!(!deputy.durable);
+    assert!(validate_authority(&deputy, "project", false).is_err());
+    let assigned = snapshot(revision, proof);
+    assert!(role_revision_matches(db, SECOND362, "recherche", &assigned).unwrap());
+    assert!(resolve(db, "recherche", "other", now).is_err());
+    assert_eq!(current(now + 600).unwrap().0.0.agent_id, AGENT);
+    let revoke = SpecialistRequest::ClearRoleSubstitute {
+        version: 1,
+        request_id: "revoke".into(),
+        project_id: "project".into(),
+        role_id: "recherche".into(),
+        expected_revision: 1,
+    };
+    assert_eq!(
+        store.specialist_apply(&revoke, &human(), now).unwrap()["data"]["revision"],
+        2
+    );
+    drop(store);
+    assert!(!role_revision_matches(db, SECOND362, "recherche", &assigned).unwrap());
+    assert!(!role_revision_matches(db, AGENT, "recherche", &pending).unwrap());
+    let mut store = profiles(&st).unwrap();
+    assert_eq!(
+        store.specialist_apply(&command, &human(), now + 1).unwrap(),
+        first
+    );
+    assert_eq!(current(now + 1).unwrap().0.0.agent_id, AGENT);
+    store
+        .specialist_apply(&change("new", 2, now + 900), &human(), now + 1)
+        .unwrap();
+    db.execute(
+        "UPDATE specialist_roles SET designation_ref='replaced' WHERE agent_id=?1",
+        [AGENT],
+    )
+    .unwrap();
+    assert_eq!(current(now + 2).unwrap_err().0, "role_changed");
+    assert!(st.managed_by_instance.is_empty());
+}
+
+#[test]
+fn desktop362_role_substitute_receives_only_new_function_requests() {
+    let (mut st, _) =
+        super::super::presence_tests::state_with_registered_agent("362-function-relay");
+    let (writer, _reader) = super::super::presence_tests::control_socket("362-function-relay");
+    st.connections.insert("conn-1".into(), writer);
+    let _holder =
+        super::super::presence_tests::register_artifact_fixture(&mut st, "conn-return", SECOND362);
+    declare362(&st, SECOND362, true);
+    declare362(&st, AGENT, false);
+    let mut controls = vec![];
+    let now = unix_timestamp();
+    let assign = SpecialistRequest::SetRoleSubstitute {
+        version: 1,
+        request_id: "shift".into(),
+        role_id: "recherche".into(),
+        project_id: "project".into(),
+        specialist_agent_id: SECOND362.into(),
+        substitute_agent_id: AGENT.into(),
+        desktop_profile: None,
+        expires_at: now + 600,
+        expected_revision: 0,
+    };
+    apply(&mut st, "control", &assign, &human(), &mut controls).unwrap();
+    let q = query362("function");
+    let first = apply(&mut st, "control", &q, &human(), &mut controls).unwrap();
+    assert_eq!(first["specialist_agent_id"], AGENT);
+    assert_eq!(
+        first["function_assignment"]["holder"]["agent_id"],
+        SECOND362
+    );
+    assert_eq!(first["function_assignment"]["deputy"]["agent_id"], AGENT);
+    assert_eq!(first["status"], "submitted");
+    let cancel = SpecialistRequest::ClearRoleSubstitute {
+        version: 1,
+        request_id: "cancel".into(),
+        project_id: "project".into(),
+        role_id: "recherche".into(),
+        expected_revision: 1,
+    };
+    apply(&mut st, "control", &cancel, &human(), &mut controls).unwrap();
+    let n = controls.len();
+    let known = apply(&mut st, "control", &q, &human(), &mut controls).unwrap();
+    assert_eq!(known["status"], "known");
+    assert_eq!(
+        known["data"]["native_submission_id"],
+        first["native_submission_id"]
+    );
+    assert_eq!(controls.len(), n);
+    let new_question = |id: &str| {
+        let mut next = query362("function");
+        if let SpecialistRequest::RequestRole {
+            request_id, task, ..
+        } = &mut next
+        {
+            *request_id = id.to_owned();
+            // Chaque nouvelle demande a un contenu distinct, même pour le même titulaire.
+            *task = format!("Quel est votre avis sur {id} ?");
+        }
+        next
+    };
+    let returned = apply(
+        &mut st,
+        "control",
+        &new_question("after-withdrawal"),
+        &human(),
+        &mut controls,
+    )
+    .unwrap();
+    assert_eq!(returned["status"], "submitted", "{returned}");
+    assert_eq!(returned["specialist_agent_id"], SECOND362);
+    assert_ne!(
+        returned["native_submission_id"],
+        first["native_submission_id"]
+    );
+    // Reconstituer une délégation déjà échue sans temporisation ni horloge globale.
+    let expired = SpecialistRequest::SetRoleSubstitute {
+        version: 1,
+        request_id: "past-shift".into(),
+        role_id: "recherche".into(),
+        project_id: "project".into(),
+        specialist_agent_id: SECOND362.into(),
+        substitute_agent_id: AGENT.into(),
+        desktop_profile: None,
+        expires_at: now - 1,
+        expected_revision: 2,
+    };
+    profiles(&st)
+        .unwrap()
+        .specialist_apply(&expired, &human(), now - 61)
+        .unwrap();
+    let after = apply(
+        &mut st,
+        "control",
+        &new_question("after-expiry"),
+        &human(),
+        &mut controls,
+    )
+    .unwrap();
+    assert_eq!(after["status"], "submitted", "{after}");
+    assert_eq!(after["specialist_agent_id"], SECOND362);
+    assert_ne!(
+        after["native_submission_id"],
+        returned["native_submission_id"]
+    );
+    let known = apply(&mut st, "control", &q, &human(), &mut controls).unwrap();
+    assert_eq!(
+        known["data"]["native_submission_id"],
+        first["native_submission_id"]
+    );
+    assert!(st.managed_by_instance.is_empty());
+}
+
+#[test]
+fn desktop362_role_unavailable_deputy_never_starts_or_falls_back_to_parent() {
+    let (mut st, _) = super::super::presence_tests::state_with_registered_agent("362-absent");
+    let (writer, _reader) = super::super::presence_tests::control_socket("362-absent");
+    st.connections.insert("conn-1".into(), writer);
+    declare362(&st, AGENT, true);
+    declare362(&st, SECOND362, false);
+    let mut controls = vec![];
+    let assignment = SpecialistRequest::SetRoleSubstitute {
+        version: 1,
+        request_id: "shift-absent".into(),
+        role_id: "recherche".into(),
+        project_id: "project".into(),
+        specialist_agent_id: AGENT.into(),
+        substitute_agent_id: SECOND362.into(),
+        desktop_profile: None,
+        expires_at: unix_timestamp() + 600,
+        expected_revision: 0,
+    };
+    let view = apply(&mut st, "control", &assignment, &human(), &mut controls).unwrap();
+    assert_eq!(view["availability"]["deputy"]["state"], "offline", "{view}");
+    let q = query362("function");
+    let denied = apply(&mut st, "control", &q, &human(), &mut controls).unwrap();
+    assert_eq!(denied["status"], "refused", "{denied}");
+    assert_eq!(denied["detail"]["admission_state"], "not_recorded");
+    st.store.connection().execute("INSERT INTO agent_tracking(agent_id,dormant,snapshot) VALUES(?1,1,'{}') ON CONFLICT(agent_id) DO UPDATE SET dormant=1",[SECOND362]).unwrap();
+    let mut next = query362("function");
+    if let SpecialistRequest::RequestRole { request_id, .. } = &mut next {
+        *request_id = "while-asleep".into();
+    }
+    assert_eq!(
+        apply(&mut st, "control", &next, &human(), &mut controls).unwrap_err(),
+        "role_dormant"
+    );
+    assert!(controls.is_empty());
+    assert!(st.managed_by_instance.is_empty());
+    assert!(
+        profiles(&st)
+            .unwrap()
+            .get_specialist(SECOND362)
+            .unwrap()
+            .unwrap()
+            .grant
+            .is_none()
+    );
+}
+
+#[test]
+fn desktop362_role_release_binds_recipient_and_project_to_the_original_choice() {
+    use crate::agent_profile::specialists::matches_assignment_scope;
+    let (st, _) = super::super::presence_tests::state_with_registered_agent("362-scoped");
+    declare362(&st, AGENT, true);
+    let mut selected = profiles(&st)
+        .unwrap()
+        .get_specialist(AGENT)
+        .unwrap()
+        .unwrap();
+    let mut request =
+        json!({"distribution":"person","specialist_agent_id":AGENT,"project_id":"project"});
+    let snapshot = json!({"distribution":"person","role_project":"project","role_revision":1,"recipient_revision":selected.revision});
+    assert!(matches_assignment_scope(
+        &request, &snapshot, "project", &selected
+    ));
+    assert!(!matches_assignment_scope(
+        &request, &snapshot, "other", &selected
+    ));
+    request["specialist_agent_id"] = json!(SECOND362);
+    assert!(!matches_assignment_scope(
+        &request, &snapshot, "project", &selected
+    ));
+    request["specialist_agent_id"] = json!(AGENT);
+    request["project_id"] = json!("other");
+    assert!(!matches_assignment_scope(
+        &request, &snapshot, "project", &selected
+    ));
+    request["project_id"] = json!("project");
+    selected.revision += 1;
+    assert!(!matches_assignment_scope(
+        &request, &snapshot, "project", &selected
+    ));
+}
+
+#[test]
+fn desktop362_role_disagreement_preserves_both_answers_and_prevents_cross_receipts() {
+    let (mut st, _) = super::super::presence_tests::state_with_registered_agent("362-panel");
+    let (writer1, _reader1) = super::super::presence_tests::control_socket("362-panel-a");
+    st.connections.insert("conn-1".into(), writer1);
+    assert!(matches!(
+        handle_register_with_channel(
+            "conn-2",
+            2,
+            "claude".into(),
+            SECOND362.into(),
+            Some("macbook".into()),
+            Some("acp".into()),
+            ChannelReport::Known("unix".into()),
+            Some(PresenceMode::Acp),
+            None,
+            Some("macOS".into()),
+            Some("instance-2".into()),
+            None,
+            false,
+            Some(true),
+            &mut st,
+            false
+        ),
+        DaemonToWrapper::Registered {
+            credential: Some(_),
+            ..
+        }
+    ));
+    let mut second = st.presences["instance-1"].clone();
+    second.name = SECOND362.into();
+    st.conn_instances
+        .insert("conn-2".into(), "instance-2".into());
+    st.presences.insert("instance-2".into(), second);
+    let (writer2, _reader2) = super::super::presence_tests::control_socket("362-panel-b");
+    st.connections.insert("conn-2".into(), writer2);
+    declare362(&st, AGENT, true);
+    declare362(&st, SECOND362, true);
+    let mut controls = vec![];
+    let q = query362("group");
+    let view = apply(&mut st, "control", &q, &human(), &mut controls).unwrap();
+    let members = &view["data"]["members"];
+    let left = members[0]["native"]["native_submission_id"]
+        .as_str()
+        .unwrap();
+    let right = members[1]["native"]["native_submission_id"]
+        .as_str()
+        .unwrap();
+    assert_ne!(left, right);
+    let mut yes = bridget_core::BridgetMessage::new(AGENT, "human", "Accord");
+    let mut no = bridget_core::BridgetMessage::new(SECOND362, "human", "Désaccord");
+    no.in_reply_to = Some(left.into());
+    assert_eq!(
+        capture_human_reply(&st, "conn-2", &no).unwrap_err(),
+        "identity_unavailable"
+    );
+    no.in_reply_to = Some(right.into());
+    assert!(capture_human_reply(&st, "conn-2", &no).unwrap());
+    yes.in_reply_to = Some(left.into());
+    assert!(capture_human_reply(&st, "conn-1", &yes).unwrap());
+    let status = SpecialistRequest::RequestStatus {
+        version: 1,
+        request_id: "question".into(),
+    };
+    let seen = apply(&mut st, "control", &status, &human(), &mut controls).unwrap();
+    for (i, key) in [left, right].iter().enumerate() {
+        let member = &seen["data"]["members"][i];
+        assert_eq!(member["response_state"], "answered");
+        assert_eq!(member["receipt"]["native_submission_id"], *key);
+        assert_eq!(member["reply"]["summary"], ["Accord", "Désaccord"][i]);
+        assert_eq!(member["reply"]["from"], [AGENT, SECOND362][i]);
+        assert!(member["native"].get("message").is_none());
+    }
+    let foreign = SpecialistPrincipal {
+        allowed_projects: vec!["other".into()],
+        ..human()
+    };
+    assert_eq!(
+        apply(&mut st, "control", &status, &foreign, &mut controls).unwrap_err(),
+        "role_scope_denied"
+    );
+}
+
+#[path = "specialists362_profile_tests.rs"]
+mod profile_binding;

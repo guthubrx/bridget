@@ -93,7 +93,7 @@ function agentTools(a,label){
   const pin=button('pinAgent','Pin','',a.favorite?'Retirer l’épingle':'Épingler dans ce dossier','pinToggle',a.id,'aria-pressed="'+!!a.favorite+'"')
   const snooze=isSnoozed(a)?button('wakeSnooze','BellRing','','Sortir ce fil de veille','',a.latest):
     button('snoozeMenu','Clock3','','Mettre le dernier fil en veille','',a.latest)
-  const archive=button('archiveAndFreeze','Archive','','Archiver le dernier fil. Une fois tous les fils archivés, l’agent sera gelé à la fin de ses travaux.','',a.latest)
+  const archive=button('archiveAndFreeze','Archive','','Archiver le dernier fil. Après ses travaux, l’agent sera mis en sommeil sauf s’il est titulaire ou suppléant.','',a.latest)
   return '<span class="agentTools">'+(!s.offline&&!moving(a)?pin+(a.latest?snooze+archive:''):'')+contextButton('agent',a.id,a.name,label||'')+'</span>'
 }
 function describeState(tree,a){
@@ -433,7 +433,8 @@ export function navigation(){
     const undoLabel=undoArchiveState?(
       undoArchiveState.serverFreeze?.synced&&undoArchiveState.serverFreeze?.dormant&&!undoArchiveState.serverFreeze?.externalFreeze?'Archivé et gelé':
       undoArchiveState.serverFreeze?.externalFreeze?'Archivé (déjà gelé)':
-      undoArchiveState.serverFreeze?.reason==='job_in_flight'?'Archivé (gel fin de mission)':
+      undoArchiveState.serverFreeze?.reason==='job_in_flight'?'Archivé (vérification en fin de mission)':
+      undoArchiveState.serverFreeze?.reason==='role_protected'?'Archivé sans mise en sommeil':
       undoArchiveState.serverFreeze?.reason==='shared_active_thread'?'Archivé (agent partagé actif)':
       'Archivé'
     ):''
@@ -713,7 +714,7 @@ async function context(value,el,event){
     item('new','MessageSquarePlus','Nouveau fil','Conversation vide avec cet agent. Aucun agent supplémentaire ne sera lancé.',id)+
     (a.latest&&!s.offline?'<hr>'+(isSnoozed(a)?item('wakeSnooze','BellRing','Sortir de veille','Remettre ce fil dans ses dossiers actifs.',a.latest):
       item('snoozeMenu','Clock3','Mettre en veille…','Couper les notifications intermédiaires et la voix auto sauf blocage ou échec.',a.latest))+
-      item('archiveAndFreeze','Archive','Archiver et geler','Geler l’agent après la fin de ses travaux si tous ses fils sont archivés.',a.latest):'')+
+      item('archiveAndFreeze','Archive','Archiver','Mettre l’agent en sommeil après ses travaux si tous ses fils sont archivés, sauf s’il est titulaire ou suppléant.',a.latest):'')+
     '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans son dossier','Garder cet agent en tête de son dossier.',id)+
     item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
     (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))+advisorItems(a)
@@ -742,7 +743,7 @@ async function context(value,el,event){
       (!f.archived&&!s.offline?(Number(f.snoozedUntil)>Date.now()?item('wakeSnooze','BellRing','Sortir de veille','Remettre ce fil dans ses dossiers actifs.',id):
         item('snoozeMenu','Clock3','Mettre en veille…','Couper les notifications non bloquantes jusqu’à l’échéance choisie.',id)):'')+
       item('passOn','ArrowRightLeft','Transmettre à un autre agent…','Un autre agent répondra à la suite de cette conversation.',id)+
-      item('archive',f.archived?'ArchiveRestore':'Archive',f.archived?'Rouvrir et réactiver':'Archiver et geler',f.archived?'Réactiver l’agent si le Bureau l’a gelé.':'Geler l’agent si aucun autre fil ni travail ne reste actif.',id)+
+      item('archive',f.archived?'ArchiveRestore':'Archive',f.archived?'Rouvrir et réactiver':'Archiver',f.archived?'Réactiver l’agent si le Bureau l’a gelé.':'L’agent reste actif s’il a une fonction, un autre fil ou un travail en cours.',id)+
       '<hr>'+item('history','History','Autres conversations','Afficher les conversations de cet agent, archives comprises.',f.agent)+
       item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
   }
@@ -1003,6 +1004,65 @@ async function addAgent(id){
   form.elements.name.focus()
   await change()
 }
+function profileSelection(id,el){
+  const a=agent(id),epoch=viewEpoch
+  if(!a||s.offline)throw Error('Reconnectez le Bureau pour vérifier cette adresse.')
+  const q={profile:id,name:a.name,project:a.project,generation:a.generation||0}
+  const current=()=>{
+    const row=agent(id)
+    if(!el.isConnected||epoch!==viewEpoch||row?.name!==q.name||row.project!==q.project||
+       (row.generation||0)!==q.generation)throw Error('La fiche a changé. Rouvrez ce profil.')
+  }
+  return {q,current}
+}
+
+async function copyProfileAddress(id,el){
+  const {q,current}=profileSelection(id,el)
+  const {address}=await api.profileMailbox(q)
+  current()
+  await api.copy({text:address})
+  toast('Adresse du profil copiée. Les avis arrivent même au repos, sans lancer de travail.')
+}
+
+async function profileReminder(id,el){
+  const {q,current}=profileSelection(id,el)
+  const {rows,...proof}=await api.profileWakeInfo(q)
+  current()
+  const labels={withdrawing:'Annulation à vérifier',cancelled:'Annulé',unknown:'À vérifier',scheduled:'Programmé',queued:'Mis en file',revoked:'Autorisation retirée',expired:'Expiré'}
+  const whenDue=due=>new Date(due*1000).toLocaleString('fr-FR',{dateStyle:'short',timeStyle:'short'})
+  const history=rows.map(({due,state,schedule,ambiguous},i)=>'<div class="detail"><span>'+esc(whenDue(due))+'</span><strong>'+
+    esc(labels[state]||labels.unknown)+'</strong>'+(schedule?'<button type="button" class="bt outlined" data-withdraw="'+i+'">'+
+      (state==='withdrawing'?'Vérifier l’annulation':'Annuler le rappel')+'</button>':ambiguous?'<span>Plusieurs rappels à cette heure</span>':'')+'</div>').join('')
+  const schedule=crypto.randomUUID()
+  const form=formDialog('Rappel de '+q.name,history+
+    note('Un seul déclenchement en lecture seule. La reprise reste possible pendant dix minutes si le poste est indisponible.')+
+    input('when','Date et heure de ce poste','','type="datetime-local" required')+
+    area('label','Consigne','','required maxlength="2048"'),
+    'Programmer',async({when,label})=>{
+      const due=new Date(when).getTime()/1000
+      if(!Number.isSafeInteger(due)||due*1000<=Date.now())throw Error('Choisissez une date à venir.')
+      current()
+      const result=await api.profileWake({...q,...proof,schedule,due,label:label.trim()})
+      if(!result)return false
+      if(result.schedule!==schedule||result.due!==due)throw Error('Vérifiez la programmation dans la fiche avant tout nouvel envoi.')
+      toast('Rappel programmé pour le '+whenDue(due)+'.')
+    })
+  for(const button of all('[data-withdraw]',form))button.onclick=async()=>{
+    const {schedule,due}=rows[Number(button.dataset.withdraw)]
+    button.disabled=true
+    try{
+      current()
+      const result=await api.profileWake({...q,...proof,action:'withdraw',schedule,due})
+      if(!result||!form.isConnected)return
+      if(result.cancelled!==true||result.schedule!==schedule||result.due!==due)throw Error('Vérifiez le rappel dans la fiche du profil.')
+      button.closest('.detail').querySelector('strong').textContent=labels.cancelled
+      button.remove()
+      toast('Rappel annulé. Les autres rappels sont conservés.')
+    }catch(error){fail(error)}
+    finally{button.disabled=false}
+  }
+}
+
 function profileContext(a){
   const p=project(a.project),bp=businessProject(a.business_project)
   if(!p)return bp?.name??''
@@ -1023,6 +1083,9 @@ export async function profile(host,id){
   let opts={...a.options}
   host.innerHTML='<form class="stack profile"><div class="line">'+avatar(a)+'<div class="grow"><h2>'+esc(a.name)+'</h2><small>'+context+'</small></div></div>'+
     basicFields(p,a)+(a.kind==='auto'?lifetime(a):note(describe(a.kind)))+
+    (a.kind==='auto'&&a.lifetime==='persistent'&&enabled('bridget',p)?
+      '<div class="line wrap">'+button('copyProfileAddress','Copy','Copier l’adresse','Recevoir des avis sur ce profil même au repos. Une demande de réponse nécessite une session active.','outlined',a.id)+
+      (remote()?'':button('profileReminder','Clock','Rappels','Consulter et programmer un rappel unique pour ce profil.','outlined',a.id))+'</div>':'')+
     (a.kind==='contact'?'':'<div id="agentDefaults" class="stack"></div>')+
     '<div class="line end formEnd">'+button('profileReset','','Annuler','Reprendre les valeurs enregistrées.','outlined',a.id)+submit('Enregistrer la fiche')+'</div></form>'+transfer
   const form=$('form',host)
@@ -1267,7 +1330,7 @@ export function startNavigation(){
         (browser?'<form action="./logout" method="post"><button type="submit" class="bt outlined">Déconnecter cet appareil</button></form>':''))
       $('[data-act="station"]',d)?.focus()
     },
-    loadAdvisors,context,project:pickProject,newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
+    copyProfileAddress,profileReminder,loadAdvisors,context,project:pickProject,newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
     directory:id=>editScope(id,'directory'),projectSettings:id=>editScope(id,'project'),
     async profile(id){
       const a=agent(id||s.f?.target)

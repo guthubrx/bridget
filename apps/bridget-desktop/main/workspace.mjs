@@ -10,6 +10,7 @@ import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
 import { PieceUploads,checkFilename } from './piece-uploads.mjs'
 import { storedLimit,downloadSize,fileCount } from '../renderer/piece-limits.mjs'
+import { digest } from './history.mjs'
 import { PieceDelivery } from './piece-delivery.mjs'
 export {storedLimit}
 
@@ -160,10 +161,11 @@ export class Workspace {
     const id=randomUUID(),size=bytes.length
     const mime=imageTypes[extname(name).toLowerCase()]||(asText(bytes)===null?'application/octet-stream':'text/plain')
     await mkdir(this.dir,{recursive:true,mode:0o700})
-    await writeFile(join(this.dir,id),bytes,{flag:'wx',mode:0o600})
+    const fingerprint=digest(bytes)
+    await writeFile(join(this.dir,id),bytes,{flag:'wx',mode:0o600,flush:true})
     try{
       this.store.transaction(()=>{
-        this.store.run('INSERT INTO files(id,project,name,mime,size) VALUES(?,?,?,?,?)',id,p.id,name,mime,size)
+        this.store.run('INSERT INTO files(id,project,name,mime,size,digest) VALUES(?,?,?,?,?,?)',id,p.id,name,mime,size,fingerprint)
         if(source)this.store.run('INSERT INTO file_sources(project,source,file) VALUES(?,?,?)',p.id,source,id)
       })
       return {id,name,mime,size}
@@ -176,28 +178,38 @@ export class Workspace {
     requireThat(uuid(id),'Pièce non reconnue.')
     const f=this.store.must('files',id)
     requireThat(f.project===p.id,'Cette pièce appartient à un autre projet.')
-    return f
+    return {id:f.id,project:f.project,name:f.name,mime:f.mime,size:f.size}
+  }
+  async verifiedBytes(id,limit=storedLimit){
+    const file=this.store.must('files',id)
+    const bytes=await bounded(join(this.dir,id),limit)
+    requireThat(bytes.length===file.size,'Cette pièce est incomplète. Joignez de nouveau la pièce.')
+    // Une ancienne installation ne conservait que la taille.
+    requireThat(file.digest==null||digest(bytes)===file.digest,
+      'La pièce a été modifiée depuis son ajout. Vérifiez le fichier et joignez-le de nouveau.')
+    return bytes
   }
   async piece(p,id,infoOnly=false) {
     const file=this.file(p,id)
     if(infoOnly)return {name:file.name,size:file.size,mime:file.mime}
     if(file.size>fileLimit){
       if(file.mime!=='text/plain')return {name:file.name,size:file.size,mime:file.mime,large:true}
-      const bytes=await bounded(join(this.dir,id),storedLimit)
+      const bytes=await this.verifiedBytes(id)
       requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
       const text=asText(bytes)?.slice(0,128*1024)
       return {name:file.name,size:file.size,mime:file.mime,text,large:true}
     }
-    return describe(file.name,await bounded(join(this.dir,id)))
+    return describe(file.name,await this.verifiedBytes(id,fileLimit))
   }
   // Contenu d'origine, pour l'enregistrer depuis un navigateur.
   async pieceData(p,id,offset){
     const file=this.file(p,id)
     if(offset!==undefined){
       const bytes=await bounded(join(this.dir,id),storedLimit,{at:offset,total:file.size})
-      return {offset,size:file.size,name:file.name,mime:file.mime,data:bytes.toString('base64')}
+      const {digest}=this.store.must('files',id)
+      return {offset,size:file.size,name:file.name,mime:file.mime,digest,data:bytes.toString('base64')}
     }
-    const bytes=await bounded(join(this.dir,id),storedLimit)
+    const bytes=await this.verifiedBytes(id)
     requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
     return {name:file.name,mime:file.mime,data:bytes.toString('base64')}
   }
@@ -239,7 +251,7 @@ export class Workspace {
       }
       textSize+=f.size
       requireThat(textSize<=fileLimit,'Les pièces de texte dépassent 12 Mio pour le modèle local.')
-      const bytes=await bounded(join(this.dir,f.id))
+      const bytes=await this.verifiedBytes(f.id,fileLimit)
       const value=asText(bytes)
       requireThat(bytes.length===f.size&&value!==null,'La copie de « '+f.name+' » est incomplète. Joignez de nouveau la pièce.')
       out.push({name:f.name,text:value})
@@ -252,8 +264,7 @@ export class Workspace {
       if(!piece.source)continue
       const f=piece.source
       try{
-        const bytes=await bounded(join(this.dir,f.id),storedLimit)
-        requireThat(bytes.length===f.size,'Copie incomplète. Joignez de nouveau la pièce.')
+        const bytes=await this.verifiedBytes(f.id)
         const {path}=await this.delivery.deliver(host,f.name,bytes,permitted)
         piece.reference={nom:f.name,chemin:path,octets:f.size}
       }catch(error){
@@ -269,7 +280,7 @@ export class Workspace {
   async imageData(files) {
     return Promise.all(files.filter(f=>f.mime.startsWith('image/')).map(async f=>{
       requireThat(uuid(f.id),'Pièce invalide.')
-      return (await bounded(join(this.dir,f.id),storedLimit)).toString('base64')
+      return (await this.verifiedBytes(f.id)).toString('base64')
     }))
   }
   terminal(p,cols,rows,emit) {

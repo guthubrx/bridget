@@ -1,13 +1,15 @@
+import { installPersonalWakes } from './personal-wake.mjs'
+import { installProfileAddresses } from './profile-addresses.mjs'
 import {waitingStates} from '../renderer/turn-states.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { DatabaseSync } from 'node:sqlite'
-import { chmodSync, lstatSync, mkdirSync, existsSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { custody,installCustody,writable } from './custody.mjs'
 import { History,passageReader } from './history.mjs'
 import { conclusion } from './story.mjs'
-import { fork,startConversation,nameBranch,references } from './branches.mjs'
+import { fork,previewMigration,startConversation,nameBranch,references } from './branches.mjs'
 import { Waiting } from './waiting.mjs'
 import { VoiceFollow } from './voice-follow.mjs'
 
@@ -32,17 +34,27 @@ const decode = row => {
   }
   return result
 }
+const toInspect="kind!='local' AND phase NOT IN ('finished','cancelled','failed','refused','emitted')"
 const terminal = new Set(['finished','cancelled','refused','failed'])
 const inFlight = ['prepared','emitted','accepted','working','decision','delivered','unknown','paused']
 
 export class Store {
   constructor(file,{removalOnly=false}={}) {
-    if (file!==':memory:') {
+    let freshDb=true
+    if(file!==':memory:'){
       mkdirSync(dirname(file),{recursive:true,mode:0o700})
-      if(existsSync(file)) requireThat(lstatSync(file).isFile(),'Base locale invalide.')
-    }
-    const freshDb=file===':memory:'||!existsSync(file)||lstatSync(file).size===0
-    if(removalOnly)requireThat(!freshDb,'Base du Bureau indisponible.')
+      // SQLite ouvre aussi ces fichiers pendant la récupération. Vérifier tout
+      // le groupe avant de créer la base ou de resserrer un droit existant.
+      const files=[file,file+'-wal',file+'-shm',file+'-journal']
+      const stats=files.map(path=>lstatSync(path,{throwIfNoEntry:false}))
+      requireThat(stats.every((st,i)=>!st||st.isFile()&&st.uid===process.getuid()&&st.nlink===1&&(!i||!(st.mode&0o077))),
+        'Base locale invalide. Vérifiez le propriétaire et les liens des fichiers du Bureau.')
+      requireThat(stats[0]||!stats.some(Boolean),'Un journal subsiste sans sa base. Conservez le dossier pour vérifier la remise.')
+      freshDb=!stats[0]?.size
+      if(removalOnly)requireThat(!freshDb,'Base du Bureau indisponible.')
+      if(!stats[0])writeFileSync(file,'',{flag:'wx',mode:0o600})
+      if(stats[0]&&(stats[0].mode&0o077))chmodSync(file,0o600)
+    }else requireThat(!removalOnly,'Base du Bureau indisponible.')
     this.db=new DatabaseSync(file)
     this.statements=new Map()
     this.db.function('fold',{deterministic:true},s=>s.toLowerCase().normalize('NFC'))
@@ -51,7 +63,6 @@ export class Store {
       installCustody(this)
       return
     }
-    if (file!==':memory:') chmodSync(file,0o600)
     if (freshDb) this.db.exec('PRAGMA auto_vacuum=INCREMENTAL;')
     this.db.exec(`
       PRAGMA foreign_keys=ON;
@@ -78,6 +89,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads, role TEXT NOT NULL,
         body TEXT NOT NULL, time INTEGER NOT NULL, job TEXT, files TEXT DEFAULT '[]', summary TEXT, meta TEXT DEFAULT '{}');
       CREATE INDEX IF NOT EXISTS by_thread ON messages(thread,id DESC);
+      CREATE INDEX IF NOT EXISTS by_protected_turn ON messages(thread,job) WHERE json_extract(meta,'$.silenio.masked')=1;
       CREATE TABLE IF NOT EXISTS read_replies(message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
         ended INTEGER NOT NULL);
       CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(thread UNINDEXED,body,tokenize='trigram');
@@ -89,10 +101,16 @@ export class Store {
         kind TEXT NOT NULL, phase TEXT NOT NULL, payload TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, task TEXT, remoteId TEXT,
         child TEXT, result INTEGER REFERENCES messages, details TEXT DEFAULT '{}', events TEXT DEFAULT '[]');
       CREATE INDEX IF NOT EXISTS by_request ON jobs(project,remoteId);
+      CREATE INDEX IF NOT EXISTS by_pending_project ON jobs(project) WHERE ${toInspect};
       CREATE INDEX IF NOT EXISTS by_task ON jobs(project,task);
       CREATE INDEX IF NOT EXISTS by_job_thread ON jobs(thread,started DESC);
+      CREATE INDEX IF NOT EXISTS by_mission_profile ON jobs(json_extract(payload,'$.target'),project,started DESC)
+        WHERE kind='mission' AND child IS NOT NULL AND json_valid(payload);
+      CREATE INDEX IF NOT EXISTS by_mission_child ON jobs(child) WHERE kind='mission' AND child IS NOT NULL;
       CREATE TABLE IF NOT EXISTS incoming(project TEXT NOT NULL REFERENCES projects, id TEXT NOT NULL, payload TEXT NOT NULL,
         thread TEXT REFERENCES threads, time INTEGER NOT NULL, PRIMARY KEY(project,id));
+      CREATE INDEX IF NOT EXISTS by_pending_reply ON incoming(project,json_extract(payload,'$.replyTo')) WHERE thread IS NULL;
+      CREATE INDEX IF NOT EXISTS by_pending_task ON incoming(project,json_extract(payload,'$.task')) WHERE thread IS NULL;
       CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, name TEXT NOT NULL,
         mime TEXT NOT NULL, size INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, thread TEXT REFERENCES threads, body TEXT NOT NULL, time INTEGER NOT NULL, seen INTEGER DEFAULT 0);
@@ -127,6 +145,8 @@ export class Store {
     installCustody(this)
     this.voiceFollow=new VoiceFollow(this)
     this.migrateV3()
+    installProfileAddresses(this.db)
+    installPersonalWakes(this.db)
     this.db.exec('PRAGMA user_version=3')
   }
   migrateV3(){
@@ -154,10 +174,13 @@ export class Store {
       CREATE INDEX IF NOT EXISTS by_agent_label_order ON agent_labels(label,sort_order);
     `)
     const hasCol=(table,col)=>this.all('PRAGMA table_info('+table+')').some(c=>c.name===col)
+    if(!hasCol('files','digest'))this.db.exec('ALTER TABLE files ADD COLUMN digest TEXT')
     if(!hasCol('projects','business_project'))
       this.db.exec('ALTER TABLE projects ADD COLUMN business_project TEXT REFERENCES business_projects')
     if(!hasCol('waiting','business_project'))
       this.db.exec('ALTER TABLE waiting ADD COLUMN business_project TEXT')
+    if(!hasCol('waiting','recipient'))this.db.exec('ALTER TABLE waiting ADD COLUMN recipient TEXT')
+    if(!hasCol('waiting','deposit'))this.db.exec('ALTER TABLE waiting ADD COLUMN deposit TEXT')
     if(!hasCol('waiting','steer_id'))this.db.exec('ALTER TABLE waiting ADD COLUMN steer_id TEXT')
     if(!hasCol('waiting','next_choice'))this.db.exec('ALTER TABLE waiting ADD COLUMN next_choice TEXT')
     if(!hasCol('waiting','wait_turn'))
@@ -828,6 +851,17 @@ export class Store {
        FROM jobs WHERE kind='delegate' AND phase IN ('finished','cancelled','failed','refused') AND ended>?
        ORDER BY ended DESC LIMIT 60`,Date.now()-24*60*60*1000)
   }
+  // Le suivi parcourt toutes les demandes ouvertes, indépendamment de la
+  // sélection de la fenêtre. La borne reste fixe pendant un tour complet.
+  receiptProjects(){
+    return this.all(`SELECT project,max(rowid) AS lastRow,max(phase IN ('accepted','working','decision')) AS fast
+      FROM jobs WHERE ${toInspect} GROUP BY project`)
+  }
+  receiptPage(project,after,through,limit){
+    return this.all(`SELECT rowid AS position,key,project,kind,phase,task,started FROM jobs
+      WHERE project=? AND rowid>? AND rowid<=? AND ${toInspect} ORDER BY rowid LIMIT ?`,
+      project,after,through,limit)
+  }
   pendingJobs(){
     return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
        (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,
@@ -845,6 +879,7 @@ export class Store {
   }
   getThread(id){return this.must('threads',id)}
   fork(q){return fork(this,q)}
+  previewMigration(q){return previewMigration(this,q)}
   startConversation(q){return startConversation(this,q)}
   references(thread,refs){return references(this,thread,refs)}
   editThread(id,patch){
@@ -879,19 +914,40 @@ export class Store {
     this.run('UPDATE threads SET target=?,options=?,handoff=?,history=? WHERE id=?',target,json(options),json(context),json(history),id)
     return this.getThread(id)
   }
-  contextHistory(thread,target,limit){
-    // null = poursuivre. Même vide, un extrait choisi ouvre un nouveau contexte.
-    // La demande d'origine décide de l'ordre. Une réponse arrivée en retard ne
-    // franchit donc pas la limite posée lors de la passation.
+  // Même sélection lors de la copie et de la reprise. La date d'une réponse
+  // tardive ne la fait pas passer après une limite posée sur les demandes.
+  contextBoundary(thread,target){
+    return this.one(`SELECT rowid AS boundary FROM jobs WHERE thread=? AND kind IN ('local','mission','message')
+      AND json_extract(payload,'$.target')=? AND json_type(payload,'$.handoff')='text' ORDER BY rowid DESC LIMIT 1`,thread.id,target)?.boundary??0
+  }
+  contextScope(thread,target,copy=false){
+    const boundary=this.contextBoundary(thread,target)
+    const params={target,boundary,standalone:Number(copy&&thread.agent===target&&!boundary),enabled:Number(thread.handoff==null)}
+    const filter=`$enabled AND m.role IN ('user','assistant')
+      AND NOT coalesce(json_extract(m.meta,'$.personal'),0)
+      AND NOT coalesce(json_extract(m.meta,'$.silenio.masked'),0)
+      AND NOT coalesce(json_extract(m.meta,'$.silenioRestored'),0)
+      AND NOT coalesce(json_extract(m.meta,'$.protectedReply'),0) AND (
+      (m.job IS NULL AND $standalone AND (json_extract(m.meta,'$.copied') IS NULL OR json_extract(m.meta,'$.excludedFromContext')=0))
+      OR (j.thread=m.thread AND j.rowid>=$boundary AND json_extract(j.payload,'$.target')=$target
+        AND j.kind IN (${copy?"'local','mission','message'":"'local','mission'"})
+        AND j.phase NOT IN ('refused','prepared','unknown','emitted')
+        AND NOT coalesce(json_extract(j.payload,'$.protectedReply'),0)
+        AND NOT EXISTS (SELECT 1 FROM messages priv WHERE priv.thread=j.thread AND priv.job=j.key
+          AND json_extract(priv.meta,'$.silenio.masked')=1)
+        AND json_extract(j.details,'$.replacementKey') IS NULL
+        AND json_extract(j.details,'$.replaced') IS NULL
+        AND NOT coalesce(json_extract(j.details,'$.resumeBlocked'),0)))`
+    return {params,filter}
+  }
+  contextHistory(thread,target,limit,copy=false){
     if(thread.handoff!=null)return []
-    return this.all(`SELECT m.role,m.body,m.meta FROM messages m JOIN jobs j ON m.job=j.key
-      WHERE m.thread=?1 AND j.thread=?1 AND j.kind IN ('local','mission') AND j.phase<>'refused'
-        AND json_extract(j.payload,'$.target')=?2
-        AND j.rowid>=COALESCE((SELECT rowid FROM jobs
-          WHERE thread=?1 AND kind IN ('local','mission')
-            AND json_extract(payload,'$.target')=?2 AND json_type(payload,'$.handoff')='text'
-          ORDER BY rowid DESC LIMIT 1),0)
-      ORDER BY m.id DESC LIMIT ?3`,{1:thread.id,2:target,3:limit}).reverse()
+    const {params,filter}=this.contextScope(thread,target,copy)
+    return this.all(`SELECT m.role,m.body,m.job,
+        CASE WHEN j.rowid=$boundary AND m.role='user' AND json_extract(m.meta,'$.during') IS NULL
+          THEN json_extract(j.payload,'$.handoff') END AS selectedContext
+      FROM messages m LEFT JOIN jobs j ON m.job=j.key
+      WHERE m.thread=$thread AND ${filter} ORDER BY m.id DESC LIMIT $limit`,{...params,thread:thread.id,limit}).reverse()
   }
   goBack(id){
     const f=this.getThread(id),prev=f.history.pop()
@@ -1001,21 +1057,21 @@ export class Store {
       requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
       requireThat(!consume || (version===f.version && f.target===payload.target),'La saisie ou le destinataire a changé. Vérifiez le message.')
       requireThat(!(consume||held) || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
-      if(kind!=='delegate')nameBranch(this,thread,text)
+      if(kind!=='delegate'&&!payload.personalWake)nameBranch(this,thread,text)
       // Deux fenêtres peuvent écrire au même instant. Sans changement explicite
       // de contexte, un seul travail à la fois pour le même agent.
       if((consume&&f.handoff==null||held)&&['local','mission'].includes(kind))requireThat(!this.one(`SELECT 1 FROM jobs WHERE thread=? AND kind IN ('local','mission')
         AND phase IN ('prepared','emitted','accepted','working','decision','paused') LIMIT 1`,thread),'Un autre envoi vient de commencer dans cette conversation. Votre texte est conservé.')
       const t=Date.now()
       this.run('INSERT INTO jobs(key,thread,project,kind,phase,payload,started) VALUES(?,?,?,?,?,?,?)',key,thread,f.project,kind,'prepared',json(payload),t)
-      this.message(thread,'user',text,{job:key,files,time:t,meta:{target:payload.target,...(refs.length?{refs}:{}),...meta}})
+      this.message(thread,'user',payload.personalWake?'Rappel programmé\n'+text:text,{job:key,files,time:t,meta:{target:payload.target,...(refs.length?{refs}:{}),...meta}})
       if(held)requireThat(this.run("DELETE FROM waiting WHERE id=? AND state='sending'",held).changes===1,'Ce message n’est plus en attente.')
       if(consume) {
         this.draft(thread,version,empty())
         // Le modèle, l'effort et le compte choisis valent pour toute la conversation.
         this.run("UPDATE threads SET handoff='null' WHERE id=?",thread)
       }
-      if(!f.manual && f.title==='Nouvel échange') {
+      if(!payload.personalWake&&!f.manual && f.title==='Nouvel échange') {
         const title=text.replace(/\p{Cc}+/gu,' ').trim().slice(0,86) || files[0]?.name
         if(title) this.editThread(thread,{title,manual:false})
       }
@@ -1031,6 +1087,12 @@ export class Store {
       requireThat(old && (terminal.has(phase)||inFlight.includes(phase)) && phase!=='prepared' && phase!=='emitted','Transition de demande invalide.')
       if(terminal.has(old.phase)) return old
       requireThat(!old.task || !task || old.task===task,'La référence de mission a changé.')
+      // Un reçu négatif tardif ne peut annuler une confirmation déjà observée.
+      if(old.details.resumed===true&&details.resumed===false)details={...details,resumed:true}
+      if(old.details.replaced==='account'&&terminal.has(phase)&&phase!=='cancelled'){
+        this.waiting.withdrawReplacement(old)
+        details={...details,replaced:null,replacementKey:null}
+      }
       let result=old.result
       if(body && phase==='finished' && !result) {
         result=this.message(old.thread,'assistant',body,{job:key,meta:{target:old.payload.target,...meta}})
@@ -1045,7 +1107,14 @@ export class Store {
         this.notify(key+':'+phase,old.thread,phase==='decision'?'Décision attendue':phase==='finished'?'Réponse disponible':phase==='cancelled'?'Mission annulée':'Envoi à vérifier')
       }
       if(result!==old.result)this.conclude(key)
-      this.resolveWaiting(old.project)
+      // La limite d'affichage de la boîte ne doit jamais masquer une réponse
+      // reçue avant la confirmation du destinataire ou de la référence distante.
+      const refs=this.all(`SELECT rowid,payload FROM incoming WHERE project=? AND thread IS NULL
+          AND json_extract(payload,'$.replyTo') IN (?,?)
+        UNION SELECT rowid,payload FROM incoming WHERE project=? AND thread IS NULL
+          AND json_extract(payload,'$.task')=? ORDER BY rowid`,
+        old.project,key,remoteId??old.remoteId,old.project,task??old.task)
+      for(const entry of refs)this.route(old.project,entry.payload)
       return this.job(key)
     })
   }
@@ -1069,7 +1138,12 @@ export class Store {
   recordIntervention(key,note){
     const current=this.job(key)
     const events=[...current.events,{type:'note',time:Date.now(),text:note.text}].slice(-120)
-    this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json({...current.details,actionReceipt:note}),key)
+    const details={...current.details,actionReceipt:note,interventionVersion:(current.details.interventionVersion??0)+1}
+    if(!note.problem&&!note.uncertain&&['accept','decline'].includes(note.decision)){
+      const field=note.decision==='accept'?'acceptedDecisions':'declinedDecisions'
+      details[field]=(details[field]??0)+1
+    }
+    this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json(details),key)
     return this.job(key)
   }
   // Un journal complète la réponse, sans toucher à son reçu, à son état ni à sa date.
@@ -1139,10 +1213,7 @@ export class Store {
     return this.all('SELECT id,payload,time FROM incoming WHERE project=? AND thread IS NULL ORDER BY time DESC LIMIT 100',project)
   }
   resolveWaiting(project,after){
-    if(after===undefined){
-      for(const entry of this.inbox(project))this.route(project,entry.payload)
-      return
-    }
+    if(after===undefined)after=0
     // À l’annulation, traiter toute la période gelée, sans relire la boîte historique.
     let cursor=after
     for(;;){
@@ -1156,14 +1227,16 @@ export class Store {
   route(project,m){
     const ref=m.replyTo||null
     if(!ref && !m.task) return null
-    const matches=this.all(`SELECT key,thread,phase,kind,payload,task,child FROM jobs WHERE project=? AND
+    const matches=this.all(`SELECT key,thread,phase,kind,payload,task,child,remoteId FROM jobs WHERE project=? AND
       ((? IS NOT NULL AND (remoteId=? OR key=?)) OR (? IS NOT NULL AND task=?)) ORDER BY started DESC LIMIT 2`,
       project,ref,ref,ref,m.task||null,m.task||null)
     if(matches.length!==1) return null
     const job=matches[0]
     if(job.payload.transferred||custody(this,this.getThread(job.thread).agent).state!=='active')return null
-    if(m.task && job.task && job.task!==m.task) return null
-    if(m.from && (job.payload.address||job.child) && m.from!==(job.payload.address||job.child)) return null
+    if(m.task && job.task!==m.task) return null
+    if(ref&&ref!==job.key&&ref!==job.remoteId)return null
+    const author=job.payload.address||job.child
+    if((job.kind!=='local'||m.from!=null)&&(!uuid(author)||m.from!==author))return null
     if(!this.run('UPDATE incoming SET thread=? WHERE project=? AND id=? AND thread IS NULL',job.thread,project,m.id).changes)return null
     if(!terminal.has(job.phase) && !m.notice && (job.kind==='message'||(m.task&&m.task===job.task))){
       this.progress(job.key,'finished',{body:m.text,meta:{sender:m.from,receipt:m.id}})
@@ -1177,7 +1250,12 @@ export class Store {
       requireThat(m.id && typeof m.text==='string','Retour sans référence.')
       if(this.one('SELECT 1 FROM deleted_receipts WHERE project=? AND id=?',project,m.id))return null
       const result=this.run('INSERT OR IGNORE INTO incoming(project,id,payload,time) VALUES(?,?,?,?)',project,m.id,json(m),Date.now())
-      if(!result.changes) return this.one('SELECT thread FROM incoming WHERE project=? AND id=?',project,m.id).thread
+      if(!result.changes){
+        const prior=this.one('SELECT thread,payload FROM incoming WHERE project=? AND id=?',project,m.id)
+        requireThat(['from','replyTo','task','text'].every(k=>(prior.payload[k]??null)===(m[k]??null))&&
+          Boolean(prior.payload.notice)===Boolean(m.notice),'Un retour différent porte déjà cette référence. Vérifiez la remise.')
+        return prior.thread
+      }
       return this.route(project,m)
     })
   }

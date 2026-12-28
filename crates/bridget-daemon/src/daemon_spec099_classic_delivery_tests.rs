@@ -179,6 +179,7 @@ fn tracking230_sommeil_refuse_envoi_classique_et_principal_agent() {
         dormant: true,
         synchronize: None,
         expected_revision: None,
+        protect_roles: false,
     };
     let refused = agent_tracking::human("sender", &request, &state);
     assert!(

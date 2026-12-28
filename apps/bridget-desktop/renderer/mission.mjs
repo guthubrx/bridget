@@ -7,7 +7,7 @@ import { modelLabel,effortName,provider } from './picker.mjs'
 import { accountName } from './subscriptions.mjs'
 import { number,compact,money,plural,proof,reach,labelOfAgent,labelOfMachine,labelOfEngine,describeMission,stepLabel } from './metrics.mjs'
 
-const phases={queued:'En attente',admitted:'Admise',assigned:'Attribuée',starting:'Démarrage',running:'En cours',working:'En cours',
+const phases={queued:'En attente',admitted:'Admise',assigned:'Attribuée',starting:'Démarrage',mission_pending:'Remise en attente',running:'En cours',working:'En cours',
   waiting:'En attente',paused:'En pause',result_available:'Résultat disponible',finished:'Terminée',completed:'Terminée',expired:'Expirée',
   cancelled:'Annulée',failed:'Échec',refused:'Refusée',stopped:'Arrêtée'}
 export function missionStatus(m){

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync, realpathSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync, realpathSync, utimesSync, linkSync, symlinkSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
@@ -159,7 +159,11 @@ test('relais SSE inter-postes mTLS à la demande, keep-alive lectures longues et
   // Deux lectures successives vers beta réutilisent le pool keep-alive (reused === true sur la 2e)
   await stationA.invoke({name:'tree',params:{},station:'beta'},'tel')
   await wait(20)
-  await stationA.invoke({name:'diagnostics',params:{},station:'beta'},'tel')
+  const projectB=stationB.service.store.project(dirB)
+  const diagB=await stationA.invoke({name:'diagnostics',params:{versionProject:projectB.id},station:'beta'},'tel')
+  assert.equal(diagB.runningBuild,null)
+  assert.equal(diagB.desktop.id,'beta')
+  assert.match(diagB.desktop.version,/^[0-9]+[.][0-9]+[.][0-9]+$/)
   const diagA=await stationA.invoke({name:'diagnostics',params:{}})
   const peerSpans=diagA.recent.filter(s=>s.kind==='peer'&&s.to==='beta')
   assert.ok(peerSpans.length>=2)
@@ -408,4 +412,161 @@ test('les délais de préparation et de file ont la même clé, sans texte ni ch
   assert.deepEqual(tracer.spans.map(r=>[r.jobKey,r.state,r.editorMs,r.preparationMs,r.queuedMs]),
     [[key,'queued',40,10,undefined],[key,'submitted',undefined,80,700]])
   assert.doesNotMatch(JSON.stringify(tracer.spans),/privé|conserver|invalide/)
+})
+
+test('les centiles distinguent les mesures des échecs et des valeurs absentes',()=>{
+  const tracer=new Tracer({dir:':memory:'})
+  for(let n=100;n>0;n--)tracer.recordStage('storage',n)
+  tracer.recordStage('storage',4000,false)
+  tracer.recordStage('storage',NaN)
+  tracer.recordStage('storage',-1)
+  tracer.recordStage('confidentiel',5)
+  tracer.recordSubmission(randomUUID(),'interrupted',{editorMs:18,preparationMs:250})
+  const snap=tracer.snapshot()
+  assert.deepEqual(snap.summary.stages.storage,{count:100,failed:1,p50Ms:50,p95Ms:95,p99Ms:99})
+  assert.deepEqual(snap.summary.stages.preparation,{count:0,failed:1,p50Ms:null,p95Ms:null,p99Ms:null})
+  assert.equal(snap.summary.stages.editor.p99Ms,18)
+  assert.equal(snap.summary.stages.queue,undefined)
+  assert.doesNotMatch(JSON.stringify(snap),/confidentiel/)
+})
+
+test('un reçu vu seulement après réouverture ne donne pas une fausse admission instantanée',()=>{
+  const tracer=new Tracer(),key=randomUUID()
+  tracer.markJobPhase(key,'working',1000)
+  tracer.markJobPhase(key,'finished',1600)
+  const snap=tracer.snapshot({key})
+  assert.equal(snap.job.admissionMs,null)
+  assert.equal(snap.job.totalMs,null)
+  assert.equal(snap.summary.stages.admission,undefined)
+})
+
+test('une rafale sans pause déclenche une lecture bornée et garde le dernier changement sans chevauchement',async t=>{
+  const {refreshBatch}=await import('../renderer/timings.mjs')
+  t.mock.timers.enable({apis:['setTimeout']})
+  const events=[],release=Promise.withResolvers()
+  let running=0,peak=0
+  const changed=refreshBatch(async batch=>{
+    peak=Math.max(peak,++running)
+    events.push(batch)
+    if(events.length===1)await release.promise
+    running--
+  })
+  for(let n=0;n<50;n++){
+    changed(n===1||n===49,n*20)
+    t.mock.timers.tick(20)
+  }
+  assert.deepEqual(events,[{thread:true,start:0}])
+  release.resolve()
+  await new Promise(resolve=>setImmediate(resolve))
+  t.mock.timers.tick(100)
+  assert.equal(peak,1)
+  assert.equal(events.length,2)
+  assert.equal(events[1].thread,true)
+  assert.ok(events[1].start<=100)
+  t.mock.timers.reset()
+})
+
+test('la copie locale, le reçu distant et le début du travail ont des mesures distinctes',()=>{
+  const tracer=new Tracer(),key=randomUUID()
+  tracer.markJobPhase(key,'emitted',1000)
+  tracer.markJobPhase(key,'delivered',1020,{route:'remote',receipt:'stored'})
+  assert.equal(tracer.snapshot().summary.stages.remoteReceipt,undefined)
+  tracer.markJobPhase(key,'delivered',1340,{route:'remote',receipt:'recu'})
+  tracer.markJobPhase(key,'delivered',1400,{route:'remote',receipt:'recu'})
+  tracer.markJobPhase(key,'working',1420)
+  tracer.markJobPhase(key,'working',1500)
+  const local=randomUUID()
+  tracer.markJobPhase(local,'emitted',1800)
+  tracer.markJobPhase(local,'delivered',1930,{route:'local',receipt:'recu'})
+  const detached=randomUUID()
+  tracer.markJobPhase(detached,'delivered',1940,{route:'local',receipt:'recu'})
+  const stages=tracer.snapshot().summary.stages
+  assert.deepEqual(stages.remoteReceipt,{count:1,failed:0,p50Ms:340,p95Ms:340,p99Ms:340})
+  assert.equal(stages.localReceipt.count,1)
+  assert.equal(stages.localReceipt.p99Ms,130)
+  assert.equal(stages.workStart.p95Ms,420)
+})
+
+test('cinquante changements en une seconde ne repoussent jamais la première lecture et limitent le nombre de lectures',async t=>{
+  const {refreshBatch}=await import('../renderer/timings.mjs')
+  t.mock.timers.enable({apis:['setTimeout']})
+  const starts=[]
+  let now=0
+  const notify=refreshBatch(async()=>starts.push(now))
+  for(let n=0;n<50;n++){
+    notify(true,now)
+    now+=20
+    t.mock.timers.tick(20)
+    await new Promise(resolve=>setImmediate(resolve))
+  }
+  assert.equal(starts[0],100)
+  assert.equal(starts.at(-1),1000)
+  assert.equal(starts.length,10)
+})
+
+test('après le repos, une rafale de messages vérifie les reçus ensemble sans attendre le prochain tour',async t=>{
+  const dir=tempDir(t,'recu-')
+  t.mock.timers.enable({apis:['setTimeout']})
+  const station=await startStation({dir,config:{id:'atelier',label:'Atelier',autoRetention:false}})
+  try{
+    const {store:s,bridge,actions}=station.service
+    const p=s.project(dir),address=randomUUID()
+    s.editProject(p.id,{settings:{bridget:true}})
+    const a=s.agent(p.id,{name:'Atelier',kind:'contact',address})
+    const sent=[],reads=[],owner=randomUUID()
+    s.setPref('owner:'+p.identity,owner)
+    bridge.session=async()=>({})
+    bridge.cursor=async()=>null
+    bridge.journal=undefined
+    const bodies=new Map()
+    bridge.directory=async()=>[{address}]
+    bridge.call=async(project,name,args)=>{
+      assert.equal(project.id,p.id)
+      if(name==='bridget_send'){
+        sent.push(args.id)
+        bodies.set(args.id,args.body)
+        return {id:args.id,status:'stored'}
+      }
+      assert.equal(name,'bridget_ledger')
+      reads.push(project.id)
+      return {messages:sent.map(id=>({id,from:owner,to:address,body:bodies.get(id),delivery_status:'recu'}))}
+    }
+    for(let i=0;i<12;i++){
+      const f=s.newThread(a.id,'Essai')
+      await actions.send({key:randomUUID(),thread:f.id,target:f.target,version:f.version,text:'Essai '+i})
+    }
+    assert.equal(sent.length,12)
+    assert.equal(reads.length,0)
+    t.mock.timers.tick(100)
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(reads.length,1)
+    assert.ok(sent.every(id=>s.job(id).details.receipt==='recu'))
+    t.mock.timers.tick(16000)
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(reads.length,1)
+    assert.equal(sent.length,12)
+  }finally{t.mock.timers.reset();await station.stop()}
+})
+
+for(const kind of ['lien physique','lien remplacé','rotation étrangère'])test('traces privées, '+kind+' préservé sans bloquer la mesure',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bureau-traces-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const log=join(dir,'traces.jsonl'),other=join(dir,'autre')
+  writeFileSync(other,'Conserver',{mode:0o640})
+  const mode=statSync(other).mode
+  if(kind==='lien physique')linkSync(other,log)
+  const tracer=new Tracer({dir})
+  if(kind==='lien remplacé'){
+    rmSync(log)
+    symlinkSync(other,log)
+  }
+  if(kind==='rotation étrangère'){
+    symlinkSync(other,log+'.1')
+    writeFileSync(log,Buffer.alloc(2*1024*1024))
+  }
+  tracer.recordRpc({name:'thread',durationMs:37})
+  assert.equal(tracer.snapshot().summary.rpcCount,1)
+  assert.equal(statSync(other).mode,mode)
+  assert.equal(readFileSync(other,'utf8'),'Conserver')
+  if(kind==='rotation étrangère')assert.equal(realpathSync(log+'.1'),realpathSync(other))
 })

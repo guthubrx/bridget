@@ -1,6 +1,7 @@
 import test from 'node:test'
+import {execFileSync} from 'node:child_process'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { linkSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -145,9 +146,10 @@ test('coupure après émission, reprise sans deuxième émission, réponse tardi
   assert.equal(next.claim(key),false)
   const other=next.newThread(agent.id)
   const task=randomUUID()
-  next.progress(key,'accepted',{task})
+  const child=randomUUID()
+  next.progress(key,'accepted',{task,child})
   assert.equal(next.job(key).task,task)
-  const reply={id:randomUUID(),task,text:'Réponse du premier échange'}
+  const reply={id:randomUUID(),task,from:child,text:'Réponse du premier échange'}
   assert.equal(next.receive(next.getThread(f.id).project,reply),f.id)
   next.receive(next.getThread(f.id).project,reply)
   assert.equal(next.thread(f.id).messages.length,2)
@@ -184,4 +186,68 @@ test('un brouillon présente ses contraintes de placement, jamais sa saisie ni s
   assert.equal(read().length,1)
   s.draft(f.id,1,{text:'',files:[]})
   assert.deepEqual(read(),[])
+})
+
+test('la base de remise et ses journaux restent privés et propres à ce profil',t=>{
+  const {file}=setup(t)
+  for(const suffix of ['','-wal','-shm']){
+    const stat=statSync(file+suffix)
+    assert.equal(stat.mode&0o077,0)
+    assert.equal(stat.nlink,1)
+  }
+  const other=file+'.partage'
+  writeFileSync(other,'',{mode:0o600})
+  const alias=file+'.copie'
+  linkSync(other,alias)
+  assert.throws(()=>new Store(alias).close(),/Base locale invalide/)
+  assert.equal(statSync(other).size,0)
+})
+
+test('un journal isolé ne provoque aucune création de base ni suppression de preuve',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-journal-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const file=join(dir,'desktop.db')
+  writeFileSync(file+'-journal','preuve',{mode:0o600})
+  assert.throws(()=>new Store(file).close(),/journal subsiste/)
+  assert.equal(statSync(file,{throwIfNoEntry:false}),undefined)
+  assert.equal(statSync(file+'-journal').size,6)
+})
+
+test('un profil bifurqué garde son identité après renommage, archivage et réouverture du Bureau',t=>{
+  const {s,p,f,file}=setup(t)
+  const cut=Number(s.message(f.id,'assistant','Réponse copiée'))
+  const fork=s.fork({thread:f.id,message:cut})
+  const first=s.waiting.recipient(fork.id,fork.target)
+  const name='Conseil indépendant'
+  s.agent(p.id,{id:fork.agent,name})
+  s.editThread(fork.id,{archived:true})
+  s.close()
+  const next=new Store(file)
+  try{
+    assert.equal(next.getThread(fork.id).agent,fork.agent)
+    assert.equal(next.waiting.recipient(fork.id,fork.target),first)
+    const homonym=next.agent(p.id,{name})
+    assert.notEqual(homonym.id,fork.agent)
+    assert.notEqual(next.waiting.recipient(next.newThread(homonym.id).id,homonym.id),first)
+    next.editThread(fork.id,{archived:false})
+    assert.equal(next.waiting.recipient(fork.id,fork.target),first)
+    assert.equal(next.must('agents',fork.agent).address,null,'aucune session distante présumée')
+  }finally{next.close()}
+})
+
+// Charger le graphe réel sans le cache des modules déjà importés par les autres tests.
+test('le chargement du stockage ne revient pas au stockage par ses dépendances',()=>{
+  const entry=new URL('../main/store.mjs',import.meta.url).href
+  execFileSync(process.execPath,['--input-type=module','--eval',`
+    import {registerHooks} from 'node:module'
+    const entry=process.argv[1]
+    registerHooks({resolve(name,context,next){
+      const result=next(name,context)
+      if(result.url===entry&&context.parentURL?.endsWith('.mjs')){
+        throw Error('Retour au stockage depuis '+context.parentURL)
+      }
+      return result
+    }})
+    await import(entry)
+  `,entry],{timeout:5000,stdio:'pipe'})
 })

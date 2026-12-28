@@ -1,5 +1,6 @@
 """Contrôles hors réseau des conseils et des conditions de filtrage."""
 
+from contextlib import closing
 import importlib.util
 import json
 from pathlib import Path
@@ -40,6 +41,16 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_send_receipt_362_consult_without_replaying(self):
+        for code, facts in (("-32602", ("schema_confirmed", "corrected")),
+                            ("envelope_mismatch", ("envelope_changed",))):
+            answer = evaluate(code, "bridget_send", facts=facts)
+            self.assertEqual(answer["verdict"], "expected")
+            for text in ("bridget_ledger", "action=read", "target", "préfixe", "issued_at"):
+                self.assertIn(text, answer["next_action"])
+            self.assertEqual(evaluate(code, "bridget_send", facts=facts[:-1])["verdict"], "send")
+            self.assertEqual(evaluate(code, "bridget_send", facts=facts, blocking=True)["verdict"], "send")
+
     def test_graph_source_route_requires_proof_for_each_refused_step(self):
         facts = ("source_route_unavailable", "refused_without_task", "proof_complete")
         action = "bridget_delegate_graph"
@@ -124,6 +135,34 @@ class RulesTests(unittest.TestCase):
             review = catalog.dismissal_review(catalog.load(), signature, changed)
             self.assertEqual(review["status"], "manual_review")
 
+    def test_wake_compatibility_refusals_do_not_request_replay(self):
+        for code in ("wake_once_unconfirmed", "wake_format_unsupported", "wake_immutable"):
+            with self.subTest(code=code):
+                result = evaluate(code, "bridget_wake", blocking=True)
+                self.assertEqual(result["verdict"], "send")
+                self.assertIn("action=list", result["guidance"])
+        advice = evaluate("wake_once_unconfirmed", "bridget_wake")["guidance"]
+        self.assertIn("non transmise", advice)
+        self.assertIn("Ne créez pas de rappel périodique", advice)
+
+    def test_pending_delivery_never_turns_a_reservation_into_proof(self):
+        for action in ("bridget_task_status", "bridget_graph_status"):
+            for options in ({}, {"blocking": True}, {"recovered": True}):
+                result = evaluate("permission_not_inherited", action, **options)
+                self.assertEqual(result["verdict"], "send")
+                self.assertIn("réservation", result.get("guidance") or "")
+                self.assertIn("même tâche", result["guidance"])
+                self.assertIn("sans relance", result["guidance"])
+        result = evaluate("permission_not_inherited", "bridget_task_continue")
+        self.assertIn("changement de fournisseur", result["guidance"])
+
+    def test_graph_receipt_unknown_is_never_an_invitation_to_retry(self):
+        for opts in ({}, {"recovered": True}, {"blocking": True}):
+            result = evaluate("graph_store_unavailable", "bridget_delegate_graph", **opts)
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("clé", result["guidance"])
+            self.assertIn("Ne relancez", result["guidance"])
+
     def test_wake_timeout_keeps_uncertain_delivery_reportable(self):
         for opts in ({}, {"recovered": True}, {"blocking": True}, {"unexpected": True}):
             result = evaluate("daemon_unreachable", "bridget_wake", **opts)
@@ -170,6 +209,13 @@ class RulesTests(unittest.TestCase):
                 self.assertEqual(result["verdict"], "send")
                 self.assertIn("autres tentatives", result["guidance"])
                 self.assertIn("Ne rejouez pas", result["guidance"])
+
+    def test_desktop_thread_is_not_an_address_or_a_reason_to_reroute(self):
+        for opts in ({}, {"blocking": True}, {"unexpected": True}):
+            result = evaluate("unknown_recipient", "bridget_send", **opts)
+            self.assertEqual(result["verdict"], "send")
+            for hint in ("fil du Bureau", "adresse Bridget", "bridget_who", "sans renvoi"):
+                self.assertIn(hint, result["guidance"])
 
     def test_stopped_recipient_does_not_get_a_timed_retry(self):
         for opts in ({}, {"blocking": True}, {"unexpected": True}):
@@ -300,7 +346,11 @@ class RulesTests(unittest.TestCase):
                 )
 
     def test_send_timed_out_in_queue_requires_exact_evidence(self):
-        code = "timed_out"
+        for code in ("timed_out", "expired_before_start"):
+            with self.subTest(code=code):
+                self.check_expiration(code)
+
+    def check_expiration(self, code):
         facts = ("deadline_confirmed", "refused_without_delivery", "proof_complete")
         result = evaluate(code, "bridget_send", facts=facts)
         self.assertEqual(result["verdict"], "expected")
@@ -536,6 +586,14 @@ class RulesTests(unittest.TestCase):
                 self.assertIn("bridget_status", result["guidance"])
                 self.assertIn("reçu", result["guidance"])
 
+    def test_inc8a35cf8f_refus_modele_ne_prouve_pas_un_quota(self):
+        for code in ("model_not_accepted", "remote_start_failed:model_not_accepted:exit=1"):
+            result = evaluate(code, "bridget_auto_delegate")
+            self.assertEqual(result["verdict"], "send")
+            self.assertIn("modèle", result["guidance"])
+            self.assertIn("quota", result["guidance"])
+            self.assertIn(code, result["dedup_key"])
+
     def test_remote_start_preserves_evidence_and_never_filters(self):
         prefix = "remote_start_failed:"
         for reason, category in [
@@ -741,7 +799,7 @@ class RulesTests(unittest.TestCase):
         self.assertIn("Pistes du catalogue", alert)
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "incidents.db"
-            with sqlite3.connect(path) as con:
+            with closing(sqlite3.connect(path)) as con, con:
                 con.execute(
                     "create table incidents(signature,title,summary,created_at)"
                 )

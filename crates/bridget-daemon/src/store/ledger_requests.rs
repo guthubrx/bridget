@@ -87,6 +87,40 @@ pub struct LedgerEntry {
     pub delivery_phase: Option<String>,
 }
 
+// Deux émetteurs peuvent utiliser la même clé. Une seule enveloppe exacte
+// peut justifier un état. En cas de collision, ne jamais privilégier un accusé.
+// Les anciennes bases sans enveloppe restent lisibles, sans statut inventé.
+macro_rules! delivery_phase_sql {
+    () => {
+        "(SELECT CASE WHEN count(*) = 1 THEN min(d.phase) END
+         FROM send_deliveries d
+         WHERE d.operation_kind = 'send' AND d.idempotency_key = l.id
+           AND CASE WHEN json_valid(CAST(d.message_bytes AS TEXT)) THEN
+             json_extract(CAST(d.message_bytes AS TEXT), '$.id') = l.id AND
+             json_extract(CAST(d.message_bytes AS TEXT), '$.from') = l.sender AND
+             json_extract(CAST(d.message_bytes AS TEXT), '$.to') = l.target AND
+             json_extract(CAST(d.message_bytes AS TEXT), '$.body') = l.body
+           ELSE 0 END)"
+    };
+}
+
+pub(super) const RECENT_MESSAGES_SQL: &str = concat!(
+    "SELECT l.id, l.ts, l.sender, l.target, l.body, ",
+    delivery_phase_sql!(),
+    " AS delivery_phase FROM ledger l
+     WHERE ?2 IS NULL OR l.sender = ?2 OR l.target = ?2
+     ORDER BY l.ts DESC LIMIT ?1"
+);
+
+fn has_envelopes(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('send_deliveries')
+         WHERE name = 'message_bytes')",
+        [],
+        |row| row.get(0),
+    )
+}
+
 impl Store {
     /// Résout le nom visible depuis la source d'autorité locale. L'absence est
     /// un fait possible tant qu'une migration n'a pas encore créé le profil.
@@ -731,40 +765,14 @@ impl Store {
         participant: Option<&str>,
         limit: usize,
     ) -> Result<Vec<LedgerEntry>, StoreError> {
-        let has_deliveries = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'table' AND name = 'send_deliveries'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(StoreError::Sqlite)?
-            > 0;
-
-        if has_deliveries {
+        if has_envelopes(&self.conn).map_err(StoreError::Sqlite)? {
             // L'index idx_send_deliveries_kind_key est posé par le batch DDL
             // d'IdempotencyStore (même db_path au démarrage daemon). Pas de
             // CREATE INDEX ici : une lecture ne doit pas exiger l'écriture
             // (mode=ro → « attempt to write a readonly database »).
             let mut stmt = self
                 .conn
-                .prepare(
-                    "SELECT l.id, l.ts, l.sender, l.target, l.body,
-                            (SELECT d.phase FROM send_deliveries d
-                             WHERE d.operation_kind = 'send' AND d.idempotency_key = l.id
-                             ORDER BY CASE d.phase
-                                 WHEN 'acked' THEN 0
-                                 WHEN 'orphaned' THEN 1
-                                 WHEN 'dispatching' THEN 2
-                                 ELSE 3
-                             END
-                             LIMIT 1) AS delivery_phase
-                     FROM ledger l
-                     WHERE ?2 IS NULL OR l.sender = ?2 OR l.target = ?2
-                     ORDER BY l.ts DESC
-                     LIMIT ?1",
-                )
+                .prepare(RECENT_MESSAGES_SQL)
                 .map_err(StoreError::Sqlite)?;
 
             let entries = stmt
@@ -1322,6 +1330,30 @@ pub(crate) mod search {
             },
         )
         .optional()
+    }
+
+    // Même instantané et même règle de participation que la lecture du corps.
+    pub(crate) fn message_phase(
+        conn: &Connection,
+        actor: &str,
+        id: &str,
+        target: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        if !super::has_envelopes(conn)? {
+            return Ok(None);
+        }
+        conn.query_row(
+            concat!(
+                "SELECT ",
+                delivery_phase_sql!(),
+                " FROM ledger l WHERE l.id = ?1 AND l.target = ?2
+                 AND (l.sender = ?3 OR l.target = ?3)"
+            ),
+            params![id, target, actor],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
     }
 
     pub(crate) fn message_body(

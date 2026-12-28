@@ -20,13 +20,17 @@ export async function drawMission({area,put,active,more},verdicts){
   const from=more?m.data?.next:undefined
   let data=await api.subagents({...m.query,from})
   if(!valid())return
-  const write=done(data)?'':button('openDirect','MessageSquareText','Écrire en direct','Ouvrir un échange séparé avec le sous-agent.','small outlined',m.key)
+  const pending=data.phase==='accepted'&&!m.query.job
+  const write=pending||done(data)?'':button('openDirect','MessageSquareText','Écrire en direct','Ouvrir un échange séparé avec le sous-agent.','small outlined',m.key)
   const intro='<div class="line wrap"><span class="ovQuiet">Mission confiée par '+esc(m.owner)+'</span><span class="gap"></span>'+write+'</div>'
   if(!Array.isArray(data?.events)){
     put('<div class="transcript">'+intro+note('Ce poste ne fournit pas encore le journal de mission. Vous pouvez ouvrir un échange direct.')+'</div>')
     return
   }
-  if(data.closed&&!data.archived&&m.data){
+  if(pending&&m.data){
+    // Pendant une reprise, conserver le journal déjà affiché de cette mission.
+    data={...m.data,phase:data.phase,more:false}
+  }else if(data.closed&&!data.archived&&m.data){
     // Garder uniquement les passages déjà lus dans cette vue de la même mission.
     data={...m.data,closed:true,phase:data.phase,more:false}
   }else if(from&&m.data){
@@ -70,7 +74,8 @@ export async function drawMission({area,put,active,more},verdicts){
     'Le journal en direct est fermé. Consultez le fil du pilote pour retrouver le compte rendu de cette mission.'):history
   put('<div class="transcript missionFeed">'+intro+question+'<div class="by"><strong>'+esc(m.name)+'</strong><span>'+
     esc(verdicts[data.phase]||'État à vérifier')+'</span></div>'+
-    (content||note(done(data)?'Aucune réponse publiée dans ce journal.':'Le sous-agent n’a pas encore publié de réponse.'))+
+    (pending?note('Bridget a enregistré la mission. La remise de la consigne reste à confirmer.'):'')+
+    (pending?content:content||note(done(data)?'Aucune réponse publiée dans ce journal.':'Le sous-agent n’a pas encore publié de réponse.'))+
     ((data.partial||data.recent?.partial||data.events.some(e=>e.partial))?note('Certaines étapes ou sorties d’outils ne sont pas disponibles.'):'')+'</div>')
   if(!done(data)){
     const update=()=>{

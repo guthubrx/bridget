@@ -1,3 +1,4 @@
+import {manualModel} from '../renderer/model-confirmation.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash,randomUUID} from 'node:crypto'
@@ -74,6 +75,7 @@ test('copie distante par morceaux et relecture depuis le portail, sans changer l
     const row=await download(offset)
     assert.equal(row.offset,offset)
     assert.equal(row.size,source.length)
+    assert.equal(row.digest,sha(source))
     parts.push(Buffer.from(row.data,'base64'))
   }
   assert.equal(sha(Buffer.concat(parts)),sha(source))
@@ -264,7 +266,8 @@ test('une nouvelle conversation avec image respecte le modèle et choisit le seu
   assert.equal(dest,'distant')
   assert.equal(calls.length,1)
   assert.equal(calls[0].args.pin.machine_id,'distant')
-  assert.equal(calls[0].args.pin.model,'dessin')
+  assert.equal(calls[0].args.model,'dessin')
+  assert.equal(calls[0].args.pin.model,undefined,'la pièce ne confirme pas le coût du modèle')
   assert.equal(store.job(q.key).payload.options.machine,undefined)
 })
 
@@ -351,4 +354,181 @@ test('même contrôle sans pièce, résumé explicite quand le modèle manque su
   assert.equal(calls[0].args.model,'dessin')
   assert.equal(calls[0].args.pin.machine_id,localHost)
   assert.match(calls[0].args.task,/Nous avons le plan[\s\S]*Question suivante/)
+})
+
+for(const name of ['vue.png','note.txt'])test('une pièce modifiée à taille constante ne quitte pas le poste, '+name,async t=>{
+  const {actions,workspace:w,store,p,f,calls,message,bridge,target}=sample(t)
+  bridge.directory=async()=>[target]
+  const file=await w.saveBytes(p,name,Buffer.from('12345'))
+  const q=message([file])
+  writeFileSync(join(w.dir,file.id),'67890')
+  await assert.rejects(actions.send(q),/modifiée|diffère/)
+  assert.equal(calls.length,0)
+  assert.equal(store.getThread(f.id).draft.files[0].id,file.id)
+  assert.equal(existsSync(w.delivery.dir),false)
+  if(name.endsWith('.png'))await assert.rejects(w.imageData([file]),/modifiée|diffère/)
+})
+
+test('une révocation pendant la dernière écriture invalide la remise locale et distante',async t=>{
+  const [a,b]=await stations(t)
+  await a.open();await b.open()
+  const origin=a.station.service.workspace.delivery,arrival=b.station.service.workspace.delivery
+  origin.host=a.id
+  arrival.host=b.id
+  for(const host of [a.id,b.id]){
+    let checks=0
+    await assert.rejects(origin.deliver(host,'Projet.txt',Buffer.from('test'),()=>++checks<=(host===a.id?1:2)),/changé/)
+  }
+})
+
+for(const refusal of ['quota','association']){
+  test('362 - pas de copie de pièce sur un poste imposé sans '+refusal,async t=>{
+    const {actions,workspace:w,store,p,f,calls,message,bridge}=sample(t,{kind:'auto',options:{workspace:'worktree',model:'dessin',machine:'distant',reason:'Poste explicitement choisi.'}})
+    const photo=await w.saveBytes(p,'Vue.png',Buffer.alloc(50000,9))
+    w.head=async()=>'1'.repeat(40)
+    bridge.catalogue=async()=>[{machine:'distant',model:'dessin',exhausted:refusal==='quota'},{machine:localHost,model:'dessin'}]
+    w.delivery.paired=id=>id==='distant'&&refusal!=='association'
+    let count=0
+    w.delivery.deliver=async()=>{count++;return {path:'/exemple/lecture.png'}}
+    const q=message([photo])
+    await assert.rejects(actions.send(q),/quota|disponible|pièces|associé/i)
+    assert.equal(count,0)
+    assert.equal(calls.length,0)
+    assert.ok(!store.job(q.key))
+    assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  })
+}
+
+for(const [model,tier] of [['dessin','S'],['gpt-6.3-astra'],['Claude-Opus'],['claude-fable']]){
+test('362 - coût, une image ne confirme pas le modèle hérité et ne quitte pas le poste, '+model,async t=>{
+  const {actions,workspace:w,store,p,f,calls,message,bridge}=sample(t,{kind:'auto',options:{workspace:'worktree',model}})
+  const photo=await w.saveBytes(p,'Vue.png',Buffer.alloc(50000,9))
+  w.head=async()=>'1'.repeat(40)
+  bridge.catalogue=async()=>[{machine:'distant',model,tier}]
+  w.delivery.paired=id=>id==='distant'
+  let copies=0
+  w.delivery.deliver=async()=>{copies++;return {path:'/exemple/lecture.png'}}
+  const q=message([photo])
+  await assert.rejects(actions.send(q),/quota.*sélecteur/i)
+  assert.equal(copies,0)
+  assert.equal(calls.length,0)
+  assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+})
+}
+
+test('362 - un choix de modèle confirmé reste lié à la pièce sur le seul poste possible',async t=>{
+  const {actions,workspace:w,p,calls,message,bridge}=sample(t,{kind:'auto',options:{workspace:'worktree',model:'dessin',reason:manualModel}})
+  const photo=await w.saveBytes(p,'Vue.png',Buffer.alloc(50000,9))
+  w.head=async()=>'1'.repeat(40)
+  bridge.catalogue=async()=>[{machine:'distant',model:'dessin',tier:'S'}]
+  w.delivery.paired=id=>id==='distant'
+  const copies=[]
+  w.delivery.deliver=async host=>{copies.push(host);return {path:'/exemple/lecture.png'}}
+  await actions.send(message([photo]))
+  assert.deepEqual(copies,['distant'])
+  assert.equal(calls.length,1)
+  assert.deepEqual(calls[0].args.pin,{machine_id:'distant',model:'dessin',reason:manualModel,strict:true})
+})
+
+for(const kind of ['contact','auto']){
+  test('362 - aucun transfert si la liaison refuse le message avec pièce, '+kind,async t=>{
+    const {actions,workspace:w,store,p,f,calls,message,bridge}=sample(t,kind==='contact'?{}:{kind})
+    const photo=await w.saveBytes(p,'Façade.png',Buffer.alloc(50000,9))
+    const q=message([photo])
+    let copies=0
+    w.delivery.deliver=async()=>{copies++;return {path:'/exemple/lecture.png'}}
+    bridge.session=async()=>{throw Error('Liaison indisponible pour le projet')}
+    await assert.rejects(actions.send(q),/Liaison indisponible/)
+    assert.equal(copies,0)
+    assert.equal(calls.length,0)
+    assert.equal(store.job(q.key),undefined)
+    assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  })
+  test('362 - aucune copie si la taille minimale dépasse déjà la limite, '+kind,async t=>{
+    const {actions,workspace:w,store,p,f,calls,message}=sample(t,kind==='contact'?{}:{kind})
+    const photo=await w.saveBytes(p,'Façade.png',Buffer.alloc(50000,9))
+    const q=message([photo],'é'.repeat(32720))
+    let copies=0
+    w.delivery.deliver=async()=>{copies++;return {path:'/exemple/lecture.png'}}
+    await assert.rejects(actions.send(q),/64 Kio/)
+    assert.equal(copies,0)
+    assert.equal(calls.length,0)
+    assert.equal(store.job(q.key),undefined)
+    assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  })
+}
+
+for(const kind of ['contact','auto']){
+  test('362 - le contexte doit toujours être le même à la fin de la connexion, '+kind,async t=>{
+    const {actions,workspace:w,store,p,f,calls,message,bridge}=sample(t,kind==='contact'?{}:{kind})
+    const photo=await w.saveBytes(p,'Façade.png',Buffer.alloc(50000,9))
+    const q=message([photo])
+    let copies=0
+    w.delivery.deliver=async()=>{copies++;return {path:'/exemple/lecture.png'}}
+    bridge.session=async()=>{store.run('UPDATE threads SET handoff=? WHERE id=?',JSON.stringify('Autre contexte'),f.id)}
+    await assert.rejects(actions.send(q),/changé/)
+    assert.equal(copies,0)
+    assert.equal(calls.length,0)
+    assert.equal(store.job(q.key),undefined)
+    assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  })
+}
+
+test('362 - le manque de place pour le contexte de reprise est connu avant la copie',async t=>{
+  const {actions,workspace:w,store,p,f,calls,message}=sample(t,{kind:'auto'})
+  store.run('UPDATE threads SET forkedFrom=? WHERE id=?',JSON.stringify({thread:randomUUID()}),f.id)
+  store.message(f.id,'user','Conserver les détails du premier échange.')
+  const photo=await w.saveBytes(p,'Façade.png',Buffer.alloc(50000,9))
+  const q=message([photo],'é'.repeat(32500))
+  let copies=0
+  w.delivery.deliver=async()=>{copies++;return {path:'/exemple/lecture.png'}}
+  await assert.rejects(actions.send(q),/contexte du fil/)
+  assert.equal(copies,0)
+  assert.equal(calls.length,0)
+  assert.equal(store.job(q.key),undefined)
+  assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+})
+
+test('362 - le nom de remise et son dossier local comptent dans la limite avant écriture',async t=>{
+  const {actions,workspace:w,store,p,f,calls,message}=sample(t)
+  const photo=await w.saveBytes(p,'Façade.png',Buffer.alloc(50000,9))
+  const q=message([photo],'é'.repeat(32600))
+  let copies=0
+  const keep=w.delivery.keep.bind(w.delivery)
+  w.delivery.keep=async(...args)=>{copies++;return keep(...args)}
+  await assert.rejects(actions.send(q),/64 Kio/)
+  assert.equal(copies,0)
+  assert.equal(calls.length,0)
+  assert.equal(store.job(q.key),undefined)
+  assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+})
+
+test('362 - le projet non confirmé retient le fichier puis une confirmation tardive autorise une seule copie',async t=>{
+  const {Bridge}=await import('../main/bridge.mjs')
+  const {actions,workspace:w,store,p,f,calls,message,bridge}=sample(t)
+  const binary=join(p.root,'liaison')
+  writeFileSync(binary,'#!'+process.execPath+'\n'+`
+    const out=v=>console.log(JSON.stringify(v))
+    let open=false
+    require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+      if(!open){open=true;out({ready:'${randomUUID()}',projectCheck:true});out({projectChecked:false});return}
+      out({projectChecked:true})
+      out({id:JSON.parse(line).id,data:'vérifié'})
+    })\n`,{mode:0o700})
+  const link=new Bridge({store,binary})
+  t.after(()=>link.close())
+  bridge.session=project=>link.session(project)
+  const photo=await w.saveBytes(p,'Carte.png',Buffer.alloc(50000,9))
+  const q=message([photo])
+  let copies=0
+  w.delivery.deliver=async()=>{copies++;return {path:'/exemple/lecture.png'}}
+  await assert.rejects(actions.send(q),/projet/)
+  assert.equal(copies,0)
+  assert.equal(calls.length,0)
+  assert.equal(store.job(q.key),undefined)
+  assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  await link.call(p,'admission_receipt',{request_id:randomUUID()})
+  await actions.send(q)
+  assert.equal(copies,1)
+  assert.equal(calls.length,1)
 })

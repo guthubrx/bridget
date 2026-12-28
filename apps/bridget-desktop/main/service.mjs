@@ -1,3 +1,4 @@
+import {submissionEnvelope} from '../renderer/envelope.mjs'
 import {sharedSpeech} from './voix-mac.mjs'
 import { layouts } from './layouts.mjs'
 import { readMarks,updateMark,markPicture } from './marks.mjs'
@@ -5,6 +6,8 @@ import { createHash,randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import {removeInWorker} from './thread-removal.mjs'
+import {reminderControls,requestProfileWake,withdrawProfileWake,wakeReader} from './personal-wake.mjs'
+import { verifiedMailbox } from './personal-inbox.mjs'
 import { Store, line, requireThat, uuid } from './store.mjs'
 import { Bridge, enabled } from './bridge.mjs'
 import { Archive } from './archive.mjs'
@@ -12,7 +15,7 @@ import { custody,writable } from './custody.mjs'
 import { Workspace,humanTerminal } from './workspace.mjs'
 import { Local } from './local.mjs'
 import { normalizeBriefLevel, normalizeBriefModel } from './spoken-brief.mjs'
-import { Actions, recentContext } from './actions.mjs'
+import { Actions, recentContext, offlineDigest } from './actions.mjs'
 import { Links,suggest } from './links.mjs'
 import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.mjs'
 import { normalizeRetentionDays, runRetention, storageStatus } from './retention.mjs'
@@ -21,6 +24,14 @@ const withoutIdentity=({identity:_identity,...row})=>row
 // L’édition d’un brouillon ne change pas la destination. L’inverse est aussi
 // vrai. Un choix dans une autre fenêtre doit invalider le réglage encore ouvert.
 const choiceOf=f=>createHash('sha256').update(JSON.stringify([f.id,f.target,f.options,f.handoff,f.history])).digest('hex')
+function publicCoverage(value){
+  if(!value)return
+  const {messages,shortened,older,tools,failed,incomplete,accepted,declined}=value
+  if(typeof older!=='boolean'||typeof incomplete!=='boolean'||
+    ![messages,shortened,tools,failed,accepted,declined].every(n=>Number.isSafeInteger(n)&&n>=0)||
+    messages<1||messages>200||shortened>messages||failed>tools)return
+  return {messages,shortened,older,tools,failed,incomplete,accepted,declined}
+}
 function publicJob(job){
   if(!job)return null
   const p=job.payload
@@ -30,7 +41,7 @@ function publicJob(job){
     job.details.reason?.startsWith('Aucune combinaison compatible dans le catalogue.')
   const details=legacy?{...job.details,reason:'Aucun agent n’a démarré pour cette demande. Votre message est conservé. Pour le reprendre sans le renvoyer, cliquez sur « Récupérer le texte ».'}:job.details
   return {...job,details:{...details,human:(job.details.human||[]).map(h=>({...h,canAccept:sufficientFacts(h.facts)}))},payload:{target:p.target,name:p.name,question:p.question,options:p.options,files:p.files,
-    address:p.address,reference:p.reference,base:p.args?.expected_base_commit,workspace:p.args?.workspace?.strategy,resume:Boolean(p.args?.resume_task_id),recap:p.recap}}
+    address:p.address,reference:p.reference,base:p.args?.expected_base_commit,workspace:p.args?.workspace?.strategy,resume:Boolean(p.args?.resume_task_id),recap:p.recap,coverage:publicCoverage(p.coverage),retryOf:p.retryOf}}
 }
 function agentData(row) {
   const clean={...row,name:line(row.name)}
@@ -148,7 +159,12 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
   }
   const thread=(id,before,around)=>{
     const row=s.thread(id,before,around)
-    return {...row,control:actions.control(row),choice:choiceOf(row),jobs:row.jobs.map(publicJob),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
+    // Une conversation en lecture seule reste consultable après une passation.
+    let offlineRecipient=null
+    if(!row.archived&&row.custody==='active'){
+      try{offlineRecipient=actions.deliveryChoice(id)}catch{ /* pas de remise automatique */ }
+    }
+    return {...row,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs:row.jobs.map(publicJob),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){
@@ -275,17 +291,21 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
   // Un reçu demandé pendant la préparation rejoint le même dépôt. Les
   // fenêtres concurrentes ne peuvent pas préparer deux fois le même brouillon.
   const preparations=new Map()
-  async function submit(q,send){
-    checkChoice(q.thread,q.expectedChoice)
+  async function submit(q,name,send){
+    const offline=name==='queueOffline'
+    if(!offline)checkChoice(q.thread,q.expectedChoice)
     const {key,thread,target,version}=q
-    requireThat(!preparations.has(key)&&!s.one('SELECT 1 FROM waiting WHERE id=?',key),
+    // Le même geste peut être observé par le navigateur et la fenêtre locale.
+    // Les deux chemins réservent la clé avant la première lecture distante.
+    requireThat(!preparations.has(key)&&(offline||!s.one('SELECT 1 FROM waiting WHERE id=?',key)&&
+      !s.one('SELECT 1 FROM offline_receipts WHERE id=?',key)),
       'Cet envoi est déjà en cours. Vérifiez son reçu.')
-    const draft=q.delegate!==true
+    const draft=!offline&&q.delegate!==true
     if(draft)requireThat(![...preparations.values()].some(p=>p.draft&&p.thread===thread&&p.version===version),
       'Ce brouillon est déjà en cours d’envoi.')
     const {promise,resolve}=Promise.withResolvers()
     preparations.set(key,{thread,target,version,draft,done:promise})
-    try{return await send()}
+    try{return await send(offline?null:createHash('sha256').update(submissionEnvelope(name,q)).digest('hex'))}
     finally{preparations.delete(key);resolve()}
   }
   function deposit(key,submission){
@@ -293,17 +313,60 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     // journal échangent la même clé dans une transaction atomique.
     const {thread,target}=submission??{}
     if(!uuid(key)||!uuid(thread)||!uuid(target))return null
-    const job=s.one("SELECT thread,json_extract(payload,'$.target') AS target FROM jobs WHERE key=?",key)
-    if(job)return job.thread===thread&&job.target===target?{key,thread}:null
-    if(s.one('SELECT 1 FROM waiting WHERE id=? AND thread=? AND target=?',key,thread,target))
-      return {waiting:key,thread}
-    // « Envoyer maintenant » peut avoir déjà transformé la ligne en
-    // intervention. Une copie de cette intervention ne vaut pas reçu.
-    return s.one(`SELECT 1 FROM messages WHERE thread=? AND role='user'
-      AND json_extract(meta,'$.copied') IS NULL AND json_extract(meta,'$.during') IN ('now','next')
-      AND json_extract(meta,'$.target')=? AND coalesce(json_extract(meta,'$.submission'),json_extract(meta,'$.receipt'))=? LIMIT 1`,
-      thread,target,key)?{key,thread}:null
+    if(submission.offline===true){
+      if(typeof submission.stamp!=='string'||!/^[a-f0-9]{64}$/.test(submission.stamp))return null
+      const previous=s.one('SELECT digest FROM offline_receipts WHERE id=?',key)
+      if(!previous)return s.one('SELECT 1 FROM waiting WHERE id=?',key)||s.job(key)?null:{key,thread,absent:true}
+      return previous.digest===offlineDigest({key,thread,target},submission.stamp)?{key,thread,verified:true}:null
+    }
+    const check=(row,result)=>{
+      if(!row)return null
+      if(submission.stamp===undefined)return result
+      return typeof row.deposit==='string'&&row.deposit===submission.stamp?{...result,verified:true}:null
+    }
+    const job=s.one("SELECT thread,json_extract(payload,'$.target') AS target,json_extract(payload,'$.deposit') AS deposit FROM jobs WHERE key=?",key)
+    if(job)return job.thread===thread&&job.target===target?check(job,{key,thread}):null
+    const queued=s.one('SELECT deposit FROM waiting WHERE id=? AND thread=? AND target=?',key,thread,target)
+    if(queued)return check(queued,{waiting:key,thread})
+    // Une intervention peut avoir déjà absorbé la ligne. Exclure les copies.
+    const messages=s.all(`SELECT json_extract(meta,'$.deposit') AS deposit FROM messages WHERE thread=? AND role='user'
+      AND json_extract(meta,'$.copied') IS NULL AND json_extract(meta,'$.during') IN ('now','next','confirmed')
+      AND json_extract(meta,'$.target')=? AND coalesce(json_extract(meta,'$.submission'),json_extract(meta,'$.receipt'))=? LIMIT 2`,
+      thread,target,key)
+    return messages.length===1?check(messages[0],{key,thread}):null
   }
+  // Le fil est déjà durable. Son ouverture ne dépend ni du réseau ni de la
+  // disponibilité immédiate du registre. La réconciliation reprend au démarrage.
+  const syncProfile=row=>{
+    if(!stopping&&row?.project)bridge.syncAddresses(project(row.project)).catch(()=>{})
+    return row
+  }
+  const scanWakes=wakeReader({store:s,bridge,actions})
+  let wakeTimer
+  // Le calendrier fonctionne aussi avec une fenêtre sans service partagé.
+  // Une échéance proche ne doit pas accélérer la lecture de tous les reçus.
+  let wakeReadFailed=false
+  function inspectWakes(){
+    try{
+      pollWakes()
+      wakeReadFailed=false
+    }catch{
+      if(stopping||isClosing?.()||!s.db.isOpen)return
+      wakeTimer=setTimeout(inspectWakes,2000).unref()
+      if(!wakeReadFailed)safeEmit({type:'issue',message:'Lecture des rappels interrompue. Bridget va vérifier à nouveau leur état.'})
+      wakeReadFailed=true
+    }
+  }
+  function pollWakes(){
+    clearTimeout(wakeTimer)
+    if(stopping||isClosing?.()||!s.db.isOpen)return
+    if(checkpoint?.()){wakeTimer=setTimeout(inspectWakes,250).unref();return}
+    if(!s.one('SELECT 1 FROM profile_wake_grants WHERE revoked=0 AND confirmed=0 OR used=1 AND schedule IN (SELECT id FROM waiting) LIMIT 1'))return
+    const projects=s.all('SELECT * FROM projects').filter(p=>enabled(s,p,'bridget'))
+    const delay=scanWakes(projects)
+    if(delay)wakeTimer=setTimeout(inspectWakes,Math.min(delay,16000)).unref()
+  }
+  wakeTimer=setTimeout(inspectWakes,0).unref()
   const commands={
     markUpdate:q=>updateMark(s,q),
     markPicture:q=>markPicture(s,q),
@@ -354,7 +417,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
         const rows=await bridge.directory(p,data.external===true)
         requireThat(rows.some(a=>a.address===data.address),'Cet agent n’est plus annoncé dans le projet. Actualisez le répertoire.')
       }
-      return s.agent(projectId,cleaned)
+      return syncProfile(s.agent(projectId,cleaned))
     },
     newThread:async({agent,title,childAddress})=>{
       if(childAddress!==undefined){
@@ -366,7 +429,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
         if(direct)return s.getThread(direct.id)
         return s.newThread(agent,title)
       }
-      const created=s.newThread(agent,title)
+      const created=syncProfile(s.newThread(agent,title))
       if(typeof bridge.setAgentDormant==='function'){
         const a=s.one('SELECT * FROM agents WHERE id=?',created.agent)
         const p=a?s.one('SELECT * FROM projects WHERE id=?',a.project):null
@@ -377,10 +440,40 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       }
       return created
     },
-    startConversation:({project:id,label})=>s.startConversation({project:project(id).id,label}),
-    fork:({thread:id,message,side,quote})=>s.fork({thread:id,message,side:side===true,quote}),
-    held:q=>actions.held(q),
-    queueOffline:q=>actions.queueOffline(q),
+    migrationPreview:({thread})=>{
+      const from=s.getThread(thread).forkedFrom
+      requireThat(from?.thread&&!from.side,'Choisissez une bifurcation directe de ce projet.')
+      return s.previewMigration({thread:from.thread,branch:thread})
+    },
+    profileMailbox:q=>verifiedMailbox(bridge,project(q.project),q),
+    profileWakeInfo:async q=>{
+      const verified=await verifiedMailbox(bridge,project(q.project),q)
+      const {revision}=s.pref('personalAddress:'+q.profile).receipt
+      return {...verified,revision,choice:actions.deliveryChoice(verified.thread),rows:reminderControls(s,q.profile,verified.thread)}
+    },
+    profileWake:async q=>{
+      const current=()=>requireThat(q.choice===actions.deliveryChoice(q.thread),
+        'Les réglages du fil ont changé. Rouvrez les rappels du profil.')
+      current()
+      try{
+        requireThat(q.action===undefined||q.action==='withdraw','Action de rappel inconnue.')
+        const operation=q.action==='withdraw'?withdrawProfileWake:requestProfileWake
+        return await operation(bridge,project(q.project),q,async(...args)=>{
+          current()
+          const agreed=await confirm(...args)
+          if(agreed)current()
+          return agreed
+        })
+      }finally{inspectWakes()}
+    },
+    startConversation:({project:id,label})=>syncProfile(s.startConversation({project:project(id).id,label})),
+    fork:({thread:id,message,side,quote})=>syncProfile(s.fork({thread:id,message,side:side===true,quote})),
+    held:async q=>{
+      if(q.operation==='interrupt'&&!await confirm('Interrompre cette réponse ?',
+        'Le message sélectionné partira après confirmation de l’arrêt.','Interrompre et envoyer',true))return null
+      return actions.held(q,{fromClient:true})
+    },
+    queueOffline:q=>submit(q,'queueOffline',()=>actions.queueOffline(q)),
     list:query=>s.list(query),
     thread:({id,before,around,restoring,forRemoval})=>{
       if(restoring&&!s.one('SELECT 1 FROM threads WHERE id=?',id))return {id,missing:true}
@@ -426,6 +519,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       const saved=s.editThread(id,{title,archived,favorite,snoozedUntil})
       let serverFreeze
       if(typeof archived==='boolean'&&Boolean(prev.archived)!==archived&&typeof bridge.setAgentDormant==='function'){
+        syncProfile(saved)
         const p=s.one('SELECT * FROM projects WHERE id=?',saved.project)
         const a=s.one('SELECT * FROM agents WHERE id=?',saved.agent)
         if(p&&a){
@@ -445,28 +539,36 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       const value=previous+(previous&&!previous.endsWith('\n')?'\n':'')+text
       return {id,target,...s.draft(id,version,{...row.draft,text:value})}
     },
-    draft:({id,version,text,files=[],refs=[]})=>{
-      const p=project(s.getThread(id).project)
+    draft:({id,version,text,files=[],refs=[],target,recipient})=>{
+      const row=s.getThread(id)
+      if(target!==undefined||recipient!==undefined){
+        requireThat(!row.archived&&row.target===target&&
+          (recipient===undefined||recipient===actions.deliveryChoice(id)),
+          'Le destinataire du brouillon a changé. Vérifiez le fil avant de conserver votre texte.')
+      }
+      const p=project(row.project)
       const trusted=files.map(f=>workspace.file(p,f.id))
       const chosen=s.references(id,refs)
       return s.draft(id,version,{text,files:trusted,...(chosen.length?{refs:chosen}:{})})
     },
     changeTarget:({id,target,options,context,expectedChoice})=>{
       checkChoice(id,expectedChoice)
-      const next=s.changeTarget(id,target,runtimeFields(options),context)
+      const next=syncProfile(s.changeTarget(id,target,runtimeFields(options),context))
       return {...next,choice:choiceOf(next)}
     },
     back:({id,expectedChoice})=>{
       checkChoice(id,expectedChoice)
-      return s.goBack(id)
+      return syncProfile(s.goBack(id))
     },
     context:({id,...opts})=>recentContext(s,id,opts),
-    send:q=>submit(q,()=>actions.submit({...q,held:null,options:runtimeFields(q.options)})),
+    send:q=>submit(q,'send',deposit=>actions.submit({...q,deposit,held:null,options:runtimeFields(q.options)})),
     receipt:({key,submission})=>{
       if(submission===undefined)return publicJob(s.job(key))
       const active=preparations.get(key)
-      if(active&&active.thread===submission?.thread&&active.target===submission?.target)
+      if(active){
+        if(active.thread!==submission?.thread||active.target!==submission?.target)return null
         return active.done.then(()=>deposit(key,submission))
+      }
       return deposit(key,submission)
     },
     inspect:async({key})=>publicJob(await actions.inspect(key)),
@@ -645,12 +747,19 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       return {scope:valid,config:clean,scopes:s.silenioScopes()}
     },
     previewProtected:q=>{checkChoice(q.thread,q.expectedChoice);return actions.previewProtected(q)},
-    sendProtected:q=>submit(q,()=>actions.sendProtected(q)),
+    sendProtected:q=>submit(q,'sendProtected',deposit=>actions.sendProtected({...q,deposit})),
     silenioPreview:({thread,text})=>silenio.previewForThread(thread,text),
     silenioForget:({thread})=>silenio.forgetThread(thread),
     silenioRestoreMessage:({id})=>actions.restoreMessage(Number(id)),
-    diagnostics:({key=null,limit=60}={})=>tracer?tracer.snapshot({key,limit}):
-      {station:stationLabel||'local',now:Date.now(),summary:{rpcCount:0,rpcP50Ms:0,rpcP95Ms:0,peerCount:0,peerP50Ms:0,slowestRecent:[]},job:null,recent:[]},
+    diagnostics:({key=null,limit=60,versionProject}={})=>{
+      const snapshot=tracer?tracer.snapshot({key,limit}):
+        {station:stationLabel||'local',now:Date.now(),summary:{rpcCount:0,rpcP50Ms:0,rpcP95Ms:0,peerCount:0,peerP50Ms:0,slowestRecent:[]},job:null,recent:[]}
+      if(typeof versionProject==='string'){
+        const p=s.one('SELECT * FROM projects WHERE id=?',versionProject)
+        if(p)return bridge.runningBuild(p).then(runningBuild=>({...snapshot,runningBuild}))
+      }
+      return snapshot
+    },
     storageMaintenance:({action='status',retentionDays,resetCursor=false}={})=>{
       requireThat(['status','run'].includes(action),'Action de maintenance inconnue.')
       if(action==='status')return storageStatus(s,{cacheRoot})
@@ -715,9 +824,11 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     async close(){
       await closeTerminals()
       stopping=true
+      clearTimeout(wakeTimer)
       workspace.uploads.close()
-      bridge.close();await local.close()
+      const [released]=await Promise.all([bridge.close(),local.close()])
       s.close()
+      requireThat(released,'Une liaison du Bureau utilise encore son identité. Vérifiez sa fermeture avant de rouvrir le poste.')
     },
     importing:()=>archive.busy,
     busy:()=>!!prompt||!!preparing||!!draining||preparations.size>0||actions.running.size>0||archive.busy||workspace.terminals.size>0,

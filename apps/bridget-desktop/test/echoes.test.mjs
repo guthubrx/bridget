@@ -164,3 +164,21 @@ test('la confirmation de remise prime sur la file annoncée au départ, même av
   assert.equal(pending('accepted'),true)
   assert.equal(pending('delivered'),false)
 })
+
+test('une nouvelle conversation avec résumé ne masque que sa propre tentative remplacée',()=>{
+  const first=randomUUID(),next=randomUUID(),other=randomUUID(),files=[{id:randomUUID()}]
+  const jobs=[
+    {key:first,kind:'mission',phase:'refused',details:{replaced:'memory',replacementKey:next}},
+    {key:other,kind:'mission',phase:'finished',details:{},payload:{recap:'memory'}},
+    {key:next,kind:'mission',phase:'working',details:{},payload:{recap:'memory',retryOf:first}}]
+  const ask=(id,job)=>({id,job,role:'user',body:'Relire',files,meta:{}})
+  const original=ask(1,first),later=ask(3,next)
+  const hidden=(last)=>echoes({messages:[original,ask(2,other),...(last?[last]:[])],jobs}).hidden.has(1)
+  assert.equal(hidden(),false)
+  assert.equal(hidden({...later,body:'Autre intention'}),false)
+  assert.equal(hidden({...later,files:[]}),false)
+  assert.equal(hidden({...later,meta:{during:'now'}}),false)
+  assert.equal(hidden(later),true)
+  delete jobs[2].payload.retryOf
+  assert.equal(hidden(later),false)
+})

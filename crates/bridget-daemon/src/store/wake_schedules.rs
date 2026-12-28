@@ -1,6 +1,8 @@
 //! Programmations sur l'unique connexion Store ; aucune remise réseau ici.
 use super::{Store, StoreError};
+use crate::agent_profile::personal::PersonalInbox;
 use crate::wake_schedules::{FrozenWake, WakePhase, WakeSchedule, validate_schedule};
+use bridget_transport::protocol::WakeTarget;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), StoreError> {
@@ -9,7 +11,13 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), StoreError> {
         schedule_id TEXT PRIMARY KEY, owner TEXT NOT NULL, next_at INTEGER NOT NULL,
         cancelled_at INTEGER, payload TEXT NOT NULL CHECK(json_valid(payload)));
         CREATE INDEX IF NOT EXISTS wake_schedules_owner ON wake_schedules(owner,schedule_id);
-        CREATE INDEX IF NOT EXISTS wake_schedules_due ON wake_schedules(cancelled_at,next_at);",
+        CREATE INDEX IF NOT EXISTS wake_schedules_due ON wake_schedules(cancelled_at,next_at);
+        CREATE TABLE IF NOT EXISTS wake_profile_bindings(
+          schedule_id TEXT PRIMARY KEY, address TEXT NOT NULL, profile TEXT NOT NULL,
+          generation INTEGER NOT NULL, revision INTEGER NOT NULL, due_at INTEGER NOT NULL,
+          label_digest TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS wake_profile_gc AFTER DELETE ON wake_schedules
+          BEGIN DELETE FROM wake_profile_bindings WHERE schedule_id=OLD.schedule_id; END;",
     )
     .map_err(StoreError::Sqlite)
 }
@@ -22,7 +30,144 @@ fn decode(payload: &str) -> Result<WakeSchedule, StoreError> {
     }
     Ok(schedule)
 }
+// Le rappel conserve la version exacte du profil. La clé de session et le
+// titre ne sont jamais des preuves. Aucun rappel historique n'est rattaché.
+fn bind_profile(
+    tx: &Connection,
+    s: &WakeSchedule,
+    managed: Option<Option<i64>>,
+    grant: Option<PersonalInbox<'_>>,
+) -> Result<(), StoreError> {
+    let invalid = StoreError::Invariant("wake_profile_unverified");
+    let WakeTarget::Agent { id } = &s.target else {
+        return if grant.is_none() {
+            Ok(())
+        } else {
+            Err(invalid)
+        };
+    };
+    let Some(grant) = grant else {
+        if crate::agent_profile::personal::reserved(tx, id).map_err(StoreError::Sqlite)? {
+            return Err(invalid);
+        }
+        return Ok(());
+    };
+    // La révision attestée avant la demande doit encore être active dans cette
+    // transaction. Ne jamais substituer le titulaire trouvé à l'enregistrement.
+    if grant.address != id || !grant.current(tx).map_err(StoreError::Sqlite)? {
+        return Err(invalid);
+    }
+    if managed != Some(Some(s.next_at))
+        || s.next_at <= s.anchor_at
+        || s.next_at >= i64::MAX - 601
+        || !matches!(s.cadence, bridget_transport::protocol::WakeCadence::Interval { seconds } if seconds == i64::MAX as u64 / 2)
+        || s.owner_native.is_some()
+        || s.probe.is_some()
+        || s.watch.is_some()
+        || s.label.trim().is_empty()
+    {
+        return Err(invalid);
+    }
+    let scope = s
+        .owner_project
+        .as_ref()
+        .and_then(crate::agent_profile::personal::project_scope)
+        .ok_or(StoreError::Invariant("wake_profile_unverified"))?;
+    if grant.binding.operator != s.owner || grant.binding.project != scope {
+        return Err(invalid);
+    }
+    tx.execute(
+        "INSERT INTO wake_profile_bindings(schedule_id,address,profile,generation,revision,due_at,label_digest)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![s.schedule_id,id,grant.binding.profile,grant.binding.generation,grant.revision,
+            s.next_at,crate::threads::digest(&[s.label.as_bytes()])],
+    ).map_err(StoreError::Sqlite)?;
+    Ok(())
+}
+
+fn profile_envelope(s: &WakeSchedule, w: &FrozenWake) -> bool {
+    w.source == crate::wake_schedules::WakeSource::Scheduled
+        && w.id == format!("wake:{}:{}", s.schedule_id, w.due_at)
+        && w.owner == s.owner
+        && w.owner_project == s.owner_project
+        && w.target == s.target
+        && w.owner_native.is_none()
+        && w.thread_operation_id.is_none()
+        && w.label == s.label
+        && w.issued_at >= w.due_at
+        && w.issued_at < w.grace_until
+        && w.body == format!("Réveil programmé par {}\n{}", s.owner, s.label)
+}
+
+fn profile_bound(db: &Connection, id: &str) -> Result<bool, StoreError> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wake_profile_bindings WHERE schedule_id=?1)",
+        [id],
+        |row| row.get(0),
+    )
+    .map_err(StoreError::Sqlite)
+}
+
+fn profile_current(db: &Connection, s: &WakeSchedule) -> Result<bool, StoreError> {
+    let bound = profile_bound(db, &s.schedule_id)?;
+    let WakeTarget::Agent { id } = &s.target else {
+        return Ok(!bound);
+    };
+    if !bound {
+        return crate::agent_profile::personal::reserved(db, id)
+            .map(|taken| !taken)
+            .map_err(StoreError::Sqlite);
+    }
+    let Some(scope) = s
+        .owner_project
+        .as_ref()
+        .and_then(crate::agent_profile::personal::project_scope)
+    else {
+        return Ok(false);
+    };
+    if s.owner_native.is_some()
+        || s.probe.is_some()
+        || s.watch.is_some()
+        || s.cancelled_at.is_some()
+    {
+        return Ok(false);
+    }
+    if s.occurrence
+        .as_ref()
+        .is_some_and(|w| !profile_envelope(s, w))
+    {
+        return Ok(false);
+    }
+    let due = s.occurrence.as_ref().map_or(s.next_at, |w| w.due_at);
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wake_profile_bindings b
+          JOIN desktop_profile_addresses a ON a.address=b.address
+          JOIN wake_limits l ON l.schedule_id=b.schedule_id
+          WHERE b.schedule_id=?1 AND b.address=?2 AND b.label_digest=?3 AND b.due_at=?4
+            AND l.once_at=b.due_at AND a.archived=0 AND a.operator_id=?5 AND a.project_id=?6
+            AND a.profile_id=b.profile AND a.generation=b.generation AND a.revision=b.revision)",
+        params![
+            s.schedule_id,
+            id,
+            crate::threads::digest(&[s.label.as_bytes()]),
+            due,
+            s.owner,
+            scope
+        ],
+        |row| row.get(0),
+    )
+    .map_err(StoreError::Sqlite)
+}
+
 impl Store {
+    pub(crate) fn wake_is_profile(&self, id: &str) -> Result<bool, StoreError> {
+        profile_bound(&self.conn, id)
+    }
+
+    pub(crate) fn wake_profile_current(&self, s: &WakeSchedule) -> Result<bool, StoreError> {
+        profile_current(&self.conn, s)
+    }
+
     /// O(128+B), admission et retrait des seules annulées soldées dans une TX.
     #[cfg(test)]
     pub(crate) fn create_wake_schedule(&self, schedule: &WakeSchedule) -> Result<(), StoreError> {
@@ -32,6 +177,15 @@ impl Store {
         &self,
         schedule: &WakeSchedule,
         managed: Option<Option<i64>>,
+    ) -> Result<(), StoreError> {
+        self.insert_bound_wake(schedule, managed, None)
+    }
+
+    pub(crate) fn insert_bound_wake(
+        &self,
+        schedule: &WakeSchedule,
+        managed: Option<Option<i64>>,
+        grant: Option<PersonalInbox<'_>>,
     ) -> Result<(), StoreError> {
         validate_schedule(schedule).map_err(StoreError::Invariant)?;
         if schedule.cancelled_at.is_some()
@@ -69,6 +223,7 @@ impl Store {
         let payload = serde_json::to_string(schedule)
             .map_err(|_| StoreError::Invariant("invalid_request"))?;
         tx.execute("INSERT INTO wake_schedules(schedule_id,owner,next_at,cancelled_at,payload) VALUES(?1,?2,?3,NULL,?4)",params![schedule.schedule_id,schedule.owner,schedule.next_at,payload]).map_err(StoreError::Sqlite)?;
+        bind_profile(&tx, schedule, managed, grant)?;
         if let Some(once) = managed {
             super::wake_limits::admit(&tx, schedule, once)?;
         }
@@ -114,7 +269,8 @@ impl Store {
         let changed = self
             .conn
             .execute(
-                "UPDATE wake_schedules SET next_at=?1,payload=?2 WHERE schedule_id=?3 AND owner=?4 AND cancelled_at IS NULL",
+                "UPDATE wake_schedules SET next_at=?1,payload=?2 WHERE schedule_id=?3 AND owner=?4 AND cancelled_at IS NULL
+                  AND NOT EXISTS(SELECT 1 FROM wake_profile_bindings WHERE schedule_id=?3)",
                 params![schedule.next_at, payload, schedule.schedule_id, owner],
             )
             .map_err(StoreError::Sqlite)?;
@@ -461,6 +617,15 @@ impl Store {
         if !wake.canonical_bytes.is_empty() && frozen.canonical_bytes != wake.canonical_bytes {
             return Err(StoreError::Invariant("envelope_mismatch"));
         }
+        if let WakeTarget::Agent { id: address } = &schedule.target
+            && crate::agent_profile::personal::reserved(&tx, address).map_err(StoreError::Sqlite)?
+            && (wake.due_at != expected_next_at || !profile_envelope(&schedule, &frozen))
+        {
+            return Ok(false);
+        }
+        if !profile_current(&tx, &schedule)? {
+            return Ok(false);
+        }
         if !super::wake_limits::reserve(&tx, &schedule, &wake.id, wake.issued_at)? {
             return Ok(false);
         }
@@ -507,6 +672,20 @@ impl Store {
             return Ok(false);
         };
         let mut schedule = decode(&payload)?;
+        if matches!(phase, WakePhase::Confirmed | WakePhase::DispatchingAgent)
+            && profile_bound(&tx, id)?
+        {
+            let enabled: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM wake_limits WHERE schedule_id=?1 AND paused=0)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(StoreError::Sqlite)?;
+            if !enabled || !profile_current(&tx, &schedule)? {
+                return Ok(false);
+            }
+        }
         let Some(wake) = schedule.occurrence.as_mut() else {
             return Ok(false);
         };

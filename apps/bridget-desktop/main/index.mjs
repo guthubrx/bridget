@@ -1,7 +1,7 @@
 import {macKit,localDictation} from './voix-mac.mjs'
 import { BrowserHub } from './browser.mjs'
 import { app, clipboard, BrowserWindow, ipcMain, dialog, Menu, Notification, shell, WebContentsView, session } from 'electron'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -40,7 +40,11 @@ const dir=profile()
 mkdirSync(dir,{recursive:true,mode:0o700})
 app.setPath('userData',dir)
 const entry=pathToFileURL(join(root,'renderer/index.html')).href
-const binary=app.isPackaged?join(process.resourcesPath,'bridget-desktop-link'):resolve(root,'../../target/debug/bridget-desktop-link')
+// La recette isolée vérifie la même paire que le banc Web, même depuis un autre dossier de travail.
+const cli=process.env.BRIDGET_TEST_CLI
+const binary=app.isPackaged?join(process.resourcesPath,'bridget-desktop-link')
+  :checking&&cli&&isAbsolute(cli)?join(dirname(cli),'bridget-desktop-link')
+  :resolve(root,'../../target/debug/bridget-desktop-link')
 const security={sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,webviewTag:false,allowRunningInsecureContent:false}
 const lockdown=s=>{
   s.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false))

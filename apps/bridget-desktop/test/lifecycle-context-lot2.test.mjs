@@ -131,7 +131,7 @@ test('archivage et gel serveur : bridget agents sleep/wake --local-only et garde
   const addr = randomUUID()
   const fakeCli = join(dir, 'fake-bridget.mjs')
   writeFileSync(fakeCli, `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 const args = process.argv.slice(2)
 if (args[0] === 'agents' && args[1] === '--global') {
   if (!args.includes('--all')) process.exit(1)
@@ -140,6 +140,10 @@ if (args[0] === 'agents' && args[1] === '--global') {
   process.exit(0)
 }
 appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')
+if(args[1]==='sleep' && args.includes('--if-unassigned') && existsSync('titulaire')){
+  console.log(JSON.stringify({status:'ok',outcome:'role_protected',changed:false,agent_id:args[2],request_id:args[args.indexOf('--request-id')+1]}))
+  process.exit(0)
+}
 process.stdout.write(JSON.stringify({ status:'ok', agent_id:args[2], request_id:args[args.indexOf('--request-id')+1], already_dormant:args[1]==='wake', tracking:{dormant:args[1]==='sleep',synchronize:false,revision:args[1]==='sleep'?1:2} }) + '\\n')
 `)
   chmodSync(fakeCli, 0o700)
@@ -178,6 +182,27 @@ process.stdout.write(JSON.stringify({ status:'ok', agent_id:args[2], request_id:
   assert.deepEqual(calls.map(args=>args[args.indexOf('--revision')+1]),['0','1'])
   assert.deepEqual(calls[0].slice(0, 4), ['agents', 'sleep', addr, '--local-only'])
   assert.deepEqual(calls[1].slice(0, 4), ['agents', 'wake', addr, '--local-only'])
+  assert.ok(calls[0].includes('--if-unassigned'))
+  assert.ok(!calls[1].includes('--if-unassigned'))
+
+  // La décision de ne pas geler est durable. La réouverture ne doit rien réactiver.
+  writeFileSync(join(dir,'titulaire'),'')
+  store.editThread(f2.id,{archived:true})
+  const key='frozenByBureau:'+addr,pending='pendingFreeze:'+addr
+  store.setPref(pending,{thread:f2.id})
+  const protectedAgent=await bridge.setAgentDormant(pEnabled,contact,true)
+  assert.equal(protectedAgent.reason,'role_protected')
+  assert.match(protectedAgent.notice,/sans mise en sommeil/)
+  assert.equal(store.pref(key,null),null)
+  assert.equal(store.pref(pending,null),null)
+  store.editThread(f2.id,{archived:false})
+  assert.equal((await bridge.setAgentDormant(pEnabled,contact,false)).reason,'not_frozen_by_bureau')
+  store.editThread(f2.id,{archived:true})
+  const legacy={state:'uncertain',requestId:randomUUID(),expected:0}
+  store.setPref(key,legacy)
+  assert.ok((await bridge.setAgentDormant(pEnabled,contact,true)).notice)
+  assert.deepEqual(store.pref(key,null),legacy)
+  assert.deepEqual(readFileSync(logFile,'utf8').trim().split('\n').map(line=>JSON.parse(line)[1]),['sleep','wake','sleep'])
 })
 
 test('recentContext borné et paginé : un message géant ne détruit pas les échanges précédents', async t => {

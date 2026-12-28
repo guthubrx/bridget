@@ -20,6 +20,184 @@ SPEC.loader.exec_module(deploy_fleet)
 
 
 class DeployFleetTests(unittest.TestCase):
+    def test_delivery362_return_requires_current_report_and_exact_binary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old, new = root / "ancienne version", root / "version courante"
+            old.write_text("""#!/bin/sh
+echo '{"reads":["original"],"nonce":"incorrect"}'
+""")
+            new.write_text("""#!/bin/sh
+case "$2" in
+  policy) echo '{"required_reads":["original"]}' ;;
+  validate-report) cat >/dev/null; echo '{"valid":false}' ;;
+esac
+""")
+            old.chmod(0o700)
+            new.chmod(0o700)
+            runner = mock.Mock()
+            runner.run.side_effect = lambda script, timeout: subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, timeout=timeout)
+            def compatible():
+                return deploy_fleet.check_remote_rollback_compatible(runner, str(old), str(new))
+            self.assertFalse(compatible())
+            old.write_text("""#!/bin/sh
+[ "$2" = report ] && [ "$3" = --nonce ] || exit 1
+echo "$4"
+""")
+            new.write_text("""#!/bin/sh
+[ "$2" = validate-report ] && [ "$3" = --nonce ] && [ "$5" = --sha256 ] || exit 1
+read -r nonce
+[ "$nonce" = "$4" ] && [ "${#nonce}" = 32 ] && [ "$6" = "DIGEST" ] || exit 1
+echo '{"valid":true}'
+""".replace("DIGEST", deploy_fleet.sha256_file(old)))
+            self.assertTrue(compatible())
+            old.write_text(old.read_text()+"# autre image\n")
+            self.assertFalse(compatible())
+            old.chmod(0o722)
+            self.assertFalse(compatible())
+
+    def test_delivery362_return_pointer_must_be_readable_and_private(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            state = root/".cache/bridget-core/update-host-state.json"
+            state.parent.mkdir(parents=True)
+            runner = mock.Mock()
+            runner.run.side_effect = lambda script, timeout: subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, timeout=timeout,
+                env=dict(os.environ, HOME=str(root)))
+            old = root/".local/lib/bridget-communication/old/bin/bridget"
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"old")
+            old.chmod(0o700)
+            def check(expected):
+                return deploy_fleet.read_rollback_pointer(runner, expected, preserve=False)
+            with self.assertRaises(RuntimeError):
+                check(None)
+            for data in ("{", "{}", '{"rollback":true}', '{"rollback":""}', '{"rollback":"other"}'):
+                state.write_text(data)
+                state.chmod(0o600)
+                with self.assertRaises(RuntimeError):
+                    check(None)
+            state.write_text('{"rollback":null}')
+            self.assertIsNone(check(None))
+            state.write_text(json.dumps({"rollback": str(old)}))
+            with self.assertRaises(RuntimeError):
+                check(None)
+            self.assertEqual(check(str(old)), str(old))
+            self.assertEqual(deploy_fleet.read_rollback_pointer(runner, None, preserve=True), str(old))
+            for path in (old, state):
+                before = path.stat().st_mode
+                path.chmod(0o766)
+                with self.assertRaises(RuntimeError):
+                    check(str(old))
+                path.chmod(before)
+            old.unlink()
+            with self.assertRaises(RuntimeError):
+                check(str(old))
+            old.symlink_to("/bin/sh")
+            with self.assertRaises(RuntimeError):
+                check(str(old))
+
+    def test_delivery362_mac_metadata_must_match_the_loaded_signed_bundle(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            executable = home / "Applications/Bridget.app/Contents/MacOS/bridget"
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"signed")
+            other = home / "old"
+            other.write_bytes(b"old")
+            source = "a" * 64
+            (executable.parents[1] / "Info.plist").write_bytes(plistlib.dumps(
+                {"BridgetBuildName": "v1", "BridgetSourceSha256": source}))
+            tools = home / ".local/bin"
+            tools.mkdir(parents=True)
+            for name, body in {
+                "uname": 'if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi',
+                "launchctl": 'printf "state = running\\npid = 1921\\n"',
+                "lsof": 'printf "i%s\\nn%s\\n" "$INODE" "$PROGRAM"',
+                "codesign": 'exit "$CODESIGN"',
+            }.items():
+                (tools / name).write_text("#!/bin/sh\n" + body + "\n")
+                (tools / name).chmod(0o700)
+            for program, code, ok in [(other, 0, False), (executable, 1, False), (executable, 0, True)]:
+                with self.subTest(program=program.name, code=code):
+                    link = tools / "bridget"
+                    link.unlink(missing_ok=True)
+                    link.symlink_to(program)
+                    runner = mock.Mock(machine_id="atelier")
+                    env = dict(os.environ, HOME=tmp, PATH=f"{tools}:{os.environ['PATH']}",
+                               PROGRAM=str(program), INODE=str(program.stat().st_ino), CODESIGN=str(code))
+                    runner.run.side_effect = lambda script, timeout, env=env: subprocess.run(
+                        ["bash", "-c", script], capture_output=True, text=True, timeout=timeout, env=env)
+                    info = deploy_fleet.probe_host(runner)
+                    self.assertTrue(info["reachable"])
+                    self.assertEqual(deploy_fleet.host_already_up_to_date(info, source, "v1", source), ok)
+
+    def simulate_delivery(self, *, relay="current", loaded=True, changed=False,
+                          daemon="530243748e8a", hook_status="synced", notify="sent", pointer_ok=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "bridget"
+            binary.write_bytes(b"sample")
+            agents = Path(tmp) / "agents.json"
+            agents.write_text(json.dumps({"machines": {"cartae": {"enabled": True}}}))
+            sha = deploy_fleet.sha256_file(binary)
+            observation = dict(reachable=True, os="Linux", arch="x86_64", home=tmp,
+                               active_binary_sha256=sha, services_active=True)
+            after = dict(observation, services_active=loaded, active_binary_sha256="b" * 64 if changed else sha)
+            smoke = mock.Mock()
+            smoke.run_smoke.return_value = {"ok": True, "checks": [
+                {"ok": True, "name": "daemon_status", "build_id": daemon}]}
+            hook = mock.Mock()
+            hook.run_post_delivery.return_value = {
+                "git_master": {"status": hook_status},
+                "notifications": {"sent": [{"status": notify, "to": "a", "intent": "information"}]},
+            }
+            def fake_module(spec):
+                return smoke if "smoke" in spec.name else hook
+
+            check = mock.Mock(return_value=None) if pointer_ok else mock.Mock(side_effect=RuntimeError("retour illisible"))
+            with mock.patch.object(deploy_fleet, "read_rollback_pointer", check), \
+                 mock.patch.object(deploy_fleet, "probe_host", side_effect=[observation, after]), \
+                 mock.patch.object(deploy_fleet, "deploy_one_host", side_effect=AssertionError), \
+                 mock.patch.object(deploy_fleet, "reload_stale_relays", return_value=[
+                     {"machine_id": "cartae", "state": relay, "relay": "test"}]), \
+                 mock.patch("importlib.util.module_from_spec", side_effect=fake_module), \
+                 mock.patch("importlib.util.spec_from_file_location", side_effect=lambda n, p: importlib.machinery.ModuleSpec(n, mock.Mock())), \
+                 mock.patch.object(deploy_fleet.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="{}", stderr="")) as process, \
+                 mock.patch("builtins.print") as output:
+                rc = deploy_fleet.main(["--build-name", "530243748e8a", "--agents-json", str(agents),
+                                        "--linux-bin", str(binary), "--post-delivery", "--json",
+                                        "--notify-info", "a", "--notify-message", "Disponible"])
+            resolved = any("resolve-deployed" in str(c) for c in process.call_args_list)
+            return rc, json.loads(output.call_args.args[0]), hook.run_post_delivery.called, resolved
+
+    def test_delivery362_unverified_return_never_confirms_or_notifies(self):
+        rc, report, notified, resolved = self.simulate_delivery(pointer_ok=False)
+        self.assertEqual((rc, report["delivery_complete"], notified, resolved), (1, False, False, False))
+        self.assertIn("cartae", report["remaining_machines"])
+        self.assertEqual(report["versions"]["cartae"]["stage"], "loaded")
+
+    def test_delivery362_stale_unknown_or_unloaded_never_notifies(self):
+        for args in (dict(relay="stale"), dict(relay="unknown"), dict(relay="reserved"),
+                     dict(loaded=False), dict(changed=True), dict(daemon="8ad062f42971"), dict(daemon="")):
+            with self.subTest(**args):
+                rc, report, notified, resolved = self.simulate_delivery(**args)
+                self.assertEqual((rc, report["delivery_complete"], notified, resolved), (1, False, False, False))
+                self.assertIn("cartae", report["remaining_machines"])
+
+    def test_delivery362_hook_failure_keeps_incidents_open(self):
+        for args in (dict(hook_status="error"), dict(notify="error")):
+            with self.subTest(**args):
+                rc, report, notified, resolved = self.simulate_delivery(**args)
+                self.assertEqual((rc, report["delivery_complete"], notified, resolved), (1, False, True, False))
+
+    def test_delivery362_rechecks_existing_installation_before_confirming(self):
+        rc, report, notified, resolved = self.simulate_delivery()
+        self.assertEqual((rc, report["delivery_complete"], notified, resolved), (0, True, True, True))
+        self.assertEqual(report["versions"]["cartae"]["stage"], "verified")
+
     def run_inventory(self, machines, *extra):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "bridget"

@@ -1,3 +1,4 @@
+import {measureFrame} from './timings.mjs'
 import {scanSecrets,guardText} from './secret-text.mjs'
 import {preceding} from './passage.mjs'
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
@@ -10,7 +11,7 @@ import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepar
 import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.mjs'
 import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
 import { heldList,refChips } from './branches.mjs'
-import { outboxReady,outboxDraft,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
+import { outboxReady,outboxDraft,draftRecovery,sameDraftRecipient,combineReferences,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
 import { canTransfer } from './transfer.mjs'
 import { composerSilenioMarkup, resolveThreadSilenio, directModel, protectedModels } from './silenio-ui.mjs'
@@ -206,8 +207,11 @@ function drawChildRequests(ed){
   const html=rows.map(j=>{
     const permission=j.phase==='decision'
     const detail=j.summary||(permission?'Autorisation demandée':'Question en attente')
-    return '<button class="childAsk" data-act="childRequest" data-id="'+esc(j.key)+'" data-tip="Examiner le reçu et la demande de ce sous-agent avant de décider.">'+
-      icon('MessageCircleQuestion',16)+'<span><b>'+esc(j.question||'Sous-agent')+'</b><small>'+esc(detail)+'</small></span><strong>Examiner</strong>'+icon('ChevronRight',14)+'</button>'
+    const title=j.question||'Sous-agent'
+    return '<label class="childAsk">'+icon('MessageCircleQuestion',16)+
+      '<span><b>'+esc(title)+'</b><small>'+esc(detail)+'</small></span>'+
+      button('childRequest','ChevronRight','Examiner','Examiner le reçu et la demande de ce sous-agent avant de décider.',
+        'outlined',j.key,'','Examiner la demande de '+title)+'</label>'
   }).join('')
   paintBlock(host,html)
 }
@@ -378,11 +382,14 @@ function buildComposer(){
       if(ed.conflict)throw Error('Choisissez le brouillon à conserver avant toute modification.')
       const savedLocally=ed.local
       const previous=ed.version
-      ed.writing=api.draft({id:f.id,generation:ed.generation,version:previous,text:v.text,files:v.files,refs:v.refs}).catch(async e=>{
+      const source=savedLocally?{target:savedLocally.target,recipient:savedLocally.recipient}:{}
+      ed.writing=api.draft({id:f.id,generation:ed.generation,version:previous,text:v.text,files:v.files,refs:v.refs,...source}).catch(async e=>{
         // Après une réponse perdue, relire la version exacte avant de proposer un arbitrage.
         const row=await api.thread({id:ed.id}).catch(()=>null)
         const sameSource=row?.id===ed.id&&(!current?.id||row.hostStation===current.id)&&row.agent===f.agent&&
-          row.generation===ed.generation&&row.target===f.target&&row.version===previous+1
+          row.generation===ed.generation&&row.target===f.target&&row.version===previous+1&&
+          (!savedLocally||row.target===source.target&&
+            (source.recipient===undefined||row.offlineRecipient===source.recipient))
         const ids=files=>JSON.stringify((files||[]).map(x=>x.id))
         const refs=list=>JSON.stringify((list||[]).map(x=>[x.message,x.quote||'']))
         if(sameSource&&row.draft.text===v.text&&ids(row.draft.files)===ids(v.files)&&refs(row.draft.refs)===refs(v.refs))return row
@@ -472,12 +479,22 @@ export function reconcileDraft(f){
   }
   if(ed.local){
     if(f.offline||s.offline)return
-    if(f.version!==ed.local.version||f.generation!==ed.local.generation||f.target!==ed.local.target){
-      conflict(ed,f)
+    if(!sameDraftRecipient(ed.local,f))return conflict(ed,f)
+    const recovery=draftRecovery(ed.local,f)
+    if(recovery==='same'&&ed.count===ed.saved&&!ed.error&&!ed.conflict&&
+      !ed.files.length&&!ed.refs.length&&$('#msg').value===ed.local.text){
+      clearOutboxDraft(ed.id,ed.local)
+      ed.local=null
+      ed.version=f.version
       return
     }
-    if(ed.count===ed.saved)changed()
-    return
+    if(ed.count===ed.saved){
+      if(recovery!=='save')return conflict(ed,f)
+      changed()
+      return
+    }
+    // Une mise à jour en direct peut annoncer notre écriture avant sa réponse.
+    // Laisser la vérification ci-dessous attendre le résultat de cette écriture.
   }
   if(f.version<=ed.version&&ed.generation===f.generation)return
   if(ed.saved===ed.count&&!ed.error){
@@ -529,7 +546,9 @@ async function resolveDraft(){
       const both=choice==='both'
       const text=both?[f.draft.text,local].filter(Boolean).join('\n\n'):local
       const files=both?[...new Map([...f.draft.files,...ed.files].map(file=>[file.id,file])).values()]:ed.files
-      await api.draft({id:f.id,text,files,refs:both?[...(f.draft.refs||[]),...ed.refs].slice(0,8):ed.refs,version:f.version,generation:f.generation})
+      const refs=both?combineReferences(f.draft.refs,ed.refs):ed.refs
+      await api.draft({id:f.id,text,files,refs,version:f.version,generation:f.generation,
+        target:f.target,recipient:f.offlineRecipient??undefined})
     }
     if(ed.local)clearOutboxDraft(ed.id,ed.local)
     await go('reload',{resetDraft:true})
@@ -633,6 +652,7 @@ async function send(pieceChoice=null){
   try{
     if(ed.issue)showIssue(ed,null)
     updateButtons()
+    measureFrame('reaction',clicked,()=>editor===ed&&s.f?.id===f.id)
     if(localDraft()){
       const field=$('#msg')
       await stageOutbox({...f,version:ed.version,generation:ed.generation,

@@ -1,3 +1,4 @@
+import {manualModel} from '../renderer/model-confirmation.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -36,7 +37,7 @@ test('les niveaux de tous les comptes sont réunis et un modèle épuisé le dit
 test('un clic explicite confirme le modèle pour le fil même sans machine imposée',async()=>{
   const {missionArgs,bridgeProblem}=await import('../main/bridge.mjs')
   const {choose,deltas}=await import('data:text/javascript,'+encodeURIComponent(
-    part('const axes=','const choice=')+part('const manualModel','export function allowance')+
+    part('const axes=','const choice=')+'const manualModel='+JSON.stringify(manualModel)+';'+part('function deltas','export function allowance')+
     part('export function modelLabel','const rights=')+'export {choose,deltas}'))
   const base={root:'/projet',text:'Question',head:'1'.repeat(40),key:'essai'}
   for(const [engine,model] of [['codex','gpt-6.3-astra'],['claude','claude-opus-5-6'],['claude','claude-fable-5-2'],['antigravity','gemini-4-neon-high']]){
@@ -49,12 +50,16 @@ test('un clic explicite confirme le modèle pour le fil même sans machine impos
     assert.equal(saved.engine,engine)
     const args=missionArgs(base,{...previous,...saved},all)
     assert.equal(args.pin?.model,model)
+    const costly=all.map(m=>({...m,tier:'S'}))
+    assert.throws(()=>missionArgs(base,previous,costly),/quota.*sélecteur/i)
+    assert.equal(missionArgs(base,{...previous,...saved},costly).pin.model,model)
     assert.ok(args.pin.strict&&args.pin.reason.length>=12&&args.pin.reason.length<=240)
     assert.equal(args.pin.machine_id,undefined)
     assert.equal(args.machine_id,undefined)
     assert.equal(args.workspace.strategy,'worktree')
     assert.equal(args.quota_fallback_authorized,false)
-    assert.equal(missionArgs(base,previous,all).pin,undefined)
+    if(engine==='antigravity')assert.equal(missionArgs(base,previous,all).pin,undefined)
+    else assert.throws(()=>missionArgs(base,previous,all),/quota.*sélecteur/i)
     assert.equal(choose(m,'high',previous).reason,'')
     assert.equal(choose(m,'high',selected).reason,selected.reason)
   }

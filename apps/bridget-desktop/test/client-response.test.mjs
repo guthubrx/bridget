@@ -34,3 +34,12 @@ test('un refus explicite du service reste visible sans deuxième appel',async t=
   await assert.rejects(client.tree(),/Poste inconnu/)
   assert.equal(fetch.mock.callCount(),1)
 })
+
+test('la perte de la préférence de vue se distingue du refus du poste sans nouvel envoi',async t=>{
+  const fetch=t.mock.method(globalThis,'fetch',async()=>{throw Error('coupure')})
+  await assert.rejects(client.view({thread:'fil'}),{transportInterrupted:true})
+  assert.equal(fetch.mock.callCount(),1)
+  fetch.mock.mockImplementation(async()=>Response.json({ok:false,error:'Poste inconnu.'},{status:403}))
+  await assert.rejects(client.view({thread:'fil'}),e=>e.status===403&&!e.transportInterrupted)
+  assert.equal(fetch.mock.callCount(),2)
+})

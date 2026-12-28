@@ -15,6 +15,27 @@ pub(crate) fn private_connection(path: &Path) -> Result<Connection, String> {
     crate::environment::ensure_private_directory(&parent)?;
     crate::environment::validate_path(path)?;
     let path = parent.join(path.file_name().ok_or("spool_name_missing")?);
+    // Un journal existant participe à la récupération dès la première lecture.
+    // Ne jamais l'ouvrir sous une autre identité ni créer une base de remplacement.
+    let private = |m: &std::fs::Metadata| {
+        m.is_file()
+            && m.uid() == bridget_transport::fsutil::effective_uid()
+            && m.mode() & 0o077 == 0
+            && m.nlink() == 1
+    };
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match std::fs::symlink_metadata(sidecar) {
+            Ok(m) if !private(&m) => return Err("spool_private_file_required".into()),
+            Ok(_) if !path.try_exists().map_err(|e| e.to_string())? => {
+                return Err("spool_database_missing".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -25,11 +46,7 @@ pub(crate) fn private_connection(path: &Path) -> Result<Connection, String> {
         .open(&path)
         .map_err(|e| e.to_string())?;
     let m = file.metadata().map_err(|e| e.to_string())?;
-    if !m.is_file()
-        || m.uid() != bridget_transport::fsutil::effective_uid()
-        || m.mode() & 0o077 != 0
-        || m.nlink() != 1
-    {
+    if !private(&m) {
         return Err("spool_private_file_required".into());
     }
     let conn = Connection::open_with_flags(
@@ -47,6 +64,25 @@ pub(crate) fn private_connection(path: &Path) -> Result<Connection, String> {
 pub(crate) struct DeliverySpool {
     conn: Connection,
     instance: String,
+}
+
+// Normaliser seulement une copie pour comparer deux remises. Ne jamais
+// réécrire l'origine, la durée ou les libellés de la première enveloppe.
+pub(crate) fn normalize_replay_metadata(
+    old: &mut bridget_core::BridgetMessage,
+    new: &bridget_core::BridgetMessage,
+) {
+    old.deadline_at = new.deadline_at;
+    old.from_display_name = new.from_display_name.clone();
+    old.thread_display_title = new.thread_display_title.clone();
+    // L'attestation de l'utilisateur est relue à chaque remise : Bridget Desktop
+    // peut avoir redémarré entre deux tentatives. Toute autre origine reste figée.
+    let user = |origin: &Option<bridget_core::MessageOrigin>| {
+        matches!(origin, None | Some(bridget_core::MessageOrigin::Human))
+    };
+    if user(&old.origin) && user(&new.origin) {
+        old.origin = new.origin;
+    }
 }
 
 /// Les libellés et le délai de tour sont recalculés à la reconnexion.
@@ -72,17 +108,7 @@ pub(crate) fn reconcile_delivery_replay(
     else {
         return Err("spool_idempotent_delivery_required".into());
     };
-    old.deadline_at = new.deadline_at;
-    old.from_display_name = new.from_display_name.clone();
-    old.thread_display_title = new.thread_display_title.clone();
-    // L'attestation de l'utilisateur est relue à chaque remise : Bridget Desktop
-    // peut avoir redémarré entre deux tentatives. Toute autre origine reste figée.
-    let user = |origin: &Option<bridget_core::MessageOrigin>| {
-        matches!(origin, None | Some(bridget_core::MessageOrigin::Human))
-    };
-    if user(&old.origin) && user(&new.origin) {
-        old.origin = new.origin;
-    }
+    normalize_replay_metadata(old, new);
     *old_mid = *new_mid;
     if serde_json::to_vec(&comparable).map_err(|e| e.to_string())?
         != serde_json::to_vec(incoming).map_err(|e| e.to_string())?
@@ -265,6 +291,37 @@ mod tests {
         let linked_file = root.join("linked.sqlite");
         std::os::unix::fs::symlink(&path, &linked_file).unwrap();
         assert!(private_connection(&linked_file).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn spool362_preserves_orphan_journal_and_requires_private_files() {
+        let root = Path::new("/tmp").join(format!("p362-{}", uuid::Uuid::new_v4().simple()));
+        crate::environment::ensure_private_directory(&root).unwrap();
+        let db = root.join("inbox.sqlite");
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let journal = root.join(format!("inbox.sqlite{suffix}"));
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&journal)
+                .unwrap();
+            std::fs::write(&journal, b"preuve").unwrap();
+            assert_eq!(
+                private_connection(&db).err().as_deref(),
+                Some("spool_database_missing")
+            );
+            assert!(!db.exists());
+            let other = root.join("other");
+            std::fs::hard_link(&journal, &other).unwrap();
+            assert_eq!(
+                private_connection(&db).err().as_deref(),
+                Some("spool_private_file_required")
+            );
+            assert_eq!(std::fs::read(&journal).unwrap(), b"preuve");
+            std::fs::remove_file(other).unwrap();
+            std::fs::remove_file(journal).unwrap();
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
     fn frame(id: &str) -> DaemonToWrapper {

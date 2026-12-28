@@ -7931,7 +7931,7 @@ fn cmd_agent_tracking(args: &[String]) {
     use bridget_transport::agent_tracking::AgentTrackingRequest;
     let failed = || {
         eprintln!(
-            "usage: bridget agents sleep|wake <UUID> [--local-only|--synchronize] [--request-id <UUID>] [--revision <n>] [--json]"
+            "usage: bridget agents sleep|wake <UUID> [--local-only|--synchronize] [--if-unassigned pour sleep] [--request-id <UUID>] [--revision <n>] [--json]"
         );
         crate::cli_table::exit(2);
     };
@@ -7941,11 +7941,13 @@ fn cmd_agent_tracking(args: &[String]) {
     };
     let mut request_id = uuid::Uuid::new_v4().to_string();
     let mut synchronize = None;
+    let mut protect_roles = false;
     let mut revision = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => {}
+            "--if-unassigned" if args[0] == "sleep" && !protect_roles => protect_roles = true,
             "--local-only" if synchronize.is_none() => synchronize = Some(false),
             "--synchronize" if synchronize.is_none() => synchronize = Some(true),
             "--request-id" => {
@@ -7978,6 +7980,7 @@ fn cmd_agent_tracking(args: &[String]) {
             agent_id: agent.clone(),
             dormant: args[0] == "sleep",
             synchronize,
+            protect_roles,
             expected_revision: revision,
         },
     ) {

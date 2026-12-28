@@ -1,4 +1,6 @@
 // Une seule action de la fenêtre au lecteur du poste. Aucun compte réel.
+import {EventEmitter} from 'node:events'
+import {stopFollowed} from '../main/followed-turn.mjs'
 import assert from 'node:assert/strict'
 import {createHash,randomUUID} from 'node:crypto'
 import {readFileSync,writeFileSync} from 'node:fs'
@@ -135,17 +137,38 @@ try{
   await page.waitForSelector('[data-act=heldNow]')
   assert.equal(directed.length,0)
   const id=await page.getAttribute('.heldRow','data-held')
+  const actions=station.service.actions,interruptions=[],stop=actions.stop
+  actions.stop=(thread,expected,reserve)=>stopFollowed(actions,thread,expected,async()=>{
+    const socket=new EventEmitter()
+    socket.send=packet=>{
+      const command=JSON.parse(packet)
+      interruptions.push(command.payload)
+      socket.emit('message',JSON.stringify({_tag:'Exit',requestId:command.id,exit:{_tag:'Success',value:{sequence:42}}}))
+    }
+    socket.terminate=()=>{}
+    return socket
+  },reserve)
   await page.click('[data-act=heldNow]')
+  await page.waitForFunction(()=>document.querySelector('.heldRow')&&!document.querySelector('[data-act=heldNow]'))
+  actions.stop=stop
+  assert.deepEqual(interruptions.map(x=>[x.type,x.runId]),[['run.interrupt','a4']])
+  assert.equal(directed.length,0)
+  sample.db.prepare("UPDATE "+prefix+"runs SET completed_at='2026-01-02T18:35:12Z',status='interrupted' WHERE run_id='a4'").run()
+  await actions.release(thread.id)
   await page.waitForSelector('.heldRow',{state:'detached'})
   assert.equal(directed.length,1)
   assert.equal(directed[0].to,address)
   assert.equal(directed[0].id,id)
-  assert.equal(directed[0].intent,'steer')
+  assert.equal(directed[0].intent,undefined)
   const instruction=page.locator('.mine').filter({hasText:'Vérifie aussi le plan'})
   await instruction.waitFor()
   assert.equal(await instruction.count(),1)
   assert.equal(await instruction.locator('.mineActions small').count(),0)
   step='survol des pièces en attente sans déclencher la remise'
+  sample.turn('a',5,[sample.user],'running')
+  sample.db.exec("UPDATE "+prefix+"runs SET completed_at=NULL WHERE run_id='a5'")
+  await page.reload()
+  await page.waitForSelector('.stopTurn')
   const [picker]=await Promise.all([page.waitForEvent('filechooser'),page.click('.composer [data-act="attach"]')])
   await picker.setFiles(['Façade.png','Plan.png'].map(name=>({name,mimeType:'image/png',buffer:png(512)})))
   await page.waitForFunction(()=>document.querySelectorAll('.composerThumb img').length===2)

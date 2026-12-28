@@ -1,3 +1,4 @@
+import {threadDependencies} from './thread-dependencies.mjs'
 import {Worker,workerData,parentPort} from 'node:worker_threads'
 import {Store} from './store.mjs'
 import {join} from 'node:path'
@@ -35,12 +36,11 @@ export function removeThread(store,workspace,{id,agent,title,version,updated},ge
     writable(store,f.agent,generation)
     requireThat(f.agent===agent&&f.version===version&&f.updated===updated&&f.title===title,
       'Le fil a changé. Vérifiez son contenu avant de le supprimer.')
-    requireThat(!store.one("SELECT 1 FROM jobs WHERE thread=? AND phase NOT IN ('finished','cancelled','failed','refused') LIMIT 1",id)
-      &&!store.one('SELECT 1 FROM waiting WHERE thread=? LIMIT 1',id),
-    'Terminez le travail et traitez les messages en attente avant de supprimer ce fil.')
-    requireThat(!store.one(`SELECT 1 FROM messages WHERE thread=? AND json_extract(meta,'$.origin')='t3'
-      AND json_extract(meta,'$.status') IN ('queued','pending','running','starting','preparing','waiting') LIMIT 1`,id),
-    'Une réponse est en cours dans le fil source. Attendez sa fin.')
+    const pending=threadDependencies(store,id)
+    requireThat(!pending.active&&!pending.queued,
+      'Terminez le travail et traitez les messages en attente avant de supprimer ce fil.')
+    requireThat(!pending.following,'Une réponse est en cours dans le fil source. Attendez sa fin.')
+    requireThat(!pending.localGrants,'Vérifiez les rappels autorisés et leurs reçus avant de supprimer ce fil.')
     const copies=store.all(`SELECT DISTINCT file FROM (
       SELECT json_extract(j.value,'$.id') file FROM messages m,json_each(m.files) j WHERE m.thread=?
       UNION SELECT json_extract(j.value,'$.id') FROM threads t,json_each(t.draft,'$.files') j WHERE t.id=?

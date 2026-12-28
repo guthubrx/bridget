@@ -1,10 +1,11 @@
+import {refreshBatch,measureFrame} from './timings.mjs'
 import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
 import {startDiffusion,sharing} from './diffusion.mjs'
 import {startVault,vaultNotice} from './vault-ui.mjs'
 import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
-import { initialize,beginView,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
+import { initialize,beginView,interruptedRead,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
 import { latestDraft,mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
@@ -18,8 +19,8 @@ import { startSilenio } from './silenio-ui.mjs'
 import { prepareWork,startMissions } from './mission.mjs'
 import { startBranches } from './branches.mjs'
 import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
-import { createReceiptReader } from './checks.mjs'
-import { openOutbox,drainOutbox } from './outbox.mjs'
+import { checkConnection,createReceiptReader } from './checks.mjs'
+import { openOutbox,drainOutbox,resumeOutbox } from './outbox.mjs'
 import { keepEdits } from './documents.mjs'
 import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,panePage,tileEvent } from './mosaic.mjs'
 import { startFollowVoice } from './follow-voice.mjs'
@@ -27,7 +28,10 @@ import { startFollowVoice } from './follow-voice.mjs'
 let refreshEpoch=0, reloadEpoch=0
 let lastContact=Date.now()
 function availability(time){
+  // Une lecture commencée avant la coupure peut finir après le signal hors ligne.
+  if(browser&&navigator.onLine===false)time||=lastContact
   if(!!time!==!!s.offline){
+    s.online.clear()
     clearReports()
     s.pendingIssues=null
     s.quota=null
@@ -36,6 +40,12 @@ function availability(time){
   setReadOnly(s.offline)
   if(s.offline)dismissInterruptedRead()
   else lastContact=Date.now()
+}
+function markOffline(){
+  availability(lastContact)
+  controls()
+  navigation()
+  header()
 }
 async function refresh({keepRevision=false}={}){
   const rev=++refreshEpoch
@@ -46,7 +56,7 @@ async function refresh({keepRevision=false}={}){
   if(keepRevision&&prevRevision)s.revision=prevRevision
   availability(s.f?.offline||tree.offline)
   s.p=project(s.p?.id)||null
-  for(const p of s.projects)if(!enabled('bridget',p)){s.children.delete(p.id);observed.delete(p.id)}
+  for(const p of s.projects)if(!enabled('bridget',p)){s.children.delete(p.id);observed.delete(p.id);s.online.delete(p.id)}
   refreshChildren()
   navigation()
   header()
@@ -54,7 +64,7 @@ async function refresh({keepRevision=false}={}){
   if(!s.f)homeScreen()
   fit()
 }
-async function reload({resetDraft=false,end=false,background=false}={}){
+async function reload({resetDraft=false,end=false,background=false,observed}={}){
   const before=s.f,epoch=viewEpoch,token=++reloadEpoch
   if(!before)return refresh()
   // Une actualisation peut commencer après le clic mais avant le changement
@@ -93,6 +103,14 @@ async function reload({resetDraft=false,end=false,background=false}={}){
   await refresh()
   if(epoch!==viewEpoch||s.f!==f)return
   renderConversation({end})
+  if(observed!==undefined&&!s.offline){
+    const same=()=>s.f===f&&epoch===viewEpoch
+    measureFrame('visual',observed,same)
+    if(reconnected!==null){
+      measureFrame('online',reconnected,same)
+      reconnected=null
+    }
+  }
   markVisible()
   if(!background||changed||f.jobs.some(j=>j.task&&done(j)&&!before.jobs.some(k=>k.key===j.key&&done(k))))prepareWork()
   if(s.panel?.type==='receipts'){
@@ -101,9 +119,11 @@ async function reload({resetDraft=false,end=false,background=false}={}){
   }
 }
 async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,passage,restoring=false,layout,fromAgent}){
+  const opened=performance.now()
   // Réserver le choix dès le clic. Un autre clic peut le remplacer pendant la sauvegarde.
   if(!id)keepEdits(null)
   const ticket=beginView()
+  reconnected=null
   await saveForView(ticket)
   if(ticket!==viewEpoch)return
   const f=id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
@@ -164,10 +184,23 @@ async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,pas
     }
     mountComposer()
     if(link?.message||passage)await go('showPassage',link?.message||passage,link?.focus)
-    else {renderConversation({end:true});restorePosition()}
+    else {
+      renderConversation({end:true})
+      restorePosition()
+      if(!restoring&&!f.offline)measureFrame('open',opened,()=>s.f===f&&ticket===viewEpoch)
+    }
     prepareWork()
   }else homeScreen()
-  await refresh()
+  // Le fil vient d'être lu et affiché. Une coupure pendant la relecture
+  // de la colonne ou l'enregistrement de la vue ne doit plus le fermer.
+  try{await refresh()}
+  catch(error){
+    if(ticket!==viewEpoch)return
+    if(!browser||!f||s.f!==f||error.code!==interruptedRead||
+      error.status&&![502,503,504].includes(error.status))throw error
+    markOffline()
+    fit()
+  }
   if(ticket!==viewEpoch)return
   if(f&&!$('#find').value){
     const list=$('.as-nav-stack'),row=$('[aria-current="true"]',list)?.getBoundingClientRect()
@@ -179,12 +212,17 @@ async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,pas
   if(receipt&&!s.screen)await go('panel',receipt)
   else{
     if(s.panel&&['kairn','files','receipts','alerts'].includes(s.panel.type))renderPanel().catch(fail)
-    await saveView()
+    try{await saveView()}
+    catch(error){
+      if(ticket!==viewEpoch)return
+      if(!browser||!f||s.f!==f||!error.transportInterrupted)throw error
+      markOffline()
+    }
   }
   if(ticket!==viewEpoch||s.screen)return
   if(browser&&f&&!restoring)rememberPage(f.id,current?.id,passage||link?.message)
   $('#msg')?.focus({preventScroll:true})
-  if(enabled('bridget')&&s.p)connect(s.p)
+  if(enabled('bridget')&&s.p)checkConnection(s,api,s.p.id)
 }
 
 const observed=new Map()
@@ -208,13 +246,14 @@ async function refreshChildren(){
   const labels=values=>values.map(({id,agent,address,linked,name,phase})=>[id,agent,address,linked,name,phase])
   if(JSON.stringify(labels(before))!==JSON.stringify(labels(rows))&&!$('#find').value)navigation()
 }
-const checking=new Set()
-function connect(p){
-  if(s.offline||checking.has(p.id)||s.online.get(p.id)===true||!enabled('bridget',p))return
-  checking.add(p.id)
-  api.connect({id:p.id}).then(r=>s.online.set(p.id,r.connected)).catch(e=>s.online.set(p.id,e.message)).finally(()=>checking.delete(p.id))
-}
 const readReceipts=createReceiptReader()
+function flushOutbox(){
+  if(!browser)return
+  drainOutbox(row=>api.queueOffline(row),accepted=>{
+    if(accepted)changed({type:'remote-change'})
+    else renderConversation()
+  },()=>!document.hidden&&!s.sending&&!s.offline&&!s.stopping&&limitedUntil<=Date.now()).catch(fail)
+}
 let pollTimer=null
 function schedulePoll(ms){
   clearTimeout(pollTimer)
@@ -232,20 +271,12 @@ function poll(){
     if(!document.hidden&&!s.sending)api.changes().then(v=>{
       if(s.noTree){location.reload();return}
       if(v.revision!==s.revision||s.offline||limitedUntil>lastContact)changed({type:'remote-change'})
-      else{
-        lastContact=Date.now()
-        drainOutbox(row=>api.queueOffline(row),accepted=>{
-          if(accepted)changed({type:'remote-change'})
-          else renderConversation()
-        },()=>!s.offline&&!s.stopping).catch(fail)
-      }
+      else lastContact=Date.now()
+      flushOutbox()
     }).catch(error=>{
       if(error.status===429)return fail(error)
       if(s.offline)return
-      availability(lastContact)
-      controls()
-      navigation()
-      header()
+      markOffline()
       if(s.screen&&s.screen!=='tools')doAction('paintOverview',{top:$('#overview').scrollTop})
     })
     // Tant que le flux temps réel SSE est actif et le poste en ligne, espacer le filet de sécurité à 15 s.
@@ -260,31 +291,31 @@ function poll(){
   const jobs=s.jobs.filter(j=>j.kind!=='local'&&enabled('bridget',project(j.project))&&j.phase!=='emitted')
   readReceipts(jobs,async j=>{
     if(s.stopping||!enabled('bridget',project(j.project)))return false
-    try{await api.inspect({key:j.key});s.online.set(j.project,true)}
-    catch(e){s.online.set(j.project,e.message);return false}
+    // Un reçu peut être lu sur disque sans avoir ouvert la liaison.
+    try{await api.inspect({key:j.key})}
+    catch{return false}
   }).catch(fail)
   schedulePoll(jobs.length?5500:11000)
 }
-let scheduled,pendingReloadThread=false
+let reconnected=null
+const requestUpdate=refreshBatch(async({thread,start})=>{
+  try{
+    if(s.sending)await s.sending
+    if(s.stopping)return
+    const pending=JSON.stringify(s.jobs),wasOffline=!!s.offline
+    if(thread||!s.f)await reload({background:true,observed:start})
+    else await refresh({keepRevision:true})
+    if(wasOffline&&!s.offline){resumeOutbox();flushOutbox()}
+    const retry=wasOffline&&!s.offline&&s.screen&&s.screen!=='tools'
+    const live=s.screen==='attention'||s.screen==='activity'&&s.activity.tab==='missions'
+    if(!s.settingsOpen&&!$('#modal')&&!$('#popup')&&(retry||live&&pending!==JSON.stringify(s.jobs)))
+      await go('paintOverview',{top:$('#overview').scrollTop})
+  }catch(error){fail(error)}
+})
 function changed(e){
   if(s.stopping)return
   if(e?.type==='job'&&done(e))s.streams.delete(e.key)
-  if(!s.f||!e?.thread||s.f.id===e.thread)pendingReloadThread=true
-  clearTimeout(scheduled)
-  scheduled=setTimeout(()=>{
-    if(s.stopping)return
-    if(s.sending){changed(e);return}
-    const needThread=pendingReloadThread||!s.f
-    pendingReloadThread=false
-    const pending=JSON.stringify(s.jobs),wasOffline=!!s.offline
-    const step=needThread?reload({background:true}):refresh({keepRevision:true})
-    step.then(()=>{
-      const retry=wasOffline&&!s.offline&&s.screen&&s.screen!=='tools'
-      const live=s.screen==='attention'||s.screen==='activity'&&s.activity.tab==='missions'
-      if(!s.settingsOpen&&!$('#modal')&&!$('#popup')&&(retry||live&&pending!==JSON.stringify(s.jobs)))
-        return go('paintOverview',{top:$('#overview').scrollTop})
-    }).catch(fail)
-  },100)
+  requestUpdate(!s.f||!e?.thread||s.f.id===e.thread)
 }
 async function incoming(e){
   if(e?.type==='vault-request')return vaultNotice()
@@ -293,6 +324,7 @@ async function incoming(e){
   if(e?.type==='stream-disconnected'){schedulePoll(120);return}
   if(e?.station&&current?.id&&e.station!==current.id)return
   if(!browser&&current&&!current.local&&!e?.station&&!['closing','shortcut','service-ready','confirmed','terminal','terminal-exit','url'].includes(e.type))return
+  if(e.type==='service-ready')s.online.clear()
   if(e.type==='closing'){
     s.stopping=true
     try{
@@ -349,6 +381,7 @@ async function start(){
   startTransfers()
   startMissions()
   startOverview()
+  if(browser)window.addEventListener('offline',markOffline)
   api.listen(e=>incoming(e).catch(fail))
   const route=browser&&destinationOf(location.hash)
   const id=route?.id||firstThread()||initial.thread
@@ -391,11 +424,15 @@ async function start(){
   })
   if(browser){
     window.addEventListener('storage',e=>{if(e.key?.startsWith('bridget.envois.'))renderConversation()})
-    window.addEventListener('offline',()=>{availability(lastContact);controls();navigation();header()})
     window.addEventListener('pagehide',()=>go('save').catch(fail))
-    window.addEventListener('online',()=>changed({type:'remote-change'}))
+    window.addEventListener('online',()=>{
+      reconnected=s.f&&!document.hidden?performance.now():null
+      schedulePoll(100)
+      changed({type:'remote-change'})
+    })
   }
   await api.ready()
+  flushOutbox()
   startFollowVoice()
   schedulePoll(1200)
 }

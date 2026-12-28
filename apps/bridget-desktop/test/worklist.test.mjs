@@ -54,3 +54,12 @@ test('un quota ou une suspension n’est pas un échec et la fin prime sur une a
   assert.equal(stage({state:'failed',paused:true}),'error')
   assert.equal(stage({state:'working',retained:true}),'other')
 })
+
+test('une remise en attente reste dans le groupe des missions ouvertes',()=>{
+  const pending={id:'a',state:'mission_pending',group:'groupe',created:1}
+  const done={id:'b',state:'finished',group:'groupe',ended:2}
+  assert.deepEqual(missionGroups([done,pending],{state:'working'}),[[pending]])
+  assert.equal(stage({...pending,ended:3}),'ended')
+  assert.equal(stage({...pending,paused:true}),'pause')
+  assert.equal(stage({...pending,retained:true}),'other')
+})

@@ -370,32 +370,7 @@ fn wake361_expiration_compatibility_and_owner_budget() {
     )
     .unwrap();
     let store = Store::open(&dir.join("wake.sqlite")).unwrap();
-    let mut s = WakeSchedule {
-        schedule_id: uuid::Uuid::new_v4().to_string(),
-        owner: "owner0".into(),
-        owner_project: None,
-        owner_native: None,
-        target: WakeTarget::SelfTarget {},
-        cadence: WakeCadence::Interval { seconds: 60 },
-        label: String::new(),
-        anchor_at: 0,
-        next_at: 60,
-        timezone: "UTC:0".into(),
-        next_calendar_date: None,
-        previous_calendar_date: None,
-        occurrence: None,
-        cancelled_at: None,
-        probe: None,
-        watch: None,
-        last_probe_digest: None,
-        last_probe_exit: None,
-        last_probe_at: None,
-        last_wake_at: None,
-        last_activity_at: None,
-        last_path_digest: None,
-        probe_suppressed_count: 0,
-    };
-
+    let mut s = limited_schedule362();
     let legacy = s.clone();
     store.create_wake_schedule(&legacy).unwrap();
     assert!(store.wake_limit(&legacy, 0).unwrap().is_none());
@@ -488,6 +463,425 @@ fn wake361_expiration_compatibility_and_owner_budget() {
         Some(86460)
     );
     assert!(super::super::wake_limits::reserve(store.connection(), &s, "after", 86460).unwrap());
+    assert_eq!(
+        store.wake_schedule(&legacy.schedule_id).unwrap().unwrap(),
+        legacy
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn desktop362_wake_retains_only_the_original_profile_authority() {
+    use crate::agent_profile::{
+        AgentProfileStore,
+        personal::{PersonalInbox, ProfileBinding, project_scope},
+    };
+    use bridget_transport::protocol::CommunicationProject;
+    let id = || uuid::Uuid::new_v4().to_string();
+    let dir = std::env::temp_dir().join(format!("bridget-wake362-{}", id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(
+        &dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let path = dir.join("wake.sqlite");
+    let store = Store::open(&path).unwrap();
+    let mut registry = AgentProfileStore::open(&path).unwrap();
+    let operator = id();
+    let profile = id();
+    let project = CommunicationProject {
+        host: "machine-test".into(),
+        root: "/projet".into(),
+    };
+    let scope = project_scope(&project).unwrap();
+    registry.ensure_agent_ids([&operator]).unwrap();
+    let b = ProfileBinding {
+        operator: &operator,
+        profile: &profile,
+        project: &scope,
+        generation: 0,
+    };
+    let address = registry.reserve_personal_address(b).unwrap();
+    let mut s = WakeSchedule {
+        schedule_id: id(),
+        owner: operator.clone(),
+        owner_project: Some(project),
+        owner_native: None,
+        target: WakeTarget::Agent {
+            id: address.address.clone(),
+        },
+        cadence: WakeCadence::Interval {
+            seconds: i64::MAX as u64 / 2,
+        },
+        label: "Reprendre la vérification".into(),
+        anchor_at: 0,
+        next_at: 60,
+        timezone: "UTC:0".into(),
+        next_calendar_date: None,
+        previous_calendar_date: None,
+        occurrence: None,
+        cancelled_at: None,
+        probe: None,
+        watch: None,
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: None,
+        last_path_digest: None,
+        probe_suppressed_count: 0,
+    };
+    let grant = PersonalInbox {
+        binding: b,
+        address: &address.address,
+        revision: address.revision,
+    };
+    let mut wrong = s.clone();
+    wrong.owner = id();
+    assert!(
+        store
+            .insert_bound_wake(&wrong, Some(Some(60)), Some(grant))
+            .is_err()
+    );
+    wrong = s.clone();
+    wrong.owner_project.as_mut().unwrap().root = "/ailleurs".into();
+    assert!(
+        store
+            .insert_bound_wake(&wrong, Some(Some(60)), Some(grant))
+            .is_err()
+    );
+    assert!(store.insert_wake(&s, None).is_err());
+    assert!(store.wake_schedule(&s.schedule_id).unwrap().is_none());
+    assert!(store.insert_wake(&s, Some(Some(60))).is_err());
+    store
+        .insert_bound_wake(&s, Some(Some(60)), Some(grant))
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let check = |s: &WakeSchedule| store.wake_profile_current(s).unwrap();
+    assert!(check(&s));
+    wrong = s.clone();
+    wrong.label.push('!');
+    assert!(!check(&wrong));
+    assert!(!store.replace_wake_schedule(&operator, &wrong).unwrap());
+    wrong = s.clone();
+    wrong.target = WakeTarget::SelfTarget {};
+    assert!(!check(&wrong));
+    wrong.target = WakeTarget::Agent { id: id() };
+    assert!(!check(&wrong));
+    let archived = registry.set_personal_archive(b, &address, true).unwrap();
+    assert!(!check(&s));
+    let reopened = registry.set_personal_archive(b, &archived, false).unwrap();
+    assert!(!check(&s));
+    let event = FrozenWake {
+        version: 1,
+        source: WakeSource::Scheduled,
+        target: s.target.clone(),
+        owner: s.owner.clone(),
+        owner_project: s.owner_project.clone(),
+        owner_native: None,
+        due_at: 60,
+        issued_at: 60,
+        grace_until: 660,
+        id: format!("wake:{}:60", s.schedule_id),
+        label: s.label.clone(),
+        body: format!("Réveil programmé par {}\n{}", s.owner, s.label),
+        canonical_bytes: Vec::new(),
+        thread_operation_id: None,
+        delivery_id: None,
+        phase: WakePhase::Prepared,
+    };
+    let freeze = |s: &WakeSchedule, w: &FrozenWake| {
+        store
+            .freeze_wake_occurrence(&s.schedule_id, 60, "UTC:0", "UTC:0", w, 120, None, None)
+            .unwrap()
+    };
+    assert!(!freeze(&s, &event));
+    assert_eq!(store.wake_limit(&s, 60).unwrap().unwrap().prepared, 0);
+    s.schedule_id = id();
+    assert!(
+        store
+            .insert_bound_wake(&s, Some(Some(60)), Some(grant))
+            .is_err()
+    );
+    assert!(store.wake_schedule(&s.schedule_id).unwrap().is_none());
+    let current = PersonalInbox {
+        revision: reopened.revision,
+        ..grant
+    };
+    store
+        .insert_bound_wake(&s, Some(Some(60)), Some(current))
+        .unwrap();
+    let fresh = FrozenWake {
+        id: format!("wake:{}:60", s.schedule_id),
+        ..event
+    };
+    let mut forged = fresh.clone();
+    forged.body.push('!');
+    assert!(!freeze(&s, &forged));
+    forged = fresh.clone();
+    forged.issued_at = forged.grace_until;
+    assert!(!freeze(&s, &forged));
+    forged = fresh.clone();
+    forged.due_at += 1;
+    forged.issued_at += 1;
+    forged.grace_until += 1;
+    forged.id = format!("wake:{}:61", s.schedule_id);
+    assert!(!freeze(&s, &forged));
+    assert_eq!(store.wake_limit(&s, 60).unwrap().unwrap().prepared, 0);
+    assert!(freeze(&s, &fresh));
+    assert!(!freeze(&s, &fresh));
+    assert_eq!(store.wake_limit(&s, 60).unwrap().unwrap().prepared, 1);
+    let mut frozen = store.wake_schedule(&s.schedule_id).unwrap().unwrap();
+    assert!(check(&frozen));
+    frozen.occurrence.as_mut().unwrap().body.push('!');
+    assert!(!check(&frozen));
+    registry.set_personal_archive(b, &reopened, true).unwrap();
+    assert!(!check(
+        &store.wake_schedule(&s.schedule_id).unwrap().unwrap()
+    ));
+    drop(registry);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn limited_schedule362() -> WakeSchedule {
+    WakeSchedule {
+        schedule_id: uuid::Uuid::new_v4().to_string(),
+        owner: "owner0".into(),
+        owner_project: None,
+        owner_native: None,
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval { seconds: 60 },
+        label: String::new(),
+        anchor_at: 0,
+        next_at: 60,
+        timezone: "UTC:0".into(),
+        next_calendar_date: None,
+        previous_calendar_date: None,
+        occurrence: None,
+        cancelled_at: None,
+        probe: None,
+        watch: None,
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: None,
+        last_path_digest: None,
+        probe_suppressed_count: 0,
+    }
+}
+
+fn prepared362(s: &WakeSchedule, due: i64) -> FrozenWake {
+    let mut held = FrozenWake {
+        version: 1,
+        source: WakeSource::Scheduled,
+        target: s.target.clone(),
+        owner: s.owner.clone(),
+        owner_project: None,
+        owner_native: None,
+        due_at: due,
+        issued_at: due,
+        grace_until: due + 600,
+        id: format!("wake:{}:{due}", s.schedule_id),
+        label: String::new(),
+        body: String::new(),
+        canonical_bytes: Vec::new(),
+        thread_operation_id: None,
+        delivery_id: None,
+        phase: WakePhase::Prepared,
+    };
+
+    held.freeze_canonical().unwrap();
+    held
+}
+
+#[test]
+fn desktop362_closed_reminder_cannot_be_extended_or_reserved_again() {
+    use bridget_transport::protocol::WakeManagement;
+    let dir = std::env::temp_dir().join(format!("bridget-wake-end362-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(
+        &dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let db = dir.join("wake.sqlite");
+    let store = Store::open(&db).unwrap();
+    let s = limited_schedule362();
+    let id = &s.schedule_id;
+    store.insert_wake(&s, Some(None)).unwrap();
+    let first = prepared362(&s, 60);
+    assert!(
+        store
+            .freeze_wake_occurrence(id, 60, "UTC:0", "UTC:0", &first, 120, None, None)
+            .unwrap()
+    );
+    assert!(
+        store
+            .settle_wake_occurrence(id, &first.id, WakePhase::Confirmed, 120, None)
+            .unwrap()
+    );
+    drop(store);
+    let store = Store::open(&db).unwrap();
+    let current = store.wake_schedule(id).unwrap().unwrap();
+    assert!(
+        store
+            .wake_limit(&current, 70)
+            .unwrap()
+            .unwrap()
+            .expired(&current, 70)
+    );
+    // Le nettoyage périodique n'a pas encore annulé le rappel consommé.
+    // Les mêmes règles s'appliquent aux nouveaux ordres entre ces deux instants.
+    let extended = store
+        .manage_wakes(std::slice::from_ref(id), WakeManagement::Permanent, 70)
+        .is_ok();
+    let repeated = store
+        .freeze_wake_occurrence(
+            id,
+            120,
+            "UTC:0",
+            "UTC:0",
+            &prepared362(&s, 120),
+            180,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!((extended, repeated), (false, false));
+    assert_eq!(store.wake_schedule(id).unwrap().unwrap(), current);
+    let limit = store.wake_limit(&current, 120).unwrap().unwrap();
+    assert_eq!(
+        (limit.prepared, limit.confirmed, limit.owner_prepared_24h),
+        (1, 1, 1)
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn desktop362_silent_probes_and_unknown_outcomes_keep_separate_budgets() {
+    let dir = std::env::temp_dir().join(format!("bridget-wake-meter362-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(
+        &dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let db = dir.join("wake.sqlite");
+    let store = Store::open(&db).unwrap();
+    let legacy = limited_schedule362();
+    store.create_wake_schedule(&legacy).unwrap();
+    let mut s = limited_schedule362();
+    s.probe = Some(serde_json::from_value(serde_json::json!({"argv":["/usr/bin/true"]})).unwrap());
+    let id = &s.schedule_id;
+    store.insert_wake(&s, Some(None)).unwrap();
+    let other = limited_schedule362();
+    store.insert_wake(&other, Some(None)).unwrap();
+    let peer = WakeSchedule {
+        owner: "owner1".into(),
+        ..limited_schedule362()
+    };
+    store.insert_wake(&peer, Some(None)).unwrap();
+    assert!(
+        store
+            .record_wake_probe_suppressed(
+                id,
+                60,
+                "UTC:0",
+                "UTC:0",
+                120,
+                None,
+                None,
+                "silence",
+                Some(0),
+                60
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .wake_limit(&s, 60)
+            .unwrap()
+            .unwrap()
+            .owner_prepared_24h,
+        0
+    );
+    for n in 1..=24 {
+        let due = 60 + n * 60;
+        let wake = prepared362(&s, due);
+        assert!(
+            store
+                .freeze_wake_occurrence(id, due, "UTC:0", "UTC:0", &wake, due + 60, None, None)
+                .unwrap()
+        );
+        let phase = if n == 1 {
+            WakePhase::OutcomeUnknown
+        } else {
+            WakePhase::Confirmed
+        };
+        assert!(
+            store
+                .settle_wake_occurrence(id, &wake.id, phase, due + 60, None)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .settle_wake_occurrence(id, &wake.id, WakePhase::Confirmed, due + 60, None)
+                .unwrap()
+        );
+    }
+    drop(store);
+    let store = Store::open(&db).unwrap();
+    let limits = store.wake_limits(1560).unwrap();
+    let limit = &limits[id];
+    assert_eq!(
+        (limit.prepared, limit.confirmed, limit.owner_prepared_24h),
+        (24, 23, 24)
+    );
+    assert_eq!(
+        store
+            .wake_schedule(id)
+            .unwrap()
+            .unwrap()
+            .probe_suppressed_count,
+        1
+    );
+    assert_eq!(limits[&other.schedule_id].resume_at, Some(86520));
+    assert_eq!(limits[&peer.schedule_id].owner_prepared_24h, 0);
+    assert!(!limits.contains_key(&legacy.schedule_id));
+    assert!(
+        !store
+            .freeze_wake_occurrence(
+                &other.schedule_id,
+                60,
+                "UTC:0",
+                "UTC:0",
+                &prepared362(&other, 1560),
+                1620,
+                None,
+                None
+            )
+            .unwrap()
+    );
+    assert!(
+        store
+            .freeze_wake_occurrence(
+                &peer.schedule_id,
+                60,
+                "UTC:0",
+                "UTC:0",
+                &prepared362(&peer, 1560),
+                1620,
+                None,
+                None
+            )
+            .unwrap()
+    );
     assert_eq!(
         store.wake_schedule(&legacy.schedule_id).unwrap().unwrap(),
         legacy

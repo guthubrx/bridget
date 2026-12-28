@@ -107,7 +107,8 @@ export function populate(profile){
   const f=s.newThread(a.id,task)
   const key=randomUUID(),id=randomUUID(),start=Date.now()-245000
   const question='On peut valider le passage des Ormes ? J’avais demandé 2 cm maximum pour la marche. Où en sont les contrôles de la pente et des façades ?'
-  s.begin({key,thread:f.id,kind:'mission',payload:{target:a.id,name:a.name,question,options:{engine:'codex'}},text:question,version:f.version})
+  s.begin({key,thread:f.id,kind:'mission',payload:{target:a.id,name:a.name,question,options:{engine:'codex'},
+    coverage:{messages:3,shortened:1,older:true,tools:2,failed:1,incomplete:true,accepted:0,declined:1}},text:question,version:f.version})
   s.claim(key)
   s.run('UPDATE jobs SET started=? WHERE key=?',start,key)
   s.run('UPDATE messages SET time=? WHERE job=?',start,key)

@@ -16,17 +16,24 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import time
 from pathlib import Path
 import shlex
-import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from typing import Any
+
+
+_build_spec = importlib.util.spec_from_file_location("bridget_build", Path(__file__).with_name("build.py"))
+assert _build_spec and _build_spec.loader
+build_cache = importlib.util.module_from_spec(_build_spec)
+_build_spec.loader.exec_module(build_cache)
 
 
 DEFAULT_KEEP_DB_BACKUPS = 3
@@ -681,79 +688,77 @@ def clean_local_reproducible_caches(
     temp_bin_paths: list[Path] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Supprime uniquement les binaires temporaires /tmp/bridget-* et caches recréables inactifs."""
+    """Ne retirer que les intermédiaires reconnus, inactifs et de cette livraison."""
     freed = 0
     removed: list[str] = []
     preserved: list[dict[str, str]] = []
+    root = repo_root.resolve(strict=True)
+    target = root / "target"
+    if target.is_symlink() or target.exists():
+        reason = "intermediaires_conserves"
+        if clean_target and build_cache.plain_dir(target):
+            try:
+                # Même budget, mêmes verrous et même observation que lors du build.
+                # Le dossier, les exécutables et les preuves restent en place.
+                size = build_cache.prune(root, 0, 0, dry_run=dry_run, only=target)
+                freed += size
+                if size:
+                    reason = "intermediaires_seuls"
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                reason = "observation_incomplete"
+        preserved.append({"path": str(target), "reason": reason})
 
-    # 1. Binaires temporaires de staging sous <tmpdir>/bridget-{macos,linux}-*.
-    tmp_dir = Path(tempfile.gettempdir())
-    allowed_tmp_parents = {tmp_dir, tmp_dir.resolve()}
-    staging_candidates: set[Path] = set()
-    for pattern in ("bridget-macos-*", "bridget-linux-*"):
-        for match in tmp_dir.glob(pattern):
-            if match.is_file() and not match.is_symlink():
-                staging_candidates.add(match)
-    for explicit in temp_bin_paths or []:
+    # Le préfixe d'un fichier temporaire ne prouve pas qu'il appartient à ce lot.
+    # Un chemin fourni explicitement ne doit jamais faire suivre un lien.
+    tmp = Path(tempfile.gettempdir())
+    candidates = set()
+    for path in temp_bin_paths or []:
+        if path.parent in (tmp, tmp.resolve()) and path.name.startswith(("bridget-linux-", "bridget-macos-")):
+            candidates.add(tmp.resolve() / path.name)
+    scripts = root / "scripts"
+    if build_cache.plain_dir(scripts):
+        for folder in scripts.rglob("__pycache__"):
+            if build_cache.plain_dir(folder):
+                candidates.update(p for p in folder.glob("*.pyc")
+                                  if re.fullmatch(r".+\.cpython-\d+(?:\.opt-\d+)?\.pyc", p.name)
+                                  and (folder.parent / (p.name.split(".cpython-")[0] + ".py")).is_file())
+
+    snapshots = {}
+    for path in sorted(candidates):
         try:
-            resolved = explicit.resolve()
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1:
+                snapshots[path] = info
+                continue
         except OSError:
-            continue
-        if (
-            resolved.parent in allowed_tmp_parents
-            and resolved.name.startswith("bridget-")
-            and resolved.is_file()
-            and not resolved.is_symlink()
-        ):
-            staging_candidates.add(resolved)
-
-    for path in sorted(staging_candidates):
-        sz = dir_size_bytes(path)
-        if not dry_run:
-            path.unlink(missing_ok=True)
-        freed += sz
-        removed.append(str(path))
-
-    # 2. Caches __pycache__ du dépôt (toujours recréables).
-    for pycache in sorted((repo_root / "scripts").rglob("__pycache__")):
-        if pycache.is_dir() and not pycache.is_symlink():
-            sz = dir_size_bytes(pycache)
-            if not dry_run:
-                shutil.rmtree(pycache, ignore_errors=True)
-            freed += sz
-            removed.append(str(pycache))
-
-    # 3. target/ local uniquement si demandé et aucun processus ouvert dessus.
-    target_dir = repo_root / "target"
-    if clean_target and target_dir.is_dir() and not target_dir.is_symlink():
-        busy_lsof = run_cmd(["lsof", "+D", str(target_dir)], timeout=15)
-        busy_cargo = run_cmd(["pgrep", "-x", "cargo"])
-        busy_rustc = run_cmd(["pgrep", "-x", "rustc"])
-        if (
-            (busy_lsof.returncode == 0 and busy_lsof.stdout.strip())
-            or (busy_cargo.returncode == 0 and busy_cargo.stdout.strip())
-            or (busy_rustc.returncode == 0 and busy_rustc.stdout.strip())
-        ):
-            preserved.append({"path": str(target_dir), "reason": "compilation_cargo_active"})
-        else:
-            sz = dir_size_bytes(target_dir)
-            if not dry_run:
-                shutil.rmtree(target_dir)
-            freed += sz
-            removed.append(str(target_dir))
-    elif target_dir.is_dir():
-        preserved.append(
-            {
-                "path": str(target_dir),
-                "reason": f"cache_cargo_conserve ({format_bytes(dir_size_bytes(target_dir))}, passer --clean-target pour purger)",
-            }
-        )
+            pass
+        preserved.append({"path": str(path), "reason": "fichier_non_verifie"})
+    busy = build_cache.busy_paths(tuple(snapshots)) if snapshots else []
+    for path, before in snapshots.items():
+        reason = "observation_incomplete"
+        if busy is not None:
+            reason = "fichier_utilise"
+            if path not in busy:
+                try:
+                    current = path.lstat()
+                    if (os.path.samestat(before, current) and before.st_ctime_ns == current.st_ctime_ns
+                            and path.resolve() == path):
+                        if not dry_run:
+                            path.unlink()
+                        freed += before.st_size
+                        removed.append(str(path))
+                        continue
+                    reason = "fichier_modifie"
+                except OSError:
+                    reason = "fichier_indisponible"
+        preserved.append({"path": str(path), "reason": reason})
 
     return {
-        "removed": removed,
+        "removed": [] if dry_run else removed,
         "preserved": preserved,
-        "freed_bytes": freed,
-        "freed_human": format_bytes(freed),
+        "freed_bytes": 0 if dry_run else freed,
+        "freed_human": format_bytes(0 if dry_run else freed),
+        "eligible_bytes": freed,
     }
 
 
@@ -836,12 +841,19 @@ def run_post_delivery(
     no_notify_needed: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    git_report = check_and_clean_local_git(repo_root, dry_run=dry_run)
     master_git = (
         sync_master_repo(master_ssh, master_repo, dry_run=dry_run)
         if master_ssh and master_repo
         else None
     )
+    if master_ssh and master_repo and not dry_run and (master_git or {}).get("status") != "synced":
+        return {
+            "build_name": build_name, "dry_run": False, "status": "incomplete",
+            "git_local": {}, "git_master": master_git, "total_freed_bytes": 0,
+            "total_freed_human": format_bytes(0),
+            "notifications": {"sent": [], "reminder": "Synchronisation du maître non confirmée. Aucun avis envoyé."},
+        }
+    git_report = check_and_clean_local_git(repo_root, dry_run=dry_run)
     local_cleanup = clean_local_reproducible_caches(
         repo_root,
         clean_target=clean_target,
@@ -900,7 +912,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--master-repo", default=DEFAULT_MASTER_REPO)
     parser.add_argument("--skip-master", action="store_true")
     parser.add_argument("--keep-db-backups", type=int, default=DEFAULT_KEEP_DB_BACKUPS)
-    parser.add_argument("--clean-target", action="store_true", help="Purger target/ local si aucun cargo/rustc ne tourne")
+    parser.add_argument("--clean-target", action="store_true", help="Retirer les intermédiaires Cargo locaux vérifiés et inactifs")
     parser.add_argument("--notify-waiting", action="append", default=[], help="UUID d'un agent en attente (envoi --intent queue avec réveil)")
     parser.add_argument("--notify-info", action="append", default=[], help="UUID d'un agent à informer sans réveil (--intent information)")
     parser.add_argument("--notify-message", default=None)
@@ -933,7 +945,7 @@ def main(argv: list[str] | None = None) -> int:
         for item in report["notifications"].get("sent", []):
             print(f"  NOTIF -> {item['to']} ({item['intent']}): {item['status']}")
     notif_errors = [n for n in report["notifications"].get("sent", []) if n.get("status") == "error"]
-    return 1 if notif_errors else 0
+    return 1 if notif_errors or report.get("status") == "incomplete" else 0
 
 
 if __name__ == "__main__":

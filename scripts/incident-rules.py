@@ -170,7 +170,7 @@ def lookup(rules, code, action):
     if not start:
         return None
     reason, exit_code = start.groups()
-    if reason == "negotiation_failed" or (
+    if reason in ("negotiation_failed", "model_not_accepted") or (
         reason == "workspace_trust_required" and exit_code in (None, "78")
     ):
         advice = rules.get((reason, "*"))

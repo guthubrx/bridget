@@ -2366,7 +2366,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         "additionalProperties":false
     });
     let mut definitions = vec![
-        json!({"name":"bridget_specialists","description":"Catalogue des spécialistes. Fournir version:1 comme nombre JSON (sans guillemets) à chaque appel. Lecture : action search (role_id obligatoire ; optionnels : project_id, cursor, limit), list (sans filtre de rôle) avec cursor/limit optionnels, ou get (specialist_agent_id requis). Le champ query sert uniquement à memory_recall. Exemple : {version:1,action:search,role_id:mainteneur-bridget}. L’action catalogue n’existe pas. Le schéma expose les autres actions de profils, rôles et mémoire sourcée. Déclarer ses rôles ne donne aucun droit. request_role choisit un responsable unique et conserve sa clé ; request_status relit la demande sans réveil. Une activation durable ou un mandat permanent exige l'administration humaine. Budget Bridget sans plafond par défaut ; restrictions techniques et fournisseur restent distinctes.","inputSchema":specialists_schema(),"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
+        json!({"name":"bridget_specialists","description":"Catalogue des spécialistes. Fournir version:1 comme nombre JSON (sans guillemets) à chaque appel. Lecture : action search (role_id obligatoire ; optionnels : project_id, cursor, limit), list (sans filtre de rôle) avec cursor/limit optionnels, ou get (specialist_agent_id requis). Le champ query sert uniquement à memory_recall. Exemple : {version:1,action:search,role_id:mainteneur-bridget}. L’action catalogue n’existe pas. Le schéma expose les autres actions de profils, rôles et mémoire sourcée. Déclarer ses rôles ne donne aucun droit. request_role conserve sa clé et choisit un seul responsable sauf demande explicite de groupe ; request_status relit la demande sans réveil. Une activation durable ou un mandat permanent exige l'administration humaine. Budget Bridget sans plafond par défaut ; restrictions techniques et fournisseur restent distinctes.","inputSchema":specialists_schema(),"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_read_commit_file","description":"Rend disponible un fichier omis dans la vue privée du commit exact de sa tâche active. path est le chemin relatif indiqué dans la carte de la vue (section omitted_at_export), sans ../ ni chemin absolu. Un chemin absent du commit (fichier supprimé) ou non régulier (lien symbolique, sous-module) renvoie un refus unsupported_path sans incident Bridget. Sans task_id, l'enfant lit sa propre tâche ; avec task_id, le parent doit en être propriétaire. Copie privée contrôlée, aucun changement du dépôt source, de la base, des comptes ou des droits. Un fichier existant divergent n'est jamais écrasé. Après succès, lire le chemin de données renvoyé. Une ancienne tâche clôturée ne redémarre pas par cette lecture.",
             "inputSchema":{"type":"object","properties":{"task_id":{"type":"string","minLength":1,"maxLength":128},
                 "path":{"type":"string","minLength":1,"maxLength":4096}},"required":["path"],"additionalProperties":false},
@@ -2582,39 +2582,7 @@ fn execute_with_proof(
             "service_tier : le choix d'un niveau de service n'est pas encore activé. Faire terminer son activation par le responsable Bridget avant de le demander pour une mission. Cet appel n'a pas été envoyé ; conserver la clé et vérifier toute demande antérieure avant un nouvel essai. Les autres travaux autorisés suivent leur propre état.".into()));
     }
     let allowed: &[&str] = match name {
-        "bridget_specialists" => &[
-            "version",
-            "action",
-            "request_id",
-            "specialist_agent_id",
-            "profile_id",
-            "role_id",
-            "project_id",
-            "memory_id",
-            "cursor",
-            "limit",
-            "expected_revision",
-            "revision",
-            "profile_revision",
-            "durable",
-            "auto_start",
-            "official",
-            "shared",
-            "task",
-            "text",
-            "query",
-            "kind",
-            "mandate",
-            "scope",
-            "budget",
-            "launch_policy",
-            "definition",
-            "roles",
-            "source",
-            "after_seq",
-            "operation",
-            "delegation",
-        ],
+        "bridget_specialists" => specialists_allowed_fields(),
         "bridget_capabilities" => &["machine_id", "engine", "compact"],
         "bridget_delegate" => &[
             "request_id",
@@ -2729,10 +2697,14 @@ fn execute_with_proof(
             "Une vue de commit exige bridget_auto_delegate, posture=discovery et expected_base_commit avec le SHA exact. Cet appel n'a pas été envoyé. Conservez la clé et vérifiez toute tâche ou reçu antérieur avant de modifier les paramètres ; aucun remplacement d'issue inconnue.".into()));
     }
     let mut request = match name {
-        "bridget_specialists" => NativeDelegationRequest::Specialists {
-            request: serde_json::from_value(args.clone()).map_err(|_| {
-                ClientError::InvalidParams(specialists_invalid_params_guidance(args))
-            })?,
+        "bridget_specialists" => {
+            let request:bridget_transport::specialists::SpecialistRequest=serde_json::from_value(args.clone())
+                .map_err(|_|ClientError::InvalidParams(specialists_invalid_params_guidance(args)))?;
+            if let bridget_transport::specialists::SpecialistRequest::RequestRole{distribution:Some(mode),specialist_agent_id,..}=&request
+                && mode.requires_recipient()!=specialist_agent_id.is_some(){
+                return Err(ClientError::InvalidParams("Pour écrire à une personne, choisissez person et précisez specialist_agent_id. Pour une fonction, un groupe ou un service, omettez cet identifiant. Aucune demande transmise. Conservez votre clé.".into()))
+            }
+            NativeDelegationRequest::Specialists{request}
         },
         "bridget_read_commit_file"=>{
             let path=string("path")?;
@@ -4088,6 +4060,24 @@ const SPECIALISTS_ACTION_FIELDS: &[(&str, &[&str], &[&str])] = &[
         &[],
     ),
     (
+        "set_role_substitute",
+        &[
+            "request_id",
+            "specialist_agent_id",
+            "role_id",
+            "project_id",
+            "substitute_agent_id",
+            "expected_revision",
+            "expires_at",
+        ],
+        &["desktop_profile"],
+    ),
+    (
+        "clear_role_substitute",
+        &["request_id", "role_id", "project_id", "expected_revision"],
+        &[],
+    ),
+    (
         "designate_role",
         &["request_id", "specialist_agent_id", "role_id", "official"],
         &[],
@@ -4143,7 +4133,7 @@ const SPECIALISTS_ACTION_FIELDS: &[(&str, &[&str], &[&str])] = &[
     (
         "request_role",
         &["request_id", "role_id", "project_id", "task"],
-        &["specialist_agent_id"],
+        &["specialist_agent_id", "distribution"],
     ),
     ("request_status", &["request_id"], &[]),
     (
@@ -4152,6 +4142,29 @@ const SPECIALISTS_ACTION_FIELDS: &[(&str, &[&str], &[&str])] = &[
         &[],
     ),
 ];
+
+// Le filtre de transport et le schéma s'appuient sur les mêmes actions.
+// La validation propre à chaque action reste assurée par le type fermé.
+fn specialists_allowed_fields() -> &'static [&'static str] {
+    static FIELDS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        let mut fields = vec!["version", "action"];
+        for action in SPECIALISTS_ACTION_FIELDS
+            .iter()
+            .map(|(name, _, _)| *name)
+            .chain(["request_approval", "request_temporary"])
+        {
+            let (required, optional) =
+                specialists_action_spec(action).expect("known specialist action");
+            for name in required.iter().chain(optional.iter()) {
+                if !fields.contains(name) {
+                    fields.push(*name)
+                }
+            }
+        }
+        fields
+    });
+    FIELDS.as_slice()
+}
 
 fn specialists_action_spec(
     action: &str,
@@ -4321,6 +4334,17 @@ fn specialists_schema() -> Value {
         "text".into(),
         json!({"type":"string","minLength":1,"maxLength":16000}),
     );
+    fields.insert("desktop_profile".into(),json!({
+        "type":"object","additionalProperties":false,
+        "description":"Facultatif pour une suppléance décidée par le responsable. Reçu du profil du Bureau déjà associé au mandat approuvé du suppléant présent dans ce projet. Aucun droit transféré.",
+        "required":["profile_id","address","generation","revision"],
+        "properties":{"profile_id":{"type":"string","format":"uuid"},"address":{"type":"string","format":"uuid"},
+            "generation":{"type":"integer","minimum":0},"revision":{"type":"integer","minimum":1}}
+    }));
+    fields.insert("substitute_agent_id".into(),json!({"type":"string","format":"uuid","description":"Suppléant du titulaire nommé dans specialist_agent_id, limité au projet et à la fonction. Décision humaine requise. Lire la révision de suppléance avec search avant tout changement."}));
+    fields.insert("expires_at".into(),json!({"type":"integer","minimum":1,"description":"Fin exclusive de la suppléance, en secondes depuis le 1er janvier 1970 UTC."}));
+    fields.insert("distribution".into(), json!({"enum":["person","function","group","service"],
+        "description":"Personne nommée (person, exige specialist_agent_id), titulaire unique (function), tous les membres désignés (group), ou un seul membre disponible (service). Les trois derniers modes excluent specialist_agent_id. Sans choix, sélection historique unique."}));
     fields.insert(
         "role_id".into(),
         json!({"type":"string","minLength":1,"maxLength":256,"description":"Identifiant de rôle (obligatoire pour search, designate_role et request_role ; non accepté par list)."}),
@@ -4376,6 +4400,8 @@ fn specialists_schema() -> Value {
                         | "configure_mandate"
                         | "revoke"
                         | "designate_role"
+                        | "set_role_substitute"
+                        | "clear_role_substitute"
                         | "import"
                         | "convert"
                         | "request_role"

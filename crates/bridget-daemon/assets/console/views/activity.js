@@ -10,10 +10,8 @@ import {
 import { renderEntityBadge } from "./project_identity.js";
 
 function setLeftPctCls(el, pct) {
-  if (!el) return;
-  for (const cls of [...el.classList]) {
-    if (cls.startsWith("gk-l-")) el.classList.remove(cls);
-  }
+  const positions = [...el.classList].filter((cls) => cls.startsWith("gk-l-"));
+  el.classList.remove(...positions);
   el.classList.add(pctLeftCls(pct));
 }
 
@@ -34,7 +32,7 @@ const fmtCost = (usd) => (usd == null || Number.isNaN(Number(usd)) ? "" : (Numbe
 
 const STATE_MAP = {
   running: ["En cours", "actif"], launching: ["Lancement", "demarrage"], working: ["En cours", "actif"], starting: ["Démarrage", "demarrage"],
-  mission_pending: ["Envoi mission", "demarrage"], queued: ["En file", "en_attente"], admitted: ["Admise", "en_attente"], waiting_dependencies: ["En attente", "en_attente"],
+  mission_pending: ["Remise en attente", "en_attente"], confirming: ["Confirmation en attente", "en_attente"], queued: ["En file", "en_attente"], admitted: ["Admise", "en_attente"], waiting_dependencies: ["En attente", "en_attente"],
   waiting_for_children: ["Attente enfants", "actif"], cancelling: ["Annulation…", "attention"], completed: ["Terminé", "termine_ok"], result_available: ["Terminée", "termine_ok"],
   partial_failure: ["Partiel", "attention"], failed: ["En échec", "echec"], cancelled: ["Annulé", "annule"],
   skipped_condition_not_met: ["Branche écartée", "ecarte"], skipped_dependency_failed: ["Sautée (dép.)", "ecarte"],
@@ -69,7 +67,6 @@ const fmtShortDate = (ts, nowTs) => {
     return d.toDateString() === n.toDateString() ? hm : `${d.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit" })} ${hm}`;
   } catch { return ""; }
 };
-const shortProj = (p) => { const s = String(p || ""); return s.length > 18 ? `${s.slice(0, 14)}…` : s; };
 const phaseLabelFr = (p) => ({ waiting: "Attente", producing: "Production", pending_gate: "Prêt gate", running_gate: "Gate", pending_verify: "Prêt vérif.", launching_verify: "Lancement vérif.", verifying: "Vérification", pending_produce: "Révision", launching_produce: "Lancement révision", escalating_candidates: "Escalade Best-of-N", done: "Clôturée" }[p] || p || "-");
 const outcomeLabelFr = (o) => ({ approved: "Approuvée (approve)", escalated: "Escaladée", stagnated: "Stagnation détectée", max_iterations_reached: "Plafond atteint", gate_unavailable: "Gate indisponible", verdict_unparseable: "Verdict illisible", budget_exhausted: "Budget épuisé", failed: "Échec d'exécution", cancelled: "Annulée" }[o] || o || "En cours");
 const relRange = (s, e, g, n) => (!s ? "" : (!g ? `${fmtTime(s)} → ${fmtTime(e || n || s)}` : `${fmtSecs(Math.max(0, s - g))} → ${fmtSecs(Math.max(0, (e || n || s) - g))}`));
@@ -77,21 +74,14 @@ const relRange = (s, e, g, n) => (!s ? "" : (!g ? `${fmtTime(s)} → ${fmtTime(e
 function reconstructReplayState(graph, replay) {
   if (!replay || !replay.enabled) return null;
   const tl = graph.timeline || [], idx = Math.max(0, Math.min(tl.length - 1, replay.index || 0));
-  const stepStates = {}, stepIters = {}, stepMapDone = {}, stepLastGate = {};
-  for (const s of (graph.steps || [])) { stepStates[s.step_id] = "waiting_dependencies"; stepIters[s.step_id] = 0; stepMapDone[s.step_id] = 0; stepLastGate[s.step_id] = ""; }
+  const stepStates = Object.create(null);
   for (let i = 0; i <= idx && i < tl.length; i += 1) {
     const ev = tl[i];
     if (!ev.step_id) continue;
     if (["step_started", "iteration_started", "map_item_started", "escalation_candidate"].includes(ev.kind)) stepStates[ev.step_id] = "running";
     else if (ev.kind === "step_finished" && ev.state) stepStates[ev.step_id] = ev.state;
-    else if (ev.kind === "map_item_finished" && String(ev.label || "").includes("(completed)")) stepMapDone[ev.step_id] = (stepMapDone[ev.step_id] || 0) + 1;
-    else if (ev.kind === "iteration_finished") {
-      if (String(ev.label || "").includes("gate OK")) stepLastGate[ev.step_id] = " · gate ✓";
-      else if (String(ev.label || "").includes("gate échec") || String(ev.label || "").includes("gate timeout")) stepLastGate[ev.step_id] = " · gate ✕";
-    }
-    if (ev.iteration) stepIters[ev.step_id] = Math.max(stepIters[ev.step_id] || 0, Number(ev.iteration));
   }
-  return { stepStates, stepIters, stepMapDone, stepLastGate, currentEvent: tl[idx] || null, index: idx, total: tl.length };
+  return { stepStates, currentEvent: tl[idx] || null, index: idx, total: tl.length };
 }
 function orderedSteps(graph) {
   const steps = graph.steps || [], byId = new Map(steps.map((s) => [s.step_id, s]));
@@ -100,7 +90,15 @@ function orderedSteps(graph) {
   return ids.map((id) => byId.get(id));
 }
 
-function buildStepSegments(step, st, nowTs, gStart) {
+const awaiting = (item) => item?.state === "running" && item.delivery?.state === "mission_pending";
+const pendingLabel = (confirmation) => confirmation ? "Confirmation en attente" : "Remise en attente";
+function deliveryLabel(step) {
+  if (awaiting(step)) return pendingLabel(step.delivery.awaiting_confirmation);
+  const held = step.state === "running" && step.map?.items?.filter(awaiting);
+  return held?.length ? (held.length === 1 ? pendingLabel(held[0].delivery.awaiting_confirmation) : String(held.length) + " en attente") : "";
+}
+function buildStepSegments(step, st, nowTs, gStart, pending) {
+  if (pending) return { segs: [{ cls: "p3-rev-amber", pct: 100, tone: "warn", title: pending, badge: "En attente", meta: "Remise", desc: "Consultez le détail de cette étape avant toute nouvelle instruction." }], summary: pending, rightTag: "" };
   const cs = step.convergence;
   const isRun = st === "running" || st === "launching";
   const isFail = st === "failed" || st === "cancelled";
@@ -175,13 +173,13 @@ function buildStepSegments(step, st, nowTs, gStart) {
   const tone = st === "completed" ? "ok" : (isRun ? "run" : (isFail ? "err" : "muted"));
   const rng = relRange(step.started_at, step.finished_at, gStart, nowTs);
   const durTxt = durS ? fmtSecs(durS) : (isSkip ? "sautée" : "en attente");
-  const title = isFail ? "Admission / Exécution · Échec" : (isSkip ? "Étape non exécutée" : (isRun ? "Écriture · En cours" : "Écriture · Producteur"));
+  const title = isFail ? "Admission / Exécution · Échec" : (isSkip ? "Étape non exécutée" : (isRun ? "Étape en cours" : "Exécution de l’étape"));
   const badge = st === "completed" ? "✓ Terminé" : (isRun ? "● En cours" : (isFail ? "✕ Échec" : (st.startsWith("skipped") ? "Sautée" : "En attente")));
   const desc = step.error ? String(step.error).slice(0, 160) : (step.factual_summary ? String(step.factual_summary).slice(0, 160) : (isSkip ? "Condition d'entrée non remplie ou dépendance amont en échec." : "Étape unitaire sans boucle de convergence."));
   return {
     segs: [{ cls, pct: 100, tone, title, badge, meta: `${durTxt}${rng ? ` · ${rng}` : ""} · ${eng} @ ${mach}`, desc }],
-    summary: isFail ? `Échec · ${durTxt}` : (isSkip ? (st.startsWith("skipped") ? "Branche sautée" : "En attente") : `Code seul · ${durTxt}`),
-    rightTag: step.map && step.map.items ? `Map ${step.map.items.filter((i) => i.state === "completed").length}/${step.map.items.length}` : "",
+    summary: isFail ? `Échec · ${durTxt}` : (isSkip ? (st.startsWith("skipped") ? "Branche sautée" : "En attente") : `Durée · ${durTxt}`),
+    rightTag: step.map && step.map.items ? `Lot ${step.map.items.filter((i) => i.state === "completed").length}/${step.map.items.length}` : "",
   };
 }
 
@@ -263,13 +261,14 @@ function renderS2AGraph(graph, steps, selectedStepId, replaySnap, nowTs, compact
   const nodes = steps.map((s) => {
     const p = pos.get(s.step_id), st = effState(s), num = idxMap.get(s.step_id);
     const usage = s.usage || {};
-    const isRun = st === "running" || st === "launching", isFail = st === "failed" || st === "cancelled", isOk = st === "completed", isSkip = st.startsWith("skipped");
+    const pending = !replaySnap && deliveryLabel(s);
+    const isRun = !pending && (st === "running" || st === "launching"), isFail = st === "failed" || st === "cancelled", isOk = st === "completed", isSkip = st.startsWith("skipped");
     const stCls = isOk ? "ok" : (isFail ? "err" : (isRun ? "run" : (isSkip ? "skip" : "wait")));
     const durTxt = s.started_at ? fmtDuration(s.started_at, s.finished_at, nowTs) : (isSkip ? "sautée" : "-");
     const pillIcon = isOk ? "✓ " : (isFail ? "✕ " : (isRun ? "● " : ""));
     const pillCls = isOk ? "act-st-ok" : (isFail ? "act-st-err" : (isRun ? "act-st-run" : (isSkip ? "act-st-skip" : "act-st-wait")));
     const costTxt = usage.estimated_cost_usd != null ? fmtCost(usage.estimated_cost_usd) : (isFail ? "Refusé" : (isSkip ? "Sautée" : ""));
-    const { segs, summary, rightTag } = buildStepSegments(s, st, nowTs, gStart);
+    const { segs, summary, rightTag } = buildStepSegments(s, st, nowTs, gStart, pending);
     const segHtml = segs.map((sg) => {
       const ovTone = sg.tone === "ok" ? "act-st-ok" : (sg.tone === "warn" ? "act-st-warn" : (sg.tone === "err" ? "act-st-err" : (sg.tone === "run" ? "act-st-run" : "act-st-muted")));
       return `<div class="p3-seg ${sg.cls} ${pctWidthCls(sg.pct)}" tabindex="0" data-tip-title="${esc(humaniserTexteVisible(sg.title))}" data-tip-badge="${esc(sg.badge)}" data-tip-tone="${ovTone}" data-tip-meta="${esc(sg.meta)}" data-tip-desc="${esc(humaniserTexteVisible(sg.desc))}"></div>`;
@@ -362,14 +361,15 @@ function roadmapRefBadge(ref, linkable = true) {
   return `<span class="act-badge kairn-ref-badge" title="${esc(title)}">${esc(label)}</span>`;
 }
 
-function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
+function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct, replay) {
   if (!step) return "";
   const ec = step.exit_conditions || {}, convCfg = ec.convergence, cs = step.convergence, ms = step.map, usage = step.usage || {};
   const logo = vendorLogoSvg(step.engine, 16);
   const stepEnd = step.finished_at || (["completed", "failed", "cancelled"].includes(step.state) ? graph.finished_at : null);
   const isErr = step.state === "failed" || step.state === "cancelled", durTxt = fmtDuration(step.started_at, stepEnd, nowTs);
   const rng = relRange(step.started_at, stepEnd, graph.created_at || step.started_at, nowTs);
-  const errHtml = step.error
+  const handoff = (item) => !replay && step.state === "running" && awaiting(item) ? item.delivery.dispatch_refusal?.message || (item.delivery.awaiting_confirmation ? "La remise n’est pas encore confirmée. Ne renvoyez pas la consigne." : "La consigne attend sa remise.") : "";
+  const errHtml = handoff(step) ? `<div class="insp-box wrap-text">${esc(humaniserTexteVisible(handoff(step)))}</div>` : step.error
     ? bandeauBlocageHtml({
         titre: `Cause de l'échec (${durTxt}${rng ? ` · ${rng}` : ""})`,
         motif: humaniserTexteVisible(step.error),
@@ -377,9 +377,9 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
       })
     : "";
   const metaCard = `<div class="s2a-meta-card">
-    <div class="insp-kv"><span class="row-sub">Dépend de</span><strong>${esc((step.depends_on || []).join(", ") || "Racine")}</strong></div>
-    <div class="insp-kv"><span class="row-sub">Condition / Politique</span><code>${esc(ec.when || "all_succeeded")}${ec.when_outcomes && ec.when_outcomes.length ? ` (${esc(ec.when_outcomes.join("|"))})` : ""} · ${esc(ec.on_failure || "stop_dependents")}</code></div>
-    <div class="insp-kv"><span class="row-sub">Temps / Tokens / Coût</span><strong class="mono">${esc(durTxt)}${usage.total_tokens ? ` · ${esc(fmtTokens(usage.total_tokens))}` : ""}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}</strong></div>
+    <div class="insp-kv"><span class="row-sub">Prérequis</span><strong>${esc((step.depends_on || []).join(", ") || "Aucun")}</strong></div>
+    <div class="insp-kv"><span class="row-sub">Démarrage</span><strong>${esc(ec.when === "on_outcome" ? "Selon le résultat prévu (" + (ec.when_outcomes || []).map(humaniserTexteVisible).join(", ") + ")" : ec.when === "any_failed" ? "Si une étape requise échoue" : (step.depends_on?.length ? "Après réussite des étapes requises" : "Dès que possible"))} · ${ec.on_failure === "cancel_graph" ? "Annuler le graphe en cas d’échec" : "En cas d’échec, poursuivre les étapes indépendantes"}</strong></div>
+    <div class="insp-kv"><span class="row-sub">Durée, jetons et coût</span><strong class="mono">${esc(durTxt)}${usage.total_tokens ? ` · ${esc(fmtTokens(usage.total_tokens))}` : ""}${usage.estimated_cost_usd != null ? ` (${esc(fmtCost(usage.estimated_cost_usd))})` : ""}</strong></div>
     ${convCfg ? `<div class="insp-kv"><span class="row-sub">Convergence</span><span>${esc(outcomeLabelFr(convCfg.actual_outcome))} · max ${esc(convCfg.total_max_iterations)} it.</span></div>` : ""}
     ${convCfg && convCfg.gate_argv && convCfg.gate_argv.length ? `<div class="insp-kv"><span class="row-sub">Gate</span><code class="wrap-code">${esc(convCfg.gate_argv.join(" "))}</code></div>` : ""}
     ${step.roadmap_ref ? `<div class="insp-kv"><span class="row-sub">Roadmap Kairn</span>${roadmapRefBadge(step.roadmap_ref, true)}</div>` : ""}
@@ -406,22 +406,22 @@ function renderAnchoredDetail(graph, step, stepNum, nowTs, ptrPct) {
   let mapHtml = "";
   if (ms && ms.items && ms.items.length) {
     const done = ms.items.filter((i) => i.state === "completed").length, pct = Math.round((done * 100) / ms.items.length);
-    mapHtml = `<div class="insp-box"><div class="insp-sub">Lot Map-Reduce · ${done}/${ms.items.length} (${pct} %)</div><div class="act-bar"><span class="${pctWidthCls(pct)}"></span></div><div class="map-grid">${ms.items.map((it) => `<div class="map-chip st-${esc(it.state)}">#${esc(it.index + 1)} ${esc(humaniserTexteVisible(it.item.slice(0, 16)))}</div>`).join("")}</div></div>`;
+    mapHtml = `<div class="insp-box"><div class="insp-sub">Éléments terminés · ${done}/${ms.items.length} (${pct} %)</div><div class="act-bar"><span class="${pctWidthCls(pct)}"></span></div><div class="map-grid">${ms.items.map((it) => `<div class="map-chip st-${handoff(it) ? "waiting_dependencies" : esc(it.state)}" title="${esc(humaniserTexteVisible(handoff(it)))}">#${esc(it.index + 1)} ${esc(humaniserTexteVisible(it.item.slice(0, 16)))}${handoff(it) ? " · " + pendingLabel(it.delivery.awaiting_confirmation) : ""}</div>`).join("")}</div></div>`;
   }
   const bbEntries = Object.entries(graph.blackboard || {});
   const bbHtml = bbEntries.length ? `<details class="insp-details" data-det-key="bb-${esc(graph.graph_id)}"><summary>Tableau noir (${bbEntries.length})</summary>${bbEntries.map(([k, e]) => `<div class="bb-row"><div class="iter-head"><code>${esc(k)}</code><span class="row-sub">${esc(e.updated_by_step || "-")} · ${esc(fmtTime(e.updated_at))}</span></div><pre class="log-pre">${esc(humaniserTexteVisible(JSON.stringify(e.value, null, 2).slice(0, 600)))}</pre></div>`).join("")}</details>` : "";
   const leftCol = errHtml || iterHtml || mapHtml || (step.factual_summary ? `<div class="insp-box"><div class="insp-sub">Résumé factuel</div><div class="wrap-text">${esc(humaniserTexteVisible(step.factual_summary))}</div></div>` : "");
   const extraBelow = (errHtml && (iterHtml || mapHtml)) ? `${iterHtml}${mapHtml}` : "";
   const steerTarget = step.child_agent_id || step.agent_id || step.task_id || "";
-  const isStepRunning = step.state === "running" || step.state === "launching";
-  const steerHtml = isStepRunning && steerTarget
+  const pending = !replay && deliveryLabel(step);
+  const steerHtml = !replay && !pending && step.state === "running" && steerTarget
     ? `<div class="steer-box">
-        <input id="actSteerInput" type="text" placeholder="Envoyer une consigne immédiate (steer) à l'agent en cours..." autocomplete="off" />
-        <button class="btn primary sm" type="button" id="actSteerSendBtn" data-steer-target="${esc(steerTarget)}">Envoyer (steer)</button>
+        <input id="actSteerInput" type="text" placeholder="Préciser la consigne en cours" autocomplete="off" />
+        <button class="btn primary sm" type="button" id="actSteerSendBtn" data-steer-target="${esc(steerTarget)}">Envoyer</button>
       </div>`
     : "";
   return `<section class="s2a-popover${isErr ? " is-err" : ""}"><div class="s2a-pointer ${pctLeftCls(ptrPct)}"></div>
-    <div class="s2a-pop-head"><div class="s2a-pop-title">${stateBadge(step.state)}${logo}<strong class="wrap-text">${stepNumTag(stepNum)} ${esc(step.step_id)}</strong><span class="mono row-sub">${esc(step.engine || "auto")} · ${esc(step.model || "auto")} · ${esc(step.machine_id || "auto")}</span></div></div>
+    <div class="s2a-pop-head"><div class="s2a-pop-title">${pending ? pastilleEtatHtml({ statut: "en_attente", libelleOverride: pending }) : stateBadge(replay?.stepStates[step.step_id] || (replay ? "waiting_dependencies" : step.state))}${logo}<strong class="wrap-text">${stepNumTag(stepNum)} ${esc(step.step_id)}</strong><span class="mono row-sub">${esc(step.engine || "auto")} · ${esc(step.model || "auto")} · ${esc(step.machine_id || "auto")}</span></div></div>
     <div class="s2a-pop-grid${leftCol ? "" : " single"}">${leftCol}${metaCard}</div>${extraBelow}${steerHtml}
     <div class="s2a-pop-details"><details class="insp-details" data-det-key="prompt-${esc(step.step_id)}"><summary>Consigne de l'étape</summary><pre class="log-pre">${esc(humaniserTexteVisible(step.task_prompt_excerpt || "-"))}</pre></details>${step.result_excerpt ? `<details class="insp-details" data-det-key="res-${esc(step.step_id)}"><summary>Résultat de l'étape</summary><pre class="log-pre">${esc(humaniserTexteVisible(step.result_excerpt))}</pre></details>` : ""}${bbHtml}</div>
   </section>`;
@@ -450,7 +450,7 @@ function renderTaskDetail(task, nowTs, railOpen, embedMode, instSettings) {
     ? `<div class="u-mt-10">${bandeauBlocageHtml({ titre: "Erreur d'exécution", motif: humaniserTexteVisible(task.error), bloquant: true })}</div>`
     : "";
   return `<div class="b3-unified">
-    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state)}<div><div class="act-detail-title">${logo} <span>${esc(humaniserTexteVisible(task.title))}</span> ${task.project ? renderEntityBadge("project", task.project, instSettings) : ""}</div><div class="row-sub mono" title="${esc(task.task_id)}">${esc(shortTaskId)}${task.machine_id ? ` · ${esc(task.machine_id)}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(task.roadmap_ref, true)}<span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
+    <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : "⇥ Liste"}</button>${stateBadge(task.state === "mission_pending" && task.awaiting_confirmation ? "confirming" : task.state)}<div><div class="act-detail-title">${logo} <span>${esc(humaniserTexteVisible(task.title))}</span> ${task.project ? renderEntityBadge("project", task.project, instSettings) : ""}</div><div class="row-sub mono" title="${esc(task.task_id)}">${esc(shortTaskId)}${task.machine_id ? ` · ${esc(task.machine_id)}` : ""}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(task.roadmap_ref, true)}<span class="mono row-sub">${esc(durTxt)}</span>${drawerBtns}${task.is_active && !task.graph_link ? `<button class="btn danger" type="button" id="actCancelTaskBtn">Annuler la tâche</button>` : ""}</div></div>
     <div class="task-body">
       <div class="task-info-note"><span><strong>Tâche unitaire</strong> (1 seul agent, sans graphe multi-étapes ni sous-étapes).</span><button class="btn subtle" type="button" id="actQuickMultiBtn">Filtrer sur les graphes multi-nœuds →</button></div>
       <div class="phase-strip">${phaseSteps}</div>
@@ -461,10 +461,10 @@ function renderTaskDetail(task, nowTs, railOpen, embedMode, instSettings) {
         <div class="insp-kv"><span class="row-sub">Durée / Tokens / Coût</span><strong class="mono">${esc(durTxt)} · ${tokStr}</strong></div>
       </div>
       ${task.graph_link ? `<div class="insp-box insp-box-row"><span>Sous-tâche rattachée au graphe <code>${esc(shortHumanId(task.graph_link.graph_id))}</code> (étape <code>${esc(task.graph_link.step_id)}</code>).</span><button class="btn subtle" type="button" data-open-parent-graph="${esc(task.graph_link.graph_id)}">Ouvrir le graphe parent →</button></div>` : ""}
-      ${task.is_active && (task.child_agent_id || task.agent_id) ? `<div class="steer-box"><input id="actSteerInput" type="text" placeholder="Envoyer une consigne immédiate (steer) à cet agent..." autocomplete="off" /><button class="btn primary sm" type="button" id="actSteerSendBtn" data-steer-target="${esc(task.child_agent_id || task.agent_id)}">Envoyer (steer)</button></div>` : ""}
+      ${task.is_active && task.state === "working" && (task.child_agent_id || task.agent_id) ? `<div class="steer-box"><input id="actSteerInput" type="text" placeholder="Préciser la consigne en cours" autocomplete="off" /><button class="btn primary sm" type="button" id="actSteerSendBtn" data-steer-target="${esc(task.child_agent_id || task.agent_id)}">Envoyer</button></div>` : ""}
       ${taskErrHtml}
       <div class="s2a-pop-details u-mt-10">
-        <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Consigne envoyée</summary><pre class="log-pre">${esc(humaniserTexteVisible(task.prompt_excerpt || "-"))}</pre></details>
+        <details class="insp-details" data-det-key="tprompt-${esc(task.task_id)}"><summary>Consigne de la tâche</summary><pre class="log-pre">${esc(humaniserTexteVisible(task.prompt_excerpt || "-"))}</pre></details>
         ${task.result_excerpt ? `<details class="insp-details" data-det-key="tres-${esc(task.task_id)}"><summary>Résultat</summary><pre class="log-pre">${esc(humaniserTexteVisible(task.result_excerpt))}</pre></details>` : ""}
       </div>
     </div>
@@ -585,7 +585,7 @@ export function renderActivityView(ctx) {
       const metaTag = it.kind === "graph" ? `${stepCount} ${stepCount > 1 ? "étapes" : "étape"}` : "Unitaire";
       const kairnPill = it.roadmap_ref ? `<div class="act-kairn-row">${roadmapRefBadge(it.roadmap_ref, false)}</div>` : "";
       return `<button class="act-item${sel ? " selected" : ""}" type="button" data-act-kind="${esc(it.kind)}" data-act-id="${esc(it.id)}">
-        <div class="act-item-top"><span class="row-sub mono act-meta-trunc">${esc(metaTag)}</span>${pBadge}${stateBadge(it.state)}</div>
+        <div class="act-item-top"><span class="row-sub mono act-meta-trunc">${esc(metaTag)}</span>${pBadge}${stateBadge(it.state === "mission_pending" && it.progress?.awaiting_confirmation ? "confirming" : it.state)}</div>
         <div class="act-item-title">${esc(humaniserTexteVisible(it.title))}</div>
         ${kairnPill}
         ${progHtml}
@@ -614,14 +614,14 @@ export function renderActivityView(ctx) {
     const usage = g.usage || {};
     const compact = ctx.embedMode === "drawer" || window.innerWidth < 760;
     const { html: graphHtml, ptrPct } = renderS2AGraph(g, graphSteps, activeStepId, replaySnap, nowTs, compact);
-    const detailCard = renderAnchoredDetail(g, step, stepIdx + 1, nowTs, ptrPct);
+    const detailCard = renderAnchoredDetail(g, step, stepIdx + 1, nowTs, ptrPct, replaySnap);
     const fullUrl = g.console_url || `http://127.0.0.1:4747/?view=activity&graph=${encodeURIComponent(g.graph_id)}`;
     const drawerBtns = ctx.embedMode === "drawer"
       ? `<button class="btn subtle" type="button" id="actRefreshInlineBtn" aria-label="Actualiser" title="Actualiser">↻</button><a class="btn subtle" href="${esc(fullUrl)}" target="_blank" rel="noopener noreferrer" title="Ouvrir dans la console Bridget plein écran">↗ Console</a>`
       : "";
 
     centerHtml = `<section class="b3-unified">
-      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${stateBadge(g.state)}<div><strong class="act-detail-title">${esc(humaniserTexteVisible(g.title || g.graph_id))}</strong> ${g.project ? renderEntityBadge("project", g.project, ctx.instanceSettings) : ""}<div class="row-sub mono" title="${esc(g.graph_id)}">${esc(shortHumanId(g.graph_id))}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(g.roadmap_ref, true)}<span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
+      <div class="b3-uhead"><div class="b3-uhead-left"><button class="btn subtle" type="button" id="actToggleRailBtn">${railOpen ? "⇤ Masquer liste" : (ctx.embedMode === "drawer" ? "⇥ Liste" : "⇥ Liste & recherche")}</button>${!replaySnap && g.pending_deliveries > 0 && g.state === "running" ? pastilleEtatHtml({ statut: "attention", libelleOverride: pendingLabel(g.pending_confirmations === g.pending_deliveries) }) : stateBadge(g.state)}<div><strong class="act-detail-title">${esc(humaniserTexteVisible(g.title || g.graph_id))}</strong> ${g.project ? renderEntityBadge("project", g.project, ctx.instanceSettings) : ""}<div class="row-sub mono" title="${esc(g.graph_id)}">${esc(shortHumanId(g.graph_id))}</div></div></div><div class="act-detail-actions">${roadmapRefBadge(g.roadmap_ref, true)}<span class="mono row-sub">${esc(fmtDuration(g.created_at, g.finished_at, nowTs))}${usage.estimated_cost_usd != null ? ` · ${esc(fmtCost(usage.estimated_cost_usd))}` : ""}</span>${drawerBtns}${g.is_active ? `<button class="btn danger" type="button" id="actCancelGraphBtn" data-active-steps="${activeStepsCount}">Annuler le graphe</button>` : ""}</div></div>
       <div class="s2a-canvas">${renderReplayBar(g, ctx.replay, replaySnap)}${graphHtml}${detailCard}</div>
     </section>`;
   } else if (det && det.kind === "task" && det.task) {

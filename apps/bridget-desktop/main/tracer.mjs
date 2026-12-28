@@ -1,22 +1,16 @@
+import {roundMs,percentile,stageSummary} from '../renderer/timings.mjs'
 // Traceur local borné (« Rayon X »). N'enregistre jamais de texte de message,
 // de jeton, d'adresse personnelle ni de contenu de fichier : uniquement les
 // noms d'opérations vérifiés, identifiants techniques de travail et durées mesurées.
-import { appendFileSync, chmodSync, existsSync, lstatSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const MAX_SPANS=500
 const MAX_JOBS=250
 const MAX_FILE_BYTES=2*1024*1024
 
-function roundMs(value){
-  const n=Number(value)
-  return Number.isFinite(n)&&n>=0?Math.round(n*10)/10:0
-}
-function percentile(sorted,p){
-  if(!sorted.length)return 0
-  const idx=Math.min(sorted.length-1,Math.max(0,Math.ceil(sorted.length*p)-1))
-  return roundMs(sorted[idx])
-}
+const privateLog=st=>st.isFile()&&st.uid===process.getuid()&&st.nlink===1&&!(st.mode&0o077)
+const timedStages=new Set(['storage','piece','link','response','remoteReceipt','localReceipt','wakeStart','workStart'])
 function safeCode(error){
   if(!error)return undefined
   if(typeof error.code==='string'&&/^[A-Za-z0-9_.-]{1,48}$/.test(error.code))return error.code
@@ -34,29 +28,38 @@ export class Tracer {
     this.pollCount=0
     this.disabledFile=false
     if(this.file){
-      try{
-        if(!existsSync(this.file))writeFileSync(this.file,'',{mode:0o600})
-        else{
-          const st=lstatSync(this.file)
-          if(!st.isFile()||st.isSymbolicLink())this.disabledFile=true
-          else chmodSync(this.file,0o600)
-        }
-      }catch{this.disabledFile=true}
+      try{this.append('')}catch{this.disabledFile=true}
     }
+  }
+  append(line){
+    // Contrôler le fichier ouvert à chaque écriture. Un remplacement après
+    // le démarrage ne doit pas détourner une trace ni modifier les droits.
+    const flags=constants.O_WRONLY|constants.O_APPEND|constants.O_CREAT|constants.O_NOFOLLOW|constants.O_NONBLOCK
+    const fd=openSync(this.file,flags,0o600)
+    try{
+      const current=fstatSync(fd)
+      if(!privateLog(current)){this.disabledFile=true;return}
+      if(!line)return
+      if(current.size+Buffer.byteLength(line)<=MAX_FILE_BYTES){
+        writeFileSync(fd,line)
+        return
+      }
+      const source=lstatSync(this.file)
+      const previous=lstatSync(this.rotated,{throwIfNoEntry:false})
+      if(source.dev!==current.dev||source.ino!==current.ino||previous&&!privateLog(previous)){
+        this.disabledFile=true
+        return
+      }
+      renameSync(this.file,this.rotated)
+      writeFileSync(this.file,line,{flag:'wx',mode:0o600})
+    }finally{closeSync(fd)}
   }
   writeLine(record){
     this.spans.push(record)
     if(this.spans.length>MAX_SPANS)this.spans.splice(0,this.spans.length-MAX_SPANS)
     if(!this.file||this.disabledFile)return
     try{
-      const line=JSON.stringify(record)+'\n'
-      const st=statSync(this.file,{throwIfNoEntry:false})
-      if(st&&st.size+Buffer.byteLength(line)>MAX_FILE_BYTES){
-        renameSync(this.file,this.rotated)
-        writeFileSync(this.file,line,{mode:0o600})
-        return
-      }
-      appendFileSync(this.file,line,{mode:0o600})
+      this.append(JSON.stringify(record)+'\n')
     }catch{/* Une trace locale ne bloque jamais une commande utilisateur. */}
   }
   recordRpc({name,allowedNames=null,remote=false,targetStation='',durationMs,checkpointWaitMs=0,error=null}){
@@ -98,13 +101,19 @@ export class Tracer {
       ...(error?{errorCode:safeCode(error)}:{})
     })
   }
+  recordStage(stage,durationMs,ok=true){
+    if(!timedStages.has(stage)||!Number.isFinite(durationMs)||durationMs<0)return
+    // Pas d'écriture disque supplémentaire sur le chemin d'envoi.
+    this.spans.push({kind:'stage',ts:Date.now(),stage,durationMs:roundMs(durationMs),ok:ok===true})
+    if(this.spans.length>MAX_SPANS)this.spans.shift()
+  }
   recordSubmission(key,state,{preparationMs,editorMs,queuedMs,error}){
     if(typeof key!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(key))return
     if(!['queued','choice','submitted','interrupted'].includes(state))return
     this.writeLine({ts:Date.now(),kind:'submission',station:this.station,jobKey:key,state,
-      preparationMs:roundMs(preparationMs),
-      ...(Number.isFinite(editorMs)?{editorMs:roundMs(editorMs)}:{}),
-      ...(Number.isFinite(queuedMs)?{queuedMs:roundMs(queuedMs)}:{}),
+      ...(Number.isFinite(preparationMs)&&preparationMs>=0?{preparationMs:roundMs(preparationMs)}:{}),
+      ...(Number.isFinite(editorMs)&&editorMs>=0?{editorMs:roundMs(editorMs)}:{}),
+      ...(Number.isFinite(queuedMs)&&queuedMs>=0?{queuedMs:roundMs(queuedMs)}:{}),
       ...(error?{errorCode:safeCode(error)}:{})})
   }
   ensureJob(key,now=Date.now()){
@@ -129,27 +138,39 @@ export class Tracer {
     }
     return row
   }
-  markJobPhase(key,phase,now=Date.now()){
+  markJobPhase(key,phase,now=Date.now(),{route,receipt}={}){
     const row=this.ensureJob(key,now)
     if(!row)return null
     row.phase=String(phase||row.phase).slice(0,32)
     if(phase==='emitted'&&!row.emittedAt)row.emittedAt=now
+    if(row.emittedAt!=null&&now>=row.emittedAt&&!row.finishedAt){
+      // Le dépôt local ne confirme pas la remise. Un reçu relu ne compte qu’une fois.
+      const refused=phase==='refused'||phase==='failed'
+      if(!row.receiptObserved&&['local','remote'].includes(route)&&
+          (phase==='delivered'&&receipt==='recu'||refused)){
+        row.receiptObserved=true
+        this.recordStage(route==='local'?'localReceipt':'remoteReceipt',now-row.emittedAt,!refused)
+      }
+      if(!row.workObserved&&phase==='working'){
+        row.workObserved=true
+        this.recordStage('workStart',now-row.emittedAt)
+      }
+    }
     if((phase==='accepted'||phase==='working'||phase==='delivered')&&!row.acceptedAt){
       row.acceptedAt=now
-      if(!row.emittedAt)row.emittedAt=row.createdAt
     }
     if(['finished','failed','cancelled','refused'].includes(phase)&&!row.finishedAt){
       row.finishedAt=now
-      const base=row.emittedAt||row.createdAt
+      const base=row.emittedAt
       this.writeLine({
         ts:now,
         kind:'job',
         station:this.station,
         jobKey:row.key,
         phase:row.phase,
-        ...(row.acceptedAt?{admissionMs:roundMs(row.acceptedAt-base)}:{}),
-        ...(row.firstChunkAt?{ttftMs:roundMs(row.firstChunkAt-base)}:{}),
-        totalMs:roundMs(now-base),
+        ...(base!=null&&row.acceptedAt>=base?{admissionMs:roundMs(row.acceptedAt-base)}:{}),
+        ...(base!=null&&row.firstChunkAt>=base?{ttftMs:roundMs(row.firstChunkAt-base)}:{}),
+        ...(base!=null&&now>=base?{totalMs:roundMs(now-base)}:{}),
         chunkCount:row.chunkCount,
         inspectCount:row.inspectCount
       })
@@ -162,7 +183,6 @@ export class Tracer {
     row.chunkCount++
     if(!row.firstChunkAt){
       row.firstChunkAt=now
-      if(!row.emittedAt)row.emittedAt=row.createdAt
     }
     return row
   }
@@ -191,13 +211,13 @@ export class Tracer {
   jobSnapshot(key){
     const row=key?this.jobs.get(key):null
     if(!row)return null
-    const base=row.emittedAt||row.createdAt
+    const base=row.emittedAt
     const end=row.finishedAt||Date.now()
     return {
       ...row,
-      admissionMs:row.acceptedAt?roundMs(row.acceptedAt-base):null,
-      ttftMs:row.firstChunkAt?roundMs(row.firstChunkAt-base):null,
-      totalMs:base?roundMs(end-base):null
+      admissionMs:base!=null&&row.acceptedAt>=base?roundMs(row.acceptedAt-base):null,
+      ttftMs:base!=null&&row.firstChunkAt>=base?roundMs(row.firstChunkAt-base):null,
+      totalMs:base!=null&&end>=base?roundMs(end-base):null
     }
   }
   snapshot({key=null,limit=60}={}){
@@ -213,9 +233,13 @@ export class Tracer {
       station:this.station,
       now:Date.now(),
       summary:{
+        stages:stageSummary(this.spans),
         rpcCount:rpcs.length,
         rpcP50Ms:percentile(rpcs,0.5),
         rpcP95Ms:percentile(rpcs,0.95),
+        rpcP99Ms:rpcs.length?percentile(rpcs,0.99):null,
+        peerP95Ms:peers.length?percentile(peers,0.95):null,
+        peerP99Ms:peers.length?percentile(peers,0.99):null,
         peerCount:peers.length,
         peerP50Ms:percentile(peers,0.5),
         pollCount:this.pollCount,

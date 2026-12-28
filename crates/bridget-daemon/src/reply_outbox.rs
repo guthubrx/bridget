@@ -39,6 +39,12 @@ impl ReplyOutbox {
         mut reply: BridgetMessage,
         now: i64,
     ) -> Result<BridgetMessage, String> {
+        if reply.reply
+            || reply.to != original.from
+            || reply.in_reply_to.as_deref() != Some(original.id.as_str())
+        {
+            return Err("reply_outbox_reference_mismatch".into());
+        }
         let identity = serde_json::to_vec(&(&self.instance, &original.id, &original.from))
             .map_err(|e| e.to_string())?;
         reply.id = format!("reply244-{:x}", Sha256::digest(identity));
@@ -60,11 +66,9 @@ impl ReplyOutbox {
             // réponse déjà conservée. Un autre corps reste un conflit explicite.
             let saved: BridgetMessage =
                 serde_json::from_slice(&previous).map_err(|e| e.to_string())?;
-            if saved.from != reply.from
-                || saved.to != reply.to
-                || saved.body != reply.body
-                || saved.in_reply_to != reply.in_reply_to
-            {
+            let mut comparable = saved.clone();
+            crate::delivery_spool::normalize_replay_metadata(&mut comparable, &reply);
+            if comparable != reply {
                 return Err("reply_outbox_envelope_changed".into());
             }
             return Ok(saved);
@@ -120,6 +124,32 @@ impl ReplyOutbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reply362_rejects_unrelated_or_changed_reply_before_reopening() {
+        let root = std::env::temp_dir().join(format!("reply362-{}", uuid::Uuid::new_v4()));
+        let original = BridgetMessage::new("parent", "child", "question");
+        let mut reply = BridgetMessage::new("child", "parent", "réponse");
+        reply.in_reply_to = Some(original.id.clone());
+        let out = ReplyOutbox::open(&root, "instance").unwrap();
+        for field in ["to", "reference", "reply"] {
+            let mut unrelated = reply.clone();
+            match field {
+                "to" => unrelated.to = "autre".into(),
+                "reference" => unrelated.in_reply_to = Some("étrangère".into()),
+                _ => unrelated.reply = true,
+            }
+            assert!(out.retain(&original, unrelated, 1000).is_err());
+        }
+        assert!(out.pending(1001).unwrap().is_none());
+        let first = out.retain(&original, reply.clone(), 1002).unwrap();
+        reply.references.push("une référence ajoutée".into());
+        assert!(out.retain(&original, reply, 1003).is_err());
+        drop(out);
+        let reopened = ReplyOutbox::open(&root, "instance").unwrap();
+        assert_eq!(reopened.pending(1004).unwrap(), Some(first));
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn spec244_reponse_conservee_reouverte_et_accusee_sans_rejouer_la_demande() {
         let root = std::env::temp_dir().join(format!("reply244-{}", uuid::Uuid::new_v4()));

@@ -182,8 +182,119 @@ pub fn default_mandate(roles: &[String]) -> String {
         "Mener la demande autorisée jusqu'au résultat utilisable. Préserver les travaux existants et demander une décision ciblée pour toute action hors du mandat.".into()
     }
 }
+#[path = "role_substitution.rs"]
+pub(crate) mod substitution;
+
+fn scoped_candidates(
+    db: &Connection,
+    role: &str,
+    project: Option<&str>,
+) -> Result<Vec<(SpecialistRecord, bool, u64)>, SpecialistError> {
+    let mut q = db.prepare(
+        "SELECT s.record_json,r.scope_json,r.official,COALESCE(v.revision,0)
+             FROM specialist_roles r JOIN specialists s ON s.agent_id=r.agent_id
+             LEFT JOIN specialist_role_revisions v ON v.agent_id=r.agent_id AND v.role_id=r.role_id
+             WHERE r.role_id=?1 ORDER BY s.agent_id",
+    )?;
+    let rows = q.query_map([role], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+            r.get::<_, u64>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (a, b, official, revision) = row?;
+        let record: SpecialistRecord = serde_json::from_str(&a)?;
+        let scope: SpecialistScope = serde_json::from_str(&b)?;
+        let permitted = match project {
+            Some(p) => scope.permits(p) && record.scope.permits(p),
+            None => true,
+        };
+        if permitted {
+            out.push((record, official, revision));
+        }
+    }
+    out.sort_by_key(|(s, official, _)| (!*official, s.scope.transversal, s.agent_id.clone()));
+    Ok(out)
+}
+pub(crate) fn matches_assignment_scope(
+    request: &Value,
+    snapshot: &Value,
+    project: &str,
+    selected: &SpecialistRecord,
+) -> bool {
+    if request["distribution"] != snapshot["distribution"] {
+        return false;
+    }
+    if request["distribution"].is_null() {
+        return true;
+    }
+    if snapshot["role_project"].as_str() != Some(project)
+        || request["project_id"].as_str() != Some(project)
+        || snapshot["recipient_revision"].as_u64() != Some(selected.revision)
+        || !snapshot["role_revision"].is_u64()
+    {
+        return false;
+    }
+    match request["distribution"].as_str() {
+        Some("person") => {
+            request["specialist_agent_id"].as_str() == Some(selected.agent_id.as_str())
+        }
+        Some("function") => snapshot["function_assignment"].is_object(),
+        Some("service") => snapshot["role_official"] == true,
+        _ => false,
+    }
+}
+
+pub(crate) fn role_revision_matches(
+    db: &Connection,
+    agent: &str,
+    role: &str,
+    snapshot: &Value,
+) -> rusqlite::Result<bool> {
+    if !snapshot.is_object() {
+        return Ok(false);
+    }
+    let expected = match snapshot.get("role_revision") {
+        None => 0,
+        Some(value) => match value.as_u64() {
+            Some(revision) => revision,
+            None => return Ok(false),
+        },
+    };
+    if snapshot["distribution"] == "function" {
+        let Some(project) = snapshot["role_project"].as_str() else {
+            return Ok(false);
+        };
+        let ((selected, _, revision), proof) =
+            match substitution::resolve(db, role, project, now_secs()) {
+                Ok(value) => value,
+                Err(SpecialistError("storage_unavailable")) => {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                Err(_) => return Ok(false),
+            };
+        return Ok(selected.agent_id == agent
+            && revision == expected
+            && snapshot["function_assignment"] == proof);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM specialist_roles r
+        LEFT JOIN specialist_role_revisions v ON v.agent_id=r.agent_id AND v.role_id=r.role_id
+        WHERE r.agent_id=?1 AND r.role_id=?2 AND COALESCE(v.revision,0)=?3)",
+        params![agent, role, expected],
+        |row| row.get(0),
+    )
+}
+
 impl AgentProfileStore {
     pub(crate) fn init_specialists(&self) -> Result<(), AgentProfileError> {
+        self.conn
+            .execute_batch(substitution::SCHEMA)
+            .map_err(AgentProfileError::Sqlite)?;
         self.conn.execute_batch("CREATE TABLE IF NOT EXISTS specialist_definitions (
             profile_id TEXT NOT NULL,revision INTEGER NOT NULL,definition_json TEXT NOT NULL,digest TEXT NOT NULL,
             approved_ref TEXT,created_by TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(profile_id,revision));
@@ -203,6 +314,22 @@ impl AgentProfileStore {
             agent_id TEXT NOT NULL REFERENCES agent_profiles(agent_id),role_id TEXT NOT NULL,label TEXT NOT NULL,scope_json TEXT NOT NULL,
             official INTEGER NOT NULL DEFAULT 0,designation_ref TEXT,PRIMARY KEY(agent_id,role_id));
         CREATE INDEX IF NOT EXISTS specialist_roles_lookup ON specialist_roles(role_id,agent_id);
+        CREATE TABLE IF NOT EXISTS specialist_role_revisions (
+            agent_id TEXT NOT NULL,role_id TEXT NOT NULL,revision INTEGER NOT NULL,
+            PRIMARY KEY(agent_id,role_id));
+        CREATE TRIGGER IF NOT EXISTS specialist_role_changed
+        AFTER UPDATE OF scope_json,official,designation_ref ON specialist_roles
+        WHEN OLD.scope_json IS NOT NEW.scope_json OR OLD.official IS NOT NEW.official
+             OR OLD.designation_ref IS NOT NEW.designation_ref
+        BEGIN
+            INSERT INTO specialist_role_revisions VALUES(OLD.agent_id,OLD.role_id,1)
+            ON CONFLICT(agent_id,role_id) DO UPDATE SET revision=revision+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS specialist_role_removed AFTER DELETE ON specialist_roles
+        BEGIN
+            INSERT INTO specialist_role_revisions VALUES(OLD.agent_id,OLD.role_id,1)
+            ON CONFLICT(agent_id,role_id) DO UPDATE SET revision=revision+1;
+        END;
         CREATE TABLE IF NOT EXISTS specialist_memory (
             memory_id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,project_id TEXT NOT NULL,shared INTEGER NOT NULL,
             kind TEXT NOT NULL,text TEXT NOT NULL,normalized TEXT NOT NULL,source_json TEXT NOT NULL,source_key TEXT NOT NULL,
@@ -268,6 +395,11 @@ impl AgentProfileStore {
         if !valid_uuid(id) {
             return Err(SpecialistError("invalid_request"));
         }
+        // Les boîtes du Bureau réservent aussi leur adresse après archivage.
+        // Un mandat d'exécution concerne toujours une identité distincte.
+        if super::personal::reserved(&self.conn, id)? {
+            return Err(SpecialistError("personal_address_reserved"));
+        }
         if let Some(r) = self.get_specialist(id)? {
             return Ok(r);
         }
@@ -306,35 +438,38 @@ impl AgentProfileStore {
         role: &str,
         project: Option<&str>,
     ) -> Result<Vec<(SpecialistRecord, bool)>, SpecialistError> {
-        let mut q=self.conn.prepare("SELECT s.record_json,r.scope_json,r.official FROM specialist_roles r JOIN specialists s ON s.agent_id=r.agent_id WHERE r.role_id=?1 ORDER BY s.agent_id")?;
-        let rows = q.query_map([role], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (a, b, official) = row?;
-            let record: SpecialistRecord = serde_json::from_str(&a)?;
-            let scope: SpecialistScope = serde_json::from_str(&b)?;
-            let permitted = match project {
-                Some(p) => scope.permits(p) && record.scope.permits(p),
-                None => true,
-            };
-            if permitted {
-                out.push((record, official));
-            }
-        }
-        out.sort_by_key(|(s, official)| (!*official, s.scope.transversal, s.agent_id.clone()));
-        Ok(out)
+        Ok(self
+            .versioned_candidates(role, project)?
+            .into_iter()
+            .map(|(record, official, _)| (record, official))
+            .collect())
+    }
+
+    // Le choix et la version de l'attribution proviennent du même instantané.
+    pub(crate) fn versioned_candidates(
+        &self,
+        role: &str,
+        project: Option<&str>,
+    ) -> Result<Vec<(SpecialistRecord, bool, u64)>, SpecialistError> {
+        scoped_candidates(&self.conn, role, project)
     }
     pub fn specialist_apply(
         &mut self,
         q: &SpecialistRequest,
         p: &SpecialistPrincipal,
         now: i64,
+    ) -> Result<Value, SpecialistError> {
+        self.specialist_apply_checked(q, p, now, |_, _, _| {
+            Err(SpecialistError("role_scope_denied"))
+        })
+    }
+
+    pub(crate) fn specialist_apply_checked(
+        &mut self,
+        q: &SpecialistRequest,
+        p: &SpecialistPrincipal,
+        now: i64,
+        check_profile: impl FnOnce(&str, &str, &str) -> Result<(), SpecialistError>,
     ) -> Result<Value, SpecialistError> {
         q.validate().map_err(SpecialistError)?;
         if q.requires_human() && !p.human() {
@@ -368,6 +503,16 @@ impl AgentProfileStore {
                 if stored!=canonical{return Err(SpecialistError("envelope_mismatch"));}
                 return Ok(serde_json::from_str(&result)?);
             }
+        }
+        // Un reçu déjà enregistré reste consultable après changement de poste.
+        if let SpecialistRequest::SetRoleSubstitute {
+            desktop_profile: Some(binding),
+            substitute_agent_id,
+            project_id,
+            ..
+        } = q
+        {
+            check_profile(substitute_agent_id, project_id, &binding.profile_id)?;
         }
         // Un seul écrivain sous la garde DaemonState ; savepoint annule aussi les sous-opérations.
         self.conn.execute_batch("SAVEPOINT specialist_command")?;
@@ -581,9 +726,11 @@ impl AgentProfileStore {
                         break;
                     }
                 }
-                ok(
-                    json!({"items":items,"next_cursor":if exhausted {None}else{scanned},"presence_scope":"runtime_observation_required"}),
-                )
+                let mut data = json!({"items":items,"next_cursor":if exhausted {None}else{scanned},"presence_scope":"runtime_observation_required"});
+                if let (Some(role), Some(project)) = (role, project) {
+                    data["substitution"] = substitution::status(&self.conn, role, project, now)?;
+                }
+                ok(data)
             }
             Get {
                 specialist_agent_id,
@@ -830,6 +977,9 @@ impl AgentProfileStore {
                 }
                 self.save_specialist(&r)?;
                 ok(json!({"specialist":r,"running_tasks":"unchanged"}))
+            }
+            SetRoleSubstitute { .. } | ClearRoleSubstitute { .. } => {
+                substitution::change(&self.conn, q, p, now).and_then(ok)
             }
             DesignateRole {
                 specialist_agent_id,
@@ -1329,6 +1479,42 @@ mod tests {
                 4,
             )
             .unwrap();
+        // Une boîte personnelle, même archivée, ne peut jamais devenir une session.
+        let operator = Uuid::new_v4().to_string();
+        store.ensure_agent_ids([&operator]).unwrap();
+        let local_profile = Uuid::new_v4().to_string();
+        let binding = crate::agent_profile::personal::ProfileBinding {
+            operator: &operator,
+            profile: &local_profile,
+            project: "p",
+            generation: 0,
+        };
+        let personal = store.reserve_personal_address(binding).unwrap();
+        let mut reserved = activation.clone();
+        if let SpecialistRequest::Activate {
+            specialist_agent_id,
+            request_id,
+            ..
+        } = &mut reserved
+        {
+            *specialist_agent_id = personal.address.clone();
+            *request_id = "reserved".into();
+        }
+        assert_eq!(
+            store.specialist_apply(&reserved, &h, 5).unwrap_err().0,
+            "personal_address_reserved"
+        );
+        store
+            .set_personal_archive(binding, &personal, true)
+            .unwrap();
+        if let SpecialistRequest::Activate { request_id, .. } = &mut reserved {
+            *request_id = "archived-reserved".into();
+        }
+        assert_eq!(
+            store.specialist_apply(&reserved, &h, 5).unwrap_err().0,
+            "personal_address_reserved"
+        );
+        assert!(store.get_specialist(&personal.address).unwrap().is_none());
         store.specialist_apply(&activation, &h, 5).unwrap();
         let active = store.get_specialist(&agent).unwrap().unwrap();
         assert!(active.durable);

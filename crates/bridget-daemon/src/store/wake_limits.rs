@@ -64,7 +64,7 @@ pub(super) fn reserve(
     };
     if limit.paused
         || limit.resume_at.is_some()
-        || limit.expires_at.is_some_and(|at| now >= at)
+        || limit.expired(s, now)
         || (limit.once_at.is_some() && limit.prepared > 0)
     {
         return Ok(false);
@@ -166,7 +166,7 @@ impl Store {
                 .ok_or(StoreError::Invariant("target_unknown"))?;
             let limit = lookup(&tx, &item, now)?.ok_or(StoreError::Invariant("legacy_schedule"))?;
             if item.cancelled_at.is_some()
-                || limit.expires_at.is_some_and(|at| at <= now)
+                || limit.expired(&item, now)
                 || item
                     .occurrence
                     .as_ref()

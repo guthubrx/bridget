@@ -509,6 +509,15 @@ pub struct OrphanedDeliveryNotice {
 }
 
 impl IdempotencyStore {
+    // Le maître a déjà installé le schéma. Ce lecteur de boîte ne doit ni
+    // créer de base, ni rejouer les migrations, ni attendre un écrivain.
+    pub(crate) fn for_inbox(path: &Path) -> Result<Self, IdempotencyError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(Self { conn })
+    }
+
     pub fn open(path: &Path) -> Result<Self, IdempotencyError> {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;

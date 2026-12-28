@@ -369,6 +369,135 @@ class HeavyWork312Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build.validate_relative_home_file(".ssh/sym_key", home=fake_home)
 
+    def _trial_guardian(self, code, **settings):
+        guardian = self.root / "guardian.py"
+        guardian.write_text(build.REMOTE_GUARDIAN_SCRIPT)
+        cache = self.root / "cache"
+        cache.mkdir(mode=0o700, exist_ok=True)
+        args = {
+            "work_dir": str(self.root), "archive_path": str(self.root / "unused"),
+            "cache_dir": str(cache), "archive_sha256": "0"*64, "owner_sha": "a"*40,
+            "build_id": "1234567890ab", "target": "linux-x86_64-glibc2.36",
+            "cargo_args": ["build"], "custom_command": [sys.executable, "-c", code],
+            "command_id": "c"*32, "author_instance": "agent-essai", "heartbeat_timeout_secs": 8,
+            "kill_grace_secs": 1, **settings,
+        }
+        cfg = self.root / "test.json"
+        cfg.write_text(json.dumps(args))
+        with subprocess.Popen([sys.executable, str(guardian), str(cfg)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              env={**os.environ, "HOME": str(self.root)}) as proc:
+            proc.stdin.write("ping\n")
+            proc.stdin.flush()
+            proc.wait(timeout=7)
+            report = proc.stdout.read()
+            self.assertTrue(report.startswith(build.HEAVY_WORK_RESULT_PREFIX), proc.stderr.read())
+            return json.loads(report[len(build.HEAVY_WORK_RESULT_PREFIX):])
+
+    def test_guardian362_lost_receipt_preserves_directory_and_lease(self):
+        identity = "d"*32
+        folder = "/tmp/bridget-heavy-work-" + identity + "-ABC123"  # noqa: S108 - chemin simulé
+        def archive(repo, sha, dest):
+            dest.write_bytes(b"test")
+            return dest, "e"*64
+        def remote(args, **kwargs):
+            if "mktemp" in args[-1]:
+                self.assertIn(identity, args[-1])
+                return subprocess.CompletedProcess(args, 0, stdout=folder+"\n")
+            self.assertNotIn("rm -rf", args[-1])
+            return subprocess.CompletedProcess(args, 0)
+        metadata = {"command_id": identity, "duration_secs": 60, "author_instance": "test"}
+        with patch.object(build, "log") as messages, \
+                patch.object(build, "ssh_command_prefix", return_value=["ssh-fictif"]), \
+                patch.object(build, "create_git_archive", side_effect=archive), \
+                patch.object(build, "remote_command_metadata", return_value=metadata), \
+                patch.object(build, "_release_lease_safely") as release, \
+                patch.object(build, "_lease_renewer_loop"), \
+                patch.object(subprocess, "run", side_effect=remote), \
+                patch.object(subprocess, "Popen") as start:
+            start.return_value.poll.return_value = 255
+            start.return_value.returncode = 255
+            start.return_value.stdout = io.BytesIO()
+            with self.assertRaisesRegex(RuntimeError, "Fin distante non confirmée"):
+                build.execute_remote_build(self.root, ["build"], "linux", "linux", "essai", {},
+                                           {"cache_dir": "/cache"}, {"head_sha": "f"*40,
+                                           "root_sha": "f"*40, "sha12": "f"*12}, "test", lease_id="test")
+            release.assert_not_called()
+            self.assertIn("Fin incertaine", messages.call_args.args[0])
+            self.assertIn(identity, messages.call_args.args[0])
+
+    def test_guardian362_lock_wait_counts_towards_deadline(self):
+        cache = self.root / "cache"
+        cache.mkdir(mode=0o700)
+        with (cache / ".heavy-work.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            report = self._trial_guardian("open('ran','w').close()", duration_secs=1)
+        self.assertIn("command_deadline", report["error"])
+        self.assertFalse((self.root / "ran").exists())
+        self.assertTrue(report["group_closed"])
+
+    def test_guardian362_single_receipt_for_exact_command(self):
+        identity = "c"*32
+        def receipt(**changes):
+            row = {"command_id": identity, "group_closed": True, "ok": False, **changes}
+            return (build.HEAVY_WORK_RESULT_PREFIX + json.dumps(row) + "\n").encode()
+        valid = receipt()
+        self.assertFalse(build.guardian_receipt(valid, 0, identity)["ok"])
+        for blob, status in [(valid, 255), (b"", 0), (valid*2, 0), (b"partial", 0),
+                             (receipt(command_id="b"*32), 0), (receipt(group_closed=1), 0),
+                             (receipt(ok=1), 0), (receipt(group_closed=False), 0),
+                             (build.HEAVY_WORK_RESULT_PREFIX.encode()+b"{}", 0)]:
+            with self.subTest(blob=blob, status=status):
+                self.assertIsNone(build.guardian_receipt(blob, status, identity))
+
+    def test_guardian362_metadata_default_and_opt_in(self):
+        with patch.dict(os.environ, {}, clear=True):
+            first = build.remote_command_metadata()
+            self.assertEqual(first["duration_secs"], 3600)
+            os.environ.update(BRIDGET_BUILD_DURATION_SECS="7200", BRIDGET_AGENT_INSTANCE_ID="a1")
+            second = build.remote_command_metadata()
+            self.assertEqual(second["author_instance"], "a1")
+            self.assertEqual(second["duration_secs"], 7200)
+            self.assertNotEqual(first["command_id"], second["command_id"])
+            for bad in ["0", "always", "-1", "86401", " 12", "1.5"]:
+                os.environ["BRIDGET_BUILD_DURATION_SECS"] = bad
+                with self.assertRaises(ValueError):
+                    build.remote_command_metadata()
+
+    def test_guardian362_deadline_even_with_open_input(self):
+        result = self._trial_guardian(
+            "import time,pathlib; time.sleep(2); pathlib.Path('too-late').touch()", duration_secs=1)
+        self.assertFalse((self.root / "too-late").exists())
+        self.assertFalse(result["ok"])
+        self.assertIn("command_deadline", result["error"])
+        self.assertTrue(result["group_closed"])
+
+    def test_guardian362_explicit_owner_and_extended_budget(self):
+        code = ("import os,json,pathlib; pathlib.Path('observed').write_text(json.dumps([os.getenv(k) for k in "
+                "('BRIDGET_COMMAND_ID','BRIDGET_COMMAND_AUTHOR','BRIDGET_COMMAND_DEADLINE')]))")
+        before = int(time.time())
+        result = self._trial_guardian(code, duration_secs=14400)
+        self.assertTrue(result["ok"], result)
+        identity, author, deadline = json.loads((self.root / "observed").read_text())
+        self.assertEqual((identity, author), ("c"*32, "agent-essai"))
+        self.assertTrue(before+14400 <= int(deadline) <= int(time.time())+14400)
+        self.assertEqual(result["command_id"], identity)
+        self.assertTrue(result["group_closed"])
+
+    def test_guardian362_refuses_unbounded_duration_before_start(self):
+        for invalid in [True, 0, 86401, 1.5, "3600", None]:
+            with self.subTest(duration=invalid):
+                result = self._trial_guardian("open('forbidden','w').close()", duration_secs=invalid)
+                self.assertFalse((self.root / "forbidden").exists())
+                self.assertFalse(result["ok"])
+
+    def test_guardian362_no_survivor_after_parent_exit(self):
+        code = ("import subprocess,sys; subprocess.Popen([sys.executable,'-c',"
+                "\"import time,pathlib; time.sleep(1); pathlib.Path('orphan').touch()\"])")
+        result = self._trial_guardian(code)
+        self.assertFalse((self.root / "orphan").exists())
+        self.assertTrue(result["group_closed"], result)
+
     def test_guardian_kills_child_group_on_stdin_eof_and_serializes_with_flock(self):
         guardian = self.root / "guardian.py"
         guardian.write_text(build.REMOTE_GUARDIAN_SCRIPT, encoding="utf-8")

@@ -2061,3 +2061,83 @@ fn resume339_champs_mcp_et_refus_locaux_sans_echo() {
         ));
     }
 }
+
+#[test]
+fn desktop362_specialists_full_and_compact_client_match_advertised_fields() {
+    let catalogue = tools(&json!({}));
+    let tool = catalogue
+        .iter()
+        .find(|t| t["name"] == "bridget_specialists")
+        .unwrap();
+    let branches = tool["inputSchema"]["oneOf"].as_array().unwrap();
+    let advertised = branches
+        .iter()
+        .flat_map(|b| {
+            b["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let allowed = specialists_allowed_fields()
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(advertised, allowed);
+    let identity = ResolvedIdentity {
+        name: "89000000-0000-4000-8000-000000000101".into(),
+        instance_id: "instance".into(),
+        delegated_origin: None,
+    };
+    let attempt = |q: &Value| {
+        execute_with_proof(
+            &identity,
+            "bridget_specialists",
+            q,
+            Path::new("/missing/never-connected362.sock"),
+            None,
+        )
+    };
+    for (action, body) in [
+        (
+            "request_role",
+            json!({"project_id":"p","role_id":"test","request_id":"r","task":"Question","distribution":"group"}),
+        ),
+        (
+            "set_role_substitute",
+            json!({"specialist_agent_id":"89000000-0000-4000-8000-000000000102","substitute_agent_id":"89000000-0000-4000-8000-000000000103","project_id":"p","role_id":"test","request_id":"s","expected_revision":0,"expires_at":2000000000}),
+        ),
+        (
+            "clear_role_substitute",
+            json!({"role_id":"test","request_id":"t","project_id":"p","expected_revision":1}),
+        ),
+    ] {
+        let compact = json!({"version":1,"action":action,"payload":body});
+        let mut full = body;
+        full["version"] = json!(1);
+        full["action"] = json!(action);
+        assert_eq!(normalize_specialists_args(&compact).unwrap(), full);
+        for request in [&compact, &full] {
+            let result = attempt(request);
+            assert!(
+                result.is_err() && !matches!(result, Err(ClientError::InvalidParams(_))),
+                "{action} {result:?}"
+            );
+        }
+    }
+    for (mode, recipient) in [
+        ("function", true),
+        ("service", true),
+        ("person", false),
+        ("group", true),
+    ] {
+        let mut q = json!({"version":1,"action":"request_role","project_id":"p","role_id":"test","request_id":"r","task":"Question","distribution":mode});
+        if recipient {
+            q["specialist_agent_id"] = json!("foreign")
+        }
+        assert!(
+            matches!(attempt(&q),Err(ClientError::InvalidParams(ref m)) if m.contains("Aucune demande transmise"))
+        );
+    }
+}

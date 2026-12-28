@@ -16,7 +16,7 @@ import { guardCommand } from './custody.mjs'
 import { desktopService } from './service.mjs'
 import { requireThat } from './store.mjs'
 import { enabled } from './bridge.mjs'
-import { createReceiptReader } from '../renderer/checks.mjs'
+import { createReceiptReader,recentReceipts } from '../renderer/checks.mjs'
 import { readRequest, checkRequest, checkAnchors, json, replyFailure, handleRemote, deviceCommands, exclusive, whileListening } from './network.mjs'
 import { browserControls } from './browser-control.mjs'
 import { Devices, createPortal } from './web.mjs'
@@ -30,7 +30,7 @@ import { configuration, socketPath, verifiedRetirements } from './connection.mjs
 import { Tracer } from './tracer.mjs'
 import { defaultSystemCacheRoot, isStandardProfileDir, runRetention } from './retention.mjs'
 
-const modifying=new Set(['writeCode','agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
+const modifying=new Set(['profileWake','writeCode','agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
   'send','previewProtected','sendProtected','fork','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
   'silenioSetKey','silenioClearKey','silenioSaveScope','silenioForget','silenioRestoreMessage'])
 const threadFieldByCommand=new Map([
@@ -41,7 +41,7 @@ const MAX_STREAMS_PER_DEVICE=6
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
 // le statut et les notifications restent disponibles, sans différer un envoi.
-const readsJournal=new Set(['tree','thread','list','findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
+const readsJournal=new Set(['profileWake','profileWakeInfo','migrationPreview','profileMailbox','tree','thread','list','findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
 
 export async function listen(server,...args){
   server.listen(...args)
@@ -67,10 +67,12 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
   const streams=new Set(),localListeners=new Set(),portalClosers=new Set(),deviceClosers=new Map(),servers=[]
   const local=new AsyncLocalStorage()
   let vault,vaultIssue=false,navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,mesh,sync,active=0
+  let advance,early
   const stop=async()=>{
     if(closing)return
     closing=true
     clearTimeout(timer)
+    clearTimeout(early)
     clearTimeout(retentionTimer)
     clearInterval(retentionInterval)
     presence?.close?.()
@@ -105,6 +107,8 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     broadcastPortal({type:'changed',station:id,revision,...(definiteThread?{thread:definiteThread}:{})})
   }
   function emit(data){
+    if(data.type==='job'&&service?.actions.running.has(data.key)&&
+      ['accepted','unknown','delivered'].includes(data.phase))advance?.(data.key)
     if(['job','incoming','text','confirmed','issue'].includes(data.type))revision=randomUUID()
     const payload={...data,station:data.station||id,...(data.revision?{}:{revision})}
     if(streams.size){
@@ -151,7 +155,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         return navigation.handle(q.params,device||'desktop')
       }
       // Le dernier poste contrôle lui-même la destination, y compris derrière le portail.
-      if(modifying.has(q.name)||['seen','upload','uploadPart','view','decision','voiceFollow','layouts'].includes(q.name))
+      if(modifying.has(q.name)||['profileWakeInfo','migrationPreview','profileMailbox','seen','upload','uploadPart','view','decision','voiceFollow','layouts'].includes(q.name))
         requireThat(q.params._expectedStation===id,'Poste non confirmé. Actualisez le Bureau avant de continuer.')
       if(Object.hasOwn(q.params,'_expectedStation')){
         const {_expectedStation,...params}=q.params
@@ -187,6 +191,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
             }
           }
         }
+        if(name==='diagnostics')return {...result,desktop:{id,version}}
         if(name==='tree')return {...result,station:{id,label,version},revision}
         if(name==='thread'&&result.origin&&result.messages.some(m=>['running','queued','pending'].includes(m.meta?.status)))sync?.follow()
         if(name==='send'&&result?.thread)sync?.follow(45000)
@@ -552,25 +557,57 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     await listen(server,socket)
     chmodSync(socket,0o600)
     const readReceipts=createReceiptReader()
+    const recent=recentReceipts()
+    function read(jobs,options){
+      // Une lecture du registre par projet pour ce passage seulement.
+      const pass=new Map()
+      readReceipts(jobs,async j=>{
+        if(closing||sync.checkpoint)return false
+        const current=service.store.one('SELECT * FROM projects WHERE id=?',j.project)
+        if(!current||!enabled(service.store,current,'bridget'))return false
+        try{await service.actions.inspect(j.key,pass)}
+        catch{return false}
+      },options).catch(()=>{})
+    }
+    function checkRecent(){
+      early=null
+      if(closing)return
+      const jobs=recent.take(performance.now(),sync.checkpoint?null:key=>service.store.one(
+        'SELECT key,kind,phase,project,started,task FROM jobs WHERE key=?',key))
+      if(jobs.length)read(jobs,{early:true})
+      if(recent.size)early=setTimeout(checkRecent,75)
+    }
+    advance=key=>{
+      if(closing)return
+      recent.add(key,performance.now())
+      if(!early)early=setTimeout(checkRecent,75)
+      schedule(1500)
+    }
+    let due=Infinity
+    function schedule(delay){
+      const next=performance.now()+delay
+      if(next>=due||closing)return
+      clearTimeout(timer)
+      due=next
+      timer=setTimeout(inspect,delay)
+    }
     function inspect(){
+      due=Infinity
       if(closing)return
       if(sync.checkpoint){sync.checkpoint.then(inspect);return}
       const {store,bridge}=service
       const projects=store.all('SELECT * FROM projects').filter(p=>enabled(store,p,'bridget'))
-      const known=new Set()
-      for(const p of projects){
-        if(!store.pref('owner:'+p.identity,null)||known.has(p.identity))continue
-        known.add(p.identity)
-        if(!bridge.links.has(p.identity)||bridge.links.get(p.identity).closed)
-          bridge.session(p).catch(()=>{})
+      bridge.resumeInboxes(projects)
+      const available=new Set(projects.map(p=>p.id))
+      const pending=store.receiptProjects().filter(j=>available.has(j.project))
+      read(pending,{page:(...args)=>store.receiptPage(...args)})
+      // Reprendre seulement les profils dont le dernier changement reste sans preuve.
+      const dirty=store.all('SELECT DISTINCT project FROM profile_address_changes WHERE retry<=? OR attempt IS NOT ?',Date.now(),bridge.addressSession)
+      for(const row of dirty){
+        const p=projects.find(p=>p.id===row.project)
+        if(p)bridge.syncAddresses(p).catch(()=>{})
       }
-      const jobs=store.pendingJobs().filter(j=>j.kind!=='local'&&j.phase!=='emitted'&&projects.some(p=>p.id===j.project))
-      readReceipts(jobs,async j=>{
-        try{await service.commands.inspect({key:j.key})}
-        catch{return false}
-      }).catch(()=>{})
-      const fast=jobs.some(j=>['emitted','accepted','working','decision'].includes(j.phase))
-      timer=setTimeout(inspect,fast?1500:jobs.length?4500:16000)
+      schedule(pending.some(j=>j.fast)?1500:pending.length?4500:16000)
     }
     inspect()
     if(config.autoRetention!==false){

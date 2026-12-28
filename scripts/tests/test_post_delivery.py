@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests unitaires pour scripts/post-delivery.py (Git conservateur, rotation DB, notifications)."""
+import fcntl
 import hashlib
 import importlib.util
 import os
@@ -31,6 +32,84 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 class PostDeliveryTests(unittest.TestCase):
+    def test_delivery362_no_confirmation_or_cleanup_after_sync_failure(self):
+        for state in ("error", "preserved_dirty"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(post_delivery, "check_and_clean_local_git", return_value={}), \
+                 mock.patch.object(post_delivery, "sync_master_repo", return_value={"status": state}), \
+                 mock.patch.object(post_delivery, "clean_local_reproducible_caches", side_effect=AssertionError), \
+                 mock.patch.object(post_delivery, "send_notifications", side_effect=AssertionError):
+                result = post_delivery.run_post_delivery(repo_root=Path(tmp), waiting_agents=["a"],
+                                                         notify_message="Disponible")
+                self.assertEqual(result["notifications"]["sent"], [])
+                self.assertEqual(result["git_master"]["status"], state)
+                self.assertEqual(result["total_freed_bytes"], 0)
+
+    def test_pression362_ne_purge_pas_target_si_observation_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile = root / "target/debug"
+            (profile / "deps").mkdir(parents=True)
+            (profile / ".cargo-lock").touch()
+            proof = profile / "deps/avant"
+            proof.write_bytes(b"preuve")
+            with mock.patch.object(tempfile, "gettempdir", return_value=str(root)), \
+                 mock.patch.object(post_delivery, "run_cmd", return_value=subprocess.CompletedProcess([], 1, "", "erreur")), \
+                 mock.patch.object(post_delivery.build_cache, "busy_paths", return_value=None):
+                result = post_delivery.clean_local_reproducible_caches(root, clean_target=True)
+            self.assertTrue(proof.is_file())
+            self.assertEqual(result["freed_bytes"], 0)
+            self.assertTrue(result["preserved"])
+
+    def test_pression362_preserve_autre_livraison_et_preuves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            foreign = root / "bridget-linux-autre"
+            foreign.write_bytes(b"autre livraison")
+            link = root / "bridget-macos-indirect"
+            link.symlink_to(foreign)
+            note = root / "scripts/__pycache__/resultat"
+            note.parent.mkdir(parents=True)
+            note.write_bytes(b"preuve")
+            with mock.patch.object(tempfile, "gettempdir", return_value=str(root)):
+                result = post_delivery.clean_local_reproducible_caches(root, temp_bin_paths=[link])
+            self.assertTrue(foreign.is_file())
+            self.assertTrue(note.is_file())
+            self.assertEqual(result["freed_bytes"], 0)
+
+    def test_pression362_simulation_verrou_et_intermediaires_seuls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile = root / "target/debug"
+            (profile / "deps").mkdir(parents=True)
+            lock = profile / ".cargo-lock"
+            lock.touch()
+            executable = profile / "bridget"
+            executable.write_bytes(b"binaire")
+            intermediate = profile / "deps/test"
+            intermediate.write_bytes(b"cache")
+            other = root / "target/resultat"
+            other.write_bytes(b"preuve")
+            staging = root / "bridget-macos-exemple"
+            staging.write_bytes(b"actif")
+            with mock.patch.object(tempfile, "gettempdir", return_value=str(root)), \
+                 mock.patch.object(post_delivery.build_cache, "busy_paths", return_value=[staging]):
+                def clean(dry=False):
+                    return post_delivery.clean_local_reproducible_caches(
+                        root, clean_target=True, dry_run=dry, temp_bin_paths=[staging])
+                simulated = clean(True)
+                self.assertEqual(simulated["eligible_bytes"], 5)
+                self.assertEqual(simulated["freed_bytes"], 0)
+                self.assertTrue(intermediate.exists())
+                with lock.open("r+") as token:
+                    fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(clean()["freed_bytes"], 0)
+                    self.assertTrue(intermediate.exists())
+                self.assertEqual(clean()["freed_bytes"], 5)
+                self.assertFalse(intermediate.exists())
+                self.assertTrue(all(x.is_file() for x in (lock, executable, other, staging)))
+                self.assertEqual(clean()["freed_bytes"], 0)
+
     def test_prune_only_expired_orphan_markers(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

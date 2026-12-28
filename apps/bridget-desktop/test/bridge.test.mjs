@@ -611,6 +611,7 @@ test('une décision incertaine bloque uniquement la même demande du même trava
   const refuse=id=>a.actions.intervene(a.key,'respond',{id,decision:'decline'})
   await assert.rejects(refuse('question1'),/incertain/)
   await refuse('question2')
+  assert.equal(a.store.job(a.key).details.declinedDecisions,1)
   await assert.rejects(refuse('question1'),/incertain/)
   await assert.rejects(refuse('question2'),/déjà envoyée/)
   assert.equal(a.calls.length,2)
@@ -632,6 +633,19 @@ test('deux dossiers du même dépôt ne se prennent pas la liaison avant l’éc
   assert.equal(switched,false)
   release()
   assert.equal((await result).ok,true)
+})
+
+test('362 - un programme de liaison absent exclut la transmission avant démarrage',async t=>{
+  const store=new Store(':memory:')
+  const p=store.editProject(store.project(process.cwd()).id,{settings:{bridget:true}})
+  const bridge=new Bridge({store,binary:process.cwd()+'/'+randomUUID()})
+  t.after(async()=>{await bridge.close();store.close()})
+  await assert.rejects(bridge.call(p,'bridget_status'),error=>{
+    assert.equal(error.notWritten,true)
+    assert.match(error.message,/démarrer la liaison/)
+    assert.match(error.message,/Aucune commande transmise/)
+    return true
+  })
 })
 
 test('la panne de démarrage avant écriture se distingue de la perte de réponse',async t=>{
@@ -845,7 +859,7 @@ test('écrire dans le projet d’un fil importé conserve la preuve et la file h
   assert.deepEqual(calls[0].args.desktop_thread,{thread_id,group_id:group.id})
   assert.equal(calls[0].args.cross_project_reason,undefined)
   const businessProject=store.desktopThreadProject(f).business_project
-  const offline={...params,key:randomUUID(),businessProject}
+  const offline={...params,key:randomUUID(),businessProject,recipient:actions.deliveryChoice(f.id)}
   actions.release=()=>{}
   assert.equal((await actions.queueOffline(offline)).accepted,true)
   assert.equal((await actions.queueOffline(offline)).accepted,true)
@@ -930,7 +944,8 @@ test('avec l’accès complet, l’agent travaille dans le dossier du projet, su
   assert.equal(args.posture,'development')
   assert.deepEqual(args.workspace,{strategy:'shared'})
   assert.equal(args.machine_id,here)
-  assert.deepEqual([args.pin.machine_id,args.pin.model,args.pin.strict],[here,'m',true])
+  assert.deepEqual([args.pin.machine_id,args.model,args.pin.strict],[here,'m',true])
+  assert.equal(args.pin.model,undefined,'le dossier ne confirme pas le coût du modèle')
   assert.ok(args.pin.reason.length>=12)
   assert.equal(args.child_requests,undefined,'Bridget refuse cette option à Bridget Desktop')
   // Lecture seule : Bridget garde le choix du poste.
@@ -1144,6 +1159,37 @@ test('ouvrir un sous-agent retrouve son fil direct sans réveil, doublon ni pass
   assert.equal(wakes,0)
 })
 
+test('la remise en attente reste admise sans lire le journal avant le début du travail',async()=>{
+  const parent=randomUUID(),mission=randomUUID(),owner=randomUUID(),child=randomUUID()
+  const task={owner,task_id:mission,child}
+  const b=new Bridge({store:{all:q=>q.includes('FROM agents')?[{id:parent,address:owner}]:[]}})
+  b.assert=()=>{}
+  b.directory=async()=>[{address:owner},{address:child}]
+  let reads=0
+  b.read=async(p,args)=>{
+    if(args[0]==='task')return {items:[task]}
+    reads++
+    return {agent:child,entries:[{seq:1,event:'turn_start',message_id:'initial',payload:{body:'Calcul',from:owner}}],complete:true}
+  }
+  for(const state of ['mission_pending','queued','admitted','starting']){
+    task.state=state
+    const [link]=await b.subagents({})
+    assert.equal(link.phase,'accepted',state)
+    assert.equal(taskProgress({task_id:mission,status:state,work_state:'working'}).phase,'accepted',state)
+    const view=await b.subagents({},{parent,mission})
+    assert.equal(view.phase,'accepted')
+    assert.deepEqual(view.events,[])
+    assert.equal(reads,0)
+    await assert.rejects(b.subagents({},{parent:randomUUID(),mission}),/rattacher/)
+    await assert.rejects(b.subagents({},{parent,mission,from:-1}),/Position/)
+  }
+  task.state='working'
+  const started=await b.subagents({},{parent,mission})
+  assert.equal(started.phase,'working')
+  assert.equal(started.question,'Calcul')
+  assert.equal(reads,1)
+})
+
 test('le journal du sous-agent reste lié au projet, au pilote et au premier envoi de sa mission',async()=>{
   const parent=randomUUID(),mission=randomUUID(),owner=randomUUID(),child=randomUUID()
   const task={owner,task_id:mission,child,state:'working'}
@@ -1292,4 +1338,78 @@ test('le refus distingue les motifs attestés sans publier de diagnostic privé'
     assert.doesNotMatch(msg,/compatible|occupé|privé|@|\{/)
     assert.match(msg,/cause précise/)
   }
+})
+
+test('un retour anticipé attend la preuve de son auteur, même au-delà de la page des cent derniers reçus',t=>{
+  const s=new Store(':memory:'),p=s.project('/projet'),a=s.agent(p.id,{name:'Profil'}),f=s.newThread(a.id)
+  t.after(()=>s.close())
+  const b=new Bridge({store:s,emit:()=>{}})
+  const key=randomUUID(),child=randomUUID(),task=randomUUID()
+  s.begin({key,thread:f.id,kind:'mission',payload:{target:a.id},text:'Comparer',version:0})
+  s.claim(key)
+  const reply={id:randomUUID(),in_reply_to:key,from:child,body:'Relecture'}
+  b.incoming(p,reply)
+  b.incoming(p,{...reply,id:randomUUID(),from:randomUUID(),body:'Étranger'})
+  assert.equal(s.thread(f.id).messages.length,1)
+  for(let n=0;n<110;n++)b.incoming(p,{id:randomUUID(),from:child,body:'Autre'})
+  s.progress(key,'working',{task,child})
+  assert.deepEqual(s.thread(f.id).messages.map(m=>m.body),['Comparer','Relecture'])
+  assert.equal(s.job(key).phase,'working')
+  b.incoming(p,reply)
+  assert.equal(s.thread(f.id).messages.length,2)
+  assert.throws(()=>b.incoming(p,{...reply,body:'Autre texte'}),/différent/)
+})
+
+test('un retour sans expéditeur ne confirme jamais un envoi à un contact',t=>{
+  const s=new Store(':memory:'),p=s.project('/projet'),address=randomUUID()
+  t.after(()=>s.close())
+  const a=s.agent(p.id,{name:'Contact',kind:'contact',address}),f=s.newThread(a.id)
+  const b=new Bridge({store:s,emit:()=>{}}),key=randomUUID()
+  s.begin({key,thread:f.id,kind:'message',payload:{target:a.id,address},text:'État ?',version:0})
+  s.claim(key)
+  b.incoming(p,{id:randomUUID(),in_reply_to:key,body:'Terminé'})
+  assert.equal(s.job(key).phase,'emitted')
+  assert.equal(s.inbox(p.id).length,1)
+  b.incoming(p,{id:randomUUID(),in_reply_to:key,body:'Vérifié',from:address})
+  assert.equal(s.job(key).phase,'finished')
+  assert.deepEqual(s.thread(f.id).messages.map(m=>m.body),['État ?','Vérifié'])
+})
+
+test('362 - un poste local sans quota ne retient pas le travail et ne permet pas un choix forcé',()=>{
+  const here=hostname().split('.')[0],choice={access:'edit',model:'dessin'}
+  const models=[{machine:here,model:'dessin',exhausted:true},{machine:'distant',model:'dessin'}]
+  const args=missionArgs(base,choice,models)
+  assert.equal(args.machine_id,undefined)
+  assert.equal(args.workspace.strategy,'worktree')
+  for(const pin of [{machine:here,reason:'Choix de la machine locale.'},{workspace:'shared'}]){
+    assert.throws(()=>missionArgs(base,{...choice,...pin},models),/quota/i)
+  }
+  assert.throws(()=>missionArgs({...base,head:null},choice,models),/quota/i)
+  assert.equal(missionArgs(base,choice,[...models,{machine:here,model:'dessin'}]).machine_id,here)
+})
+test('362 - le poste imposé par le dossier doit satisfaire tous les choix sur une même connexion',()=>{
+  const here=hostname().split('.')[0],choice={access:'edit',workspace:'shared',model:'dessin',effort:'haut',service:'rapide'}
+  const machines=[{machine:here,model:'dessin',efforts:['haut'],services:[]},
+    {machine:here,model:'dessin',efforts:[],services:['rapide']},
+    {machine:'distant',model:'dessin',efforts:['haut'],services:['rapide']}]
+  assert.throws(()=>missionArgs(base,choice,machines),/disponible/i)
+  assert.throws(()=>missionArgs(base,choice,[{machine:here,model:'dessin'}]),/disponible/i)
+})
+
+test('362 - coût, retenir le dossier local ne confirme jamais un modèle mémorisé',()=>{
+  const machine_id=hostname().split('.')[0]
+  const models=catalogue({options:[{...row,machine_id,tier:'S'}]})
+  for(const extra of [{},{workspace:'worktree'},{machine:machine_id,reason:'Choix de la machine locale.'}]){
+    assert.throws(()=>missionArgs(base,{access:'edit',model:'m',...extra},models),/quota.*sélecteur/i)
+  }
+  const ordinary=catalogue({options:[{...row,machine_id,tier:'A'}]})
+  const args=missionArgs(base,{access:'edit',model:'m'},ordinary)
+  assert.equal(args.model,'m')
+  assert.equal(args.pin.machine_id,machine_id)
+  assert.equal(args.pin.model,undefined)
+})
+
+test('362 - coût, une connexion désactivée ne doit pas recevoir un départ explicite',()=>{
+  const models=catalogue({options:[{...row,enabled:false}]})
+  assert.throws(()=>missionArgs(base,{model:row.model},models),/disponible/i)
 })

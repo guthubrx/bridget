@@ -1,0 +1,711 @@
+//! Les droits de la liaison de projet ne sont jamais portés par l'adresse créée.
+use super::*;
+use crate::agent_profile::personal::project_scope;
+use crate::agent_profile::{
+    AgentProfileError, AgentProfileStore,
+    personal::{PersonalAddress, PersonalInbox, ProfileBinding},
+};
+use bridget_transport::protocol::{DesktopAddressOperation, DesktopAddressRequest};
+
+#[derive(PartialEq, Eq)]
+struct Authority {
+    operator: String,
+    instance: String,
+    primary: String,
+    scope: String,
+}
+
+fn authority(st: &DaemonState, conn: &str) -> Option<Authority> {
+    let hello = st.client_negotiations.get(conn)?;
+    let (operator, instance) = live_connection_identity(st, conn)?;
+    if !st.auxiliary_connections.contains(conn)
+        || !hello
+            .capabilities
+            .contains(&ClientCapability::DesktopAddressV1)
+        || hello.issuer_scope != crate::communication::issuer_scope(&instance)
+        || !desktop_operator(st, &operator, &instance)
+    {
+        return None;
+    }
+    let primary = &st.router.get_agent(&operator)?.connection_id;
+    if primary == conn
+        || st.native_project_retries.contains_key(primary)
+        || live_connection_identity(st, primary).as_ref()
+            != Some(&(operator.clone(), instance.clone()))
+    {
+        return None;
+    }
+    let (Some(project), Some(known), false) = st.communication_projects.get(primary)? else {
+        return None;
+    };
+    if project != known
+        || project.host != st.presences.get(&instance)?.host
+        || !std::path::Path::new(&project.root).is_absolute()
+    {
+        return None;
+    }
+    let scope = project_scope(project)?;
+    Some(Authority {
+        operator,
+        instance,
+        primary: primary.clone(),
+        scope,
+    })
+}
+
+fn refuse(reason: &str) -> DaemonToWrapper {
+    DaemonToWrapper::Nack {
+        id: "desktop-address".into(),
+        reason: reason.into(),
+    }
+}
+
+pub(super) fn handle(
+    conn: &str,
+    state: &Arc<Mutex<DaemonState>>,
+    request: DesktopAddressRequest,
+) -> DaemonToWrapper {
+    handle_with_clock(conn, state, request, unix_now_secs)
+}
+
+pub(super) fn handle_with_clock(
+    conn: &str,
+    state: &Arc<Mutex<DaemonState>>,
+    request: DesktopAddressRequest,
+    clock: impl Fn() -> i64,
+) -> DaemonToWrapper {
+    const UNVERIFIED: &str =
+        "Vérifiez la liaison du Bureau avec le projet. L’adresse de ce profil reste inchangée.";
+    const UNAVAILABLE: &str = "Consultez à nouveau le registre du projet avant de modifier cette adresse. Le registre est indisponible.";
+    let (before, path) = {
+        let st = state.lock().recover_poison();
+        let Some(proof) = authority(&st, conn) else {
+            return refuse(UNVERIFIED);
+        };
+        (proof, st.db_path.clone())
+    };
+    // Ouvrir la base sans immobiliser les remises. Ne jamais attendre un autre écrivain
+    // sous le verrou du relais et revalider la session avant toute lecture ou écriture.
+    if matches!(
+        request.operation,
+        DesktopAddressOperation::ScheduleWake { .. }
+            | DesktopAddressOperation::CancelWake { .. }
+            | DesktopAddressOperation::CollectWake { .. }
+            | DesktopAddressOperation::ConfirmWake { .. }
+    ) {
+        let now = clock();
+        let timezone = crate::wake_schedules::timezone_fingerprint(now);
+        let st = state.lock().recover_poison();
+        if st.db_path != path || authority(&st, conn).as_ref() != Some(&before) {
+            return refuse(UNVERIFIED);
+        }
+        return profile_wake(&st, &before, &request, clock(), timezone.ok()).unwrap_or_else(refuse);
+    }
+    if let DesktopAddressOperation::Pending { after } = &request.operation {
+        if request.profile != before.operator
+            || request.generation != 0
+            || after
+                .as_ref()
+                .is_some_and(|id| bridget_core::router::validate_agent_id(id).is_err())
+        {
+            return refuse(UNVERIFIED);
+        }
+        let mut st = state.lock().recover_poison();
+        if st.db_path != path || authority(&st, conn).as_ref() != Some(&before) {
+            return refuse(UNVERIFIED);
+        }
+        let Ok(mut profiles) = pending(
+            st.store.connection(),
+            &before,
+            after.as_deref().unwrap_or(""),
+        ) else {
+            return refuse(UNAVAILABLE);
+        };
+        // Abonnement et photographie sous le même verrou que l'admission.
+        st.desktop_inboxes.insert(before.primary, before.scope);
+        let more = profiles.len() > 16;
+        profiles.truncate(16);
+        return DaemonToWrapper::DesktopInboxProfiles { profiles, more };
+    }
+    if let DesktopAddressOperation::Collect { address, revision }
+    | DesktopAddressOperation::Confirm {
+        address, revision, ..
+    } = &request.operation
+    {
+        let Ok(mut ledger) = crate::idempotency::IdempotencyStore::for_inbox(&path) else {
+            return refuse(UNAVAILABLE);
+        };
+        let st = state.lock().recover_poison();
+        if st.db_path != path || authority(&st, conn).as_ref() != Some(&before) {
+            return refuse(UNVERIFIED);
+        }
+        let inbox = PersonalInbox {
+            binding: ProfileBinding {
+                operator: &before.operator,
+                project: &before.scope,
+                profile: &request.profile,
+                generation: request.generation,
+            },
+            address,
+            revision: *revision,
+        };
+        let now = unix_now_secs();
+        let (packet, confirmed) = if let DesktopAddressOperation::Confirm { delivery, .. } =
+            &request.operation
+        {
+            if Uuid::parse_str(delivery).is_err()
+                || ledger.confirm_personal(inbox, delivery, now).is_err()
+            {
+                return refuse(
+                    "Vérifiez le reçu du profil. Le service n’a pas confirmé le dépôt de ce message.",
+                );
+            }
+            (None, Some(delivery.clone()))
+        } else {
+            let Ok((delivery, _notice)) = ledger.release_personal(inbox, now) else {
+                return refuse(
+                    "Vérifiez l’adresse, la version du profil et sa dernière remise. Aucun nouveau reçu.",
+                );
+            };
+
+            let packet = if let Some(row) = delivery {
+                let Ok(m) =
+                    serde_json::from_slice::<bridget_core::BridgetMessage>(&row.message_bytes)
+                else {
+                    return refuse(UNAVAILABLE);
+                };
+
+                Some(bridget_transport::protocol::PersonalPacket {
+                    delivery: row.delivery_id,
+                    sender: m.from,
+                    reference: m.id,
+                    body: m.body,
+                })
+            } else {
+                None
+            };
+            (packet, None)
+        };
+        return DaemonToWrapper::DesktopAddressResult {
+            profile: request.profile.clone(),
+            generation: request.generation,
+            address: address.clone(),
+            revision: *revision,
+            archived: false,
+            packet,
+            confirmed,
+        };
+    }
+    let Ok(mut store) = AgentProfileStore::open(&path) else {
+        return refuse(UNAVAILABLE);
+    };
+    if store.no_wait().is_err() {
+        return refuse(UNAVAILABLE);
+    }
+    let st = state.lock().recover_poison();
+    if st.db_path != path || authority(&st, conn).as_ref() != Some(&before) {
+        return refuse(UNVERIFIED);
+    }
+    let binding = ProfileBinding {
+        operator: &before.operator,
+        project: &before.scope,
+        profile: &request.profile,
+        generation: request.generation,
+    };
+    let result = match request.operation {
+        DesktopAddressOperation::ScheduleWake { .. }
+        | DesktopAddressOperation::CancelWake { .. }
+        | DesktopAddressOperation::CollectWake { .. }
+        | DesktopAddressOperation::ConfirmWake { .. }
+        | DesktopAddressOperation::Pending { .. }
+        | DesktopAddressOperation::Collect { .. }
+        | DesktopAddressOperation::Confirm { .. } => {
+            return refuse(UNVERIFIED);
+        }
+        DesktopAddressOperation::Reserve => store.reserve_personal_address(binding),
+        DesktopAddressOperation::Read => store.personal_address(binding),
+        DesktopAddressOperation::Archive { address, revision } => store.set_personal_archive(
+            binding,
+            &PersonalAddress {
+                address,
+                revision,
+                archived: false,
+            },
+            true,
+        ),
+        DesktopAddressOperation::Restore { address, revision } => store.set_personal_archive(
+            binding,
+            &PersonalAddress {
+                address,
+                revision,
+                archived: true,
+            },
+            false,
+        ),
+    };
+    drop(st);
+    match result {
+        Ok(record) => DaemonToWrapper::DesktopAddressResult {
+            profile: request.profile,
+            generation: request.generation,
+            address: record.address,
+            revision: record.revision,
+            archived: record.archived,
+            packet: None,
+            confirmed: None,
+        },
+        Err(AgentProfileError::RevisionConflict) => refuse(
+            "Relisez le rattachement de ce profil. Le titulaire, le projet ou la version de l’adresse ne correspond plus.",
+        ),
+        Err(AgentProfileError::NotFound) => refuse(
+            "Vérifiez ce profil dans son projet d’origine. Aucune adresse confirmée pour ce rattachement.",
+        ),
+        Err(AgentProfileError::Invalid("desktop_role_active")) => refuse(
+            "Ce profil assure une suppléance. Retirez-la ou attendez son échéance avant d’archiver le profil. Le rattachement reste inchangé.",
+        ),
+        Err(AgentProfileError::Invalid(_)) => {
+            refuse("Vérifiez l’identité du profil et sa version avant de demander une adresse.")
+        }
+        Err(_) => refuse(UNAVAILABLE),
+    }
+}
+
+// Le signal est vide. Seule la liaison autorisée peut énumérer ses boîtes,
+// sans les textes et sans parcours du journal des messages.
+fn pending(
+    db: &rusqlite::Connection,
+    owner: &Authority,
+    after: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut statement = db.prepare(
+        "SELECT a.profile_id FROM desktop_profile_addresses a
+        WHERE a.operator_id=?1 AND a.project_id=?2 AND a.archived=0 AND a.profile_id>?3
+        AND EXISTS(SELECT 1 FROM send_deliveries d WHERE d.recipient_agent=a.address
+            AND d.phase IN ('held','dispatching') AND d.recipient_instance_id=
+            'desktop-inbox:'||a.address||':'||a.generation||':'||a.revision)
+        ORDER BY a.profile_id LIMIT 17",
+    )?;
+    statement
+        .query_map(rusqlite::params![owner.operator, owner.scope, after], |r| {
+            r.get(0)
+        })?
+        .collect()
+}
+
+// Seule l'absence de route de session permet de chercher une boîte. Aucun
+// identifiant technique du titulaire ne devient destinataire du message.
+pub(super) struct MailRoute {
+    pub(super) instance: String,
+    pub(super) notify: Option<String>,
+}
+
+pub(super) fn route(
+    st: &DaemonState,
+    conn: &str,
+    message: &bridget_core::BridgetMessage,
+) -> Result<Option<MailRoute>, (&'static str, String)> {
+    use rusqlite::OptionalExtension;
+    let unavailable = || {
+        ("personal_inbox_unavailable",
+      "Vérifiez le rattachement de ce destinataire. La boîte n’a pas pu être vérifiée pour cet envoi.".to_string())
+    };
+    let row = st
+        .store
+        .connection()
+        .query_row(
+            "SELECT operator_id,project_id,profile_id,generation,revision,archived
+       FROM desktop_profile_addresses WHERE address=?1",
+            [&message.to],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, bool>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| unavailable())?;
+    let Some((operator, project, profile, generation, revision, archived)) = row else {
+        return Ok(None);
+    };
+    if archived {
+        return Err((
+            "recipient_unavailable",
+            "Rouvrez le profil archivé avant de lui écrire. Cet envoi n’a pas été déposé.".into(),
+        ));
+    }
+    let Some((sender, _)) = live_connection_identity(st, conn) else {
+        return Err(unavailable());
+    };
+    if sender != message.from || sender == message.to || Uuid::parse_str(&sender).is_err() {
+        return Err(unavailable());
+    }
+    if message.reply
+        || message.in_reply_to.is_some()
+        || message.desktop_thread.is_some()
+        || message.thread_notice.is_some()
+        || message.delegated_origin.is_some()
+        || !message.references.is_empty()
+        || !matches!(
+            message.intent,
+            None | Some(bridget_core::MessageIntent::QueueOnly)
+        )
+    {
+        return Err(("intent_not_permitted","Utilisez la session active pour une réponse suivie, une interruption ou une commande. La boîte du profil reçoit les messages ordinaires sans lancer de travail. Cette demande n’a pas été déposée.".into()));
+    }
+    let source = connection_communication_project(st, conn).ok_or_else(unavailable)?;
+    let scope = project_scope(&source).ok_or_else(unavailable)?;
+    if scope != project && message.cross_project_reason.is_none() {
+        return Err((
+            "cross_project_reason_required",
+            "Indiquez le motif de cet échange entre deux projets. Ce message n’a pas été déposé."
+                .into(),
+        ));
+    }
+    let notify = st
+        .router
+        .get_agent(&operator)
+        .map(|a| &a.connection_id)
+        .filter(|primary| {
+            st.desktop_inboxes.get(*primary) == Some(&project)
+                && !st.native_project_retries.contains_key(*primary)
+                && live_connection_identity(st, primary).is_some_and(|(id, instance)| {
+                    id == operator && desktop_operator(st, &id, &instance)
+                })
+        })
+        .cloned();
+    let inbox = PersonalInbox {
+        binding: ProfileBinding {
+            operator: &operator,
+            project: &project,
+            profile: &profile,
+            generation,
+        },
+        address: &message.to,
+        revision,
+    };
+    let instance = inbox.instance();
+    if crate::agent_profile::personal::delivery_blocked(
+        st.store.connection(),
+        &message.to,
+        &instance,
+    )
+    .map_err(|_| unavailable())?
+    {
+        return Err((
+            "personal_inbox_pending",
+            "Vérifiez le reçu du message précédent pour ce profil. Une ancienne remise reste en attente ou sans confirmation. Aucun nouveau dépôt. Conservez cette demande et sa clé jusqu’à résolution. Les autres profils restent accessibles.".into(),
+        ));
+    }
+    Ok(Some(MailRoute { instance, notify }))
+}
+
+// Le maître reste seul responsable du calendrier et des budgets. Le Bureau
+// doit encore retrouver une autorisation locale avant d'utiliser la consigne.
+fn profile_wake(
+    st: &DaemonState,
+    owner: &Authority,
+    request: &DesktopAddressRequest,
+    now: i64,
+    timezone: Option<String>,
+) -> Result<DaemonToWrapper, &'static str> {
+    use crate::wake_schedules::{WakePhase, WakeSchedule};
+    use bridget_transport::protocol::{DesktopAddressOperation as Op, WakeCadence, WakeTarget};
+    const REFUSED: &str =
+        "Relisez le rappel et le titulaire de cette adresse. La demande n’est pas confirmée.";
+    const STORAGE: &str = "Le registre des rappels est indisponible. Conservez la référence avant toute vérification.";
+    let (address, revision, id) = match &request.operation {
+        Op::ScheduleWake {
+            address,
+            revision,
+            schedule,
+            ..
+        }
+        | Op::CancelWake {
+            address,
+            revision,
+            schedule,
+            ..
+        }
+        | Op::CollectWake {
+            address,
+            revision,
+            schedule,
+        }
+        | Op::ConfirmWake {
+            address,
+            revision,
+            schedule,
+        } => (address, *revision, schedule),
+        _ => return Err(REFUSED),
+    };
+    let grant = PersonalInbox {
+        binding: ProfileBinding {
+            operator: &owner.operator,
+            project: &owner.scope,
+            profile: &request.profile,
+            generation: request.generation,
+        },
+        address,
+        revision,
+    };
+    let db = st.store.connection();
+    if crate::threads::canonical_uuid(id).as_deref() != Some(id.as_str())
+        || !grant.current(db).map_err(|_| STORAGE)?
+    {
+        return Err(REFUSED);
+    }
+    let project = st
+        .communication_projects
+        .get(&owner.primary)
+        .and_then(|p| p.0.clone())
+        .ok_or(REFUSED)?;
+    let target = WakeTarget::Agent {
+        id: address.clone(),
+    };
+    let result = |due, status: &str, label| DaemonToWrapper::DesktopWakeResult {
+        profile: request.profile.clone(),
+        generation: request.generation,
+        address: address.clone(),
+        revision,
+        schedule: id.clone(),
+        due,
+        status: status.to_owned(),
+        label,
+    };
+    let available = || -> Result<bool, &'static str> {
+        let control = crate::referent_control::read(db).map_err(|_| STORAGE)?;
+        Ok(matches!(
+            crate::referent_control::admit_autonomous_effect(
+                crate::referent_control::AutonomousEffect::ScheduledWake,
+                &control
+            ),
+            crate::referent_control::Admission::Admitted
+        ) && !crate::agent_tracking::dormant(db, address).map_err(|_| STORAGE)?
+            && !crate::agent_tracking::dormant(db, &owner.operator).map_err(|_| STORAGE)?)
+    };
+    let previous = st.store.wake_schedule(id).map_err(|_| STORAGE)?;
+    if let Op::ScheduleWake { due, label, .. } = &request.operation {
+        if label.trim().is_empty()
+            || label.trim() != label
+            || label.len() > 2048
+            || *due <= now
+            || *due >= i64::MAX - 601
+            || !available()?
+        {
+            return Err(REFUSED);
+        }
+        if let Some(s) = previous {
+            if s.owner != owner.operator
+                || s.owner_project.as_ref() != Some(&project)
+                || s.target != target
+                || s.next_at != *due
+                || s.label != *label
+                || !st.store.wake_profile_current(&s).map_err(|_| STORAGE)?
+            {
+                return Err(REFUSED);
+            }
+        } else {
+            let schedule = WakeSchedule {
+                schedule_id: id.clone(),
+                owner: owner.operator.clone(),
+                owner_project: Some(project),
+                owner_native: None,
+                target,
+                cadence: WakeCadence::Interval {
+                    seconds: i64::MAX as u64 / 2,
+                },
+                label: label.clone(),
+                anchor_at: now,
+                next_at: *due,
+                timezone: timezone.ok_or(STORAGE)?,
+                next_calendar_date: None,
+                previous_calendar_date: None,
+                occurrence: None,
+                cancelled_at: None,
+                probe: None,
+                watch: None,
+                last_probe_digest: None,
+                last_probe_exit: None,
+                last_probe_at: None,
+                last_wake_at: None,
+                last_activity_at: Some(now),
+                last_path_digest: None,
+                probe_suppressed_count: 0,
+            };
+            st.store.insert_bound_wake(&schedule,Some(Some(*due)),Some(grant)).map_err(|e|match e{
+                crate::store::StoreError::Invariant("schedule_limit")=>"La limite de rappels est atteinte. Vérifiez les rappels actifs avant un autre départ.",
+                _=>STORAGE,
+            })?;
+        }
+        return Ok(result(*due, "scheduled", None));
+    }
+    let s = previous.ok_or(REFUSED)?;
+    if s.owner != owner.operator || s.owner_project.as_ref() != Some(&project) || s.target != target
+    {
+        return Err(REFUSED);
+    }
+    let limit = st
+        .store
+        .wake_limit(&s, now)
+        .map_err(|_| STORAGE)?
+        .ok_or(REFUSED)?;
+    let due = limit.once_at.ok_or(REFUSED)?;
+    let confirming = matches!(request.operation, Op::ConfirmWake { .. });
+    if !st.store.wake_is_profile(id).map_err(|_| STORAGE)? {
+        return Err(REFUSED);
+    }
+    if let Op::CancelWake { due: expected, .. } = &request.operation {
+        // Même titulaire et même révision, même occurrence future. Une réponse
+        // perdue peut être relue même après échéance, sans réouvrir la garde.
+        let mut original = s.clone();
+        original.cancelled_at = None;
+        if due != *expected
+            || s.occurrence.is_some()
+            || !st
+                .store
+                .wake_profile_current(&original)
+                .map_err(|_| STORAGE)?
+        {
+            return Err(REFUSED);
+        }
+        if s.cancelled_at.is_none() {
+            if now >= due {
+                return Err(REFUSED);
+            }
+            st.store
+                .cancel_wake_schedule(Some(&owner.operator), id, now)
+                .map_err(|_| STORAGE)?;
+        }
+        return Ok(result(due, "cancelled", None));
+    }
+    if s.occurrence
+        .as_ref()
+        .is_some_and(|w| w.phase == WakePhase::Confirmed)
+    {
+        // Une clôture automatique ne retire pas un reçu acquis. Une autre
+        // révision du titulaire ne peut jamais le réclamer.
+        let mut original = s.clone();
+        original.cancelled_at = None;
+        if !st
+            .store
+            .wake_profile_current(&original)
+            .map_err(|_| STORAGE)?
+        {
+            return Err(REFUSED);
+        }
+        return Ok(result(due, "confirmed", None));
+    }
+    if !st.store.wake_profile_current(&s).map_err(|_| STORAGE)? || now >= due.saturating_add(600) {
+        return if confirming {
+            Err(REFUSED)
+        } else {
+            Ok(result(due, "closed", None))
+        };
+    }
+    let Some(w) = &s.occurrence else {
+        return if confirming {
+            Err(REFUSED)
+        } else {
+            Ok(result(due, "pending", None))
+        };
+    };
+    if w.phase.terminal() || now < due {
+        return if confirming {
+            Err(REFUSED)
+        } else {
+            Ok(result(due, "closed", None))
+        };
+    }
+    let settle = |phase| {
+        st.store
+            .settle_wake_occurrence(id, &w.id, phase, s.next_at, None)
+            .map_err(|_| STORAGE)
+    };
+    if confirming {
+        if limit.paused
+            || !available()?
+            || w.phase != WakePhase::DispatchingAgent
+            || !settle(WakePhase::Confirmed)?
+        {
+            return Err(REFUSED);
+        }
+        return Ok(result(due, "confirmed", None));
+    }
+    if limit.paused || !available()? {
+        return Ok(result(due, "pending", None));
+    }
+    if w.phase != WakePhase::DispatchingAgent && !settle(WakePhase::DispatchingAgent)? {
+        return Err(REFUSED);
+    }
+    Ok(result(due, "ready", Some(s.label.clone())))
+}
+
+// L'adresse du profil ne désigne jamais un processus. Seul le Bureau titulaire
+// peut retirer l'occurrence par le protocole authentifié.
+pub(super) fn wake_guard(
+    st: &DaemonState,
+    s: &crate::wake_schedules::WakeSchedule,
+) -> Result<(), &'static str> {
+    let bridget_transport::protocol::WakeTarget::Agent { id } = &s.target else {
+        return Err("target_unknown");
+    };
+    let route = st.router.get_agent(&s.owner).ok_or("owner_unavailable")?;
+    let (operator, instance) =
+        live_connection_identity(st, &route.connection_id).ok_or("owner_unavailable")?;
+    if operator != s.owner
+        || !desktop_operator(st, &operator, &instance)
+        || agent_communication_project(st, &operator) != s.owner_project
+        || !st
+            .store
+            .wake_profile_current(s)
+            .map_err(|_| "storage_unavailable")?
+    {
+        return Err("owner_unavailable");
+    }
+    for target in [id, &operator] {
+        if crate::agent_tracking::dormant(st.store.connection(), target)
+            .map_err(|_| "tracking_storage_unavailable")?
+        {
+            return Err("agent_dormant");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn holds_wake(
+    st: &DaemonState,
+    id: &str,
+    now: i64,
+) -> Result<bool, crate::store::StoreError> {
+    use crate::wake_schedules::WakePhase;
+    if !st.store.wake_is_profile(id)? {
+        return Ok(false);
+    }
+    let Some(s) = st.store.wake_schedule(id)? else {
+        return Ok(true);
+    };
+    let valid = st.store.wake_profile_current(&s)?;
+    let Some(w) = s.occurrence.as_ref().filter(|w| !w.phase.terminal()) else {
+        if !valid && s.cancelled_at.is_none() {
+            st.store.cancel_wake_schedule(Some(&s.owner), id, now)?;
+        }
+        return Ok(!valid);
+    };
+    if !valid || now >= w.grace_until {
+        let phase = if w.phase == WakePhase::DispatchingAgent {
+            WakePhase::OutcomeUnknown
+        } else if !valid {
+            WakePhase::OwnerUnavailable
+        } else {
+            WakePhase::MissedBeforeDeparture
+        };
+        st.store
+            .settle_wake_occurrence(id, &w.id, phase, s.next_at, None)?;
+    }
+    Ok(true)
+}
