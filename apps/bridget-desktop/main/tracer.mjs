@@ -98,6 +98,15 @@ export class Tracer {
       ...(error?{errorCode:safeCode(error)}:{})
     })
   }
+  recordSubmission(key,state,{preparationMs,editorMs,queuedMs,error}){
+    if(typeof key!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(key))return
+    if(!['queued','choice','submitted','interrupted'].includes(state))return
+    this.writeLine({ts:Date.now(),kind:'submission',station:this.station,jobKey:key,state,
+      preparationMs:roundMs(preparationMs),
+      ...(Number.isFinite(editorMs)?{editorMs:roundMs(editorMs)}:{}),
+      ...(Number.isFinite(queuedMs)?{queuedMs:roundMs(queuedMs)}:{}),
+      ...(error?{errorCode:safeCode(error)}:{})})
+  }
   ensureJob(key,now=Date.now()){
     if(!key||typeof key!=='string')return null
     let row=this.jobs.get(key)

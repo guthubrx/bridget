@@ -431,7 +431,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     context:({id,...opts})=>recentContext(s,id,opts),
     send:q=>{
       checkChoice(q.thread,q.expectedChoice)
-      return actions.send({...q,held:null,options:runtimeFields(q.options)},false)
+      return actions.submit({...q,held:null,options:runtimeFields(q.options)})
     },
     receipt:({key})=>publicJob(s.job(key)),
     inspect:async({key})=>publicJob(await actions.inspect(key)),

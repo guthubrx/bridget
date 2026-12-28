@@ -530,3 +530,17 @@ test('après un refus le texte repris ne figure pas aussi dans le contexte du fi
   assert.doesNotMatch(context,/Question à reprendre/)
   assert.ok(s.one('SELECT 1 FROM messages WHERE job=?',refused.key))
 })
+
+for(const changed of [{machine:'atelier'},{workspace:'worktree'},{effort:'high'},{service:'fast'}]){
+  test('la file conserve le choix de départ si le réglage change ensuite : '+Object.keys(changed)[0],async t=>{
+    const {s,f}=setup(t),e=engine(s)
+    const first=await e.send(f,'Travail')
+    const {waiting}=await e.send(f,'Suite')
+    s.changeTarget(f.id,f.target,changed,null)
+    e.state.status='result_available'
+    await e.actions.inspect(first.key)
+    await e.actions.release(f.id)
+    assert.equal(s.job(waiting),undefined)
+    assert.match(s.waiting.one(waiting).note,/choix|réglage/)
+  })
+}

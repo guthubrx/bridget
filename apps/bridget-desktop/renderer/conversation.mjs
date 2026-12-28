@@ -341,8 +341,9 @@ function readerName(id){
 // Dire ce que l'agent a gardé en mémoire, seulement quand c'est établi.
 function wakeNote(j){
   const note=j?.payload?.resume&&j.details.resumed===true?['Sunrise','Réveillé, avec toute sa mémoire']:
+    j?.payload?.recap==='route'?['BookOpenText','Nouvelle session avec le résumé du fil']:
     j?.payload?.recap==='piece'?['Paperclip','Nouvelle session avec le résumé et les pièces jointes']:
-    j?.payload?.recap==='memory'?['BookOpenText','Conversation perdue par le moteur : il repart d’un résumé']:
+    j?.payload?.recap==='memory'?['BookOpenText','Reprise indisponible. Nouvelle session avec le résumé du fil']:
     j?.payload?.recap==='account'?['Shuffle','Repris sur un autre compte, avec un résumé']:null
   return note?'<div class="sentState">'+icon(note[0],13)+'<span>'+note[1]+'</span></div>':''
 }
