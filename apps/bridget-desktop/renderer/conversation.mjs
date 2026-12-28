@@ -383,7 +383,7 @@ function display(m){
     (m.meta?.confirmedCopy&&!m.meta.copied?'<div class="sentState">'+icon('Check',13)+'<span>Reçu par le poste de l’agent. Copie retirée de la file.</span></div>':'')+
     userTime(m)+'<div class="mineActions">'+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
-    wakeNote(j)+priorActivity(m,openStates)+
+    (m.meta?.during?'':wakeNote(j))+priorActivity(m,openStates)+
     (showJob?j.kind==='message'?sentState(j):active(j):'')
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
