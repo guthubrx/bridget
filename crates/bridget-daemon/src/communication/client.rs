@@ -1142,6 +1142,29 @@ pub(crate) enum ClientError {
     Technical { code: &'static str, message: String },
 }
 
+impl ClientError {
+    /// À utiliser uniquement avant la première tentative de SendIdempotent.
+    /// Une erreur d’écriture ou un accusé manquant garde son issue incertaine.
+    pub(crate) fn before_send(self, stage: &'static str) -> Self {
+        match self {
+            Self::Technical {
+                code: "daemon_unreachable",
+                message,
+            } => Self::Technical {
+                code: "daemon_unreachable",
+                message: format!(
+                    "La commande d'envoi de cet appel n'a pas été transmise. Échec pendant la {stage} ({message}). \
+                     Vérifiez la liaison avec bridget_who et les envois antérieurs avec bridget_ledger. \
+                     Si la consigne est déjà couverte ou si une remise reste incertaine, ne renvoyez rien. \
+                     Conservez tout reçu antérieur avec son id et son issued_at. Si le problème persiste, \
+                     signalez l’heure, le poste et cette étape au mainteneur Bridget. Les autres travaux peuvent continuer."
+                ),
+            },
+            other => other,
+        }
+    }
+}
+
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1333,6 +1356,10 @@ impl DaemonConnection {
         if let Err(ClientError::Technical { code, .. }) = &response {
             // Libellés fermés : ni corps, ni credential, ni nom fourni par l'appelant.
             let phase = match command {
+                WrapperToDaemon::ListAgents => "directory",
+                WrapperToDaemon::RoleHandshake { .. } => "role_handshake",
+                WrapperToDaemon::ClientHello { .. } => "client_hello",
+                WrapperToDaemon::SendIdempotent { .. } => "send_receipt",
                 WrapperToDaemon::RegisterAuxiliary { .. } => "auxiliary_registration",
                 WrapperToDaemon::DaemonIdentityRequest => "daemon_identity",
                 WrapperToDaemon::NativeDelegation { .. }
