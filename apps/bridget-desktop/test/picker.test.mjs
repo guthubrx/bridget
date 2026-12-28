@@ -32,3 +32,34 @@ test('les niveaux de tous les comptes sont réunis et un modèle épuisé le dit
   assert.equal(modelFamilies([{...a,exhausted:true},{...b,disabled:true}],'codex')[0].state,'Quota épuisé')
   assert.equal(modelLabel('claude-opus-5-6'),'Claude Opus 5.6')
 })
+
+test('un clic explicite confirme le modèle pour le fil même sans machine imposée',async()=>{
+  const {missionArgs,bridgeProblem}=await import('../main/bridge.mjs')
+  const {choose,deltas}=await import('data:text/javascript,'+encodeURIComponent(
+    part('const axes=','const choice=')+part('const manualModel','export function allowance')+
+    part('export function modelLabel','const rights=')+'export {choose,deltas}'))
+  const base={root:'/projet',text:'Question',head:'1'.repeat(40),key:'essai'}
+  for(const [engine,model] of [['codex','gpt-6.3-astra'],['claude','claude-opus-5-6'],['claude','claude-fable-5-2'],['antigravity','gemini-4-neon-high']]){
+    const all=rows(engine,[[model,'high']])
+    const [m]=modelFamilies(all,engine)
+    const previous={engine,model,effort:'high',workspace:'worktree',access:'edit'}
+    const selected=choose(m,'high',previous,true)
+    const saved=deltas(selected,previous)
+    assert.equal(saved.model,model)
+    assert.equal(saved.engine,engine)
+    const args=missionArgs(base,{...previous,...saved},all)
+    assert.equal(args.pin?.model,model)
+    assert.ok(args.pin.strict&&args.pin.reason.length>=12&&args.pin.reason.length<=240)
+    assert.equal(args.pin.machine_id,undefined)
+    assert.equal(args.machine_id,undefined)
+    assert.equal(args.workspace.strategy,'worktree')
+    assert.equal(args.quota_fallback_authorized,false)
+    assert.equal(missionArgs(base,previous,all).pin,undefined)
+    assert.equal(choose(m,'high',previous).reason,'')
+    assert.equal(choose(m,'high',selected).reason,selected.reason)
+  }
+  const msg=bridgeProblem('bridget_auto_delegate : le modèle privé est de classe S, la plus coûteuse en quota. pin secret','invalid_arguments')
+  assert.match(msg,/sélecteur/)
+  assert.doesNotMatch(msg,/secret|privé|pin|bridget_auto/)
+  assert.doesNotMatch(bridgeProblem('autre refus','invalid_arguments'),/sélecteur/)
+})
