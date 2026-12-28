@@ -40,6 +40,20 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_graph_source_route_requires_proof_for_each_refused_step(self):
+        facts = ("source_route_unavailable", "refused_without_task", "proof_complete")
+        action = "bridget_delegate_graph"
+        for code in ("project_mapping_unknown", "project_mapping_mismatch"):
+            result = evaluate(code, action, facts=facts)
+            self.assertEqual(result["verdict"], "expected")
+            self.assertIn("machine du parent", result["next_action"])
+            for missing in facts:
+                partial = tuple(f for f in facts if f != missing)
+                self.assertEqual(evaluate(code, action, facts=partial)["verdict"], "send")
+            for flag in ("blocking", "unexpected"):
+                self.assertEqual(evaluate(code, action, facts=facts, **{flag: True})["verdict"], "send")
+            self.assertEqual(evaluate(code, "bridget_auto_delegate", facts=facts)["verdict"], "send")
+
     def test_parent_deadline_needs_confirmed_closure_without_task(self):
         code = "reply_timeout_exceeds_parent"
         action = "bridget_auto_delegate"

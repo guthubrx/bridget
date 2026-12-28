@@ -568,7 +568,19 @@ pub(super) fn contextual_refusal(encoded: &str) -> Value {
         return fallback();
     }
     let mut result = refusal(code).expect("known refusal");
-    if !matches!(
+    if matches!(code, "project_mapping_unknown" | "project_mapping_mismatch")
+        && checks.iter().all(|check| check["code"] == code)
+    {
+        // Le résumé des étapes ne transmet pas toujours le détail de reprise.
+        let cause = if code == "project_mapping_unknown" {
+            "Vérifiez project_id si vous l’avez imposé, sinon vérifiez le dossier et son origine."
+        } else {
+            "La correspondance imposée ne couvre pas l’origine ou le dossier du parent."
+        };
+        result["message"] = json!(format!(
+            "{cause} Sur la machine du parent, vérifiez le dossier autorisé. Pour une autre cible, vérifiez la source déclarée du projet. Un commit commun ne suffit pas. roadmap_ref.project_id relie le lot Kairn. Vérifiez le reçu et les tâches avant toute reprise, sans doubler une étape incertaine. Ce refus concerne cette demande. Les autres travaux autorisés peuvent continuer selon leur état."
+        ));
+    } else if !matches!(
         code,
         "project_mapping_unknown" | "project_preparation_git_required"
     ) {
@@ -685,6 +697,24 @@ mod tests {
         );
         assert!(view.to_string().len() < 8192);
     }
+    #[test]
+    fn incdbeb6042_graph_summary_keeps_source_and_receipt_guidance() {
+        for code in ["project_mapping_unknown", "project_mapping_mismatch"] {
+            let error = mapping_context_error(
+                "candidate_mapping",
+                &BTreeMap::from([("worker".into(), code.into())]),
+            );
+            let view = contextual_refusal(error.strip_prefix("routing_project_refused:").unwrap());
+            let message = view["message"].as_str().unwrap();
+            assert!(message.contains("machine du parent"), "{message}");
+            assert!(message.contains("source déclarée"), "{message}");
+            assert!(message.contains("reçu"), "{message}");
+            assert!(message.contains("roadmap_ref.project_id"), "{message}");
+            assert_eq!(view["detail"]["project_checks"][0]["code"], code);
+            assert_eq!(view["detail"]["scope"], "this_admission");
+        }
+    }
+
     #[test]
     fn spec221_project_context_keeps_machine_stage_code_and_closed_bounds() {
         for code in [
