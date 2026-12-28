@@ -1094,7 +1094,9 @@ mod tests {
 
     #[test]
     fn spec315_poll_line_reader_ne_prelit_aucun_octet_de_la_ligne_suivante() {
-        let (mut reader_end, mut writer_end) = os_pipe_pair();
+        // Les programmes lancés par les autres tests ne doivent pas conserver
+        // le côté écriture ouvert après le drop qui vérifie la fin de lecture.
+        let (mut reader_end, mut writer_end) = std::io::pipe().unwrap();
         writer_end.write_all(b"{\"id\":1}\n{\"id\":2}\n").unwrap();
         writer_end.flush().unwrap();
 
@@ -1167,14 +1169,5 @@ mod tests {
             parse_handoff_state("not-json").is_err(),
             "JSON corrompu doit échouer explicitement"
         );
-    }
-
-    fn os_pipe_pair() -> (fs::File, fs::File) {
-        use std::os::fd::FromRawFd;
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` est un tableau valide de 2 entiers.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // SAFETY: les deux descripteurs viennent d'être créés par `pipe(2)`.
-        unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) }
     }
 }
