@@ -272,6 +272,38 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       return {id:prompt.id}
     }catch(error){s.setPref(saved,previous);throw error}
   }
+  // Un reçu demandé pendant la préparation rejoint le même dépôt. Les
+  // fenêtres concurrentes ne peuvent pas préparer deux fois le même brouillon.
+  const preparations=new Map()
+  async function submit(q,send){
+    checkChoice(q.thread,q.expectedChoice)
+    const {key,thread,target,version}=q
+    requireThat(!preparations.has(key)&&!s.one('SELECT 1 FROM waiting WHERE id=?',key),
+      'Cet envoi est déjà en cours. Vérifiez son reçu.')
+    const draft=q.delegate!==true
+    if(draft)requireThat(![...preparations.values()].some(p=>p.draft&&p.thread===thread&&p.version===version),
+      'Ce brouillon est déjà en cours d’envoi.')
+    const {promise,resolve}=Promise.withResolvers()
+    preparations.set(key,{thread,target,version,draft,done:promise})
+    try{return await send()}
+    finally{preparations.delete(key);resolve()}
+  }
+  function deposit(key,submission){
+    // Un dépôt local ne prouve ni transport ni lecture. La file et le
+    // journal échangent la même clé dans une transaction atomique.
+    const {thread,target}=submission??{}
+    if(!uuid(key)||!uuid(thread)||!uuid(target))return null
+    const job=s.one("SELECT thread,json_extract(payload,'$.target') AS target FROM jobs WHERE key=?",key)
+    if(job)return job.thread===thread&&job.target===target?{key,thread}:null
+    if(s.one('SELECT 1 FROM waiting WHERE id=? AND thread=? AND target=?',key,thread,target))
+      return {waiting:key,thread}
+    // « Envoyer maintenant » peut avoir déjà transformé la ligne en
+    // intervention. Une copie de cette intervention ne vaut pas reçu.
+    return s.one(`SELECT 1 FROM messages WHERE thread=? AND role='user'
+      AND json_extract(meta,'$.copied') IS NULL AND json_extract(meta,'$.during') IN ('now','next')
+      AND json_extract(meta,'$.target')=? AND coalesce(json_extract(meta,'$.submission'),json_extract(meta,'$.receipt'))=? LIMIT 1`,
+      thread,target,key)?{key,thread}:null
+  }
   const commands={
     markUpdate:q=>updateMark(s,q),
     markPicture:q=>markPicture(s,q),
@@ -429,11 +461,14 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       return s.goBack(id)
     },
     context:({id,...opts})=>recentContext(s,id,opts),
-    send:q=>{
-      checkChoice(q.thread,q.expectedChoice)
-      return actions.submit({...q,held:null,options:runtimeFields(q.options)})
+    send:q=>submit(q,()=>actions.submit({...q,held:null,options:runtimeFields(q.options)})),
+    receipt:({key,submission})=>{
+      if(submission===undefined)return publicJob(s.job(key))
+      const active=preparations.get(key)
+      if(active&&active.thread===submission?.thread&&active.target===submission?.target)
+        return active.done.then(()=>deposit(key,submission))
+      return deposit(key,submission)
     },
-    receipt:({key})=>publicJob(s.job(key)),
     inspect:async({key})=>publicJob(await actions.inspect(key)),
     intervene:async({key,operation,args,thread:threadId,control})=>{
       if(operation==='cancel'&&!await confirm('Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt',!!control))return null
@@ -610,7 +645,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       return {scope:valid,config:clean,scopes:s.silenioScopes()}
     },
     previewProtected:q=>{checkChoice(q.thread,q.expectedChoice);return actions.previewProtected(q)},
-    sendProtected:q=>{checkChoice(q.thread,q.expectedChoice);return actions.sendProtected(q)},
+    sendProtected:q=>submit(q,()=>actions.sendProtected(q)),
     silenioPreview:({thread,text})=>silenio.previewForThread(thread,text),
     silenioForget:({thread})=>silenio.forgetThread(thread),
     silenioRestoreMessage:({id})=>actions.restoreMessage(Number(id)),
@@ -685,7 +720,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       s.close()
     },
     importing:()=>archive.busy,
-    busy:()=>!!prompt||!!preparing||!!draining||actions.running.size>0||archive.busy||workspace.terminals.size>0,
+    busy:()=>!!prompt||!!preparing||!!draining||preparations.size>0||actions.running.size>0||archive.busy||workspace.terminals.size>0,
     hasTerminal:()=>workspace.terminals.size>0
   }
 }

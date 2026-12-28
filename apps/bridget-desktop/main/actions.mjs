@@ -46,22 +46,26 @@ function choiceMatches(choice,options){
 function changesModel(job,options){
   return job?.kind==='mission'&&modelChoice(job.payload.options)!==modelChoice(options)
 }
-function receipt(response) {
+function receipt(response,request) {
+  // Le statut ne vaut que pour la demande et le destinataire d’origine.
+  if(!request?.id||response?.id!==request.id||response.to!==undefined&&response.to!==request.to)
+    return {phase:'unknown',details:{reason:'Le reçu ne correspond pas au message. Vérifiez la remise avant tout nouvel envoi.'}}
   const status=response.status
   let phase='unknown'
-  if(['rejected','refused','unknown_recipient','dnd','circuit_breaker','hops_exhausted','queue_full','reply_requires_agent','duplicate'].includes(status))phase='refused'
+  if(['duplicate','rejected','refused','unknown_recipient','dnd','circuit_breaker','hops_exhausted','queue_full','reply_requires_agent'].includes(status))phase='refused'
   if(['accepted','in_flight','en_vol'].includes(status))phase='accepted'
   if(status==='stored')phase='delivered'
   if(status==='orphaned')phase='failed'
   return {phase,remoteId:response.id,details:{receipt:status,delivery:response.delivery_id,
-    reason:response.reason||response.message||response.detail||'',mode:response.delivery_mode}}
+    reason:status==='duplicate'?'Bridget a refusé cette copie. Vérifiez le premier envoi dans le fil.':response.reason||response.message||response.detail||'',mode:response.delivery_mode}}
 }
 
 // Le reçu d'une intervention est distinct de l'avancement de la mission.
 // Une réponse au transport ne prouve ni lecture ni exécution.
 function interventionReceipt(operation,payload,value,j) {
   if(operation==='guide'&&value?.id===payload.id){
-    const {phase}=receipt(value)
+    const {phase,details}=receipt(value,payload)
+    if(phase==='refused'&&details.receipt==='duplicate')return {problem:true,text:details.reason}
     if(phase==='refused'||phase==='failed')return {problem:true,text:'Bridget a refusé la consigne ou n’a pas pu la remettre. Vérifiez le destinataire dans le répertoire.'}
     if(phase==='accepted')return {text:'Consigne prise en charge par Bridget. La lecture reste à confirmer.'}
     if(phase==='delivered')return {text:'Consigne conservée sans réveiller le destinataire.'}
@@ -422,6 +426,11 @@ export class Actions {
       this.release(f.id)
       return {waiting:row.id,thread:f.id}
     }
+    if(!delegating){
+      requireThat(held||q.version===f.version,'Le brouillon a changé. Vérifiez le message.')
+      requireThat(!store.one("SELECT 1 FROM jobs WHERE thread=? AND kind<>'delegate' AND phase='unknown' LIMIT 1",f.id),
+        'Vérifiez d’abord le reçu de la demande en attente.')
+    }
     const refText=referenceText(store,refs)
     const silenioBefore=JSON.stringify(initialProtection)
     const hasMask=Boolean(initialProtection.enabled&&initialProtection.maskLocal)
@@ -727,6 +736,8 @@ export class Actions {
   async releaseNext(thread,force){
     const {store}=this
     if(this.releasing.has(thread)||!store.db.isOpen||this.occupied(thread,true))return
+    if(store.one("SELECT 1 FROM jobs WHERE thread=? AND kind='message' AND phase='unknown' LIMIT 1",thread))
+      return force?'uncertain':undefined
     const rows=store.waiting.list(thread),row=rows[0]
     // Une remise incertaine retient toute la suite, quel que soit son rang.
     if(!row||rows.some(w=>w.state!=='held')||row.note&&!force)return
@@ -895,9 +906,11 @@ export class Actions {
         current?.phase==='working'&&current.task===active.task&&current.child===active.child&&
         current.details.round===active.details.round&&!store.pref('action:'+active.key+':cancel',null)),
       'Le travail, le message ou sa destination a changé. Vérifiez la conversation avant de poursuivre.')
-    const args={to:live?.address||active.child,id:row.id,issued_at:now(),body:rawSteer,intent:'steer',reply:false}
+    // Un refus définitif a consommé la clé de la tentative, même si le texte
+    // est modifié ensuite. Seul un nouveau geste explicite peut la renouveler.
+    const args={to:live?.address||active.child,id:row.steer_id?randomUUID():row.id,issued_at:now(),body:rawSteer,intent:'steer',reply:false}
     requireThat(Buffer.byteLength(args.body)<=65536,'Ce message est trop long pour être transmis maintenant.')
-    store.waiting.mark(row.id,'sending')
+    store.run("UPDATE waiting SET state='sending',note='',steer_id=? WHERE id=?",args.id,row.id)
     let value
     try{value=await this.bridge.call(p,'bridget_send',args,()=>this.requireAgentAccess(f.id))}
     catch(error){
@@ -905,19 +918,56 @@ export class Actions {
       store.waiting.mark(row.id,sure?'held':'unknown',sure?'':'La remise est incertaine. Vérifiez la conversation avant de renvoyer.')
       throw error
     }
-    const phase=value?.id===row.id?receipt(value).phase:'unknown'
-    if(phase==='refused'||phase==='failed'){
+    const {phase,details}=receipt(value,args)
+    if(phase==='refused'&&details.receipt==='duplicate'){
+      // Le refus ne prouve rien sur la première remise. Ne retirer une
+      // copie simple que sur preuve indépendante dans cette même mission.
+      if(active&&!row.files.length&&!row.refs.length&&!row.next_choice?.context&&!row.next_choice?.after){
+        const prior=store.one(`SELECT * FROM messages WHERE thread=? AND job=? AND role='user'
+          AND json_extract(meta,'$.copied') IS NULL ORDER BY id DESC LIMIT 1`,f.id,active.key)
+        if(prior?.body===row.text&&prior.meta?.target===row.target&&prior.meta.during==='now'&&
+           uuid(prior.meta.receipt)&&prior.meta.receipt!==args.id&&!prior.files.length&&!prior.meta.refs?.length&&
+           prior.time<=row.created&&args.issued_at-Math.floor(prior.time/1000)<=180){
+          let ledger
+          try{ledger=await this.bridge.call(p,'bridget_ledger',{view:'messages',limit:200},()=>this.requireAgentAccess(f.id))}catch{}
+          const matches=Array.isArray(ledger?.messages)?ledger.messages.filter(m=>m?.id===prior.meta.receipt):[]
+          const proof=matches[0]
+          if(matches.length===1&&proof.to===args.to&&proof.body===args.body&&proof.delivery_status==='recu'){
+            const removed=store.transaction(()=>{
+              const job=store.job(active.key)
+              if(store.getThread(f.id).target!==row.target||job?.child!==args.to||
+                 job.task!==active.task||job.details.round!==active.details.round||
+                 !store.one("SELECT 1 FROM messages WHERE id=? AND thread=? AND job=? AND body=? AND json_extract(meta,'$.receipt')=?",
+                   prior.id,f.id,active.key,row.text,proof.id))return false
+              const gone=store.run("DELETE FROM waiting WHERE id=? AND state='sending' AND steer_id=?",row.id,args.id)
+              if(!gone.changes)return false
+              store.run("UPDATE messages SET meta=json_set(meta,'$.confirmedCopy',1) WHERE id=?",prior.id)
+              return true
+            })
+            if(removed)return {sent:false,alreadyReceived:true}
+          }
+        }
+      }
+      store.waiting.mark(row.id,'held',details.reason+' Aucun renvoi automatique.')
+      return {sent:false,paused:true}
+    }
+    if(phase==='refused'&&details.receipt==='refused'){
       store.waiting.mark(row.id,'held')
-      throw Error('L’agent ne peut pas recevoir ce message maintenant. Il partira à la fin du travail en cours.')
+      throw Error('Remise immédiate refusée. Le message reste en file jusqu’à la fin du travail.')
+    }
+    if(phase==='refused'||phase==='failed'){
+      const note='Bridget a refusé la remise immédiate. Message en pause. Vérifiez le destinataire avant de poursuivre.'
+      store.waiting.mark(row.id,'held',note)
+      throw Error(note)
     }
     if(phase==='unknown'){
       store.waiting.mark(row.id,'unknown','La remise est incertaine. Vérifiez la conversation avant de renvoyer.')
       return {sent:false}
     }
-    const later=value.delivery_mode==='queued_next_turn'
+    const later=['queued_next_turn','queued_peer_busy','queued_until_turn_end'].includes(value.delivery_mode)
     store.transaction(()=>{
       store.run('DELETE FROM waiting WHERE id=?',row.id)
-      store.message(f.id,'user',row.text,{job:active?.key||null,files:row.files,meta:{target:row.target,during:later?'next':'now',receipt:row.id,...(row.refs.length?{refs:row.refs}:{})}})
+      store.message(f.id,'user',row.text,{job:active?.key||null,files:row.files,meta:{target:row.target,during:later?'next':'now',receipt:args.id,...(args.id!==row.id?{submission:row.id}:{}),...(row.refs.length?{refs:row.refs}:{})}})
     })
     return {sent:true,later}
   }
@@ -993,9 +1043,11 @@ export class Actions {
       catch(error){return this.update(key,'refused',{details:{reason:error.message,notWritten:true}})}
       const res=await this.bridge.call(p,payload.call,payload.args,()=>this.requireAgentAccess(job.thread))
       if(kind==='message'){
-        const {phase,...changes}=receipt(res)
+        const {phase,...changes}=receipt(res,payload.args)
         return this.update(key,phase,changes)
       }
+      if(payload.call==='bridget_task_continue'&&res?.task_id!==payload.args.task_id)
+        return this.update(key,'unknown',{details:{reason:'Le reçu ne confirme pas la mission en cours. Aucun renvoi.'}})
       const progress=taskProgress(res)
       if(!progress.task&&!closed.has(progress.phase))progress.phase='unknown'
       if(progress.phase==='finished'&&progress.body){
@@ -1132,7 +1184,7 @@ export class Actions {
     }
     if(!j.task){
       const ledger=await bridge.call(p,'bridget_ledger',{view:'messages',limit:200})
-      const r=ledger.messages?.find(row=>row.id===(j.remoteId||j.key)&&row.to===j.payload.address)
+      const r=ledger.messages?.find(row=>row.id===j.key&&row.to===j.payload.address)
       this.activity(j)
       if(!r)return j
       const phase=({en_vol:'accepted',recu:'delivered',indetermine:'unknown',orphelin:'failed'})[r.delivery_status]||j.phase

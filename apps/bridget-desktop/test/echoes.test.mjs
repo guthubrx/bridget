@@ -157,3 +157,10 @@ test('un envoi en file reste distinct de la capture immédiate et prend l’heur
   assert.equal(done.waiting.size,0)
   assert.equal(done.readAt.get(ask.id),read.time)
 })
+
+test('la confirmation de remise prime sur la file annoncée au départ, même avant synchronisation',()=>{
+  const {jobs:[,j],messages:[,,ask]}=exchange()
+  const pending=phase=>echoes({messages:[ask],jobs:[{...j,phase,result:null}]}).waiting.has(ask.id)
+  assert.equal(pending('accepted'),true)
+  assert.equal(pending('delivered'),false)
+})

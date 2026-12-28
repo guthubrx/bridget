@@ -165,6 +165,8 @@ test('envoyer maintenant guide l’agent au travail, un refus garde le message e
   assert.equal(s.thread(f.id).waiting.length,0)
   assert.equal(s.thread(f.id).messages.at(-1).meta.during,'next')
   const call=e.calls.findLast(c=>c[0]==='bridget_send')[1]
+  assert.notEqual(call.id,waiting)
+  assert.equal(s.thread(f.id).messages.at(-1).meta.submission,waiting)
   assert.equal(call.intent,'steer')
   assert.equal(call.to,e.state.child)
 })
@@ -544,3 +546,49 @@ for(const changed of [{machine:'atelier'},{workspace:'worktree'},{effort:'high'}
     assert.match(s.waiting.one(waiting).note,/choix|réglage/)
   })
 }
+
+for(const variant of ['reçu','autre cible','texte différent','en vol','indisponible','copie','autre clé','réponse incohérente']){
+  test('doublon pendant une réponse, preuve '+variant,async t=>{
+    const {s,f}=setup(t),e=engine(s),text='Même consigne'
+    const first=await e.send(f,'Travail')
+    const prior=(await e.send(f,text)).waiting
+    await e.actions.held({id:prior,operation:'now'})
+    if(variant==='copie')s.run("UPDATE messages SET meta=json_set(meta,'$.copied',1) WHERE job=?",first.key)
+    const {waiting}=await e.send(f,text)
+    const call=e.actions.bridge.call,ops=[]
+    e.actions.bridge.call=async(p,name,args)=>{
+      ops.push(name)
+      if(name!=='bridget_ledger')return call(p,name,args)
+      if(variant==='indisponible')throw Error('hors ligne')
+      return {messages:[{id:variant==='autre clé'?randomUUID():prior,body:variant==='texte différent'?'autre':text,
+        to:variant==='autre cible'?randomUUID():e.state.child,delivery_status:variant==='en vol'?'en_vol':'recu'}]}
+    }
+    e.state.reply=a=>({id:variant==='réponse incohérente'?randomUUID():a.id,status:'duplicate'})
+    const result=await e.actions.held({id:waiting,operation:'now'})
+    if(variant==='reçu'){
+      assert.equal(result.alreadyReceived,true)
+      assert.equal(s.thread(f.id).messages.at(-1).meta.confirmedCopy,1)
+      assert.equal(s.waiting.list(f.id).length,0)
+    }else{
+      const row=s.waiting.one(waiting)
+      assert.equal(row.state,variant==='réponse incohérente'?'unknown':'held')
+      assert.ok(row.note)
+      assert.equal(row.text,text)
+      assert.ok(!result.sent)
+    }
+    assert.equal(s.thread(f.id).messages.filter(m=>m.body===text).length,1)
+    assert.equal(ops.filter(op=>op==='bridget_send').length,1)
+    e.state.status='result_available'
+    await e.actions.inspect(first.key)
+    await tick()
+    assert.equal(ops.filter(op=>op==='bridget_send'||op==='bridget_task_continue').length,1)
+  })
+}
+for(const mode of ['queued_peer_busy','queued_until_turn_end','queued_next_turn'])test('intervention différée, '+mode,async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  await e.send(f,'Travail')
+  const {waiting}=await e.send(f,'Après')
+  e.state.reply=a=>({id:a.id,status:'accepted',delivery_mode:mode})
+  assert.equal((await e.actions.held({id:waiting,operation:'now'})).later,true)
+  assert.equal(s.thread(f.id).messages.at(-1).meta.during,'next')
+})
