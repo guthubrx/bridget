@@ -1,8 +1,8 @@
 // Une seule fenêtre. L'espace de travail reste monté, y compris le terminal,
 // la position du fil et la sélection du texte. Seule la destination est remplacée.
-import { $,state as s,target,theme,api,register,go,doAction,button,waiting,empty,errorHtml,dismiss,closeDialog } from './ui.mjs'
+import { $,state as s,target,theme,api,register,go,saveForView,doAction,button,waiting,empty,errorHtml,dismiss,closeDialog } from './ui.mjs'
 import {rememberPage} from './passage.mjs'
-import { stations,browser,current } from './client.mjs'
+import { stations,browser,current,beginView,viewEpoch } from './client.mjs'
 import { machineNames } from './subscriptions.mjs'
 import { markWork } from './mission.mjs'
 import { startActivity } from './activity.mjs'
@@ -159,16 +159,17 @@ async function paint({more=false,refresh=false,top=0,focus}={}){
   area.scrollTop=top
   if(focus)$(focus,area)?.focus({preventScroll:true})
 }
-async function destination(id,{top=0}={}){
-  if(!Object.hasOwn(titles,id)||id==='mission'&&!s.mission)return
-  if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
-  await go('save')
+async function destination(id,{top=0,mission=s.mission}={}){
+  if(!Object.hasOwn(titles,id)||id==='mission'&&!mission)return
+  const ticket=beginView()
+  await saveForView(ticket)
+  if(ticket!==viewEpoch)return
   if(!s.screen)work=locate()
   closeDialog()
   dismiss()
   s.rail.basculerMobile(false)
   s.returnScreen=null
-  if(id!=='mission')s.mission=null
+  s.mission=id==='mission'?mission:null
   s.screen=id
   if(browser&&id!=='tools'&&id!=='mission')rememberPage(s.f?.id,current?.id,null,id)
   s.screenTitle=id==='mission'?s.mission.name:id==='tools'?s.toolTitle||titles.tools:titles[id]

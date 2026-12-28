@@ -1,6 +1,6 @@
 // Commandes communes. Les contenus reçus sont toujours rendus comme du texte.
 export {client as api} from './client.mjs'
-import { interruptedRead } from './client.mjs'
+import { interruptedRead,viewEpoch } from './client.mjs'
 export const $=(selector,parent=document)=>parent.querySelector(selector)
 export const all=(selector,parent=document)=>[...parent.querySelectorAll(selector)]
 import { esc } from './escape.mjs'
@@ -116,6 +116,15 @@ export async function go(action,id='',el,event){
   const fn=commands.get(action)
   if(!fn)throw Error('Commande indisponible ('+action+').')
   return fn(id,el,event)
+}
+// Le champ peut être vidé provisoirement pendant un envoi. Attendre sa
+// restauration ou sa confirmation avant de quitter le fil, même si l’envoi
+// commence pendant la sauvegarde. L’appelant vérifie encore son choix au retour.
+export async function saveForView(ticket){
+  if(state.sending)await state.sending
+  if(ticket!==viewEpoch)return
+  await go('save')
+  if(state.sending)await state.sending
 }
 export function doAction(...args){go(...args).catch(fail)}
 function busy(form,fn){

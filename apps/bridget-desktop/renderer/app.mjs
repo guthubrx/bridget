@@ -2,7 +2,7 @@ import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
 import {startDiffusion,sharing} from './diffusion.mjs'
 import {startVault,vaultNotice} from './vault-ui.mjs'
-import { $,api,state as s,project,agent,enabled,events,go,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
+import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
 import { initialize,beginView,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
@@ -100,12 +100,12 @@ async function reload({resetDraft=false,end=false,background=false}={}){
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
 }
-async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,passage,restoring=false,layout}){
-  if(s.sending)throw Error('Enregistrement de la demande en cours. Le fil reste ouvert.')
+async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,passage,restoring=false,layout,fromAgent}){
+  // Réserver le choix dès le clic. Un autre clic peut le remplacer pendant la sauvegarde.
   if(!id)keepEdits(null)
   const ticket=beginView()
-  await go('save')
-  if(ticket!==viewEpoch||s.sending)return
+  await saveForView(ticket)
+  if(ticket!==viewEpoch)return
   const f=id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
   if(ticket!==viewEpoch)return
   if(restoring&&f?.missing&&f.id===id){
@@ -113,7 +113,7 @@ async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,pas
     await selectView({home:s.view.project||s.projects[0]?.id})
     return
   }
-  if(id&&(!f||f.id!==id||current?.id&&current.id!==f.hostStation))throw Error('Ce fil ne correspond plus au poste choisi.')
+  if(id&&(!f||f.id!==id||fromAgent&&f.agent!==fromAgent||current?.id&&current.id!==f.hostStation))throw Error('Ce fil ne correspond plus au poste choisi.')
   if(link&&(!f||f.offline||f.id!==link.thread||f.agent!==link.agent||f.archived||f.custody!=='active'||
     f.generation!==link.generation||link.target&&f.target!==link.target||
     link.version!=null&&f.version!==link.version||link.turn&&link.focus!==f.passage||link.message&&!f.messages.some(m=>m.id===link.message&&
@@ -123,12 +123,11 @@ async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,pas
   const next=project(f?.project||home)
   // Un passage retrouvé dans les messages peut appartenir à un agent caché
   // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
-  const found=f&&(link||fromHistory||$('#find').value.trim())&&agent(f.agent)
+  const found=f&&(fromAgent||link||fromHistory||$('#find').value.trim())&&agent(f.agent)
   if(found&&next)await reveal(next,found.groupId,found.id)
-  if(ticket!==viewEpoch)return
   // Une frappe ou un dépôt peut arriver pendant la lecture du fil suivant.
-  await go('save')
-  if(ticket!==viewEpoch||s.sending)return
+  await saveForView(ticket)
+  if(ticket!==viewEpoch)return
   if(layout||!id)keepEdits(layout||null)
   const priorId=s.f?.id
   latestDraft(f)
