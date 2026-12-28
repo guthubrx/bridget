@@ -2045,6 +2045,41 @@ fn spec326_settings_and_project_identity_have_zero_inline_styles_and_zero_rest_c
 }
 
 #[tokio::test]
+async fn wake361_console_refuse_lecture_et_modification_sans_autorisation() {
+    let dir = temp_private_dir("wake361");
+    let (port, _, state) = spawn_test_server(None, None, dir.join("prefs.json"), SESSION_TTL).await;
+    let path = "/api/settings/wakes";
+    let cookie = format!("bridget_console_sid_{port}={}", state.session_id);
+    let origin = format!("http://127.0.0.1:{port}");
+    let session = ("cookie", cookie.as_str());
+    let token = ("x-bridget-token", state.client_token.as_str());
+    let valid_origin = ("origin", origin.as_str());
+    // Une sélection vide ne peut jamais atteindre le service de production,
+    // même en cas de régression du contrôle HTTP.
+    let body = Some(r#"{"schedule_ids":[],"operation":"permanent"}"#);
+    for headers in [vec![], vec![session], vec![token]] {
+        let read = raw_http(port, "GET", path, &headers, None).await;
+        assert!(matches!(read.status, 401 | 403));
+        let mut write = headers;
+        write.push(valid_origin);
+        let denied = raw_http(port, "POST", path, &write, body).await;
+        assert!(matches!(denied.status, 401 | 403));
+    }
+    for headers in [
+        vec![session, token],
+        vec![session, token, ("origin", "https://exemple.invalid")],
+    ] {
+        let denied = raw_http(port, "POST", path, &headers, body).await;
+        assert_eq!(denied.status, 403);
+        assert!(denied.body.contains("invalid_origin"));
+    }
+    let empty = raw_http(port, "POST", path, &[session, token, valid_origin], body).await;
+    assert_eq!(empty.status, 400);
+    assert!(empty.body.contains("invalid_request"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn spec326_instance_settings_and_introspection_routes_require_auth_and_roundtrip() {
     let dir = temp_private_dir("spec326");
     let prefs = dir.join("ui-prefs.json");

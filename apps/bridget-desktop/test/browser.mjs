@@ -66,6 +66,8 @@ const gateway=createServer({key:readFileSync(key),cert:readFileSync(cert)},(req,
       '/api/session':{client_token:'session-test'},'/api/activity':{items:[]},
       '/api/activity/detail':{kind:'task',task:{task_id:u.searchParams.get('id'),title:'Mission du journal',state:'completed'}},
       '/api/machines':{machines:[lockedMac]},'/api/usage':{subscriptions:[],trajectories:[],headroom:{batch_allowed:false}},
+      '/api/settings/wakes':{rows:[{id:'essai',owner:'Ancienne veille',connected:false,source:'watch',
+        policy:null,eligible:false,next:1798435200,created:1798434100,silent:17}]},
       '/api/incidents':{tickets:[]},'/api/status':{connections:[]},'/api/settings/instance':{settings:{}}
     }
     res.writeHead(200,{'Content-Type':'application/json'})
@@ -146,6 +148,17 @@ try{
   await page.click('[data-act=period][data-id="7"]')
   await page.click('[data-act=usageTab][data-id="tokens"]')
   await page.click('[data-act=returnToWork]')
+  // La page assemblée doit contenir l’onglet et respecter les anciens rappels.
+  const wakePage=await ctx.newPage()
+  try{
+    await wakePage.goto(origin+'/bureau/?view=settings&sub=wakes')
+    await wakePage.locator('.wake-row').filter({hasText:'Ancienne veille'}).waitFor({timeout:6000})
+    assert(await wakePage.locator('.wake-row input').isDisabled())
+    assert(await wakePage.locator('[data-operation=permanent]').isDisabled())
+    await wakePage.click('[data-settings-tab=appearance]')
+    await wakePage.click('[data-settings-tab=wakes]')
+    await wakePage.getByText('17 contrôles silencieux',{exact:false}).first().waitFor({timeout:5000})
+  }finally{await wakePage.close()}
   await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
   await page.waitForSelector('#msg')
   // Un refus isolé ne doit ni fermer le fil ni rejouer une écriture.

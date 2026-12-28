@@ -1850,6 +1850,11 @@ pub(crate) fn build_console_router(state: ConsoleState) -> Router {
             get(crate::console_admin::route_api_settings_get),
         )
         .route(
+            "/api/settings/wakes",
+            get(crate::console_admin::route_api_settings_wakes_get)
+                .post(crate::console_admin::route_api_settings_wakes_post),
+        )
+        .route(
             "/api/settings/instance",
             get(crate::console_admin::route_api_settings_instance_get)
                 .post(crate::console_admin::route_api_settings_instance_post),

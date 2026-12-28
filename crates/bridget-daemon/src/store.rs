@@ -9,6 +9,7 @@ pub(crate) mod observation_missed;
 mod project_compat;
 mod service_events;
 pub(crate) mod threads;
+mod wake_limits;
 mod wake_schedules;
 
 pub(crate) use ledger_requests::search as ledger_search;
@@ -164,6 +165,7 @@ impl Store {
     fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         crate::agent_tracking::ensure_schema(conn).map_err(StoreError::Sqlite)?;
         wake_schedules::ensure_schema(conn)?;
+        wake_limits::ensure_schema(conn)?;
         crate::daemon::loop_control::ensure_schema(conn).map_err(StoreError::Sqlite)?;
         observation_missed::ensure_schema(conn)?;
         crate::referent_control::ensure_schema(conn).map_err(StoreError::Sqlite)?;

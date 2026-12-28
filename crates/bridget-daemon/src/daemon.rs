@@ -2267,6 +2267,12 @@ fn pin_watch_host(
     }
 }
 
+fn wake_owner_connected(st: &DaemonState, owner: &str) -> bool {
+    st.router.get_agent(owner).is_some_and(|route| {
+        live_connection_identity(st, &route.connection_id).is_some_and(|(id, _)| id == owner)
+    })
+}
+
 fn handle_wake_request(
     conn_id: &str,
     request: bridget_transport::protocol::WakeRequest,
@@ -2274,7 +2280,7 @@ fn handle_wake_request(
     now: i64,
 ) -> DaemonToWrapper {
     use crate::wake_schedules::{WakeSchedule, calculate_cadence, timezone_fingerprint};
-    use bridget_transport::protocol::{WakeAction, WakeResult, WakeTarget};
+    use bridget_transport::protocol::{WakeAction, WakeCadence, WakeResult, WakeTarget};
     let result = (|| -> Result<serde_json::Value, &'static str> {
         if request.version != 1 {
             return Err("invalid_request");
@@ -2283,7 +2289,10 @@ fn handle_wake_request(
             let st = state.lock().recover_poison();
             let admin = matches!(
                 request.request,
-                WakeAction::AdminList {} | WakeAction::AdminCancel { .. }
+                WakeAction::AdminList {}
+                    | WakeAction::AdminOverview {}
+                    | WakeAction::AdminCancel { .. }
+                    | WakeAction::AdminManage { .. }
             );
             if admin {
                 if st.connection_roles.get(conn_id) != Some(&ConnectionRole::Client) {
@@ -2359,6 +2368,18 @@ fn handle_wake_request(
                 {
                     return Err("probe_not_on_master");
                 }
+                let once = match cadence {
+                    WakeCadence::Once { at }
+                        if at > now
+                            && at < i64::MAX - 601
+                            && probe.is_none()
+                            && watch.is_none() =>
+                    {
+                        Some(at)
+                    }
+                    WakeCadence::Once { .. } => return Err("invalid_once"),
+                    _ => None,
+                };
                 let mut watch = watch;
                 pin_watch_host(&state.lock().recover_poison(), &owner, watch.as_mut());
                 let mut schedule = WakeSchedule {
@@ -2414,30 +2435,39 @@ fn handle_wake_request(
                 if current_timezone != calculated.fingerprint {
                     return Err("calendar_unavailable");
                 }
+                // Conserver un format lisible par le précédent service. En retour de
+                // version une échéance unique reste inactive au lieu de se répéter.
+                let mut stored = schedule.clone();
+                if once.is_some() {
+                    stored.cadence = WakeCadence::Interval {
+                        seconds: i64::MAX as u64 / 2,
+                    };
+                }
                 st.store
-                    .create_wake_schedule(&schedule)
+                    .insert_wake(&stored, Some(once))
                     .map_err(|e| match e {
                         crate::store::StoreError::Invariant("schedule_limit") => "schedule_limit",
                         _ => "storage_unavailable",
                     })?;
                 let mut scheduled = serde_json::json!({"status":"scheduled","schedule":schedule});
+                scheduled["limits"] = serde_json::json!(
+                    st.store
+                        .wake_limit(&stored, now)
+                        .map_err(|_| "storage_unavailable")?
+                );
                 if schedule.owner_native.is_some() {
                     // Cycle de vie souvent mal compris (inc-20261211-7319c06d).
                     scheduled["lifecycle"] = serde_json::json!(
                         "Ce rappel est rattaché à votre mission en cours : Bridget l'annule automatiquement à la fin de cette mission ou de sa ronde. Pour un rappel qui doit survivre à la mission, demandez à votre parent de le programmer."
                     );
                 }
-                if schedule.probe.is_none()
+                scheduled["token_saving_tip"] = serde_json::json!(if schedule.probe.is_none()
                     && schedule.watch.is_none()
-                    && matches!(
-                        schedule.cadence,
-                        bridget_transport::protocol::WakeCadence::Interval { seconds } if seconds < 600
-                    )
                 {
-                    scheduled["token_saving_tip"] = serde_json::json!(
-                        "Ce réveil aveugle à cadence courte rejoue votre contexte LLM à chaque échéance. Pour économiser les jetons, préférez watch={\"missions\":true,\"stale_after_secs\":600,\"fallback_after_secs\":1800,\"auto_cancel_when_idle\":true} (contrôle mécanique à 0 jeton + double détente)."
-                    );
-                }
+                    "Un seul rappel sans surveillance. Pour plusieurs contrôles, surveillez une mission ou un fichier. Le budget partagé est de 24 préparations par auteur sur 24 heures."
+                } else {
+                    "Un état inchangé reste silencieux, même à la date de secours. La date de fin figure dans limits.expires_at. Les préparations ne mesurent pas la consommation en jetons."
+                });
                 Ok(scheduled)
             }
             WakeAction::Update {
@@ -2474,6 +2504,26 @@ fn handle_wake_request(
                 if watch.is_some() && current.probe.is_some() {
                     return Err("invalid_request");
                 }
+                let policy = state
+                    .lock()
+                    .recover_poison()
+                    .store
+                    .wake_limit(&current, now)
+                    .map_err(|_| "storage_unavailable")?;
+                // Une cadence lointaine ne doit pas servir à obtenir plusieurs
+                // mois de surveillance par un changement ultérieur de fréquence.
+                if matches!(cadence, Some(WakeCadence::Once { .. }))
+                    || policy.as_ref().is_none_or(|p| {
+                        p.once_at.is_some()
+                            || p.expires_at.is_none_or(|t| {
+                                t <= now
+                                    || (cadence.is_some()
+                                        && t > current.anchor_at.saturating_add(86_400))
+                            })
+                    })
+                {
+                    return Err("wake_immutable");
+                }
                 let mut schedule = current.clone();
                 if let Some(label) = label {
                     schedule.label = label;
@@ -2506,6 +2556,24 @@ fn handle_wake_request(
                 {
                     return Err("identity_unavailable");
                 }
+                if policy
+                    .as_ref()
+                    .and_then(|p| p.expires_at)
+                    .is_some_and(|end| schedule.next_at >= end)
+                    || st
+                        .store
+                        .wake_schedule(&schedule_id)
+                        .map_err(|_| "storage_unavailable")?
+                        .as_ref()
+                        != Some(&current)
+                    || st
+                        .store
+                        .wake_limit(&current, now)
+                        .map_err(|_| "storage_unavailable")?
+                        .is_some_and(|p| p.expires_at.is_none())
+                {
+                    return Err("wake_unavailable");
+                }
                 let changed =
                     st.store
                         .replace_wake_schedule(&owner, &schedule)
@@ -2518,14 +2586,88 @@ fn handle_wake_request(
                 }
                 Ok(serde_json::json!({"status":"updated","schedule":schedule}))
             }
+            WakeAction::AdminOverview {} => {
+                let st = state.lock().recover_poison();
+                let schedules = st
+                    .store
+                    .list_wake_schedules(None)
+                    .map_err(|_| "storage_unavailable")?;
+                let limits = st
+                    .store
+                    .wake_limits(now)
+                    .map_err(|_| "storage_unavailable")?;
+                // Ne transmettre au navigateur ni texte libre, ni commande, ni chemin,
+                // ni résultat de sonde. Le nom provient de l'annuaire du maître.
+                let mut rows = Vec::new();
+                let mut names = std::collections::HashMap::new();
+                for s in schedules.into_iter().filter(|s| s.cancelled_at.is_none()) {
+                    let name = names
+                        .entry(s.owner.clone())
+                        .or_insert_with(|| provider_display_name(&st, &s.owner));
+                    let policy = limits.get(&s.schedule_id);
+                    let once = policy.is_some_and(|p| p.once_at.is_some());
+                    let source = if s.watch.is_some() {
+                        "watch"
+                    } else if s.probe.is_some() {
+                        "probe"
+                    } else if once {
+                        "once"
+                    } else {
+                        "reminder"
+                    };
+                    let pending = s.occurrence.as_ref().is_some_and(|w| !w.phase.terminal());
+                    let eligible = !pending && policy.is_some_and(|p| !p.expired(&s, now));
+                    rows.push(serde_json::json!({
+                        "id":s.schedule_id,"owner":name,
+                        "connected":wake_owner_connected(&st,&s.owner),"source":source,
+                        "next":s.next_at,"created":s.anchor_at,"silent":s.probe_suppressed_count,
+                        "cadence":if once {None} else {Some(&s.cadence)},
+                        "policy":policy,"pending":pending,"eligible":eligible,
+                        "can_extend":eligible && !once && s.owner_native.is_none() && policy.is_some_and(|p| p.expires_at.is_some()),
+                    }));
+                }
+                Ok(serde_json::json!({"status":"overview","rows":rows,"tokens":null}))
+            }
             WakeAction::List {} | WakeAction::AdminList {} => {
                 let st = state.lock().recover_poison();
                 let schedules = st
                     .store
                     .list_wake_schedules((!admin).then_some(owner.as_str()))
                     .map_err(|_| "storage_unavailable")?;
+                let mut limits = serde_json::Map::new();
+                let policies = st
+                    .store
+                    .wake_limits(now)
+                    .map_err(|_| "storage_unavailable")?;
+                let mut schedules = schedules;
+                for s in &mut schedules {
+                    let policy = policies.get(&s.schedule_id);
+                    if let Some(at) = policy.as_ref().and_then(|l| l.once_at) {
+                        s.cadence = WakeCadence::Once { at };
+                    }
+                    let connected = wake_owner_connected(&st, &s.owner);
+                    limits.insert(s.schedule_id.clone(),serde_json::json!({"policy":policy,"owner_connected":connected,"tokens":null}));
+                }
                 Ok(
-                    serde_json::json!({"status":"listed","schedules":schedules,"calendar":"daemon_local","nonexistent_times":"skipped"}),
+                    serde_json::json!({"status":"listed","schedules":schedules,"limits":limits,"calendar":"daemon_local","nonexistent_times":"skipped"}),
+                )
+            }
+            WakeAction::AdminManage {
+                schedule_ids,
+                operation,
+            } => {
+                let st = state.lock().recover_poison();
+                if !admin || control_client_actor(&st, conn_id).is_none() {
+                    return Err("human_actor_required");
+                }
+                st.store
+                    .manage_wakes(&schedule_ids, operation, now)
+                    .map_err(|err| match err {
+                        crate::store::StoreError::Invariant(reason) => reason,
+                        _ => "storage_unavailable",
+                    })?;
+                Ok(
+                    serde_json::json!({"status":"updated","operation":operation,"schedule_ids":schedule_ids}),
                 )
             }
             WakeAction::Cancel { schedule_id } | WakeAction::AdminCancel { schedule_id } => {
@@ -2665,6 +2807,15 @@ fn handle_wake_request(
     let master_host = state.lock().recover_poison().host.clone();
     DaemonToWrapper::WakeResult { result: WakeResult {version:1,result:result.unwrap_or_else(|code| {
         let mut refusal = serde_json::json!({"status":if matches!(code,"storage_unavailable"|"calendar_unavailable"){"error"}else{"refused"},"code":code});
+        let advice=match code {
+            "invalid_once"=>Some("Indiquez une date future en secondes Unix UTC, sans sonde. Ce rappel n’a pas été créé."),
+            "wake_immutable"=>Some("Consultez la liste. Une programmation ancienne, unique, expirée ou permanente est protégée. La cadence d’un premier passage au-delà de 24 h est fixe."),
+            "wake_unavailable"=>Some("Relisez la programmation et sa date de fin. Une remise en cours ou une modification concurrente empêche cette action."),
+            "temporary_only"=>Some("Une date unique ou une mission ne peut pas devenir permanente."),
+            "legacy_schedule"=>Some("La sélection contient un ancien rappel. Aucun changement appliqué."),
+            _=>None
+        };
+        if let Some(message)=advice {refusal["message"]=serde_json::json!(message);}
         if code == "probe_not_on_master" {
             refusal["message"] = serde_json::json!(format!(
                 "Les sondes de bridget_wake s'exécutent sur la machine maître de Bridget ({master_host}), pas sur la vôtre. Le programme ou le dossier indiqué (argv[0] ou cwd) n'existe pas sur {master_host}. Placez la sonde sur {master_host} avec des chemins de cette machine, ou programmez un rappel sans sonde. Rien n'a été programmé."
@@ -3106,20 +3257,67 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
     use crate::wake_schedules::{
         FrozenWake, WakePhase, WakeSource, calculate_cadence, timezone_fingerprint,
     };
-    let schedules = {
+    let (schedules, limits) = {
         let st = state.lock().recover_poison();
-        match st.store.list_wake_schedules(None) {
-            Ok(s) => s,
-            Err(e) => {
+        match (
+            st.store.list_wake_schedules(None),
+            st.store.wake_limits(now),
+        ) {
+            (Ok(s), Ok(l)) => (s, l),
+            (Err(e), _) | (_, Err(e)) => {
                 warn!("wake snapshot unavailable: {e}");
                 return;
             }
         }
     };
-    for schedule in schedules {
+    for mut schedule in schedules {
         let mut frozen = schedule.occurrence.clone().filter(|w| !w.phase.terminal());
         if schedule.cancelled_at.is_some() && frozen.is_none() {
             continue;
+        }
+        let limit = limits.get(&schedule.schedule_id);
+        let managed = limit.is_some();
+        if let Some(policy) = limit {
+            if let Some(at) = policy.once_at {
+                schedule.cadence = bridget_transport::protocol::WakeCadence::Once { at };
+            }
+            if frozen.is_none() {
+                if policy.expired(&schedule, now) {
+                    let st = state.lock().recover_poison();
+                    if st
+                        .store
+                        .wake_limit(&schedule, now)
+                        .is_ok_and(|fresh| fresh.is_some_and(|p| p.expired(&schedule, now)))
+                    {
+                        let _ = st.store.cancel_wake_schedule(
+                            Some(&schedule.owner),
+                            &schedule.schedule_id,
+                            now,
+                        );
+                    }
+                    continue;
+                }
+                if policy.paused || policy.resume_at.is_some() {
+                    continue;
+                }
+                // Le propriétaire peut revenir après une coupure. Ne pas lancer sa sonde
+                // en son absence. La fin d'une mission reste contrôlée par l'origine native.
+                // Un rappel direct à soi conserve son délai de remise de dix minutes.
+                if schedule.owner_native.is_none()
+                    && schedule.next_at <= now
+                    && (schedule.watch.is_some()
+                        || schedule.probe.is_some()
+                        || !matches!(
+                            schedule.target,
+                            bridget_transport::protocol::WakeTarget::SelfTarget {}
+                        ))
+                {
+                    let st = state.lock().recover_poison();
+                    if !wake_owner_connected(&st, &schedule.owner) {
+                        continue;
+                    }
+                }
+            }
         }
         // Cette lecture prime aussi l'annulation et la perte de l'origine.
         // Seul None autorise ensuite les gardes d'un départ encore absent.
@@ -3240,7 +3438,8 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                 None
             } else {
                 let exec = crate::deterministic_gate::execute_wake_probe(probe_spec);
-                let trigger_hit = crate::wake_schedules::probe_should_wake(
+                let trigger_hit = crate::wake_schedules::probe_due(
+                    managed,
                     probe_spec.trigger_on,
                     schedule.last_probe_digest.as_deref(),
                     exec.exit_code,
@@ -3248,7 +3447,8 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                     exec.spawn_error.as_deref(),
                     &exec.digest,
                 );
-                let fallback_hit = !trigger_hit
+                let fallback_hit = !managed
+                    && !trigger_hit
                     && crate::wake_schedules::fallback_wake_due(
                         probe_spec.fallback_after_secs,
                         schedule.anchor_at,
@@ -3427,7 +3627,8 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                 let path_stats = resolved_host
                     .as_deref()
                     .map(|h| origin_proof::stat_paths(state, h, watch_spec.paths.clone()));
-                Some(crate::wake_schedules::evaluate_wake_watch(
+                Some(crate::wake_schedules::evaluate_watch_policy(
+                    managed,
                     &schedule,
                     watch_spec,
                     &watched_tasks,

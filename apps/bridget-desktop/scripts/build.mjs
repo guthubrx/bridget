@@ -125,4 +125,11 @@ if(!targets.startsWith('function resolveSubscriptionMachineTargets(')||!targets.
 writeFileSync(join(root,'main/vendor/targets.mjs'),targets+'\nexport {resolveSubscriptionMachineTargets,verifyPreparedConnections}\n')
 
 const {services}=await import('./services.mjs')
-services(vendor,file=>file==='app.js'?app:execFileSync('git',['show','5688e6171b64482a8d8b1b1994b714783a485a9a:crates/bridget-daemon/assets/console/'+file],{cwd:root,encoding:'utf8'}))
+// Les réglages et leur feuille de style évoluent avec l'API du maître.
+// Les règles des comptes restent sur leur révision qualifiée.
+services(vendor,file=>{
+  if(file==='app.js')return app
+  if(file==='views/settings.js')return readFileSync(join(consoleAssets,file),'utf8')
+  if(file==='styles.css')return style
+  return execFileSync('git',['show','5688e6171b64482a8d8b1b1994b714783a485a9a:crates/bridget-daemon/assets/console/'+file],{cwd:root,encoding:'utf8'})
+})

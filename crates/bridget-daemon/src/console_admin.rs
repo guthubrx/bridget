@@ -5902,6 +5902,101 @@ fn build_instance_settings_payload(
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WakeSelection {
+    schedule_ids: Vec<String>,
+    operation: bridget_transport::protocol::WakeManagement,
+}
+
+pub(crate) async fn route_api_settings_wakes_get(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+) -> Response {
+    settings_wakes(&state, &headers, None).await
+}
+
+pub(crate) async fn route_api_settings_wakes_post(
+    State(state): State<ConsoleState>,
+    headers: HeaderMap,
+    Json(input): Json<WakeSelection>,
+) -> Response {
+    settings_wakes(&state, &headers, Some(input)).await
+}
+
+async fn settings_wakes(
+    state: &ConsoleState,
+    headers: &HeaderMap,
+    input: Option<WakeSelection>,
+) -> Response {
+    use bridget_transport::protocol::{
+        DaemonToWrapper, WAKE_CONTRACT_VERSION, WakeAction, WakeRequest, WrapperToDaemon,
+    };
+    if let Err((status, code, msg)) = check_private_auth(state, headers, input.is_some()) {
+        return error_response(status, code, msg, msg);
+    }
+    let action = match input {
+        None => WakeAction::AdminOverview {},
+        Some(WakeSelection {
+            schedule_ids,
+            operation,
+        }) => {
+            if schedule_ids.is_empty()
+                || schedule_ids.len() > 128
+                || schedule_ids
+                    .iter()
+                    .any(|id| crate::threads::canonical_uuid(id).as_ref() != Some(id))
+            {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Sélection invalide.",
+                    "Actualisez les réveils.",
+                );
+            }
+            WakeAction::AdminManage {
+                schedule_ids,
+                operation,
+            }
+        }
+    };
+    let reply = tokio::task::spawn_blocking(move || {
+        crate::cli::send_control_request_within(
+            WrapperToDaemon::WakeRequest {
+                request: WakeRequest {
+                    version: WAKE_CONTRACT_VERSION,
+                    request: action,
+                },
+            },
+            Duration::from_secs(8),
+        )
+    })
+    .await;
+    if let Ok(Ok(DaemonToWrapper::WakeResult { result })) = reply
+        && result.version == WAKE_CONTRACT_VERSION
+    {
+        match result.result["status"].as_str() {
+            Some("overview") => return json_with_headers(StatusCode::OK, result.result),
+            Some("updated") => return json_with_headers(StatusCode::OK, json!({"updated":true})),
+            Some("refused") => {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "wake_unavailable",
+                    "La sélection ne peut plus être modifiée. Actualisez la liste.",
+                    "Actualisez les réveils.",
+                );
+            }
+            _ => {}
+        }
+    }
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "wake_unconfirmed",
+        "Aucune confirmation du service. Actualisez avant toute autre action.",
+        "Vérifiez la liste des réveils.",
+    )
+}
+
 pub(crate) async fn route_api_settings_instance_get(
     State(state): State<ConsoleState>,
     headers: HeaderMap,

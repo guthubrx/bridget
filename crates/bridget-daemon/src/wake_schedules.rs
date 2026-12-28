@@ -307,7 +307,22 @@ fn is_pre_start_technical_error(error: Option<&str>) -> bool {
 }
 
 /// Évalue mécaniquement (0 jeton LLM) l'état des missions, graphes et fichiers surveillés.
+#[cfg(test)]
 pub(crate) fn evaluate_wake_watch(
+    schedule: &WakeSchedule,
+    watch: &WakeWatchSpec,
+    tasks: &[WatchedTaskSummary],
+    graphs: &[WatchedGraphSummary],
+    paths: Option<&Result<Vec<WatchedPathStat>, String>>,
+    path_host: Option<&str>,
+    now: i64,
+) -> WatchDecision {
+    evaluate_watch_policy(false, schedule, watch, tasks, graphs, paths, path_host, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_watch_policy(
+    managed: bool,
     schedule: &WakeSchedule,
     watch: &WakeWatchSpec,
     tasks: &[WatchedTaskSummary],
@@ -509,7 +524,7 @@ pub(crate) fn evaluate_wake_watch(
     if !urgent_reasons.is_empty()
         && (schedule.last_probe_digest.is_none()
             || missions_changed
-            || since_last_wake >= stale_limit)
+            || (!managed && since_last_wake >= stale_limit))
     {
         return WatchDecision::Wake {
             trigger_reason: urgent_reasons.join(" ; "),
@@ -572,6 +587,10 @@ pub(crate) fn evaluate_wake_watch(
         && !all_in_quota_hold
         && idle_secs >= stale_limit
         && since_last_wake >= stale_limit
+        && (!managed
+            || schedule
+                .last_wake_at
+                .is_none_or(|wake| latest_activity > wake))
     {
         return WatchDecision::Wake {
             trigger_reason: format!(
@@ -586,12 +605,14 @@ pub(crate) fn evaluate_wake_watch(
     }
 
     // 6) Double détente : réveil de secours périodique si aucun réveil depuis `fallback_after_secs`.
-    if fallback_wake_due(
-        watch.fallback_after_secs,
-        schedule.anchor_at,
-        schedule.last_wake_at,
-        now,
-    ) {
+    if !managed
+        && fallback_wake_due(
+            watch.fallback_after_secs,
+            schedule.anchor_at,
+            schedule.last_wake_at,
+            now,
+        )
+    {
         return WatchDecision::Wake {
             trigger_reason: format!(
                 "réveil de secours (double détente après {} contrôle(s) muet(s) à 0 jeton)",
@@ -612,6 +633,7 @@ pub(crate) fn evaluate_wake_watch(
 }
 
 /// Décide si une sonde déterministe doit réveiller l'agent cible (ou rester muette à 0 jeton).
+#[cfg(test)]
 pub(crate) fn probe_should_wake(
     trigger: WakeProbeTrigger,
     previous_digest: Option<&str>,
@@ -620,6 +642,29 @@ pub(crate) fn probe_should_wake(
     spawn_error: Option<&str>,
     current_digest: &str,
 ) -> bool {
+    probe_due(
+        false,
+        trigger,
+        previous_digest,
+        exit_code,
+        timed_out,
+        spawn_error,
+        current_digest,
+    )
+}
+
+pub(crate) fn probe_due(
+    managed: bool,
+    trigger: WakeProbeTrigger,
+    previous_digest: Option<&str>,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    spawn_error: Option<&str>,
+    current_digest: &str,
+) -> bool {
+    if managed && previous_digest == Some(current_digest) {
+        return false;
+    }
     let failed = timed_out || spawn_error.is_some() || exit_code != Some(0);
     match trigger {
         WakeProbeTrigger::Nonzero => failed,
@@ -668,6 +713,7 @@ pub(crate) fn validate_schedule(schedule: &WakeSchedule) -> Result<(), &'static 
         }
     }
     match &schedule.cadence {
+        WakeCadence::Once { at } if *at > schedule.anchor_at && *at < i64::MAX - 600 => Ok(()),
         WakeCadence::Interval { seconds } if *seconds >= 60 && *seconds <= i64::MAX as u64 => {
             Ok(())
         }
@@ -799,6 +845,17 @@ pub(crate) fn calculate_cadence(
     validate_schedule(schedule)?;
     let fingerprint = timezone_fingerprint(now)?;
     match &schedule.cadence {
+        WakeCadence::Once { at } => Ok(CalendarSnapshot {
+            fingerprint,
+            next_at: if *at > now {
+                *at
+            } else {
+                at.saturating_add(601)
+            },
+            due_at: (*at <= now && schedule.next_at <= *at).then_some(*at),
+            calendar_date: None,
+            next_calendar_date: None,
+        }),
         WakeCadence::Interval { seconds } => {
             let step = *seconds as i64;
             let passed = now

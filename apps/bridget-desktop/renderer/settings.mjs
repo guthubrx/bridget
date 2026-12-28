@@ -648,9 +648,10 @@ function settings(id='',node){
     section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
     section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
     ...(stations?.tools||stations?.toolsOrigin?[section('service','Gestion du service','Bridget','sliders',22,
-      ['répartition','maintenance','autorisations','incidents','modèles','Kairn'],host=>{
+      ['répartition','maintenance','autorisations','incidents','modèles','Kairn','réveils','rappels'],host=>{
         host.innerHTML='<h3>Gestion du service</h3>'+note('Ces réglages concernent tout le parc.')+
           '<div class="ovFlex">'+button('settingsOverview','SlidersHorizontal','Réglages du service','Modèles, quotas, maintenance et liaisons.','outlined','settings')+
+          button('settingsOverview','Clock','Réveils','Contrôler les rappels et leur durée.','outlined','wakes')+
           button('settingsOverview','ListChecks','Vérifications','Incidents et actions à effectuer.','outlined','actions')+
           button('settingsOverview','MessagesSquare','Mes demandes au support','Consulter les réponses ou signaler un problème.','outlined','incidents')+'</div>'
       })]:[]),
@@ -713,6 +714,7 @@ export function startSettings(){
     settingsOverview(tab){
       s.settings?.fermer()
       if(tab==='machines'){s.activity.tab='machines';return go('destination','activity')}
+      if(tab==='wakes')return go('manage',{view:'settings',sub:'wakes'})
       if(['settings','incidents','actions'].includes(tab))return go('manage',tab)
       return go('poolLimits')
     },

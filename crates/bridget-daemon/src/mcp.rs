@@ -1448,6 +1448,7 @@ fn execute_tool_at_with_identity_once(
                         })?;
                     }
                     match cadence {
+                        WakeCadence::Once { at } if *at > 0 => {}
                         WakeCadence::Interval { seconds } if *seconds >= 60 => {}
                         WakeCadence::At { time, weekdays } => {
                             let bytes = time.as_bytes();
@@ -4630,7 +4631,7 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_wake",
-            "description": "Programmer un réveil, lister, modifier (update) ou annuler ses propres programmations. list accepte uniquement action. update modifie sur place cadence, label ou watch d'une programmation (même schedule_id, compteurs conservés ; watch remplace la surveillance entière). target et cadence sont obligatoires pour schedule. Préférer watch (surveillance mécanique native à 0 jeton : missions/graphes Bridget sur le maître et/ou stat lecture seule de fichiers/dossiers sur votre machine, avec double détente fallback_after_secs et détection d'inactivité stale_after_secs) à un réveil aveugle. Option probe : script sans shell exécuté sur le maître Bridget. Intervalle minimum de 60 secondes, libellé de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list.",
+            "description": "Programmer un réveil (once avec at en secondes Unix UTC pour une date unique). Sans observation, une seule remise par défaut. Nouvelle surveillance temporaire de 24 h, premier rendez-vous inclus, sans répétition sur état stable. Budget partagé de 24 préparations par auteur sur 24 h. Lister, modifier (update) ou annuler ses propres programmations. list accepte uniquement action. update modifie sur place cadence, label ou watch d'une nouvelle programmation temporaire modifiable (même schedule_id, compteurs conservés ; watch remplace la surveillance entière). target et cadence sont obligatoires pour schedule. Préférer watch (surveillance mécanique native à 0 jeton : missions/graphes Bridget sur le maître et/ou stat lecture seule de fichiers/dossiers sur votre machine, avec détection d'inactivité stale_after_secs) à un réveil aveugle. Option probe : script sans shell exécuté sur le maître Bridget. Intervalle minimum de 60 secondes, libellé de 2048 octets UTF-8. Une création n'est pas idempotente : après réponse perdue, relire list.",
             "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true},
             "inputSchema": {"type":"object","properties":{
                 "action":{"enum":["schedule","list","update","cancel"]},
@@ -4640,6 +4641,7 @@ pub(crate) fn tools() -> Vec<Value> {
                     {"type":"object","properties":{"kind":{"const":"thread"},"id":{"type":"string","minLength":36,"maxLength":36}},"required":["kind","id"],"additionalProperties":false}
                 ]},
                 "cadence":{"oneOf":[
+                    {"type":"object","properties":{"kind":{"const":"once"},"at":{"type":"integer","minimum":1,"description":"Instant futur en secondes Unix UTC. Une seule remise, sans sonde."}},"required":["kind","at"],"additionalProperties":false},
                     {"type":"object","properties":{"kind":{"const":"interval"},"seconds":{"type":"integer","minimum":60}},"required":["kind","seconds"],"additionalProperties":false},
                     {"type":"object","properties":{"kind":{"const":"at"},"time":{"type":"string","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$"},"weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"minItems":1,"maxItems":7,"uniqueItems":true}},"required":["kind","time","weekdays"],"additionalProperties":false}
                 ]},
@@ -4649,16 +4651,16 @@ pub(crate) fn tools() -> Vec<Value> {
                     "cwd":{"type":"string","minLength":1,"maxLength":4096,"description":"Dossier de travail absolu, visible depuis le maître Bridget."},
                     "timeout_secs":{"type":"integer","minimum":1,"maximum":60,"default":15},
                     "trigger_on":{"enum":["nonzero","change","always"],"default":"nonzero"},
-                    "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Double détente : réveil de secours si aucun réveil depuis ce délai (s)."}
+                    "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Anciennes programmations uniquement. Ignoré pour les nouvelles sondes."}
                 },"required":["argv"],"additionalProperties":false},
-                "watch":{"type":"object","description":"Surveillance mécanique native à 0 jeton (sans script ni shell, recommandée). Réveille immédiatement sur résultat, échec, attente validation ou inactivité dépassée ; reste muette tant que le travail progresse. Double détente optionnelle via fallback_after_secs.","properties":{
+                "watch":{"type":"object","description":"Surveillance mécanique native à 0 jeton (sans script ni shell, recommandée). Réveille immédiatement sur résultat, échec, attente validation ou inactivité dépassée ; reste muette tant que le travail progresse. Un état stable ne provoque aucune relance.","properties":{
                     "missions":{"type":"boolean","default":false,"description":"Surveiller vos missions et graphes Bridget actifs, plus ceux qui changent après la création du réveil ; l'historique déjà terminé est ignoré. Se combine avec task_ids et graph_ids."},
                     "task_ids":{"type":"array","maxItems":32,"items":{"type":"string","minLength":36,"maxLength":36},"description":"UUID de tâches précises à surveiller."},
                     "graph_ids":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":128},"description":"Identifiants de graphes précis à surveiller."},
                     "paths":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Chemins absolus (fichiers/dossiers) observés en lecture seule (stat/mtime/taille) sur host (défaut : votre machine)."},
                     "host":{"type":"string","minLength":1,"maxLength":128,"description":"Machine où lire paths (défaut : celle où tourne votre session ; le reçu l'indique)."},
                     "stale_after_secs":{"type":"integer","minimum":60,"maximum":86400,"default":600,"description":"Durée maximale (s) sans progression mission ni changement fichier avant réveil pour inactivité."},
-                    "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Double détente : réveil de secours périodique si aucun réveil depuis ce délai (s), même si tout progresse."},
+                    "fallback_after_secs":{"type":"integer","minimum":300,"maximum":86400,"description":"Anciennes programmations uniquement. Ignoré pour les nouvelles surveillances."},
                     "wake_on_path_change":{"type":"boolean","default":false,"description":"false (défaut) : un fichier qui bouge prouve le progrès (0 jeton). true : réveille dès qu'un chemin change (marqueur/jalon)."},
                     "auto_cancel_when_idle":{"type":"boolean","description":"Annule le rappel quand tous les résultats ont été remis ou acquittés. Activé par défaut pour une liste de missions ou graphes sans chemin ni suivi global."},
                     "auto_recover_technical":{"type":"boolean","default":false,"description":"Tolère les attentes quota automatiques sans fausse alerte d'inactivité et qualifie les pannes techniques avant démarrage."}

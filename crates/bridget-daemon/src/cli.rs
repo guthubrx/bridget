@@ -1205,7 +1205,7 @@ fn print_usage() {
            attach <UUID>          Observe et écrit à un équipier [--from-seq N | --date AAAA-MM-JJ]\n  \
            journal <UUID>         Extrait [--tail N | --from-seq N] [--to UUID] [--reply]\n  \
            events <OP>            types | sub EVENEMENT [--agent UUID] [--file MOTIF] [--once] [--ttl S] | list | unsub ID\n  \
-           wake <CIBLE>           Réveil local [--label T] [--id K] ; list [--all] ; cancel UUID\n  \
+           wake <CIBLE>           Réveil local [--label T] [--id K] ; list [--all] ; cancel UUID ; pause|resume|permanent UUID...\n  \
            thread <OP>            Fils partagés : create | add-members | list | show | post | read | ack | history | close (thread --help)\n  \
            handoff <OP>           Dossier de passation : preview | send, objet JSON sur stdin (--json-stdin [--json])\n  \
            spawn <TYPE>           Lance un équipier géré (--persistent | --no-persistent) [--agent-id UUID] [--posture discovery|development]\n  \
@@ -1483,12 +1483,32 @@ Sorties JSON ; code de sortie 0 succès, 2 validation ou refus, 1 panne techniqu
 /// Grammaire CLI158B fermée ; validation avant tout socket ou contrôle TTY.
 fn parse_wake_args(args: &[String]) -> Result<bridget_transport::protocol::WakeAction, String> {
     use bridget_transport::protocol::WakeAction;
-    let usage = "wake : <agent|fil> [--label T] [--id K] | list [--all] | cancel <UUID>";
+    let usage = "wake : <agent|fil> [--label T] [--id K] | list [--all] | cancel <UUID> | pause|resume|permanent <UUID>...";
     match args.first().map(String::as_str) {
         Some("list") if args.len() == 1 => return Ok(WakeAction::List {}),
         Some("list") if args.len() == 2 && args[1] == "--all" => {
             return Ok(WakeAction::AdminList {});
         }
+        Some(op @ ("pause" | "resume" | "permanent")) if args.len() > 1 => {
+            use bridget_transport::protocol::WakeManagement;
+            let operation = match op {
+                "pause" => WakeManagement::Pause,
+                "resume" => WakeManagement::Resume,
+                _ => WakeManagement::Permanent,
+            };
+            let schedule_ids = args[1..]
+                .iter()
+                .map(|id| {
+                    crate::threads::require_uuid(id, "schedule_id")
+                        .map_err(|_| "wake : UUID invalide".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(WakeAction::AdminManage {
+                schedule_ids,
+                operation,
+            });
+        }
+        Some("pause" | "resume" | "permanent") => return Err(usage.into()),
         Some("cancel") if args.len() == 2 => {
             let id = crate::threads::require_uuid(&args[1], "schedule_id")
                 .map_err(|_| "wake cancel : UUID invalide".to_string())?;
@@ -1536,8 +1556,10 @@ fn parse_wake_args(args: &[String]) -> Result<bridget_transport::protocol::WakeA
 fn cmd_wake(args: &[String]) {
     use bridget_transport::protocol::{WAKE_CONTRACT_VERSION, WakeAction, WakeRequest};
     let action = parse_wake_args(args).unwrap_or_else(|error| exit_argument_error(&error));
-    if matches!(&action, WakeAction::AdminCancel { .. })
-        && !require_interactive_terminal("wake cancel")
+    if matches!(
+        &action,
+        WakeAction::AdminCancel { .. } | WakeAction::AdminManage { .. }
+    ) && !require_interactive_terminal("wake")
     {
         crate::cli_table::exit(2);
     }
@@ -1547,7 +1569,7 @@ fn cmd_wake(args: &[String]) {
     };
     let result = if matches!(
         &request.request,
-        WakeAction::AdminList {} | WakeAction::AdminCancel { .. }
+        WakeAction::AdminList {} | WakeAction::AdminCancel { .. } | WakeAction::AdminManage { .. }
     ) {
         match send_control_request(WrapperToDaemon::WakeRequest { request }) {
             Ok(DaemonToWrapper::WakeResult { result })
