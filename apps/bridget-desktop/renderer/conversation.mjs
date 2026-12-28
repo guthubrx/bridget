@@ -324,10 +324,13 @@ function active(j){
 const hour=ts=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
 let echo=echoes({messages:[],jobs:[]})
 function sentState(j){
-  const text={emitted:'Envoi…',prepared:'Envoi…',accepted:'Envoyé',delivered:'Remis à l’agent'}[j.phase]
+  const stored=j.phase==='delivered'&&j.details.receipt==='stored'
+  const text={emitted:'Envoi…',prepared:'Envoi…',accepted:'Enregistré par Bridget, remise en attente',
+    delivered:stored?'Conservé sans réveiller l’agent':'Remis à l’agent'}[j.phase]
   if(!text)return active(j)
-  if(!echo.byKey.has(j.key)&&String(j.details.mode||'').startsWith('queued')&&text!=='Envoi…')return ''
-  return echo.byKey.has(j.key)?'':'<div class="sentState" data-tip="La réponse s’affichera ici.">'+icon(j.phase==='delivered'?'CheckCheck':'Check',13)+'<span>'+text+'</span></div>'
+  if(echo.byKey.has(j.key)||j.phase==='accepted'&&String(j.details.mode||'').startsWith('queued'))return ''
+  const symbol=stored?'Archive':j.phase==='delivered'?'CheckCheck':'Clock3'
+  return '<div class="sentState" role="status">'+icon(symbol,13)+'<span>'+text+'</span></div>'
 }
 // Dire en clair à qui s'adresse une réponse, avec le nom connu dans ce fil.
 function readerName(id){
@@ -377,6 +380,7 @@ function display(m){
   return steps+queueTitle+'<div class="mine" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
+    (m.meta?.confirmedCopy&&!m.meta.copied?'<div class="sentState">'+icon('Check',13)+'<span>Reçu par le poste de l’agent. Copie retirée de la file.</span></div>':'')+
     userTime(m)+'<div class="mineActions">'+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     wakeNote(j)+priorActivity(m,openStates)+

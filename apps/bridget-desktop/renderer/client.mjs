@@ -170,17 +170,39 @@ async function post(path,body,headers,reading=false,retry=false,limitedWrite=fal
     if(reading&&retry&&!loggingOut&&(res.ok||[502,503,504].includes(res.status)))return post(path,body,headers,true,false)
     interrupted()
   }
-  if(!res.ok||!result.ok)throw Error(result.error||'Demande refusée par le poste.')
+  if(!res.ok||!result.ok)throw Object.assign(Error(result.error||'Demande refusée par le poste.'),{status:res.status})
   return result.value
 }
 function call(name,params={},station=''){
   if(['draft','appendExcerpt','queueOffline','send'].includes(name))guardText(params.text)
   if(name==='intervene'){guardText(params.args?.text);guardText(params.args?.answer)}
-  // La clé de l’envoi reste dans la fenêtre émettrice, même si le reçu tarde.
-  if((name==='send'||name==='sendProtected')&&params.key&&params.thread){
-    requestsSentHere.set(params.key,params.thread)
-    if(requestsSentHere.size>200)requestsSentHere.delete(requestsSentHere.keys().next().value)
+  if((name==='send'||name==='sendProtected')&&params.key&&params.thread)
+    return submitOnce(name,params,station)
+  return invoke(name,params,station)
+}
+// Même règle pour le Bureau, le portail et les postes associés. La seule
+// requête après une coupure est une lecture sur le poste du clic.
+async function submitOnce(name,params,station){
+  const {key,thread,target,_expectedStation}=params
+  requestsSentHere.set(key,thread)
+  if(requestsSentHere.size>200)requestsSentHere.delete(requestsSentHere.keys().next().value)
+  const matches=r=>r?.thread===thread&&(!r.payload||r.payload.target===target)&&(
+    r.key===key&&r.waiting===undefined||r.waiting===key&&r.key===undefined)
+  try{
+    const result=await invoke(name,params,station)
+    if(matches(result))return result
+    if(name==='send'&&result?.pieceChoice&&params.reviewRoute&&result.key===undefined&&result.waiting===undefined)
+      return result
+    throw Error('Réponse incomplète. Vérifiez le reçu du message avant tout nouvel envoi.')
+  }catch(error){
+    if([401,403,429].includes(error?.status)||loggingOut)throw error
+    const saved=await Promise.resolve().then(()=>invoke('receipt',
+      {key,submission:{thread,target},_expectedStation},station)).catch(()=>null)
+    if(!matches(saved))throw error
+    return saved
   }
+}
+function invoke(name,params,station){
   const retry=['stations','changes','tree','thread'].includes(name)
   return native?(station?native.remote(name,params,station):native[name](params)):
     post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},

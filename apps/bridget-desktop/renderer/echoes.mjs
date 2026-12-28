@@ -6,7 +6,7 @@ import { readEnvelope,withoutRelay } from './envelope.mjs'
 const single=/^💬 Message Bridget de [^\n]*\(id ([^\s)]+)\)/u
 const group=/^📥 (\d+) messages Bridget group/u
 const flat=text=>withoutRelay(text).replace(/\s+/g,' ').trim()
-const pending=new Set(['prepared','emitted','accepted','delivered'])
+const pending=new Set(['prepared','emitted','accepted'])
 
 // Le relais reprend parfois les phrases écrites pendant le travail avant la
 // réponse. Un texte court doit être identique : « Oui » figure partout.
