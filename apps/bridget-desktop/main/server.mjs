@@ -325,9 +325,10 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     }
     try{vault=await vaultHost({dir,config,manage,presence,notify:()=>emit({type:'vault-request'})})}
     catch{vaultIssue=true}
+    const paired=to=>Boolean(mesh&&to!==id&&config.peers?.some(p=>p.id===to&&!p.browserOnly&&(p.control||p.receiveTransfers)))
+    service.workspace.delivery.paired=paired
     service.workspace.delivery.send=(to,q)=>{
-      requireThat(mesh&&to!==id&&config.peers?.some(p=>p.id===to&&!p.browserOnly&&(p.control||p.receiveTransfers)),
-        'Ce poste n’est pas associé pour le transfert de pièces. Vérifiez la machine de l’agent dans le Bureau.')
+      if(!paired(to))throw Object.assign(Error('Ce poste n’est pas associé pour le transfert de pièces.'),{code:'piece_peer_unpaired'})
       return mesh.manage(to,{...q,to,action:'receivePiece'})
     }
     transfer=new Transfer({service,dir,config,mesh,changed})

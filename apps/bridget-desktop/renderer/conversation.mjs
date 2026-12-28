@@ -341,6 +341,7 @@ function readerName(id){
 // Dire ce que l'agent a gardé en mémoire, seulement quand c'est établi.
 function wakeNote(j){
   const note=j?.payload?.resume&&j.details.resumed===true?['Sunrise','Réveillé, avec toute sa mémoire']:
+    j?.payload?.recap==='piece'?['Paperclip','Nouvelle session avec le résumé et les pièces jointes']:
     j?.payload?.recap==='memory'?['BookOpenText','Conversation perdue par le moteur : il repart d’un résumé']:
     j?.payload?.recap==='account'?['Shuffle','Repris sur un autre compte, avec un résumé']:null
   return note?'<div class="sentState">'+icon(note[0],13)+'<span>'+note[1]+'</span></div>':''
@@ -386,7 +387,7 @@ function outgoing(f){
   if(sending?.thread!==f.id)return ''
   const {key,text,refs}=sending
   if(f.messages.some(m=>m.job===key)||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
-  return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'</div>'
+  return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">Préparation de l’envoi…</div></div>'
 }
 function localMessages(f){
   return outboxRows(f.id).filter(r=>!f.messages.some(m=>m.job===r.key)&&!f.waiting?.some(w=>w.id===r.key))

@@ -223,3 +223,78 @@ test('le poste associé doit confirmer lui-même sa machine avant tout transfert
   assert.equal(b.store.one('SELECT count(*) n FROM files').n,0)
   assert.ok(!existsSync(origin.dir))
 })
+
+test('un poste sans liaison de pièces bloque avant envoi et conserve le brouillon pour un choix explicite',async t=>{
+  const {actions,workspace:w,store,target,p,f,calls,message}=sample(t)
+  target.host=target.projectHost='atelier-distant'
+  const photo=await w.saveBytes(p,'Plan.png',Buffer.alloc(50000,7))
+  const q=message([photo],'Voici la vue.')
+  w.delivery.send=async(_host,part)=>{
+    assert.deepEqual(part,{probe:true})
+    throw Object.assign(Error('Transfert non autorisé.'),{code:'piece_peer_unpaired'})
+  }
+  await assert.rejects(actions.send(q),error=>{
+    assert.equal(error.code,'piece_peer_unpaired')
+    assert.match(error.message,/Aucun message envoyé/)
+    assert.match(error.message,/atelier-distant/)
+    assert.match(error.message,/texte seul/)
+    return true
+  })
+  assert.equal(store.job(q.key),undefined)
+  assert.equal(calls.length,0)
+  assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  assert.equal(store.getThread(f.id).draft.text,q.text)
+  actions.bridge.directory=async()=>[{...target}]
+  await actions.send(message([],q.text))
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.body,q.text)
+})
+
+test('une nouvelle conversation avec image respecte le modèle et choisit le seul poste associé compatible',async t=>{
+  const {actions,workspace:w,store,p,calls,message,bridge}=sample(t,{kind:'auto',options:{workspace:'worktree',model:'dessin'}})
+  const photo=await w.saveBytes(p,'Vue.png',Buffer.alloc(50000,9))
+  w.head=async()=>'1'.repeat(40)
+  const models=[{machine:localHost,model:'autre'},{machine:'distant',model:'dessin'}]
+  bridge.catalogue=async()=>models
+  w.delivery.paired=id=>id==='distant'
+  let dest
+  w.delivery.deliver=async host=>{dest=host;return {path:'/exemple/lecture.png'}}
+  const q=message([photo])
+  await actions.send(q)
+  assert.equal(dest,'distant')
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.pin.machine_id,'distant')
+  assert.equal(calls[0].args.pin.model,'dessin')
+  assert.equal(store.job(q.key).payload.options.machine,undefined)
+})
+
+test('après un premier tour distant, proposer la reprise avec pièces sans envoyer ni arrêter, puis contrôler le choix',async t=>{
+  const {actions,workspace:w,store,p,a,f,calls,message,bridge}=sample(t,{kind:'auto',lifetime:'persistent'})
+  const previous=randomUUID(),task=randomUUID()
+  const options={...store.pref('prefs').runtime,...store.getThread(f.id).options}
+  store.begin({key:previous,thread:f.id,kind:'mission',payload:{target:a.id,options,mandate:a.mandate},text:'Comparer les toits',version:0})
+  store.claim(previous)
+  store.progress(previous,'finished',{task,body:'Nous avons le plan.',details:{available:true,machine:'distant'}})
+  w.delivery.paired=()=>false
+  w.head=async()=>'1'.repeat(40)
+  bridge.authorize=async()=>({resumable:true})
+  const photo=await w.saveBytes(p,'Plan.png',Buffer.alloc(128,9))
+  const q={...message([photo]),reviewPieces:true}
+  const {pieceChoice}=await actions.send(q)
+  assert.deepEqual(pieceChoice,{after:previous,original:'distant',host:localHost})
+  assert.equal(store.job(q.key),undefined)
+  assert.equal(calls.length,0)
+  assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  assert.ok(!existsSync(w.delivery.dir))
+  await assert.rejects(actions.send({...q,pieceChoice:{...pieceChoice,after:randomUUID()}}),/ont changé/)
+  assert.equal(calls.length,0)
+  await actions.send({...q,pieceChoice})
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].name,'bridget_auto_delegate')
+  assert.match(calls[0].args.task,/Nous avons le plan/)
+  assert.equal(calls[0].args.pin.machine_id,localHost)
+  assert.equal(store.job(q.key).payload.recap,'piece')
+  assert.equal(store.job(previous).task,task)
+  await assert.rejects(actions.send({...q,pieceChoice}))
+  assert.equal(calls.length,1)
+})
