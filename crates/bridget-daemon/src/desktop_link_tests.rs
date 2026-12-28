@@ -337,3 +337,228 @@ fn waking_an_agent_and_naming_an_advisor_reach_the_service() {
         assert!(!allowed("bridget_send", &incomplete), "{field}");
     }
 }
+
+#[test]
+fn desktop362_same_reference_never_substitutes_another_message() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE inbox(id TEXT PRIMARY KEY, message TEXT NOT NULL)")
+        .unwrap();
+    let msg = BridgetMessage::new("source", "desk", "premier contenu");
+    persist(&db, &msg).unwrap();
+    let mut renamed = msg.clone();
+    renamed.from_display_name = Some("Autre nom".into());
+    persist(&db, &renamed).unwrap();
+    for field in ["from", "to", "body", "reply"] {
+        let mut changed = msg.clone();
+        match field {
+            "from" => changed.from = "autre source".into(),
+            "to" => changed.to = "autre boîte".into(),
+            "body" => changed.body = "autre contenu".into(),
+            _ => changed.in_reply_to = Some("autre demande".into()),
+        }
+        assert!(persist(&db, &changed).is_err());
+    }
+    let pending = Replay::open(&db).unwrap().pending(&db).unwrap();
+    assert_eq!(pending, vec![serde_json::to_value(&msg).unwrap()]);
+}
+
+#[test]
+fn desktop362_never_selects_one_of_two_owners() {
+    let db = Connection::open_in_memory().unwrap();
+    identity(&db, true).unwrap();
+    db.execute(
+        "INSERT INTO owner VALUES(?1,?2)",
+        [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+    )
+    .unwrap();
+    assert!(restore_identity(&db, true).is_err());
+    assert!(restore_identity(&db, false).is_err());
+}
+
+#[test]
+fn desktop362_exact_receipt_requires_target_id_and_digest() {
+    let a = json!({"action":"read", "id":Uuid::new_v4().to_string(),
+        "target":Uuid::new_v4().to_string(), "digest":"a".repeat(64)});
+    assert!(allowed("bridget_ledger", &a));
+    for field in ["id", "target", "digest", "action"] {
+        let mut bad = a.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        assert!(!allowed("bridget_ledger", &bad));
+    }
+    for (field, value) in [
+        ("sender", json!("autre")),
+        ("target", json!("nom")),
+        ("digest", json!("A".repeat(64))),
+        ("offset", json!(10)),
+        ("action", json!("search")),
+    ] {
+        let mut bad = a.clone();
+        bad[field] = value;
+        assert!(!allowed("bridget_ledger", &bad));
+    }
+}
+
+#[test]
+fn desktop362_slow_reads_never_hold_sends_or_receipts() {
+    use std::sync::Mutex;
+    let (started, ready) = mpsc::channel::<()>();
+    let ready = Mutex::new(ready);
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let writes = Mutex::new(Vec::new());
+    let reads = Mutex::new(Vec::new());
+    let refused = Mutex::new(Vec::new());
+    let mut input = String::new();
+    let task = Uuid::new_v4().to_string();
+    for id in 0..=10 {
+        let (action, args) = match id {
+            0 => ("bridget_task_status", json!({"task_id":task})),
+            1 | 8 => ("consumed", json!({"id":Uuid::new_v4().to_string()})),
+            7 => (
+                "bridget_send",
+                json!({"id":Uuid::new_v4().to_string(),"to":task,
+                "body":"Essai","issued_at":1234,"reply":true,"reply_timeout":3600}),
+            ),
+            9 => (
+                "bridget_task_continue",
+                json!({"task_id":task,
+                "request_id":Uuid::new_v4().to_string(),"task":"Suite"}),
+            ),
+            10 => (
+                "admission_receipt",
+                json!({"request_id":Uuid::new_v4().to_string()}),
+            ),
+            _ => ("bridget_ledger", json!({"view":"messages","limit":200})),
+        };
+        assert!(matches!(action, "consumed" | "admission_receipt") || allowed(action, &args));
+        input.push_str(&format!(
+            "{}\n",
+            json!({"id":id,"action":action,"args":args})
+        ));
+    }
+    route_calls(
+        input.as_bytes(),
+        |call| {
+            match call.id {
+                0 => {
+                    started.send(())?;
+                    wait.lock().unwrap().recv_timeout(Duration::from_secs(2))?;
+                    reads.lock().unwrap().push(call.id);
+                }
+                2..=6 => reads.lock().unwrap().push(call.id),
+                _ => {
+                    // Attester que le lecteur a pris la première demande avant
+                    // de remplir exactement les quatre places derrière elle.
+                    if call.id == 1 {
+                        ready.lock().unwrap().recv_timeout(Duration::from_secs(2))?;
+                    }
+                    writes.lock().unwrap().push(call.id);
+                    if call.id == 10 {
+                        assert!(reads.lock().unwrap().is_empty());
+                        assert_eq!(*refused.lock().unwrap(), [6]);
+                        release.send(())?;
+                    }
+                }
+            }
+            Ok(())
+        },
+        |id| {
+            refused.lock().unwrap().push(id);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(writes.into_inner().unwrap(), [1, 7, 8, 9, 10]);
+    assert_eq!(reads.into_inner().unwrap(), [0, 2, 3, 4, 5]);
+    assert_eq!(refused.into_inner().unwrap(), [6]);
+}
+
+#[test]
+fn desktop362_addresses_have_no_client_supplied_authority() {
+    let mut args = json!({"profile":Uuid::new_v4().to_string(),"generation":0,"operation":{"action":"reserve"}});
+    assert!(address_request(&args).is_some());
+    for name in ["operator", "instance", "project", "address", "role", "host"] {
+        args[name] = json!(Uuid::new_v4().to_string());
+        assert!(address_request(&args).is_none());
+        args.as_object_mut().unwrap().remove(name);
+    }
+    args["operation"] = json!({"action":"archive","address":Uuid::new_v4().to_string()});
+    assert!(address_request(&args).is_none());
+    args["operation"]["revision"] = json!(1);
+    assert!(address_request(&args).is_some());
+    args["generation"] = json!(-1);
+    assert!(address_request(&args).is_none());
+}
+
+#[test]
+fn desktop362_slow_address_registry_never_holds_messages_or_ledger() {
+    use std::sync::Mutex;
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let (started, ready) = mpsc::channel::<()>();
+    let ready = Mutex::new(ready);
+    let (read, receipt) = mpsc::channel::<()>();
+    let receipt = Mutex::new(receipt);
+    let mut input = String::new();
+    for (id, action, args) in [
+        (
+            1,
+            "desktop_address",
+            json!({"profile":Uuid::new_v4().to_string(),"generation":0,"operation":{"action":"reserve"}}),
+        ),
+        (
+            2,
+            "bridget_send",
+            json!({"id":Uuid::new_v4().to_string(),"to":Uuid::new_v4().to_string(),"body":"Question","issued_at":1,"reply":true,"reply_timeout":3600}),
+        ),
+        (3, "bridget_ledger", json!({"view":"messages","limit":200})),
+        (4, "consumed", json!({"id":Uuid::new_v4().to_string()})),
+    ] {
+        input.push_str(&format!(
+            "{}\n",
+            json!({"id":id,"action":action,"args":args})
+        ));
+    }
+    let deadline = Duration::from_secs(2);
+    route_calls(
+        input.as_bytes(),
+        |call| {
+            match call.id {
+                1 => {
+                    started.send(())?;
+                    wait.lock().unwrap().recv_timeout(deadline)?;
+                }
+                2 => ready.lock().unwrap().recv_timeout(deadline)?,
+                3 => read.send(())?,
+                4 => {
+                    receipt.lock().unwrap().recv_timeout(deadline)?;
+                    release.send(())?;
+                }
+                _ => panic!("opération inattendue"),
+            }
+            Ok(())
+        },
+        |_| panic!("saturation imprévue"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn desktop362_idle_release_rejects_incomplete_or_extended_requests_before_connecting() {
+    let task = Uuid::new_v4().to_string();
+    for invalid in [
+        json!({"task_id":task}),
+        json!({"task_id":task,"round":0,"idle_deadline_at":2}),
+        json!({"task_id":task,"round":1,"idle_deadline_at":-2}),
+        json!({"task_id":task,"round":1,"idle_deadline_at":2,"operation":"cancel"}),
+        json!({"task_id":"autre","round":1,"idle_deadline_at":2}),
+    ] {
+        assert!(matches!(
+            release_idle("test", "test", Path::new(""), &invalid),
+            Err(ClientError::InvalidParams(_))
+        ));
+    }
+    let exact = json!({"task_id":task,"round":1,"idle_deadline_at":2});
+    assert!(!allowed("bridget_task_cancel", &exact));
+    assert!(!allowed("desktop_release_idle", &exact));
+}

@@ -1,5 +1,6 @@
 // Recette du véritable client web. Le proxy et les données de l'essai restent
 // sur la boucle locale. Aucun navigateur, jeton ou profil personnel n'est utilisé.
+import {checkDelays,screenLimits} from './delais.mjs'
 import { measures,journey,importedJourney } from './journey.mjs'
 import { evidence } from './evidence.mjs'
 import { createServer } from 'node:https'
@@ -12,6 +13,7 @@ import { stations } from './stations.mjs'
 import { attachSample,visibleHistory,visibleUpdate,visibleSearch,visibleProject } from './archive-sample.mjs'
 import { strict as assert } from 'node:assert'
 import { chromium } from 'playwright-core'
+import { checkDeliveryDisplay } from './console-remise.mjs'
 import { listen } from '../main/server.mjs'
 import { sendLocal } from '../main/connection.mjs'
 import { Store } from '../main/store.mjs'
@@ -41,6 +43,12 @@ const key=join(dir,'key'),cert=join(dir,'cert')
 execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=localhost'],{stdio:'ignore'})
 let station,browser,page
 const failures=[]
+let journeyStage='ouverture'
+const connections=new WeakMap()
+const diagnostics=[]
+function connectionStage(){
+  return journeyStage+' (poste '+(owner.store.db.isOpen?'ouvert':'fermé')+')'
+}
 const lockedMac={machine_id:'atelier',is_local:false,reachable:true,ssh_configured:true,os:'Darwin',arch:'arm64',hostname:'atelier',
   bridget_version:'1.0',worker_state:'running',macos_keychain_state:'locked',clients:[],suggested_repairs:[
     {action:'macos_keychain_unlock_guide',label:'Déverrouiller le trousseau macOS',detail:''},
@@ -83,6 +91,7 @@ const gateway=createServer({key:readFileSync(key),cert:readFileSync(cert)},(req,
 })
 const call=(name,params={})=>sendLocal(dir,{name,params})
 async function capture(name){
+  journeyStage=name
   if(output)await evidence(page,output,name)
   const size=await page.evaluate(()=>{
     const r=document.querySelector('#appShell')?.getBoundingClientRect()
@@ -108,12 +117,32 @@ try{
   const readings=await measures(owner,relay,p,ids)
   station=(await relay.open()).station
   browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--mute-audio']})
+  await checkDeliveryDisplay(browser)
   const ctx=await browser.newContext({locale:'fr-FR',ignoreHTTPSErrors:true,viewport:{width:1420,height:900}})
   page=await ctx.newPage()
   page.setDefaultTimeout(7500)
   page.on('pageerror',err=>failures.push(err.message))
-  let explained=0,conflicts=0,disconnecting=false,cutting=false,interruptedReads=0
+  let explained=0,conflicts=0,disconnecting=false,cutting=false,interruptedReads=0,outage=false
+  page.on('request',req=>{
+    if(!req.url().endsWith('/api')||req.method()!=='POST')return
+    const {name,station}=req.postDataJSON()||{}
+    if(['connect','changes','subagents'].includes(name))
+      connections.set(req,{stage:connectionStage(),name,owner:station===owner.id,outage})
+  })
   page.on('response',res=>{
+    const from=connections.get(res.request())
+    if(from?.name==='connect'&&output)console.log('Contrôle de liaison',from.stage,'vers',connectionStage(),res.status())
+    if(from&&res.status()>=400){
+      const to=connectionStage(),atStop=outage
+      diagnostics.push(res.json().then(body=>String(body.error||'motif absent'),()=>'réponse indisponible')
+        .then(reason=>{
+          console.log('Lecture refusée',from.name,from.stage,'vers',to,res.status(),
+            {cible:from.owner,arrêt:from.outage,fin:atStop},reason.slice(0,320))
+          if(from.name==='changes'&&from.owner&&from.outage&&res.status()===400&&
+            reason!=='Poste injoignable. La liaison avec le poste du fil a été interrompue.')
+            failures.push('Motif inattendu pendant la coupure de synchronisation')
+        }))
+    }
     if(res.status()===409&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='draft')conflicts++
     else if(readings.mode==='offline'&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='overview')readings.refusals++
     // Une lecture périodique peut croiser l’arrêt volontaire avant le signal hors ligne.
@@ -121,7 +150,9 @@ try{
       res.request().postDataJSON().name==='subagents'&&res.request().postDataJSON().station===owner.id)interruptedReads++
     else if(disconnecting&&res.status()===401&&res.url().endsWith('/api'))return
     else if(readings.refusal&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='subscription')explained++
-    else if(res.status()>=400&&!res.url().includes('favicon')&&!(res.request().postDataJSON()?.name==='changes'&&!owner.station.service.store.db.isOpen))
+    // Le serveur réseau s'arrête avant la base. Le motif reste contrôlé dans diagnostics.
+    else if(res.status()===400&&from?.name==='changes'&&from.owner&&from.outage)return
+    else if(res.status()>=400&&!res.url().includes('favicon'))
       failures.push(res.status()+' '+res.url()+' '+res.request().postDataJSON()?.name+' · poste des fils '+(owner.station.service.store.db.isOpen?'ouvert':'fermé'))
   })
   const fragment='#compte=studio%40example.test&moteur=codex&machine=berges&action=connecter'
@@ -161,6 +192,44 @@ try{
   }finally{await wakePage.close()}
   await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
   await page.waitForSelector('#msg')
+  const childBar=page.locator('.childRequests .childAsk').filter({hasText:'Mesure des pentes'})
+  await childBar.waitFor({timeout:5000})
+  assert.equal(await childBar.getByRole('button',{name:'Examiner la demande de Mesure des pentes'}).count(),1)
+  if(output)await evidence(page,output,'web-demandes')
+  await childBar.locator('b').click({timeout:3000})
+  await page.waitForSelector('.decisionFacts',{timeout:5000})
+  assert.match(await page.innerText('.decisionFacts'),/mesures\.csv/)
+  await page.locator('[data-act=closePanel]').click({timeout:3000})
+  // Le portail connaît sa propre version. Le poste des fils atteste la sienne.
+  await page.evaluate(async()=>{const {go}=await import('./ui.mjs');await go('settings','about')})
+  const versions=page.locator('[data-versions]')
+  await versions.waitFor({timeout:5000})
+  assert.equal(await versions.locator('strong').first().textContent(),JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version)
+  assert.equal(await versions.locator('strong').count(),2)
+  for(const [width,height] of [[1420,900],[390,844]]){
+    await page.setViewportSize({width,height})
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    assert.ok(await versions.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Versions lisibles sur '+width+' px')
+    if(output)await evidence(page,output,width===390?'web-versions-mobile':'web-versions')
+  }
+  await page.setViewportSize({width:1420,height:900})
+  // Le fond est inerte. Un clic sur chaque icône doit atteindre son onglet,
+  // même si une autre icône sous le dialogue occupe les mêmes coordonnées.
+  for(const name of ['apparence','notifications','about']){
+    const tab=page.locator('[data-settings-tab="'+name+'"]')
+    await tab.waitFor({timeout:3000})
+    const point=await tab.evaluate(el=>{
+      const {x,y,width,height}=el.querySelector('svg').getBoundingClientRect()
+      const left=x+width/2,top=y+height/2
+      if(!document.querySelector('#app').inert||!el.contains(document.elementFromPoint(left,top)))return null
+      return {left,top}
+    })
+    assert.ok(point,'Icône accessible pour '+name)
+    await page.mouse.click(point.left,point.top)
+    await page.waitForSelector('[data-settings-tab="'+name+'"][aria-current="page"]',{timeout:3000})
+  }
+  await page.evaluate(async()=>{const {state}=await import('./ui.mjs');state.settings.fermer()})
+  await versions.waitFor({state:'hidden',timeout:5000})
   // Un refus isolé ne doit ni fermer le fil ni rejouer une écriture.
   assert.deepEqual(await page.evaluate(async()=>{
     const {client}=await import('./client.mjs')
@@ -443,8 +512,28 @@ try{
   await page.mouse.move(1,1)
   await page.waitForFunction(()=>document.getAnimations().every(a=>a.playState!=='running'||a.effect.getTiming().iterations===Infinity))
   await capture('web-05-sombre')
-  cutting=true
+  journeyStage='arrêt volontaire du poste'
+  const synchronization=()=>page.evaluate(async station=>{
+    const response=await fetch('./api',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},
+      body:JSON.stringify({name:'changes',station,params:{}})})
+    const data=await response.json()
+    return {status:response.status,revision:data.value?.revision,error:data.error}
+  },owner.id)
+  const beforeStop=await synchronization()
+  assert.equal(beforeStop.status,200)
+  assert.ok(beforeStop.revision)
+  const closingService=owner.station.service,closeStation=closingService.close.bind(closingService)
+  let interrupted
+  closingService.close=async()=>{
+    try{
+      assert.equal(owner.store.db.isOpen,true)
+      interrupted=await synchronization()
+    }finally{await closeStation()}
+  }
+  cutting=outage=true
   await owner.close()
+  assert.equal(interrupted.status,400)
+  assert.match(interrupted.error,/Poste injoignable/)
   await page.waitForSelector('.offlineStatus')
   cutting=false
   assert.ok(interruptedReads<=1)
@@ -463,13 +552,55 @@ try{
   assert.ok(await page.locator('.ovBig').isVisible())
   if(output)await evidence(page,output,'unifie-16-coupure')
   await page.click('#tools [data-act=returnToWork]')
+  journeyStage='réouverture du poste'
   await owner.open()
+  outage=false
+  const afterStop=await synchronization()
+  assert.equal(afterStop.status,200)
+  assert.ok(afterStop.revision)
+  assert.notEqual(afterStop.revision,beforeStop.revision)
   await page.waitForSelector('.offlineStatus',{state:'detached'})
   const recovered=await page.evaluate(async body=>{
     const response=await fetch('./api',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body)})
     return response.ok&&Array.isArray((await response.json()).value)
   },{name:'subagents',station:owner.id,params:{id:p.id}})
   assert.equal(recovered,true,'Les sous-agents sont à nouveau accessibles depuis le navigateur associé.')
+  const missionLabels=await page.evaluate(async()=>{
+    const {missionStatus}=await import('./mission.mjs')
+    return [{},{paused:true},{ended:12},{retained:true},{state:'working'}]
+      .map(row=>missionStatus({state:'mission_pending',...row}))
+  })
+  assert.deepEqual(missionLabels,['Remise en attente','En pause','Fin signalée','Relevé conservé','En cours'])
+  // Le journal réel est indisponible avant le premier tour. Simuler les
+  // réponses pour une seule mission de test, sans déclencher de travail.
+  const missionId=crypto.randomUUID()
+  let phase='accepted'
+  const routeMission=async route=>{
+    const body=route.request().postDataJSON()
+    if(body?.name!=='subagents'||body.params?.mission!==missionId)return route.fallback()
+    return route.fulfill({json:{ok:true,value:{phase,events:phase==='working'?
+      [{type:'note',seq:1,text:'Vérification des façades commencée.'}]:[]}}})
+  }
+  await page.route('**/bureau/api',routeMission)
+  try{
+    await page.evaluate(async({missionId,id})=>{
+      const {go}=await import('./ui.mjs')
+      await go('destination','mission',{mission:{key:'essai',query:{id,mission:missionId,parent:crypto.randomUUID()},
+        owner:'Atelier',name:'Relevé des façades'}})
+    },{missionId,id:p.id})
+    const feed=page.locator('#overview .missionFeed')
+    await feed.getByText('Admis par Bridget',{exact:true}).waitFor()
+    await feed.getByText(/La remise de la consigne reste à confirmer/).waitFor()
+    assert.equal(await feed.locator('[data-act=openDirect]').count(),0)
+    if(output)await evidence(page,output,'web-mission-attente')
+    phase='working'
+    await page.evaluate(async()=>{const {go}=await import('./ui.mjs');await go('paintOverview')})
+    await feed.getByText('En cours',{exact:true}).waitFor()
+    assert.doesNotMatch(await feed.innerText(),/reste à confirmer/)
+    assert.equal(await feed.locator('[data-act=openDirect]').count(),1)
+    if(output)await evidence(page,output,'web-mission-active')
+    await page.click('#tools [data-act=returnToWork]')
+  }finally{await page.unroute('**/bureau/api',routeMission)}
   console.log('Lectures des sous-agents interrompues pendant la coupure volontaire',interruptedReads)
   assert.equal(await page.inputValue('#msg'),next.draft.text)
   // Un réseau réellement coupé côté navigateur, puis un reçu perdu après acceptation.
@@ -504,27 +635,65 @@ try{
   assert.ok(await page.locator('.localMessage [data-act=outboxRemove]').first().evaluate(
     el=>el.checkVisibility({opacityProperty:true,visibilityProperty:true})))
   await capture('web-hors-ligne-envois')
-  let last
-  const lost=Promise.withResolvers()
+  const writes=[],checks=[],draftWrites=[]
+  let onlineAt
   await page.route('**/bureau/api',async route=>{
     const q=route.request().postDataJSON()
-    if(q.name!=='queueOffline'||last)return route.continue()
+    if(q.name==='draft'&&q.params.id===testThread.id)draftWrites.push(q.params.version)
+    if(q.name==='receipt'&&q.params.submission?.offline){
+      assert.ok(!JSON.stringify(q.params).includes('Premier texte'))
+      checks.push(q.params.key)
+      if(checks.length===1)return route.abort()
+    }
+    if(q.name!=='queueOffline')return route.continue()
+    writes.push({key:q.params.key,ms:performance.now()-onlineAt})
+    if(writes.length>1)return route.continue()
     const result=await route.fetch()
     assert.equal(result.status(),200)
-    last=q.params.key
     await route.abort()
-    lost.resolve()
   })
+  onlineAt=performance.now()
   await ctx.setOffline(false)
-  await lost.promise
-  await page.waitForFunction(()=>document.querySelector('.localMessage [aria-label="Remise à vérifier"]'))
-  assert.deepEqual(owner.store.waiting.list(testThread.id).map(r=>r.id),[last])
-  await page.reload()
-  await page.waitForSelector('.heldText:has-text("Deuxième texte corrigé")',{state:'attached'})
+  const restored=page.locator('.heldText:has-text("Deuxième texte corrigé")')
+  await restored.waitFor({state:'attached'})
   const rows=owner.store.waiting.list(testThread.id)
   assert.deepEqual(rows.map(row=>row.text),['Premier texte','Deuxième texte corrigé'])
-  assert.equal(rows[0].id,last)
+  assert.deepEqual(checks,[rows[0].id,rows[0].id])
+  assert.deepEqual(writes.map(r=>r.key),rows.map(r=>r.id))
+  console.log('Retour en ligne, premier dépôt et suivant en ms',writes.map(r=>Math.ceil(r.ms)))
+  assert.ok(writes.every(r=>r.ms<3000))
+  const frames=await page.evaluate(async()=>{
+    const {frameSummary}=await import('./timings.mjs')
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))
+    return frameSummary()
+  })
+  console.log('Mesures du navigateur',JSON.stringify(frames))
+  checkDelays(frames,screenLimits)
+  assert.equal(await page.locator('.localMessage').count(),0)
+  await page.reload()
+  await restored.waitFor({state:'attached'})
+  assert.deepEqual(writes.map(r=>r.key),rows.map(r=>r.id))
+  assert.deepEqual(owner.store.waiting.list(testThread.id).map(r=>r.id),rows.map(r=>r.id))
+  assert.equal(await page.locator('[data-act=resolveDraft]').count(),0)
+  assert.deepEqual(draftWrites,[],'Une saisie vide déjà enregistrée ne crée aucune version')
+  assert.equal((await call('thread',{id:testThread.id})).version,testThread.version)
   for(const row of rows)owner.store.waiting.remove(row.id)
+  // Deux textes vraiment différents restent arbitrables, sans aucun départ.
+  await ctx.setOffline(true)
+  await page.waitForSelector('.offlineStatus')
+  await page.fill('#msg','Saisie du téléphone hors ligne')
+  await call('draft',{id:testThread.id,version:testThread.version,text:'Saisie du poste principal'})
+  await ctx.setOffline(false)
+  await page.click('[data-act=resolveDraft]')
+  assert.equal(await page.inputValue('#modal [name=here]'),'Saisie du téléphone hors ligne')
+  assert.equal(await page.inputValue('#modal [name=there]'),'Saisie du poste principal')
+  await page.click('#combine')
+  await page.waitForSelector('#modal',{state:'detached'})
+  const combined='Saisie du poste principal\n\nSaisie du téléphone hors ligne'
+  assert.equal(await page.inputValue('#msg'),combined)
+  assert.equal((await call('thread',{id:testThread.id})).draft.text,combined)
+  assert.deepEqual(owner.store.waiting.list(testThread.id),[])
+  assert.deepEqual(writes.map(r=>r.key),rows.map(r=>r.id))
   actions.release=release
   await focus(ids.f)
   await page.click('#mobileMenuBtn')
@@ -608,6 +777,10 @@ try{
   await visibleSearch(page,owner,result=>capture(result?'web-15-resultat':'web-14-recherche'))
   await visibleProject(page,owner,source,after=>output&&evidence(page,output,after?'web-projet-apres':'web-projet-avant'))
   await owner.call('syncControl',{action:'pause'})
+  for(const name of ['view','tree']){
+    const thread=await call('newThread',{agent:testThread.agent,title:'Reprise du fil '+name})
+    await checkInterruptedView(browser,ctx,origin,owner.id,thread.id,name)
+  }
   const {devices}=await call('devices')
   disconnecting=true
   await call('deviceRevoke',{id:devices[0].id,station:devices[0].station})
@@ -615,6 +788,7 @@ try{
   assert.equal(await page.locator('#msg').count(),0)
   await page.locator('.lockedScreen a').click()
   await page.waitForSelector('[name=code]')
+  await Promise.all(diagnostics)
   assert.deepEqual(failures,[])
   assert.equal(conflicts,1)
   console.log('Accès privé, deux saisies, résolution, pièce, téléphone et révocation vérifiés.')
@@ -707,4 +881,40 @@ async function checkRateLimitRecovery(ctx,origin,output){
     assert.ok(!requests.some(name=>name==='send'||name==='upload'))
     if(output)await evidence(page,output,'web-reprise-debit-retour')
   }finally{await page.close()}
+}
+
+// Couper après la lecture du fil, avant que le démarrage de la page se termine.
+// Le contexte de test principal doit garder sa liaison et ses brouillons.
+async function checkInterruptedView(browser,session,origin,station,id,cause){
+  const ctx=await browser.newContext({ignoreHTTPSErrors:true,storageState:{cookies:await session.cookies(),origins:[]}})
+  try{
+    const page=await ctx.newPage()
+    page.setDefaultTimeout(7500)
+    const names=[],failures=[]
+    page.on('pageerror',err=>failures.push(err.message))
+    let cut=false
+    await page.route('**/bureau/api',async route=>{
+      const {name,params}=route.request().postDataJSON()
+      names.push(name)
+      if(!cut&&name===cause&&(cause==='view'?params.thread===id:names.includes('thread'))){
+        cut=true
+        await ctx.setOffline(true)
+        return route.abort('internetdisconnected')
+      }
+      return route.continue()
+    })
+    await page.goto(origin+'/bureau/#fil='+id+'&poste='+station)
+    await page.waitForSelector('.offlineStatus')
+    assert.ok(cut)
+    assert.equal(await page.locator('.lockedScreen').count(),0)
+    await page.fill('#msg','Saisie conservée')
+    await ctx.setOffline(false)
+    await page.locator('.offlineStatus').waitFor({state:'hidden',timeout:4500})
+    assert.equal(await page.inputValue('#msg'),'Saisie conservée')
+    assert.equal(await page.evaluate(async()=>(await import('./ui.mjs')).state.f.id),id)
+    assert.equal(names.filter(n=>n==='send'||n==='queueOffline').length,0)
+    assert.equal(names.filter(n=>n==='view').length,cause==='view'?1:0)
+    assert.deepEqual(failures,[])
+    console.log('Retour au fil sans perte de saisie ni renvoi après coupure de',cause)
+  }finally{await ctx.close()}
 }

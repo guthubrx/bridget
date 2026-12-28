@@ -30,6 +30,8 @@ pub enum AgentTrackingRequest {
         synchronize: Option<bool>,
         #[serde(default)]
         expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        protect_roles: bool,
     },
     Sync {
         source_host: String,
@@ -64,4 +66,25 @@ pub struct AgentTrackingObservation {
     /// None couvre notamment un nouveau message, qui ne réveille pas Bridget.
     pub explicit_state: Option<String>,
     pub can_settle: bool,
+}
+
+#[test]
+fn desktop362_role_guard_does_not_change_legacy_tracking_receipts() {
+    let legacy = r#"{"action":"set","request_id":"r","agent_id":"a","dormant":true,"synchronize":false,"expected_revision":0}"#;
+    let mut request: AgentTrackingRequest = serde_json::from_str(legacy).unwrap();
+    assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
+    let AgentTrackingRequest::Set { protect_roles, .. } = &mut request else {
+        unreachable!()
+    };
+    assert!(!*protect_roles);
+    *protect_roles = true;
+    let guarded = serde_json::to_string(&request).unwrap();
+    assert_ne!(guarded, legacy);
+    assert!(matches!(
+        serde_json::from_str(&guarded).unwrap(),
+        AgentTrackingRequest::Set {
+            protect_roles: true,
+            ..
+        }
+    ));
 }

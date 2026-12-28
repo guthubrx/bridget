@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::CStr;
 use std::os::unix::fs::MetadataExt;
+/// Une lecture List avec cette version ne demande que les capacités.
+/// Les mutations gardent la version 1. Un ancien maître sait refuser
+/// explicitement cette lecture sans décoder une cadence à venir.
+pub(crate) const WAKE_CAPABILITIES_QUERY: u16 = 2;
+
 pub(crate) const CLI_WAKE_SCOPE: &str = "bridget_internal_cli_wake158B_v1";
 pub(crate) const SCHEDULED_WAKE_SCOPE: &str = "bridget_internal_scheduled_wake158B_v1";
 pub(crate) const MISSED_SUMMARY_SCOPE: &str = "bridget_internal_missed_summary158B_v1";

@@ -150,6 +150,7 @@ fn record_change(
     Ok(revision)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn set(
     conn: &Connection,
@@ -160,6 +161,33 @@ pub(crate) fn set(
     dormant: bool,
     synchronize: Option<bool>,
     expected: Option<u64>,
+    now: i64,
+) -> Result<Value, &'static str> {
+    set_guarded(
+        conn,
+        actor,
+        request,
+        canonical,
+        agent,
+        dormant,
+        synchronize,
+        expected,
+        false,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_guarded(
+    conn: &Connection,
+    actor: &str,
+    request: &str,
+    canonical: &[u8],
+    agent: &ScopedAgentInfo,
+    dormant: bool,
+    synchronize: Option<bool>,
+    expected: Option<u64>,
+    protect_roles: bool,
     now: i64,
 ) -> Result<Value, &'static str> {
     if uuid::Uuid::parse_str(request).is_err() {
@@ -186,6 +214,28 @@ pub(crate) fn set(
     let previous = view(&tx, &agent.agent.agent_id).map_err(|_| "storage_unavailable")?;
     if expected.is_some_and(|e| e != previous.as_ref().map_or(0, |v| v.revision)) {
         return Err("revision_conflict");
+    }
+    // Le gel automatique du Bureau ne peut pas laisser une fonction sans
+    // titulaire à la fin de la suppléance. Conserver aussi le reçu du refus.
+    if protect_roles
+        && dormant
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM specialist_roles WHERE agent_id=?1 AND official=1)
+         OR EXISTS(SELECT 1 FROM specialist_substitutions WHERE ends_at>?2 AND
+            (json_extract(assignment_json,'$.holder.agent_id')=?1
+             OR json_extract(assignment_json,'$.deputy.agent_id')=?1))",
+                params![agent.agent.agent_id, now],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| "storage_unavailable")?
+    {
+        let result = json!({"status":"ok","outcome":"role_protected","changed":false,
+            "agent_id":agent.agent.agent_id,"request_id":request,
+            "message":"Cet agent reste titulaire ou suppléant. Vérifiez la responsabilité avant toute mise en sommeil."});
+        tx.execute("INSERT INTO agent_tracking_receipts(actor,request_id,canonical,result) VALUES(?1,?2,?3,?4)",params![actor,request,canonical,result.to_string()]).map_err(|_|"storage_unavailable")?;
+        tx.commit().map_err(|_| "storage_unavailable")?;
+        return Ok(result);
     }
     let synchronize =
         synchronize.unwrap_or_else(|| previous.as_ref().is_none_or(|v| v.synchronize));

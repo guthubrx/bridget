@@ -16,6 +16,7 @@ partage d'incidents (`incidents.db`) :
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -657,6 +658,215 @@ def detect_stuck_dispatching(
     return anomalies
 
 
+# Relevé indépendant de la voie de réveil. Aucun signal, aucune lecture des
+# arguments, de l'environnement ou des répertoires de travail des commandes.
+def _observation_supported():
+    return sys.platform == "darwin" or (sys.platform == "linux" and hasattr(time, "CLOCK_BOOTTIME"))
+
+
+def _mac_process_info(pid: int):
+    import ctypes
+    import errno
+
+    # Darwin, sys/proc_info.h, PROC_PIDTBSDINFO. Ne jamais interpréter une
+    # lecture partielle comme la fiche du processus indiqué par le marqueur.
+    query = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
+    query.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    query.restype = ctypes.c_int
+    data = ctypes.create_string_buffer(136)
+    size = query(pid, 3, 0, data, len(data))
+    if size != len(data):
+        if not size and ctypes.get_errno() == errno.ESRCH:
+            return None
+        raise OSError("Identité du processus non vérifiable")
+    return data.raw
+
+
+def _managed_age(pid: int, birth: int) -> int | None:
+    if sys.platform == "darwin":
+        import struct
+        # proc_bsdinfo, même naissance en microsecondes que managed_process.rs.
+        # Les 48 octets de noms sont ignorés.
+        raw = _mac_process_info(pid)
+        if not raw or len(raw) != 136:
+            return None
+        fields = struct.unpack("=12I48x6I2Q", raw)
+        if (fields[1] not in (2, 3, 4) or fields[3] != pid or fields[13] != pid
+                or fields[5] != os.getuid() or fields[7] != os.getuid()
+                or fields[19] >= 1_000_000 or fields[18] * 1_000_000 + fields[19] != birth):
+            return None
+        return (time.time_ns() // 1000 - birth) // 1_000_000
+    if sys.platform != "linux":
+        return None
+    proc = Path("/proc") / str(pid)
+    if proc.stat().st_uid != os.getuid():
+        return None
+    # Même unité et mêmes champs que managed_process::process_snapshot.
+    fields = (proc / "stat").read_bytes().rsplit(b")", 1)[-1].split()
+    if (len(fields) < 20 or fields[0] in (b"Z", b"X", b"x")
+            or int(fields[2]) != pid or int(fields[19]) != birth):
+        return None
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) - birth / os.sysconf("SC_CLK_TCK"))
+
+
+def _valid_marker(m):
+    return (isinstance(m, dict)
+            and all(type(m.get(k)) is int and 0 < m[k] <= 2**63 - 1 for k in ("birth", "pgid", "generation"))
+            and 1 < m["pgid"] <= 2**31 - 1
+            and all(isinstance(m.get(k), str) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,160}", m[k])
+                    for k in ("instance_id", "command_id")))
+
+
+def managed_observations(directory: Path, now: int) -> list:
+    """Uniquement les marqueurs privés écrits par le superviseur de ce poste."""
+    import stat
+
+    out = []
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as stack:
+        root = os.open(directory, flags | os.O_DIRECTORY)
+        stack.callback(os.close, root)
+        info = os.fstat(root)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise PermissionError("Répertoire de supervision non privé")
+        with os.scandir(root) as files:
+            for index, file in enumerate(files):
+                if index >= 4096:
+                    raise ValueError("Trop de marqueurs pour garantir un relevé complet")
+                if not file.name.endswith(".json") or not file.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    with os.fdopen(os.open(file.name, flags | os.O_NONBLOCK, dir_fd=root), "rb") as stream:
+                        meta = os.fstat(stream.fileno())
+                        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                                or meta.st_nlink != 1 or meta.st_mode & 0o077 or meta.st_size > 4096):
+                            continue
+                        marker = json.loads(stream.read(4097))
+                    if not _valid_marker(marker) or set(marker) != {
+                        "pgid", "birth", "instance_id", "generation", "command_id"
+                    }:
+                        continue
+                    age = _managed_age(marker["pgid"], marker["birth"])
+                    if age is not None and age > 21600:
+                        out.append(dict(marker, age_secs=age, observed_at=now))
+                except (FileNotFoundError, ValueError, RecursionError):
+                    continue
+    return out
+
+
+def closed_command_reports(con, observations, now, machine=None):
+    """Le lien et la mission doivent tous deux être clos, sur la même génération."""
+    # Un même lancement ne peut pas désigner deux groupes physiques.
+    # Contrôler tout le relevé avant de retenir un résultat, quel que soit l'ordre.
+    unique = {}
+    conflicts = set()
+    for item in observations:
+        if not (_valid_marker(item) and type(item.get("observed_at")) is int
+                and now - 60 <= item["observed_at"] <= now
+                and type(item.get("age_secs")) is int and 21600 < item["age_secs"] <= item["observed_at"]):
+            continue
+        key = item["command_id"]
+        other = unique.setdefault(key, item)
+        if any(other[k] != item[k] for k in ("instance_id", "generation", "pgid", "birth", "age_secs", "observed_at")):
+            conflicts.add(key)
+
+    reports = []
+    for key, item in unique.items():
+        if key in conflicts:
+            continue
+        rows = con.execute("""
+            SELECT s.name, s.generation, s.instance_id, s.state, s.deadline_at, ir.issued_at, a.role,
+                   a.parent_instance_id, a.state AS link_state, a.closed_at,
+                   n.task_id, n.owner_instance, n.payload, ir.canonical_bytes
+            FROM supervisor_identity i
+            JOIN spawn_commands s ON s.issuer_scope=i.issuer_scope AND s.operation_kind='spawn'
+                 AND s.command_id=?
+            JOIN idempotency_records ir ON ir.issuer_scope=s.issuer_scope
+                 AND ir.operation_kind=s.operation_kind AND ir.idempotency_key=s.command_id
+                 AND ir.state='terminal' AND ir.public_result_kind='accepted'
+            LEFT JOIN agent_links a ON a.child_instance_id=s.instance_id
+            LEFT JOIN native_delegations n ON n.task_id=a.delegation_id
+            WHERE i.singleton=1 AND s.issue_kind='connected' LIMIT 2
+        """, (item["command_id"],)).fetchall()
+        if len(rows) != 1:
+            continue
+        r = rows[0]
+        if (r["role"] != "native_delegate" or r["link_state"] != "closed"
+                or r["state"] != "connected" or r["generation"] != item["generation"]
+                or r["instance_id"] != item["instance_id"] or not r["payload"]):
+            continue
+        try:
+            t = json.loads(r["payload"])
+            # Le reçu d'origine reste distinct du titulaire actuel après transfert.
+            order = json.loads(r["canonical_bytes"])
+            ownership = order["ownership"]
+            remote = t.get("remote_placement")
+            if not (order["command_id"] == item["command_id"] and ownership["role"] == r["role"]
+                    and order["requested_name"] == r["name"]
+                    and type(order["issued_at"]) is int and order["issued_at"] == r["issued_at"]
+                    and type(order["deadline_at"]) is int and order["deadline_at"] == r["deadline_at"]
+                    and ownership["parent_instance_id"] == t["origin_owner_instance"]
+                    and ownership["delegation_id"] == r["task_id"]
+                    and json.dumps(order.get("remote_placement"), sort_keys=True) == json.dumps(remote, sort_keys=True)):
+                continue
+            if machine is None:
+                if remote is not None:
+                    continue
+            elif (not machine or not remote or remote.get("machine_id") != machine
+                  or not all(isinstance(remote.get(k), str) and remote[k].strip() for k in ("project_id", "worker_id"))
+                  or not all(type(remote.get(k)) is int and remote[k] > 0
+                             for k in ("mapping_revision", "provisioning_revision"))):
+                continue
+            if not all(isinstance(t.get(k), str) and t[k].strip() for k in
+                       ("owner", "owner_instance", "origin_owner_instance", "task_id", "child")):
+                continue
+            observed = item["observed_at"]
+            born = observed - item["age_secs"]
+            if not (all(type(v) is int and 0 < v <= observed for v in
+                        (t.get("started_at"), t.get("completed_at"), r["closed_at"]))
+                    and t["started_at"] <= t["completed_at"]
+                    # L'échéance du lancement encadre la naissance, jamais la durée du calcul.
+                    and 0 < r["issued_at"] <= born <= min(r["deadline_at"], t["completed_at"], r["closed_at"])
+                    and type(t.get("mission_deadline_at")) is int
+                    and all(t.get(k) is None or (type(t[k]) is int and 0 < t[k] <= observed)
+                            for k in ("mission_deadline_at", "idle_deadline_at"))):
+                continue
+            if not (t.get("task_id") == r["task_id"] and t.get("owner_instance") == r["owner_instance"]
+                    and r["parent_instance_id"] in (t["owner_instance"], t.get("origin_owner_instance"))
+                    and t["child_instance"] == r["instance_id"] and t["child"] == r["name"]
+                    and t["state"] in ("failed", "cancelled", "result_available")
+                    and t["cleanup_done"] is True):
+                continue
+            reports.append(dict(machine=machine, command=key, generation=r["generation"],
+                                task=r["task_id"], owner=t["owner"], age_secs=item["age_secs"]))
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+    return reports
+
+
+def command_review(con, root, now):
+    """Canal de lecture du rapport. Ne jamais le confondre avec une demande de réveil."""
+    if not _observation_supported():
+        return {"status": "unsupported", "reports": []}
+    try:
+        records = managed_observations(root, now)
+        return {"status": "checked", "reports": closed_command_reports(con, records, now)}
+    except (OSError, sqlite3.Error, ValueError):
+        return {"status": "unavailable", "reports": []}
+
+
+def worker_command_review(db_path, machine, source, now):
+    """Le transport authentifié choisit le poste, jamais le contenu du relevé."""
+    data = source.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("Relevé de commandes trop volumineux")
+    entries = json.loads(data)
+    if not isinstance(entries, list) or len(entries) > 4096 or not machine.strip():
+        raise ValueError("Relevé de commandes invalide")
+    with contextlib.closing(connect_readonly(db_path)) as con:
+        return closed_command_reports(con, entries, now, machine)
+
+
 def detect_disk_pressure(
     paths: list[Path],
     warn_pct: float = DEFAULT_DISK_WARN_PCT,
@@ -892,6 +1102,113 @@ def _read_recovery_verified(con: sqlite3.Connection, report: sqlite3.Row, body: 
 
 # Le texte borne les bilans sans demande résiduelle. Les preuves viennent du registre des envois.
 _SEND_KEY = r"mcp-\d+-[0-9a-f]+-\d+"
+
+# Accepter uniquement un bilan clos. Les mots « accepted » seuls ne suffisent jamais.
+_RECEIPT_CHECK_RE = re.compile(
+    rf"(?:[\w.-]{{1,60}}, \d{{1,2}}/\d{{1,2}}\. )?Contrôle du reçu (?P<first>{_SEND_KEY}) : "
+    r"-32602 lors d['’]un appel sans corps de ma part, puis accepted avec le corps exact\. "
+    rf"(?:Pour (?P<second>{_SEND_KEY}) le fragment du journal contient le préfixe de (?P<kind>décision|blocage)\. "
+    r"Sa réutilisation comme corps avec urgent renvoie envelope_mismatch\. "
+    r"Rejeu du corps original sans préfixe : accepted\. )?Aucun défaut de livraison établi\.?"
+)
+
+
+def _receipt_check_verified(con, report, match, now):
+    keys = [match["first"]]
+    if match["second"]:
+        if match["second"] == match["first"]:
+            return False
+        keys.append(match["second"])
+    try:
+        for key in keys:
+            # Aucune sélection préalable sur l'auteur ou l'état qui masquerait une collision.
+            rows = con.execute("""
+                SELECT d.phase,d.acked_at,d.recipient_agent,d.message_bytes,
+                       r.state,r.public_result_kind,r.issued_at,l.sender,l.target,l.ts,l.body
+                FROM send_deliveries d
+                LEFT JOIN idempotency_records r USING(issuer_scope,operation_kind,idempotency_key)
+                LEFT JOIN ledger l ON l.id=d.idempotency_key
+                WHERE d.operation_kind='send' AND d.idempotency_key=? LIMIT 2
+            """, (key,)).fetchall()
+            if len(rows) != 1:
+                return False
+            row = rows[0]
+            msg = json.loads(row["message_bytes"])
+            if not (row["phase"] == "acked" and row["state"] == "terminal"
+                    and row["public_result_kind"] == "accepted"
+                    and 0 < row["issued_at"] == row["ts"] <= row["acked_at"] <= report["ts"] <= now
+                    and msg.get("id") == key and msg.get("body") == row["body"] and row["body"]
+                    and msg.get("from") == row["sender"] == report["sender"]
+                    and msg.get("to") == row["target"] == row["recipient_agent"] != row["sender"]):
+                return False
+            if key == match["second"]:
+                ref = "urgent:decision" if match["kind"] == "décision" else "urgent:blocker"
+                title, sep, body = row["body"].partition("]\n\n")
+                if not (msg.get("references") == [ref] and msg.get("reply") is False
+                        and title.startswith("[" + match["kind"].upper() + " : ")
+                        and sep and body and not body.startswith(("[DÉCISION : ", "[BLOCAGE : "))):
+                    return False
+        return True
+    except (sqlite3.Error, TypeError, ValueError, AttributeError, RecursionError):
+        return False
+
+
+# Un délai de réponse consommé en file ne prouve ni lecture ni exécution.
+# Ne classer que le constat clos de son propre auteur, sans demande jointe.
+_EXPIRED_NOTICE_RE = re.compile(
+    rf"(?:[\w.-]+, notification [0-9a-f]+\. )?La demande (?P<key>{_SEND_KEY}) à [\w.-]+ "
+    r"a expiré en file avant injection, délai de réponse de (?P<seconds>[1-9]\d{0,8}) s, "
+    r"horodatage initial (?P<issued>[1-9]\d{0,11})\. Relecture complète réussie dans le journal\. "
+    r"(?P<suite>[\w'’ -]{1,120}) (?:a été confirmée?|ont été confirmée?s) par des échanges ultérieurs\. "
+    r"Pas de doublon envoyé ni de blocage en cours\. Signalement factuel, sans panne établie\.?",
+    re.I,
+)
+
+
+def _expired_notice_verified(con, report, match, now):
+    key, issued, seconds = match["key"], int(match["issued"]), int(match["seconds"])
+    deadline = issued + seconds
+    if (_SILENT_STILL_OPEN_RE.search(match["suite"]) or _SILENT_INCIDENT_MARKER_RE.search(match["suite"])
+            or not deadline <= report["ts"] <= now):
+        return False
+    try:
+        # Chercher les collisions avant de sélectionner un auteur ou un état.
+        rows = con.execute("""
+            SELECT d.phase,d.acked_at,d.recipient_agent,d.message_bytes,
+                   r.state,r.public_result_kind,r.public_result_category,r.issued_at,
+                   l.sender,l.target,l.ts,l.body,t.state AS request_state,t.created_at,
+                   t.deadline_at,t.completed_at
+            FROM send_deliveries d
+            LEFT JOIN idempotency_records r USING(issuer_scope,operation_kind,idempotency_key)
+            LEFT JOIN ledger l ON l.id=d.idempotency_key
+            LEFT JOIN tracked_requests t ON t.id=l.id AND t.sender=l.sender AND t.target=l.target
+            WHERE d.operation_kind='send' AND d.idempotency_key=? LIMIT 2
+        """, (key,)).fetchall()
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        msg = json.loads(row["message_bytes"])
+        if not (row["phase"] == "cancelled" and row["acked_at"] is None
+                and row["state"] == "terminal" and row["public_result_kind"] == "rejected"
+                and row["public_result_category"] == "expired_before_start"
+                and row["request_state"] == "timed_out"
+                and row["ts"] == row["issued_at"] == row["created_at"] == issued
+                and row["deadline_at"] == deadline <= row["completed_at"] <= report["ts"]
+                and msg.get("id") == key and msg.get("body") == row["body"]
+                and msg.get("from") == row["sender"] == report["sender"]
+                and msg.get("to") == row["target"] == row["recipient_agent"] != row["sender"]
+                and msg.get("reply") is True and type(msg.get("reply_timeout")) is int
+                and msg["reply_timeout"] == seconds
+                and msg.get("_delivery_mode") == "queued_peer_busy"):
+            return False
+        # Le journal atteste un échange ultérieur. Seul l'auteur en atteste le résultat.
+        return con.execute("""
+            SELECT 1 FROM ledger WHERE sender=? AND target=? AND ts>? AND ts<=? LIMIT 1
+        """, (row["target"], row["sender"], row["completed_at"], report["ts"])).fetchone() is not None
+    except (sqlite3.Error, TypeError, ValueError, AttributeError, RecursionError):
+        return False
+
+
 _CROSS_RECOVERY_RE = re.compile(
     rf"(?:envoi (?P<initial>{_SEND_KEY}) au pilote [\w-]+ refusé avec cross_project_reason_required "
     rf"\([\w.-]+ vers [\w.-]+\)\. nouvel envoi motivé (?P<corrected>{_SEND_KEY}) admis\. "
@@ -1033,7 +1350,13 @@ def detect_silent_maintainer_reports(
         if _T3_RELAY_REPLY_ID_RE.match(msg_id) or body.startswith(_T3_RELAY_PREFIX):
             continue
         # 2) Une remise peut être acquittée ou encore attendre la fin du tour.
-        if recovery:
+        if check := _RECEIPT_CHECK_RE.fullmatch(body):
+            if _receipt_check_verified(con, row, check, now):
+                continue
+        elif expired := _EXPIRED_NOTICE_RE.fullmatch(body):
+            if _expired_notice_verified(con, row, expired, now):
+                continue
+        elif recovery:
             if _cross_recovery_verified(con, row, recovery, now, stuck_secs, live_agents):
                 continue
         elif _IN_FLIGHT_RE.search(body):
@@ -1263,6 +1586,7 @@ def run_sentinel(
             "maintainer": maintainer,
             "detected_count": len(anomalies),
             "progressing_queues": progressing,
+            "managed_commands": command_review(con, db_path.expanduser().parent / "managed", now_ts),
             "wake_count": len(to_wake),
             "suppressed_count": len(suppressed),
             "to_wake": to_wake,
@@ -1311,6 +1635,10 @@ def _load_registry_module():
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    observations = parser.add_mutually_exclusive_group()
+    observations.add_argument("--observe-worker-markers", type=Path,
+                              help="Lire les marqueurs du worker Linux ou macOS sur place. Aucune action sur le maître.")
+    observations.add_argument("--check-worker", help="Rapprocher le relevé reçu sur stdin du poste indiqué.")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Chemin de bridget.db (lecture seule)")
     parser.add_argument("--incidents-db", type=Path, default=DEFAULT_INCIDENTS_DB, help="Registre incidents.db")
     parser.add_argument(
@@ -1334,6 +1662,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.observe_worker_markers is not None or args.check_worker is not None:
+        if args.send or args.now is not None:
+            raise SystemExit("Un relevé distant utilise l’heure actuelle et interdit tout envoi.")
+        now = int(time.time())
+        if args.observe_worker_markers is not None:
+            if not _observation_supported():
+                raise SystemExit("Relevé indisponible sur ce système.")
+            result = managed_observations(args.observe_worker_markers, now)
+        else:
+            result = worker_command_review(args.db, args.check_worker, sys.stdin.buffer, now)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     do_send = bool(args.send and not args.dry_run)
     report = run_sentinel(
         db_path=args.db,
@@ -1357,6 +1697,9 @@ def main(argv: list[str] | None = None) -> int:
             f"detected={report['detected_count']} to_wake={report['wake_count']} "
             f"suppressed={report['suppressed_count']} maintainer={report['maintainer']['status']}"
         )
+        for entry in report["managed_commands"]["reports"]:
+            print(f"  Mission close {entry['task']}, commande encore active depuis plus de six heures. "
+                  "Vérifier sur le poste, aucun arrêt effectué.")
         for queue in report["progressing_queues"]:
             print(f"  File en progression pour {queue['recipient']}, {queue['waiting']} messages "
                   f"en retard, attente maximale {queue['max_age_minutes']} min.")

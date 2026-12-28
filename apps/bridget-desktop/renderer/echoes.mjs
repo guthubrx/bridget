@@ -66,6 +66,17 @@ export function echoes(f){
       hidden.add(relay.id)
     }
   }
+  // Un résumé ultérieur ne démontre pas qu'il s'agit de la même intention.
+  // Les deux liens et les deux bulles d'origine doivent être présents sur la page.
+  const starts=new Map(f.messages.filter(m=>m.role==='user'&&m.job&&!m.meta?.during&&!m.meta?.copied).map(m=>[m.job,m]))
+  const retries=new Map(f.jobs.filter(j=>j.payload?.retryOf).map(j=>[j.key,j.payload.retryOf]))
+  for(const j of f.jobs){
+    const key=j.details?.replacementKey
+    if(!key||retries.get(key)!==j.key||!['refused','failed','cancelled'].includes(j.phase))continue
+    const a=starts.get(j.key),b=starts.get(key)
+    if(a&&b&&b.id>a.id&&a.body===b.body&&a.meta?.target===b.meta?.target&&
+      JSON.stringify(a.files)===JSON.stringify(b.files)&&JSON.stringify(a.meta?.refs)===JSON.stringify(b.meta?.refs))hidden.add(a.id)
+  }
   const readingOrder=reading(f,sent,byKey,deferred)
   return {byKey,byTurn,answers,hidden,silent,...readingOrder,activity:splitActivity(readingOrder.order,f.jobs)}
 }

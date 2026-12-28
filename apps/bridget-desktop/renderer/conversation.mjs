@@ -209,12 +209,12 @@ function publicActivity(j){
   const events=wholeNotes(echo.activity.get(j.key)?.tail??j.events)
   const reportedDuration=j.ended&&Number.isFinite(j.details.duration)&&j.details.duration>=0
   const dt=duration(reportedDuration?j.details.duration*1000:(j.ended||Date.now())-j.started)
-  const times='<time>'+(j.ended?'':'Début à ')+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
+  const times='<time>'+(j.ended?'':'Demande à ')+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
   const publicLines=(j.details.lines||[]).map(line=>'<p>'+esc(line)+'</p>').join('')
   const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
   if(!events.length&&!reported&&!publicLines&&!j.ended)return ''
   const segments=publishedSteps(events,{key:j.key,live:!j.ended&&j.phase==='working',openStates,voice:phraseControls})
-  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Travail en cours · '+dt
+  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Depuis la demande · '+dt
   const full=j.details.steps&&(j.details.more||j.details.steps>(j.events||[]).length)
   const details=full?'<details class="ops" data-record="'+esc(j.key)+'"><summary data-tip="Ouvrir les opérations conservées par Bridget, par pages de cinquante.">'+
     icon('ChevronRight',14)+'Détail des opérations · '+j.details.steps+'</summary><div class="activityBody"></div></details>':''
@@ -223,7 +223,7 @@ function publicActivity(j){
     (j.details.journalUnavailable?note('Le journal de cet agent n’est pas accessible. Les éléments déjà reçus sont conservés.'):'')
   const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur le poste du fil.':'Durée entre l’envoi et le dernier état observé sur le poste du fil.')+
     ' Déplier pour lire les messages d’avancement et les outils publiés pour cette demande.'
-  const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="Travail en cours · "':''
+  const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="Depuis la demande · "':''
   const summary='<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
   if(!j.ended){
     const extra=(reported?note(reported):'')+publicLines+details
@@ -316,7 +316,7 @@ function active(j){
     '<div class="line wrap jobActions">'+button('receipt',intervention?'MessageCircleQuestion':'ListChecks',intervention?'Examiner la demande':'Reçu',
       'Ouvrir les éléments vérifiés et les décisions disponibles pour ce travail.','small '+(intervention?'ask':'outlined'),j.key)+
     (canInspect?button('inspect','RefreshCw','Vérifier','Relire le reçu sans renvoyer de message.','small',j.key):'')+
-    (j.child&&!done(j)?button('guide','MessageSquareText','Intervenir','Adresser une précision à ce sous-agent uniquement.','small',j.key):'')+
+    (j.child&&!done(j)?button('guide','MessageSquareText','Préciser au sous-agent','Adresser une précision à ce sous-agent uniquement.','small',j.key):'')+
     (quota&&canCancel&&!j.details.replaced&&j.kind==='mission'?button('switchAccount','Shuffle','Changer de compte','Refaire cette demande tout de suite sur un autre compte. Le nouvel agent reçoit un résumé de la conversation. Le travail déjà écrit reste dans son dossier.','small outlined',j.key):'')+
     (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
     (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+'</div></article>'
@@ -341,13 +341,12 @@ function readerName(id){
   }
   return s.agents.find(a=>a.address?.toLowerCase()===id)?.name||'un autre agent'
 }
-// Dire ce que l'agent a gardé en mémoire, seulement quand c'est établi.
+// Une reprise de session ne garantit pas la restitution de tout le contexte.
 function wakeNote(j){
-  const note=j?.payload?.resume&&j.details.resumed===true?['Sunrise','Réveillé, avec toute sa mémoire']:
-    j?.payload?.recap==='route'?['BookOpenText','Nouvelle session avec le résumé du fil']:
-    j?.payload?.recap==='piece'?['Paperclip','Nouvelle session avec le résumé et les pièces jointes']:
-    j?.payload?.recap==='memory'?['BookOpenText','Reprise indisponible. Nouvelle session avec le résumé du fil']:
-    j?.payload?.recap==='account'?['Shuffle','Repris sur un autre compte, avec un résumé']:null
+  const note=j?.payload?.recap==='route'?['BookOpenText','Résumé du fil joint à la demande']:
+    j?.payload?.recap==='piece'?['Paperclip','Résumé et pièces joints à la demande']:
+    j?.payload?.recap==='memory'?['BookOpenText','Reprise indisponible. Résumé du fil joint à la demande']:
+    j?.payload?.recap==='account'?['Shuffle','Changement de compte demandé avec un résumé']:null
   return note?'<div class="sentState">'+icon(note[0],13)+'<span>'+note[1]+'</span></div>':''
 }
 function userTime(m){
@@ -358,8 +357,6 @@ function userTime(m){
 }
 function display(m){
   const j=job(m.job)
-  // La même demande est repartie : une seule bulle, celle qui a abouti.
-  if(m.role==='user'&&j?.details?.replaced&&done(j)&&echo.order.some(o=>o.role==='user'&&o.id>m.id&&job(o.job)?.payload?.recap))return ''
   if(echo.silent.has(m.id))return priorActivity(m,openStates)
   // La réponse synchronisée porte aussi le récit. Le reçu et l'ancre du double
   // masqué restent joignables depuis elle.
@@ -1076,7 +1073,7 @@ export function startConversation(){
       }finally{if(b)b.disabled=false}
     },
     cancelWork:key=>intervene(key,'cancel'),switchAccount:key=>intervene(key,'switch'),
-    guide:key=>formDialog('Intervenir auprès du sous-agent',area('text','Précision à transmettre','','required maxlength="8000"')+
+    guide:key=>formDialog('Préciser la consigne du sous-agent',area('text','Précision à transmettre','','required maxlength="8000"')+
       note('Seul le sous-agent de cette mission recevra le message. Votre brouillon principal reste indépendant.'),
       'Transmettre',v=>intervene(key,'guide',{text:v.text})),
     intervene:({key,operation,args})=>intervene(key,operation,args)

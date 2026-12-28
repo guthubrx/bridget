@@ -981,6 +981,9 @@ pub mod search {
         let Some(body) = sql::message_body(&tx, actor, &request.id, &request.target)? else {
             return Err(not_found());
         };
+        let delivery_status = sql::message_phase(&tx, actor, &request.id, &request.target)?
+            .as_deref()
+            .and_then(bridget_transport::protocol::LedgerDeliveryStatus::from_phase);
         drop(tx);
         let digest = sha256_hex(body.as_bytes());
         if request
@@ -1006,6 +1009,7 @@ pub mod search {
             offset.saturating_add(READ_FRAGMENT_BYTES).min(body.len()),
         );
         Ok(LedgerReadFragment {
+            delivery_status,
             id: request.id.clone(),
             target: request.target.clone(),
             sender,

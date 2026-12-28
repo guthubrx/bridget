@@ -5972,6 +5972,16 @@ fn resultats_metier_conservent_les_categories_de_refus_fermees() {
         );
         assert_eq!(result["status"], expected);
         assert_eq!(result["reason"], "motif exact");
+        if category == "routing" {
+            let hint = result["reconnection_hint"].as_str().unwrap();
+            for phrase in ["adresse Bridget", "fil du Bureau", "bridget_who", "reçu"] {
+                assert!(hint.contains(phrase), "{hint}");
+            }
+            assert_eq!(result["id"], "id-1");
+            assert_eq!(result["issued_at"], 1_700_000_000);
+        } else {
+            assert!(result.get("reconnection_hint").is_none());
+        }
     }
 }
 
@@ -6687,6 +6697,35 @@ fn la_coupure_apres_ecriture_rend_les_cles_de_rejeu_et_les_trois_invariants() {
 
     server.join().unwrap();
     std::fs::remove_file(socket).unwrap();
+}
+
+#[test]
+fn desktop362_send_receipt_guidance_keeps_the_original_key() {
+    let identity = crate::mcp_identity::ResolvedIdentity {
+        name: "test".into(),
+        instance_id: "instance".into(),
+        delegated_origin: None,
+    };
+    let args = json!({"to": "123abc"});
+    let err = execute_send(
+        &identity,
+        args.as_object().unwrap(),
+        Path::new("/inexistant/liaison"),
+    );
+    assert!(matches!(err, Err(ToolError::InvalidParams(msg)) if msg.contains("bridget_ledger")));
+    let result = send_issue_result("original", 7, IdempotencyIssue::EnvelopeMismatch);
+    assert_eq!(result["id"], "original");
+    assert_eq!(result["issued_at"], 7);
+    let list = tools();
+    let send = list.iter().find(|t| t["name"] == "bridget_send").unwrap();
+    for guidance in [
+        &result["reason"],
+        &send["inputSchema"]["properties"]["body"]["description"],
+    ] {
+        for term in ["bridget_ledger", "action=read", "target", "préfixe"] {
+            assert!(guidance.as_str().unwrap().contains(term));
+        }
+    }
 }
 
 #[test]

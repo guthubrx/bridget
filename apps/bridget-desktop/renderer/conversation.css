@@ -198,6 +198,8 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .forkMark .textlink{border:0;background:transparent;padding:0;font:inherit;color:var(--text);cursor:pointer;overflow:hidden;text-overflow:ellipsis;max-width:280px}
 .forkMark .textlink:hover{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
 .forkMark time{margin-left:0}
+.forkMark [data-act=migrationPreview]{flex:none;color:var(--accent)}
+@container(max-width:420px){.forkMark{flex-wrap:wrap;justify-content:center;white-space:normal}.forkMark::before,.forkMark::after{display:none}}
 .selectionBar{position:fixed;z-index:60;display:flex;gap:2px;padding:4px;border:1px solid var(--border-strong);border-radius:11px;background:var(--elevated,var(--surface));box-shadow:0 8px 28px rgb(0 0 0/.28)}
 .selectionBar .bt{height:30px;font-size:.78125rem}
 .heldBox{margin:0 0 6px;padding:0 4px;max-height:min(260px,32vh);overflow:auto}

@@ -211,6 +211,7 @@ const FAMILIES: &[&str] = &[
 const BOOLEANS: &[&str] = &[
     "--dormant",
     "--local-only",
+    "--if-unassigned",
     "--synchronize",
     "--all",
     "--global",

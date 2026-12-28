@@ -1074,6 +1074,7 @@ pub(super) fn on_client_hello(
                 return matches!(
                     capability,
                     ClientCapability::CommunicationProjectsV1
+                        | ClientCapability::DesktopAddressV1
                         | ClientCapability::UserInputV1
                         | ClientCapability::ThreadMembersV1
                         | ClientCapability::SpecialistsV1
@@ -1099,6 +1100,7 @@ pub(super) fn on_client_hello(
                     | ClientCapability::HumanLineageComposeV1
                     | ClientCapability::CommunicationProjectsV1
                     | ClientCapability::DesktopThreadProjectV1
+                    | ClientCapability::DesktopAddressV1
                     | ClientCapability::Lookup
                     | ClientCapability::ExecutionControlV1
                     | ClientCapability::ProjectRoundPolicyV1
@@ -2126,8 +2128,7 @@ pub(super) fn on_send(
             });
         }
     }
-    st.circuit_breaker
-        .record(&prepared.logical_sender, &bridge_msg.to);
+    prepared.source.record(&mut st, &bridge_msg.to);
     st.deduplicator
         .mark_sent(&prepared.content_key, &bridge_msg.to);
     st.envelope_guard
@@ -4058,6 +4059,7 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::ThreadNoticeCapability { .. }
                 | WrapperToDaemon::LedgerSearch { .. }
                 | WrapperToDaemon::LedgerRead { .. }
+                | WrapperToDaemon::DesktopAddress { .. }
                 | WrapperToDaemon::ObservedActivity { .. }
                 | WrapperToDaemon::ObservationCapabilities { .. }
                 | WrapperToDaemon::ObservationGap { .. }
@@ -4376,6 +4378,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::ThreadNoticeCapability { .. }
                 | WrapperToDaemon::LedgerSearch { .. }
                 | WrapperToDaemon::LedgerRead { .. }
+                | WrapperToDaemon::DesktopAddress { .. }
                 | WrapperToDaemon::ObservedActivity { .. }
                 | WrapperToDaemon::ObservationCapabilities { .. }
                 | WrapperToDaemon::ObservationGap { .. }

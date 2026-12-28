@@ -2,7 +2,7 @@
 use super::*;
 use crate::agent_profile::{
     AgentProfileStore,
-    specialists::{SpecialistPrincipal, SpecialistRecord},
+    specialists::{SpecialistPrincipal, SpecialistRecord, role_revision_matches},
 };
 use bridget_transport::poison::RecoverPoison;
 use bridget_transport::specialists::*;
@@ -10,6 +10,9 @@ use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+
+#[path = "role_distribution.rs"]
+mod distribution;
 
 pub(super) fn failure(code: &str) -> Value {
     if code == "agent_dormant" {
@@ -72,8 +75,12 @@ pub(super) fn failure(code: &str) -> Value {
         "mandate_revoked",
         "mandate_changed",
         "mandate_required",
+        "personal_address_reserved",
         "role_scope_denied",
         "role_not_found",
+        "role_ambiguous",
+        "service_unavailable",
+        "group_too_large",
         "launch_policy_required",
         "requirement_missing",
         "requirement_unverified",
@@ -197,6 +204,11 @@ pub(super) fn failure(code: &str) -> Value {
             "Consulter l'état et le mandat du spécialiste ; aucun nouveau départ autorisé.",
             "Demander au responsable s'il faut réactiver le spécialiste pour les prochaines demandes.",
         ),
+        "personal_address_reserved" => (
+            code,
+            "Choisissez un agent habilité à exercer la fonction. Cette adresse personnelle reçoit uniquement des messages.",
+            "La boîte conserve ses messages. La désignation d’un autre agent exige une décision du responsable.",
+        ),
         "mandate_required" | "launch_policy_required" => (
             code,
             "Définir le mandat et la cible de lancement dans l'administration du spécialiste.",
@@ -226,6 +238,21 @@ pub(super) fn failure(code: &str) -> Value {
             code,
             "Relire la déclaration et la désignation actuelles du rôle ; garder la demande et ses références.",
             "L'utilisateur peut confirmer le responsable attendu. Aucun remplacement silencieux de la mission réservée.",
+        ),
+        "role_ambiguous" => (
+            code,
+            "Plusieurs titulaires sont désignés dans ce projet. Aucun envoi effectué.",
+            "Vérifiez la liste et choisissez une personne ou faites préciser la fonction. Un groupe doit être demandé explicitement.",
+        ),
+        "service_unavailable" => (
+            code,
+            "Aucun membre désigné de ce service ne peut démarrer dans ce projet.",
+            "Relisez les disponibilités et les mandats avant de reprendre cette demande.",
+        ),
+        "group_too_large" => (
+            code,
+            "Plus de 32 personnes sont désignées. Aucun envoi effectué.",
+            "Vérifiez le périmètre du groupe avant toute demande.",
         ),
         "role_not_found" => (
             code,
@@ -525,6 +552,10 @@ fn apply(
     controls: &mut Vec<DeferredControl>,
 ) -> Result<Value, String> {
     request.validate().map_err(str::to_owned)?;
+    // Un groupe peut limiter les pouvoirs de ses enfants, jamais inventer un auteur.
+    if p.agent_id.is_none() && p.human_approval_ref.is_none() {
+        return Err("human_principal_required".into());
+    }
     if request.requires_human() && p.human_approval_ref.is_none() {
         return Err("human_principal_required".into());
     }
@@ -547,6 +578,10 @@ fn apply(
             }
             result => result,
         },
+        SpecialistRequest::RequestRole {
+            distribution: Some(RoleDistribution::Group),
+            ..
+        } => distribution::group(st, conn, p, request, controls),
         SpecialistRequest::RequestRole {
             request_id,
             role_id,
@@ -660,9 +695,27 @@ fn apply(
         }
         _ => {
             let mut view = profiles(st)?
-                .specialist_apply(request, p, unix_timestamp())
+                .specialist_apply_checked(
+                    request,
+                    p,
+                    unix_timestamp(),
+                    |target, project, profile| verify_desktop_role(st, target, project, profile),
+                )
                 .map_err(|e| e.0.to_owned())?;
             add_presence(st, &mut view);
+            // Observation courante, distincte du reçu immuable de désignation.
+            // La disponibilité ne vaut jamais permission de démarrer un agent.
+            if let SpecialistRequest::SetRoleSubstitute {
+                specialist_agent_id,
+                substitute_agent_id,
+                ..
+            } = request
+            {
+                view["availability"] = json!({
+                    "holder": role_presence(st,specialist_agent_id),
+                    "deputy": role_presence(st,substitute_agent_id),
+                });
+            }
             if let SpecialistRequest::Get {
                 specialist_agent_id,
                 ..
@@ -737,6 +790,82 @@ fn apply(
         }
     }
 }
+// Le nom d’un projet ne prouve pas sa racine. Le rôle utilise le projet
+// déclaré et la boîte le couple poste/dossier issu de la même connexion.
+fn verify_desktop_role(
+    st: &DaemonState,
+    target: &str,
+    project: &str,
+    profile: &str,
+) -> Result<(), crate::agent_profile::specialists::SpecialistError> {
+    use crate::agent_profile::specialists::SpecialistError;
+    let denied = SpecialistError("role_scope_denied");
+    let conn = &st
+        .router
+        .get_agent(target)
+        .ok_or(SpecialistError("role_changed"))?
+        .connection_id;
+    let Some((Some(place), Some(known), false)) = st.communication_projects.get(conn) else {
+        return Err(denied);
+    };
+    let Some((id, instance)) = live_connection_identity(st, conn) else {
+        return Err(SpecialistError("role_changed"));
+    };
+    if id != target
+        || place != known
+        || !Path::new(&place.root).is_absolute()
+        || st.native_project_retries.contains_key(conn)
+        || !st.connections.contains_key(conn)
+        || st
+            .presences
+            .get(&instance)
+            .is_none_or(|p| p.host != place.host)
+        || project_identity(st, place) != project
+    {
+        return Err(denied);
+    }
+    let scope = crate::agent_profile::personal::project_scope(place)
+        .ok_or(SpecialistError("role_scope_denied"))?;
+    let db = st.store.connection();
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM desktop_profile_addresses
+        WHERE profile_id=?1 AND project_id=?2 AND archived=0)",
+        rusqlite::params![profile, scope],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(denied);
+    }
+    if crate::agent_tracking::dormant(db, target)
+        .map_err(|_| SpecialistError("storage_unavailable"))?
+    {
+        return Err(SpecialistError("role_dormant"));
+    }
+    Ok(())
+}
+
+fn role_presence(st: &DaemonState, agent: &str) -> Value {
+    match crate::agent_tracking::dormant(st.store.connection(), agent) {
+        Ok(true) => {
+            json!({"state":"dormant","message":"Cet agent est en sommeil. Vérifiez sa disponibilité avant de lui adresser une demande de fonction."})
+        }
+        Err(_) => {
+            json!({"state":"unknown","message":"Impossible de vérifier le suivi de cet agent. Consultez sa fiche avant de compter sur lui."})
+        }
+        Ok(false) => {
+            if st
+                .router
+                .get_agent(agent)
+                .and_then(|route| live_connection_identity(st, &route.connection_id))
+                .is_some_and(|(owner, _)| owner == agent)
+            {
+                json!({"state":"connected"})
+            } else {
+                json!({"state":"offline","message":"Cet agent est hors ligne. La désignation ne l’autorise pas à démarrer. Vérifiez sa connexion et son mandat avant de compter sur lui."})
+            }
+        }
+    }
+}
+
 fn add_presence(st: &DaemonState, view: &mut Value) {
     fn stamp(st: &DaemonState, item: &mut Value) {
         if let Some(agent) = item["specialist"]["agent_id"].as_str() {
@@ -1029,9 +1158,46 @@ fn composition_view(
             .transpose()
             .map_err(|_| "storage_unavailable")?
             .flatten();
+        if plan["distribution"] == "group" {
+            if let Some(record) = &native {
+                assert_project_allowed(p, &record.message)?;
+                if Some(record.selected_agent_id.as_str()) != member["key"].as_str()
+                    || record.profile_snapshot["role_project"].as_str() != Some(project)
+                    || record.profile_snapshot["role_revision"] != member["role_revision"]
+                    || record.profile_snapshot["recipient_revision"] != member["recipient_revision"]
+                {
+                    return Err("envelope_mismatch".into());
+                }
+            }
+            let receipt = native
+                .as_ref()
+                .map(|record| native_receipt_view(st, record))
+                .transpose()?;
+            let reply = tracked
+                .as_ref()
+                .and_then(|v| v.2.as_deref())
+                .map(serde_json::from_str::<Value>)
+                .transpose()
+                .map_err(|_| "storage_unavailable")?;
+            if reply.as_ref().is_some_and(|v| v["from"] != member["key"]) {
+                return Err("envelope_mismatch".into());
+            }
+            members.push(
+                json!({"key":member["key"],"role_id":member["request"]["role_id"],
+                "request_id":key,"native":native,"receipt":receipt,"reply":reply,
+                "response_state":tracked.as_ref().map(|v|v.0.as_str()).unwrap_or("not_observed")}),
+            );
+            continue;
+        }
         members.push(json!({"key":member["key"],"role_id":member["request"]["role_id"],"deliverable":member["deliverable"],
             "depends_on":member["depends_on"],"request_id":key,"native":native,
             "response_state":tracked.as_ref().map(|v|v.0.as_str()).unwrap_or("not_observed")}));
+    }
+    if plan["distribution"] == "group" {
+        return Ok(
+            json!({"version":1,"status":"ok","request_id":key,"data":{"distribution":"group","project_id":project,"members":members},
+            "state_source":"native_stores","next_action":"Consultez les reçus de chaque destinataire. Une réponse reste individuelle. Aucun transfert aux nouveaux membres."}),
+        );
     }
     Ok(
         json!({"version":1,"status":"ok","request_id":key,"data":{"profile_id":plan["profile_id"],
@@ -1060,6 +1226,14 @@ fn request_team(
     }
     let owner = p.agent_id.as_deref().unwrap_or("human");
     let canonical = serde_json::to_vec(request).map_err(|_| "invalid_request")?;
+    if st
+        .execution_store
+        .specialist_request(owner, key, None)
+        .map_err(|_| "storage_unavailable")?
+        .is_some()
+    {
+        return Err("envelope_mismatch".into());
+    }
     let plan = if let Some(plan) = st
         .execution_store
         .specialist_composition(owner, key, Some(&canonical))
@@ -1102,6 +1276,19 @@ fn request_team(
             )
             .map_err(|_| "storage_unavailable")?
     };
+    run_composition(st, conn, p, key, project, &plan, controls)
+}
+
+fn run_composition(
+    st: &mut DaemonState,
+    conn: &str,
+    p: &SpecialistPrincipal,
+    key: &str,
+    project: &str,
+    plan: &Value,
+    controls: &mut Vec<DeferredControl>,
+) -> Result<Value, String> {
+    let owner = p.agent_id.as_deref().unwrap_or("human");
     let mut attempts = Vec::new();
     for member in plan["members"].as_array().ok_or("storage_unavailable")? {
         let mut waiting = Vec::new();
@@ -1156,22 +1343,46 @@ fn request_team(
         let child_key = if let SpecialistRequest::RequestRole { request_id, .. } = &child {
             request_id.clone()
         } else {
-            unreachable!()
+            return Err("storage_unavailable".into());
         };
-        let approval = p.human_approval_ref.as_ref().and_then(|v| {
-            v.rsplit_once(':').map(|(actor, _)| {
-                format!(
-                    "{actor}:{:x}",
-                    Sha256::digest(serde_json::to_vec(&child).expect("child canonical"))
-                )
-            })
-        });
+        let approval = p
+            .human_approval_ref
+            .as_ref()
+            .filter(|_| plan["distribution"] != "group")
+            .and_then(|v| {
+                v.rsplit_once(':').map(|(actor, _)| {
+                    format!(
+                        "{actor}:{:x}",
+                        Sha256::digest(serde_json::to_vec(&child).expect("child canonical"))
+                    )
+                })
+            });
         let principal = SpecialistPrincipal {
             agent_id: p.agent_id.clone(),
             human_approval_ref: approval,
             allowed_projects: p.allowed_projects.clone(),
         };
         if let SpecialistRequest::RequestRole { role_id, task, .. } = &child {
+            if plan["distribution"] == "group" {
+                let target = member["key"].as_str().ok_or("storage_unavailable")?;
+                let known = st
+                    .execution_store
+                    .specialist_request(owner, &child_key, None)
+                    .map_err(|_| "storage_unavailable")?;
+                if known.is_none_or(|r| r.submission_state != "accepted")
+                    && (!role_revision_matches(st.store.connection(), target, role_id, member)
+                        .map_err(|_| "storage_unavailable")?
+                        || !profiles(st)?
+                            .get_specialist(target)
+                            .map_err(|e| e.0)?
+                            .is_some_and(|s| {
+                                Some(s.revision) == member["recipient_revision"].as_u64()
+                            }))
+                {
+                    attempts.push(json!({"key":target,"result":failure("role_changed")}));
+                    continue;
+                }
+            }
             let result = request_role(
                 st, conn, &principal, &child, &child_key, role_id, project, task, controls,
             )
@@ -1179,7 +1390,7 @@ fn request_team(
             attempts.push(json!({"key":member["key"],"result":result}));
         }
     }
-    let mut view = composition_view(st, p, key, &plan)?;
+    let mut view = composition_view(st, p, key, plan)?;
     view["attempts"] = json!(attempts);
     Ok(view)
 }
@@ -1202,6 +1413,17 @@ fn request_role(
     }
     let owner = p.agent_id.as_deref().unwrap_or("human");
     let canonical = serde_json::to_vec(request).map_err(|_| "invalid_request")?;
+    if st
+        .execution_store
+        .specialist_composition(owner, key, None)
+        .map_err(|_| "storage_unavailable")?
+        .is_some()
+    {
+        return Err("envelope_mismatch".into());
+    }
+    let SpecialistRequest::RequestRole { distribution, .. } = request else {
+        return Err("invalid_request".into());
+    };
     let now = unix_timestamp();
     let existing = st
         .execution_store
@@ -1244,56 +1466,75 @@ fn request_role(
         return Err("agent_dormant".into());
     }
     // O(n) pour la sélection après le JOIN du domaine ; aucune requête par candidat.
-    let (selected, selected_official) = if let Some(r) = &existing {
+    let mut assignment = Value::Null;
+    let (selected, selected_official, role_revision) = if let Some(r) = &existing {
+        assignment = r.profile_snapshot["function_assignment"].clone();
         let selected = store
             .get_specialist(&r.selected_agent_id)
             .map_err(|e| e.0)?
             .ok_or("specialist_not_found")?;
+        if !crate::agent_profile::specialists::matches_assignment_scope(
+            &serde_json::to_value(request).map_err(|_| "invalid_request")?,
+            &r.profile_snapshot,
+            project,
+            &selected,
+        ) {
+            return Err("role_changed".into());
+        }
         let official = store
             .roles_for(&selected.agent_id)
             .map_err(|e| e.0)?
             .iter()
             .any(|v| v["role_id"] == role && v["official"] == true);
-        (selected, official)
+        if !role_revision_matches(
+            st.store.connection(),
+            &selected.agent_id,
+            role,
+            &r.profile_snapshot,
+        )
+        .map_err(|_| "storage_unavailable")?
+        {
+            return Err("role_changed".into());
+        }
+        (
+            selected,
+            official,
+            r.profile_snapshot["role_revision"].as_u64().unwrap_or(0),
+        )
+    } else if *distribution == Some(RoleDistribution::Function) {
+        let (candidate, proof) = crate::agent_profile::specialists::substitution::resolve(
+            st.store.connection(),
+            role,
+            project,
+            now,
+        )
+        .map_err(|e| e.0)?;
+        if dormant.contains(&candidate.0.agent_id) {
+            return Err("role_dormant".into());
+        }
+        assignment = proof;
+        candidate
     } else {
-        let candidates: Vec<_> = store
-            .specialist_candidates(role, project)
-            .map_err(|e| e.0)?
-            .into_iter()
-            .filter(|(candidate, _)| match request {
-                SpecialistRequest::RequestRole {
-                    specialist_agent_id: Some(id),
-                    ..
-                } => &candidate.agent_id == id,
-                _ => true,
-            })
-            .collect();
-        let all_dormant = !candidates.is_empty()
-            && candidates
-                .iter()
-                .all(|(c, _)| dormant.contains(&c.agent_id));
-        candidates
-            .into_iter()
-            .filter(|(c, _)| !dormant.contains(&c.agent_id))
-            .min_by_key(|(c, official)| {
-                (
-                    !*official,
-                    !c.enabled,
-                    !c.scope.projects.iter().any(|v| v == project),
-                    st.router
-                        .get_agent(&c.agent_id)
-                        .and_then(|r| live_connection_identity(st, &r.connection_id))
-                        .is_none(),
-                    !c.durable,
-                    c.agent_id.clone(),
-                )
-            })
-            .ok_or(if all_dormant {
-                "role_dormant"
-            } else {
-                "role_not_found"
-            })?
+        let candidates = store
+            .versioned_candidates(role, Some(project))
+            .map_err(|e| e.0)?;
+        distribution::pick(st, request, role, project, candidates, &dormant)?
     };
+    if assignment["desktop_profile_bound"] == true {
+        verify_desktop_role(
+            st,
+            &selected.agent_id,
+            project,
+            selected.profile_id.as_deref().ok_or("role_changed")?,
+        )
+        .map_err(|e| e.0)?;
+    }
+    // La décision de confier une fonction à quelqu’un n’autorise pas
+    // le redémarrage d’une session temporaire de son suppléant.
+    let launch_approval = p
+        .human_approval_ref
+        .as_ref()
+        .filter(|_| assignment.get("deputy").is_none());
     let selected_context = selected.clone();
     let outcome = (|| -> Result<Value, String> {
         if !selected.enabled {
@@ -1308,7 +1549,7 @@ fn request_role(
             .and_then(|r| live_connection_identity(st, &r.connection_id))
             .is_some();
         if !live {
-            validate_authority(&selected, project, p.human_approval_ref.is_some())?;
+            validate_authority(&selected, project, launch_approval.is_some())?;
         }
         let definition = selected
             .profile_id
@@ -1413,7 +1654,7 @@ fn request_role(
             message.id = crate::execution_store::specialists::specialist_submission_id(
                 owner, key, &canonical,
             );
-            message.origin = Some(if p.human_approval_ref.is_some() {
+            message.origin = Some(if p.agent_id.is_none() || p.human_approval_ref.is_some() {
                 bridget_core::MessageOrigin::Human
             } else {
                 bridget_core::MessageOrigin::Agent
@@ -1425,7 +1666,7 @@ fn request_role(
                 "Contact du rôle {role} dans son périmètre déclaré ; projet de la demande : {project}"
             ));
             message.references = references;
-            st.execution_store.reserve_specialist_request(owner,key,&canonical,&selected.agent_id,profile_revision,grant.map(|g|g.grant_id.as_str()),grant_revision,&message,&json!({"budget":selected.budget,"role_official":selected_official,"profile_id":definition.as_ref().map(|d|&d.definition.profile_id),"profile_digest":definition.as_ref().map(|d|&d.digest),"human_approval_ref":p.human_approval_ref,"inherited_budget_executions":if p.agent_id.is_some(){budget_roots_for_owner(st,owner)?.into_iter().map(|v|v.0).collect::<Vec<_>>()}else{Vec::<String>::new()}}),now).map_err(|_|"storage_unavailable")?
+            st.execution_store.reserve_specialist_request(owner,key,&canonical,&selected.agent_id,profile_revision,grant.map(|g|g.grant_id.as_str()),grant_revision,&message,&json!({"budget":selected.budget,"role_official":selected_official,"role_revision":role_revision,"distribution":distribution,"role_project":project,"recipient_revision":selected.revision,"function_assignment":assignment,"profile_id":definition.as_ref().map(|d|&d.definition.profile_id),"profile_digest":definition.as_ref().map(|d|&d.digest),"human_approval_ref":launch_approval,"inherited_budget_executions":if p.agent_id.is_some(){budget_roots_for_owner(st,owner)?.into_iter().map(|v|v.0).collect::<Vec<_>>()}else{Vec::<String>::new()}}),now).map_err(|_|"storage_unavailable")?
         };
         if submission.submission_state == "accepted" {
             let receipt = native_receipt_view(st, &submission)?;
@@ -1485,7 +1726,7 @@ fn request_role(
         let receipt = serde_json::to_value(response).map_err(|_| "native_submission_unknown")?;
         Ok(
             json!({"version":1,"status":status,"outcome_final":outcome_final,"request_id":key,"specialist_agent_id":selected.agent_id,"native_submission_id":submission.native_submission_id,
-        "profile_revision":profile_revision,"role_designation":if selected_official{"official"}else{"declared"},"selection":"official_then_project_then_observed_presence_then_stable_identity","receipt":receipt}),
+        "profile_revision":profile_revision,"role_designation":if selected_official{"official"}else{"declared"},"selection":match distribution {Some(RoleDistribution::Function)=>"function",Some(RoleDistribution::Person)=>"person",Some(RoleDistribution::Service)=>"service",_=>"official_then_project_then_observed_presence_then_stable_identity"},"role_revision":role_revision,"function_assignment":assignment,"receipt":receipt}),
         )
     })();
     Ok(match outcome {
@@ -1935,6 +2176,23 @@ pub(super) fn authorize_prepared_send(
             .map_err(|_| "storage_unavailable")?,
     )
     .map_err(|_| "storage_unavailable")?;
+    if !crate::agent_profile::specialists::matches_assignment_scope(
+        &request,
+        &record.profile_snapshot,
+        &a.project_id,
+        &specialist,
+    ) {
+        return Err("role_changed".into());
+    }
+    if record.profile_snapshot["function_assignment"]["desktop_profile_bound"] == true {
+        verify_desktop_role(
+            st,
+            &specialist.agent_id,
+            &a.project_id,
+            specialist.profile_id.as_deref().ok_or("role_changed")?,
+        )
+        .map_err(|e| e.0)?;
+    }
     let role = request["role_id"].as_str().ok_or("role_changed")?;
     let roles = profiles(st)?
         .roles_for(&specialist.agent_id)
@@ -1945,7 +2203,14 @@ pub(super) fn authorize_prepared_send(
         .ok_or("role_changed")?;
     let scope: SpecialistScope =
         serde_json::from_value(claim["scope"].clone()).map_err(|_| "role_changed")?;
-    if !scope.permits(&a.project_id)
+    if !role_revision_matches(
+        st.store.connection(),
+        &specialist.agent_id,
+        role,
+        &record.profile_snapshot,
+    )
+    .map_err(|_| "storage_unavailable")?
+        || !scope.permits(&a.project_id)
         || (record.profile_snapshot["role_official"] == true && claim["official"] != true)
     {
         return Err("role_changed".into());

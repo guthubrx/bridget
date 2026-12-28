@@ -879,6 +879,18 @@ impl ProviderLimits {
         self.rejected_models.insert(key, now.saturating_add(ttl));
     }
 
+    pub(crate) fn active_model_refusals(
+        &self,
+        now: i64,
+    ) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.rejected_models
+            .iter()
+            .filter(move |(_, expires)| **expires > now)
+            .map(|((machine, profile, model), _)| {
+                (machine.as_str(), profile.as_str(), model.as_str())
+            })
+    }
+
     pub(crate) fn is_model_rejected(
         &self,
         machine_id: &str,

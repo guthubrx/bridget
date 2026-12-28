@@ -1,5 +1,6 @@
 //! Profils d'agents partagés par le relais, séparés du routage technique.
 
+pub mod personal;
 pub mod specialists;
 
 use crate::store::fold_for_search;
@@ -241,6 +242,7 @@ impl AgentProfileStore {
         )
         .map_err(AgentProfileError::Sqlite)?;
         let store = Self { conn };
+        personal::ensure_schema(&store.conn).map_err(AgentProfileError::Sqlite)?;
         store.init_specialists()?;
         Ok(store)
     }

@@ -3726,6 +3726,96 @@ fn spec168_modele_unique_et_deux_niveaux_off_ne_consultent_pas_et_rejouent_avant
 }
 
 #[test]
+fn inc8a35cf8f_refus_sur_un_autre_poste_prefere_un_modele_equivalent() {
+    let (state, config, _rx, _reader, mut request, _root) = routing168_fixture(2);
+    request.engine = Some("codex".into());
+    let mut plan = routing168_plan(&state, &request);
+    let mut remote = plan.policy.connections[0].clone();
+    remote.machine_id = "ailleurs".into();
+    remote.agent_type = "autre-profil".into();
+    remote.connection_id = "distant".into();
+    plan.policy.connections.push(remote);
+    let rank = |request: &AutoDelegateV2, at, single: bool| {
+        let mut p = routing168_plan(&state, request);
+        p.policy.connections = plan.policy.connections.clone();
+        if single {
+            p.candidates.truncate(1);
+        }
+        let count = p.candidates.len();
+        p.observations = vec![routing168_observation(); count];
+        for (c, o) in p.candidates.iter().zip(&mut p.observations) {
+            o.connection_epoch = c.model.clone();
+        }
+        let ctx = build_routing_yield_context(&state, request, &p, at);
+        score_routing_candidates_with_yield(request, &mut p, "host", at, ctx.as_ref()).unwrap();
+        assert_eq!(p.candidates.len(), count);
+        assert_eq!(p.observations[0].connection_epoch, p.candidates[0].model);
+        assert_eq!(p.scores.len(), count);
+        assert_eq!(p.fallback_id, routing_candidate_id(0));
+        assert_eq!(
+            p.decision_notes
+                .iter()
+                .any(|note| note == "recent_model_refusal_alternative"),
+            p.candidates[0].model == "m001"
+        );
+        p.candidates[0].model.clone()
+    };
+    assert_eq!(rank(&request, 100, false), "m000");
+    state
+        .lock()
+        .unwrap()
+        .provider_limits
+        .record_model_not_accepted("ailleurs", "autre-profil", "m000", 100);
+    assert_eq!(rank(&request, 101, false), "m001");
+    assert_eq!(rank(&request, 101, true), "m000");
+    // Une alternative déclassée, inconnue ou elle-même refusée ne doit
+    // pas supplanter une connexion qui accepte encore le modèle initial.
+    for cause in ["classe", "inconnue", "palier", "refus"] {
+        let mut p = routing168_plan(&state, &request);
+        p.policy.connections = plan.policy.connections.clone();
+        p.observations = vec![routing168_observation(); 2];
+        let mut ctx = build_routing_yield_context(&state, &request, &p, 101).unwrap();
+        let key = ("codex".to_owned(), "m001".to_owned());
+        match cause {
+            "classe" => {
+                use bridget_transport::protocol::CapabilityClass;
+                ctx.model_classes.insert("m000".into(), CapabilityClass::A);
+                ctx.model_classes.insert("m001".into(), CapabilityClass::B);
+            }
+            "inconnue" => {
+                ctx.model_classes.remove("m001");
+            }
+            "palier" => {
+                ctx.tier_ranks.insert(key, 2);
+            }
+            _ => {
+                ctx.refused_models.insert(key);
+            }
+        }
+        score_routing_candidates_with_yield(&request, &mut p, "host", 101, Some(&ctx)).unwrap();
+        assert_eq!(p.candidates[0].model, "m000", "{cause}");
+        assert_eq!(p.candidates.len(), 2);
+    }
+    assert_eq!(rank(&request, 1000, false), "m000");
+    request.resume_task_id = Some(uuid::Uuid::new_v4().to_string());
+    assert_eq!(rank(&request, 101, false), "m000");
+    request.resume_task_id = None;
+    request.pin = Some(bridget_transport::protocol::DelegationPin {
+        model: Some("m000".into()),
+        engine: None,
+        machine_id: None,
+        reason: "modèle explicitement demandé".into(),
+        strict: true,
+    });
+    assert_eq!(rank(&request, 101, false), "m000");
+    request.pin = None;
+    request.model = Some("m000".into());
+    assert_eq!(rank(&request, 101, false), "m000");
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
 fn spec338_score_tiebreak_follows_declared_catalog_order_for_fallback() {
     let (state, config, _rx, _reader, request, _root) = routing168_fixture(1);
     let mut plan = routing168_plan(&state, &request);
@@ -16066,6 +16156,79 @@ fn spec172_continuation_provider_session_renewal_keeps_the_same_policy() {
         !continuation_parent_matches(Some(&native), Some(&renewed_native)),
         "aucun assouplissement pour une identité wrapper native"
     );
+}
+
+#[test]
+fn desktop362_idle_release_is_bound_to_the_exact_finished_round() {
+    let (mut st, config, mut task, _) = remote162_capture_fixture_guarded(true);
+    let deadline = unix_timestamp() + 120;
+    task.idle_deadline_at = Some(deadline);
+    task.state = "result_available".into();
+    task.result_sent = true;
+    task.guard_released = false;
+    task.round = crate::delegation::MAX_TASK_ROUNDS;
+    let release = NativeDelegationRequest::ReleaseIdle {
+        task_id: task.task_id.clone(),
+        round: task.round_no(),
+        idle_deadline_at: deadline,
+    };
+    for changed in [
+        "working",
+        "round",
+        "deadline",
+        "owner",
+        "unsent",
+        "unconfirmed",
+    ] {
+        let mut other = task.clone();
+        match changed {
+            "working" => other.state = "working".into(),
+            "round" => other.round -= 1,
+            "deadline" => other.idle_deadline_at = Some(deadline + 1),
+            "owner" => other.owner = "other".into(),
+            "unsent" => other.result_sent = false,
+            "unconfirmed" => other.round = 1,
+            _ => unreachable!(),
+        }
+        st.delegation_store.save(&other).unwrap();
+        let before =
+            serde_json::to_value(st.delegation_store.get(&task.task_id).unwrap().unwrap()).unwrap();
+        let attempt = if changed == "unconfirmed" {
+            NativeDelegationRequest::ReleaseIdle {
+                task_id: other.task_id.clone(),
+                round: other.round_no(),
+                idle_deadline_at: deadline,
+            }
+        } else {
+            release.clone()
+        };
+        assert!(
+            handle_locked("conn-1", attempt, &mut st).is_err(),
+            "{changed}"
+        );
+        let after = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(after).unwrap(), before, "{changed}");
+    }
+    st.delegation_store.save(&task).unwrap();
+    let receipt = handle_locked("conn-1", release.clone(), &mut st).unwrap();
+    assert_eq!(receipt["released"], true);
+    assert_eq!(receipt["round"], task.round_no());
+    let saved = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert!(saved.guard_released && saved.idle_deadline_at.is_none());
+    assert_eq!(saved.state, "result_available");
+    assert_eq!(saved.result, task.result);
+    // Une garde libérée est irréversible, même si une ancienne copie arrive.
+    st.delegation_store.save(&task).unwrap();
+    let closed = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert!(closed.guard_released && closed.idle_deadline_at.is_none());
+    assert!(handle_locked("conn-1", release, &mut st).is_err());
+    let after = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(after).unwrap(),
+        serde_json::to_value(closed).unwrap()
+    );
+    drop(st);
+    cleanup(&config);
 }
 
 #[test]
@@ -28488,6 +28651,234 @@ fn diagnostics190_fixture() -> (DaemonState, DaemonConfig, Task) {
     st.delegation_store.save(&task).unwrap();
     (st, config, task)
 }
+#[test]
+fn inc080d1d67_parent_turn_is_a_distinct_refusal_without_reauthorizing() {
+    let (mut st, config, mut task) = diagnostics190_fixture();
+    let mut parent = continuation172_parent();
+    parent.source = "native_wrapper".into();
+    parent.provider_instance_id.clone_from(&task.owner_instance);
+    parent.cwd.clone_from(&task.cwd);
+    task.permission_snapshot = Some(crate::native_permissions::snapshot(
+        &task.owner,
+        &task.owner_instance,
+        parent.clone(),
+        json!({"kind":"codex"}),
+        Path::new(&task.cwd),
+    ));
+    st.delegation_store.save(&task).unwrap();
+    let before = serde_json::to_value(&task).unwrap();
+    let mut current = parent.clone();
+    current.run_id = "next-turn".into();
+    st.native_permission_facts
+        .insert("conn-1".into(), (current.clone(), None));
+    assert_eq!(
+        parent_fact(&st, &task.owner, &task.owner_instance, None, None).unwrap(),
+        Some(current.clone())
+    );
+    let reason = recheck_remote_dispatch(&st, &task, &task).unwrap_err();
+    assert_eq!(reason, "permission_not_inherited");
+    let reason = remote_dispatch_decision(&st, &task, &task).unwrap_err();
+    use super::super::dispatch_diagnostics::{Stage, record_locked};
+    record_locked(&mut st, &task, Stage::FinalPermissions, &reason, None).unwrap();
+    let view = current_task_view(&st, &task, true).unwrap();
+    let refusal = &view["detail"]["dispatch_refusal"];
+    assert_eq!(refusal["code"], "permission_not_inherited");
+    assert_eq!(refusal["reason"], "parent_turn_changed");
+    assert_eq!(refusal["authorizes_dispatch"], false);
+    assert!(!refusal.to_string().contains("next-turn"));
+    current.revision += 1;
+    st.native_permission_facts
+        .insert("conn-1".into(), (current, None));
+    let reason = recheck_remote_dispatch(&st, &task, &task).unwrap_err();
+    assert_eq!(reason, "permission_not_inherited");
+    let reason = remote_dispatch_decision(&st, &task, &task).unwrap_err();
+    record_locked(&mut st, &task, Stage::FinalPermissions, &reason, None).unwrap();
+    let view = current_task_view(&st, &task, true).unwrap();
+    assert_ne!(
+        view["detail"]["dispatch_refusal"]["reason"],
+        "parent_turn_changed"
+    );
+    assert_eq!(
+        serde_json::to_value(st.delegation_store.get(&task.task_id).unwrap().unwrap()).unwrap(),
+        before
+    );
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
+fn inc080d1d67_graph_exposes_pending_handoff_only_for_exact_item_and_round() {
+    use super::super::{
+        dispatch_diagnostics::{Stage, record_locked},
+        native_graphs::{handle_status, init_map_state},
+    };
+    let (mut st, config, task) = diagnostics190_fixture();
+    let mut graph:crate::delegation::NativeGraphRecord=serde_json::from_value(json!({
+        "graph_id":"graph-lyon","owner":task.owner,"owner_instance":task.owner_instance,"request_id":"r",
+        "on_failure":"stop_dependents","notify_policy":"on_graph_done_or_failure",
+        "state":"running","topological_order":["dessin"],"created_at":1,"updated_at":1,
+        "steps":[{"step_id":"dessin","depends_on":[],"when":"all_succeeded","pass_dependency_results":true,
+        "git_join_only":false,"blackboard_reads_injected":0,"blackboard_writes_applied":0,"metrics_recorded":false,
+        "delegation":{"request_id":"r:dessin","task":"Dessin fictif","cwd":"/tmp"},"state":"running"}]
+    })).unwrap();
+    let mut map = init_map_state(&bridget_transport::protocol::GraphMapSpec {
+        items: vec!["lot A".into(), "lot B".into()],
+        max_concurrency: 2,
+        reuse_workers: false,
+        fail_fast: false,
+    });
+    let item = &mut map.items[0];
+    item.state = "running".into();
+    item.task_id = Some(task.task_id.clone());
+    item.expected_round = task.round_no();
+    graph.steps[0].map_state = Some(map);
+    st.delegation_store.save_graph(&graph).unwrap();
+    record_locked(
+        &mut st,
+        &task,
+        Stage::FinalPermissions,
+        "permission_not_inherited",
+        None,
+    )
+    .unwrap();
+    st.connection_roles
+        .insert("human-cli".into(), ConnectionRole::Client);
+    st.client_negotiations.insert(
+        "human-cli".into(),
+        NegotiatedClient {
+            version: CLIENT_CONTRACT_VERSION,
+            issuer_scope: crate::communication::issuer_scope("bridget-control-cli"),
+            capabilities: vec![ClientCapability::ControlStateV1],
+        },
+    );
+    let state = Arc::new(Mutex::new(st));
+    let read = || handle_status("conn-1", "graph-lyon", None, &state);
+    let view = read();
+    assert_eq!(view["graph_id"], "graph-lyon");
+    let read_task = || {
+        super::super::native_graphs::handle_activity_detail(
+            "human-cli",
+            "task",
+            &task.task_id,
+            &state,
+        )
+    };
+    let held = read_task();
+    assert_eq!(held["task"]["phase_label"], "Remise en attente");
+    assert_eq!(held["task"]["phases"][1]["status"], "pending");
+    assert!(held["task"]["phases"][1]["ts"].is_null());
+    let items = &view["steps"][0]["map"]["items"];
+    assert_eq!(items[0]["state"], "running");
+    assert_eq!(items[0]["delivery"]["state"], "mission_pending");
+    assert_eq!(
+        items[0]["delivery"]["dispatch_refusal"]["code"],
+        "permission_not_inherited"
+    );
+    assert_eq!(
+        items[0]["delivery"]["dispatch_refusal"]["authorizes_dispatch"],
+        false
+    );
+    assert!(items[1].get("delivery").is_none());
+    assert_eq!(view["pending_deliveries"], 1);
+    let detail = super::super::native_graphs::handle_activity_detail(
+        "human-cli",
+        "graph",
+        "graph-lyon",
+        &state,
+    );
+    assert_eq!(
+        detail["graph"]["steps"][0]["map"]["items"][0]["delivery"],
+        items[0]["delivery"]
+    );
+    assert!(
+        handle_status("foreign", "graph-lyon", None, &state)
+            .get("steps")
+            .is_none()
+    );
+    graph.owner_instance = "different-instance".into();
+    state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .save_graph(&graph)
+        .unwrap();
+    assert!(read().get("pending_deliveries").is_none());
+    graph.owner_instance.clone_from(&task.owner_instance);
+    state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .save_graph(&graph)
+        .unwrap();
+    let saved = state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .get_graph("graph-lyon")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(saved).unwrap(),
+        serde_json::to_value(&graph).unwrap()
+    );
+    graph.steps[0].map_state.as_mut().unwrap().items[0].expected_round += 1;
+    state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .save_graph(&graph)
+        .unwrap();
+    assert!(
+        read()["steps"][0]["map"]["items"][0]
+            .get("delivery")
+            .is_none()
+    );
+    graph.steps[0].map_state = None;
+    graph.steps[0].task_id = Some(task.task_id.clone());
+    state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .save_graph(&graph)
+        .unwrap();
+    assert_eq!(read()["steps"][0]["delivery"]["state"], "mission_pending");
+    let mut issued = task.clone();
+    issued.mission_issued_at = Some(unix_timestamp());
+    state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .save(&issued)
+        .unwrap();
+    let after_write = read();
+    assert_eq!(after_write["pending_confirmations"], 1);
+    assert_eq!(
+        after_write["steps"][0]["delivery"]["awaiting_confirmation"],
+        true
+    );
+    assert!(
+        after_write["steps"][0]["delivery"]
+            .get("dispatch_refusal")
+            .is_none()
+    );
+    assert_eq!(
+        read_task()["task"]["phase_label"],
+        "Confirmation en attente"
+    );
+    assert_eq!(read_task()["task"]["awaiting_confirmation"], true);
+    issued.state = "working".into();
+    state
+        .lock()
+        .unwrap()
+        .delegation_store
+        .save(&issued)
+        .unwrap();
+    assert!(read()["steps"][0].get("delivery").is_none());
+    assert_eq!(read_task()["task"]["phase_label"], "En cours");
+    drop(state);
+    cleanup(&config);
+}
+
 #[test]
 fn spec190_real_guard_refusal_is_owned_readable_and_never_mutates_task() {
     use super::super::dispatch_diagnostics::Stage;

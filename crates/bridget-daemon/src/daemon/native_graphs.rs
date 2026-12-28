@@ -7,6 +7,7 @@
 //! `on_failure`, et réveille le parent une seule fois avec le bilan consolidé.
 
 mod map_hint;
+mod project_readiness;
 
 use super::*;
 use crate::convergence_metrics::ConvergenceMetricRawRow;
@@ -1444,6 +1445,7 @@ fn verify_join_precheck(
         return Ok(());
     };
     super::native_delegation::preflight_auto_delegate_static(registry, host, &probe)
+        .map(|_| ())
         .map_err(|(_, message)| format!(
             "Le vérificateur automatique suit la jonction Git sur {host}, même si les lots travaillent ailleurs. {message} Aucun lot de ce graphe n’a démarré."
         ))
@@ -3505,8 +3507,21 @@ pub(crate) fn graph_view(graph: &NativeGraphRecord) -> Value {
     view
 }
 
+fn graph_receipt_unknown() -> Value {
+    let mut refusal = graph_failure_with_action(
+        "graph_store_unavailable",
+        "Le reçu de cette demande reste à vérifier. Son état est inconnu. Aucun nouveau départ.",
+        "Conservez la demande et sa clé. Faites vérifier le registre puis consultez le reçu avec cette clé avant toute reprise. Les autres travaux peuvent continuer.",
+    );
+    refusal["detail"]["outcome"] = json!("unknown");
+    refusal
+}
+
 fn graph_failure(code: &str, message: &str) -> Value {
     let next_action = match code {
+        "envelope_mismatch" => {
+            "Consultez le reçu de la demande d’origine avec sa clé. Vérifiez les étapes déjà lancées. Ne renvoyez pas la demande modifiée avec cette clé."
+        }
         "graph_not_found" => {
             "Vérifiez l’identifiant du graphe. Pour une consultation par MCP, utilisez le fil propriétaire ou demandez-lui le statut du graphe existant."
         }
@@ -3882,26 +3897,43 @@ pub(super) fn handle_submit(
                 "convergence.gate exige un parent attesté autorisé à exécuter des commandes en posture development (refusé en lecture seule / discovery).",
             );
         }
-        if let Ok(Some(existing)) = st
+        match st
             .delegation_store
             .graph_by_owner_request(&owner, &request.request_id)
         {
-            if existing.canonical != canonical {
-                return graph_failure(
-                    "envelope_mismatch",
-                    "Cette request_id appartient déjà à un graphe de paramètres différents.",
-                );
+            Ok(Some(existing)) => {
+                if existing.canonical != canonical {
+                    return graph_failure(
+                        "envelope_mismatch",
+                        "Cette request_id appartient déjà à un graphe de paramètres différents.",
+                    );
+                }
+                return submission_view(&existing, None);
             }
-            return submission_view(&existing, None);
+            Ok(None) => {}
+            Err(_) => {
+                return graph_receipt_unknown();
+            }
         }
 
         // Pré-contrôle statique du catalogue et de allowed_agent_types sur les producteurs
-        // (hors model_tier dynamique) et surtout sur chaque convergence.verify avant de lancer
+        // (y compris les niveaux historiques obligatoires) et sur chaque vérification avant de lancer
         // quoi que ce soit, pour éviter qu'un producteur travaille puis échoue en vérification.
         let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
-        for s in &request.steps {
-            let producer = effective_producer(s);
-            for (field, delegation) in std::iter::once(("delegation", &producer)).chain(
+        let planned = match project_readiness::prepare(
+            &st.registry,
+            &st.host,
+            &request.steps,
+            &topological_order,
+        ) {
+            Ok(steps) => steps,
+            Err(refusal) => return refusal,
+        };
+        let mut candidates = project_readiness::Candidates::new();
+        for entry in &planned {
+            let s = entry.step;
+            let producer = &entry.producer;
+            for (field, delegation) in std::iter::once(("delegation", producer)).chain(
                 s.convergence
                     .as_ref()
                     .map(|conv| ("convergence.verify", &conv.verify)),
@@ -3918,36 +3950,29 @@ pub(super) fn handle_submit(
                         ),
                     );
                 }
-            }
-            if s.model_tier.is_none()
-                && let Err((code, msg)) = super::native_delegation::preflight_auto_delegate_static(
+                if field == "delegation" && s.model_tier.is_some() && !entry.required {
+                    continue;
+                }
+                match super::native_delegation::preflight_auto_delegate_static(
                     &st.registry,
                     &st.host,
-                    &producer,
-                )
-            {
-                return graph_failure(
-                    &code,
-                    &format!(
-                        "Pré-contrôle refusé sur l'étape '{}' (delegation) : {msg}",
-                        s.step_id
-                    ),
-                );
+                    delegation,
+                ) {
+                    Ok(machines) => {
+                        candidates.insert((s.step_id.as_str(), field), machines);
+                    }
+                    Err((code, msg)) => {
+                        return graph_failure(
+                            &code,
+                            &format!(
+                                "Pré-contrôle refusé sur l'étape '{}' ({field}) : {msg}",
+                                s.step_id
+                            ),
+                        );
+                    }
+                }
             }
             if let Some(conv) = &s.convergence {
-                if let Err((code, msg)) = super::native_delegation::preflight_auto_delegate_static(
-                    &st.registry,
-                    &st.host,
-                    &conv.verify,
-                ) {
-                    return graph_failure(
-                        &code,
-                        &format!(
-                            "Pré-contrôle refusé sur l'étape '{}' (convergence.verify) : {msg}",
-                            s.step_id
-                        ),
-                    );
-                }
                 // Le vérificateur relit le commit là où il est produit : refuser dès
                 // maintenant plutôt qu'après le travail du producteur.
                 let placement_check = if s.git_join_only {
@@ -3959,11 +3984,11 @@ pub(super) fn handle_submit(
                         super::origin_proof::host_for_owner(&st, &owner)
                             .ok()
                             .as_deref(),
-                        &producer,
+                        producer,
                         &conv.verify,
                     )
                 } else {
-                    verify_machine_precheck(&st.registry, &st.host, &producer, &conv.verify)
+                    verify_machine_precheck(&st.registry, &st.host, producer, &conv.verify)
                 };
                 if let Err(msg) = placement_check {
                     return graph_failure(
@@ -3993,6 +4018,39 @@ pub(super) fn handle_submit(
             {
                 return graph_failure("invalid_roadmap_ref", msg);
             }
+        }
+
+        // Le même reçu reste consultable après un changement de registre.
+        // Cette vérification intervient après la lecture par clé et avant toute
+        // réservation de racine. Aucune lecture de Git ou du réseau sous verrou.
+        let origin = match super::origin_proof::host_for_owner(&st, &owner) {
+            Ok(host) => host,
+            Err(code) => {
+                return graph_failure(
+                    &code,
+                    "Le poste d’origine du parent reste à vérifier. Aucun départ.",
+                );
+            }
+        };
+        let nested_remote = match st.delegation_store.for_child(&owner) {
+            Ok(task) => task.is_some_and(|task| task.remote_placement.is_some()),
+            Err(_) => {
+                return graph_failure(
+                    "storage_unavailable",
+                    "Le dossier du parent reste à vérifier. Aucun départ.",
+                );
+            }
+        };
+        let source = project_readiness::Source {
+            coordinator: &st.host,
+            origin: &origin,
+            parent: &attested,
+            nested_remote,
+        };
+        if let Err(refusal) =
+            project_readiness::check_prepared(&st.registry, &source, &planned, &candidates)
+        {
+            return refusal;
         }
 
         let steps: Vec<NativeGraphStepRecord> = request
@@ -4150,11 +4208,11 @@ pub(super) fn handle_submit(
             st.graph_launching_steps.insert(key.clone());
             root_launch_keys.push(key);
         }
-        if let Err(error) = st.delegation_store.save_graph(&graph) {
+        if st.delegation_store.save_graph(&graph).is_err() {
             for key in &root_launch_keys {
                 st.graph_launching_steps.remove(key);
             }
-            return graph_failure("graph_store_unavailable", &error);
+            return graph_receipt_unknown();
         }
         (graph, root_indices, root_launch_keys)
     };
@@ -4962,6 +5020,84 @@ fn apply_admission_response_locked(
     }
 }
 
+// Une réservation en cours ne prouve pas la remise. Réutiliser les lectures
+// du statut et du détail, sans persister une seconde copie du diagnostic.
+#[derive(Default)]
+struct PendingDeliveries(BTreeMap<String, (u32, Value)>);
+
+impl PendingDeliveries {
+    fn observe(
+        &mut self,
+        st: &DaemonState,
+        owner: &str,
+        instance: &str,
+        task: &crate::delegation::Task,
+    ) {
+        if task.owner != owner || task.owner_instance != instance || task.state != "mission_pending"
+        {
+            return;
+        }
+        let mut delivery = json!({"state":"mission_pending","phase_label":task_phase_label(task),
+                "awaiting_confirmation": awaiting_confirmation(task)});
+        let mut view = json!({});
+        st.dispatch_diagnostics.attach(task, &mut view, true);
+        if let Some(refusal) = view.pointer("/detail/dispatch_refusal") {
+            let mut compact = json!({});
+            for key in [
+                "stage",
+                "code",
+                "reason",
+                "state",
+                "observed_at",
+                "authorizes_dispatch",
+                "message",
+            ] {
+                if let Some(value) = refusal.get(key) {
+                    compact[key] = value.clone();
+                }
+            }
+            delivery["dispatch_refusal"] = compact;
+        }
+        self.0
+            .insert(task.task_id.clone(), (task.round_no(), delivery));
+    }
+
+    fn annotate(&self, view: &mut Value) {
+        if self.0.is_empty() {
+            return;
+        }
+        let Some(steps) = view.get_mut("steps").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut count = 0;
+        let mut confirmations = 0;
+        for step in steps.iter_mut().filter(|s| s["state"] == "running") {
+            if let Some(items) = step.pointer_mut("/map/items").and_then(Value::as_array_mut) {
+                for item in items.iter_mut().filter(|i| i["state"] == "running") {
+                    if let Some((round, delivery)) =
+                        item["task_id"].as_str().and_then(|id| self.0.get(id))
+                        && item["expected_round"].as_u64() == Some(u64::from(*round))
+                    {
+                        item["delivery"] = delivery.clone();
+                        count += 1;
+                        confirmations += usize::from(delivery["awaiting_confirmation"] == true);
+                    }
+                }
+            } else if let Some((_, delivery)) =
+                step["task_id"].as_str().and_then(|id| self.0.get(id))
+            {
+                step["delivery"] = delivery.clone();
+                count += 1;
+                confirmations += usize::from(delivery["awaiting_confirmation"] == true);
+            }
+        }
+        if count > 0 {
+            view["pending_deliveries"] = json!(count);
+            view["pending_confirmations"] = json!(confirmations);
+        }
+    }
+}
+
 /// Lecture de l'état d'un graphe appartenant au parent (`bridget_graph_status`).
 pub(super) fn handle_status(
     conn: &str,
@@ -4994,9 +5130,12 @@ pub(super) fn handle_status(
         }
     };
     let now = unix_timestamp();
-    let _ = sync_steps_from_tasks(&st, &mut graph, now);
+    let mut pending = PendingDeliveries::default();
+    let _ = sync_steps_observed(&st, &mut graph, now, Some(&mut pending));
     let _ = propagate_graph_state(&mut graph, now);
-    graph_view(&graph)
+    let mut view = graph_view(&graph);
+    pending.annotate(&mut view);
+    view
 }
 
 fn require_local_control_principal(st: &DaemonState, conn: &str) -> Result<(), Value> {
@@ -5145,12 +5284,23 @@ fn step_usage_ids(step: &NativeGraphStepRecord) -> BTreeSet<&str> {
 }
 
 fn resolve_usage_agents(st: &DaemonState, ids: &BTreeSet<&str>) -> Vec<(String, Option<String>)> {
+    resolve_usage_observed(st, ids, |_| {})
+}
+
+fn resolve_usage_observed(
+    st: &DaemonState,
+    ids: &BTreeSet<&str>,
+    mut observe: impl FnMut(&crate::delegation::Task),
+) -> Vec<(String, Option<String>)> {
     let mut agents = Vec::new();
     for &tid in ids {
         if let Ok(Some(task)) = st.delegation_store.get(tid)
-            && !task.child.is_empty()
+            && task.task_id == tid
         {
-            agents.push((task.child, task.child_instance));
+            observe(&task);
+            if !task.child.is_empty() {
+                agents.push((task.child, task.child_instance));
+            }
         }
     }
     agents
@@ -5761,10 +5911,17 @@ fn extract_task_model_prompt_machine(
     (model, prompt, machine)
 }
 
-fn task_phase_label(state: &str) -> &'static str {
-    match state {
-        "queued" | "admitted" => "Admise",
-        "starting" | "mission_pending" => "Démarrage",
+fn awaiting_confirmation(task: &crate::delegation::Task) -> bool {
+    task.state == "mission_pending" && task.mission_issued_at.is_some()
+}
+
+fn task_phase_label(task: &crate::delegation::Task) -> &'static str {
+    match task.state.as_str() {
+        "queued" => "En file",
+        "admitted" => "Admise",
+        "starting" => "Démarrage",
+        "mission_pending" if task.mission_issued_at.is_none() => "Remise en attente",
+        "mission_pending" => "Confirmation en attente",
         "working" => "En cours",
         "waiting_for_children" => "Attente sous-tâches",
         "cancelling" => "Annulation…",
@@ -5959,9 +6116,10 @@ fn task_summary_item(task: &crate::delegation::Task) -> Value {
         "progress": {
             "mode": "phase",
             "phase": task.state,
-            "phase_label": task_phase_label(&task.state),
+            "phase_label": task_phase_label(task),
+            "awaiting_confirmation": awaiting_confirmation(task),
             "rounds": task.round_no(),
-            "label": task_phase_label(&task.state),
+            "label": task_phase_label(task),
         },
         "features": {
             "has_convergence": false,
@@ -6649,8 +6807,11 @@ pub(super) fn handle_activity_detail(
             let mut step_agents_list: Vec<Vec<(String, Option<String>)>> =
                 Vec::with_capacity(graph.steps.len());
             let mut primary_model = String::new();
+            let mut pending = PendingDeliveries::default();
             for step in &graph.steps {
-                let agents = collect_step_usage_agents(&st, step);
+                let agents = resolve_usage_observed(&st, &step_usage_ids(step), |task| {
+                    pending.observe(&st, &graph.owner, &graph.owner_instance, task)
+                });
                 all_agents.extend(agents.iter().cloned());
                 step_agents_list.push(agents);
                 if primary_model.is_empty()
@@ -6815,6 +6976,7 @@ pub(super) fn handle_activity_detail(
                 obj.insert("timeline_reconstructed".into(), json!(true));
                 obj.insert("timeline".into(), json!(timeline));
             }
+            pending.annotate(&mut detail);
             json!({
                 "version": 1,
                 "status": "ok",
@@ -6840,19 +7002,24 @@ pub(super) fn handle_activity_detail(
             };
             let usage = usage_json_for_agents(&st, &agents, task.created_at, model_hint);
             let is_active = !task.terminal();
+            // Le processus peut avoir démarré sans avoir reçu la consigne.
+            let awaiting_delivery = matches!(
+                task.state.as_str(),
+                "queued" | "admitted" | "starting" | "mission_pending"
+            );
             let phases = json!([
                 { "id": "admitted", "label": "Admise", "status": "done", "ts": task.created_at },
                 {
                     "id": "working",
-                    "label": "En cours",
-                    "status": if matches!(task.state.as_str(), "queued" | "admitted") {
+                    "label": if awaiting_delivery {task_phase_label(&task)} else {"En cours"},
+                    "status": if awaiting_delivery {
                         "pending"
                     } else if is_active {
                         "active"
                     } else {
                         "done"
                     },
-                    "ts": task.started_at,
+                    "ts": if awaiting_delivery {None} else {task.started_at},
                 },
                 {
                     "id": "terminal",
@@ -6884,7 +7051,8 @@ pub(super) fn handle_activity_detail(
                     "task_id": task.task_id,
                     "title": first_line_title(&prompt, &task.task_id),
                     "state": task.state,
-                    "phase_label": task_phase_label(&task.state),
+                    "phase_label": task_phase_label(&task),
+                    "awaiting_confirmation": awaiting_confirmation(&task),
                     "is_active": is_active,
                     "holds_slot": task.holds_slot(),
                     "owner": task.owner,
@@ -7118,9 +7286,49 @@ pub(crate) fn apply_map_item_completed(
     finalize_map_step_if_done(&mut graph.steps[idx], now);
 }
 
-/// Un élément dont la mission n'a jamais démarré (`remote_start_failed`, aucun commit)
-/// n'a rien produit : le remettre en file sous une clé neuve plutôt que faire échouer
-/// tout le map (incident Sentinelles 3D du 10/12/2026, worker redémarré au lancement).
+/// Un refus d’ouverture explicite est distinct d’une absence de réponse
+/// du poste après le départ. Un détail inconnu reste à rapprocher du reçu.
+fn map_start_refusal_is_proven(task: &crate::delegation::Task) -> bool {
+    if task.state != "failed"
+        || task.mission_issued_at.is_some()
+        || task.result.is_some()
+        || !task.remote_result_receipts.is_empty()
+        || task.start_recovery.as_ref().is_some_and(|plan| {
+            plan.in_progress() || plan.phase == crate::delegation::StartRecoveryPhase::Relaunched
+        })
+        || !task_produced_no_commit(task)
+        || task
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.commit_count.unwrap_or(0) > 0 || ws.dirty == Some(true))
+    {
+        return false;
+    }
+    let Some(error) = task.error.as_deref() else {
+        return false;
+    };
+    if is_interrupted_start_failure(Some(error)) {
+        return true;
+    }
+    let Some(detail) = error.strip_prefix("remote_start_failed:") else {
+        return false;
+    };
+    let code = match detail.split_once(":exit=") {
+        Some((code, exit)) if exit.parse::<i32>().is_ok() => code,
+        Some(_) => return false,
+        None => detail,
+    };
+    matches!(
+        code,
+        "model_not_accepted"
+            | "command_missing"
+            | "negotiation_failed"
+            | "invalid_status"
+            | "exited_before_ready"
+    )
+}
+
+/// Seule la tentative active de l'élément sans résultat peut changer de clé.
 fn requeue_map_item_after_start_failure(
     graph: &mut NativeGraphRecord,
     idx: usize,
@@ -7128,16 +7336,8 @@ fn requeue_map_item_after_start_failure(
     task: &crate::delegation::Task,
     now: i64,
 ) -> bool {
-    let start_failed = task.error.as_deref().is_some_and(|e| {
-        e.starts_with("remote_start_failed")
-            && !super::native_delegation::workspace_trust_failure(e)
-    });
-    let produced = task.mission_issued_at.is_some()
-        || task
-            .workspace
-            .as_ref()
-            .is_some_and(|ws| ws.commit_count.unwrap_or(0) > 0 || ws.dirty == Some(true));
-    if !start_failed || produced {
+    if !map_start_refusal_is_proven(task) || (task.launch_issued_at.is_some() && !task.cleanup_done)
+    {
         return false;
     }
     let Some(ms) = graph.steps[idx].map_state.as_mut() else {
@@ -7146,7 +7346,21 @@ fn requeue_map_item_after_start_failure(
     let Some(it) = ms.items.get_mut(item_index) else {
         return false;
     };
-    if it.admission_retries as usize >= MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len() {
+    if it.index != item_index
+        || it.state != "running"
+        || it.finished_at.is_some()
+        || it.task_id.as_deref() != Some(task.task_id.as_str())
+        || it.expected_round != task.round_no()
+        || it.result_excerpt.is_some()
+        || it.admission_retries as usize >= MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS.len()
+        || it.worker_slot.is_some_and(|id| {
+            !ms.worker_slots.iter().any(|slot| {
+                slot.slot_id == id
+                    && slot.busy
+                    && slot.task_id.as_ref().is_none_or(|tid| tid == &task.task_id)
+            })
+        })
+    {
         return false;
     }
     let delay = MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS[it.admission_retries as usize];
@@ -7223,6 +7437,7 @@ fn sync_map_step_from_tasks(
     graph: &mut NativeGraphRecord,
     idx: usize,
     now: i64,
+    mut pending: Option<&mut PendingDeliveries>,
 ) -> (bool, Vec<String>) {
     let running_items: Vec<(usize, String, u32)> = graph.steps[idx]
         .map_state
@@ -7246,6 +7461,11 @@ fn sync_map_step_from_tasks(
         let Ok(Some(task)) = st.delegation_store.get(&task_id) else {
             continue;
         };
+        if task.task_id == task_id
+            && let Some(deliveries) = pending.as_deref_mut()
+        {
+            deliveries.observe(st, &graph.owner, &graph.owner_instance, &task);
+        }
         match task.state.as_str() {
             "result_available"
                 if task.round >= expected_round
@@ -7263,6 +7483,16 @@ fn sync_map_step_from_tasks(
                 changed = true;
             }
             "failed" => {
+                // Laisser arriver la preuve d'arrêt sans réserver une autre
+                // tentative. Après le délai, afficher l'échec si elle manque.
+                if task.launch_issued_at.is_some()
+                    && !task.cleanup_done
+                    && map_start_refusal_is_proven(&task)
+                    && now.saturating_sub(task.completed_at.unwrap_or(task.updated_at))
+                        < INTERRUPTED_START_STOP_GRACE_SECS
+                {
+                    continue;
+                }
                 if !requeue_map_item_after_start_failure(graph, idx, item_index, &task, now) {
                     apply_map_item_failed(graph, idx, item_index, false, task.error.clone(), now);
                 }
@@ -7898,7 +8128,10 @@ fn is_interrupted_start_failure(err: Option<&str>) -> bool {
     ) {
         return true;
     }
-    let mut parts = code.trim_start_matches(':').splitn(2, ':');
+    let Some(detail) = code.strip_prefix(':') else {
+        return false;
+    };
+    let mut parts = detail.splitn(2, ':');
     matches!(
         parts.next(),
         Some("remote_result_slot" | "remote_prepare" | "remote_workspace_prepare")
@@ -8077,6 +8310,15 @@ fn sync_steps_from_tasks(
     graph: &mut NativeGraphRecord,
     now: i64,
 ) -> (bool, Vec<String>) {
+    sync_steps_observed(st, graph, now, None)
+}
+
+fn sync_steps_observed(
+    st: &DaemonState,
+    graph: &mut NativeGraphRecord,
+    now: i64,
+    mut pending: Option<&mut PendingDeliveries>,
+) -> (bool, Vec<String>) {
     let mut changed = false;
     let mut to_cancel = Vec::new();
     for idx in 0..graph.steps.len() {
@@ -8105,7 +8347,8 @@ fn sync_steps_from_tasks(
             continue;
         }
         if graph.steps[idx].map_state.is_some() {
-            let (c, cancels) = sync_map_step_from_tasks(st, graph, idx, now);
+            let (c, cancels) =
+                sync_map_step_from_tasks(st, graph, idx, now, pending.as_deref_mut());
             to_cancel.extend(cancels);
             if c {
                 changed = true;
@@ -8156,6 +8399,11 @@ fn sync_steps_from_tasks(
         let Ok(Some(task)) = st.delegation_store.get(&task_id) else {
             continue;
         };
+        if task.task_id == task_id
+            && let Some(deliveries) = pending.as_deref_mut()
+        {
+            deliveries.observe(st, &graph.owner, &graph.owner_instance, &task);
+        }
         match task.state.as_str() {
             "result_available" if super::native_delegation::workspace_report_ready(&task) => {
                 graph.steps[idx].state = "completed".into();
@@ -14196,6 +14444,427 @@ mod tests {
         assert!(store.get("a").unwrap().is_some());
     }
 
+    fn graph362_registry() -> AgentRegistry {
+        let config = json!({
+            "agents":{"calcul":{"command":"/bin/sh","protocol":"acp","forbidden_env":[],"pass_env":[]}},
+            "machines":{"atelier":{
+                "worker_id":"worker-atelier","enabled":true,"provisioning_revision":1,
+                "credential_fingerprint":"1".repeat(64),"allowed_agent_types":["calcul"],
+                "mappings":{"travail":{"source_host":"origine","source_root":"/projets/site",
+                    "remote_root":"/copie/site","expected_git_identity":"/copie/site.git","mapping_revision":1}}
+            }}
+        });
+        AgentRegistry::from_json(&config.to_string(), "registre-fictif-362").unwrap()
+    }
+
+    fn graph362_permissions() -> ProviderPermissions {
+        serde_json::from_value(json!({
+            "version":1,"source":"provider_turn","run_id":"run:362","provider_session_id":"session-362",
+            "provider_instance_id":"test","revision":1,"driver":"acp","cwd":"/projets",
+            "runtime_mode":"approval-required","interaction_mode":"default",
+            "provider_policy":{"kind":"acp","permission_mode":"approval-required"}
+        })).unwrap()
+    }
+
+    #[test]
+    fn desktop362_graph_submit_checks_all_roots_and_never_replaces_an_unreadable_receipt() {
+        let (mut st, config) =
+            super::super::presence_tests::state_with_registered_agent("graph-362");
+        let (writer, _reader) = super::super::presence_tests::control_socket("graph-362");
+        st.connections.insert("conn-1".into(), writer);
+        let (owner, instance) = live_connection_identity(&st, "conn-1").unwrap();
+        st.registry = graph362_registry();
+        let mut local = sample_step("locale", &[], "Première opération fictive");
+        local.delegation.cwd = "/projets/site".into();
+        let mut remote = sample_step("suite", &["locale"], "Deuxième opération fictive");
+        remote.delegation.cwd = "/projets/site/.worktrees/session".into();
+        remote.delegation.machine_id = Some("atelier".into());
+        remote.delegation.project_id = Some("introuvable".into());
+        let request = DelegateGraphRequest {
+            request_id: "graphe-projets-362".into(),
+            title: None,
+            roadmap_ref: None,
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            on_complete_handoff: None,
+            steps: vec![local, remote],
+            on_approve_land: None,
+        };
+        let state = Arc::new(Mutex::new(st));
+        let submit = |request| {
+            super::handle_submit(
+                "conn-1",
+                request,
+                Some(graph362_permissions()),
+                None,
+                None,
+                &state,
+                None,
+            )
+        };
+        let counts = || {
+            state
+                .lock()
+                .unwrap()
+                .delegation_store
+                .admission_counts(&instance)
+                .unwrap()
+        };
+        let before = counts();
+        let refusal = submit(request.clone());
+        assert_eq!(refusal["code"], "project_mapping_unknown", "{refusal}");
+        assert_eq!(refusal["detail"]["step_id"], "suite");
+        assert_eq!(counts(), before);
+        let db = rusqlite::Connection::open(config.db_path).unwrap();
+        let number = || {
+            db.query_row("SELECT count(*) FROM native_delegation_graphs", [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(number(), 0);
+        db.execute_batch("CREATE TRIGGER echec_stockage BEFORE INSERT ON native_delegation_graphs BEGIN SELECT RAISE(ABORT,'detail_prive'); END;").unwrap();
+        let mut valid = request.clone();
+        valid.steps.truncate(1);
+        let failure = submit(valid);
+        assert_eq!(failure["code"], "graph_store_unavailable", "{failure}");
+        assert_eq!(failure["detail"]["outcome"], "unknown");
+        assert!(!failure.to_string().contains("detail_prive"));
+        assert!(state.lock().unwrap().graph_launching_steps.is_empty());
+        assert_eq!(number(), 0);
+        assert_eq!(counts(), before);
+        // Aucune réservation possible pendant le témoin. Une seule destination
+        // au catalogue, et le projet demandé y est absent. Le choix du niveau
+        // par un ancien client doit appliquer le même contrôle que le nouveau.
+        {
+            let registry = json!({
+                "agents":{"calcul":{"command":"/bin/sh","protocol":"codex_app_server",
+                    "forbidden_env":[],"pass_env":[]}},
+                "machines":{"atelier":{
+                    "worker_id":"worker-atelier","enabled":true,"provisioning_revision":1,
+                    "credential_fingerprint":"1".repeat(64),"allowed_agent_types":["calcul"],
+                    "mappings":{}}},
+                "routing_policy":{
+                    "version":2,"revision":1,"enabled":true,
+                    "machine_policies":{"local":{"enabled":true},"atelier":{"enabled":true}},
+                    "connections":[{"connection_id":"calcul-atelier","machine_id":"atelier",
+                        "engine":"codex","agent_type":"calcul","enabled":true}],
+                    "model_catalog":{"calcul-atelier":[{"model":"gpt-6.2-sol","supported_efforts":["high"],
+                        "default_effort":"high","provenance":"declared"}]}
+                }
+            });
+            let mut st = state.lock().unwrap();
+            st.registry =
+                AgentRegistry::from_json(&registry.to_string(), "registre-fictif-362").unwrap();
+        }
+        let mut automatic = request.clone();
+        automatic.steps.remove(0);
+        let step = &mut automatic.steps[0];
+        step.depends_on.clear();
+        step.delegation.machine_id = None;
+        // La classe d’un modèle dépend des réglages de l’instance. Fixer
+        // le modèle isole le contrôle du projet. Sans modèle fixé, comparer
+        // aussi le refus éventuel du catalogue avant le contrôle du dossier.
+        for fixed in [true, false] {
+            let mut probe = automatic.clone();
+            probe.steps[0].delegation.model = fixed.then(|| "gpt-6.2-sol".to_owned());
+            probe.steps[0].delegation.tier = Some(GraphModelTier::Standard.to_capability_class());
+            let current = submit(probe.clone());
+            let code = current["code"].as_str().unwrap();
+            if fixed || !code.starts_with("routing_candidate_unavailable:catalogue_axis_tier:A:") {
+                assert_eq!(code, "project_mapping_unknown", "{current}");
+            }
+            probe.steps[0].delegation.tier = None;
+            probe.steps[0].model_tier = Some(GraphModelTier::Standard);
+            let legacy = submit(probe);
+            assert_eq!(
+                legacy["code"], current["code"],
+                "legacy_project_preflight: {legacy}"
+            );
+            if code == "project_mapping_unknown" {
+                assert_eq!(legacy["detail"]["step_id"], "suite");
+                assert_eq!(legacy["detail"]["started"], false);
+            }
+            assert!(state.lock().unwrap().graph_launching_steps.is_empty());
+            assert_eq!(number(), 0);
+            assert_eq!(counts(), before);
+        }
+        db.execute_batch("DROP TRIGGER echec_stockage").unwrap();
+        // Une demande déjà admise avant le changement du registre garde son reçu.
+        let mut graph = graph332(vec![]);
+        graph.owner = owner.clone();
+        graph.owner_instance = instance.clone();
+        graph.request_id = request.request_id.clone();
+        graph.canonical = serde_json::to_vec(&request).unwrap();
+        graph.state = "completed".into();
+        graph.notice_sent = true;
+        state
+            .lock()
+            .unwrap()
+            .delegation_store
+            .save_graph(&graph)
+            .unwrap();
+        let replay = submit(request.clone());
+        assert_eq!(replay["graph_id"], graph.graph_id, "{replay}");
+        let mut other = request.clone();
+        other.title = Some("Demande différente".into());
+        assert_eq!(submit(other)["code"], "envelope_mismatch");
+        for payload in [
+            "{}".to_owned(),
+            serde_json::to_string(&NativeGraphRecord {
+                owner: "tiers".into(),
+                ..graph.clone()
+            })
+            .unwrap(),
+        ] {
+            db.execute(
+                "UPDATE native_delegation_graphs SET payload=?1 WHERE graph_id=?2",
+                rusqlite::params![payload, graph.graph_id],
+            )
+            .unwrap();
+            let refused = submit(request.clone());
+            assert_eq!(refused["code"], "graph_store_unavailable", "{refused}");
+            assert!(refused.get("graph_id").is_none());
+            assert_eq!(refused["detail"]["outcome"], "unknown");
+            assert_eq!(counts(), before);
+            assert_eq!(number(), 1);
+        }
+    }
+
+    #[test]
+    fn desktop362_graph_automatic_placement_needs_one_permitted_project_without_changing_pins() {
+        let registry = graph362_registry();
+        let parent = graph362_permissions();
+        let mut step = sample_step("controle", &[], "Calcul de contrôle");
+        step.delegation.cwd = "/projets/site/.worktrees/session".into();
+        step.delegation.project_id = Some("travail".into());
+        let source = super::project_readiness::Source {
+            coordinator: "maitre",
+            origin: "origine",
+            parent: &parent,
+            nested_remote: true,
+        };
+        let check = |step: &DelegateGraphStep, machines: &[&str]| {
+            let candidates = super::project_readiness::Candidates::from([(
+                ("controle", "delegation"),
+                machines.iter().map(|m| m.to_string()).collect(),
+            )]);
+            super::project_readiness::check(
+                &registry,
+                &source,
+                std::slice::from_ref(step),
+                &["controle".to_owned()],
+                &candidates,
+            )
+        };
+        assert!(check(&step, &["absent", "atelier"]).is_ok());
+        step.delegation.machine_id = Some("absent".into());
+        assert_eq!(
+            check(&step, &["atelier"]).unwrap_err()["code"],
+            "machine_unknown"
+        );
+        step.delegation.machine_id = None;
+        step.delegation.cwd = "/projets/autre".into();
+        let refusal = check(&step, &["atelier"]).unwrap_err();
+        assert_eq!(refusal["code"], "project_mapping_mismatch");
+        assert_eq!(refusal["detail"]["started"], false);
+        assert!(step.delegation.machine_id.is_none());
+    }
+
+    #[test]
+    fn desktop362_graph_preflight_rejects_unrelated_or_missing_project_before_other_roots() {
+        let registry = graph362_registry();
+        let parent = graph362_permissions();
+        let mut local = sample_step("locale", &[], "Calcul local");
+        local.delegation.cwd = "/projets/site".into();
+        let mut remote = sample_step("distante", &[], "Calcul distant confidentiel");
+        remote.delegation.cwd = "/projets/site/.worktrees/session".into();
+        remote.delegation.project_id = Some("travail".into());
+        remote.pin = Some(bridget_transport::protocol::DelegationPin {
+            model: None,
+            engine: None,
+            machine_id: Some("atelier".into()),
+            strict: true,
+            reason: "Calcul sur le poste réservé".into(),
+        });
+        let check_nested = |origin: &str, step: &DelegateGraphStep, nested_remote: bool| {
+            let steps = [step.clone(), local.clone()];
+            let order = ["locale".to_string(), "distante".to_string()];
+            super::project_readiness::check(
+                &registry,
+                &super::project_readiness::Source {
+                    coordinator: "maitre",
+                    origin,
+                    parent: &parent,
+                    nested_remote,
+                },
+                &steps,
+                &order,
+                &Default::default(),
+            )
+        };
+        let check = |origin: &str, step: &DelegateGraphStep| check_nested(origin, step, false);
+        assert!(check("origine", &remote).is_ok());
+        let source = serde_json::to_value(&remote).unwrap();
+        let refusal = check("ailleurs", &remote).unwrap_err();
+        assert_eq!(refusal["code"], "project_mapping_mismatch");
+        assert_eq!(refusal["detail"]["step_id"], "distante");
+        assert_eq!(refusal["detail"]["started"], false);
+        assert!(!refusal.to_string().contains("confidentiel"));
+        assert!(!refusal.to_string().contains("/projets"));
+        assert_eq!(source, serde_json::to_value(&remote).unwrap());
+        remote.delegation.cwd = "/projets/site-bis/.worktrees/session".into();
+        assert_eq!(
+            check("origine", &remote).unwrap_err()["code"],
+            "project_mapping_mismatch"
+        );
+        remote.delegation.cwd = "/projets/site".into();
+        remote.delegation.project_id = Some("absent".into());
+        assert_eq!(
+            check("origine", &remote).unwrap_err()["code"],
+            "project_mapping_unknown"
+        );
+        remote.delegation.project_id = None;
+        remote.delegation.cwd = "/projets/neuf".into();
+        // La préparation automatique du projet reste autorisée pour un nouveau travail.
+        assert!(check("origine", &remote).is_ok());
+        assert_eq!(
+            check_nested("origine", &remote, true).unwrap_err()["code"],
+            "project_mapping_unknown"
+        );
+        remote.delegation.resume_task_id = Some(uuid::Uuid::new_v4().to_string());
+        assert_eq!(
+            check("origine", &remote).unwrap_err()["code"],
+            "project_mapping_unknown"
+        );
+        remote.delegation.resume_task_id = None;
+        remote.delegation.cwd = "/projets-prives/site".into();
+        assert_eq!(
+            check("origine", &remote).unwrap_err()["code"],
+            "cwd_outside_parent_project"
+        );
+    }
+
+    #[test]
+    fn desktop362_graph_preflight_follows_the_inherited_worker_without_rewriting_the_request() {
+        let registry = graph362_registry();
+        let parent = graph362_permissions();
+        let source = super::project_readiness::Source {
+            coordinator: "origine",
+            origin: "origine",
+            parent: &parent,
+            nested_remote: false,
+        };
+        let mut first = sample_step("source", &[], "Préparer");
+        first.delegation.machine_id = Some("atelier".into());
+        first.delegation.project_id = Some("travail".into());
+        first.delegation.cwd = "/projets/site/.worktrees/session".into();
+        first.delegation.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: None,
+            branch: None,
+        });
+        first.delegation.expected_base_commit = Some("b".repeat(40));
+        let mut next = sample_step("suite", &["source"], "Suite obligatoire");
+        next.delegation = first.delegation.clone();
+        next.delegation.machine_id = None;
+        next.delegation.expected_base_commit = None;
+        next.base_from_step = Some("source".into());
+        let mut last = sample_step("fin", &["suite"], "Dernière opération");
+        last.delegation = next.delegation.clone();
+        last.base_from_step = Some("suite".into());
+        last.delegation.cwd = "/projets/autre".into();
+        let order = ["source".into(), "suite".into(), "fin".into()];
+        let check = |last: &DelegateGraphStep, machines: &[&str]| {
+            let candidates = super::project_readiness::Candidates::from([(
+                ("fin", "delegation"),
+                machines.iter().map(|m| m.to_string()).collect(),
+            )]);
+            super::project_readiness::check(
+                &registry,
+                &source,
+                &[last.clone(), first.clone(), next.clone()],
+                &order,
+                &candidates,
+            )
+        };
+        let both = &["origine", "atelier"];
+        let refusal = check(&last, both).expect_err("inherited_workspace_missing");
+
+        assert_eq!(refusal["code"], "project_mapping_mismatch");
+        assert_eq!(refusal["detail"]["step_id"], "fin");
+        assert_eq!(refusal["detail"]["machine_id"], "atelier");
+        assert_eq!(refusal["detail"]["started"], false);
+        assert!(last.delegation.machine_id.is_none());
+        last.pin = Some(bridget_transport::protocol::DelegationPin {
+            model: None,
+            engine: None,
+            machine_id: Some("origine".into()),
+            strict: false,
+            reason: "Préférence pour le poste de départ".into(),
+        });
+        let saved = serde_json::to_value(&last).unwrap();
+        assert_eq!(
+            check(&last, both).unwrap_err()["detail"]["machine_id"],
+            "atelier"
+        );
+        assert_eq!(serde_json::to_value(&last).unwrap(), saved);
+        last.pin.as_mut().unwrap().strict = true;
+        check(&last, &["origine"]).unwrap();
+        last.pin = None;
+        last.delegation.cwd = first.delegation.cwd.clone();
+        check(&last, both).unwrap();
+        // Une contrainte explicite reste souveraine, et une dépendance sans
+        // héritage du commit ne doit pas imposer la machine précédente.
+        last.delegation.machine_id = Some("origine".into());
+        check(&last, &["origine"]).unwrap();
+        last.delegation.machine_id = None;
+        last.base_from_step = None;
+        last.delegation.expected_base_commit = Some("b".repeat(40));
+        check(&last, &["origine"]).unwrap();
+    }
+
+    #[test]
+    fn desktop362_graph_preflight_does_not_promote_a_recovery_branch_to_required() {
+        let registry = graph362_registry();
+        let parent = graph362_permissions();
+        let mut root = sample_step("debut", &[], "Départ");
+        root.delegation.cwd = "/projets/site".into();
+        let mut recovery = sample_step("secours", &["debut"], "Secours uniquement en cas d'échec");
+        recovery.delegation.cwd = "/projets/site".into();
+        recovery.when = GraphStepCondition::AnyFailed;
+        let mut extra = sample_step("controle", &["secours"], "Contrôle du secours");
+        extra.delegation.cwd = "/projets/site".into();
+        extra.delegation.machine_id = Some("atelier".into());
+        extra.delegation.project_id = Some("absent".into());
+        let order = [
+            "debut".to_string(),
+            "secours".to_string(),
+            "controle".to_string(),
+        ];
+        let check = |middle: DelegateGraphStep| {
+            super::project_readiness::check(
+                &registry,
+                &super::project_readiness::Source {
+                    coordinator: "maitre",
+                    origin: "origine",
+                    parent: &parent,
+                    nested_remote: false,
+                },
+                &[extra.clone(), middle, root.clone()],
+                &order,
+                &Default::default(),
+            )
+        };
+        assert!(check(recovery.clone()).is_ok());
+        recovery.when = GraphStepCondition::OnOutcome;
+        assert!(check(recovery.clone()).is_ok());
+        recovery.when = GraphStepCondition::AllSucceeded;
+        let refusal = check(recovery).unwrap_err();
+        assert_eq!(refusal["detail"]["step_id"], "controle");
+        assert_eq!(refusal["code"], "project_mapping_unknown");
+    }
+
     #[test]
     fn dag_diamond_topological_order_and_parallel_unlock() {
         let req = DelegateGraphRequest {
@@ -19028,6 +19697,113 @@ mod tests {
         );
         assert_eq!(graph_terminal_notice_intent("completed"), None);
         assert_eq!(graph_terminal_notice_intent("failed"), None);
+    }
+
+    #[test]
+    fn desktop362_map_partial_retry_requires_the_exact_unstarted_round() {
+        let spec = GraphMapSpec {
+            items: vec!["a".into(), "b".into()],
+            max_concurrency: 2,
+            reuse_workers: false,
+            fail_fast: false,
+        };
+        let mut delegation = sample_auto("A");
+        delegation.request_id = "r:map".into();
+        let mut graph: NativeGraphRecord = serde_json::from_value(serde_json::json!({
+            "graph_id": "g", "owner": "o", "owner_instance": "i", "request_id": "r",
+            "on_failure": "stop_dependents", "notify_policy": "on_graph_done_or_failure",
+            "state": "running", "topological_order": ["map"], "steps": [],
+            "canonical": [], "created_at": 1, "updated_at": 1
+        }))
+        .unwrap();
+        let mut step: NativeGraphStepRecord = serde_json::from_value(serde_json::json!({
+            "step_id": "map", "depends_on": [], "when": "all_succeeded",
+            "pass_dependency_results": true, "git_join_only": false,
+            "blackboard_reads_injected": 0, "blackboard_writes_applied": 0,
+            "metrics_recorded": false, "delegation": delegation, "state": "running"
+        }))
+        .unwrap();
+        let mut ms = init_map_state(&spec);
+        ms.items[0].state = "running".into();
+        ms.items[0].task_id = Some("t1".into());
+        ms.items[0].worker_slot = Some(0);
+        ms.worker_slots[0].busy = true;
+        step.map_state = Some(ms);
+        graph.steps.push(step);
+        let mut task =
+            crate::delegation::lineage_test_task("t1", "o", "i", "i", "c1", None, "failed", 10);
+        task.error = Some("remote_start_failed".into());
+        // La deuxième livraison est acquise. Un échec du premier élément
+        // ne doit ni la modifier ni la relancer, même après réouverture.
+        let ms = graph.steps[0].map_state.as_mut().unwrap();
+        let other = &mut ms.items[1];
+        other.task_id = Some("t2".into());
+        other.state = "completed".into();
+        other.finished_at = Some(55);
+        other.result_excerpt = Some("résultat conservé".into());
+        let snapshot = serde_json::to_value(&graph).unwrap();
+        let intact = |bad: &crate::delegation::Task| {
+            let mut reopened: NativeGraphRecord = serde_json::from_value(snapshot.clone()).unwrap();
+            assert!(!requeue_map_item_after_start_failure(
+                &mut reopened,
+                0,
+                0,
+                bad,
+                100
+            ));
+            assert_eq!(serde_json::to_value(reopened).unwrap(), snapshot);
+        };
+        for error in [
+            "remote_start_failed:remote_start:WorkerUnavailable",
+            "remote_start_failed:remote_release:StaleConnection",
+            "remote_start_failed:remote_start_timeout",
+            "remote_start_failed:information_absente",
+        ] {
+            task.error = Some(error.into());
+            intact(&task);
+        }
+        task.error = Some("remote_start_failed".into());
+        task.launch_issued_at = Some(17);
+        intact(&task);
+        task.launch_issued_at = None;
+        task.state = "starting".into();
+        intact(&task);
+        task.state = "failed".into();
+        task.task_id = "t2".into();
+        intact(&task);
+        task.task_id = "t1".into();
+        task.round = 2;
+        intact(&task);
+        task.round = 1;
+        task.result = Some("résultat déjà reçu".into());
+        intact(&task);
+        task.result = None;
+        task.mission_issued_at = Some(20);
+        intact(&task);
+        task.mission_issued_at = None;
+        task.error = Some("remote_start_failed:workspace_trust_required".into());
+        intact(&task);
+        task.error = Some("remote_start_failed".into());
+        task.launch_issued_at = Some(17);
+        task.cleanup_done = true;
+        task.error = Some("remote_start_failed:negotiation_failed:exit=1".into());
+        assert!(requeue_map_item_after_start_failure(
+            &mut graph, 0, 0, &task, 100
+        ));
+        let updated = serde_json::to_value(&graph).unwrap();
+        let items = &updated["steps"][0]["map_state"]["items"];
+        assert_eq!(items[1], snapshot["steps"][0]["map_state"]["items"][1]);
+        assert_eq!(items[0]["key_generation"], 1);
+        assert_eq!(items[0]["state"], "pending");
+        let mut reopened: NativeGraphRecord = serde_json::from_value(updated.clone()).unwrap();
+        assert!(!requeue_map_item_after_start_failure(
+            &mut reopened,
+            0,
+            0,
+            &task,
+            101
+        ));
+        assert_eq!(serde_json::to_value(reopened).unwrap(), updated);
     }
 
     #[test]

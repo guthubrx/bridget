@@ -131,6 +131,31 @@ pub enum SpecialistSource {
         request_id: String,
     },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleDistribution {
+    Person,
+    Function,
+    Group,
+    Service,
+}
+
+impl RoleDistribution {
+    pub fn requires_recipient(self) -> bool {
+        self == Self::Person
+    }
+}
+
+/// Reçu d'une boîte déjà réservée. N'autorise ni ouverture ni délégation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopRoleProfile {
+    pub profile_id: String,
+    pub address: String,
+    pub generation: i64,
+    pub revision: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpecialistRequest {
@@ -248,6 +273,25 @@ pub enum SpecialistRequest {
         specialist_agent_id: String,
         expected_revision: u64,
     },
+    SetRoleSubstitute {
+        version: u16,
+        request_id: String,
+        role_id: String,
+        project_id: String,
+        specialist_agent_id: String,
+        substitute_agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop_profile: Option<DesktopRoleProfile>,
+        expected_revision: u64,
+        expires_at: i64,
+    },
+    ClearRoleSubstitute {
+        version: u16,
+        request_id: String,
+        role_id: String,
+        project_id: String,
+        expected_revision: u64,
+    },
     DesignateRole {
         version: u16,
         request_id: String,
@@ -316,6 +360,8 @@ pub enum SpecialistRequest {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         specialist_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distribution: Option<RoleDistribution>,
         role_id: String,
         project_id: String,
         task: String,
@@ -335,6 +381,15 @@ pub enum SpecialistRequest {
 }
 impl SpecialistRequest {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Self::RequestRole {
+            distribution: Some(mode),
+            specialist_agent_id,
+            ..
+        } = self
+            && mode.requires_recipient() != specialist_agent_id.is_some()
+        {
+            return Err("invalid_request");
+        }
         let value = serde_json::to_value(self).map_err(|_| "invalid_request")?;
         if value["version"] != 1 {
             return Err("specialists_version_unsupported");
@@ -376,6 +431,8 @@ impl SpecialistRequest {
                 | Self::ConfigureMandate { .. }
                 | Self::Revoke { .. }
                 | Self::DesignateRole { .. }
+                | Self::SetRoleSubstitute { .. }
+                | Self::ClearRoleSubstitute { .. }
                 | Self::Import { .. }
                 | Self::Convert { .. }
         )
@@ -400,4 +457,36 @@ mod tests {
         assert_eq!(q.validate(), Err("specialists_version_unsupported"));
         assert_eq!(SpecialistBudget::default().max_facturable_tokens, None);
     }
+}
+
+#[test]
+fn spec222_distribution_is_explicit_and_preserves_legacy_bytes() {
+    let legacy = r#"{"action":"request_role","version":1,"request_id":"req","role_id":"r","project_id":"p","task":"Question"}"#;
+    let original = serde_json::from_str::<SpecialistRequest>(legacy).unwrap();
+    assert_eq!(serde_json::to_string(&original).unwrap(), legacy);
+    for mode in ["person", "function", "group", "service"] {
+        for named in [false, true] {
+            let mut raw = serde_json::to_value(&original).unwrap();
+            raw["distribution"] = serde_json::json!(mode);
+            if named {
+                raw["specialist_agent_id"] = serde_json::json!("Alice")
+            }
+            let query: SpecialistRequest = serde_json::from_value(raw).unwrap();
+            assert_eq!(query.validate().is_ok(), named == (mode == "person"));
+        }
+    }
+}
+
+#[test]
+fn desktop362_role_binding_keeps_legacy_encoding_and_rejects_embedded_authority() {
+    let legacy = r#"{"action":"set_role_substitute","version":1,"request_id":"r","role_id":"role","project_id":"p","specialist_agent_id":"a","substitute_agent_id":"b","expected_revision":0,"expires_at":99}"#;
+    let original = serde_json::from_str::<SpecialistRequest>(legacy).unwrap();
+    assert_eq!(serde_json::to_string(&original).unwrap(), legacy);
+    let mut data = serde_json::to_value(original).unwrap();
+    data["desktop_profile"] =
+        serde_json::json!({"profile_id":"p","generation":1,"address":"a","revision":1});
+    let bound = serde_json::from_value::<SpecialistRequest>(data.clone()).unwrap();
+    assert!(bound.requires_human());
+    data["desktop_profile"]["approved"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<SpecialistRequest>(data).is_err());
 }

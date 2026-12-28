@@ -255,7 +255,7 @@ test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
   // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
   const window=readFileSync(new URL('../preload.cjs',import.meta.url),'utf8').match(/const methods = \[([\s\S]*?)\]/)[1].match(/'(\w+)'/g).map(x=>x.slice(1,-1))
   assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','browser','browserControl','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','diffusion','displayPosts','external','input',
-    'openDocument','openFiles','overview','page','pageBounds','prepareTransfer','ready','resumeTransfer','revealDocument','savePiece','stations','subscription','terminal','transferInfo','vault','vaultOpen','version'])
+    'openDocument','openFiles','overview','page','pageBounds','prepareTransfer','profileWake','profileWakeInfo','ready','resumeTransfer','revealDocument','savePiece','stations','subscription','terminal','transferInfo','vault','vaultOpen','version'])
   for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
     assert.equal(allowedRemote(name,{}),true,name)
   }
@@ -810,4 +810,139 @@ test('les durées restent dans le profil et une consultation de la passerelle ne
   assert.equal((await (await request('session-policy',{},{cookie:second.cookie})).json()).associated,false)
   devices.configure(defaults)
   assert.deepEqual({...devices.policy()},defaults)
+})
+
+test('les consultations longues laissent passer la conversation et son envoi sans répétition',async t=>{
+  const [a,b]=await stations(t)
+  const release=Promise.withResolvers(),occupied=Promise.withResolvers()
+  let running=0,peak=0,writes=0
+  const samples=[]
+  const receiver=await connectPeers({config:b.config,dir:b.dir,receive:async q=>{
+    if(q.name==='changes'){
+      peak=Math.max(peak,++running)
+      if(running===4)occupied.resolve()
+      await release.promise
+      running--
+    }
+    if(q.name==='send')writes++
+    return {name:q.name}
+  }})
+  const client=await connectPeers({config:a.config,dir:a.dir,tracer:{recordPeer:s=>samples.push(s)}})
+  const call=name=>client.call(b.id,{name,params:{id:'conversation'}},'poste')
+  const readers=Array.from({length:6},()=>call('changes'))
+  try{
+    await occupied.promise
+    const interactive=Promise.all([call('thread'),call('send'),call('receipt')])
+    const result=await Promise.race([interactive,wait(1000,null,{ref:false})])
+    release.resolve()
+    await interactive
+    assert.deepEqual(result,[{name:'thread'},{name:'send'},{name:'receipt'}])
+    assert.equal(peak,4)
+    await Promise.all([call('thread'),call('receipt')])
+    for(const name of ['thread','receipt'])assert.equal(samples.filter(s=>s.name===name&&s.reused).length,1)
+    assert.equal(writes,1)
+    assert.equal(samples.find(s=>s.name==='send').reused,false)
+  }finally{
+    release.resolve()
+    await Promise.allSettled(readers)
+    await client.close()
+    await receiver.close()
+  }
+})
+
+test('deux postes isolés, dépôt et relecture sous charge puis retour du destinataire',async t=>{
+  const [a,b]=await stations(t)
+  const {stageSummary}=await import('../renderer/timings.mjs')
+  const occupied=Promise.withResolvers(),release=Promise.withResolvers()
+  const receipts=new Map(),samples=[]
+  let readers=0,authorized=true
+  // Les deux extrémités de test partagent une horloge monotone. Le service
+  // fictif mesure uniquement le transport entre postes, sans inférence.
+  const receive=async({name,params})=>{
+    if(!authorized)throw Error('Accès retiré')
+    if(name==='changes'){
+      if(++readers===4)occupied.resolve()
+      await release.promise
+      return {}
+    }
+    const {key}=params
+    if(name==='send'){
+      assert.ok(!receipts.has(key))
+      receipts.set(key,performance.now())
+      return {key}
+    }
+    assert.equal(name,'receipt')
+    return {key,received:receipts.has(key)}
+  }
+  const listen=()=>connectPeers({config:b.config,dir:b.dir,receive})
+  let server=await listen()
+  const client=await connectPeers({config:a.config,dir:a.dir})
+  const call=(name,key)=>client.call(b.id,{name,params:{key}},'poste')
+  const add=(stage,start,end)=>samples.push({kind:'stage',stage,durationMs:end-start,ok:true})
+  const submit=async mode=>{
+    const key=randomUUID(),start=performance.now()
+    assert.deepEqual(await call('send',key),{key})
+    add(mode,start,receipts.get(key))
+    assert.deepEqual(await call('receipt',key),{key,received:true})
+    add(mode+'Confirmation',start,performance.now())
+    return key
+  }
+  const pending=[]
+  try{
+    for(let i=0;i<100;i++)await submit('repos')
+    for(let i=0;i<4;i++)pending.push(call('changes'))
+    await occupied.promise
+    let last
+    for(let i=0;i<100;i++)last=await submit('charge')
+    release.resolve()
+    await Promise.all(pending)
+    authorized=false
+    await assert.rejects(call('receipt',last),/Accès retiré/)
+    await server.close()
+    await assert.rejects(call('receipt',last))
+    authorized=true
+    const start=performance.now()
+    server=await listen()
+    assert.deepEqual(await call('receipt',last),{key:last,received:true})
+    add('reprise',start,performance.now())
+    assert.equal(receipts.size,200)
+    const times=stageSummary(samples)
+    t.diagnostic(JSON.stringify(times))
+    for(const mode of ['repos','charge']){
+      assert.equal(times[mode].count,100)
+      assert.equal(times[mode+'Confirmation'].count,100)
+      assert.ok(times[mode].p95Ms<1000)
+      assert.ok(times[mode+'Confirmation'].p95Ms<2000)
+    }
+    assert.ok(times.reprise.count===1&&times.reprise.p95Ms<3000)
+  }finally{
+    release.resolve()
+    await Promise.allSettled(pending)
+    await client.close()
+    await server.close()
+  }
+})
+
+test('362 - le réseau peut être fermé avant la base, la nouvelle révision exige le retour du poste',async t=>{
+  const [owner,relay]=await stations(t)
+  await owner.open()
+  await relay.open()
+  const poll=()=>relay.station.invoke({station:owner.id,name:'changes',params:{}},'web')
+  const before=await poll()
+  assert.ok(before.revision)
+  const service=owner.station.service,close=service.close.bind(service)
+  let observed=false
+  service.close=async()=>{
+    try{
+      assert.equal(owner.store.db.isOpen,true)
+      await assert.rejects(poll(),/Poste injoignable/)
+      observed=true
+    }finally{await close()}
+  }
+  await owner.close()
+  assert.equal(observed,true)
+  await owner.open()
+  const after=await poll()
+  assert.ok(after.revision)
+  assert.notEqual(after.revision,before.revision)
 })

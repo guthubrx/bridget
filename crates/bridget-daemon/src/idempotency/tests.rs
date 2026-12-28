@@ -6006,3 +6006,126 @@ fn spec251_information_commit_rollback_reouverture_et_collision() {
         "aucun transport ne peut créer cette saga"
     );
 }
+
+#[test]
+fn desktop362_personal_mailbox_reopens_only_for_the_same_active_profile() {
+    use crate::agent_profile::{
+        AgentProfileStore,
+        personal::{PersonalInbox, ProfileBinding},
+    };
+    let db = TempDbGuard::new("desktop362-mail");
+    drop(crate::store::Store::open(db.path()).unwrap());
+    drop(crate::execution_store::ExecutionStore::open(db.path()).unwrap());
+    let mut registry = AgentProfileStore::open(db.path()).unwrap();
+    let owner = uuid::Uuid::new_v4().to_string();
+    let profile = uuid::Uuid::new_v4().to_string();
+    registry.ensure_agent_ids([&owner]).unwrap();
+    let binding = ProfileBinding {
+        operator: &owner,
+        project: "ici",
+        profile: &profile,
+        generation: 0,
+    };
+    let address = registry.reserve_personal_address(binding).unwrap();
+    let inbox = PersonalInbox {
+        binding,
+        address: &address.address,
+        revision: address.revision,
+    };
+    let mut store = IdempotencyStore::open(db.path()).unwrap();
+    let mut message = bridget_core::BridgetMessage::new(&owner, &address.address, "Avis du pilote");
+    message.id = key().idempotency_key;
+    let bytes = serde_json::to_vec(&message).unwrap();
+    reserve(&store, &bytes);
+    let delivery = SendDelivery {
+        delivery_id: uuid::Uuid::new_v4().to_string(),
+        recipient_instance_id: inbox.instance(),
+        delivery_generation: 42,
+        expires_at: NOW + HORIZON,
+        message_bytes: bytes,
+    };
+    store
+        .begin_send_delivery_with_guidance(
+            &key(),
+            &delivery,
+            None,
+            None,
+            None,
+            Some(8),
+            Some(&address.address),
+        )
+        .unwrap();
+    use crate::agent_profile::personal::delivery_blocked;
+    let future = PersonalInbox {
+        revision: inbox.revision + 2,
+        ..inbox
+    };
+    assert!(!delivery_blocked(&store.conn, inbox.address, &inbox.instance()).unwrap());
+    assert!(delivery_blocked(&store.conn, inbox.address, &future.instance()).unwrap());
+    {
+        let tx = store.conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE send_deliveries SET phase='indeterminate' WHERE delivery_id=?1",
+            [&delivery.delivery_id],
+        )
+        .unwrap();
+        assert!(delivery_blocked(&tx, inbox.address, &inbox.instance()).unwrap());
+        tx.rollback().unwrap();
+    }
+    let foreign = PersonalInbox {
+        binding: ProfileBinding {
+            project: "ailleurs",
+            ..binding
+        },
+        ..inbox
+    };
+    assert!(store.release_personal(foreign, NOW).is_err());
+    assert!(
+        store
+            .confirm_personal(inbox, &delivery.delivery_id, NOW)
+            .is_err()
+    );
+    let first = store.release_personal(inbox, NOW).unwrap().0.unwrap();
+    assert_eq!(first.delivery_id, delivery.delivery_id);
+    drop(store);
+    let mut store = IdempotencyStore::open(db.path()).unwrap();
+    assert!(store.release_personal(foreign, NOW + 1).is_err());
+    assert!(
+        store
+            .confirm_personal(foreign, &first.delivery_id, NOW + 1)
+            .is_err()
+    );
+    let same = store.release_personal(inbox, NOW + 1).unwrap().0.unwrap();
+    assert_eq!(same.delivery_id, first.delivery_id);
+    assert_eq!(same.message_bytes, first.message_bytes);
+    store
+        .confirm_personal(inbox, &first.delivery_id, NOW + 1)
+        .unwrap();
+    store
+        .confirm_personal(inbox, &first.delivery_id, NOW + 2)
+        .unwrap();
+    assert!(store.release_personal(inbox, NOW + 2).unwrap().0.is_none());
+    let retired = registry
+        .set_personal_archive(binding, &address, true)
+        .unwrap();
+    assert!(store.release_personal(inbox, NOW + 3).is_err());
+    assert!(
+        store
+            .confirm_personal(inbox, &first.delivery_id, NOW + 3)
+            .is_err()
+    );
+    let restored = registry
+        .set_personal_archive(binding, &retired, false)
+        .unwrap();
+    assert!(store.release_personal(inbox, NOW + 4).is_err());
+    assert!(!delivery_blocked(&store.conn, inbox.address, &future.instance()).unwrap());
+    let active = PersonalInbox {
+        revision: restored.revision,
+        ..inbox
+    };
+    assert!(
+        store
+            .confirm_personal(active, &first.delivery_id, NOW + 4)
+            .is_err()
+    );
+}

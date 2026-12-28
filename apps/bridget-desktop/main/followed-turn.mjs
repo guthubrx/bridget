@@ -56,9 +56,12 @@ export function followedTurn(archive,f,previous){
       ORDER BY ordinal DESC LIMIT 2`,thread)
     if(rows.length>1)return null
     const run=rows[0]?.run_id
-    const prior=previous&&reader.read('SELECT status,completed_at FROM @pruns WHERE thread_id=? AND run_id=?',thread,previous)[0]
+    const prior=previous&&reader.read(`SELECT status,completed_at,
+      NOT EXISTS(SELECT 1 FROM @pruns n WHERE n.thread_id=r.thread_id AND n.run_id<>r.run_id
+        AND n.ordinal>=r.ordinal AND n.status<>'queued') AS latest
+      FROM @pruns r WHERE thread_id=? AND run_id=?`,thread,previous)[0]
     return {thread,address:link.address,root:link.originRoot,project,run,id:run?proof(f,link,run):null,
-      stopRequested:!!previous&&archive.s.pref('stop:'+f.id)?.id===proof(f,link,previous),
+      latest:prior?.latest===1,stopRequested:!!previous&&archive.s.pref('stop:'+f.id)?.id===proof(f,link,previous),
       previous:prior?.completed_at?prior.status:inProgress.has(prior?.status)?'working':null}
   }catch{return null}
   finally{reader?.close()}
@@ -144,7 +147,7 @@ export function interruptRequest(ws,live,claim){
   })
 }
 
-export async function stopFollowed(actions,thread,expected,openSession=sourceSocket){
+export async function stopFollowed(actions,thread,expected,openSession=sourceSocket,reserve){
   const {store,archive,emit}=actions
   const f=store.getThread(thread)
   requireThat(openSession!==sourceSocket||archive.source===join(source,'statev2.sqlite'),missing)
@@ -155,14 +158,23 @@ export async function stopFollowed(actions,thread,expected,openSession=sourceSoc
     requireThat(enabled(store,store.must('projects',f.project),'bridget')&&followedTurn(archive,store.getThread(thread))?.id===expected,missing)
   }
   check()
-  let ws,emitted=false
+  let ws,emitted=false,issued
   try{
     ws=await openSession().catch(()=>{throw Error('Le poste ne peut pas vérifier sa liaison avec le fil. Aucun arrêt transmis.')})
     await interruptRequest(ws,live,command=>{
       check()
-      store.setPref(key,{id:expected,command})
+      const priority=reserve?.()
+      store.setPref(key,{id:expected,command,...(priority?{priority}:{})})
+      issued=command
       emitted=true
       emit({type:'text',thread})
+    })
+    if(reserve)store.transaction(()=>{
+      const proof=store.pref(key)
+      requireThat(proof.command===issued&&proof.id===expected,missing)
+      reserve()
+      store.setPref(key,{...proof,confirmed:true})
+      store.waiting.mark(proof.priority.id,'held')
     })
     return {requested:true}
   }catch(error){

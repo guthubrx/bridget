@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
 import { publicEvents } from '../main/bridge.mjs'
-import { createReceiptReader } from '../renderer/checks.mjs'
+import { checkConnection,createReceiptReader,recentReceipts } from '../renderer/checks.mjs'
 
 test('une liaison lente ne retarde pas les décisions des autres projets, même à la lecture suivante',async()=>{
   const read=createReceiptReader()
@@ -122,4 +122,158 @@ test('une publication du tour final, sans aperçus ni accès depuis un autre fil
   await assert.rejects(archive.publication({id:f.id,message,event:event-1}))
   assert.equal(archive.catalogue({id:f.id}).length,1)
   assert.equal(archive.catalogue({id:other.id}).length,0)
+})
+
+test('le contrôle périodique dépasse la fenêtre visible malgré les arrivées et les contrôles immédiats',async t=>{
+  const s=new Store(':memory:'),p=s.project('/projet')
+  t.after(()=>s.close())
+  const a=s.agent(p.id,{kind:'auto',name:'Lecture'}),f=s.newThread(a.id)
+  const add=(i,phase='accepted')=>s.run(`INSERT INTO jobs(key,thread,project,kind,phase,payload,started)
+    VALUES(?,?,?,'message',?,'{}',?)`,String(i),f.id,p.id,phase,i)
+  for(let i=1;i<=247;i++)add(i)
+  for(const [i,phase] of ['finished','cancelled','failed','refused','emitted'].entries())add(500+i,phase)
+  assert.equal(s.pendingJobs().length,200)
+  const seen=new Set(),read=createReceiptReader()
+  let busy=0
+  for(let i=0;i<14;i++){
+    const check=async j=>{
+      busy++
+      seen.add(Number(j.key))
+      return j.key!=='15'
+    }
+    busy=0
+    await read(s.receiptProjects(),check,{page:(...args)=>s.receiptPage(...args)})
+    assert.ok(busy<=20)
+    await read([{project:'autre',key:'direct'}],async()=>true,{early:true})
+    add(600+i)
+  }
+  assert.equal([...seen].filter(n=>n<=247).length,247)
+  assert.equal([...seen].filter(n=>n>=500&&n<600).length,0)
+})
+
+test('362 - une réponse tardive de connexion ne confirme que le projet demandé',async()=>{
+  const s={online:new Map(),p:{id:'initial'}}
+  const pending=Promise.withResolvers(),calls=[]
+  const api={connect:({id})=>{calls.push(id);return pending.promise}}
+  const first=checkConnection(s,api,s.p.id)
+  await checkConnection(s,api,s.p.id)
+  s.p={id:'suivant'}
+  pending.resolve({connected:true})
+  await first
+  assert.deepEqual([...s.online],[['initial',true]])
+  await checkConnection(s,api,s.p.id)
+  assert.deepEqual(calls,['initial','suivant'])
+  assert.equal(s.online.get('suivant'),true)
+})
+
+for(const late of ['succès','refus']){
+  test('362 - un ancien contrôle ne remplace jamais celui du retour en ligne, '+late,async()=>{
+    const s={online:new Map(),p:{id:'projet'}}
+    const first=Promise.withResolvers(),next=Promise.withResolvers(),requests=[first,next],errors=[]
+    const check=()=>checkConnection(s,{connect:()=>requests.shift().promise},s.p.id,e=>errors.push(e))
+    const old=check()
+    s.online.clear()
+    s.offline=true
+    await check()
+    assert.equal(requests.length,1)
+    s.offline=false
+    const active=check()
+    if(late==='succès')first.resolve({connected:true})
+    else first.reject(Error('Ancien refus'))
+    await old
+    assert.deepEqual(errors,[])
+    assert.ok(s.online.has(s.p.id))
+    assert.notEqual(s.online.get(s.p.id),true)
+    next.resolve({connected:false})
+    await active
+    assert.equal(s.online.has(s.p.id),false)
+  })
+}
+
+test('362 - un refus de connexion du projet précédent ne perturbe pas le nouveau fil',async()=>{
+  const s={online:new Map(),p:{id:'initial'}}
+  const errors=[]
+  const failed=id=>checkConnection(s,{connect:async()=>{throw Error('refus')}},id,e=>errors.push(e.message))
+  const first=failed(s.p.id)
+  s.p={id:'suivant'}
+  await first
+  assert.deepEqual(errors,[])
+  await failed(s.p.id)
+  assert.deepEqual(errors,['refus'])
+  assert.equal(s.online.size,0)
+})
+
+test('362 - la version du poste ne vient ni du portail ni d’une autre destination',async()=>{
+  const {versionsFor}=await import('../renderer/checks.mjs')
+  const reply={desktop:{id:'atelier',version:'1.4.100'},runningBuild:'530243748e8a'}
+  assert.deepEqual(versionsFor('1.4.109','atelier',reply),
+    {view:'1.4.109',owner:'1.4.100',different:true,build:'530243748e8a'})
+  assert.deepEqual(versionsFor('1.4.109','autre',reply),
+    {view:'1.4.109',owner:null,different:false,build:null})
+  assert.equal(versionsFor('1.4.100','atelier',reply).different,false)
+  assert.equal(versionsFor('1.4.100','atelier',null).owner,null)
+  assert.equal(versionsFor('1.4.100','atelier',{...reply,runningBuild:'profil privé'}).build,null)
+})
+
+test('362 - le reçu en vol reste prioritaire malgré les pages anciennes et une liaison occupée',async()=>{
+  const recent=recentReceipts(),read=createReceiptReader()
+  const gate=Promise.withResolvers(),seen=[]
+  const busy=read([{key:'ancien',project:'p'}],()=>gate.promise)
+  const lookup=key=>({key,project:'p',kind:'message',phase:'accepted'})
+  recent.add('récent',0)
+  async function step(t){
+    const jobs=recent.take(t,lookup)
+    await read(jobs,j=>seen.push(j.key),{early:true})
+  }
+  await step(75)
+  assert.deepEqual(seen,[])
+  gate.resolve()
+  await busy
+  await step(225)
+  assert.deepEqual(seen,['récent'])
+  recent.add('récent',230)
+  await step(300)
+  await step(525)
+  assert.deepEqual(seen,['récent','récent'])
+  recent.take(1125,key=>({...lookup(key),phase:'delivered'}))
+  assert.equal(recent.size,0)
+})
+
+test('362 - le suivi rapide reste borné même sans preuve et laisse la pagination intacte',async()=>{
+  const recent=recentReceipts()
+  for(let i=0;i<80;i++)recent.add(i,0)
+  assert.equal(recent.size,20)
+  const lookup=key=>({key,kind:'message',phase:'unknown'})
+  const rows=[]
+  for(let t=75;t<=2400;t+=75)rows.push(...recent.take(t,lookup))
+  assert.equal(recent.size,0)
+  assert.equal(rows.length,100)
+  assert.equal(rows.filter(j=>j.key===79).length,5)
+  recent.add('clôturé',2500)
+  recent.add('mission',2500)
+  recent.add('disparu',2500)
+  recent.add('activité',2500)
+  const phases={clôturé:'finished',mission:'working',activité:'delivered'}
+  assert.deepEqual(recent.take(2575,key=>phases[key]?{...lookup(key),phase:phases[key]}:null).map(j=>j.key),['activité'])
+  assert.equal(recent.size,0)
+  recent.add('fin',3000)
+  assert.deepEqual(recent.take(3100,null),[])
+  assert.equal(recent.size,1)
+  assert.deepEqual(recent.take(6500,null),[])
+  assert.equal(recent.size,0)
+})
+
+test('362 - un écran lent ou une mesure absente ne valide pas les délais',async()=>{
+  const {checkDelays,screenLimits}=await import('./delais.mjs')
+  assert.deepEqual(screenLimits,{reaction:50,visual:250,open:200,online:3000})
+  const frames=Object.fromEntries(Object.entries(screenLimits).map(([name,value])=>
+    [name,{count:100,failed:0,p95Ms:value,p99Ms:value+1}]))
+  checkDelays(frames,screenLimits)
+  for(const [stage,row] of Object.entries(frames)){
+    for(const patch of [{count:0},{failed:1},{p95Ms:null},{p99Ms:NaN},{p95Ms:row.p95Ms+1},{p99Ms:row.p95Ms-1}]){
+      assert.throws(()=>checkDelays({...frames,[stage]:{...row,...patch}},screenLimits),new RegExp(stage))
+    }
+    assert.throws(()=>checkDelays({...frames,[stage]:undefined},screenLimits),new RegExp(stage))
+  }
+  assert.throws(()=>checkDelays(frames,screenLimits,101),/incomplet/)
 })

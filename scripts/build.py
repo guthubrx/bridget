@@ -1719,9 +1719,27 @@ def calculation_slot():
         os.close(fd)
 
 
+def command_duration(value):
+    """Durée fixée avant le premier départ, indépendante des battements SSH."""
+    if type(value) is not int or not 1 <= value <= 86400:
+        raise ValueError("Durée de commande attendue en secondes, entre 1 et 86400.")
+    return value
+
+
+def remote_command_metadata():
+    raw = os.environ.get("BRIDGET_BUILD_DURATION_SECS", "3600")
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", raw):
+        raise ValueError("BRIDGET_BUILD_DURATION_SECS doit être une durée entière en secondes.")
+    # Un attribut de traçabilité ne constitue jamais une autorisation d'arrêt.
+    owner = os.environ.get("BRIDGET_AGENT_INSTANCE_ID")
+    return {"duration_secs": command_duration(int(raw)), "command_id": os.urandom(16).hex(),
+            "author_instance": owner if owner and re.fullmatch(r"[a-zA-Z0-9._:-]{1,160}", owner) else None}
+
+
 REMOTE_GUARDIAN_SCRIPT = r"""#!/usr/bin/env python3
 import contextlib
 import stat
+import re
 import fcntl
 import hashlib
 import json
@@ -1738,7 +1756,7 @@ from pathlib import Path
 
 RESULT_PREFIX = "BRIDGET_HEAVY_WORK_RESULT:"
 """ + "\n".join(inspect.getsource(fn) for fn in (
-    find_bridget_bin, call_bridget_heavy_work, local_build_host, local_build_role,
+    command_duration, find_bridget_bin, call_bridget_heavy_work, local_build_host, local_build_role,
     shared_mac_command, check_calculation_stop, calculation_slot,
 )) + r"""
 
@@ -1754,23 +1772,38 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def kill_process_group(proc, grace_secs):
-    if proc is None or proc.poll() is not None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    deadline = time.monotonic() + grace_secs
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.1)
-    if proc.poll() is None:
+# Le témoin reste chef du groupe privé jusqu'au dernier signal. Le processus
+# du programme peut se terminer avant ses propres enfants. Un PID relu sur
+# disque ne donne jamais le droit d'envoyer un signal.
+GROUP_LEADER = r'''
+import os, select, signal, subprocess, sys
+if os.getsid(0) != os.getpid() or os.getpgrp() != os.getpid():
+    raise RuntimeError("groupe privé non vérifié")
+# La disposition personnalisée est réinitialisée par exec dans le programme.
+signal.signal(signal.SIGTERM, lambda *_: None)
+if select.select([0], [], [], 0)[0]:
+    sys.exit(125)
+child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+while child.poll() is None:
+    if select.select([0], [], [], 0.1)[0]:
+        break
+# Fin du programme ou perte du canal privé du gardien. Aucun arrêt forcé.
+os.killpg(os.getpgrp(), signal.SIGTERM)
+rc = child.wait()
+sys.exit(rc if rc >= 0 else 128 - rc)
+'''
+
+
+def group_closed(pgid, grace):
+    end = time.monotonic() + grace
+    while True:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, 0)
         except ProcessLookupError:
-            pass
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
 
 
 def main():
@@ -1791,9 +1824,7 @@ def main():
     src_dir = work_dir / "src"
     phase_times = {}
     aborted_reason = [None]
-    active_proc = [None]
     stop_heartbeat = threading.Event()
-    proc_lock = threading.Lock()
 
     def heartbeat_watcher():
         last_beat = time.monotonic()
@@ -1806,19 +1837,13 @@ def main():
                     data = os.read(sys.stdin.fileno(), 4096)
                     if not data:
                         aborted_reason[0] = "stdin_eof"
-                        with proc_lock:
-                            kill_process_group(active_proc[0], kill_grace)
                         return
                     last_beat = time.monotonic()
                 elif time.monotonic() - last_beat >= heartbeat_timeout:
                     aborted_reason[0] = "heartbeat_timeout"
-                    with proc_lock:
-                        kill_process_group(active_proc[0], kill_grace)
                     return
-        except OSError:
+        except (OSError, ValueError):
             aborted_reason[0] = "stdin_error"
-            with proc_lock:
-                kill_process_group(active_proc[0], kill_grace)
         finally:
             try:
                 sel.close()
@@ -1829,6 +1854,8 @@ def main():
     hb_thread.start()
 
     result = {
+        "group_closed": True,
+        "command_id": cfg.get("command_id", os.urandom(16).hex()),
         "ok": False,
         "error": None,
         "binary_path": None,
@@ -1838,6 +1865,14 @@ def main():
         "maintenance_warnings": [],
     }
     try:
+        duration = command_duration(cfg.get("duration_secs", 3600))
+        expires = time.monotonic() + duration
+        wall_deadline = int(time.time()) + duration
+        author = cfg.get("author_instance")
+        if not re.fullmatch(r"[0-9a-f]{32}", result["command_id"]):
+            raise ValueError("Identifiant de commande invalide.")
+        if author is not None and not re.fullmatch(r"[a-zA-Z0-9._:-]{1,160}", author):
+            raise ValueError("Identité de commande invalide.")
         check_calculation_stop()
         t0 = time.monotonic()
         if not custom_command:
@@ -1869,7 +1904,14 @@ def main():
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(lock_fd, "r+") as lock_file, calculation_slot():
             t_lock = time.monotonic()
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            while not aborted_reason[0]:
+                if time.monotonic() >= expires:
+                    raise RuntimeError("command_deadline avant prise du verrou")
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
             phase_times["lock_wait_s"] = round(time.monotonic() - t_lock, 2)
 
             if aborted_reason[0]:
@@ -1881,6 +1923,9 @@ def main():
             env["CARGO_TARGET_DIR"] = str(cache_dir)
             env["BRIDGET_BUILD_ID"] = build_id
             env["BRIDGET_BUILD_OWNER"] = owner_sha
+            env["BRIDGET_COMMAND_ID"] = result["command_id"]
+            env["BRIDGET_COMMAND_AUTHOR"] = author or "build:" + owner_sha
+            env["BRIDGET_COMMAND_DEADLINE"] = str(wall_deadline)
             if sys.platform == "darwin":
                 env.setdefault("MACOSX_DEPLOYMENT_TARGET", "11.0")
 
@@ -1900,22 +1945,31 @@ def main():
                 cmd = shared_mac_command(cmd, env)
             check_calculation_stop()
             t_compile = time.monotonic()
-            with proc_lock:
-                if aborted_reason[0]:
-                    raise RuntimeError(f"interrompu ({aborted_reason[0]})")
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=run_cwd,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=sys.stderr,
-                    stderr=sys.stderr,
-                    start_new_session=True,
-                )
-                active_proc[0] = proc
-            rc = proc.wait()
-            with proc_lock:
-                active_proc[0] = None
+            if aborted_reason[0] or t_compile >= expires:
+                raise RuntimeError(f"interrompu ({aborted_reason[0] or 'command_deadline'})")
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", GROUP_LEADER, *cmd],
+                cwd=run_cwd, env=env, stdin=subprocess.PIPE, stdout=sys.stderr,
+                stderr=sys.stderr, start_new_session=True,
+            )
+            result["group_closed"] = False
+            with proc.stdin:
+                while proc.poll() is None and not aborted_reason[0]:
+                    if time.monotonic() >= expires:
+                        aborted_reason[0] = "command_deadline"
+                        break
+                    time.sleep(0.1)
+            # La fermeture du tube demande un arrêt normal. Garder le verrou
+            # tant que le programme n'a pas terminé.
+            try:
+                rc = proc.wait(timeout=kill_grace)
+            except subprocess.TimeoutExpired:
+                print(f"Fin non confirmée pour {result['command_id']}. Verrou conservé jusqu'à la fin du programme.",
+                      file=sys.stderr, flush=True)
+                rc = proc.wait()
+            result["group_closed"] = group_closed(proc.pid, kill_grace)
+            if not result["group_closed"]:
+                raise RuntimeError("Fin du groupe non confirmée. Conserver le dossier pour vérification.")
             phase_times["compile_s"] = round(time.monotonic() - t_compile, 2)
             if aborted_reason[0]:
                 raise RuntimeError(f"compilation arrêtée par le gardien ({aborted_reason[0]})")
@@ -1998,7 +2052,7 @@ def main():
     finally:
         stop_heartbeat.set()
         # Ne supprimer que le dossier source temporaire et l'archive (jamais le cache ni .heavy-work.lock).
-        if not custom_command:
+        if not custom_command and result["group_closed"]:
             shutil.rmtree(src_dir, ignore_errors=True)
             try:
                 if archive_path.exists():
@@ -2078,6 +2132,23 @@ def _release_lease_safely(lease_id):
         log(f"avertissement : libération du bail {lease_id} non confirmée ({info})")
 
 
+def guardian_receipt(output, status, command_id):
+    """Une seule preuve de fin autorise le retrait du dossier, même en cas d'échec."""
+    if status != 0:
+        return None
+    lines = [line for line in output.splitlines() if line.startswith(HEAVY_WORK_RESULT_PREFIX.encode())]
+    if len(lines) != 1:
+        return None
+    try:
+        row = json.loads(lines[0][len(HEAVY_WORK_RESULT_PREFIX):])
+    except (ValueError, UnicodeError):
+        return None
+    if (isinstance(row, dict) and row.get("command_id") == command_id
+            and row.get("group_closed") is True and type(row.get("ok")) is bool):
+        return row
+    return None
+
+
 def execute_remote_build(
     repo,
     cargo_args,
@@ -2102,8 +2173,11 @@ def execute_remote_build(
         renew_thread.start()
 
     remote_work_dir = None
+    can_clean = True
     phases = {}
     try:
+        metadata = remote_command_metadata()
+        prefix = "/tmp/bridget-heavy-work-" + metadata["command_id"] + "-"  # noqa: S108 - mktemp -d distant, privé et vérifié
         with tempfile.TemporaryDirectory(prefix="bridget-heavy-local-") as tmp_str:
             tmp_dir = Path(tmp_str)
             archive_local = tmp_dir / "source.tar"
@@ -2114,17 +2188,21 @@ def execute_remote_build(
 
             # Créer un dossier temporaire privé 0700 sur l'hôte distant.
             mk_res = subprocess.run(
-                [*ssh_prefix, "umask 077 && mktemp -d /tmp/bridget-heavy-work-XXXXXX"],
+                [*ssh_prefix, f"umask 077 && mktemp -d {prefix}XXXXXX"],
                 capture_output=True, text=True, check=False, timeout=20,
             )
             if mk_res.returncode != 0 or not mk_res.stdout.strip():
                 raise RuntimeError(f"impossible de créer le dossier temporaire distant : {mk_res.stderr.strip()}")
-            remote_work_dir = mk_res.stdout.strip().splitlines()[-1]
+            folder = mk_res.stdout.strip()
+            if not re.fullmatch(re.escape(prefix) + r"[A-Za-z0-9]{6}", folder):
+                raise RuntimeError("Dossier distant non vérifié. Aucun dépôt ni retrait.")
+            remote_work_dir = folder
             remote_archive = f"{remote_work_dir}/source.tar"
             remote_guardian = f"{remote_work_dir}/guardian.py"
             remote_cfg = f"{remote_work_dir}/config.json"
 
             cfg_payload = json.dumps({
+                **metadata,
                 "machine_id": machine_id,
                 "work_dir": remote_work_dir,
                 "archive_path": remote_archive,
@@ -2173,6 +2251,7 @@ def execute_remote_build(
                 *ssh_prefix,
                 f"python3 {shlex.quote(remote_guardian)} {shlex.quote(remote_cfg)}",
             ]
+            can_clean = False
             proc = subprocess.Popen(
                 guardian_cmd,
                 stdin=subprocess.PIPE,
@@ -2207,11 +2286,12 @@ def execute_remote_build(
                 except OSError:
                     pass
 
-            remote_result = None
-            for line in stdout_bytes.decode(errors="replace").splitlines():
-                if line.startswith(HEAVY_WORK_RESULT_PREFIX):
-                    remote_result = json.loads(line[len(HEAVY_WORK_RESULT_PREFIX):])
-            if not remote_result or not remote_result.get("ok"):
+            remote_result = guardian_receipt(stdout_bytes, proc.returncode, metadata["command_id"])
+            can_clean = remote_result is not None
+            if not can_clean:
+                raise RuntimeError(f"Fin distante non confirmée pour {metadata['command_id']}. "
+                                   f"Conserver {remote_work_dir} sur {machine_id} et vérifier avant toute reprise.")
+            if not remote_result.get("ok"):
                 err = (remote_result or {}).get("error") or f"gardien distant terminé avec code {proc.returncode}"
                 raise RuntimeError(f"compilation distante sur {machine_id} échouée : {err}")
 
@@ -2266,8 +2346,12 @@ def execute_remote_build(
         stop_renew.set()
         if renew_thread is not None:
             renew_thread.join(timeout=2)
-        _release_lease_safely(lease_id)
-        if remote_work_dir:
+        if can_clean:
+            _release_lease_safely(lease_id)
+        else:
+            log(f"Fin incertaine sur {machine_id}. Dossier conservé, sans libération anticipée du bail. "
+                f"Vérifier la commande {metadata['command_id']} et son groupe avant de reprendre.")
+        if remote_work_dir and can_clean:
             try:
                 subprocess.run(
                     [*ssh_prefix, f"rm -rf {shlex.quote(remote_work_dir)}"],

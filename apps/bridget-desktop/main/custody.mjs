@@ -1,12 +1,12 @@
 // Une seule ligne par agent, modifiée dans les mêmes transactions que ses
 // données. Les gardes SQLite protègent aussi les travaux hors fenêtre.
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { requireThat } from './store.mjs'
+import { requireThat } from './validation.mjs'
 
 const locked='Transfert en cours ou terminé. Cette copie est en lecture seule.'
 const stale='Le poste responsable a changé. Actualisez le fil avant de poursuivre.'
 const byId=new Set(['editThread','removeThread','draft','appendExcerpt','changeTarget','back','link'])
-const byThread=new Set(['send','previewProtected','sendProtected','queueOffline','fork','attachIncoming','silenioForget','writeCode'])
+const byThread=new Set(['migrationPreview','send','previewProtected','sendProtected','queueOffline','fork','attachIncoming','silenioForget','writeCode'])
 const context=new AsyncLocalStorage()
 
 export function installCustody(store){
@@ -52,6 +52,7 @@ export function writable(store,id,generation){
 export function guardCommand(store,{name,params:q},execute){
   let agent
   if(name==='agent')agent=q.data?.id
+  else if(['profileMailbox','profileWakeInfo','profileWake'].includes(name))agent=q.profile
   else if(name==='newThread')agent=q.agent
   else if(byId.has(name))agent=store.getThread(q.id).agent
   else if(byThread.has(name))agent=store.getThread(q.thread).agent

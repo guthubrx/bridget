@@ -88,8 +88,12 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
   for(const peer of peers.values()){
     // maxCachedSessions:0 garantit que checkServerIdentity vérifie l'empreinte à chaque poignée de main TLS.
     peer.checkIdentity=(name,cert)=>checkServerIdentity(name,cert)||(cert.fingerprint256===peer.fp?undefined:Error(unverified))
-    peer.readAgent=new Agent({keepAlive:true,maxSockets:6,maxFreeSockets:2,keepAliveMsecs:30000,maxCachedSessions:0,
+    const pool=(maxSockets,maxFreeSockets=1)=>new Agent({keepAlive:true,maxSockets,maxFreeSockets,keepAliveMsecs:30000,maxCachedSessions:0,
       ...identity,ca:[peer.cert],checkServerIdentity:peer.checkIdentity})
+    // Les consultations longues ne doivent pas bloquer le fil et ses reçus.
+    // Même plafond total de six lectures par pair. Les écritures restent séparées.
+    peer.readAgent=pool(4)
+    peer.threadAgent=pool(2,2)
   }
   const peerStreams=new Set()
   const peerWatchers=new Map()
@@ -155,7 +159,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
       'Ce poste ne présente que des applications.')
     const data=JSON.stringify({version,from:id,to,op,device,body})
     requireThat(Buffer.byteLength(data)<=max,'Appel trop volumineux. Réduisez la taille de l’envoi.')
-    const selected=readOnly||op==='view'&&body?.name==='browser'?{host:peer.host,port:peer.port,servername:dns(to),agent:peer.readAgent}:
+    const selected=readOnly||op==='view'&&body?.name==='browser'?{host:peer.host,port:peer.port,servername:dns(to),agent:op==='view'&&['thread','receipt'].includes(body?.name)?peer.threadAgent:peer.readAgent}:
       {...identity,ca:[peer.cert],host:peer.host,port:peer.port,servername:dns(to),agent:false,checkServerIdentity:peer.checkIdentity}
     const started=performance.now()
     return new Promise((resolve,reject)=>{
@@ -209,7 +213,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
   }
   async function consult(to,q,device){
     const summary=q.name==='tree'||q.name==='thread'&&Object.keys(q.params).every(k=>k==='id'||k==='_expectedStation')&&q.params.id
-    const read=['tree','thread','changes','stations','piece','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','directory','diagnostics'].includes(q.name)||
+    const read=['tree','thread','receipt','changes','stations','piece','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','directory','diagnostics'].includes(q.name)||
       q.name==='storageMaintenance'&&q.params?.action!=='run'
     const request=async()=>{
       try{return await invoke(to,'view',q,device,read)}
@@ -357,7 +361,10 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
         watcher.req?.destroy()
       }
       peerWatchers.clear()
-      for(const peer of peers.values())peer.readAgent?.destroy()
+      for(const peer of peers.values()){
+        peer.readAgent.destroy()
+        peer.threadAgent.destroy()
+      }
       await pending
       if(server.listening){
         server.closeIdleConnections?.()

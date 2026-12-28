@@ -1,3 +1,5 @@
+import {checkConnection,versionsFor} from './checks.mjs'
+import {frameSummary} from './timings.mjs'
 import {families,preferred,rememberLink} from './link-choice.mjs'
 import {storage} from './ui.mjs'
 import { fontSettings } from './typography.mjs'
@@ -55,7 +57,7 @@ function clearOffline(){
   const linked={directory:'bridget',subagent:'bridget',kairn:'kairn',iris:'iris'}
   s.tabs=s.tabs.filter(t=>!linked[t.type]||enabled(linked[t.type]))
   if(s.panel&&!s.tabs.includes(s.panel))go('closePanel').catch(fail)
-  if(enabled('bridget'))api.connect({id:s.p.id}).then(r=>s.online.set(s.p?.id,r.connected)).catch(e=>toast(e.message,true))
+  if(enabled('bridget'))checkConnection(s,api,s.p.id,e=>toast(e.message,true))
 }
 function general(host){
   switcher(host,'Confirmer l’arrêt d’une réponse','Demander confirmation quand vous cliquez sur le bouton Arrêter dans la zone de saisie.',s.prefs.confirmStop===true,v=>write({confirmStop:v}))
@@ -326,11 +328,11 @@ function humanBytes(bytes){
   return n+' octets'
 }
 function humanMs(ms){
+  if(ms==null||!Number.isFinite(Number(ms))||Number(ms)<0)return 'Non mesuré'
   const n=Number(ms)
-  if(!Number.isFinite(n)||n<0)return '< 1 ms'
-  if(n<0.5)return '< 1 ms'
-  if(n<1000)return Math.round(n)+' ms'
-  return (n/1000).toFixed(1).replace('.',',')+' s'
+  if(n<0.5)return '<\u00a01\u00a0ms'
+  if(n<1000)return Math.round(n)+'\u00a0ms'
+  return (n/1000).toFixed(1).replace('.',',')+'\u00a0s'
 }
 const HUMAN_RPC_NAMES={
   tree:'Lecture des dossiers',thread:'Ouverture de conversation',list:'Recherche dans les conversations',
@@ -656,19 +658,42 @@ function settings(id='',node){
           button('settingsOverview','MessagesSquare','Mes demandes au support','Consulter les réponses ou signaler un problème.','outlined','incidents')+'</div>'
       })]:[]),
     section('about','À propos','Bridget','info',30,['version','données','stockage','rayon x','latence','performance','délais'],async host=>{
+      const station=current,project=s.p?.id
       const [ver,diag,st]=await Promise.all([
         api.version(),
-        api.diagnostics?.({limit:15}).catch(()=>null),
+        api.diagnostics?.({limit:15,versionProject:project}).catch(()=>null),
         api.storageMaintenance?.({action:'status'}).catch(()=>null)
       ])
+      if(current!==station||s.p?.id!==project)return
+      const versions=versionsFor(ver,station?.id,diag)
+      const versionRows=station?'<div class="stack" data-versions>'+
+        '<div class="detail"><span>Bureau sur '+esc(station.label)+'</span><strong>'+esc(versions.owner||'Version non confirmée')+'</strong></div>'+
+        (versions.different?note('Les versions diffèrent. Les fonctions disponibles dépendent du poste qui conserve le fil.'):'')+
+        (project?'<div class="detail"><span>Service du projet</span><strong>'+esc(versions.build||'Version non confirmée')+'</strong></div>':'')+
+        '</div>':''
       const sum=diag?.summary
       const perfRows=[]
       if(sum?.rpcCount>0){
-        perfRows.push('<div class="detail"><span>Commandes locales (médiane / P95)</span><strong>'+humanMs(sum.rpcP50Ms)+' / '+humanMs(sum.rpcP95Ms)+'</strong></div>')
+        perfRows.push('<div class="detail"><span>Commandes locales (médiane)</span><strong>'+humanMs(sum.rpcP50Ms)+'</strong></div>')
+        perfRows.push('<div class="detail"><span>Délai pour 95 % des commandes</span><strong>'+humanMs(sum.rpcP95Ms)+'</strong></div>')
       }
       if(sum?.peerCount>0){
-        perfRows.push('<div class="detail"><span>Liaisons inter-postes (médiane)</span><strong>'+humanMs(sum.peerP50Ms)+'</strong></div>')
+        perfRows.push('<div class="detail"><span>Liaisons entre postes (médiane)</span><strong>'+humanMs(sum.peerP50Ms)+'</strong></div>')
       }
+      const measurements={...sum?.stages,...frameSummary()}
+      const stages={reaction:'Clic et mise à jour des commandes',storage:'Écriture locale',piece:'Transfert des pièces',
+        localReceipt:'Reçu observé sur le même poste',peerRoundTrip:'Envoi entre postes, aller et retour',
+        remoteReceipt:'Reçu observé sur un autre poste',wakeStart:'Du rappel prévu à sa mise en file',workStart:'Début du travail observé',
+        visual:'Actualisation du fil',open:'Ouverture du fil',online:'Retour du réseau et actualisation'}
+      const timings=Object.entries(stages).map(([key,title])=>{
+        const m=measurements[key]
+        if(!m?.count&&!m?.failed)return ''
+        const duration=m.count?humanMs(m.p95Ms)+' / '+humanMs(m.p99Ms):'Aucun succès'
+        const sample=[m.count?m.count+' mesure'+(m.count>1?'s':''):'',m.failed?m.failed+' échec'+(m.failed>1?'s':''):''].filter(Boolean).join(', ')
+        return '<div class="detail"><span>'+title+' · '+esc(sample)+'</span><strong>'+esc(duration)+'</strong></div>'
+      }).join('')
+      if(timings)perfRows.push('<details><summary>Délais observés, seuils à 95 % et à 99 %</summary>'+
+        note('Mesures récentes du poste et de cette fenêtre. Les reçus incluent le temps de vérification. Les étapes sans mesure sont masquées.')+timings+'</details>')
       if(st?.dbBytes>0){
         perfRows.push('<div class="detail"><span>Stockage local des conversations</span><strong>'+humanBytes(st.dbBytes)+(st.retentionDays?' · ménage à '+st.retentionDays+(st.retentionDays>1?' jours':' jour'):'')+'</strong></div>')
       }
@@ -682,7 +707,7 @@ function settings(id='',node){
       const slowHtml=slow.length?'<div class="stack"><h3>Opérations récentes les plus longues</h3><div>'+
         slow.map(([label,ms])=>'<div class="detail"><span>'+esc(label)+'</span><strong>'+humanMs(ms)+'</strong></div>').join('')+
         '</div></div>':''
-      host.innerHTML='<h3>Bridget Desktop '+esc(ver)+'</h3>'+
+      host.innerHTML='<h3>'+ (browser?'Portail Bridget':'Bridget Desktop')+' '+esc(versions.view||'')+'</h3>'+versionRows+
         note('Les profils, conversations, pièces et brouillons sont conservés sur '+(current?.label||'ce Mac')+'. Les dossiers de projet restent à leur emplacement.')+
         (perfRows.length?'<div class="stack"><h3>Rayon X du poste</h3><div>'+perfRows.join('')+'</div></div>':
           note('Aucune mesure enregistrée pour le moment sur ce poste.'))+

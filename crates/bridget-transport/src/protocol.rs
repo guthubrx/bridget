@@ -191,6 +191,75 @@ pub const CONTROL_STATE_CONTRACT_VERSION: u16 = 1;
 /// Version du contrat de boîte de réception humaine (SPEC-087).
 pub const HUMAN_INBOX_CONTRACT_VERSION: u16 = 1;
 
+/// Une lettre du profil. Aucune commande ni autorité du relais.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalPacket {
+    pub delivery: String,
+    pub sender: String,
+    pub reference: String,
+    pub body: String,
+}
+
+/// Seule la liaison authentifiée du projet peut demander une réservation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopAddressRequest {
+    pub profile: String,
+    pub generation: i64,
+    pub operation: DesktopAddressOperation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopAddressOperation {
+    ScheduleWake {
+        address: String,
+        revision: i64,
+        schedule: String,
+        due: i64,
+        label: String,
+    },
+    CancelWake {
+        address: String,
+        revision: i64,
+        schedule: String,
+        due: i64,
+    },
+    CollectWake {
+        address: String,
+        revision: i64,
+        schedule: String,
+    },
+    ConfirmWake {
+        address: String,
+        revision: i64,
+        schedule: String,
+    },
+    Pending {
+        after: Option<String>,
+    },
+    Reserve,
+    Read,
+    Archive {
+        address: String,
+        revision: i64,
+    },
+    Restore {
+        address: String,
+        revision: i64,
+    },
+    Collect {
+        address: String,
+        revision: i64,
+    },
+    Confirm {
+        address: String,
+        revision: i64,
+        delivery: String,
+    },
+}
+
 /// Capacité optionnelle du client idempotent. L'énumération fermée évite une
 /// dégradation silencieuse lorsqu'un client demande une capacité inconnue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,6 +287,7 @@ pub enum ClientCapability {
     HumanThreadViewRecentV1,
     CommunicationProjectsV1,
     DesktopThreadProjectV1,
+    DesktopAddressV1,
     SendIdempotent,
     /// Dépôt silencieux251 ; doit être négocié avant toute émission.
     SendInformationV1,
@@ -2057,6 +2127,12 @@ pub enum NativeDelegationRequest {
     },
     Cancel {
         task_id: String,
+    },
+    /// Libère seulement la garde du résultat observé, sans pouvoir annuler un tour.
+    ReleaseIdle {
+        task_id: String,
+        round: u32,
+        idle_deadline_at: i64,
     },
     CancelAdmission {
         request_id: String,
@@ -7172,6 +7248,11 @@ pub enum WrapperToDaemon {
     LedgerRead {
         request: LedgerReadRequest,
     },
+    /// L'opérateur et le projet sont déterminés par le maître.
+    #[serde(rename = "desktop_address")]
+    DesktopAddress {
+        request: DesktopAddressRequest,
+    },
     /// Signal de vie (périodique).
     Heartbeat,
     /// Demander la liste des agents connectés.
@@ -8305,6 +8386,37 @@ pub enum DaemonToWrapper {
     LedgerReadResult {
         outcome: LedgerReadOutcomeV1,
     },
+    #[serde(rename = "desktop_inbox_ready")]
+    DesktopInboxReady,
+    #[serde(rename = "desktop_wake_result")]
+    DesktopWakeResult {
+        profile: String,
+        generation: i64,
+        address: String,
+        revision: i64,
+        schedule: String,
+        due: i64,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    #[serde(rename = "desktop_inbox_profiles")]
+    DesktopInboxProfiles {
+        profiles: Vec<String>,
+        more: bool,
+    },
+    #[serde(rename = "desktop_address_result")]
+    DesktopAddressResult {
+        profile: String,
+        generation: i64,
+        address: String,
+        revision: i64,
+        archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        packet: Option<PersonalPacket>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed: Option<String>,
+    },
     #[serde(rename = "delegation_overview")]
     DelegationOverview {
         halted: bool,
@@ -8588,6 +8700,8 @@ pub struct LedgerReadFragment {
     pub body_bytes: u64,
     pub digest: String,
     pub fragment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_status: Option<LedgerDeliveryStatus>,
     pub next_offset: Option<u64>,
 }
 

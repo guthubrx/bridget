@@ -9,6 +9,11 @@ import {localHost} from './bridge.mjs'
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
 const lifetime=7*24*3600000
 const suffix=name=>/^\.(?:png|jpe?g|gif|webp|heic|avif|pdf|txt|csv|json|md|log|zip|docx|xlsx|pptx|mp[34]|mov|wav)$/i.test(extname(name))?extname(name).toLowerCase():'.bin'
+const copyPath=(dir,name,digest,id)=>join(dir,'piece-'+digest+'-'+id+suffix(name))
+// Même taille JSON que la copie locale. Seul le préfixe distant reste inconnu.
+export function minimumPiecePath(delivery,host,name){
+  return copyPath(host===delivery?.host?delivery.dir:'/',name,'0'.repeat(64),'0'.repeat(36))
+}
 const generated=/^piece-([a-f0-9]{64})-[a-f0-9-]{36}\.[a-z0-9]{1,6}$/
 const owned=info=>info.uid===process.getuid()&&!(info.mode&0o077)
 const wrongStation='Le poste de l’agent ne peut pas être confirmé.'
@@ -27,7 +32,7 @@ export class PieceDelivery {
     await mkdir(this.dir,{mode:0o700,recursive:true})
     const info=await lstat(this.dir)
     requireThat(info.isDirectory()&&owned(info),'Dossier de remise indisponible sur ce poste.')
-    const path=join(this.dir,'piece-'+digest+'-'+randomUUID()+suffix(name))
+    const path=copyPath(this.dir,name,digest,randomUUID())
     await writeFile(path,bytes,{flag:'wx',mode:0o400,flush:true})
     return {path,digest,size:bytes.length}
   }
@@ -39,7 +44,11 @@ export class PieceDelivery {
   }
   async deliver(host,name,bytes,permitted){
     requireThat(permitted(),changed)
-    if(host===this.host)return this.keep(name,bytes)
+    if(host===this.host){
+      const copy=await this.keep(name,bytes)
+      requireThat(permitted(),changed)
+      return copy
+    }
     requireThat(this.send&&host&&bytes.length>0,wrongStation)
     // Vérifier l'hôte réel du pair avant de lui transmettre le premier octet.
     const probe=await this.send(host,{probe:true})
@@ -50,6 +59,7 @@ export class PieceDelivery {
       const next=Math.min(total,at+partSize)
       const data=bytes.toString('base64',at,next)
       const receipt=await this.send(host,{transfer,digest,total,at,data,name:'piece'+suffix(name)})
+      requireThat(permitted(),changed)
       if(next<total){
         requireThat(receipt?.offset===next,'Remise de la pièce interrompue.')
         continue

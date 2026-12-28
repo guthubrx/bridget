@@ -281,6 +281,13 @@ if os_name == "Darwin":
     plist_path = os.path.join(home_dir, "Applications", "Bridget.app", "Contents", "Info.plist")
     if os.path.isfile(plist_path):
         try:
+            # Le reçu de construction appartient uniquement à cette application.
+            bundle = os.path.join(home_dir, "Applications", "Bridget.app")
+            program = os.path.join(bundle, "Contents", "MacOS", "bridget")
+            if not active or not os.path.samefile(active, program):
+                raise ValueError("Le lien du service désigne un autre programme.")
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", bundle],
+                           capture_output=True, check=True, timeout=8)
             with open(plist_path, "rb") as pf:
                 plist_data = plistlib.load(pf)
             raw_bn = plist_data.get("BridgetBuildName")
@@ -400,28 +407,74 @@ def check_remote_rollback_compatible(
         return False
     nonce = secrets.token_hex(16)
     script = f"""
-set -e
-OLD={shlex.quote(old_binary)}
-NEW={shlex.quote(new_binary)}
-[ -x "$OLD" ] || exit 11
-[ -x "$NEW" ] || exit 12
-OLD_REPORT=$("$OLD" formats report --nonce {nonce} 2>/dev/null || true)
-NEW_POLICY=$("$NEW" formats policy --json 2>/dev/null || true)
-python3 - "$OLD_REPORT" "$NEW_POLICY" <<'PY'
-import json, sys
-try:
-    old = json.loads(sys.argv[1])
-    pol = json.loads(sys.argv[2])
-except Exception:
-    print("false")
-    sys.exit(0)
-old_reads = set(old.get("reads") or [])
-req = set(pol.get("required_reads") or [])
-print("true" if (old_reads and req and req.issubset(old_reads)) else "false")
+python3 - {shlex.quote(old_binary)} {shlex.quote(new_binary)} {nonce} <<'PY'
+import hashlib, json, os, stat, subprocess, sys
+old, new, nonce = sys.argv[1:4]
+
+def digest(path):
+    meta = os.lstat(path)
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022
+            or not os.access(path, os.X_OK) or meta.st_size > 512*1024*1024):
+        sys.exit(11)
+    value = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024*1024), b""):
+            value.update(chunk)
+    return value.hexdigest()
+
+image, candidate = digest(old), digest(new)
+report = subprocess.run([old, "formats", "report", "--nonce", nonce], capture_output=True, timeout=15)
+if report.returncode or not 0 < len(report.stdout) <= 8192:
+    sys.exit(12)
+decision = subprocess.run(
+    [new, "formats", "validate-report", "--nonce", nonce, "--sha256", image],
+    input=report.stdout, capture_output=True, timeout=10)
+if (decision.returncode or json.loads(decision.stdout).get("valid") is not True
+        or digest(old) != image or digest(new) != candidate):
+    sys.exit(13)
+print("compatible")
 PY
 """
-    res = runner.run(script, timeout=20)
-    return res.returncode == 0 and res.stdout.strip().splitlines()[-1:] == ["true"]
+    res = runner.run(script, timeout=35)
+    return res.returncode == 0 and res.stdout.strip() == "compatible"
+
+
+def read_rollback_pointer(runner: HostRunner, expected: str | None, *, preserve: bool) -> str | None:
+    """Ne pas lancer le rangement si le retour conservé ne peut pas être établi."""
+    script = """
+python3 - <<'PY'
+import json, os, stat, sys
+from pathlib import Path
+home = Path.home()
+path = home / ".cache/bridget-core/update-host-state.json"
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as stream:
+    meta = os.fstat(fd)
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1
+            or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_size > 1024*1024):
+        sys.exit(11)
+    value = json.load(stream)["rollback"]
+if value is not None:
+    target = Path(value)
+    meta = target.lstat()
+    archive = home / ".local/lib/bridget-communication"
+    if (not target.is_absolute() or target.resolve() != target or target.parent.parent.parent != archive
+            or target.parts[-2:] != ("bin", "bridget") or not stat.S_ISREG(meta.st_mode)
+            or meta.st_uid != os.getuid() or meta.st_mode & 0o022 or not os.access(target, os.X_OK)):
+        sys.exit(12)
+print(json.dumps(value))
+PY
+"""
+    result = runner.run(script, timeout=10)
+    if result.returncode == 0:
+        try:
+            actual = json.loads(result.stdout)
+        except (ValueError, TypeError):
+            pass
+        else:
+            if (actual is None or isinstance(actual, str) and actual) and (preserve or actual == expected):
+                return actual
+    raise RuntimeError("Retour non confirmé après activation. Conserver les versions et vérifier l’état privé de mise à jour.")
 
 
 def select_binary_for_host(
@@ -1029,6 +1082,8 @@ with os.fdopen(lock_fd, "r+") as lf, contextlib.ExitStack() as cleanup:
         switched = True
         restart_services()
         verified = verify_services(active_expected_bin)
+        if json.loads(state_path.read_text(encoding="utf-8")).get("rollback") != data.get("rollback"):
+            raise RuntimeError("La version de retour a changé pendant la bascule.")
         mode = os.stat(state_path).st_mode & 0o777
         if mode != 0o600:
             raise RuntimeError(f"BAD_PERMS:{{oct(mode)}}")
@@ -1353,11 +1408,8 @@ PY
                 idx = parts.index("bridget-communication")
                 if idx + 1 < len(parts):
                     keep_names.add(parts[idx + 1])
-    rb_read = runner.run(
-        "python3 -c 'import json,os; print(json.load(open(os.path.expanduser(\"~/.cache/bridget-core/update-host-state.json\"))).get(\"rollback\") or \"\")' 2>/dev/null || true",
-        timeout=10,
-    )
-    persisted_rb = (rb_read.stdout or "").strip()
+    persisted_rb = read_rollback_pointer(runner, rollback_target, preserve=preserve_existing_rollback)
+    plan["observed_rollback"] = persisted_rb
     if persisted_rb:
         parts = Path(persisted_rb).parts
         if "bridget-communication" in parts:
@@ -1482,7 +1534,10 @@ def service_of(pid):
 
 def relays():
     rows = {}
-    for line in run("ps", "-axo", "pid=,etime=,args=").stdout.splitlines():
+    listing = run("ps", "-axo", "pid=,etime=,args=")
+    if listing.returncode or not listing.stdout.strip():
+        raise RuntimeError("Inventaire des relais indisponible.")
+    for line in listing.stdout.splitlines():
         m = re.match(r"\s*(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+\S*bridget federation relay-client(?:\s|$)", line)
         if m:
             d, h, mn, s = (int(x or 0) for x in m.groups()[1:])
@@ -1546,6 +1601,31 @@ def host_already_up_to_date(
     return bool(expected_sha and info.get("active_binary_sha256") == expected_sha)
 
 
+def observed_version(info: dict[str, Any], expected: str, build: str) -> dict[str, Any]:
+    """La signature Mac change l'empreinte, la sonde lie le service au fichier signé."""
+    digest = info.get("active_binary_sha256")
+    installed = bool(digest and host_already_up_to_date(
+        {**info, "services_active": True}, expected, build, source_sha=expected
+    ))
+    loaded = installed and info.get("services_active") is True
+    return {"candidate_sha256": expected, "observed_sha256": digest,
+            "stage": "loaded" if loaded else "installed" if installed else "candidate"}
+
+
+def post_delivery_ok(result: dict[str, Any], waiting: list[str], info: list[str]) -> bool:
+    if (result.get("git_master") or {}).get("status") != "synced":
+        return False
+    if any(isinstance(v, dict) and v.get("status") == "error" for v in result.values()):
+        return False
+    sent = (result.get("notifications") or {}).get("sent")
+    expected = [(a, "queue") for a in waiting] + [(a, "information") for a in info]
+    return isinstance(sent, list) and len(sent) == len(expected) and all(
+        isinstance(row, dict) and row.get("status") == "sent"
+        and (row.get("to"), row.get("intent")) == target
+        for row, target in zip(sent, expected)
+    )
+
+
 def parse_only_machines(raw_only: list[str], discovered: list[str]) -> set[str] | None:
     if not raw_only:
         return None
@@ -1586,7 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backup-db", action="store_true", help="Sauvegarder bridget.db avant redémarrage (automatique avec la bascule courte)")
     parser.add_argument("--keep-db-backups", type=int, default=3, help="Nombre maximal de sauvegardes bridget.db.before-*.bak conservées sur le maître (défaut: 3)")
     parser.add_argument("--post-delivery", action="store_true", help="Exécuter le hook post-livraison (propreté Git, synchro maître, ménage disques, notifications)")
-    parser.add_argument("--clean-target", action="store_true", help="Avec --post-delivery, purger target/ local si aucun cargo/rustc actif")
+    parser.add_argument("--clean-target", action="store_true", help="Avec --post-delivery, retirer les intermédiaires Cargo locaux vérifiés et inactifs")
     parser.add_argument("--notify-waiting", action="append", default=[], help="UUID d'agent en attente à réveiller après activation (--intent queue)")
     parser.add_argument("--notify-info", action="append", default=[], help="UUID d'agent à informer sans réveil après activation (--intent information)")
     parser.add_argument("--notify-message", default=None, help="Message envoyé aux destinataires --notify-waiting / --notify-info")
@@ -1626,6 +1706,7 @@ def main(argv: list[str] | None = None) -> int:
         "build_name": args.build_name,
         "dry_run": args.dry_run,
         "discovered_machines": machines,
+        "versions": {},
         "canary_plan": canary_ids,
         "fleet_plan": rest_ids,
         "activated": [],
@@ -1673,6 +1754,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 continue
             pre_sha = linux_sha if src == args.linux_bin else macos_sha
+            report["versions"][mid] = observed_version(info, pre_sha, args.build_name)
+            report["versions"][mid]["platform"] = (info["os"], info["arch"])
             if (
                 not args.force_restart
                 and not args.dry_run
@@ -1725,6 +1808,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = deploy_one_host(**deploy_kwargs)
                 result["phase"] = phase
                 report["activated"].append(result)
+                if not args.dry_run:
+                    report["versions"][mid]["stage"] = "activation_requested"
             except Exception as exc:
                 report["failed"].append({"machine_id": mid, "phase": phase, "error": str(exc)})
                 ok = False
@@ -1758,6 +1843,45 @@ def main(argv: list[str] | None = None) -> int:
             for mid in sorted(seen)
             for relay in reload_stale_relays(HostRunner(mid, ssh_map.get(mid, mid), mid == local_machine))
         ]
+        # Un lien installé et un processus chargé peuvent diverger après la bascule.
+        for mid in sorted(seen):
+            runner = HostRunner(mid, ssh_map.get(mid, mid), mid == local_machine)
+            prior = report["versions"][mid]
+            try:
+                current = probe_host(runner, is_master=(mid == args.master))
+            except (OSError, subprocess.SubprocessError, ValueError):
+                current = {}
+            if current.get("reachable") is True and (current.get("os"), current.get("arch")) == prior["platform"]:
+                prior.update(observed_version(current, prior["candidate_sha256"], args.build_name))
+            else:
+                prior.update(stage="unknown", observed_sha256=None)
+            if prior["stage"] != "loaded":
+                report["failed"].append({"machine_id": mid, "phase": "version",
+                                         "error": "La version chargée reste à vérifier."})
+                phase_ok = False
+                continue
+            # Même un poste déjà chargé doit conserver un état de retour
+            # lisible. Une référence non confirmée interdit la clôture.
+            try:
+                activated = next((row for row in report["activated"] if row["machine_id"] == mid), None)
+                target = read_rollback_pointer(
+                    runner, activated.get("observed_rollback") if activated else None,
+                    preserve=activated is None and args.rollback_policy == "auto")
+                if target and target in (current.get("active_binary"), current.get("previous_archive_binary")):
+                    raise RuntimeError("Le retour désigne la version active.")
+                prior["observed_rollback"] = target
+            except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+                report["failed"].append({"machine_id": mid, "phase": "rollback",
+                                         "error": "Vérifier la référence de retour et conserver les images."})
+                phase_ok = False
+        for relay in report["relays"]:
+            if relay["state"] not in {"current", "reloaded"}:
+                report["failed"].append({"machine_id": relay["machine_id"], "phase": "relay", "error": relay["relay"]})
+                phase_ok = False
+        if not phase_ok:
+            report["remaining_machines"] = sorted({row["machine_id"] for row in report["failed"]})
+
+    if full_run and phase_ok and not args.no_smoke:
         import importlib.util as _ilu_smoke
 
         smoke_path = Path(__file__).resolve().parent / "post-deploy-smoke.py"
@@ -1766,14 +1890,19 @@ def main(argv: list[str] | None = None) -> int:
             assert spec_smoke and spec_smoke.loader
             smoke_mod = _ilu_smoke.module_from_spec(spec_smoke)
             spec_smoke.loader.exec_module(smoke_mod)
-            smoke_res = smoke_mod.run_smoke(master_ssh=ssh_map.get(args.master, args.master))
+            expected_id = args.build_name if re.fullmatch(r"[a-f0-9]{12}", args.build_name) else None
+            smoke_res = smoke_mod.run_smoke(master_ssh=ssh_map.get(args.master, args.master),
+                                            expected_build_id=expected_id)
             report["smoke"] = smoke_res
-            smoke_ok = bool(smoke_res.get("ok"))
-
-    for relay in report.get("relays", []):
-        if relay["state"] == "reserved":
-            report["failed"].append({"machine_id": relay["machine_id"], "phase": "relay", "error": relay["relay"]})
-            phase_ok = False
+            ids = [row.get("build_id") for row in smoke_res.get("checks", [])
+                   if row.get("name") == "daemon_status" and row.get("ok") is True]
+            smoke_ok = (smoke_res.get("ok") is True and len(ids) == 1 and bool(ids[0])
+                        and (expected_id is None or ids[0] == expected_id))
+        if smoke_ok:
+            for mid in seen:
+                report["versions"][mid]["stage"] = "verified"
+        else:
+            report["remaining_machines"] = sorted(seen)
     report["delivery_complete"] = full_run and smoke_ok and phase_ok
     run_hook = args.post_delivery or bool(args.notify_waiting) or bool(args.notify_info)
     if report["delivery_complete"] and run_hook:
@@ -1798,6 +1927,11 @@ def main(argv: list[str] | None = None) -> int:
             notify_reason=args.notify_reason,
             dry_run=False,
         )
+
+        if not post_delivery_ok(report["post_delivery"], args.notify_waiting, args.notify_info):
+            report["delivery_complete"] = False
+            report["failed"].append({"machine_id": args.master, "phase": "post_delivery",
+                                     "error": "Vérifiez la synchronisation et les avis déjà envoyés avant toute reprise."})
 
     if report["delivery_complete"]:
         master_alias = ssh_map.get(args.master, args.master)

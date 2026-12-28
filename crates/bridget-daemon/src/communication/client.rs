@@ -1059,6 +1059,35 @@ pub(crate) fn read_artifact(
     }
 }
 
+/// Même connexion auxiliaire et même échéance que la création. Une erreur
+/// ici précède tout envoi de la consigne. Après écriture, seul le reçu tranche.
+fn require_once_support(connection: &mut DaemonConnection) -> Result<(), ClientError> {
+    use bridget_transport::protocol::{WAKE_CONTRACT_VERSION, WakeAction, WakeRequest};
+    let read = WrapperToDaemon::WakeRequest {
+        request: WakeRequest {
+            version: crate::wake_schedules::WAKE_CAPABILITIES_QUERY,
+            request: WakeAction::List {},
+        },
+    };
+    let reason = match connection.exchange(&read) {
+        Ok(DaemonToWrapper::WakeResult { result }) if result.version == WAKE_CONTRACT_VERSION => {
+            let info = &result.result;
+            if info["status"] == "capabilities" && info["once"] == true {
+                return Ok(());
+            }
+            "Le service central ne confirme pas la prise en charge des rappels à date unique."
+        }
+        Ok(_) => "Le service central a fourni une réponse de compatibilité inattendue.",
+        Err(_) => "La liaison n’a pas permis de vérifier la compatibilité du service central.",
+    };
+    Err(ClientError::Technical {
+        code: "wake_once_unconfirmed",
+        message: format!(
+            "Création non transmise. {reason} Relisez la liste des rappels pour vérifier les demandes antérieures et faites vérifier la version du service. Ne créez pas de rappel périodique de remplacement."
+        ),
+    })
+}
+
 /// Frontière158B : identité auxiliaire pour MCP ; rôle client pour CLI local.
 /// Les actions administratives gardent la négociation de contrôle existante.
 /// Coût O(B), B octets sérialisés et lus ; nombre constant d'échanges.
@@ -1112,6 +1141,25 @@ pub(crate) fn wake_request(
             message: "identité auxiliaire requise pour cette action de réveil".into(),
         });
     };
+    use bridget_transport::protocol::WakeCadence;
+    match &request.request {
+        WakeAction::Schedule {
+            cadence: WakeCadence::Once { .. },
+            ..
+        } => {
+            require_once_support(&mut connection)?;
+        }
+        WakeAction::Update {
+            cadence: Some(WakeCadence::Once { .. }),
+            ..
+        } => {
+            return Err(ClientError::Technical {
+                code: "wake_immutable",
+                message: "Modification non transmise. Un rappel existant ne peut pas devenir un rappel à date unique. Consultez sa programmation avant tout changement.".into(),
+            });
+        }
+        _ => {}
+    }
     let mutation = !matches!(&request.request, WakeAction::List {});
     let command = WrapperToDaemon::WakeRequest { request };
     let response = if mutation {

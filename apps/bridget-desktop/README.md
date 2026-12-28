@@ -170,6 +170,8 @@ La commande de construction passe par le gestionnaire de caches de Bridget et as
 
 ## Vérification et installation
 
+Sur le Mac de qualification, lancer `make test-remise-bureau` depuis la racine du dépôt après installation des dépendances du Bureau. Le contrôle utilise deux liaisons et le moteur du même passage. Le premier essai répète volontairement du texte dans un même fil, retrouve les réponses et vérifie que la répétition de clé ne redéclenche rien. Le second contrôle la remise au repos et pendant les lectures. Chaque mesure porte sur des projets de test, avec un répertoire de contacts fictif. Le délai de confirmation inclut la relecture du reçu. Les résultats ne mesurent ni le réseau entre deux postes ni le début du travail du destinataire.
+
 Le banc d’essai utilise un profil temporaire et un service Bridget local isolé. Le catalogue et les questions du parcours graphique sont des données de test. L’essai natif vérifie la remise et la reprise avec le véritable exécutable. Pour utiliser un autre chemin du programme Bridget, définir **BRIDGET_TEST_CLI**. Le test avec un moteur local envoie exclusivement des exemples au service local. La commande de journal lit un flux de test déterministe. Une seconde vérification utilise une présence réelle du service isolé qui ne publie aucun journal.
 
 ```sh

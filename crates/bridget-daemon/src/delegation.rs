@@ -4048,13 +4048,31 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
     ) -> Result<Option<NativeGraphRecord>, String> {
         self.conn
             .query_row(
-                "SELECT payload FROM native_delegation_graphs WHERE owner=?1 AND request_id=?2",
+                "SELECT payload,graph_id,canonical FROM native_delegation_graphs
+                 WHERE owner=?1 AND request_id=?2",
                 params![owner, request_id],
-                |row| row.get::<_, String>(0),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| e.to_string())?
-            .map(|raw| serde_json::from_str(&raw).map_err(|e| e.to_string()))
+            .map(|(raw, id, canonical)| {
+                let record: NativeGraphRecord =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                if record.owner != owner
+                    || record.request_id != request_id
+                    || record.graph_id != id
+                    || record.canonical != canonical
+                {
+                    return Err("graph_receipt_mismatch".into());
+                }
+                Ok(record)
+            })
             .transpose()
     }
 

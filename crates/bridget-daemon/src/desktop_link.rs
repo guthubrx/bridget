@@ -59,10 +59,11 @@ fn identity(db: &Connection, create: bool) -> Result<(String, String), Failure> 
         )?;
         tx.commit()?;
     }
-    let (id, instance): (String, String) =
-        db.query_row("SELECT id,instance FROM owner", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
+    let (id, instance): (String, String) = db.query_row(
+        "SELECT id,instance FROM owner WHERE (SELECT COUNT(*) FROM owner)=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     bridget_core::router::validate_agent_id(&id)?;
     if Uuid::parse_str(&instance)?.get_version_num() != 4 || instance == id {
         return Err("Identité du bureau invalide.".into());
@@ -242,6 +243,16 @@ fn allowed(name: &str, a: &Value) -> bool {
         "bridget_auto_delegate" => allowed_delegation(a),
         "bridget_capabilities" => a == &json!({"compact":false}),
         "bridget_status" => a == &json!({}),
+        "bridget_ledger" if a["action"] == "read" => {
+            fields(a, &["action", "id", "target", "digest"])
+                && reference(&a["id"])
+                && reference(&a["target"])
+                && a["digest"].as_str().is_some_and(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+        }
         "bridget_ledger" => {
             fields(a, &["view", "limit"])
                 && a["view"] == "messages"
@@ -279,96 +290,394 @@ fn reply(value: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
+fn address_request(args: &Value) -> Option<bridget_transport::protocol::DesktopAddressRequest> {
+    use bridget_transport::protocol::{DesktopAddressOperation, DesktopAddressRequest};
+    let request: DesktopAddressRequest = serde_json::from_value(args.clone()).ok()?;
+    if bridget_core::router::validate_agent_id(&request.profile).is_err() || request.generation < 0
+    {
+        return None;
+    }
+    if let DesktopAddressOperation::ScheduleWake {
+        address, revision, ..
+    }
+    | DesktopAddressOperation::CancelWake {
+        address, revision, ..
+    }
+    | DesktopAddressOperation::CollectWake {
+        address, revision, ..
+    }
+    | DesktopAddressOperation::ConfirmWake {
+        address, revision, ..
+    }
+    | DesktopAddressOperation::Archive { address, revision }
+    | DesktopAddressOperation::Restore { address, revision }
+    | DesktopAddressOperation::Collect { address, revision }
+    | DesktopAddressOperation::Confirm {
+        address, revision, ..
+    } = &request.operation
+        && (*revision < 1 || bridget_core::router::validate_agent_id(address).is_err())
+    {
+        return None;
+    }
+    if let DesktopAddressOperation::Confirm { delivery, .. } = &request.operation
+        && uuid::Uuid::parse_str(delivery).is_err()
+    {
+        return None;
+    }
+    Some(request)
+}
+
+fn release_idle(
+    agent: &str,
+    instance: &str,
+    socket: &Path,
+    args: &Value,
+) -> Result<Value, ClientError> {
+    use bridget_transport::protocol::NativeDelegationRequest;
+    let invalid = || ClientError::InvalidParams("La session à libérer reste à vérifier.".into());
+    if !fields(args, &["task_id", "round", "idle_deadline_at"]) || !reference(&args["task_id"]) {
+        return Err(invalid());
+    }
+    let task_id = args["task_id"].as_str().ok_or_else(invalid)?;
+    let round = args["round"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(invalid)?;
+    let idle_deadline_at = args["idle_deadline_at"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(invalid)?;
+    let request = NativeDelegationRequest::ReleaseIdle {
+        task_id: task_id.into(),
+        round,
+        idle_deadline_at,
+    };
+    let mut connection =
+        crate::communication::client::registered_connection(agent, instance, socket)?;
+    match connection.send_then_wait(&WrapperToDaemon::NativeDelegation { request })? {
+        DaemonToWrapper::NativeDelegationResult { result }
+            if result["task_id"] == task_id
+                && result["round"] == round
+                && result["released"] == true =>
+        {
+            Ok(result)
+        }
+        _ => Err(ClientError::Technical {
+            code: "idle_release_unconfirmed",
+            message: "La fin de la session précédente reste à vérifier. Aucun nouveau départ."
+                .into(),
+        }),
+    }
+}
+
+fn desktop_address(
+    agent: &str,
+    instance: &str,
+    socket: &Path,
+    args: &Value,
+) -> Result<Value, ClientError> {
+    use bridget_transport::protocol::{CLIENT_CONTRACT_VERSION, ClientCapability};
+    let request = address_request(args).ok_or_else(|| {
+        ClientError::InvalidParams("Profil ou version de l’adresse invalide.".into())
+    })?;
+    let mut connection =
+        crate::communication::client::registered_connection(agent, instance, socket)?;
+    let capability = ClientCapability::DesktopAddressV1;
+    match connection.exchange(&WrapperToDaemon::ClientHello{
+        contract_version:CLIENT_CONTRACT_VERSION,issuer_scope:crate::communication::issuer_scope(instance),
+        capabilities:vec![capability],
+    })? {
+        DaemonToWrapper::ClientWelcome{capabilities,..} if capabilities.contains(&capability)=>{}
+        _=>return Err(ClientError::Technical{code:"desktop_address_unsupported",message:"Le service ne prend pas en charge les adresses de profil. Aucune réservation transmise.".into()}),
+    }
+    let expected = request.clone();
+    match connection.send_then_wait(&WrapperToDaemon::DesktopAddress { request })? {
+        DaemonToWrapper::DesktopWakeResult {
+            profile,
+            generation,
+            address,
+            revision,
+            schedule,
+            due,
+            status,
+            label,
+        } => {
+            use bridget_transport::protocol::DesktopAddressOperation as Op;
+            let (a, r, id, valid) = match &expected.operation {
+                Op::ScheduleWake {
+                    address,
+                    revision,
+                    schedule,
+                    due: at,
+                    ..
+                } => (
+                    address,
+                    revision,
+                    schedule,
+                    status == "scheduled" && due == *at && label.is_none(),
+                ),
+                Op::CancelWake {
+                    address,
+                    revision,
+                    schedule,
+                    due: at,
+                } => (
+                    address,
+                    revision,
+                    schedule,
+                    status == "cancelled" && due == *at && label.is_none(),
+                ),
+                Op::CollectWake {
+                    address,
+                    revision,
+                    schedule,
+                } => (
+                    address,
+                    revision,
+                    schedule,
+                    (status == "ready"
+                        && label
+                            .as_ref()
+                            .is_some_and(|s| !s.is_empty() && s.len() <= 2048))
+                        || (matches!(status.as_str(), "pending" | "confirmed" | "closed")
+                            && label.is_none()),
+                ),
+                Op::ConfirmWake {
+                    address,
+                    revision,
+                    schedule,
+                } => (
+                    address,
+                    revision,
+                    schedule,
+                    status == "confirmed" && label.is_none(),
+                ),
+                _ => {
+                    return Err(ClientError::InvalidParams(
+                        "Reçu de rappel inattendu.".into(),
+                    ));
+                }
+            };
+            if !valid
+                || profile != expected.profile
+                || generation != expected.generation
+                || address != *a
+                || revision != *r
+                || schedule != *id
+            {
+                return Err(ClientError::InvalidParams(
+                    "Le reçu ne correspond pas au rappel de ce profil.".into(),
+                ));
+            }
+            Ok(
+                json!({ "profile":profile,"generation":generation,"address":address,"revision":revision,
+                "schedule":schedule,"due":due,"status":status,"label":label }),
+            )
+        }
+        DaemonToWrapper::DesktopInboxProfiles { profiles, more }
+            if matches!(
+                expected.operation,
+                bridget_transport::protocol::DesktopAddressOperation::Pending { .. }
+            ) && profiles.len() <= 16
+                && profiles
+                    .iter()
+                    .all(|id| bridget_core::router::validate_agent_id(id).is_ok()) =>
+        {
+            Ok(json!({"profiles":profiles,"more":more}))
+        }
+        DaemonToWrapper::DesktopAddressResult {
+            profile,
+            generation,
+            address,
+            revision,
+            archived,
+            packet,
+            confirmed,
+        } if profile == expected.profile
+            && generation == expected.generation
+            && revision > 0
+            && address != agent
+            && address != profile
+            && bridget_core::router::validate_agent_id(&address).is_ok() =>
+        {
+            let mut receipt = json!({"profile":profile,"generation":generation,"address":address,"revision":revision,"archived":archived});
+            match expected.operation {
+                bridget_transport::protocol::DesktopAddressOperation::Collect { .. } => {
+                    receipt["packet"] = json!(packet)
+                }
+                bridget_transport::protocol::DesktopAddressOperation::Confirm { .. } => {
+                    receipt["confirmed"] = json!(confirmed)
+                }
+                _ => {}
+            }
+            Ok(receipt)
+        }
+        DaemonToWrapper::Nack { reason, .. } => Err(ClientError::Technical {
+            code: "desktop_address_refused",
+            message: reason,
+        }),
+        other => crate::communication::client::unexpected_response(other),
+    }
+}
+
 fn commands(
     agent: &str,
     instance: &str,
     socket: &Path,
     tx: &mpsc::SyncSender<Event>,
 ) -> Result<(), Failure> {
-    let mut input = std::io::stdin().lock();
-    loop {
-        let mut line = String::new();
-        if input.by_ref().take(INPUT_LIMIT).read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        if !line.ends_with('\n') {
-            return Err("Requête trop longue ou interrompue.".into());
-        }
-        let Call { id, action, args } = serde_json::from_str(&line)?;
-        if matches!(action.as_str(), "consumed" | "deferred") {
-            let item = args["id"].as_str().ok_or("Réception sans référence.")?;
-            tx.send(Event::Delivery {
-                id: item.to_owned(),
-                stored: action == "consumed",
-            })?;
-            continue;
-        }
-        if action == "admission_receipt" {
-            let key = args["request_id"]
-                .as_str()
-                .ok_or("Clé manquante.")?
-                .to_owned();
-            tx.send(Event::Lookup { id, key })?;
-            continue;
-        }
-        let result = if allowed(&action, &args) {
-            if action == "bridget_send" && args.get("desktop_thread").is_some() {
-                crate::mcp::execute_desktop_send(
-                    agent,
-                    instance,
-                    args.as_object().ok_or("Format invalide.")?,
-                    socket,
-                )
-            } else {
-                crate::mcp::execute_tool_at_with_scope(
-                    agent,
-                    instance,
-                    &action,
-                    args.as_object().ok_or("Format invalide.")?,
-                    socket,
-                )
+    route_calls(
+        std::io::stdin().lock(),
+        |Call { id, action, args }| {
+            if matches!(action.as_str(), "consumed" | "deferred") {
+                let item = args["id"].as_str().ok_or("Réception sans référence.")?;
+                tx.send(Event::Delivery {
+                    id: item.to_owned(),
+                    stored: action == "consumed",
+                })?;
+                return Ok(());
             }
-        } else {
-            Err(ClientError::InvalidParams(
-                "Action non autorisée ou cible incomplète.".into(),
-            ))
-        };
-        reply(&match result {
-            Ok(value)
-                if matches!(
-                    action.as_str(),
-                    "bridget_auto_delegate" | "bridget_task_continue"
-                ) =>
-            {
+            if action == "admission_receipt" {
                 let key = args["request_id"]
                     .as_str()
-                    .ok_or("Clé de mission manquante.")?
+                    .ok_or("Clé manquante.")?
                     .to_owned();
-                tx.send(Event::Admission { id, key, value })?;
-                continue;
+                tx.send(Event::Lookup { id, key })?;
+                return Ok(());
             }
-            Ok(value) => json!({"id":id,"data":value}),
-            Err(ClientError::InvalidParams(message)) => {
-                json!({"id":id,"error":message,"code":"invalid_arguments"})
+            let result = if action == "desktop_address" {
+                desktop_address(agent, instance, socket, &args)
+            } else if action == "desktop_release_idle" {
+                release_idle(agent, instance, socket, &args)
+            } else if allowed(&action, &args) {
+                if action == "bridget_send" && args.get("desktop_thread").is_some() {
+                    crate::mcp::execute_desktop_send(
+                        agent,
+                        instance,
+                        args.as_object().ok_or("Format invalide.")?,
+                        socket,
+                    )
+                } else {
+                    crate::mcp::execute_tool_at_with_scope(
+                        agent,
+                        instance,
+                        &action,
+                        args.as_object().ok_or("Format invalide.")?,
+                        socket,
+                    )
+                }
+            } else {
+                Err(ClientError::InvalidParams(
+                    "Action non autorisée ou cible incomplète.".into(),
+                ))
+            };
+            reply(&match result {
+                Ok(value)
+                    if matches!(
+                        action.as_str(),
+                        "bridget_auto_delegate" | "bridget_task_continue"
+                    ) =>
+                {
+                    let key = args["request_id"]
+                        .as_str()
+                        .ok_or("Clé de mission manquante.")?
+                        .to_owned();
+                    tx.send(Event::Admission { id, key, value })?;
+                    return Ok(());
+                }
+                Ok(value) => json!({"id":id,"data":value}),
+                Err(ClientError::InvalidParams(message)) => {
+                    json!({"id":id,"error":message,"code":"invalid_arguments"})
+                }
+                Err(ClientError::Technical { code, message }) => {
+                    json!({"id":id,"error":message,"code":code})
+                }
+            })?;
+            Ok(())
+        },
+        |id| {
+            reply(&json!({"id":id,"code":"desktop_read_busy",
+            "error":"Lecture différée. Actualisez le suivi de la demande sans la renvoyer."}))
+        },
+    )
+}
+
+// Les lectures n'écrivent aucune admission et répondent par identifiant.
+// Un seul lecteur, quatre consultations en attente au plus. Les écritures et
+// les accusés restent ordonnés sur le fil qui lit les commandes du Bureau.
+fn route_calls(
+    mut input: impl BufRead,
+    dispatch: impl Fn(Call) -> Result<(), Failure> + Sync,
+    busy: impl Fn(u64) -> Result<(), Failure> + Sync,
+) -> Result<(), Failure> {
+    std::thread::scope(|scope| {
+        let start = |capacity| {
+            let (sender, receiver) = mpsc::sync_channel::<(Instant, Call)>(capacity);
+            let dispatch = &dispatch;
+            let busy = &busy;
+            let handle = scope.spawn(move || -> Result<(), Failure> {
+                for (queued, call) in receiver {
+                    if queued.elapsed() > Duration::from_secs(2) {
+                        busy(call.id)?;
+                    } else {
+                        dispatch(call)?;
+                    }
+                }
+                Ok(())
+            });
+            (sender, handle)
+        };
+        let (tx, handle) = start(4);
+        // La première réservation ouvre une voie séparée. Une vérification
+        // distante du projet ne doit pas retarder une lecture de reçu.
+        let mut registry = None;
+        let result = (|| -> Result<(), Failure> {
+            loop {
+                let mut line = String::new();
+                if input.by_ref().take(INPUT_LIMIT).read_line(&mut line)? == 0 {
+                    return Ok(());
+                }
+                if !line.ends_with('\n') {
+                    return Err("Requête trop longue ou interrompue.".into());
+                }
+                let call: Call = serde_json::from_str(&line)?;
+                let queue =
+                    if call.action == "desktop_address" && address_request(&call.args).is_some() {
+                        &registry.get_or_insert_with(|| start(1)).0
+                    } else if matches!(
+                        call.action.as_str(),
+                        "bridget_ledger" | "bridget_task_status"
+                    ) && allowed(&call.action, &call.args)
+                    {
+                        &tx
+                    } else {
+                        dispatch(call)?;
+                        continue;
+                    };
+                match queue.try_send((Instant::now(), call)) {
+                    Ok(()) => (),
+                    Err(mpsc::TrySendError::Full((_, call))) => busy(call.id)?,
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        return Err("Lecteur fermé.".into());
+                    }
+                }
             }
-            Err(ClientError::Technical { code, message }) => {
-                json!({"id":id,"error":message,"code":code})
-            }
-        })?;
-    }
+        })();
+        drop(tx);
+        if let Some((sender, thread)) = registry {
+            drop(sender);
+            thread
+                .join()
+                .map_err(|_| "Contrôle des adresses interrompu.")??;
+        }
+        handle.join().map_err(|_| "Lecteur interrompu.")??;
+        result
+    })
 }
 
 fn open_inbox(path: &Path) -> Result<Connection, Failure> {
-    validate_state_file(path, false)?;
-    if !path.exists() {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-    }
-    let db = Connection::open(path)?;
+    let db = crate::delivery_spool::private_connection(path)?;
     db.execute_batch(
         "PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, message TEXT NOT NULL);
@@ -378,10 +687,23 @@ fn open_inbox(path: &Path) -> Result<Connection, Failure> {
 }
 
 fn persist(db: &Connection, msg: &BridgetMessage) -> Result<(), Failure> {
-    db.execute(
-        "INSERT OR IGNORE INTO inbox(id,message) VALUES (?1,?2)",
+    let inserted = db.execute(
+        "INSERT INTO inbox(id,message) VALUES (?1,?2) ON CONFLICT(id) DO NOTHING",
         params![msg.id, serde_json::to_string(msg)?],
     )?;
+    if inserted == 0 {
+        let saved: String =
+            db.query_row("SELECT message FROM inbox WHERE id=?1", [&msg.id], |r| {
+                r.get(0)
+            })?;
+        let mut original: BridgetMessage = serde_json::from_str(&saved)?;
+        crate::delivery_spool::normalize_replay_metadata(&mut original, msg);
+        if &original != msg {
+            return Err(
+                "Un retour différent porte déjà cette référence. Vérifiez la remise.".into(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -452,6 +774,11 @@ fn handle(
     tracker: &mut IdempotentDeliveryTracker,
 ) -> Result<Vec<WrapperToDaemon>, Failure> {
     match frame {
+        DaemonToWrapper::ProjectContextResult { project, .. } => {
+            // Le chemin et les références du projet restent dans le relais.
+            reply(&json!({"projectChecked":project.is_some(),"personalInbox":project.is_some()}))?;
+        }
+        DaemonToWrapper::DesktopInboxReady => reply(&json!({"personalInbox":true}))?,
         DaemonToWrapper::Deliver { message, .. } => deliver(db, &message)?,
         DaemonToWrapper::DeliveryReceiptQuery {
             delivery_id,
@@ -591,7 +918,7 @@ pub fn run() -> Result<(), Failure> {
     if agent != registered {
         return Err("Le projet a reçu une autre identité.".into());
     }
-    reply(&json!({"ready":agent}))?;
+    reply(&json!({"ready":agent,"projectCheck":true}))?;
     let mut replay = Replay::open(&db)?;
     for message in replay.pending(&db)? {
         reply(&json!({"incoming":message}))?;

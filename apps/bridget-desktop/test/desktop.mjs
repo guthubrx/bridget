@@ -2,9 +2,11 @@
 import { evidence } from './evidence.mjs'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { DatabaseSync } from 'node:sqlite'
+import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { join } from 'node:path'
-import { readFileSync,writeFileSync,mkdirSync,rmSync } from 'node:fs'
+import { readFileSync,writeFileSync,mkdirSync,rmSync,realpathSync,statSync } from 'node:fs'
 import { isolated } from './daemon.mjs'
 import { windowTest,dir,profile } from './window.mjs'
 import { fixtures,populate,draft,answer,brief,local } from './fixtures.mjs'
@@ -47,6 +49,14 @@ async function launch(){
       if(url.endsWith('/show'))return Response.json({capabilities:[]})
       if(url.endsWith('/chat')&&JSON.parse(args.body).stream){
         globalThis.calls=(globalThis.calls||0)+1
+        if(globalThis.holdNext){
+          globalThis.holdNext=false
+          return new Promise((_,reject)=>{
+            const stopped=()=>{globalThis.stopped=true;reject(args.signal.reason)}
+            if(args.signal.aborted)stopped()
+            else args.signal.addEventListener('abort',stopped,{once:true})
+          })
+        }
         return new Response('{"message":{"content":"La capitale est "}}\n{"message":{"content":"Athènes."},"done":true}')
       }
       return Response.json({error:'Appel imprévu'},{status:400})
@@ -220,12 +230,13 @@ async function localScenario(){
   if(!runModel){
     await app.evaluate(()=>{globalThis.modelDisconnected=true})
     await page.press('#msg','Enter')
-    await page.waitForSelector('#toast.bad:visible')
-    assert.match(await page.locator('#toast').innerText(),/dossier de modèles/)
+    const refusal=page.locator('.sendProblem .problem[role=alert]')
+    await refusal.waitFor({state:'visible'})
+    assert.match(await refusal.innerText(),/dossier de modèles/)
     assert.equal(await page.inputValue('#msg'),draft)
     assert.equal(await page.locator('.mine').count(),0)
     await app.evaluate(()=>{globalThis.modelDisconnected=false})
-    await page.evaluate(()=>{document.querySelector('#toast').hidden=true})
+    assert.equal(await refusal.isVisible(),true)
     await step('disque indisponible avant envoi, aucun message émis et brouillon conservé')
   }
   {
@@ -239,6 +250,7 @@ async function localScenario(){
       }))
       throw e
     })
+    assert.equal(await page.locator('.sendProblem .problem:visible').count(),0)
     await step('fin de la réponse locale')
     assert.equal(await page.locator('.jobLine.issue').count(),0,await page.locator('.reason').first().textContent({timeout:200}).catch(()=>'non disponible'))
     const response=await page.locator('.responseText').textContent()
@@ -250,6 +262,22 @@ async function localScenario(){
     await page.waitForSelector('.receiptState .finished')
     await click('closePanel')
     await step((runModel?'inférence réalisée sur le Mac':'moteur de test')+', réponse et reçu de fin')
+  }
+  if(!runModel){
+    await app.evaluate(()=>{globalThis.holdNext=true})
+    await page.fill('#msg','Réponse locale à interrompre')
+    await page.press('#msg','Enter')
+    await page.waitForFunction(()=>!document.querySelector('#msg').value&&document.querySelectorAll('.mine').length===2)
+    await page.fill('#msg','Consigne prioritaire')
+    await page.press('#msg','Enter')
+    await page.waitForSelector('[data-act=heldNow]')
+    assert.equal(await app.evaluate(()=>globalThis.calls),2)
+    await page.fill('#msg','Conserver ce brouillon après interruption')
+    await page.click('[data-act=heldNow]')
+    await page.waitForFunction(()=>!document.querySelector('.heldRow')&&document.querySelectorAll('.responseText').length===2)
+    assert.deepEqual(await app.evaluate(()=>[globalThis.stopped,globalThis.calls]),[true,3])
+    assert.equal(await page.inputValue('#msg'),'Conserver ce brouillon après interruption')
+    await step('interruption locale confirmée, une seule nouvelle réponse et brouillon suivant intact')
   }
   await page.fill('#msg',draft)
   await choose(other)
@@ -298,6 +326,13 @@ async function managedScenario(ids){
   assert.equal(await page.locator('.answer > .responseText').textContent(),brief)
   assert.equal((await thread()).messages[1].body,answer)
   assert.equal(calls(),'')
+  await click('receipt')
+  await page.waitForSelector('.receiptState .finished')
+  const details=await page.locator('#page .detail').allTextContents()
+  assert.ok(details.some(v=>v.includes('3 messages')&&v.includes('1 abrégé')))
+  assert.ok(details.some(v=>v.includes('Journal incomplet')))
+  assert.ok(details.some(v=>v.includes('2 appels')&&v.includes('1 en échec')))
+  await click('closePanel')
   await page.fill('#msg',draft)
   await choose(join(root,'Relevé de voirie.txt'))
   await click('attach')
@@ -680,6 +715,37 @@ async function workScenario(){
   await step('page web indépendante, sans accès natif ni accès aux fichiers')
 }
 
+// La commande simulée dans les réglages ne confère aucun droit au service.
+// Le calendrier utilise le vrai mandat de lecture du seul dossier d'essai.
+function authorizeTestReminder(){
+  assert.match(dir,/^\/private\/tmp\/bd-[a-zA-Z0-9]+$/)
+  assert.equal(realpathSync(root),join(dir,'Twinz'))
+  const home=join(dir,'.cache','bridget-core')
+  assert.equal(realpathSync(daemon.env.BRIDGET_HOME),home)
+  assert.equal(daemon.env.HOME,dir)
+  assert.ok(statSync(join(home,'bridget.sock')).isSocket())
+  const db=new DatabaseSync(join(profile,'desktop.db'),{readOnly:true})
+  let owner
+  try{
+    const rows=db.prepare(`SELECT settings AS value FROM prefs WHERE key IN
+      (SELECT 'owner:'||identity FROM projects WHERE root=?)`).all(root)
+    assert.equal(rows.length,1)
+    owner=JSON.parse(rows[0].value)
+    assert.match(owner,/^[a-f0-9-]{36}$/)
+  }finally{db.close()}
+  const output=execFileSync('/usr/bin/script',['-q','/dev/null',daemon.bin,'delegate-grant',owner,
+    '--cwd',root,'--posture','discovery','--operator'],{
+    cwd:root,env:daemon.env,encoding:'utf8',timeout:7000,stdio:['ignore','pipe','pipe']})
+  // Le pseudo-terminal macOS peut afficher la fin d'entrée avant le JSON.
+  const eof='^D\b\b'
+  const receipt=JSON.parse((output.startsWith(eof)?output.slice(eof.length):output).trim())
+  assert.equal(receipt.status,'granted')
+  assert.equal(receipt.agent_id,owner)
+  assert.equal(receipt.cwd,root)
+  assert.equal(receipt.posture,'discovery')
+  assert.equal(receipt.operator,true)
+}
+
 async function settingsScenario(ids,calls){
   await settings('Comptes et quotas')
   await page.locator('.sk-modal .usageRows').getByText(/64\s*%/).first().waitFor()
@@ -730,6 +796,70 @@ async function settingsScenario(ids,calls){
   await escape()
   await page.waitForSelector('.sk-overlay',{state:'detached'})
   await click('profile',ids.profile,'#heading ')
+  // Ne jamais écrire dans le presse-papiers du poste, même en recette.
+  await app.evaluate(({clipboard})=>{
+    clipboard.writeText=value=>{globalThis.testCopied=value}
+    if(!clipboard.writeText.toString().includes('testCopied'))throw Error('Presse-papiers de test indisponible')
+  })
+  await click('copyProfileAddress',ids.profile,'.profile ')
+  await page.waitForFunction(()=>document.querySelector('#toast.bad')?.innerText||
+    document.querySelector('#toast')?.innerText.includes('Adresse du profil copiée'))
+  await step('copie de l’adresse du profil vérifiée par le maître isolé')
+  const copied=await app.evaluate(()=>globalThis.testCopied)
+  assert.match(copied,/^[a-f0-9-]{36}$/)
+  assert.notEqual(copied,ids.profile)
+  await click('profileReminder',ids.profile,'.profile ')
+  await page.waitForSelector('#modal input[name=when]')
+  await page.fill('#modal [name=label]','Relire le bilan des mesures')
+  await page.fill('#modal [name=when]','2035-01-02T10:00')
+  // Le dialogue natif rend le fond inerte même si sa géométrie croise la fenêtre.
+  assert.equal(await page.evaluate(()=>{
+    const close=document.querySelector('#modal [data-act=dismissDialog]')
+    const b=close.getBoundingClientRect()
+    return document.querySelector('#modal').matches(':modal')&&
+      close.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2))
+  }),true)
+  await shot('23-rappel')
+  await app.evaluate(({dialog})=>{
+    const ask=dialog.showMessageBox
+    dialog.showMessageBox=async(...args)=>{
+      globalThis.reminderQuestion=args.at(-1)?.message
+      dialog.showMessageBox=ask
+      return {response:0}
+    }
+  })
+  await page.click('#modal [type=submit]')
+  await page.waitForFunction(()=>!document.querySelector('#modal [type=submit]')?.disabled)
+  await step('annulation du rappel avant programmation')
+  assert.match(await app.evaluate(()=>globalThis.reminderQuestion),/un seul rappel en lecture seule/)
+  assert.equal(await page.locator('#modal [name=label]').inputValue(),'Relire le bilan des mesures')
+  // Le calendrier du maître isolé doit pouvoir retirer cette seule occurrence.
+  const acceptReminder=message=>app.evaluate(({dialog},message)=>{
+    const ask=dialog.showMessageBox
+    dialog.showMessageBox=async(...args)=>{
+      dialog.showMessageBox=ask
+      const ok=args.at(-1)?.message===message
+      globalThis.reminderApproved=ok
+      return {response:ok?1:0}
+    }
+  },message)
+  authorizeTestReminder()
+  await acceptReminder('Programmer un seul rappel en lecture seule ?')
+  await page.click('#modal [type=submit]')
+  await page.waitForSelector('#modal',{state:'detached'})
+  assert.equal(await app.evaluate(()=>globalThis.reminderApproved),true)
+  await click('profileReminder',ids.profile,'.profile ')
+  await page.waitForSelector('#modal [data-withdraw]')
+  assert.match(await page.innerText('#modal .detail'),/02\/01\/2035.*10:00/)
+  await shot('23-retrait')
+  await acceptReminder('Annuler ce rappel ?')
+  await page.click('#modal [data-withdraw]')
+  await page.waitForSelector('#modal [data-withdraw]',{state:'detached'})
+  assert.equal(await app.evaluate(()=>globalThis.reminderApproved),true)
+  assert.match(await page.innerText('#modal'),/Annulé/)
+  await step('retrait du rappel du seul profil de test')
+  await escape()
+  await page.waitForSelector('#modal',{state:'detached'})
   // Les trois connexions partagent le catalogue. Le sélecteur conserve celle du poste.
   await changeDefault('.profile','account','codex-Principal')
   await page.locator('.profile [type=submit]').click()
@@ -773,4 +903,23 @@ async function settingsScenario(ids,calls){
   assert.equal(result.item.files.length,1)
   assert.equal(calls(),before)
   await step('trois liaisons coupées sans requête ni perte de référence')
+  const source=await page.evaluate(id=>window.desktop.thread({id}),ids.f)
+  await assert.rejects(page.evaluate(id=>window.desktop.migrationPreview({thread:id,authorized:true}),ids.f),/bifurcation/)
+  const fork=page.locator('[data-act=fork]').last()
+  await fork.locator('xpath=..').hover()
+  await fork.click()
+  await page.locator('.forkMark [data-act=migrationPreview]').click()
+  await page.waitForSelector('#modal .stack')
+  const inventory=await page.innerText('#modal')
+  assert.match(inventory,/correspondent au point de bifurcation/)
+  assert.match(inventory,/Aucune responsabilité transférée/)
+  assert.doesNotMatch(inventory,/Coordonner les contrôles|[0-9a-f]{8}-[0-9a-f]{4}-/)
+  await shot('23-inventaire')
+  await escape()
+  const original=await page.evaluate(id=>window.desktop.thread({id}),ids.f)
+  assert.equal(original.draft.text,draft)
+  assert.equal(original.agent,ids.profile)
+  assert.deepEqual(original.draft,source.draft)
+  assert.equal(original.archived,source.archived)
+  await step('comparaison en lecture seule et conservation du brouillon d’origine')
 }

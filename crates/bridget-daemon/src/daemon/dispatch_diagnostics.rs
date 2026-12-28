@@ -100,6 +100,7 @@ fn closed_code(code: &str) -> String {
             | "settings_revision_changed"
             | "permission_source_unavailable"
             | "permission_not_inherited"
+            | "parent_turn_changed"
             | "remote_execution_unconfirmed"
             | "remote_execution_ended"
             | "remote_workspace_unconfirmed"
@@ -139,6 +140,14 @@ fn closed_code(code: &str) -> String {
 }
 impl Record {
     fn projection(&self) -> Value {
+        if self.stage == Stage::FinalPermissions && self.code == "parent_turn_changed" {
+            return json!({"version":1,"scope":"last_observed_master_refusal","authorizes_dispatch":false,
+                "observed_at":self.observed_at,"stage":self.stage,"code":"permission_not_inherited",
+                "reason":"parent_turn_changed","worker":self.worker,
+                "message":"Le fil parent a changé de tour après la réservation. La consigne de cette tâche reste en attente.",
+                "recovery":"Conservez le dossier et la demande initiale. Vérifiez le dernier état de cette tâche avant toute reprise. Les autres tâches gardent leur propre état.",
+                "human_action":"Si ce refus persiste, faites vérifier la preuve du tour initial par le mainteneur. Ne créez pas de mission de remplacement."});
+        }
         let (message, recovery, human_action) = if self.code == "provider_quota_exhausted" {
             (
                 "Le quota du fournisseur est épuisé pour cette exécution.",

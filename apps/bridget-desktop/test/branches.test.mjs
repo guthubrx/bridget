@@ -1,3 +1,5 @@
+import { desktopService } from '../main/service.mjs'
+import {manualModel} from '../renderer/model-confirmation.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync,rmSync } from 'node:fs'
@@ -43,7 +45,7 @@ test('un message préparé hors ligne admet une seule copie et conserve le broui
   // Reproduire une file occupée pour observer l’admission indépendamment du départ.
   actions.release=()=>{}
   s.draft(f.id,f.version,{text:'Autre brouillon',files:[]})
-  const first={key:randomUUID(),thread:f.id,target:f.target,text:'Première question'}
+  const first={key:randomUUID(),thread:f.id,target:f.target,recipient:actions.deliveryChoice(f.id),text:'Première question'}
   const second={...first,key:randomUUID(),text:'Deuxième question'}
   const answer=await actions.queueOffline(first)
   assert.deepEqual(await actions.queueOffline(first),answer)
@@ -158,7 +160,7 @@ test('envoyer maintenant guide l’agent au travail, un refus garde le message e
   await e.send(f,'Refais la barre')
   const {waiting}=await e.send(f,'Ne touche pas aux couleurs')
   e.state.reply=a=>({id:a.id,status:'refused'})
-  await assert.rejects(e.actions.held({id:waiting,operation:'now'}),/fin du travail/)
+  await assert.rejects(e.actions.held({id:waiting,operation:'now'}),/en pause/)
   assert.equal(s.waiting.one(waiting).state,'held')
   e.state.reply=a=>({id:a.id,status:'accepted',delivery_mode:'queued_next_turn'})
   assert.deepEqual(await e.actions.held({id:waiting,operation:'now'}),{sent:true,later:true})
@@ -238,7 +240,7 @@ test('envoyer maintenant part avec le bon message quand l’agent vient de finir
   assert.ok(e.calls.at(-1)[1].task.endsWith('A'))
 })
 
-test('un refus reçu juste après la fin du travail ne bloque pas le message',async t=>{
+test('un refus immédiat reçu après la fin du travail exige un nouveau geste explicite',async t=>{
   const {s,f}=setup(t),e=engine(s)
   const first=await e.send(f,'Travail')
   const {waiting}=await e.send(f,'Suite')
@@ -250,6 +252,10 @@ test('un refus reçu juste après la fin du travail ne bloque pas le message',as
     return {id:a.id,status:'refused'}
   }
   await assert.rejects(e.actions.held({id:waiting,operation:'now'}))
+  await e.actions.release(f.id)
+  assert.equal(e.calls.filter(c=>c[0]==='bridget_task_continue').length,0)
+  assert.match(s.waiting.one(waiting).note,/en pause/)
+  await e.actions.held({id:waiting,operation:'now'})
   await until(()=>s.waiting.list(f.id).length===0)
   assert.equal(e.calls.filter(c=>c[0]==='bridget_task_continue').length,1)
 })
@@ -300,9 +306,20 @@ test('un message en attente laisse intact l’extrait préparé pour le suivant'
   assert.doesNotMatch(e.calls.at(-1)[1].task,/Contexte du prochain/)
 })
 
+test('362 - le nom seul dans les anciens réglages ne vaut pas confirmation du coût',async t=>{
+  const {s,a,f}=setup(t),e=engine(s)
+  const choice={engine:'claude',model:'claude-opus-5-6',effort:'high',access:'edit'}
+  e.actions.bridge.catalogue=async()=>[{...choice,efforts:['high'],machine:'serveur'}]
+  s.changeTarget(f.id,a.id,choice,null)
+  await assert.rejects(e.send(f,'Premier'),/quota.*sélecteur/i)
+  assert.equal(e.calls.length,0)
+  assert.deepEqual(s.getThread(f.id).options,choice)
+  assert.equal(s.all("SELECT key FROM jobs").length,0)
+})
+
 test('le modèle et les droits choisis valent pour toute la conversation et pour ses branches',async t=>{
   const {s,p,a,f,say}=setup(t),e=engine(s)
-  const choice={engine:'claude',model:'claude-opus-5-6',effort:'high',access:'edit'}
+  const choice={engine:'claude',model:'claude-opus-5-6',effort:'high',access:'edit',reason:manualModel}
   const seen=(await import('../main/bridge.mjs')).catalogue({options:['compte','autre'].map(connection_id=>({engine:'claude',model:choice.model,machine_id:'serveur',connection_id,supported_efforts:['high','max']}))},{})
   e.actions.bridge.catalogue=async()=>seen
   s.changeTarget(f.id,a.id,choice,null)
@@ -317,6 +334,7 @@ test('le modèle et les droits choisis valent pour toute la conversation et pour
   assert.equal(e.calls.at(-1)[0],'bridget_task_continue','même modèle, même travail')
   const [,start]=e.calls.find(c=>c[0]==='bridget_auto_delegate')
   assert.equal(start.model,choice.model)
+  assert.equal(start.pin?.model,choice.model,'le choix confirmé est transmis au moteur')
   assert.equal(start.posture,'development')
   const cut=say('assistant','Réponse',Date.now())
   assert.deepEqual(s.must('agents',s.fork({thread:f.id,message:cut}).agent).options,choice)
@@ -547,9 +565,10 @@ for(const changed of [{machine:'atelier'},{workspace:'worktree'},{effort:'high'}
   })
 }
 
-for(const variant of ['reçu','autre cible','texte différent','en vol','indisponible','copie','autre clé','réponse incohérente']){
+for(const variant of ['reçu','premier geste reçu','autre auteur','autre cible','texte différent','en vol','indisponible','copie','autre clé','réponse incohérente','deux reçus','profil changé']){
   test('doublon pendant une réponse, preuve '+variant,async t=>{
-    const {s,f}=setup(t),e=engine(s),text='Même consigne'
+    const {s,f,p}=setup(t),e=engine(s),text='Même consigne',owner=randomUUID()
+    s.setPref('owner:'+p.identity,owner)
     const first=await e.send(f,'Travail')
     const prior=(await e.send(f,text)).waiting
     await e.actions.held({id:prior,operation:'now'})
@@ -560,14 +579,18 @@ for(const variant of ['reçu','autre cible','texte différent','en vol','indispo
       ops.push(name)
       if(name!=='bridget_ledger')return call(p,name,args)
       if(variant==='indisponible')throw Error('hors ligne')
-      return {messages:[{id:variant==='autre clé'?randomUUID():prior,body:variant==='texte différent'?'autre':text,
-        to:variant==='autre cible'?randomUUID():e.state.child,delivery_status:variant==='en vol'?'en_vol':'recu'}]}
+      const id=variant==='autre clé'?randomUUID():['premier geste reçu','copie'].includes(variant)?prior:waiting
+      const proof={from:variant==='autre auteur'?randomUUID():owner,id,body:variant==='texte différent'?'autre':text,
+        to:variant==='autre cible'?randomUUID():e.state.child,delivery_status:variant==='en vol'?'en_vol':'recu'}
+      if(variant==='profil changé')s.setPref('owner:'+p.identity,randomUUID())
+      return {messages:variant==='deux reçus'?[proof,{...proof,delivery_status:'en_vol'}]:[proof]}
     }
     e.state.reply=a=>({id:variant==='réponse incohérente'?randomUUID():a.id,status:'duplicate'})
     const result=await e.actions.held({id:waiting,operation:'now'})
     if(variant==='reçu'){
       assert.equal(result.alreadyReceived,true)
       assert.equal(s.thread(f.id).messages.at(-1).meta.confirmedCopy,1)
+      assert.equal(s.thread(f.id).messages.at(-1).meta.receipt,waiting)
       assert.equal(s.waiting.list(f.id).length,0)
     }else{
       const row=s.waiting.one(waiting)
@@ -576,7 +599,10 @@ for(const variant of ['reçu','autre cible','texte différent','en vol','indispo
       assert.equal(row.text,text)
       assert.ok(!result.sent)
     }
-    assert.equal(s.thread(f.id).messages.filter(m=>m.body===text).length,1)
+    const messages=s.thread(f.id).messages.filter(m=>m.body===text)
+    assert.equal(messages.length,variant==='reçu'?2:1)
+    assert.equal(messages[0].meta.receipt,prior)
+    assert.equal(messages[0].meta.confirmedCopy,undefined)
     assert.equal(ops.filter(op=>op==='bridget_send').length,1)
     e.state.status='result_available'
     await e.actions.inspect(first.key)
@@ -591,4 +617,398 @@ for(const mode of ['queued_peer_busy','queued_until_turn_end','queued_next_turn'
   e.state.reply=a=>({id:a.id,status:'accepted',delivery_mode:mode})
   assert.equal((await e.actions.held({id:waiting,operation:'now'})).later,true)
   assert.equal(s.thread(f.id).messages.at(-1).meta.during,'next')
+})
+
+test('une mission sans arrêt ciblé ne reçoit ni annulation ni consigne immédiate à retardement',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Calcul en cours')
+  const text='Question urgente'
+  const {waiting:id}=await e.send(f,text)
+  const expected={thread:f.id,target:f.target,text,control:first.key}
+  await assert.rejects(e.actions.held({operation:'interrupt',id,expected}),/ne peut pas interrompre/)
+  assert.match(s.waiting.one(id).note,/pause/)
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  await e.actions.release(f.id)
+  assert.equal(s.waiting.one(id).text,text)
+  assert.equal(e.calls.filter(([op])=>['bridget_task_continue','bridget_task_cancel','bridget_send'].includes(op)).length,0)
+})
+
+test('une bifurcation ne copie ni le mandat personnel ni la fonction du titulaire',t=>{
+  const {s,p,a,f,say}=setup(t)
+  s.agent(p.id,{id:a.id,pilot:true,mandate:'Mandat confidentiel réservé au titulaire'})
+  const cut=say('assistant','Texte partageable',100)
+  for(const side of [false,true]){
+    const next=s.fork({thread:f.id,message:cut,side})
+    const child=s.must('agents',next.agent)
+    assert.equal(child.mandate,'')
+    assert.equal(child.pilot,false)
+    assert.notEqual(child.id,a.id)
+    assert.equal(child.address,null)
+  }
+  assert.equal(s.must('agents',a.id).mandate,'Mandat confidentiel réservé au titulaire')
+})
+
+for(const event of ['mandat','passation','ancienne version'])test('la file garde le message après changement de destination ou preuve absente, '+event,async t=>{
+  const {s,p,a,f}=setup(t),{actions,calls}=engine(s)
+  const row=s.waiting.add({thread:f.id,target:a.id,text:'Conserver',files:[],refs:[]})
+  if(event==='mandat')s.agent(p.id,{id:a.id,mandate:'Autre mandat'})
+  if(event==='passation')s.run("INSERT INTO custody VALUES(?,2,'active',?,?)",a.id,randomUUID(),randomUUID())
+  if(event==='ancienne version')s.run("UPDATE waiting SET recipient=NULL WHERE id=?",row.id)
+  await actions.release(f.id)
+  assert.equal(calls.length,0)
+  assert.equal(s.job(row.id)==null,true)
+  assert.equal(s.waiting.one(row.id).text,'Conserver')
+  assert.match(s.waiting.one(row.id).note,/destinataire|mandat/)
+})
+
+test('la passation du destinataire pendant la préparation conserve la saisie',async t=>{
+  const {s,p,f}=setup(t),{actions,send,calls}=engine(s)
+  const target=s.agent(p.id,{name:'Second'})
+  const current=s.changeTarget(f.id,target.id,{},'')
+  s.draft(f.id,current.version,{text:'Conserver',files:[]})
+  actions.workspace.content=async()=>{
+    s.run("INSERT INTO custody VALUES(?,2,'active',?,?)",target.id,randomUUID(),randomUUID())
+    return []
+  }
+  await assert.rejects(send(current,'Conserver'),/destinataire|transfert|mandat/)
+  assert.equal(s.getThread(f.id).draft.text,'Conserver')
+  assert.equal(calls.length,0)
+})
+
+test('une passation vide ne réintroduit pas les échanges copiés dans la reprise ni dans la branche suivante',t=>{
+  const {s,p,f,say}=setup(t)
+  const branch=s.fork({thread:f.id,message:say('assistant','ANCIEN_PRIVE',10)})
+  const other=s.agent(p.id,{name:'Relève',kind:'auto'})
+  const current=s.changeTarget(branch.id,other.id,{},'')
+  assert.equal(branchContext(s,branch.id),'')
+  const key=randomUUID()
+  s.begin({key,thread:branch.id,kind:'mission',payload:{target:other.id,handoff:''},text:'NOUVELLE_CONSIGNE',version:current.version})
+  s.claim(key)
+  s.progress(key,'finished',{body:'NOUVELLE_REPONSE'})
+  const fork=s.fork({thread:branch.id,message:s.job(key).result})
+  for(const id of [branch.id,fork.id]){
+    assert.ok(s.thread(id).messages.some(m=>m.body==='ANCIEN_PRIVE'))
+    const text=branchContext(s,id)
+    assert.doesNotMatch(text,/ANCIEN_PRIVE/)
+    assert.match(text,/NOUVELLE_CONSIGNE[\s\S]*NOUVELLE_REPONSE/)
+  }
+})
+
+test('le clonage conserve un refus à l’écran sans en faire une consigne',t=>{
+  const {s,f,say}=setup(t),key=randomUUID()
+  s.begin({key,thread:f.id,kind:'mission',payload:{target:f.target},text:'REFUS_ANTERIEUR',version:f.version})
+  s.claim(key)
+  s.progress(key,'refused',{details:{code:'invalid_arguments'}})
+  const branch=s.fork({thread:f.id,message:say('assistant','EXTRAIT_VALIDE',Date.now()+1)})
+  assert.ok(s.thread(branch.id).messages.some(m=>m.body==='REFUS_ANTERIEUR'))
+  assert.doesNotMatch(branchContext(s,branch.id),/REFUS_ANTERIEUR/)
+  assert.match(branchContext(s,branch.id),/EXTRAIT_VALIDE/)
+})
+
+test('les échanges protégés ne repartent jamais en clair avec une reprise ou un clone',t=>{
+  const {s,f,say}=setup(t),key=randomUUID()
+  s.begin({key,thread:f.id,kind:'local',payload:{target:f.target,protectedReply:true},text:'PRIVE_DEMANDE',version:0})
+  s.claim(key)
+  s.progress(key,'finished',{body:'PRIVE_REPONSE'})
+  const branch=s.fork({thread:f.id,message:say('assistant','OUVERT',Date.now()+1)})
+  assert.doesNotMatch(branchContext(s,branch.id),/PRIVE_/)
+  assert.doesNotMatch(engine(s).actions.sameAgentContext(s.getThread(f.id)),/PRIVE_/)
+  assert.equal(s.thread(branch.id).messages.length,3)
+})
+
+function localInterruption(t){
+  const dir=mkdtempSync(join(tmpdir(),'bridget-local-priorite-'))
+  const service=desktopService({dir,binary:'/bin/true',emit:()=>{},pick:async()=>[],confirm:async()=>true})
+  t.after(async()=>{await service.close();rmSync(dir,{recursive:true,force:true})})
+  const s=service.store,p=s.project(dir),a=s.agent(p.id,{name:'Pilote',kind:'local'})
+  return {s,f:s.newThread(a.id,'Interruption locale'),service}
+}
+
+for(const outcome of ['interrompue','terminée','erreur','modifiée','autre modèle'])test('Maintenant sur une réponse locale '+outcome,async t=>{
+  const {s,f,service}=localInterruption(t)
+  s.changeTarget(f.id,f.target,{localModel:'local'},null)
+  const calls=[],gate=Promise.withResolvers()
+  const local={active:new Map(),history:()=>[],assert:async()=>{},cancel(key){this.active.get(key)?.abort()},
+    async chat(key,input){
+      const abort=new AbortController()
+      this.active.set(key,abort)
+      calls.push(input.messages.at(-1).content)
+      try{
+        if(calls.length===1){
+          await gate.promise
+          if(outcome==='erreur')throw Error('Panne')
+          if(outcome!=='terminée')abort.signal.throwIfAborted()
+        }
+        return 'Fin'
+      }finally{this.active.delete(key)}
+    }}
+  const actions=Object.assign(service.actions,{workspace:{content:async()=>[]},local})
+  const send=text=>actions.submit({key:randomUUID(),thread:f.id,target:f.target,version:s.getThread(f.id).version,text})
+  const first=await send('En cours')
+  const text='Prioritaire'
+  const {waiting:id}=await send(text)
+  const expected={thread:f.id,target:f.target,text,control:first.key,recipient:actions.deliveryChoice(f.id)}
+  const invoke=()=>service.commands.held({operation:'interrupt',id,expected})
+  await assert.rejects(service.commands.held({operation:'interrupt',id,expected:{...expected,control:randomUUID()}}),/changé/)
+  assert.equal(local.active.get(first.key).signal.aborted,false)
+  assert.equal((await invoke()).requested,true)
+  await assert.rejects(invoke())
+  assert.equal(local.active.get(first.key).signal.aborted,true)
+  if(outcome==='modifiée')s.waiting.edit(id,'Modifier')
+  if(outcome==='autre modèle')s.changeTarget(f.id,f.target,{localModel:'autre'},null)
+  assert.equal(calls.length,1)
+  gate.resolve()
+  await until(()=>!actions.running.has(first.key))
+  await actions.release(f.id)
+  if(outcome==='interrompue'){
+    await until(()=>s.job(id)?.phase==='finished')
+    assert.deepEqual(calls,['En cours',text])
+    assert.equal(s.waiting.list(f.id).length,0)
+  }else{
+    assert.equal(calls.length,1)
+    assert.equal(s.waiting.one(id).text,outcome==='modifiée'?'Modifier':text)
+    assert.ok(s.waiting.one(id).note)
+  }
+})
+
+for(const reason of ['image illisible','modèle indisponible'])test('362 - Maintenant conserve la réponse locale si '+reason,async t=>{
+  const {s,f,service}=localInterruption(t)
+  s.changeTarget(f.id,f.target,{localModel:'local'},null)
+  const key=randomUUID(),controller=new AbortController(),file={id:randomUUID(),mime:'image/png',name:'Plan.png'}
+  const local={active:new Map([[key,controller]]),cancel(){controller.abort()},assert:async(model,image)=>{
+    assert.equal(model,'local')
+    assert.equal(image,true)
+    if(reason==='modèle indisponible')throw Error(reason)
+  }}
+  const workspace={content:async()=>[],verifiedBytes:async id=>{assert.equal(id,file.id);throw Error('image illisible')}}
+  const actions=Object.assign(service.actions,{local,workspace})
+  s.begin({key,kind:'local',text:'Question',thread:f.id,version:s.getThread(f.id).version,payload:{target:f.target}})
+  s.claim(key)
+  s.progress(key,'working')
+  const text='Question urgente',row=s.waiting.add({thread:f.id,target:f.target,text,files:[file]})
+  const expected={thread:f.id,target:f.target,text,control:key,recipient:actions.deliveryChoice(f.id)}
+  await assert.rejects(service.commands.held({operation:'interrupt',id:row.id,expected}),new RegExp(reason))
+  assert.equal(controller.signal.aborted,false)
+  assert.equal(s.job(key).phase,'working')
+  assert.deepEqual(s.waiting.one(row.id),row)
+})
+
+for(const state of ['en cours','annulée sans preuve','arrêt confirmé'])test('Maintenant après réouverture sur disque, réponse '+state,async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-priorite-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const db=join(dir,'essai.db'),s=new Store(db)
+  const p=s.project('/projet'),agent=s.agent(p.id,{name:'Local',kind:'local',options:{localModel:'local'}})
+  const f=s.newThread(agent.id,'Essai'),key=randomUUID()
+  const controller=new AbortController(),calls=[]
+  const local={active:new Map([[key,controller]]),cancel(){controller.abort()},history:()=>[],assert:async()=>{},
+    chat:async(k,input)=>{calls.push(input.messages.at(-1).content);return 'Réponse'}}
+  const create=store=>new Actions({store,bridge:{},emit:()=>{},local,workspace:{content:async()=>[]}})
+  const actions=create(s)
+  s.begin({key,kind:'local',text:'Question',thread:f.id,version:0,payload:{target:f.target}})
+  s.claim(key)
+  s.progress(key,'working')
+  const text='Question urgente',row=s.waiting.add({thread:f.id,target:f.target,text})
+  await actions.held({operation:'interrupt',id:row.id,expected:{thread:f.id,target:f.target,text,control:key,recipient:actions.deliveryChoice(f.id)}},{fromClient:true})
+  assert.equal(controller.signal.aborted,true)
+  if(state!=='en cours')s.progress(key,'cancelled',{details:{localInterruption:state==='arrêt confirmé'}})
+  s.close()
+  const reopened=new Store(db),next=create(reopened)
+  t.after(()=>reopened.close())
+  await next.release(f.id)
+  await next.release(f.id)
+  if(state==='arrêt confirmé'){
+    assert.deepEqual(calls,[text])
+    assert.equal(reopened.waiting.list(f.id).length,0)
+  }else{
+    assert.deepEqual(calls,[])
+    assert.ok(reopened.waiting.one(row.id).note)
+  }
+})
+test('362 - inventorier la bifurcation sans transmettre les consignes, le brouillon ou les droits',t=>{
+  const {s,p,a,f,say}=setup(t,{kind:'contact'})
+  s.run("UPDATE agents SET mandate=?,pilot=1 WHERE id=?",'consigne confidentielle',a.id)
+  s.run('INSERT INTO origins(thread,source,remote,address,originRoot) VALUES (?,?,?,?,?)',f.id,'t3','externe',a.address,p.root)
+  const question=say('user','privé',10,{personal:true})
+  const reply=say('assistant','réponse réservée',12,{refs:[{message:question}]})
+  const child=s.fork({thread:f.id,message:reply})
+  say('user','après la copie',14)
+  s.draft(f.id,s.getThread(f.id).version,{text:'brouillon privé',files:[]})
+  const before=s.one('SELECT total_changes() n').n
+  const report=s.previewMigration({thread:f.id,branch:child.id})
+  assert.equal(s.one('SELECT total_changes() n').n,before)
+  assert.equal(report.source.followed,true)
+  assert.equal(report.source.mandate,true)
+  assert.equal(report.source.draft,true)
+  assert.equal(report.history.match,true)
+  assert.equal(report.history.excluded,1)
+  assert.equal(report.history.after,1)
+  assert.equal(report.history.citations,1)
+  assert.equal(report.destination.mandate,false)
+  assert.equal(report.destination.addressState,'pending')
+  assert.equal(report.destination.uniqueRecipient,true)
+  assert.equal(report.simulation,true)
+  assert.equal(report.authorized,false)
+  assert.equal(report.external.memory,'unverified')
+  assert.equal(report.external.roles,'unverified')
+  assert.equal(report.external.wakes,'unverified')
+  for(const secret of ['confidentielle','privé','réservée','après la copie',a.address,p.root,f.id,child.id]){
+    assert.ok(!JSON.stringify(report).includes(secret))
+  }
+  assert.equal(s.getThread(f.id).draft.text,'brouillon privé')
+  assert.equal(s.must('agents',child.agent).mandate,'')
+})
+
+test('362 - une copie divergente, une réponse en attente ou un rappel empêchent une passation silencieuse',t=>{
+  const {s,f,say}=setup(t)
+  const anchor=say('assistant','premier état',10)
+  const child=s.fork({thread:f.id,message:anchor})
+  const preview=()=>s.previewMigration({thread:f.id,branch:child.id})
+  assert.equal(preview().history.match,true)
+  s.run('UPDATE messages SET body=? WHERE thread=?','autre état',child.id)
+  assert.equal(preview().history.match,false)
+  s.waiting.add({thread:f.id,target:f.agent,text:'encore en attente',files:[],refs:[]})
+  s.run('INSERT INTO profile_wake_grants(schedule,profile,thread,stamp,due) VALUES(?,?,?,?,?)',randomUUID(),child.agent,child.id,'preuve',Math.floor(Date.now()/1000)+3600)
+  assert.equal(preview().source.queued,true)
+  assert.equal(preview().destination.localGrants,1)
+  assert.equal(preview().authorized,false)
+  assert.equal(s.all('SELECT * FROM waiting').length,1)
+})
+
+test('362 - refuser une fausse filiation, une question annexe, un autre projet ou une garde transférée',t=>{
+  const {s,f,a,say}=setup(t)
+  const message=say('assistant','réponse',10)
+  const child=s.fork({thread:f.id,message})
+  const side=s.fork({thread:f.id,message,side:true})
+  const other=s.newThread(a.id)
+  const second=s.project('/projet-2')
+  const outside=s.newThread(s.agent(second.id,{name:'Autre'}).id)
+  for(const [thread,branch] of [[f.id,f.id],[other.id,child.id],[f.id,side.id],[outside.id,child.id],[f.id,other.id]]){
+    assert.throws(()=>s.previewMigration({thread,branch}),/bifurcation/)
+  }
+  s.run("INSERT INTO custody(agent,generation,state,peer,move) VALUES(?,1,'frozen','autre','x')",child.agent)
+  assert.throws(()=>s.previewMigration({thread:f.id,branch:child.id}),/lecture seule/)
+})
+
+test('362 - la simulation compare les citations, signale les pièces manquantes et laisse les deux histoires intactes',t=>{
+  const {s,f,say}=setup(t)
+  const first=say('user','question',1)
+  const second=say('assistant','réponse',1,{refs:[{message:first}]})
+  s.run('UPDATE messages SET files=? WHERE id=?',JSON.stringify([{id:randomUUID()}]),second)
+  const child=s.fork({thread:f.id,message:second})
+  const preview=()=>s.previewMigration({thread:f.id,branch:child.id})
+  assert.equal(preview().history.missing,1)
+  assert.equal(preview().history.match,true)
+  s.message(child.id,'user','nouvelle question',{time:2})
+  assert.equal(preview().history.match,true)
+  s.run("UPDATE messages SET meta=json_set(meta,'$.refs[0].message',?) WHERE id=?",first,child.forkedFrom.last)
+  assert.equal(preview().history.match,false)
+  s.newThread(child.agent,'Autre conversation')
+  assert.equal(preview().destination.uniqueRecipient,false)
+  assert.equal(preview().destination.otherThreads,1)
+})
+
+test('362 - après réouverture le profil autonome traite seulement le contexte autorisé, puis le parent reste utilisable',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'passation-'))
+  const db=join(dir,'essai.db')
+  let s=new Store(db)
+  t.after(()=>{s.close();rmSync(dir,{recursive:true,force:true})})
+  const p=s.project('/projet-fictif')
+  s.editProject(p.id,{settings:{bridget:true}})
+  const parent=s.startConversation({project:p.id})
+  const source=s.agent(p.id,{id:parent.agent,pilot:true,mandate:'PRIVE_MANDAT'})
+  s.message(parent.id,'user','PRIVE_AVIS',{time:1,meta:{personal:true}})
+  s.message(parent.id,'assistant','PRIVE_MEMOIRE',{time:2,meta:{silenioRestored:true}})
+  const question=Number(s.message(parent.id,'user','Demande ouverte',{time:3}))
+  const answer=Number(s.message(parent.id,'assistant','Décision publiée',{time:4,meta:{refs:[{message:question}]}}))
+  const child=s.fork({thread:parent.id,message:answer})
+  s.message(parent.id,'user','PRIVE_APRES',{time:5})
+  const inspect=()=>s.previewMigration({thread:parent.id,branch:child.id})
+  assert.equal(inspect().history.excluded,2)
+  assert.equal(inspect().history.after,1)
+  assert.equal(inspect().history.match,true)
+  assert.equal(inspect().authorized,false)
+  assert.equal(inspect().destination.mandate,false)
+  s.agent(p.id,{id:child.agent,mandate:'Consigne propre au clone',options:{access:'read'}})
+  s.editThread(parent.id,{archived:true})
+  s.close()
+  s=new Store(db)
+  const e=engine(s),f=s.getThread(child.id)
+  assert.equal(s.getThread(parent.id).archived,true)
+  const run=await e.send(f,'Que reste-t-il à faire ?')
+  assert.equal(run.phase,'working')
+  assert.equal(e.calls.length,1)
+  const request=e.calls[0][1]
+  assert.match(request.task,/Consigne propre au clone/)
+  assert.match(request.task,/Demande ouverte[\s\S]*Décision publiée/)
+  assert.doesNotMatch(JSON.stringify(request),/PRIVE_/)
+  assert.equal(s.job(run.key).payload.target,child.agent)
+  assert.equal(s.job(run.key).payload.options.access,'read')
+  e.state.status='result_available'
+  await e.actions.inspect(run.key)
+  assert.equal(s.job(run.key).phase,'finished')
+  s.close()
+  s=new Store(db)
+  s.editThread(parent.id,{archived:false})
+  assert.equal(s.must('agents',source.id).mandate,'PRIVE_MANDAT')
+  assert.equal(Boolean(s.must('agents',child.agent).pilot),false)
+  assert.equal(inspect().history.match,true)
+  assert.equal(inspect().authorized,false)
+  assert.equal(s.thread(parent.id).messages.some(m=>m.body==='Fini'),false)
+  assert.equal(s.thread(child.id).messages.filter(m=>m.body==='Fini').length,1)
+  const back=engine(s)
+  assert.equal((await back.send(s.getThread(parent.id),'Retour')).phase,'working')
+  assert.doesNotMatch(back.calls[0][1].task,/Consigne propre au clone|Que reste-t-il|Fini/)
+})
+
+test('362 - une modification des droits après le dépôt retient le message hors ligne',async t=>{
+  const {s,f}=setup(t),{actions,calls}=engine(s)
+  const setAccess=access=>s.run('UPDATE threads SET options=? WHERE id=?',JSON.stringify({access}),f.id)
+  setAccess('read')
+  const key=randomUUID(),text='Relevé sans modification'
+  const first=s.waiting.add({thread:f.id,target:f.target,text:'Question précédente'})
+  s.waiting.mark(first.id,'held','En pause')
+  const request={thread:f.id,target:f.target,key,text,recipient:actions.deliveryChoice(f.id)}
+  assert.equal((await actions.queueOffline(request)).accepted,true)
+  setAccess('edit')
+  s.waiting.remove(first.id)
+  await actions.release(f.id)
+  const row=s.waiting.one(key)
+  assert.match(row.note,/réglages/)
+  assert.equal(row.text,text)
+  assert.equal(calls.length,0)
+  assert.ok(!s.job(key))
+})
+
+test('362 - le clic immédiat du Bureau refuse un tour actif et ne passe jamais en différé',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  await e.send(f,'Question longue')
+  const text='Consigne immédiate'
+  const {waiting:id}=await e.send(f,text)
+  const expected={text,thread:f.id,target:f.target,control:null,recipient:e.actions.deliveryChoice(f.id)}
+  const calls=e.calls.length
+  await assert.rejects(e.actions.held({operation:'now',id,expected},{fromClient:true}),/réponse/)
+  assert.equal(e.calls.length,calls)
+  assert.equal(s.waiting.one(id).text,text)
+  assert.ok(!s.job(id))
+})
+
+test('362 - changer ensemble mandat et réglages ne crée pas une boucle de confirmations',async t=>{
+  const {s,f}=setup(t),{actions,calls}=engine(s)
+  const id=randomUUID(),text='Question confirmée'
+  const first=s.waiting.add({thread:f.id,target:f.target,text:'En pause'})
+  s.waiting.mark(first.id,'held','En pause')
+  const request={thread:f.id,target:f.target,key:id,text,recipient:actions.deliveryChoice(f.id)}
+  await actions.queueOffline(request)
+  s.waiting.remove(first.id)
+  s.run("UPDATE agents SET mandate='Autre consigne' WHERE id=?",f.target)
+  s.run('UPDATE threads SET options=? WHERE id=?',JSON.stringify({access:'read'}),f.id)
+  const expected={text,thread:f.id,target:f.target,control:null,recipient:actions.deliveryChoice(f.id)}
+  const push=()=>actions.held({operation:'now',id,expected:{...expected,note:s.waiting.one(id).note}},{fromClient:true})
+  await assert.rejects(push(),/mandat/)
+  assert.equal(calls.length,0)
+  assert.equal((await push()).sent,true)
+  await until(()=>calls.some(c=>c[0]==='bridget_auto_delegate'))
+  assert.equal(calls.filter(c=>c[0]==='bridget_auto_delegate').length,1)
+  assert.equal(s.job(id).payload.options.access,'read')
 })

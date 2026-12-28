@@ -11,6 +11,7 @@ test('le serveur et la file hors ligne refusent une valeur brute avant tout acc�
   const noStorage=new Proxy({},{get(){throw Error('Stockage déjà atteint')}})
   assert.throws(()=>Store.prototype.draft.call(noStorage,1,1,{text}),blocked)
   await assert.rejects(Actions.prototype.send.call(noStorage,{text}),blocked)
+  await assert.rejects(Actions.prototype.interruptHeld.call(noStorage,{text}),blocked)
   await assert.rejects(Actions.prototype.queueOffline.call(noStorage,{text}),blocked)
   for(const args of [{text},{answer:text}])await assert.rejects(Actions.prototype.intervene.call(noStorage,'x','guide',args),blocked)
   assert.throws(()=>keepOutboxDraft({id:'f'},text),blocked)

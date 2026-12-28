@@ -1,8 +1,13 @@
+import {manualModel} from '../renderer/model-confirmation.mjs'
+import { receivePersonal, collectPersonal, collectPending } from './personal-inbox.mjs'
+import { randomUUID } from 'node:crypto'
+import { personalThread, syncProfiles } from './profile-addresses.mjs'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { hostname } from 'node:os'
 import { environment, program, readService, run } from './system.mjs'
 import { requireThat, uuid } from './store.mjs'
+import { custody } from './custody.mjs'
 
 const sourceLabels={agents:'le répertoire',advisor:'les conseillers',delegate:'les modèles',usage:'les quotas',task:'les missions',
   questions:'les questions',journal:'le journal de l’agent'}
@@ -183,10 +188,10 @@ export function catalogue(raw,usage={}) {
     const confirmed=elapsed&&!stale&&sub?.logged_in===true&&observed>renewal.at&&observed<=at&&
       (hasCredits||(!empty&&activeWindows.some(w=>w.percent>0&&w.observed>renewal.at&&w.observed<=at)))
     const ended=elapsed&&!confirmed
-    const disabled=ended||['disabled','unavailable','sign_in_required'].includes(source?.status)||source?.auth==='reported_absent'||
+    const disabled=ended||option.enabled===false||['disabled','unavailable','sign_in_required','definition_changed','machine_disabled','connection_disabled'].includes(source?.status)||source?.auth==='reported_absent'||
       Boolean(sub?.logged_in===false)
     const label=cut(sub?.account_label,100)
-    return {account,model,engine,machine,here:machine===localHost,quotaGroup,usageUnavailable:usage===null,efforts:list(option.supported_efforts),defaultEffort:option.default_effort,
+    return {account,model,engine,machine,tier:option.tier,here:machine===localHost,quotaGroup,usageUnavailable:usage===null,efforts:list(option.supported_efforts),defaultEffort:option.default_effort,
       services:list(cap?.authorized_service_tiers),disabled,observed,stale,windows,
       label:label && !label.includes('@')?label:account.replace(/^account-/,''),
       renewal,ended,observationsStale:old,ttl:usage?.cache_ttl_secs||300,
@@ -233,7 +238,7 @@ export function childLinks(rows,contacts,jobs,directory) {
     if(candidates.length!==1)continue
     const member=members.get(row.child)
     const saved=member?null:contacts.find(a=>a.address===row.child)
-    const phase=ended||({queued:'accepted',starting:'accepted',running:'working',working:'working',
+    const phase=ended||({queued:'accepted',admitted:'accepted',starting:'accepted',mission_pending:'accepted',running:'working',working:'working',
       waiting_for_children:'working',suspended:'paused',quota_wait:'paused'})[row.state]||'unknown'
     result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,linked:saved?.id,phase,ended:!!ended,name:member?.name||saved?.name||'Mission de l’agent',
       machine:member?.host,model:member?.model,age:row.age_secs,deadline:row.deadline_in_secs})
@@ -244,46 +249,56 @@ export function childLinks(rows,contacts,jobs,directory) {
 
 function matchingModels(options,models){
   const filters=Object.keys(axes).filter(k=>options[k])
-  const matching=models.filter(m=>filters.every(k=>k==='effort'?m.efforts.includes(options.effort):
-    k==='service'?m.services.includes(options.service):m[k]===options[k]))
-  return {filters,matching}
+  const matching=models.filter(m=>filters.every(k=>k==='effort'?m.efforts?.includes(options.effort):
+    k==='service'?m.services?.includes(options.service):m[k]===options[k]))
+  const ready=matching.filter(m=>!m.disabled&&!m.exhausted&&!m.ended)
+  return {filters,matching,ready}
 }
 
-// Garder le dossier partagé sur son poste. Une destination distante exige
-// un modèle compatible et une liaison de pièces autorisée, puis sa preuve.
+// La préparation des pièces et celle du départ utilisent la même combinaison.
+// Le maître conserve le dernier mot sur la disponibilité réelle.
 export function deliveryPlan(options,models,head,{original,paired,attachment,resume}){
-  const {matching,filters}=matchingModels(options,models)
-  const ready=matching.filter(m=>!m.disabled&&!m.exhausted&&!m.ended)
+  const {matching,ready,filters}=matchingModels(options,models)
   const here=ready.some(m=>m.machine===localHost)
-  // Une session vivante utilise le modèle déjà chargé. Une reprise doit encore
-  // pouvoir l'ouvrir sur le poste qui détient le dossier.
-  const modelUnavailable=Boolean(resume&&original&&filters.length&&
+  const modelUnavailable=Boolean(resume&&original&&
+    (filters.length||attachment||matching.some(m=>m.machine===original))&&
     !ready.some(m=>m.machine===original))
-  const unpaired=Boolean(attachment&&original&&original!==localHost&&paired&&!paired(original))
+  const receives=machine=>machine===localHost||!attachment||paired?.(machine)===true
+  const unpaired=Boolean(original&&!receives(original))
   const blocked=modelUnavailable||unpaired
-  const allowed=m=>m.machine!==localHost&&(!attachment||paired?.(m.machine))
-  const hosts=new Set(ready.filter(allowed).map(m=>m.machine))
+  const hosts=new Set(ready.filter(m=>m.machine&&m.machine!==localHost&&receives(m.machine)).map(m=>m.machine))
   const remote=head&&options.workspace!=='shared'&&hosts.size===1?[...hosts][0]:null
-  const destination=options.machine||(here?localHost:remote)
+  const destination=options.machine?(ready.length&&receives(options.machine)?options.machine:null):(here?localHost:remote)
   return {blocked,modelUnavailable,unpaired,destination}
 }
 
-export function missionArgs({root,text,head,key,lifetime},options,models,policy={}) {
+export function missionArgs({root,text,head,key,lifetime,resumeHost},options,models,policy={}) {
   const access=options.access||'read'
   requireThat(access==='read'||(access==='edit'&&!policy.readOnly),'Ce niveau d’accès n’est pas autorisé pour le projet.')
-  const {filters,matching}=matchingModels(options,models)
-  const candidates=matching.filter(m=>!m.disabled)
-  // Une machine déjà choisie, des pièces locales ou un dossier partagé ne
-  // doivent jamais basculer sur une autre machine à cause de cette échéance.
-  const localRequired=access==='edit'&&!options.machine&&(options.workspace==='shared'||!head)
-  const required=localRequired?matching.filter(m=>m.machine===localHost):matching
+  const localRequired=access==='edit'&&!options.machine&&!resumeHost&&(options.workspace==='shared'||!head)
+  const requiredHost=resumeHost||(localRequired?localHost:null)
+  const {filters,matching,ready}=matchingModels(options,models)
+  const inScope=m=>!requiredHost||m.machine===requiredHost
+  const required=matching.filter(inScope)
+  const candidates=ready.filter(inScope)
   requireThat(!required.length||!required.every(m=>m.ended),
     'L’abonnement pour ce choix est arrivé à échéance. Choisissez un compte actif ou vérifiez la date de fin dans Consommation. Votre texte reste dans le brouillon.')
-  requireThat(!filters.length||candidates.length,'Aucune combinaison disponible pour cette machine, ce compte et ce modèle.')
-  requireThat(!options.account||candidates.some(m=>!m.exhausted),'Quota épuisé sur le compte choisi. Laissez Bridget choisir ou attendez le renouvellement.')
+  const constrained=filters.length||localRequired||resumeHost
+  if(constrained&&!candidates.length){
+    requireThat(!required.some(m=>m.exhausted&&!m.ended),'Quota épuisé pour ce choix. Choisissez un autre compte ou attendez le renouvellement. Votre brouillon est conservé.')
+    requireThat(!filters.length&&(!models.length||resumeHost&&!required.length),'Aucune combinaison disponible pour cette machine, ce compte et ce modèle.')
+  }
+  // Un poste décidé pour le dossier ou la pièce ne peut pas confirmer le coût du modèle.
+  const confirmed=Boolean(options.model&&options.reason===manualModel)
+  // Même garde que enforce_class_s_model_confirmation avant toute copie.
+  // Les anciens catalogues peuvent omettre la classe. Celle de Néon dépend
+  // des réglages du maître et ne se déduit jamais de son nom.
+  if(options.model&&!confirmed&&(/opus|fable|astra/i.test(options.model)||candidates.some(m=>m.tier==='S'))){
+    throw Error('Ce modèle consomme davantage de quota. Confirmez son nom dans le sélecteur. Votre brouillon est conservé.')
+  }
   // Comme un agent ouvert dans le projet : même dossier, donc même poste. Ailleurs,
   // ou pour une copie demandée, le travail se fait dans un dossier Git isolé.
-  const here=access==='edit'&&!options.machine&&options.workspace!=='worktree'&&candidates.some(m=>m.machine===localHost)
+  const here=access==='edit'&&!resumeHost&&!options.machine&&options.workspace!=='worktree'&&candidates.some(m=>m.machine===localHost)
   if(here){
     const why=String(options.reason||'').trim()
     const folder='Travail dans le dossier de cette conversation.'
@@ -300,11 +315,11 @@ export function missionArgs({root,text,head,key,lifetime},options,models,policy=
   if(options.machine||options.model){
     const reason=String(options.reason||'').trim()
     if(options.machine)requireThat(reason.length>=12,'Précisez la raison du choix de machine en au moins douze caractères.')
-    if(reason) {
+    if(reason&&(options.machine||confirmed)) {
       requireThat(reason.length>=12 && reason.length<=240,'La justification doit tenir entre 12 et 240 caractères.')
       args.pin={reason,strict:true}
       if(options.machine)args.pin.machine_id=options.machine
-      if(options.model)args.pin.model=options.model
+      if(confirmed)args.pin.model=options.model
     }
   }
   requireThat(Buffer.byteLength(text,'utf8')<=65536,'Le texte et le contexte dépassent 64 Kio. Raccourcissez le message ou les extraits. Vos pièces restent dans le fil.')
@@ -406,8 +421,9 @@ export function respondArgs(job,id,decision,answer){
 // L’exception d’une liaison fermée peut être partagée avec d’autres appels
 // déjà écrits. Marquer une copie, uniquement avant la remise à stdin.
 const notWritten=error=>Object.assign(Error(error.message,{cause:error}),{notWritten:true})
+const startFailure='Impossible de démarrer la liaison sur ce poste. Vérifiez le programme de liaison et le dossier du projet. Aucune commande transmise.'
 class Link {
-  constructor(binary,project,store,onIncoming,onDeferred,env) {
+  constructor(binary,project,store,onIncoming,onDeferred,env,onMail) {
     this.project=project
     this.waiters=new Map()
     this.id=0
@@ -416,7 +432,12 @@ class Link {
     // Un refus synchrone doit précéder l’inscription dans les liaisons ouvertes.
     let child
     try{child=this.child=spawn(binary,[],{cwd:project.root,env,stdio:'pipe'})}
-    catch{throw Error('Impossible de démarrer la liaison sur ce poste. Vérifiez le programme de liaison et le dossier du projet. Aucune commande transmise.')}
+    catch{throw Error(startFailure)}
+    // La fin de stdin demande la fermeture. Seule la fin du processus
+    // atteste que son verrou d'identité ne lui appartient plus.
+    this.exited=new Promise(resolve=>child.once('close',resolve))
+    let finishProject
+    this.projectChecked=new Promise(resolve=>{finishProject=resolve})
     this.ready=new Promise((resolve,reject)=>{
       const startup=setTimeout(()=>{reject(Error('Bridget ne répond pas. Vérifiez la liaison.'));this.close()},18000)
       let diagnostic='',reported=false
@@ -424,13 +445,18 @@ class Link {
         clearTimeout(startup)
         const err=Error(diagnostic||'Liaison Bridget fermée. Vérifiez le reçu sans renvoyer la demande.')
         this.closed=true
+        finishProject(false)
         reject(err)
         for(const caller of this.waiters.values())caller.reject(err)
         this.waiters.clear()
       }
       child.stderr.setEncoding('utf8')
       child.stderr.on('data',s=>{diagnostic=(diagnostic+s).slice(-600).trim()})
-      child.once('error',closed)
+      child.once('error',()=>{
+        // Un échec après création du processus ne prouve rien sur la remise.
+        if(child.pid===undefined)diagnostic=startFailure
+        closed()
+      })
       child.once('close',closed)
       child.stdin.on('error',closed)
       child.stderr.on('error',closed)
@@ -444,7 +470,16 @@ class Link {
             clearTimeout(startup)
             this.address=frame.ready
             store.setPref('owner:'+project.identity,this.address)
+            this.checksProject=frame.projectCheck===true
+            if(!this.checksProject)finishProject(false)
             resolve(this.address)
+          }else if(typeof frame.projectChecked==='boolean'){
+            // Le maître peut obtenir la preuve à un battement ultérieur.
+            this.projectChecked=Promise.resolve(frame.projectChecked)
+            finishProject(frame.projectChecked)
+            if(frame.projectChecked&&frame.personalInbox===true)onMail()
+          }else if(frame.personalInbox===true){
+            onMail()
           }else if(frame.incoming) {
             const id=frame.incoming.id
             requireThat(typeof id==='string'&&id.length>0,'Réception sans référence.')
@@ -475,24 +510,56 @@ class Link {
     requireThat(!this.closed && this.child.stdin.writable,'Session Bridget interrompue.')
     this.child.stdin.write(JSON.stringify(req)+'\n')
   }
-  async call(action,args,beforeWrite) {
+  async checkProject(action){
+    let timer
+    try{
+      const checked=await Promise.race([this.projectChecked,
+        new Promise(resolve=>{timer=setTimeout(()=>resolve(null),10000)})])
+      if(action==='desktop_address')
+        requireThat(checked&&!this.closed,'Le projet de cette liaison reste à vérifier. Aucune demande d’adresse transmise.')
+      else if(action==='desktop_release_idle')
+        requireThat(checked&&!this.closed,'Le projet reste à vérifier. La session précédente reste ouverte.')
+      else if(action==='piece')
+        requireThat((checked===true||!this.checksProject)&&!this.closed,'La liaison ne confirme pas encore le projet. La pièce reste dans le fil.')
+      else requireThat(checked!==null&&!this.closed,'La liaison n’a pas fini de vérifier le projet. Aucun message transmis.')
+    }finally{clearTimeout(timer)}
+  }
+  async call(action,args,beforeWrite,timeout=65000) {
     // Une politique peut changer pendant le raccordement. Dernière lecture
     // synchrone avant écriture, sans sérialiser le contrôle avec les données.
-    try{await this.ready;beforeWrite?.()}catch(e){throw notWritten(e)}
+    try{
+      await this.ready
+      // La liaison est utilisable pour lire les reçus avant le résultat du
+      // contrôle du projet. Un premier envoi ne doit pas devancer ce résultat.
+      // Un ancien relais sans annonce de contrôle conserve son contrat.
+      if(action==='desktop_address'||action==='desktop_release_idle'||action==='bridget_send')await this.checkProject(action)
+      beforeWrite?.()
+    }catch(e){throw notWritten(e)}
     const id=++this.id
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{
         this.waiters.delete(id)
         reject(Error('Délai de réponse dépassé. La demande peut avoir été admise. Vérifiez son reçu.'))
-      },65000)
+      },timeout)
       this.waiters.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)}})
       try{this.write({action,id,args})}catch(e){this.waiters.get(id)?.reject(notWritten(e));this.waiters.delete(id)}
     })
   }
   close(){
-    if(!this.closed)this.child.stdin.end()
+    if(this.child.stdin.writable)this.child.stdin.end()
     this.closed=true
   }
+}
+
+async function releaseLinks(links){
+  for(const link of links)link.close()
+  let timer
+  try{
+    return await Promise.race([
+      Promise.all(links.map(link=>link.exited)).then(()=>true),
+      new Promise(resolve=>{timer=setTimeout(()=>resolve(false),10000)})
+    ])
+  }finally{clearTimeout(timer)}
 }
 
 export function enabled(store,p,kind) {
@@ -504,12 +571,30 @@ export class Bridge {
     this.store=store;this.binary=binary;this.cli=cli;this.emit=emit;this.env=env;this.links=new Map()
     this.activeRoots=new Map()
     this.trackingChanges=new Map()
+    this.addressSession=randomUUID()
+    this.addressChanges=new Map()
     this.opening=new Map()
     this.cache=new Map()
   }
   assert(p) {
     requireThat(enabled(this.store,this.store.must('projects',p.id),'bridget'),'Activez Bridget pour ce projet dans les paramètres.')
     requireThat(uuid(p.identity),'Identité de projet absente. Rétablissez le profil.')
+  }
+  // Une ouverture de la page À propos ne crée pas de session.
+  async runningBuild(p) {
+    const link=this.links.get(p.identity)
+    const valid=()=>!this.stopping&&link?.address&&!link.closed&&this.links.get(p.identity)===link&&
+      link.project.id===p.id&&link.project.root===p.root
+    if(!valid()||link.waiters.size||this.opening.has(p.identity))return null
+    try{
+      this.assert(p)
+      const info=await link.call('bridget_status',{},()=>{
+        requireThat(valid()&&!link.waiters.size,'Liaison occupée.')
+        this.assert(p)
+      },1200)
+      this.assert(p)
+      return valid()&&info?.running===true&&typeof info.build_id==='string'&&/^[a-f0-9]{12}$/.test(info.build_id)?info.build_id:null
+    }catch{return null}
   }
   async read(p,args,timeout=24000) {
     this.assert(p)
@@ -601,10 +686,97 @@ export class Bridge {
     return {full,scope,mandate,resumable,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
       record:last?.record||null,pending:Boolean(last&&['preparing','unknown'].includes(last.stage))}
   }
-  // Adresse Bridget d'un profil : fixe pour un contact, celle de sa dernière mission sinon.
+  async syncAddresses(p){
+    const stopped=()=>this.stopping||!this.store.db.isOpen
+    if(stopped()||!enabled(this.store,p,'bridget'))return
+    const active=this.addressChanges.get(p.identity)
+    if(active){
+      // Conserver le dernier état demandé pendant un aller-retour, y compris
+      // depuis un autre dossier du même dépôt.
+      active.next.set(p.id,p)
+      return active.work
+    }
+    const next=new Map([[p.id,p]])
+    const work=async()=>{
+      try{
+        for(const [id,project] of next){
+          next.delete(id)
+          if(stopped())return
+          await syncProfiles(this,project,stopped)
+        }
+      }finally{this.addressChanges.delete(p.identity)}
+    }
+    const running=work()
+    this.addressChanges.set(p.identity,{work:running,next})
+    return running
+  }
+  // La réservation n'accorde ni mandat, ni session, ni preuve de réception.
+  async personalAddress(p,profile,action,isCurrent=()=>true){
+    const s=this.store,key='personalAddress:'+profile,ownerKey='owner:'+p.identity
+    const saved=s.pref(key,null),previous=saved?.receipt
+    const owner=s.pref(ownerKey,null)
+    const reason='Vérifiez le rattachement du profil avant de modifier son adresse.'
+    requireThat(['reserve','read','archive','restore'].includes(action)&&uuid(profile),reason)
+    const change=action==='archive'||action==='restore'
+    const generation=custody(s,profile).generation
+    const check=()=>{
+      requireThat(isCurrent(),reason)
+      const project=s.must('projects',p.id),a=s.must('agents',profile),lease=custody(s,profile)
+      this.assert(project)
+      requireThat(project.root===p.root&&project.identity===p.identity&&a.project===p.id&&a.kind==='auto'&&
+        (a.lifetime==='persistent'||(action==='read'||action==='archive')&&
+          s.one("SELECT 1 FROM profile_address_changes WHERE profile=? AND intent='archive'",profile))&&
+        lease.state==='active'&&lease.generation===generation,reason)
+      const current=s.pref(ownerKey,null)
+      requireThat((!owner||current===owner)&&(!saved||saved.owner===current&&saved.project===p.id&&
+        saved.identity===p.identity&&saved.root===p.root&&previous?.generation===generation&&previous.profile===profile),reason)
+      if(change){
+        const open=personalThread(s,p.id,profile)
+        requireThat(action==='archive'?!open:!!open,'Vérifiez si ce profil a encore un fil ouvert avant de changer son adresse.')
+        requireThat(previous?.archived===(action==='restore')&&uuid(previous.address)&&Number.isSafeInteger(previous.revision),reason)
+      }
+    }
+    check()
+    const operation=change?{action,address:previous.address,revision:previous.revision}:{action}
+    const result=await this.call(p,'desktop_address',{profile,generation,operation},check)
+    check()
+    const operator=s.pref(ownerKey,null)
+    const {address,revision,archived}=result||{}
+    requireThat(uuid(operator)&&result?.profile===profile&&result.generation===generation&&uuid(address)&&
+      address!==profile&&address!==operator&&Number.isSafeInteger(revision)&&revision>0&&typeof archived==='boolean',reason)
+    if(change)requireThat(revision===previous.revision+1&&archived===(action==='archive'),reason)
+    // Relire après la réponse : une autre fenêtre a pu confirmer une version plus récente.
+    const latest=s.pref(key,null)
+    if(latest){
+      const known=latest.receipt
+      requireThat(latest.owner===operator&&latest.project===p.id&&latest.identity===p.identity&&latest.root===p.root&&
+        known?.generation===generation&&known.profile===profile&&known.address===address&&
+        (revision>known.revision||revision===known.revision&&archived===known.archived),reason)
+    }else requireThat(!saved,reason)
+    const receipt={profile,generation,address,revision,archived}
+    s.setPref(key,{owner:operator,project:p.id,identity:p.identity,root:p.root,receipt})
+    return receipt
+  }
+  // Un fil peut changer de destinataire. Seule la cible enregistrée à l'envoi
+  // lie une session au profil. Une copie d'historique ne confère aucun rôle.
   addressOf(agent){
-    return agent.address||this.store.one(`SELECT j.child FROM jobs j JOIN threads t ON t.id=j.thread
-      WHERE t.agent=? AND j.kind='mission' AND j.child IS NOT NULL ORDER BY j.started DESC,j.rowid DESC LIMIT 1`,agent.id)?.child||null
+    const profile=this.store.one(`SELECT a.id,a.address,a.kind,a.project,p.identity FROM agents a
+      JOIN projects p ON p.id=a.project LEFT JOIN custody c ON c.agent=a.id
+      WHERE a.id=? AND coalesce(c.state,'active')='active'`,agent.id)
+    if(!profile||agent.project&&profile.project!==agent.project)return null
+    if(profile.kind==='contact')return uuid(profile.address)?profile.address:null
+    if(profile.kind!=='auto')return null
+    const job=this.store.one(`SELECT j.child,json_extract(j.payload,'$.projectIdentity') AS origin
+      FROM jobs j JOIN threads t ON t.id=j.thread AND t.project=j.project
+      WHERE j.kind='mission' AND j.child IS NOT NULL AND json_valid(j.payload)
+        AND json_extract(j.payload,'$.target')=? AND j.project=?
+        AND json_extract(j.payload,'$.transferred') IS NULL
+      ORDER BY j.started DESC,j.rowid DESC LIMIT 1`,profile.id,profile.project)
+    if(!uuid(job?.child)||job.origin!=null&&job.origin!==profile.identity)return null
+    const conflict=this.store.one(`SELECT 1 FROM jobs WHERE kind='mission' AND child IS NOT NULL AND child=?
+      AND (project<>? OR NOT json_valid(payload) OR json_extract(payload,'$.target') IS NOT ?) LIMIT 1`,
+      job.child,profile.project,profile.id)
+    return conflict?null:job.child
   }
   // Rôles donnés par l'utilisateur, tous projets confondus. null : ce service ne connaît pas encore ce rôle.
   async advisors(p){
@@ -677,6 +849,9 @@ export class Bridge {
     const closed={phase:link.phase,closed:true,events:[]}
     const from=query.from??1
     requireThat(Number.isSafeInteger(from)&&from>=1,'Position de lecture invalide.')
+    // L'admission précède le premier tour. Tant que la remise est en attente,
+    // le journal peut être vide ou concerner encore une autre ronde.
+    if(link.phase==='accepted')return {phase:link.phase,events:[]}
     if(link.ended){
       let archive
       try{
@@ -812,9 +987,13 @@ export class Bridge {
     }
     const change=async(sleep,requestId,revision)=>{
       this.assert(p)
+      requireThat(agentRecord.project===p.id&&this.addressOf(agentRecord)===address,'Le destinataire a changé. Vérifiez le profil avant de continuer.')
       requireThat(Number.isSafeInteger(revision)&&revision>=0&&uuid(requestId),'État de l’agent à vérifier.')
       const args=['agents',sleep?'sleep':'wake',address,'--local-only','--request-id',requestId,'--revision',String(revision),'--json']
+      if(sleep)args.push('--if-unassigned')
       const res=await run(this.cli||program('bridget'),args,{cwd:p.root,structured:true,env:this.env,timeout:15000})
+      if(sleep&&res?.status==='ok'&&res.outcome==='role_protected'&&res.changed===false&&
+        res.agent_id===address&&res.request_id===requestId)return {state:'protected'}
       const tracked=res?.tracking
       requireThat(res?.status==='ok'&&res.agent_id===address&&res.request_id===requestId&&
         res.already_dormant===!sleep&&tracked?.dormant===sleep&&tracked.synchronize===false&&
@@ -831,6 +1010,7 @@ export class Bridge {
           // Seul le reçu de la commande initiale permet de revendiquer ce gel.
           const entry=await this.trackingEntry(p,address)
           if(!entry.tracking?.dormant)return uncertain()
+          if(!marker.protectRoles)return uncertain()
           proof=await change(true,marker.requestId,marker.expected)
           if(proof.revision!==entry.tracking.revision)return uncertain()
         }
@@ -855,9 +1035,16 @@ export class Bridge {
         return {synced:true,dormant:true,externalFreeze:true,reason:'already_dormant_externally',address}
       }
       const request=marker?.state==='uncertain'?marker:{
-        state:'uncertain',requestId:crypto.randomUUID(),expected:tracking?.revision??0,at:Date.now()}
+        state:'uncertain',requestId:crypto.randomUUID(),expected:tracking?.revision??0,at:Date.now(),protectRoles:true}
+      if(!request.protectRoles)return uncertain()
       store.setPref(key,request)
       const proof=await change(true,request.requestId,request.expected)
+      if(proof.state==='protected'){
+        store.setPref(key,null)
+        store.setPref(pending,null)
+        return {synced:false,address,reason:'role_protected',
+          notice:'Fil archivé sans mise en sommeil. Cet agent est titulaire ou suppléant. Vérifiez ses responsabilités avant de le mettre en sommeil.'}
+      }
       if(tracking?.dormant&&tracking.revision!==proof.revision)return uncertain()
       store.setPref(key,proof)
       store.setPref(pending,null)
@@ -918,6 +1105,22 @@ export class Bridge {
     return {events:publicEvents(result.entries,ref),next:Math.max(from||1,next),more,
       partial:skipped||(!more&&(result.complete===false||notices.length>0))}
   }
+  resumeInboxes(projects){
+    const seen=new Set(),now=Date.now()
+    for(const p of projects){
+      if(seen.has(p.identity)||!this.store.pref('owner:'+p.identity,null))continue
+      const link=this.links.get(p.identity)
+      // Plusieurs dossiers du même dépôt partagent un opérateur. Seul le
+      // dossier effectivement ouvert peut reprendre cette lecture différée.
+      if(link&&!link.closed&&(link.project.id!==p.id||link.project.root!==p.root))continue
+      seen.add(p.identity)
+      if(!link||link.closed)this.session(p).catch(()=>{})
+      else if(link.mailRetry&&link.mailRetry<=now&&!link.mailWork)this.collectPending(p,link).catch(()=>{})
+    }
+  }
+  collectPending(p,link){return collectPending(this,p,link)}
+  collectPersonal(p,profile){return collectPersonal(this,p,profile)}
+  receivePersonal(p,packet){return receivePersonal(this,p,packet)}
   incoming(p,m) {
     requireThat(m&&typeof m.id==='string' && typeof m.body==='string','Retour de Bridget invalide.')
     const ref=m.in_reply_to
@@ -936,13 +1139,14 @@ export class Bridge {
       this.emit({type:'refresh-job',key:matches[0].key})
       return
     }
-    const thread=this.store.receive(project,{id:m.id,text:m.body,replyTo:ref,from:m.from,name:m.from_display_name,
+    const thread=this.store.receive(project,{id:m.id,text:m.body,replyTo:ref,from:m.from??'',name:m.from_display_name,
       notice:Boolean(m.thread_notice||task)})
     const hit=hits.length===1&&hits[0].thread===thread?hits[0]:null
     const key=hit&&hit.phase!=='finished'&&this.store.job(hit.key)?.phase==='finished'?hit.key:undefined
     this.emit({type:'incoming',project,thread,key})
   }
   async session(p) {
+    requireThat(!this.stopping,'Le Bureau est en cours de fermeture.')
     this.assert(p)
     const active=this.activeRoots.get(p.identity)
     const pending=this.opening.get(p.identity)
@@ -955,22 +1159,26 @@ export class Bridge {
   }
   async open(p) {
     let link=this.links.get(p.identity)
-    if(link && !link.closed && link.project.root!==p.root) {
-      requireThat(!link.waiters.size,'Une opération est en cours dans un autre dossier du dépôt. Attendez son reçu.')
-      const child=link.child
-      const ended=new Promise(resolve=>child.once('close',resolve))
-      link.close()
-      await ended
+    if(link&&(link.closed||link.project.root!==p.root)){
+      requireThat(link.closed||!link.waiters.size,'Une opération est en cours dans un autre dossier du dépôt. Attendez son reçu.')
+      requireThat(await releaseLinks([link]),'La liaison précédente utilise encore cette identité. Attendez sa fermeture. Aucun nouvel envoi.')
+      requireThat(!this.stopping,'Le Bureau est en cours de fermeture.')
       this.assert(p)
       link=null
     }
-    if(!link||link.closed){
+    if(!link){
       link=new Link(this.binary,p,this.store,(project,m)=>this.incoming(project,m),()=>{
         this.emit({type:'issue',message:'Un retour est conservé par Bridget mais n’a pas pu être classé. Rouvrez le bureau pour le relire. Les autres réponses restent accessibles.'})
-      },this.env)
+      },this.env,()=>{
+        this.collectPending(p,link).catch(()=>{})
+      })
       this.links.set(p.identity,link)
+      link.exited.then(()=>{
+        if(this.links.get(p.identity)===link)this.links.delete(p.identity)
+      })
     }
     await link.ready
+    requireThat(!this.stopping&&!link.closed,'La liaison est en cours de fermeture. Aucun nouvel envoi.')
     link.opened??=Date.now()
     this.assert(p)
     return link
@@ -991,10 +1199,10 @@ export class Bridge {
   disconnect(p) {
     this.cache.delete(p.id)
     const link=this.links.get(p.identity)
-    if(link?.project.id===p.id){link.close();this.links.delete(p.identity)}
+    if(link?.project.id===p.id)link.close()
   }
   close(){
-    for(const link of this.links.values())link.close()
-    this.links.clear()
+    this.stopping=true
+    return this.closing??=releaseLinks([...this.links.values()])
   }
 }

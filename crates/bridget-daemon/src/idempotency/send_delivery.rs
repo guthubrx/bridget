@@ -7,6 +7,7 @@ use super::{
     DeliveryExecutionLink, IdempotencyError, IdempotencyKey, IdempotencyStore, MAX_CANONICAL_BYTES,
     OperationKind, OrphanedDeliveryNotice, ReplyTracking, SendDelivery, StoredSendDelivery,
 };
+use crate::agent_profile::personal::PersonalInbox;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 impl IdempotencyStore {
@@ -508,9 +509,31 @@ impl IdempotencyStore {
         agent: &str,
         now: i64,
     ) -> Result<(Option<SendDelivery>, Option<OrphanedDeliveryNotice>), IdempotencyError> {
+        self.release_bound(agent, now, None)
+    }
+
+    pub(crate) fn release_personal(
+        &mut self,
+        inbox: PersonalInbox<'_>,
+        now: i64,
+    ) -> Result<(Option<SendDelivery>, Option<OrphanedDeliveryNotice>), IdempotencyError> {
+        self.release_bound(inbox.address, now, Some(inbox))
+    }
+
+    fn release_bound(
+        &mut self,
+        agent: &str,
+        now: i64,
+        inbox: Option<PersonalInbox<'_>>,
+    ) -> Result<(Option<SendDelivery>, Option<OrphanedDeliveryNotice>), IdempotencyError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mail) = inbox
+            && !mail.current(&tx)?
+        {
+            return Err(IdempotencyError::InvalidDelivery);
+        }
         let control = crate::referent_control::read(&tx)?;
         if matches!(
             crate::referent_control::admit_autonomous_effect(
@@ -529,6 +552,47 @@ impl IdempotencyStore {
         )?;
         if pending_pause {
             return Ok((None, None));
+        }
+        if let Some(mail) = inbox {
+            // Si le Bureau a disparu avant son accusé, ne représenter que la
+            // même enveloppe. Une issue incertaine garde le rang suivant bloqué.
+            let prior = tx
+                .query_row(
+                    "SELECT delivery_id,recipient_instance_id,delivery_generation,
+                expires_at,message_bytes,phase FROM send_deliveries
+                WHERE recipient_agent=?1 AND phase IN ('dispatching','indeterminate')
+                ORDER BY queue_rank LIMIT 1",
+                    [agent],
+                    |r| {
+                        Ok((
+                            SendDelivery {
+                                delivery_id: r.get(0)?,
+                                recipient_instance_id: r.get(1)?,
+                                delivery_generation: r.get(2)?,
+                                expires_at: r.get(3)?,
+                                message_bytes: r.get(4)?,
+                            },
+                            r.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((delivery, phase)) = prior {
+                if phase != "dispatching"
+                    || delivery.recipient_instance_id != mail.instance()
+                    || delivery.expires_at <= now
+                {
+                    return Err(IdempotencyError::DispatchUnavailable);
+                }
+                let msg: bridget_core::BridgetMessage =
+                    serde_json::from_slice(&delivery.message_bytes)
+                        .map_err(|_| IdempotencyError::InvalidDelivery)?;
+                if msg.to != agent || msg.reply || msg.in_reply_to.is_some() {
+                    return Err(IdempotencyError::InvalidDelivery);
+                }
+                tx.commit()?;
+                return Ok((Some(delivery), None));
+            }
         }
         // Seul le caller au repos peut expirer une réservation accusée ; >30s.
         tx.execute(
@@ -579,6 +643,17 @@ impl IdempotencyStore {
         }
         let message: bridget_core::BridgetMessage = serde_json::from_slice(&row.4)
             .map_err(|_| IdempotencyError::CorruptRecord("enveloppe retenue illisible"))?;
+        if let Some(mail) = inbox {
+            if row.1 != mail.instance()
+                || message.to != agent
+                || message.reply
+                || message.in_reply_to.is_some()
+            {
+                return Err(IdempotencyError::InvalidDelivery);
+            }
+        } else if row.1.starts_with("desktop-inbox:") {
+            return Err(IdempotencyError::InvalidDelivery);
+        }
         let reason = if row.3 <= now || row.5 <= now {
             Some("expired_in_queue")
         } else if message.reply {
@@ -757,6 +832,28 @@ impl IdempotencyStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Recontrôler le rattachement au moment même de l'inscription durable.
+        // Une fermeture ou un transfert concurrent n'autorise aucun repli.
+        if delivery.recipient_instance_id.starts_with("desktop-inbox:")
+            && (held_for_agent != Some(emitted_message.to.as_str())
+                || reply.is_some()
+                || emitted_message.reply
+                || emitted_message.in_reply_to.is_some()
+                || crate::agent_profile::personal::delivery_blocked(
+                    &tx,
+                    &emitted_message.to,
+                    &delivery.recipient_instance_id,
+                )?
+                || !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM desktop_profile_addresses
+               WHERE address=?1 AND archived=0 AND
+               'desktop-inbox:'||address||':'||generation||':'||revision=?2)",
+                    params![emitted_message.to, delivery.recipient_instance_id],
+                    |row| row.get::<_, bool>(0),
+                )?)
+        {
+            return Err(IdempotencyError::InvalidDelivery);
+        }
         if let (Some(agent), Some(capacity)) = (held_for_agent, held_capacity) {
             let count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM send_deliveries
@@ -1626,9 +1723,50 @@ impl IdempotencyStore {
         delivery_generation: u64,
         now: i64,
     ) -> Result<(Option<String>, bool), IdempotencyError> {
+        self.acknowledge_bound(
+            delivery_id,
+            recipient_instance_id,
+            Some(delivery_generation),
+            now,
+            None,
+        )
+    }
+
+    pub(crate) fn confirm_personal(
+        &mut self,
+        inbox: PersonalInbox<'_>,
+        delivery_id: &str,
+        now: i64,
+    ) -> Result<(), IdempotencyError> {
+        self.acknowledge_bound(delivery_id, &inbox.instance(), None, now, Some(inbox))
+            .map(|_| ())
+    }
+
+    fn acknowledge_bound(
+        &mut self,
+        delivery_id: &str,
+        recipient_instance_id: &str,
+        delivery_generation: Option<u64>,
+        now: i64,
+        inbox: Option<PersonalInbox<'_>>,
+    ) -> Result<(Option<String>, bool), IdempotencyError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mail) = inbox {
+            if !mail.current(&tx)?
+                || !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM send_deliveries
+                WHERE delivery_id=?1 AND recipient_agent=?2 AND phase IN ('dispatching','acked'))",
+                    params![delivery_id, mail.address],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(IdempotencyError::InvalidDelivery);
+            }
+        } else if recipient_instance_id.starts_with("desktop-inbox:") {
+            return Err(IdempotencyError::InvalidDelivery);
+        }
         let row = tx.query_row(
             "SELECT issuer_scope, idempotency_key, recipient_instance_id, delivery_generation, phase, message_bytes
              FROM send_deliveries WHERE delivery_id = ?1",
@@ -1642,7 +1780,9 @@ impl IdempotencyStore {
                 row.get::<_, Option<Vec<u8>>>(5)?,
             )),
         ).optional()?.ok_or(IdempotencyError::InvalidDelivery)?;
-        if row.2 != recipient_instance_id || row.3 != delivery_generation {
+        if row.2 != recipient_instance_id
+            || delivery_generation.is_some_and(|generation| row.3 != generation)
+        {
             return Err(IdempotencyError::InvalidDelivery);
         }
         let native_notice = [
@@ -1676,6 +1816,12 @@ impl IdempotencyStore {
         )?;
         if delivery != 1 || record != 1 {
             return Err(IdempotencyError::DispatchUnavailable);
+        }
+        if inbox.is_some() {
+            tx.execute(
+                "UPDATE send_deliveries SET turn_gate=0 WHERE delivery_id=?1",
+                [delivery_id],
+            )?;
         }
         let answered_request = if let Some(message) = message {
             if let Some(request_id) = message.in_reply_to.as_deref() {

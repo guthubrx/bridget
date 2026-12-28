@@ -523,6 +523,120 @@ fn spec174_disconnect_preserve_issue_et_ferme_connexion() {
 }
 
 #[test]
+fn desktop362_once_checks_the_connected_master_before_mutation() {
+    use bridget_transport::protocol::{
+        WakeAction, WakeCadence, WakeRequest, WakeResult, WakeTarget,
+    };
+    let identity = "36200000-0000-4000-8000-000000000362";
+    for mode in ["ancien", "coupure", "incomplet", "actif", "recu_perdu"] {
+        let path = crate::mcp_identity::mock_socket("362-wake-compat");
+        let listener = UnixListener::bind(&path).unwrap();
+        crate::mcp_identity::mock_private_identity(&path, identity, "instance-362");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let WrapperToDaemon::RegisterAuxiliary { agent_id, .. } = decode(line.trim()).unwrap()
+            else {
+                panic!("inscription attendue")
+            };
+            writeln!(
+                stream,
+                "{}",
+                encode(&DaemonToWrapper::Registered {
+                    credential: None,
+                    agent_id
+                })
+                .unwrap()
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let WrapperToDaemon::WakeRequest { request } = decode(line.trim()).unwrap() else {
+                    panic!("requête inattendue")
+                };
+                let read = matches!(request.request, WakeAction::List {});
+                seen.push(request);
+                assert!(seen.len() <= 2);
+                if mode == "coupure" || (!read && mode == "recu_perdu") {
+                    break;
+                }
+                let result = if !read {
+                    serde_json::json!({"status":"scheduled"})
+                } else if mode == "ancien" {
+                    serde_json::json!({"status":"refused","code":"invalid_request"})
+                } else if mode == "incomplet" {
+                    serde_json::json!({"status":"capabilities"})
+                } else {
+                    serde_json::json!({"status":"capabilities","once":true})
+                };
+                writeln!(
+                    stream,
+                    "{}",
+                    encode(&DaemonToWrapper::WakeResult {
+                        result: WakeResult { version: 1, result }
+                    })
+                    .unwrap()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        let request = WakeRequest {
+            version: 1,
+            request: WakeAction::Schedule {
+                target: WakeTarget::SelfTarget {},
+                cadence: WakeCadence::Once { at: 2_000_000_000 },
+                label: Some("x".repeat(1000)),
+                probe: None,
+                watch: None,
+            },
+        };
+        let result = wake_request(Some((identity, "instance-362")), &path, request.clone());
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen.first(),
+            Some(&WakeRequest {
+                version: 2,
+                request: WakeAction::List {}
+            })
+        );
+        match mode {
+            "actif" | "recu_perdu" => {
+                assert_eq!(seen[1..], [request]);
+                if mode == "actif" {
+                    assert_eq!(result.unwrap().result["status"], "scheduled");
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(ClientError::Technical {
+                            code: "outcome_unknown",
+                            ..
+                        })
+                    ));
+                }
+            }
+            _ => {
+                assert_eq!(seen.len(), 1);
+                assert!(
+                    matches!(result,Err(ClientError::Technical{code:"wake_once_unconfirmed",ref message}) if message.contains("non transmise")),
+                    "{result:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
 fn spec174_wake_coupure_socket_reelle_sans_rejeu_ni_lecture_modifiee() {
     use bridget_transport::protocol::{WAKE_CONTRACT_VERSION, WakeAction, WakeRequest};
 

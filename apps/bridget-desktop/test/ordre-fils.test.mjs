@@ -116,3 +116,15 @@ test('un ancien refus de placement reste dans le fil avec une indication de repr
   assert.equal(s.job(key).details.reason,reason)
   assert.equal(s.thread(f.id).jobs.length,1)
 })
+
+test('362 - le retrait conserve le fil qui porte un rappel autorisé ou son reçu non confirmé',async t=>{
+  const {s,api,p}=sample(t)
+  const owner=s.agent(p.id,{kind:'auto',name:'Durable',lifetime:'persistent'})
+  const f=s.newThread(owner.id),schedule=randomUUID()
+  s.run('INSERT INTO profile_wake_grants(schedule,profile,thread,stamp,due) VALUES(?,?,?,?,?)',schedule,owner.id,f.id,'empreinte',Math.floor(Date.now()/1000)+3600)
+  await assert.rejects(api.removeThread(f),/rappels autorisés/)
+  s.run('UPDATE profile_wake_grants SET used=1 WHERE schedule=?',schedule)
+  await assert.rejects(api.removeThread(f),/rappels autorisés/)
+  assert.equal(s.getThread(f.id).agent,owner.id)
+  assert.equal(s.one('SELECT confirmed FROM profile_wake_grants WHERE schedule=?',schedule).confirmed,0)
+})

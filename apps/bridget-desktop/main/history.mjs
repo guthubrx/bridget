@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { requireThat } from './store.mjs'
+import { requireThat } from './validation.mjs'
 import { tell } from './story.mjs'
 
 // Les détails restent sur le poste. Une page de messages ne lit jamais les sorties

@@ -227,7 +227,11 @@ fn apply(
             dormant,
             synchronize,
             expected_revision,
+            protect_roles,
         } => {
+            if *protect_roles && (!*dormant || device.is_some()) {
+                return Err("invalid_request");
+            }
             let agent = directory(st)?
                 .into_iter()
                 .find(|a| &a.agent.agent_id == agent_id)
@@ -258,7 +262,7 @@ fn apply(
                 }
             }
             let canonical = serde_json::to_vec(request).map_err(|_| "invalid_request")?;
-            crate::agent_tracking::set(
+            crate::agent_tracking::set_guarded(
                 st.store.connection(),
                 actor,
                 request_id,
@@ -267,6 +271,7 @@ fn apply(
                 *dormant,
                 *synchronize,
                 *expected_revision,
+                *protect_roles,
                 unix_now_secs(),
             )
         }

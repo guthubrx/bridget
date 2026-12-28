@@ -27,7 +27,7 @@ export function stage(m){
   if(m.ended||['result_available','completed','finished'].includes(m.state))return 'ended'
   if(m.retained)return 'other'
   if(m.paused||['paused','quota_wait','suspended'].includes(m.state))return 'pause'
-  return ['queued','admitted','assigned','starting','running','working','waiting','waiting_for_children'].includes(m.state)?'working':'other'
+  return ['queued','admitted','assigned','starting','mission_pending','running','working','waiting','waiting_for_children'].includes(m.state)?'working':'other'
 }
 const active=m=>['working','pause'].includes(stage(m))
 // Une mission ne peut figurer que dans un groupe. Les filtres s'appliquent

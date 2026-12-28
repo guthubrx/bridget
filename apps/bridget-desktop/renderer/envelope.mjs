@@ -80,3 +80,14 @@ export function readEnvelope(text){
   if(/^Background task completed\.?$/iu.test(raw.trim()))return {type:'notice',title:'Tâche de fond terminée',kind:'',text:''}
   return null
 }
+
+// Les deux extrémités comparent l'intention du clic. La version du brouillon
+// engage ses pièces et références. Les durées locales ne changent pas le dépôt.
+export function submissionEnvelope(name,q){
+  if(name==='queueOffline')return JSON.stringify([name,q.key,q.thread,q.target,q.generation,q.recipient,q.text,q.businessProject??null])
+  return JSON.stringify([name,q.key,q.thread,q.target,q.generation,q.version,q.expectedChoice,
+    q.text,q.delegate===true,q.options,q.scope,q.pieceChoice,q.reviewRoute,q.reviewPieces,q.model,q.ticket,
+    ...(q.delegate===true?[q.reference,q.context]:[])],
+    (_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)
+      ?Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])):value)
+}

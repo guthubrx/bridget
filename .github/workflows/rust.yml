@@ -47,7 +47,10 @@ jobs:
           export TMPDIR="$(mktemp -d /tmp/b.XXXX)"
           cargo test -p bridget-core --locked
           cargo test -p bridget-transport --lib --locked
-          cargo test -p bridget-daemon --lib --locked --features bridget-daemon/test-support,bridget-daemon/desktop-link -- spec306 mobile::store::tests mobile::http::tests sentinel::tests desktop_link
+          cargo test -p bridget-daemon --lib --locked --features bridget-daemon/test-support,bridget-daemon/desktop-link -- spec306 mobile::store::tests mobile::http::tests sentinel::tests
+      - name: Remise, reprise et boîte de réception du Bureau
+        if: ${{ !cancelled() }}
+        run: make test-remise
       - name: Reprises, annulations, contrôle du travail et quotas
         if: ${{ !cancelled() }}
         run: make test-fiabilite
@@ -81,7 +84,14 @@ jobs:
       - run: python3 scripts/check-docs.py
       - run: node scripts/tests/usage-accounts.mjs
       - run: python3 -m unittest scripts/tests/test_postmortem_graphes.py
-      - run: python3 -m unittest scripts/tests/test_incident_sentinel.py
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Contrôler les reçus du Bureau sans dépendance privée
+        run: make test-remise-portable
+      - name: Vérifier les alertes, le rangement et les conditions de clôture
+        run: make test-remise-suivi
       - run: python3 -m unittest scripts/tests/test_prepare_project_repair.py scripts/tests/test_prepare_project_routes.py scripts/tests/test_prepare_project_view.py scripts/tests/test_prepare_project_pack_compaction.py
       - run: python3 -m unittest scripts/tests/test_install.py scripts/tests/test_sentinel.py scripts/tests/test_publish_android.py scripts/tests/test_linux_abi.py scripts/tests/test_updates.py scripts/tests/test_build_cleanup.py
   caddy-go:

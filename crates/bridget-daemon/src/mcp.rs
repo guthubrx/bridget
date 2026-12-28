@@ -1935,6 +1935,11 @@ fn execute_send_with_context(
     let urgent = parse_urgent(arguments, reply, requested_intent)?;
     let cross_project_reason = project_reason(arguments)?;
     let mut to = required_non_empty_string(arguments, "to")?;
+    let body = required_non_empty_string(arguments, "body").map_err(|_| {
+        ToolError::InvalidParams(
+            "body doit être une chaîne non vide. Pour vérifier le reçu sans renvoyer, utilisez bridget_ledger action=read avec id et target.".into(),
+        )
+    })?;
     let uuid_prefix =
         (6..36).contains(&to.len()) && to.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
     if uuid_prefix && bridget_core::router::validate_agent_id(&to).is_err() {
@@ -1958,7 +1963,6 @@ fn execute_send_with_context(
         )
         .map_err(ToolError::InvalidParams)?;
     }
-    let body = required_non_empty_string(arguments, "body")?;
     let reply_timeout = optional_positive_u64(arguments, "reply_timeout")?;
     let in_reply_to = optional_non_empty_string(arguments, "in_reply_to")?;
     if !reply && reply_timeout.is_some() {
@@ -3435,6 +3439,10 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
             });
             if category == "recipient_unavailable" && reason.starts_with(STOPPED_ROUTE_PREFIX) {
                 result["reconnection_hint"] = json!(STOPPED_ROUTE_HINT);
+            } else if category == "routing" {
+                result["reconnection_hint"] = json!(format!(
+                    "Vérifiez l’adresse Bridget du destinataire. L’identifiant du fil du Bureau ne suffit pas. Ne changez pas de cible sur la seule foi du nom. {RECONNECTION_HINT}"
+                ));
             }
             if category == "expired_before_start" {
                 result["effect"] = json!("not_delivered");
@@ -3512,7 +3520,7 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
             "status": "envelope_mismatch",
             "id": id,
             "issued_at": issued_at,
-            "reason": "enveloppe différente pour le même id"
+            "reason": "enveloppe différente pour le même id. Vérifiez le reçu sans renvoyer avec bridget_ledger action=read, id et target. Conservez id, issued_at et les paramètres initiaux. Le corps original exclut le préfixe ajouté par urgent dans le journal."
         }),
         IdempotencyIssue::IdempotencyExpired => json!({
             "status": "idempotency_expired",
@@ -4719,7 +4727,7 @@ pub(crate) fn tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "to": { "type": "string", "minLength": 1 },
-                    "body": { "type": "string", "minLength": 1 },
+                    "body": { "type": "string", "minLength": 1, "description": "Corps original sans le préfixe ajouté par urgent. Pour vérifier un reçu sans renvoyer, utilisez bridget_ledger action=read avec id et target." },
                     "cross_project_reason": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Motif volontaire d'un échange hors projet ; 1–512 octets UTF-8 sans contrôles. Ne pas déduire le motif depuis body. Le warning est rendu hors corps." },
                     "intent": { "type": "string", "enum": ["queue", "steer", "interrupt", "information"], "default": "queue", "description": "information : conserver au journal sans réveiller le modèle, sans reply ni in_reply_to. queue : remise normale, peut lancer un tour au repos. steer : guider le tour courant (Codex ; Claude à la fin de l'outil en cours) avec reply absent ou false ; sur ACP, ou Claude sans tour actif, bascule automatiquement en file pour le tour suivant dans la même session (delivery_mode=queued_next_turn, sans annuler la mission ni perdre le worktree), sauf si strict_steer=true. interrupt : interrompre et lancer un tour, selon droits ; refusé sur une mission native active (mission_active) : utiliser steer. Pour un agent ordinaire, ces deux guidages exigent un lien de parent vers son enfant dans le même projet ; les pairs sont refusés avec not_parent. Ne pas annuler une mission (bridget_task_cancel) au seul motif que le guidage en plein tour est indisponible. Les contrôles humains et boucles autorisées gardent leurs droits propres. Un résultat attendu garde son parcours normal." },
                     "urgent": { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "type": "string", "enum": ["blocker", "decision"] }, "reason": { "type": "string", "minLength": 12, "maxLength": 240 } }, "description": "Seulement si vous êtes bloqué ou si une décision ne peut pas attendre : le message entre dans le tour en cours du destinataire, sans couper son travail. reason : ce qui est bloqué ou à trancher, en une phrase. Trois par heure au plus vers un même agent ; au-delà, le message devient ordinaire et le reçu le dit. Un message ordinaire arrive à sa prochaine pause. Incompatible avec reply=true." },

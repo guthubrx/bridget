@@ -1010,11 +1010,26 @@ impl SpecialistLaunchAuthority {
             .grant
             .as_ref()
             .ok_or_else(|| invalid("mandate_required"))?;
-        let (canonical,role_official):(Vec<u8>,Option<bool>)=conn.query_row(
-            "SELECT canonical_bytes,json_extract(profile_snapshot,'$.role_official') FROM specialist_requests WHERE native_submission_id=?1 AND selected_agent_id=?2",
+        let (canonical,snapshot):(Vec<u8>,String)=conn.query_row(
+            "SELECT canonical_bytes,profile_snapshot FROM specialist_requests WHERE native_submission_id=?1 AND selected_agent_id=?2",
             rusqlite::params![self.submission_id,self.agent_id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|invalid("specialist_authority_unavailable"))?;
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot)
+            .map_err(|_| invalid("specialist_authority_unavailable"))?;
+        // La décision de suppléance ne permet pas de lancer une session pour le profil.
+        if snapshot["function_assignment"]["desktop_profile_bound"] == true {
+            return Err(invalid("role_changed"));
+        }
+        let role_official = snapshot["role_official"].as_bool();
         let canonical: serde_json::Value = serde_json::from_slice(&canonical)
             .map_err(|_| invalid("specialist_authority_unavailable"))?;
+        if !crate::agent_profile::specialists::matches_assignment_scope(
+            &canonical,
+            &snapshot,
+            &self.project_id,
+            &record,
+        ) {
+            return Err(invalid("role_changed"));
+        }
         let role = canonical["role_id"]
             .as_str()
             .ok_or_else(|| invalid("role_changed"))?;
@@ -1027,7 +1042,16 @@ impl SpecialistLaunchAuthority {
             .map_err(|_| invalid("role_changed"))?;
         let scope: bridget_transport::specialists::SpecialistScope =
             serde_json::from_str(&scope).map_err(|_| invalid("role_changed"))?;
-        if !scope.permits(&self.project_id) || (role_official == Some(true) && !official) {
+        if !crate::agent_profile::specialists::role_revision_matches(
+            &conn,
+            &self.agent_id,
+            role,
+            &snapshot,
+        )
+        .map_err(|_| invalid("specialist_authority_unavailable"))?
+            || !scope.permits(&self.project_id)
+            || (role_official == Some(true) && !official)
+        {
             return Err(invalid("role_changed"));
         }
 

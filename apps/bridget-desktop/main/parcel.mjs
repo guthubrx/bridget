@@ -26,7 +26,7 @@ const columns={
   turns:'thread,turn,stamp,meta',
   outputs:'hash,bytes',
   steps:'thread,turn,ref,position,time,kind,status,label,detail',
-  files:'id,project,name,mime,size',
+  files:'id,project,name,mime,size,digest',
   file_sources:'project,source,file'
 }
 const selected='(SELECT id FROM threads WHERE agent=?)'
@@ -76,7 +76,7 @@ export async function inspectFiles(service,agent){
   let size=0
   for(const id of ids){
     const file=service.workspace.file(p,id)
-    const data=await bounded(join(service.workspace.dir,id),storedLimit).catch(()=>null)
+    const data=await service.workspace.verifiedBytes(id).catch(()=>null)
     requireThat(data&&data.length===file.size,missing)
     size+=file.size
   }
@@ -116,7 +116,7 @@ async function *records(service,meta,local){
     move:meta.id,generation:meta.generation,groups:groupNames(s,a)}]
   for(const id of attachments(s,a.id)){
     const file=workspace.file(p,id)
-    const buf=await bounded(join(workspace.dir,id),storedLimit)
+    const buf=await workspace.verifiedBytes(id)
     requireThat(buf.length===file.size,missing)
     const source=s.one('SELECT source FROM file_sources WHERE project=? AND file=?',p.id,id)?.source
     yield ['piece',{id,name:file.name,size:file.size,mime:file.mime,source,data:buf.toString('base64')}]
@@ -208,7 +208,7 @@ async function addPiece(s,p,dir,r,statements){
   const data=Buffer.from(r.data,'base64')
   requireThat(data.length===r.size&&data.length<=storedLimit&&data.toString('base64')===r.data,bad)
   await writeFile(join(dir,r.id),data,{mode:0o600,flag:'wx',flush:true})
-  insert(s,'files',{...r,project:p},statements)
+  insert(s,'files',{...r,project:p,digest:digest(data)},statements)
   if(r.source)insert(s,'file_sources',{project:p,file:r.id,source:line(r.source,300)},statements)
 }
 export async function stageParcel(meta,file,dir){
@@ -303,14 +303,14 @@ export async function verifyParcel(service,meta,dir,install=false){
   const {store:s,workspace}=service
   const files=attached(s,dir,()=>{
     verifyIds(s,meta)
-    return s.all('SELECT id,size FROM received.files')
+    return s.all('SELECT id,size,digest FROM received.files')
   })
   requireThat(files.length===meta.files,bad)
   if(install)await mkdir(workspace.dir,{recursive:true,mode:0o700})
   for(const file of files){
     const path=join(dir,file.id),dest=join(workspace.dir,file.id)
     const data=await bounded(path,storedLimit)
-    requireThat(data.length===file.size,bad)
+    requireThat(data.length===file.size&&digest(data)===file.digest,bad)
     if(install)await link(path,dest).catch(e=>{if(e.code!=='EEXIST')throw e})
     const previous=await bounded(dest,storedLimit).catch(e=>{if(e.code!=='ENOENT')throw e})
     if(previous)requireThat(data.equals(previous),'Une autre pièce porte déjà cet identifiant. Aucune copie écrasée.')

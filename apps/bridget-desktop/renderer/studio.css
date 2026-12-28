@@ -199,13 +199,12 @@
 .dictationButton[aria-pressed=true]{color:var(--danger)}
 .childRequests{display:grid;max-height:min(142px,22dvh);overflow:auto;gap:4px;padding-block:4px 8px;overscroll-behavior:contain}
 .childAsk{min-width:0;display:flex;align-items:center;gap:8px;cursor:pointer;background:color-mix(in srgb,var(--warning,#edac45) 11%,var(--surface));border:1px solid color-mix(in srgb,var(--warning,#edac45) 33%,var(--border));border-radius:8px;color:var(--text);padding:7px 10px;text-align:left;font-size:.8125rem}
-.childAsk:hover,.childAsk:focus-visible{border-color:var(--warning,#edac45)}
-.childAsk svg,.childAsk strong{flex:none}
+.childAsk:hover,.childAsk:focus-within{border-color:var(--warning,#edac45)}
+.childAsk>svg,.childAsk>.bt{flex:none}
 .childAsk>span{display:grid;min-width:0;flex:1}
 .childAsk b,.childAsk small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .childAsk small{font-size:.75rem;color:var(--text-2)}
-.childAsk strong{font-size:.75rem;font-weight:600}
-.childAsk svg:first-child{color:var(--warning,#edac45)}
+.childAsk>svg{color:var(--warning,#edac45)}
 
 /* Lecture, modification et rendus. La place dépend de la zone disponible. */
 .chat.dockedAway{display:none!important}

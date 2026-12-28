@@ -1,4 +1,7 @@
 import test from 'node:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
@@ -8,24 +11,30 @@ import { Bridge,missionArgs,taskProgress,localHost } from '../main/bridge.mjs'
 const head='b'.repeat(40)
 const until=async f=>{for(let i=0;i<400&&!f();i++)await new Promise(r=>setTimeout(r,5));assert.ok(f(),'état attendu non atteint')}
 // Service simulé : une garde, un arrêt confirmé et une reprise.
-function bench(t,{resumable=true}={}){
-  const s=new Store(':memory:')
+function bench(t,{resumable=true,file=':memory:'}={}){
+  const s=new Store(file)
   t.after(()=>s.close())
   const p=s.project('/projet')
   s.editProject(p.id,{settings:{bridget:true}})
   const a=s.agent(p.id,{name:'Pilote',kind:'auto'}),f=s.newThread(a.id,'Quai')
   const calls=[],live=new Map(),sim={refuse:null,status:'working'}
   const view=(id,extra={})=>({task_id:id,status:sim.status,result:sim.status==='result_available'?'Fini':null,child_agent_id:live.get(id).child,
+    round:sim.guard?8:undefined,continuation:sim.guard?{status:'closed',code:'round_limit'}:undefined,
     continuable:sim.awake===true,idle_deadline_at:sim.guard?1:null,factual_summary:{stop_confirmed:!sim.guard&&sim.status!=='working'},...sim.extra,...extra})
   const bridge={catalogue:async()=>[],authorize:async()=>({resumable}),call:async(_p,name,args)=>{
     calls.push([name,args])
     if(name==='bridget_task_status')return view(args.task_id)
+    if(name==='desktop_release_idle'){
+      assert.deepEqual(args,{task_id:args.task_id,round:8,idle_deadline_at:1})
+      sim.guard=false
+      return {task_id:args.task_id,round:8,released:true}
+    }
     if(name==='bridget_task_cancel'){sim.guard=false;if(sim.extra?.quota_wait){sim.status='cancelled';sim.extra={}}return {task_id:args.task_id,status:sim.status}}
     if(sim.refuse&&args.resume_task_id)throw Object.assign(Error('Refus'),{code:'native_delegation_refused',refusal:sim.refuse})
     const id=args.task_id||randomUUID()
     if(name==='bridget_auto_delegate')live.set(id,{child:randomUUID()})
     sim.status='working'
-    return view(id,args.resume_task_id?{session_resumed:null}:{})
+    return view(id,args.resume_task_id&&!Object.hasOwn(sim.extra||{},'session_resumed')?{session_resumed:null}:{})
   }}
   const actions=new Actions({store:s,bridge,workspace:{head:async()=>head,content:async()=>[]},emit:()=>{}})
   actions.pause=2
@@ -76,12 +85,13 @@ test('après huit tours, l’agent s’endort puis se réveille avec sa mémoire
   const b=bench(t),first=await b.send('Un')
   await b.finish(first);b.sim.guard=true
   await b.send('Neuf')
-  assert.ok(b.calls.some(c=>c[0]==='bridget_task_cancel'))
+  assert.equal(b.calls.filter(c=>c[0]==='desktop_release_idle').length,1)
+  assert.ok(!b.calls.some(c=>c[0]==='bridget_task_cancel'))
   assert.equal(b.started().at(-1)[1].resume_task_id,s_task(b,first))
 })
 for(const [when,lose] of [['impossible après arrêt confirmé',b=>{b.sim.refuse='resume_capability_unavailable'}],
   ['refusée à l’admission',b=>{b.sim.refuse='resume_session_missing'}],
-  ['perdue au démarrage du moteur',b=>{b.sim.extra={status:'failed',error:'resume_session_missing: aucune conversation'}}]])
+  ['perdue au démarrage du moteur',b=>{b.sim.extra={status:'failed',session_resumed:false,error:'resume_session_missing: aucune conversation'}}]])
 test('conversation '+when+' : la demande repart seule avec un résumé, une seule fois',async t=>{
   const b=bench(t),first=await b.send('Le mot secret est libellule')
   await b.finish(first);lose(b)
@@ -96,6 +106,8 @@ test('conversation '+when+' : la demande repart seule avec un résumé, une seul
   const lost=b.s.job(second.key),last=b.s.one("SELECT * FROM jobs WHERE thread=? ORDER BY rowid DESC LIMIT 1",b.f.id)
   assert.equal(lost.details.replaced,'memory')
   assert.equal(last.payload.recap,'memory')
+  assert.equal(last.payload.coverage.messages,2)
+  assert.equal(args.task.split('Et maintenant ?').length,2)
   await new Promise(r=>setTimeout(r,60))
   assert.equal(b.started().length,3,'aucun nouvel essai en boucle')
   b.sim.status='result_available';await b.actions.inspect(last.key)
@@ -125,7 +137,8 @@ test('quota épuisé : attendre la recharge, ou refaire la demande sur un autre 
   await until(()=>b.started().length===2)
   const args=b.started()[1][1]
   assert.equal(args.resume_task_id,undefined,'un autre compte ne peut pas rouvrir cette conversation')
-  assert.match(args.task,/Contrôle le quai/)
+  assert.equal(args.task.split('Contrôle le quai').length,2)
+  assert.match(args.task,/annulée pour changement de compte/)
   assert.equal(b.s.waiting.list(b.f.id).length,0)
   assert.equal(b.s.job(first.key).phase,'cancelled')
   assert.equal(b.started().length,2,'une seule nouvelle demande')
@@ -239,4 +252,458 @@ test('une panne de transport pendant une reprise ne crée jamais une deuxième m
   const j=await b.send('Deux')
   assert.equal(j.phase,'unknown')
   assert.equal(b.s.waiting.list(b.f.id).length,0)
+})
+
+test('après annulation, une reprise refusée conserve la capture et le brouillon suivant',async t=>{
+  const b=bench(t)
+  b.sim.extra={machine_id:localHost}
+  b.actions.bridge.catalogue=async()=>[{machine:localHost}]
+  const first=await b.send('Contexte fictif du chantier')
+  b.sim.status='cancelled'
+  await b.actions.inspect(first.key)
+  assert.equal(b.s.job(first.key).phase,'cancelled')
+  const files=[{id:randomUUID(),name:'temoin.png'}]
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Examiner la capture',files})
+  b.actions.workspace.content=async(_p,entries)=>entries.map(source=>({source}))
+  b.actions.workspace.deliverParts=async(parts,host,permitted)=>{
+    assert.equal(host,localHost)
+    assert.ok(permitted())
+    assert.deepEqual(parts.map(p=>p.source),files)
+    parts[0].reference={nom:'temoin.png',chemin:'/copie/test.png',octets:30}
+  }
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,n,args)=>{
+    if(args.resume_task_id)b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Suite privée',files:[]})
+    return call(p,n,args)
+  }
+  b.sim.refuse='resume_capability_unavailable'
+  const second=await b.send('Examiner la capture')
+  await until(()=>b.started().length>=3)
+  assert.equal(b.started().length,3)
+  assert.equal(b.started()[1][1].resume_task_id,first.task)
+  const last=b.started()[2][1]
+  assert.equal(last.resume_task_id,undefined)
+  assert.match(last.task,/Contexte fictif du chantier/)
+  assert.match(last.task,/Examiner la capture/)
+  assert.match(last.task,/temoin.png/)
+  assert.doesNotMatch(last.task,/Suite privée/)
+  assert.equal(b.s.getThread(b.f.id).draft.text,'Suite privée')
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+  assert.equal(b.s.job(second.key).phase,'refused')
+  assert.equal(b.s.job(second.key).details.replacementKey,last.request_id)
+  assert.equal(b.s.job(last.request_id).payload.retryOf,second.key)
+})
+
+test('une panne pendant la clôture du refus ne laisse pas de reprise isolée',async t=>{
+  const b=bench(t),first=await b.send('Contexte')
+  await b.finish(first)
+  b.sim.refuse='resume_capability_unavailable'
+  const progress=b.s.progress.bind(b.s)
+  b.s.progress=(key,phase,details)=>{
+    if(phase==='refused')throw Error('écriture interrompue')
+    return progress(key,phase,details)
+  }
+  await assert.rejects(b.send('À reprendre'),/écriture interrompue/)
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+  assert.equal(b.started().length,2)
+  assert.equal(b.s.job(b.started()[1][1].request_id).phase,'emitted')
+})
+
+test('la file pleine préserve les vingt messages et le refus certain',async t=>{
+  const b=bench(t),first=await b.send('Contexte')
+  await b.finish(first)
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,n,args)=>{
+    if(args.resume_task_id)for(let i=0;i<20;i++)b.s.waiting.add({thread:b.f.id,target:b.f.target,text:String(i)})
+    return call(p,n,args)
+  }
+  b.sim.refuse='resume_capability_unavailable'
+  const refused=await b.send('À conserver')
+  assert.equal(refused.phase,'refused')
+  assert.equal(refused.details.resumeBlocked,true)
+  assert.match(refused.details.reason,/file|attente/i)
+  assert.equal(b.s.waiting.list(b.f.id).length,20)
+  assert.equal(b.s.waiting.list(b.f.id)[0].text,'0')
+  assert.equal(b.s.one("SELECT body FROM messages WHERE job=? AND role='user'",refused.key).body,'À conserver')
+  assert.equal(b.started().length,2)
+})
+
+for(const resumed of [true,null,undefined])test('une erreur de session sans preuve de non-reprise ne relance rien ('+resumed+')',async t=>{
+  const b=bench(t),first=await b.send('Contexte')
+  await b.finish(first)
+  b.sim.extra={status:'failed',error:'resume_session_missing',session_resumed:resumed}
+  const job=await b.send('Action unique')
+  assert.equal(job.phase,'unknown')
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+  assert.equal(b.started().length,2)
+})
+
+for(const reason of ['poste','mandat'])test('une reprise automatique ne change pas de '+reason+' pour remettre une pièce',async t=>{
+  const b=bench(t)
+  const remote='poste-fictif'
+  b.sim.extra={machine_id:remote}
+  b.actions.bridge.catalogue=async()=>[{machine:remote},{machine:localHost}]
+  b.actions.workspace.delivery={paired:()=>true}
+  const first=await b.send('Un')
+  await b.finish(first)
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Lire',files:[{id:randomUUID(),name:'test.png'}]})
+  if(reason==='mandat')b.actions.bridge.catalogue=async()=>[{machine:remote}]
+  const hosts=[]
+  b.actions.workspace.content=async(_p,f)=>f.map(source=>({source}))
+  b.actions.workspace.deliverParts=async(parts,host)=>{
+    hosts.push(host)
+    parts[0].reference={nom:'test.png',chemin:'/copie/test.png',octets:30}
+  }
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,n,args)=>{
+    if(args.resume_task_id&&reason==='mandat')b.s.run("UPDATE agents SET mandate='Autre rôle' WHERE id=?",b.f.target)
+    return call(p,n,args)
+  }
+  b.sim.refuse='resume_capability_unavailable'
+  const j=await b.send('Lire')
+  await until(()=>b.started().length>2||b.s.waiting.list(b.f.id)[0]?.note)
+  assert.deepEqual(hosts,[remote])
+  assert.equal(b.started().length,2)
+  const [row]=b.s.waiting.list(b.f.id)
+  assert.equal(row.next_choice.retryOf,j.key)
+  assert.match(row.note,/poste|mandat/i)
+})
+
+for(const path of ['refus','échec'])for(const cut of ['pendant','après'])
+test('réouverture sur disque '+cut+' la transaction de reprise, '+path,async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-reprise-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const file=join(dir,'desktop.db'),b=bench(t,{file})
+  const first=await b.send('Premier')
+  await b.finish(first)
+  const second=await b.send('Second')
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Troisième',files:[]})
+  b.actions.release=()=>{}
+  const key=second.key
+  const settle=path==='refus'
+    ?()=>b.actions.update(key,'refused',{details:{code:'resume_capability_unavailable'}},'memory')
+    :()=>b.actions.complete(key,{phase:'failed',task:second.task,details:{lostMemory:true,resumed:false}})
+  if(path==='refus'){
+    // Reproduire le reçu d'admission sans tâche.
+    b.s.run("UPDATE jobs SET phase='emitted',task=NULL,child=NULL,remoteId=NULL WHERE key=?",key)
+  }
+  if(cut==='pendant'){
+    const progress=b.s.progress.bind(b.s)
+    b.s.progress=(...args)=>{progress(...args);throw Error('coupure simulée')}
+    assert.throws(settle,/coupure simulée/)
+  }else{
+    settle()
+    settle()
+  }
+  b.s.close()
+  const reopened=new Store(file)
+  t.after(()=>reopened.close())
+  assert.equal(reopened.getThread(b.f.id).draft.text,'Troisième')
+  const rows=reopened.waiting.list(b.f.id),job=reopened.job(key)
+  if(cut==='pendant'){
+    assert.equal(rows.length,0)
+    assert.equal(job.phase,path==='refus'?'unknown':'working')
+    assert.equal(job.details.replacementKey,undefined)
+  }else{
+    assert.equal(rows.length,1)
+    assert.equal(rows[0].id,job.details.replacementKey)
+    assert.equal(rows[0].next_choice.retryOf,key)
+    assert.equal(rows[0].text,'Second')
+    assert.equal(job.phase,path==='refus'?'refused':'failed')
+    const actions=new Actions({store:reopened,bridge:b.actions.bridge,workspace:b.actions.workspace,emit:()=>{}})
+    const count=b.started().length
+    actions.resumeWaiting()
+    actions.resumeWaiting()
+    await until(()=>reopened.job(rows[0].id)?.phase==='working')
+    assert.equal(b.started().length,count+1)
+    assert.equal(reopened.getThread(b.f.id).draft.text,'Troisième')
+    assert.equal(reopened.waiting.list(b.f.id).length,0)
+    assert.equal(reopened.job(key).details.replacementKey,rows[0].id)
+  }
+})
+
+test('un reçu tardif contradictoire ne peut pas effacer une reprise déjà confirmée',async t=>{
+  const b=bench(t),first=await b.send('Premier')
+  await b.finish(first)
+  b.sim.extra={session_resumed:true}
+  const job=await b.send('Une seule action')
+  b.sim.extra={status:'failed',error:'resume_session_missing',session_resumed:false}
+  for(let n=0;n<2;n++){
+    await b.actions.inspect(job.key)
+    assert.equal(b.s.job(job.key).phase,'unknown')
+    assert.equal(b.s.job(job.key).details.resumed,true)
+    assert.deepEqual(b.s.waiting.list(b.f.id),[])
+  }
+  assert.equal(b.started().length,2)
+})
+
+test('un échec sans référence de tâche ne suffit pas pour autoriser la reprise',async t=>{
+  const b=bench(t),first=await b.send('Contexte')
+  await b.finish(first)
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,n,args)=>{
+    const value=await call(p,n,args)
+    return args.resume_task_id?{status:'failed',task_id:null,error:'resume_session_missing',session_resumed:false}:value
+  }
+  const j=await b.send('Engager')
+  assert.equal(j.phase,'unknown')
+  assert.equal(b.started().length,2)
+})
+
+test('reprise bornée en octets, début et fin lisibles sans exposer les détails des outils',async t=>{
+  const b=bench(t,{resumable:false}),first=await b.send('Garder la consigne')
+  b.s.recordJournal(b.s.job(first.key),{next:3,partial:true,events:[
+    {type:'tool',seq:1,text:'SECRET_A',input:'SECRET_B',output:'SECRET_C'},
+    {type:'tool',seq:2,text:'SECRET_D',failed:true}]})
+  b.s.recordIntervention(first.key,{text:'Décision enregistrée',decision:'decline'})
+  b.s.progress(first.key,'finished',{body:'OUVERTURE'+'é🚂'.repeat(22000)+'CONCLUSION'})
+  const result=b.actions.sameAgentContext(b.s.getThread(b.f.id),4096)
+  assert.ok(Buffer.byteLength(result)<=4096)
+  assert.match(result,/OUVERTURE[\s\S]*CONCLUSION/)
+  assert.match(result,/Garder la consigne/)
+  assert.doesNotMatch(result,/SECRET_|\uFFFD/)
+  const second=await b.send('SUITE')
+  const task=b.started().at(-1)[1].task
+  assert.ok(Buffer.byteLength(task)<=65536)
+  assert.match(task,/SUITE$/)
+  assert.match(task,/journal incomplet/i)
+  assert.doesNotMatch(task,/SECRET_|\uFFFD/)
+  assert.deepEqual(second.payload.coverage,{messages:2,older:false,shortened:1,tools:2,failed:1,accepted:0,declined:1,incomplete:true})
+})
+
+test('reprise de deux longs messages multioctets dans le budget exact',t=>{
+  const {s,f,actions}=bench(t),key=randomUUID()
+  s.begin({key,thread:f.id,kind:'mission',payload:{target:f.target},text:'甲'.repeat(8000)+' fin question',version:0})
+  s.claim(key)
+  s.progress(key,'finished',{body:'📦'.repeat(8000)+' fin réponse'})
+  for(const room of [350,987,4000,40001]){
+    const context=actions.sameAgentContext(s.getThread(f.id),room)
+    assert.ok(Buffer.byteLength(context)<=room)
+    assert.doesNotMatch(context,/\uFFFD/)
+    if(room>=987)assert.match(context,/fin question[\s\S]*fin réponse/)
+  }
+})
+
+test('un résultat arrivé pendant le changement de compte interdit tout nouveau départ',async t=>{
+  const b=bench(t),first=await b.send('Ne pas faire deux fois')
+  b.sim.extra={status:'suspended',quota_wait:{round:1,phase:'waiting',resumes_at:1798110000}}
+  await b.actions.inspect(first.key)
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,name,args)=>{
+    if(name!=='bridget_task_cancel')return call(p,name,args)
+    b.sim.extra={}
+    b.sim.status='result_available'
+    return {task_id:args.task_id,status:'result_available'}
+  }
+  await b.actions.intervene(first.key,'switch')
+  await until(()=>b.s.job(first.key).phase==='finished')
+  await b.actions.release(b.f.id)
+  assert.equal(b.started().length,1)
+  assert.equal(b.s.must('messages',b.s.job(first.key).result).body,'Fini')
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+  assert.ok(!b.s.job(first.key).details.replaced)
+})
+
+test('une passation refusée ne peut pas rouvrir la session antérieure',async t=>{
+  const b=bench(t),first=await b.send('ANCIENNE_SESSION')
+  await b.finish(first)
+  const f=b.s.changeTarget(b.f.id,b.f.target,{},'')
+  const key=randomUUID()
+  b.s.begin({key,thread:f.id,kind:'mission',payload:{target:f.target,handoff:''},text:'REFUSEE',version:f.version})
+  b.s.claim(key)
+  b.s.progress(key,'refused',{details:{code:'invalid_arguments'}})
+  await b.send('NOUVELLE_SESSION')
+  const args=b.started().at(-1)[1]
+  assert.equal(args.resume_task_id,undefined)
+  assert.equal(args.task,'NOUVELLE_SESSION')
+})
+
+test('un extrait de passation choisi suit le nouveau destinataire sans reprendre le passé écarté',async t=>{
+  const b=bench(t,{resumable:false}),first=await b.send('ANCIENNE_SESSION')
+  await b.finish(first)
+  b.s.changeTarget(b.f.id,b.f.target,{},'NE_GARDER_QUE_CECI')
+  const second=await b.send('Question après passation')
+  await b.finish(second)
+  await b.send('Et ensuite')
+  const task=b.started().at(-1)[1].task
+  assert.match(task,/NE_GARDER_QUE_CECI[\s\S]*Question après passation/)
+  assert.doesNotMatch(task,/ANCIENNE_SESSION/)
+})
+
+test('aucun départ silencieux sans historique quand le texte occupe tout le budget',async t=>{
+  const b=bench(t,{resumable:false}),first=await b.send('Limite à conserver')
+  await b.finish(first)
+  const text='é'.repeat(32730)
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text,files:[]})
+  await assert.rejects(b.send(text),/contexte|résumé/i)
+  assert.equal(b.started().length,1)
+  assert.equal(b.s.getThread(b.f.id).draft.text,text)
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+})
+
+async function scheduledFixture(t,confirmed=true){
+  const b=bench(t)
+  const {s,f,actions}=b,p=s.must('projects',f.project)
+  const owner=randomUUID(),receipt={profile:f.target,generation:0,address:randomUUID(),revision:1,archived:false}
+  s.setPref('owner:'+p.identity,owner)
+  const bridge=new Bridge({store:s,emit:()=>{}})
+  bridge.call=async()=>receipt
+  await bridge.syncAddresses(p)
+  Object.assign(actions.bridge,{store:s,assert:q=>bridge.assert(q)})
+  const {approvePersonalWake,admitPersonalWake}=await import('../main/personal-wake.mjs')
+  const due=Math.floor(Date.now()/1000)
+  const request={...receipt,schedule:randomUUID(),thread:f.id,due,label:'Relire le bilan'}
+  const {stamp}=await approvePersonalWake(actions.bridge,p,request,()=>due-30)
+  await admitPersonalWake(actions.bridge,p,{...request,stamp})
+  if(confirmed)s.run('UPDATE profile_wake_grants SET confirmed=1 WHERE schedule=?',request.schedule)
+  return {...b,id:request.schedule}
+}
+
+test('un rappel autorisé conserve le brouillon et ne lance qu’une mission en lecture seule',async t=>{
+  const b=await scheduledFixture(t)
+  const draft={text:'Question suivante',files:[],refs:[]}
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,draft)
+  await b.actions.releaseNext(b.f.id,false)
+  assert.equal(b.started().length,1)
+  const [tool,args]=b.started()[0]
+  assert.equal(tool,'bridget_auto_delegate')
+  assert.equal(args.request_id,b.id)
+  assert.equal(args.posture,'discovery')
+  assert.equal(Object.hasOwn(args,'child_requests'),false)
+  assert.equal(args.resume_on_limit,false)
+  assert.equal(args.resume_task_id,undefined)
+  assert.doesNotMatch(args.task,/Question suivante/)
+  assert.equal(b.s.getThread(b.f.id).draft.text,draft.text)
+  await b.actions.releaseNext(b.f.id,false)
+  assert.equal(b.started().length,1)
+})
+
+test('une révocation pendant la préparation bloque aussi un départ forcé',async t=>{
+  const b=await scheduledFixture(t)
+  b.actions.workspace.head=async()=>{
+    b.s.run('UPDATE profile_wake_grants SET revoked=1 WHERE schedule=?',b.id)
+    return head
+  }
+  await b.actions.releaseNext(b.f.id,true)
+  assert.equal(b.started().length,0)
+  assert.equal(b.s.job(b.id),undefined)
+  assert.match(b.s.waiting.one(b.id).note,/autorisation/)
+})
+
+test('le dernier contrôle du rappel précède la toute première écriture',async t=>{
+  const b=await scheduledFixture(t)
+  let written=false
+  b.actions.bridge.call=async(_p,name,_args,beforeWrite)=>{
+    assert.equal(name,'bridget_auto_delegate')
+    b.s.run('UPDATE profile_wake_grants SET revoked=1 WHERE schedule=?',b.id)
+    try{beforeWrite()}catch(error){throw Object.assign(error,{notWritten:true})}
+    written=true
+  }
+  await b.actions.releaseNext(b.f.id,false)
+  await until(()=>!b.actions.running.size)
+  assert.equal(written,false)
+  assert.equal(b.s.job(b.id).phase,'refused')
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+})
+
+test('une confirmation perdue ne peut lancer le rappel, même sur départ forcé',async t=>{
+  const b=await scheduledFixture(t,false)
+  for(const force of [false,true])await b.actions.releaseNext(b.f.id,force)
+  assert.equal(b.started().length,0)
+  assert.equal(b.s.waiting.one(b.id).state,'held')
+  assert.equal(b.s.job(b.id),undefined)
+})
+
+for(const failure of ['catalogue','liaison','activité']){
+  test('362 - la session en attente est préservée si la reprise échoue avant le départ, '+failure,async t=>{
+    const b=bench(t),first=await b.send('Un')
+    await b.finish(first);b.sim.guard=true
+    const bridge=b.actions.bridge
+    if(failure==='catalogue')bridge.catalogue=async()=>{throw Error('catalogue indisponible')}
+    if(failure==='liaison')bridge.session=async()=>{throw Error('liaison indisponible')}
+    if(failure==='activité')bridge.session=async()=>{b.sim.status='working';b.sim.awake=true}
+    await assert.rejects(b.send('Deux'),/catalogue|liaison|session|activité/i)
+    assert.ok(!b.calls.some(c=>['bridget_task_cancel','desktop_release_idle'].includes(c[0])))
+    assert.equal(b.started().length,1)
+  })
+}
+
+for(const incident of ['reçu absent','mauvaise ronde','mauvaise mission','brouillon modifié','arrêt déjà confirmé']){
+  test('362 - contrôle de la fin de session avant reprise, '+incident,async t=>{
+    const b=bench(t),first=await b.send('Un')
+    await b.finish(first)
+    b.sim.guard=true
+    const bridge=b.actions.bridge,send=bridge.call
+    let releases=0
+    bridge.session=async()=>{
+      if(incident==='arrêt déjà confirmé')b.sim.guard=false
+    }
+    bridge.call=async(p,name,args,check)=>{
+      if(name!=='desktop_release_idle')return send(p,name,args)
+      if(incident==='brouillon modifié')b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Autre saisie',files:[]})
+      check()
+      releases++
+      if(incident==='reçu absent')throw Error('reçu absent')
+      return {task_id:incident==='mauvaise mission'?randomUUID():args.task_id,
+        round:incident==='mauvaise ronde'?7:8,released:true}
+    }
+    if(incident==='arrêt déjà confirmé'){
+      await b.send('Deux')
+      assert.equal(b.started()[1][1].resume_task_id,s_task(b,first))
+      assert.equal(releases,0)
+    }else{
+      await assert.rejects(b.send('Deux'))
+      assert.equal(b.started().length,1)
+      assert.equal(releases,incident==='brouillon modifié'?0:1)
+      if(!releases)assert.equal(b.s.getThread(b.f.id).draft.text,'Autre saisie')
+    }
+    assert.ok(!b.calls.some(c=>c[0]==='bridget_task_cancel'))
+  })
+}
+
+test('362 - une présence non confirmée ne permet ni libération ni nouveau départ',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.sim.guard=true
+  b.sim.extra={continuation:{status:'unconfirmed',code:'local_child_unconfirmed'}}
+  await assert.rejects(b.send('Deux'),/session/i)
+  assert.ok(!b.calls.some(c=>['bridget_task_cancel','desktop_release_idle'].includes(c[0])))
+  assert.equal(b.started().length,1)
+})
+
+test('362 - retirer un rappel en attente ferme son autorisation et conserve son reçu',async t=>{
+  const {profileReminders,assertWakeDeparture}=await import('../main/personal-wake.mjs')
+  for(const confirmed of [false,true]){
+    const b=await scheduledFixture(t,confirmed)
+    const row=b.s.waiting.one(b.id),p=b.s.must('projects',b.f.project)
+    b.s.waiting.remove(b.id)
+    assert.equal(b.s.waiting.list(b.f.id).length,0)
+    const saved=b.s.one('SELECT revoked,confirmed FROM profile_wake_grants WHERE schedule=?',b.id)
+    assert.equal(saved.confirmed,Number(confirmed))
+    assert.equal(saved.revoked,1)
+    assert.equal(profileReminders(b.s,b.f.target)[0].state,'revoked')
+    assert.throws(()=>assertWakeDeparture(b.actions.bridge,p,row))
+    await b.actions.releaseNext(b.f.id,true)
+    assert.equal(b.started().length,0)
+  }
+})
+
+test('362 - après dix minutes le rappel expiré quitte la file et le profil le dit',async t=>{
+  const {profileReminders,wakeReader}=await import('../main/personal-wake.mjs')
+  const b=await scheduledFixture(t)
+  const {due}=b.s.one('SELECT due FROM profile_wake_grants WHERE schedule=?',b.id)
+  const scan=wakeReader({store:b.s,bridge:b.actions.bridge,actions:{emit(){},release(){}}},()=>(due+600)*1000)
+  assert.equal(profileReminders(b.s,b.f.target,due+599)[0].state,'queued')
+  scan([])
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+  assert.equal(profileReminders(b.s,b.f.target,due+600)[0].state,'expired')
+  assert.equal(b.started().length,0)
+})
+
+test('362 - un échec du retrait conserve la file et le reçu du rappel',async t=>{
+  const b=await scheduledFixture(t)
+  b.s.db.exec("CREATE TRIGGER refus_retrait BEFORE DELETE ON waiting BEGIN SELECT RAISE(ABORT,'Test de retrait'); END;")
+  assert.throws(()=>b.s.waiting.remove(b.id),/Test de retrait/)
+  assert.equal(b.s.waiting.one(b.id).state,'held')
+  assert.equal(b.s.one('SELECT revoked FROM profile_wake_grants WHERE schedule=?',b.id).revoked,0)
 })

@@ -147,6 +147,19 @@ function quotaChange(kind){
   return ({connection_relaxed:'Choix de compte élargi',machine_relaxed:'Choix de machine élargi',
     provider_or_model_switched:'Fournisseur ou modèle remplacé'})[kind]||'Changement signalé par Bridget'
 }
+function recoveryDetails(c){
+  if(!Number.isSafeInteger(c?.messages)||c.messages<1)return ''
+  const count=(n,label)=>n+' '+label+(n>1?'s':'')
+  const scope=[count(c.messages,'message')]
+  if(c.shortened)scope.push(count(c.shortened,'abrégé'))
+  if(c.older)scope.push('échanges plus anciens omis')
+  const journal=[]
+  if(c.incomplete)journal.push('Journal incomplet')
+  if(c.tools)journal.push(count(c.tools,'appel')+(c.failed?', dont '+c.failed+' en échec':''))
+  if(c.accepted)journal.push(count(c.accepted,'accord'))
+  if(c.declined)journal.push(c.declined+' refus')
+  return row('Contexte préparé',scope.join(' · '))+row('Historique des actions',journal.join(' · '))
+}
 function details(j){
   const {details:d,payload:b}=j
   const who=j.kind==='delegate'?'Sous-agent':b.name
@@ -157,6 +170,7 @@ function details(j){
     (explanation?note(explanation):'')+(d.reason||d.error?errorHtml(d.reason||d.error):'')+'</div>'+
     '<div class="summaryBox"><h3>Demande</h3><p class="verbatim">'+esc(b.question||'Pièce jointe')+'</p></div>'+
     '<div>'+row('Destinataire',who)+row('Envoi',stamp(j.started))+row(direct?'Réception':'Fin observée',stamp(j.ended))+
+    recoveryDetails(b.coverage)+
     (b.reference?row('Référence Kairn',b.reference.project_id+' / '+b.reference.item_id):'')+
     row('Durée mesurée par Bridget',d.duration!=null?duration(d.duration*1000):'')+
     row('Moteur',d.engine?engineName(d.engine):'')+row('Modèle',d.model&&modelLabel(d.model))+row('Effort',effortName(d.effort))+row('Machine',d.machine&&displayMachine(d.machine))+
@@ -173,7 +187,7 @@ function details(j){
     (j.phase==='unknown'&&j.kind!=='delegate'?
       note('Pour un autre travail, ouvrez un fil vide. Cette demande reste suivie ici.')+
       button('new','SquarePen','Ouvrir un autre fil','Ouvrir un fil vide avec le même agent. Aucun message ne sera transmis.','small outlined',b.target):'')+
-    (!done(j)&&j.task?'<div class="line wrap">'+(j.child?button('guide','MessageCircle','Intervenir','Donner une précision au sous-agent chargé de cette mission.','small outlined',j.key):'')+
+    (!done(j)&&j.task?'<div class="line wrap">'+(j.child?button('guide','MessageCircle','Préciser au sous-agent','Donner une précision au sous-agent chargé de cette mission.','small outlined',j.key):'')+
     button('cancelWork','Square','Arrêter','Demander un arrêt explicite puis attendre son reçu.','small danger',j.key)+'</div>':'')
 }
 function formatTimingMs(ms){

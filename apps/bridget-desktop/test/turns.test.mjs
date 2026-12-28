@@ -9,6 +9,7 @@ import { once } from 'node:events'
 import { WebSocketServer } from '../main/vendor/ws/wrapper.mjs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { desktopService } from '../main/service.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
 import { Archive } from '../main/archive.mjs'
@@ -17,11 +18,12 @@ import { followedTurn,stopFollowed } from '../main/followed-turn.mjs'
 import { guardCommand } from '../main/custody.mjs'
 import { archiveSample,prefix } from './archive-sample.mjs'
 
-function sample(t){
+function sample(t,confirm){
   const dir=mkdtempSync(join(tmpdir(),'suivi-direct-')),src=archiveSample(dir)
-  const store=new Store(':memory:'),p=store.project('/atelier')
+  const service=confirm&&desktopService({dir,binary:'/bin/true',emit:()=>{},pick:async()=>[],confirm})
+  const store=service?.store??new Store(':memory:'),p=store.project('/atelier')
   store.editProject(p.id,{settings:{bridget:true}})
-  t.after(()=>{store.close();src.db.close();rmSync(dir,{recursive:true,force:true})})
+  t.after(async()=>{if(service)await service.close();else store.close();src.db.close();rmSync(dir,{recursive:true,force:true})})
   const address=src.ids.a
   const a=store.agent(p.id,{kind:'contact',name:'Pilote',address}),f=store.newThread(a.id)
   store.run("INSERT INTO origins (thread,source,remote,address,originRoot) VALUES (?,'t3','a',?,'/atelier')",f.id,address)
@@ -39,7 +41,8 @@ function sample(t){
     calls.push({action,args});return {id:args.id,status:'accepted'}
   }}
   const events=[]
-  const actions=new Actions({store,archive,bridge,workspace:{content:async()=>[]},emit:e=>events.push(e)})
+  const adapters={store,archive,bridge,workspace:{content:async()=>[]},emit:e=>events.push(e)}
+  const actions=service?Object.assign(service.actions,adapters):new Actions(adapters)
   const send=text=>actions.send({key:randomUUID(),thread:f.id,target:a.id,text,version:store.getThread(f.id).version})
   const control=()=>actions.control(store.thread(f.id))
   const opened=control()
@@ -59,7 +62,7 @@ function sample(t){
     return ws
   }
   const accepted=async()=>openSocket(true)
-  return {active,end,control,opened,stop,openSocket,commands,calls,events,actions,store,bridge,archive,send,recipient,f,a,p,src}
+  return {api:service?.commands,active,end,control,opened,stop,openSocket,commands,calls,events,actions,store,bridge,archive,send,recipient,f,a,p,src}
 }
 
 test('arrêt confirmé par un geste, ciblé sur une réponse, sans relance ni perte de la file ou du brouillon',async t=>{
@@ -397,3 +400,125 @@ test('annuler la modification rend le texte initial sans effacer une pause aprè
   assert.match(store.waiting.one(id).note,/interrompue/)
   assert.equal(calls.length,0)
 })
+
+test('une nouvelle réponse pendant la connexion ne reçoit pas la consigne du tour précédent',async t=>{
+  const {send,actions,store,bridge,active,end,f,control}=sample(t)
+  const text='Consigne pour cette réponse seulement'
+  const {waiting:id}=await send(text)
+  const expected={thread:f.id,target:f.target,control:control().id,text}
+  let written=0
+  bridge.call=async(_project,_action,args,beforeWrite)=>{
+    end()
+    active(4)
+    try{beforeWrite()}catch(error){throw Object.assign(error,{notWritten:true})}
+    written++
+    return {status:'accepted',id:args.id}
+  }
+  await assert.rejects(actions.held({id,operation:'now',expected}),/changé/)
+  assert.equal(written,0)
+  end()
+  await actions.release(f.id)
+  assert.equal(store.waiting.one(id).text,text)
+  assert.match(store.waiting.one(id).note,/pause/)
+  assert.equal(written,0)
+})
+
+for(const outcome of ['interrupted','completed','nouveau tour','reçu absent','texte modifié']){
+  test('maintenant exige le reçu et la fin du seul tour ciblé, '+outcome,async t=>{
+    const {api,actions,send,store,control,end,active,commands,openSocket,calls,f}=sample(t,async()=>true)
+    const earlier=await send('Ordre normal')
+    const text='Traite cette question en priorité'
+    const {waiting:id}=await send(text)
+    const expected={thread:f.id,target:f.target,control:control().id,text}
+    actions.stop=(thread,turn,reserve)=>stopFollowed(actions,thread,turn,async()=>openSocket(outcome!=='reçu absent'),reserve)
+    expected.recipient=actions.deliveryChoice(f.id)
+    const invoke=()=>api.held({operation:'interrupt',id,expected})
+    const replies=await Promise.allSettled([invoke(),invoke()])
+    assert.equal(commands.length,1)
+    assert.equal(commands[0].runId,'a3')
+    assert.equal(replies.filter(x=>x.status==='fulfilled').length,outcome==='reçu absent'?0:1)
+    await actions.release(f.id)
+    assert.equal(calls.length,0)
+    if(outcome==='texte modifié')store.waiting.edit(id,'Autre intention')
+    end(outcome==='completed'?'completed':'interrupted')
+    if(outcome==='nouveau tour'){active(4);end()}
+    await Promise.all([actions.release(f.id),actions.release(f.id)])
+    if(outcome==='interrupted'){
+      await actions.running.get(id)
+      assert.equal(calls.length,1)
+      assert.equal(calls[0].args.id,id)
+      assert.equal(calls[0].args.to,store.must('agents',f.target).address)
+      assert.equal(calls[0].args.intent,undefined)
+      assert.deepEqual(store.waiting.list(f.id).map(r=>r.id),[earlier.waiting])
+    }else{
+      assert.equal(calls.length,0)
+      assert.equal(store.waiting.list(f.id).length,2)
+      assert.ok(store.waiting.one(id).note)
+    }
+  })
+}
+
+for(const mode of ['liaison','taille','pièce','poste absent','tour remplacé','annulation','accord','panne après arrêt']){
+  test('362 - Maintenant via le Bureau avec pièce, '+mode,async t=>{
+    let confirmations=0,copies=0,reads=0,checks=0
+    const {api,store,f,actions,send,calls,control,commands,openSocket,recipient,end,active}=sample(t,async()=>{
+      confirmations++
+      return mode!=='annulation'
+    })
+    actions.stop=(thread,turn,reserve)=>stopFollowed(actions,thread,turn,async()=>openSocket(true),reserve)
+    const earlier=await send('Attendre')
+    const files=[{id:randomUUID(),name:'Écran.png',mime:'image/png',size:30}]
+    const text=mode==='taille'?'é'.repeat(32600):'Vérifier la façade'
+    store.draft(f.id,store.getThread(f.id).version,{text,files})
+    const {waiting:id}=await send(text)
+    const expected={thread:f.id,target:f.target,control:control().id,text,recipient:actions.deliveryChoice(f.id)}
+    actions.workspace.content=async()=>[{source:files[0]}]
+    actions.workspace.verifiedBytes=async key=>{
+      assert.equal(key,files[0].id)
+      reads++
+      if(mode==='pièce')throw Error('Copie altérée')
+      if(mode==='tour remplacé'){end();active(4)}
+      return Buffer.alloc(30)
+    }
+    actions.workspace.deliverParts=async parts=>{
+      copies++
+      parts[0].reference={nom:files[0].name,chemin:'/'+('x'.repeat(120)),octets:30}
+    }
+    actions.bridge.session=async()=>({checkProject:async()=>{
+      checks++
+      if(mode==='liaison'||mode==='panne après arrêt'&&commands.length)throw Error('Liaison indisponible')
+    }})
+    if(mode==='poste absent')recipient.state='offline'
+    const invoke=()=>api.held({operation:'interrupt',id,expected})
+    const denied={'liaison':/Liaison indisponible/,'taille':/64 Kio|trop long/,'pièce':/Copie altérée/,
+      'poste absent':/poste|connexion/,'tour remplacé':/changé/}
+    if(denied[mode])await assert.rejects(invoke(),denied[mode])
+    else if(mode==='annulation')assert.equal(await invoke(),null)
+    else assert.equal((await invoke()).requested,true)
+    assert.equal(confirmations,1)
+    assert.equal(copies,0)
+    assert.equal(calls.length,0)
+    assert.deepEqual(store.waiting.one(id).files,files)
+    assert.equal(store.waiting.one(id).state,'held')
+    if(!['accord','panne après arrêt'].includes(mode)){
+      assert.equal(commands.length,0)
+      assert.deepEqual(store.waiting.list(f.id).map(r=>r.id),[earlier.waiting,id])
+      return
+    }
+    assert.equal(commands.length,1)
+    assert.equal(commands[0].runId,'a3')
+    assert.equal(reads,1)
+    assert.ok(checks>0)
+    end('interrupted')
+    await actions.release(f.id)
+    await actions.running.get(id)
+    if(mode==='accord'){
+      assert.equal(copies,1)
+      assert.deepEqual(calls.map(c=>c.args.id),[id])
+    }else{
+      assert.equal(copies,0)
+      assert.equal(calls.length,0)
+      assert.ok(store.waiting.one(id).note)
+    }
+  })
+}

@@ -5756,7 +5756,11 @@ fn envoi_ui_avec_reponse_route_lhumain_canonique_sans_perdre_son_libelle() {
 
 // La lecture et la publication partagent l'autorité d'un vrai Register,
 // pas des entrées fabriquées dans conn_names/conn_instances.
-fn register_artifact_fixture(state: &mut DaemonState, conn: &str, agent: &str) -> UnixStream {
+pub(super) fn register_artifact_fixture(
+    state: &mut DaemonState,
+    conn: &str,
+    agent: &str,
+) -> UnixStream {
     let (daemon, peer) = UnixStream::pair().unwrap();
     state.connections.insert(
         conn.to_owned(),
@@ -27352,6 +27356,140 @@ fn wake361_watch_absence_suspend_sans_perdre_le_rappel() {
 }
 
 #[test]
+fn desktop362_invalid_wake_frame_has_a_bounded_refusal_without_echo() {
+    assert!(undecodable_request_reply(r#"["WakeRequest"]"#).is_none());
+    let frame = r#"{"request":{"version":1,"request":{"action":"schedule","label":"contenu-confidentiel","cadence":{"kind":"inconnue"}}}, "type" : "WakeRequest"}"#;
+    assert!(decode::<WrapperToDaemon>(frame).is_err());
+    let Some(DaemonToWrapper::WakeResult { result }) = undecodable_request_reply(frame) else {
+        panic!("refus attendu")
+    };
+    assert_eq!(result.result["code"], "wake_format_unsupported");
+    assert!(!result.result.to_string().contains("confidentiel"));
+    assert!(
+        undecodable_request_reply(r#"{"type":"Autre","detail":{"type":"WakeRequest"}}"#).is_none()
+    );
+    assert!(undecodable_request_reply(r#"{"type":"Autre","type":"WakeRequest"}"#).is_none());
+    assert!(matches!(
+        undecodable_request_reply(r#"{"type":"service_request"}"#),
+        Some(DaemonToWrapper::ServiceRejected {
+            reason: ServiceRefusal::InvalidEnvelope
+        })
+    ));
+}
+
+#[test]
+fn desktop362_wake_capability_query_is_read_only_and_requires_identity() {
+    use bridget_transport::protocol::{WakeAction, WakeCadence, WakeRequest, WakeTarget};
+    let (mut st, config) = state_with_registered_agent("wake-compat362");
+    let (writer, _reader) = control_socket("wake-compat362");
+    st.connections.insert("conn-1".into(), writer);
+    let state = Arc::new(Mutex::new(st));
+    let now = unix_now_secs();
+    let probe = |conn: &str, request| {
+        let DaemonToWrapper::WakeResult { result } = handle_wake_request(
+            conn,
+            WakeRequest {
+                version: 2,
+                request,
+            },
+            &state,
+            now,
+        ) else {
+            panic!("réponse de capacité attendue")
+        };
+        result.result
+    };
+    assert_eq!(probe("anonyme", WakeAction::List {})["status"], "refused");
+    assert_eq!(
+        probe("conn-1", WakeAction::List {}),
+        serde_json::json!({"status":"capabilities","once":true})
+    );
+    let create = WakeAction::Schedule {
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Once { at: now + 60 },
+        label: None,
+        watch: None,
+        probe: None,
+    };
+    assert_eq!(probe("conn-1", create)["status"], "refused");
+    assert!(
+        state
+            .lock()
+            .recover_poison()
+            .store
+            .list_wake_schedules(None)
+            .unwrap()
+            .is_empty()
+    );
+    drop(state);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
+fn desktop362_consumed_reminder_refuses_changes_before_cleanup() {
+    use bridget_transport::protocol::{WakeAction, WakeCadence, WakeRequest, WakeTarget};
+    let (mut st, config) = state_with_registered_agent("w362-used");
+    let (writer, _reader) = control_socket("w362-used");
+    st.connections.insert("conn-1".into(), writer);
+    let state = Arc::new(Mutex::new(st));
+    let now = unix_now_secs();
+    let send = |request, at| {
+        let DaemonToWrapper::WakeResult { result } = handle_wake_request(
+            "conn-1",
+            WakeRequest {
+                version: 1,
+                request,
+            },
+            &state,
+            at,
+        ) else {
+            panic!("réponse de programmation attendue")
+        };
+        result.result
+    };
+    let scheduled = send(
+        WakeAction::Schedule {
+            target: WakeTarget::SelfTarget {},
+            cadence: WakeCadence::Interval { seconds: 180 },
+            watch: None,
+            probe: None,
+            label: None,
+        },
+        now,
+    );
+    let id = scheduled["schedule"]["schedule_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let due = scheduled["schedule"]["next_at"].as_i64().unwrap();
+    scheduled_wakes_tick(&state, due, Instant::now());
+    let read = || {
+        state
+            .lock()
+            .unwrap()
+            .store
+            .wake_schedule(&id)
+            .unwrap()
+            .unwrap()
+    };
+    let before = read();
+    assert!(before.cancelled_at.is_none() && before.occurrence.is_some());
+    let response = send(
+        WakeAction::Update {
+            schedule_id: id.clone(),
+            cadence: None,
+            watch: None,
+            label: Some("autre instruction".into()),
+        },
+        due,
+    );
+    assert_eq!(response["code"], "wake_immutable");
+    assert_eq!(read(), before);
+    drop(state);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
 fn wake361_unique_sans_repetition_ni_permanence_agent() {
     use bridget_transport::protocol::{
         WakeAction, WakeCadence, WakeManagement, WakeRequest, WakeTarget,
@@ -27900,4 +28038,332 @@ fn spec360_journal_clos_reste_lie_au_projet_et_a_la_mission() {
             Some(DaemonToWrapper::DelegationControlRejected { .. })
         ));
     }
+}
+
+#[test]
+fn desktop362_burst_is_separate_and_requires_the_live_operator() {
+    let (mut st, _config) = state_with_registered_agent("bureau-utilisateur");
+    let (writer, _peer) = control_socket("bureau-utilisateur");
+    st.connections.insert("conn-1".into(), writer);
+    let agent = st.conn_names["conn-1"].clone();
+    let mut msg = bridget_core::BridgetMessage::new(&agent, "cible", "Continue");
+    msg.id = uuid::Uuid::new_v4().to_string();
+    msg.origin = Some(bridget_core::MessageOrigin::Human);
+    let source = |st: &DaemonState, msg: &bridget_core::BridgetMessage| {
+        DispatchSource::reserved(st, "conn-1", msg, "client".into())
+    };
+    let automatic = source(&st, &msg);
+    assert!(matches!(automatic, DispatchSource::Automatic(_)));
+    for _ in 0..st.circuit_breaker.limit() {
+        automatic.record(&mut st, "cible");
+    }
+    assert!(automatic.check(&st, "cible").is_err());
+    let presence = st.presences.get_mut("instance-1").unwrap();
+    presence.transport = "operator".into();
+    presence.agent_type = "operator".into();
+    presence.mode = Some(PresenceMode::Cli);
+    presence.host = "essai".into();
+    let desktop = source(&st, &msg);
+    assert!(matches!(desktop, DispatchSource::Desktop(_)));
+    assert!(desktop.check(&st, "cible").is_ok());
+    let clock = std::time::Instant::now();
+    for _ in 0..st.desktop_burst.limit() {
+        st.desktop_burst.record_at(&agent, "cible", clock);
+    }
+    assert!(!st.desktop_burst.check_at(&agent, "cible", clock));
+    assert!(
+        st.desktop_burst
+            .check_at(&agent, "cible", clock + Duration::from_secs(1))
+    );
+    assert!(desktop.check(&st, "autre").is_ok());
+    assert!(automatic.check(&st, "cible").is_err());
+    msg.in_reply_to = Some("réponse".into());
+    assert!(matches!(source(&st, &msg), DispatchSource::Automatic(_)));
+    msg.in_reply_to = None;
+    msg.delegated_origin = Some(bridget_core::DelegatedOrigin {
+        provider: "codex".into(),
+        child_ref: "0123456789abcdef".into(),
+    });
+    assert!(matches!(source(&st, &msg), DispatchSource::Automatic(_)));
+    msg.delegated_origin = None;
+    msg.from = "autre".into();
+    assert!(matches!(source(&st, &msg), DispatchSource::Automatic(_)));
+}
+
+#[test]
+fn desktop362_personal_address_is_never_a_session_route() {
+    use crate::agent_profile::{AgentProfileStore, personal::ProfileBinding};
+    let (mut st, config) = state_with_registered_agent("adresse-personnelle");
+    let mut store = AgentProfileStore::open(&config.db_path).unwrap();
+    let owner = st.conn_names["conn-1"].clone();
+    let profile = uuid::Uuid::new_v4().to_string();
+    let binding = ProfileBinding {
+        operator: &owner,
+        profile: &profile,
+        project: "projet",
+        generation: 0,
+    };
+    let address = store.reserve_personal_address(binding).unwrap();
+    for archived in [false, true] {
+        store
+            .set_personal_archive(binding, &address, archived)
+            .unwrap();
+        for kind in ["operator", "status-probe"] {
+            let result = handle_register(
+                "autre",
+                kind.into(),
+                Some(address.address.clone()),
+                None,
+                None,
+                Some(PresenceMode::Cli),
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                &mut st,
+            );
+            assert!(matches!(result, DaemonToWrapper::Nack { reason, .. }
+                if reason.contains("réservée au profil")));
+            assert!(st.router.get_agent(&address.address).is_none());
+            assert!(!st.conn_names.contains_key("autre"));
+            assert!(st.router.get_agent(&owner).is_some());
+        }
+    }
+}
+
+#[test]
+fn desktop362_personal_address_needs_current_operator_and_verified_project() {
+    use bridget_transport::protocol::{
+        CommunicationProject, DesktopAddressOperation, DesktopAddressRequest,
+    };
+    let (mut st, _config) = state_with_registered_agent("adresse-projet");
+    let (writer, _peer) = control_socket("adresse-projet");
+    st.connections.insert("conn-1".into(), writer);
+    let agent = st.conn_names["conn-1"].clone();
+    let instance = st.conn_instances["conn-1"].clone();
+    st.conn_names.insert("bureau-aux".into(), agent.clone());
+    st.conn_instances
+        .insert("bureau-aux".into(), instance.clone());
+    st.auxiliary_connections.insert("bureau-aux".into());
+    let state = Arc::new(Mutex::new(st));
+    let req = DesktopAddressRequest {
+        profile: uuid::Uuid::new_v4().to_string(),
+        generation: 0,
+        operation: DesktopAddressOperation::Reserve,
+    };
+    let refusal = || {
+        assert!(matches!(
+            desktop_address::handle("bureau-aux", &state, req.clone()),
+            DaemonToWrapper::Nack { .. }
+        ))
+    };
+    refusal();
+    let project = CommunicationProject {
+        host: "essai".into(),
+        root: "/projet/.git".into(),
+    };
+    {
+        let mut st = state.lock().unwrap();
+        st.client_negotiations.insert(
+            "bureau-aux".into(),
+            NegotiatedClient {
+                version: CLIENT_CONTRACT_VERSION,
+                issuer_scope: crate::communication::issuer_scope(&instance),
+                capabilities: vec![ClientCapability::DesktopAddressV1],
+            },
+        );
+        st.communication_projects.insert(
+            "conn-1".into(),
+            (Some(project.clone()), Some(project.clone()), false),
+        );
+        st.presences.get_mut(&instance).unwrap().host = "essai".into();
+    }
+    refusal();
+    {
+        let mut st = state.lock().unwrap();
+        let p = st.presences.get_mut(&instance).unwrap();
+        p.transport = "operator".into();
+        p.agent_type = "operator".into();
+        p.mode = Some(PresenceMode::Cli);
+        st.communication_projects.clear();
+    }
+    refusal();
+    let bind = |project: CommunicationProject, conflict: bool| {
+        state.lock().unwrap().communication_projects.insert(
+            "conn-1".into(),
+            (Some(project.clone()), Some(project), conflict),
+        );
+    };
+    bind(project.clone(), true);
+    refusal();
+    bind(project.clone(), false);
+    let DaemonToWrapper::DesktopAddressResult {
+        address,
+        revision: 1,
+        archived: false,
+        ..
+    } = desktop_address::handle("bureau-aux", &state, req.clone())
+    else {
+        panic!("adresse attendue")
+    };
+    assert_ne!(address, agent);
+    bind(
+        CommunicationProject {
+            root: "/autre/.git".into(),
+            ..project.clone()
+        },
+        false,
+    );
+    refusal();
+    bind(project, false);
+    let mut read = req.clone();
+    read.operation = DesktopAddressOperation::Read;
+    assert!(
+        matches!(desktop_address::handle("bureau-aux",&state,read),DaemonToWrapper::DesktopAddressResult{address:a,..} if a==address)
+    );
+    let mut list = req.clone();
+    list.operation = DesktopAddressOperation::Pending { after: None };
+    assert!(matches!(
+        desktop_address::handle("bureau-aux", &state, list.clone()),
+        DaemonToWrapper::Nack { .. }
+    ));
+    list.profile = agent.clone();
+    assert!(
+        matches!(desktop_address::handle("bureau-aux",&state,list.clone()),
+        DaemonToWrapper::DesktopInboxProfiles{profiles,more:false} if profiles.is_empty())
+    );
+    {
+        let st = state.lock().unwrap();
+        let mut note =
+            bridget_core::BridgetMessage::new(agent.clone(), address.clone(), "Courrier");
+        let route = desktop_address::route(&st, "bureau-aux", &note)
+            .unwrap()
+            .unwrap();
+        assert_eq!(route.notify.as_deref(), Some("conn-1"));
+        assert_ne!(route.instance, instance);
+        note.reply = true;
+        assert!(desktop_address::route(&st, "bureau-aux", &note).is_err());
+        note.reply = false;
+        note.intent = Some(bridget_core::MessageIntent::InterruptAndStart);
+        assert!(desktop_address::route(&st, "bureau-aux", &note).is_err());
+        note.intent = None;
+        note.from = uuid::Uuid::new_v4().to_string();
+        assert!(desktop_address::route(&st, "bureau-aux", &note).is_err());
+    }
+    // Une coupure entre le retrait et le reçu ne crée pas une deuxième occurrence.
+    use DesktopAddressOperation as Op;
+    let now = unix_now_secs();
+    let due = now + 120;
+    let wake = |operation, at| {
+        desktop_address::handle_with_clock(
+            "bureau-aux",
+            &state,
+            DesktopAddressRequest {
+                operation,
+                ..req.clone()
+            },
+            || at,
+        )
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let schedule = |text: &str| Op::ScheduleWake {
+        address: address.clone(),
+        revision: 1,
+        schedule: id.clone(),
+        due,
+        label: text.into(),
+    };
+    let collect = |revision| Op::CollectWake {
+        address: address.clone(),
+        revision,
+        schedule: id.clone(),
+    };
+    let confirm = || Op::ConfirmWake {
+        address: address.clone(),
+        revision: 1,
+        schedule: id.clone(),
+    };
+    let other_id = uuid::Uuid::new_v4().to_string();
+    let cancel = |revision, due| Op::CancelWake {
+        address: address.clone(),
+        revision,
+        schedule: other_id.clone(),
+        due,
+    };
+    let other = Op::ScheduleWake {
+        address: address.clone(),
+        revision: 1,
+        schedule: other_id.clone(),
+        due,
+        label: "Rappel distinct".into(),
+    };
+    assert!(matches!(
+        wake(other.clone(), now),
+        DaemonToWrapper::DesktopWakeResult { .. }
+    ));
+    for invalid in [cancel(2, due), cancel(1, due + 1)] {
+        assert!(matches!(wake(invalid, now), DaemonToWrapper::Nack { .. }));
+    }
+    assert!(matches!(
+        wake(other.clone(), now),
+        DaemonToWrapper::DesktopWakeResult { .. }
+    ));
+    for at in [now, now + 1, due + 1] {
+        assert!(
+            matches!(wake(cancel(1,due),at),DaemonToWrapper::DesktopWakeResult{status,schedule,..} if status=="cancelled" && schedule==other_id)
+        );
+    }
+    assert!(matches!(wake(other, now), DaemonToWrapper::Nack { .. }));
+    for _ in 0..2 {
+        let reply = wake(schedule("Vérifier le relevé"), now);
+        assert!(
+            matches!(&reply,DaemonToWrapper::DesktopWakeResult{status,..} if status=="scheduled"),
+            "{reply:?}"
+        );
+    }
+    assert!(matches!(
+        wake(schedule("Autre texte"), now),
+        DaemonToWrapper::Nack { .. }
+    ));
+    assert!(matches!(
+        wake(collect(2), now),
+        DaemonToWrapper::Nack { .. }
+    ));
+    assert!(
+        matches!(wake(collect(1),now),DaemonToWrapper::DesktopWakeResult{status,label:None,..} if status=="pending")
+    );
+    scheduled_wakes_tick(&state, due, Instant::now());
+    assert!(matches!(wake(confirm(), due), DaemonToWrapper::Nack { .. }));
+    for at in [due, due + 1] {
+        let reply = wake(collect(1), at);
+        assert!(
+            matches!(&reply,DaemonToWrapper::DesktopWakeResult{status,label:Some(text),..} if status=="ready" && text=="Vérifier le relevé"),
+            "{reply:?}"
+        );
+        scheduled_wakes_tick(&state, at, Instant::now());
+    }
+    for at in [due + 2, due + 3] {
+        assert!(
+            matches!(wake(confirm(),at),DaemonToWrapper::DesktopWakeResult{status,label:None,..} if status=="confirmed")
+        );
+        scheduled_wakes_tick(&state, at, Instant::now());
+    }
+    assert!(
+        matches!(wake(collect(1),due+4),DaemonToWrapper::DesktopWakeResult{status,label:None,..} if status=="confirmed")
+    );
+    {
+        let st = state.lock().unwrap();
+        let saved = st.store.wake_schedule(&id).unwrap().unwrap();
+        let limit = st.store.wake_limit(&saved, due + 4).unwrap().unwrap();
+        assert_eq!((limit.prepared, limit.confirmed), (1, 1));
+        assert!(saved.cancelled_at.is_some());
+    }
+    state.lock().unwrap().connections.remove("conn-1");
+    assert!(matches!(
+        desktop_address::handle("bureau-aux", &state, list),
+        DaemonToWrapper::Nack { .. }
+    ));
+    refusal();
 }

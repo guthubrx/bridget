@@ -1,6 +1,6 @@
 // Gestes sur les messages : répondre, citer, bifurquer, lire d'ici, question
 // annexe et messages en attente. Aucun de ces gestes ne lance un travail seul.
-import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done,askDialog } from './ui.mjs'
+import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done,askDialog,dialog } from './ui.mjs'
 import {atBottom} from './feed.mjs'
 import {activeTurn} from './turn-states.mjs'
 import { prose,userProse } from './prose.mjs'
@@ -21,8 +21,30 @@ export function forkMark(f){
   const known=agent(agent(f.agent)?.parent)
   return '<div class="forkMark">'+icon(from.side?'MessageCircleQuestion':'GitFork',13)+'<span>'+(from.side?'Question annexe à':'Bifurqué depuis')+'</span>'+
     (known?'<button type="button" class="textlink" data-act="openSource" data-tip="Ouvrir la réponse d’origine. Ce fil garde sa propre copie.">'+esc(from.name||from.title)+'</button>':'<span>'+esc(from.name||from.title)+'</span>')+
-    '<time>'+esc(stamp(from.time))+'</time></div>'
+    '<time>'+esc(stamp(from.time))+'</time>'+
+    (known&&!from.side&&!s.offline?'<button class="textlink" type="button" data-act="migrationPreview" data-tip="Comparer les deux fils sans changer leurs droits.">Comparer les fils</button>':'')+'</div>'
 }
+// Aucun contenu de message ni justificatif privé ne figure dans cette vue.
+function migrationSummary({simulation,authorized,history:h,source,destination}){
+  if(simulation!==true||authorized!==false)throw Error('Comparaison indisponible. Gardez le fil d’origine.')
+  const describe=a=>[
+    a.archived&&'Fil archivé',a.active&&'Travail en cours',a.queued&&'Message en attente',a.draft&&'Brouillon',
+    a.following&&'Suivi en cours',a.followed&&'Source externe',a.localGrants&&'Rappel local',
+    a.mandate&&'Consignes propres',a.pilot&&'Pilote',a.references&&'Références',a.handoff&&'Passation',
+    a.children&&'Profils liés',a.otherThreads&&'Autres fils',a.directContact&&'Contact direct',
+    !a.uniqueRecipient&&'Destinataire à vérifier',
+    ({pending:'Adresse en attente',cached:'Adresse enregistrée',archived:'Adresse archivée'})[a.addressState]||'Adresse à vérifier'
+  ].filter(Boolean).join(' · ')
+  const counts=[[h.excluded,'message exclu','messages exclus'],[h.after,'message ultérieur','messages ultérieurs'],
+    [h.missing,'pièce manquante','pièces manquantes'],[h.citations,'citation','citations']]
+    .filter(([n])=>n>0).map(([n,one,many])=>n+' '+(n===1?one:many)).join(' · ')
+  return '<div class="stack"><strong>'+
+    (h.match?'Les messages copiés correspondent au point de bifurcation.':'La copie présente un écart. Vérifiez les deux historiques.')+
+    '</strong>'+(counts?note(counts):'')+'<section><strong>Fil d’origine</strong>'+note(describe(source))+
+    '</section><section><strong>Ce fil</strong>'+note(describe(destination))+'</section>'+
+    note('Gardez le fil d’origine. Les rôles, la mémoire privée, les rappels externes et les contacts restent à vérifier. Aucune responsabilité transférée.')+'</div>'
+}
+
 const finished=m=>m.role==='assistant'&&!m.meta?.partial&&!activeTurn(m.meta?.status)
 export function messageGestures(m){
   if(s.f?.archived||s.offline)return ''
@@ -74,13 +96,15 @@ function taken(){
   return value
 }
 
-const heldNote=row=>row.state==='unknown'?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note||'Remise à vérifier.')+'</small>':
-  row.note?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note)+'</small>':''
+const heldNote=(row,control)=>row.state==='unknown'?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note||'Remise à vérifier.')+'</small>':
+  row.note?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note)+'</small>':
+  control&&!control.followed&&!control.local&&!control.requested&&row.state==='held'&&!row.next_choice?.after?
+    '<small class="heldNote">Après la réponse. Ce moteur ne permet pas de l’interrompre seule.</small>':''
 function heldClock(row,control){
   const label=row.state==='unknown'?'À vérifier':row.state==='sending'?'Envoi en cours':
     row.note?'En pause':row.next_choice&&row.next_choice.after===control?.id?
       (control.requested?'Envoi au nouveau modèle après confirmation de l’arrêt':'Nouveau modèle après la réponse ou son arrêt'):
-      control?.requested?'Arrêt demandé':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
+      control?.requested?'Arrêt demandé':control&&!control.followed&&!control.local?'Après la réponse. Ce moteur ne permet pas de l’interrompre seule.':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
   return '<span class="heldClock" role="img" tabindex="0" aria-label="'+label+'" data-tip="'+label+'">'+icon('Clock3',14)+'</span>'
 }
 function heldText(row){
@@ -95,11 +119,11 @@ export function heldList(f){
   const rows=f?.waiting||[]
   if(!rows.length)return ''
   return '<section class="heldBox" aria-label="Messages en attente">'+
-    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r)+'</div>'+
+    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r,f.control)+'</div>'+
       '<div class="heldActions">'+heldClock(r,f.control)+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
-        (!f.control||r.next_choice?.after!==f.control.id&&f.control.now&&!f.control.requested&&(!r.files.length||f.control.followed&&r.wait_turn)?
-          button('heldNow','Zap','','Envoyer maintenant','small',r.id):'')+
+        (!f.control||(f.control.followed&&r.wait_turn||f.control.local&&!r.wait_turn)&&!r.note&&!f.control.requested?
+          button('heldNow','Zap','',f.control?'Interrompre la réponse et envoyer maintenant':'Envoyer maintenant','small',r.id):'')+
         button('heldEdit','Pencil','','Modifier le message','small',r.id):'')+
       button('heldRemove','X','','Retirer le message','small',r.id)+'</div></div>').join('')+'</section>'
 }
@@ -235,6 +259,16 @@ export function startBranches(){
       if(!$('.feed [data-message="'+Number(id)+'"]'))return toast('Ce message ne se trouve pas dans ce fil.',true)
       return go('showPassage',id)
     },
+    async migrationPreview(_,el){
+      const f=s.f
+      if(!f?.forkedFrom||f.forkedFrom.side||el.disabled)return
+      el.disabled=true
+      try{
+        const report=await api.migrationPreview({thread:f.id,generation:f.generation})
+        if(!el.isConnected||s.f?.id!==f.id||s.f.agent!==f.agent||s.f.generation!==f.generation)return
+        dialog('Comparer les fils',migrationSummary(report))
+      }finally{if(el.isConnected)el.disabled=false}
+    },
     async openSource(){
       const from=s.f?.forkedFrom
       if(!from)return
@@ -246,11 +280,13 @@ export function startBranches(){
       if(!row||el?.disabled)return
       if(el)el.disabled=true
       try{
-        const expected={thread:f.id,target:f.target,control:f.control?.id??null,text:row.text}
+        const expected={thread:f.id,target:f.target,control:f.control?.id??null,text:row.text,recipient:f.offlineRecipient,note:row.note}
         if(row.target!==f.target&&!await askDialog('Confirmer le nouveau destinataire ?',
           'Ce message était destiné à '+(agent(row.target)?.name||'un autre agent')+'. Il sera transmis à '+(agent(f.target)?.name||'l’agent actuel')+', avec ses éventuelles pièces jointes.','Envoyer'))return
         if(s.f?.id!==f.id||s.f?.generation!==f.generation)return
-        const r=await held(id,'now',{expected})
+        const r=await held(id,f.control?'interrupt':'now',{expected})
+        if(r===null)return
+        if(r?.requested)return toast('Arrêt demandé. Le message attend la confirmation de l’interruption.')
         if(r?.alreadyReceived)return
         if(r?.paused)return toast('Copie refusée. Le texte reste en pause, sans renvoi automatique.')
         if(r?.waitingForReceipt)return toast('Le Bureau attend la confirmation du message précédent. Votre message reste en file, inutile de le renvoyer.')

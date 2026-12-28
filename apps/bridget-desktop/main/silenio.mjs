@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, 
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { requireThat, uuid } from './store.mjs'
+import { requireThat, uuid } from './validation.mjs'
 
 export const SILENIO_PROFILES = ['prudent', 'equilibre', 'lisible']
 export const SILENIO_MODES = ['jetons', 'biffure']

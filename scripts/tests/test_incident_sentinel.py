@@ -81,6 +81,192 @@ def create_fixture_db(db_path: Path | str) -> sqlite3.Connection:
 
 
 class IncidentSentinelTests(unittest.TestCase):
+    def test_managed_362_old_is_not_orphan_without_exact_closed_mission(self):
+        con = create_fixture_db(":memory:")
+        con.row_factory = sqlite3.Row
+        self.addCleanup(con.close)
+        con.executescript("""
+            CREATE TABLE supervisor_identity (singleton INTEGER PRIMARY KEY, issuer_scope TEXT UNIQUE);
+            INSERT INTO supervisor_identity VALUES (1,'scope');
+            CREATE TABLE spawn_commands (issuer_scope TEXT,operation_kind TEXT,command_id TEXT,
+                name TEXT,instance_id TEXT,generation INTEGER,state TEXT,issue_kind TEXT,deadline_at INTEGER);
+            INSERT INTO spawn_commands VALUES ('scope','spawn','cmd','child','instance',7,'connected','connected',350);
+            CREATE TABLE agent_links (parent_instance_id TEXT,child_instance_id TEXT,role TEXT,
+                delegation_id TEXT,state TEXT,closed_at INTEGER);
+            INSERT INTO agent_links VALUES ('parent','instance','native_delegate','task','closed',2000);
+        """)
+        ownership = dict(parent_instance_id="parent", delegation_id="task", role="native_delegate")
+        order = dict(command_id="cmd", ownership=ownership, requested_name="child", issued_at=50, deadline_at=350)
+        con.execute("INSERT INTO idempotency_records VALUES ('scope','spawn','cmd',?,'terminal','accepted',NULL,NULL,50,40000)",
+                    (json.dumps(order).encode(),))
+        task = dict(task_id="task", owner="owner", owner_instance="parent", origin_owner_instance="parent", child="child",
+                    child_instance="instance", state="failed", cleanup_done=True, completed_at=1900,
+                    mission_deadline_at=1800, started_at=200, round=1, result="contenu privé")
+        con.execute("INSERT INTO native_delegations VALUES ('task','parent','key',x'00',?,'')",
+                    (json.dumps(task),))
+        marker = dict(command_id="cmd", instance_id="instance", generation=7, pgid=128,
+                      birth=4700, age_secs=29900, observed_at=30000)
+        con.execute("PRAGMA query_only=ON")
+        with mock.patch("os.kill", side_effect=AssertionError), mock.patch("subprocess.run", side_effect=AssertionError):
+            def check(*items, machine=None):
+                return sentinel.closed_command_reports(con, items, 30000, machine)
+            self.assertEqual(len(check(marker, marker)), 1)
+            for conflict in (dict(pgid=129), dict(birth=4701), dict(generation=8), dict(instance_id="other")):
+                with self.subTest(conflict=conflict):
+                    other = dict(marker, **conflict)
+                    self.assertEqual(check(marker, other, marker), [])
+                    self.assertEqual(check(other, marker), [])
+            self.assertNotIn("privé", json.dumps(check(marker), ensure_ascii=False))
+            self.assertEqual(check(marker, machine="ailleurs"), [])
+            for fields in (dict(generation=8), dict(instance_id="other"), dict(age_secs=21600),
+                           dict(observed_at=29900), dict(observed_at=30001), dict(pgid=1),
+                           dict(command_id="autre"), dict(generation=True), dict(age_secs=29990), dict(age_secs=29000)):
+                with self.subTest(fields=fields):
+                    self.assertEqual(check(dict(marker, **fields)), [])
+            con.execute("PRAGMA query_only=OFF")
+            for patch in (dict(cleanup_done=False), dict(state="running"), dict(child="autre"),
+                          dict(owner_instance="new"), dict(idle_deadline_at=40000),
+                          dict(mission_deadline_at=40000), dict(mission_deadline_at=None), dict(completed_at=None), dict(completed_at=True),
+                          dict(idle_deadline_at=False), dict(started_at=2300), dict(owner=" "),
+                          dict(started_at=0), dict(mission_deadline_at=-1), dict(origin_owner_instance="wrong")):
+                con.execute("UPDATE native_delegations SET payload=?", (json.dumps(dict(task, **patch)),))
+                with self.subTest(patch=patch):
+                    self.assertEqual(check(marker), [], patch)
+            task["remote_placement"] = {"machine_id":"site", "worker_id":"worker", "project_id":"parix",
+                                        "mapping_revision":1, "provisioning_revision":2}
+            con.execute("UPDATE native_delegations SET payload=?", (json.dumps(task),))
+            self.assertEqual(check(marker), [])
+            self.assertEqual(check(marker, machine="autre"), [])
+            self.assertEqual(check(marker, machine="site"), [])
+            order["remote_placement"] = task["remote_placement"]
+            for altered in (dict(order, command_id="another"), dict(order, ownership=None),
+                            dict(order, requested_name="other"), dict(order, issued_at=51), dict(order, deadline_at=351),
+                            dict(order, remote_placement=dict(task["remote_placement"], mapping_revision=True)),
+                            dict(order, ownership=dict(ownership, role="service")),
+                            dict(order, remote_placement=dict(task["remote_placement"], worker_id="other")),
+                            dict(order, remote_placement=dict(task["remote_placement"], mapping_revision=2))):
+                con.execute("UPDATE idempotency_records SET canonical_bytes=?", (json.dumps(altered).encode(),))
+                with self.subTest(altered=altered):
+                    self.assertEqual(check(marker, machine="site"), [], altered)
+            con.execute("UPDATE idempotency_records SET canonical_bytes=?", (json.dumps(order).encode(),))
+            self.assertEqual(len(check(marker, machine="site")), 1)
+            for sql in ("UPDATE spawn_commands SET issue_kind='failed'", "UPDATE spawn_commands SET deadline_at=51",
+                        "UPDATE idempotency_records SET issued_at=49",
+                        "UPDATE idempotency_records SET canonical_bytes=x'ff'", "DELETE FROM idempotency_records",
+                        "UPDATE idempotency_records SET state='dispatching'", "UPDATE agent_links SET closed_at=1",
+                        "UPDATE agent_links SET parent_instance_id=NULL", "UPDATE agent_links SET state='open'", "UPDATE agent_links SET role='service'",
+                        "UPDATE agent_links SET parent_instance_id='other'", "DELETE FROM spawn_commands",
+                        "INSERT INTO spawn_commands SELECT * FROM spawn_commands"):
+                con.execute("SAVEPOINT partial")
+                con.execute(sql)
+                with self.subTest(sql=sql):
+                    self.assertEqual(check(marker, machine="site"), [], sql)
+                con.execute("ROLLBACK TO partial")
+                con.execute("RELEASE partial")
+
+    def test_managed_362_probe_uses_private_marker_and_live_birth_only(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            marker = dict(command_id="cmd", instance_id="instance", generation=7, pgid=128, birth=4700)
+            path = root / "child.json"
+            path.write_text(json.dumps(marker))
+            path.chmod(0o600)
+            (root / "alias.json").symlink_to(path)
+            (root / "other.json").write_text("illisible")
+            os.mkfifo(root / "pipe.json")
+            with mock.patch.object(sentinel, "_managed_age", return_value=29900) as read:
+                self.assertEqual(sentinel.managed_observations(root, 30000),
+                                 [dict(marker, age_secs=29900, observed_at=30000)])
+                read.assert_called_once_with(128, 4700)
+                path.chmod(0o644)
+                self.assertEqual(sentinel.managed_observations(root, 30000), [])
+                path.chmod(0o600)
+                read.return_value = None
+                self.assertEqual(sentinel.managed_observations(root, 30000), [])
+
+    def test_managed_362_linux_age_rejects_recycled_group_zombie_and_other_users(self):
+        import os
+        with (mock.patch.object(sentinel.sys, "platform", "linux"),
+              mock.patch.object(sentinel.time, "CLOCK_BOOTTIME", 7, create=True),
+              mock.patch.object(sentinel.time, "clock_gettime", return_value=30000),
+              mock.patch.object(sentinel.os, "sysconf", return_value=100),
+              mock.patch.object(Path, "stat") as info,
+              mock.patch.object(Path, "read_bytes", autospec=True) as stat):
+            info.return_value.st_uid = os.getuid()
+            stat.return_value = b"128 (nom ) avec espaces) S 1 128 " + b"0 " * 16 + b"10000"
+            self.assertEqual(sentinel._managed_age(128, 10000), 29900)
+            stat.assert_called_once_with(Path("/proc/128/stat"))
+            self.assertIsNone(sentinel._managed_age(128, 10001))
+            self.assertIsNone(sentinel._managed_age(129, 10000))
+            stat.return_value = stat.return_value.replace(b") S ", b") Z ")
+            self.assertIsNone(sentinel._managed_age(128, 10000))
+            info.return_value.st_uid += 1
+            stat.reset_mock()
+            self.assertIsNone(sentinel._managed_age(128, 10000))
+            stat.assert_not_called()
+
+    def test_managed_362_macos_identity_group_and_birth_are_required(self):
+        import os
+        import struct
+        uid = os.getuid()
+        fields = {1: 2, 3: 128, 5: uid, 7: uid, 13: 128, 18: 100, 19: 456789}
+
+        def sample(changes):
+            values = dict(fields)
+            values.update(changes)
+            return struct.pack("=12I48x6I2Q", *(values.get(i, 0) for i in range(20)))
+
+        with mock.patch.object(sentinel.sys, "platform", "darwin"), mock.patch.object(
+                sentinel, "_mac_process_info") as info, mock.patch.object(
+                sentinel.time, "time_ns", return_value=30000_000_000_000):
+            info.return_value = sample({})
+            self.assertEqual(sentinel._managed_age(128, 100456789), 29899)
+            self.assertIsNone(sentinel._managed_age(128, 100456788))
+            for change in ({1: 1}, {1: 5}, {3: 129}, {5: uid+1}, {7: uid+1}, {13: 129}, {18: 99}, {19: 456788}):
+                info.return_value = sample(change)
+                self.assertIsNone(sentinel._managed_age(128, 100456789), change)
+            for raw in (None, b"", sample({})[:-1], sample({})+b"x"):
+                info.return_value = raw
+                self.assertIsNone(sentinel._managed_age(128, 100456789))
+
+    def test_managed_362_kernel_reads_own_test_process(self):
+        import os
+        import struct
+        if sentinel.sys.platform == "linux":
+            fields = Path("/proc/self/stat").read_bytes().rsplit(b")", 1)[-1].split()
+            self.assertEqual(int(fields[2]), os.getpgrp())
+            self.assertIsNone(sentinel._managed_age(os.getpid(), int(fields[19])+1))
+            return
+        self.assertEqual(sentinel.sys.platform, "darwin")
+        info = sentinel._mac_process_info(os.getpid())
+        self.assertEqual(len(info), 136)
+        self.assertEqual(struct.unpack_from("=I", info, 12)[0], os.getpid())
+        self.assertEqual(struct.unpack_from("=I", info, 100)[0], os.getpgrp())
+        self.assertEqual(struct.unpack_from("=I", info, 20)[0], os.geteuid())
+
+    def test_managed_362_worker_mode_never_writes_or_sends(self):
+        import io
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "db"
+            create_fixture_db(db).close()
+            with mock.patch.object(sentinel, "closed_command_reports") as review:
+                def read_only(con, entries, now, machine):
+                    self.assertEqual(machine, "site")
+                    self.assertEqual(con.execute("PRAGMA query_only").fetchone()[0], 1)
+                    self.assertEqual(entries, [])
+                    return []
+                review.side_effect = read_only
+                self.assertEqual(sentinel.worker_command_review(db, "site", io.BytesIO(b"[]"), 100), [])
+                for invalid in (b"{}", b"[" + b" " * (1024*1024) + b"]", b"null"):
+                    with self.assertRaises(ValueError):
+                        sentinel.worker_command_review(db, "site", io.BytesIO(invalid), 100)
+                review.assert_called_once()
+            for mode in ("--observe-worker-markers", "--check-worker"):
+                with mock.patch.object(sentinel.sys, "argv", ["test", mode, "site", "--send"]):
+                    with self.assertRaises(SystemExit):
+                        sentinel.main()
+
     def test_disk_tiers_use_only_space_available_to_the_service(self):
         root = Path("/")
         for used, free, tier in (
@@ -1053,6 +1239,122 @@ class IncidentSentinelTests(unittest.TestCase):
         con.execute("UPDATE send_deliveries SET phase='acked',acked_at=600")
         con.execute("UPDATE idempotency_records SET state='terminal',public_result_kind='accepted'")
         self.assertFalse(alerts(now=1200, state="idle"))
+
+    def test_send_receipt_362_only_closed_with_independent_evidence(self):
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.executescript("""
+            CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT);
+            INSERT INTO ledger VALUES ('report',2100,'src','maint','');
+        """)
+        first, second = "mcp-1-abcdef-1", "mcp-1-abcdef-2"
+        note = (
+            f"Exemple, 10/03. Contrôle du reçu {first} : -32602 lors d'un appel sans corps de ma part, "
+            f"puis accepted avec le corps exact. Pour {second} le fragment du journal contient le préfixe "
+            "de décision. Sa réutilisation comme corps avec urgent renvoie envelope_mismatch. "
+            "Rejeu du corps original sans préfixe : accepted. Aucun défaut de livraison établi."
+        )
+
+        def alerts(body=note):
+            con.execute("UPDATE ledger SET body=? WHERE id='report'", (body,))
+            return [r["key"] for r in sentinel.detect_silent_maintainer_reports(con, "maint", 2110)]
+
+        alert = ["silent_report:report"]
+        for n, key in enumerate((first, second), 1):
+            self.assertEqual(alerts(), alert)
+            text = "texte" if n == 1 else "[DÉCISION : arbitrage nécessaire]\n\ntexte"
+            con.execute("INSERT INTO ledger VALUES (?,100,'src','dst',?)", (key, text))
+            con.execute("""INSERT INTO idempotency_records VALUES
+                        ('scope','send',?,x'00','terminal','accepted',NULL,NULL,100,9999)""", (key,))
+            msg = {"id": key, "from": "src", "to": "dst", "body": text, "reply": n == 1}
+            if n == 2:
+                msg["references"] = ["urgent:decision"]
+            con.execute("""INSERT INTO send_deliveries VALUES
+                        (?,?,'scope','send',?,'inst',1,'acked',9999,?,'dst',0,101)""",
+                        (n, str(n), key, json.dumps(msg).encode()))
+        self.assertEqual(alerts(), [])
+        for extra in (" Que faire ?", " Toujours bloqué.", " Autre envoi refusé."):
+            self.assertEqual(alerts(note + extra), alert)
+        self.assertEqual(alerts(note.replace(second, first)), alert)
+        self.assertEqual(alerts(note.replace("décision", "blocage")), alert)
+        for sql in (
+            "UPDATE ledger SET sender='other' WHERE id='report'",
+            "UPDATE ledger SET target='other' WHERE id=?",
+            "UPDATE ledger SET body='autre' WHERE id=?",
+            "INSERT INTO ledger SELECT * FROM ledger WHERE id=?",
+            "UPDATE send_deliveries SET phase='dispatching' WHERE idempotency_key=?",
+            "UPDATE send_deliveries SET acked_at=2101 WHERE idempotency_key=?",
+            "UPDATE send_deliveries SET message_bytes=x'ff' WHERE idempotency_key=?",
+            "UPDATE idempotency_records SET public_result_kind='rejected' WHERE idempotency_key=?",
+        ):
+            with self.subTest(sql=sql):
+                con.execute("SAVEPOINT incomplete")
+                con.execute(sql, (second,) if "?" in sql else ())
+                self.assertEqual(alerts(), alert)
+                con.execute("ROLLBACK TO incomplete")
+                con.execute("RELEASE incomplete")
+
+    def test_expired_before_start_362_needs_exact_evidence_and_resolved_report(self):
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        key = "mcp-123-12345678-1"
+        note = (
+            f"Exemple, notification ae123. La demande {key} à Équipe a expiré en file avant injection, "
+            "délai de réponse de 1800 s, horodatage initial 100. Relecture complète réussie dans le journal. "
+            "Le circuit et le créneau de capture ont été confirmés par des échanges ultérieurs. "
+            "Pas de doublon envoyé ni de blocage en cours. Signalement factuel, sans panne établie."
+        )
+        con.executescript("""
+            CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT);
+            CREATE TABLE tracked_requests (id TEXT PRIMARY KEY, sender TEXT, target TEXT, state TEXT,
+                created_at INTEGER, deadline_at INTEGER, completed_at INTEGER);
+            INSERT INTO ledger VALUES ('report',2100,'src','maint','');
+        """)
+        con.execute("INSERT INTO ledger VALUES (?,100,'src','dst','texte')", (key,))
+        con.execute("INSERT INTO tracked_requests VALUES (?,'src','dst','timed_out',100,1900,1900)", (key,))
+        con.execute("""INSERT INTO idempotency_records VALUES
+                    ('scope','send',?,x'00','terminal','rejected','expired_before_start',NULL,100,9999)""", (key,))
+        msg = dict(id=key, to="dst", body="texte", reply=True, reply_timeout=1800, _delivery_mode="queued_peer_busy")
+        msg["from"] = "src"
+        con.execute("""INSERT INTO send_deliveries VALUES
+                    (1,'d','scope','send',?,'inst',1,'cancelled',9999,?,'dst',0,NULL)""", (key, json.dumps(msg).encode()))
+
+        def alerts(body=note):
+            con.execute("UPDATE ledger SET body=? WHERE id='report'", (body,))
+            return [r["key"] for r in sentinel.detect_silent_maintainer_reports(con, "maint", 2110)]
+
+        alert = ["silent_report:report"]
+        self.assertEqual(alerts(), alert)
+        con.execute("INSERT INTO ledger VALUES ('other',1950,'dst','src','suite')")
+        self.assertEqual(alerts(), [])
+        for change in (note + " Encore bloqué.", note.replace("1800", "1801"), note.replace("100.", "101."),
+                       note.replace("Pas de doublon", "Risque de doublon"), note.replace("confirmés", "refusés"),
+                       note.replace("Le circuit", "Le blocage persiste et le circuit"),
+                       note.replace("Le circuit", "Un incident et le circuit")):
+            self.assertEqual(alerts(change), alert)
+        for sql in (
+            "UPDATE ledger SET sender='other' WHERE id='report'",
+            "UPDATE ledger SET ts=1880 WHERE id='other'",
+            "UPDATE send_deliveries SET message_bytes=replace(cast(message_bytes as text),'queued_peer_busy','other')",
+            "UPDATE tracked_requests SET state='completed'",
+            "UPDATE tracked_requests SET target='other'",
+            "UPDATE tracked_requests SET completed_at=1899",
+            "UPDATE idempotency_records SET public_result_category='unknown'",
+            "UPDATE send_deliveries SET phase='acked'",
+            "UPDATE send_deliveries SET acked_at=500",
+            "UPDATE send_deliveries SET message_bytes=x'00'",
+            "INSERT INTO send_deliveries SELECT 2,'dup','scope2',operation_kind,idempotency_key,'i',1,"
+            "'cancelled',9999,message_bytes,'dst',0,NULL FROM send_deliveries",
+            "DROP TABLE tracked_requests",
+        ):
+            with self.subTest(sql=sql):
+                con.execute("SAVEPOINT change")
+                con.execute(sql)
+                self.assertEqual(alerts(), alert)
+                con.execute("ROLLBACK TO change")
+                con.execute("RELEASE change")
 
     def test_silent_interproject_recovery_needs_both_receipts_and_no_other_request(self):
         con = create_fixture_db(":memory:")

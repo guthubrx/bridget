@@ -1,3 +1,4 @@
+import {manualModel} from './model-confirmation.mjs'
 import { $,all,state as s,api,esc,icon,button,defaults,enabled,runtime,target,go,register,toast,clamp,fold,unique,
   waiting,popup,dismiss,stamp,options,check,area,note,errorHtml,formDialog,fail,hideHint,webVisibility } from './ui.mjs'
 import { accountName,displayMachine,subscriptionSummary,suggestion } from './subscriptions.mjs'
@@ -12,9 +13,6 @@ export const engineName=id=>choice(engines,id)||'Automatique'
 export const effortName=id=>choice(efforts,id)||''
 export const provider=(id,n=17)=>Object.hasOwn(marks,id)?
   '<img class="provider '+id+'" width="'+n+'" height="'+n+'" alt="" src="vendor/'+marks[id]+'.svg">':icon(id==='contact'?'UserRound':'Shuffle',n)
-// Seul un clic sur la ligne du modèle atteste ce choix. Le dernier modèle
-// mémorisé et le simple réglage de l’effort ne valent pas confirmation.
-const manualModel='Le modèle a été choisi manuellement dans le sélecteur. Une substitution ne respecterait pas ce choix.'
 function deltas(o,base){
   const out={}
   for(const key of keys){

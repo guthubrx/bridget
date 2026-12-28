@@ -1,3 +1,4 @@
+import {submissionEnvelope} from './envelope.mjs'
 import {guardText} from './secret-text.mjs'
 import {storedLimit,partSize,downloadSize,fileCount,fileHint} from './piece-limits.mjs'
 // Une seule interface. L'adresse réseau et les certificats des postes restent
@@ -55,6 +56,7 @@ const forbidden=new Set(['input','terminal'])
 const deviceCommands=new Set(['devices','deviceCode','devicePolicy','deviceRevoke'])
 // Questions posées par le système dans la fenêtre du Mac, posées ici par la page.
 const questions=(name,p)=>name==='spawn'?['Lancer cet agent dans Bridget ?',(p.data?.name||'Cet agent')+' travaillera en lecture dans le projet choisi.','Lancer']:
+  name==='held'&&p.operation==='interrupt'?['Interrompre cette réponse ?','Le message sélectionné partira après confirmation de l’arrêt.','Interrompre et envoyer']:
   name==='intervene'&&p.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']:
   name==='intervene'&&p.operation==='switch'?['Changer de compte ?','Ce travail s’arrête et la même demande repart sur un autre compte, avec un résumé.','Changer de compte']:
   name==='intervene'&&p.operation==='respond'&&p.args?.decision==='accept'?['Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser']:null
@@ -71,12 +73,17 @@ async function original(id,file){
     // Les postes précédents renvoient le fichier entier à la première demande.
     if(!piece){piece=row;size=row.size??bytes.length}
     if(!Number.isSafeInteger(size)||size>storedLimit||size<0||row.name!==piece.name||row.mime!==piece.mime||
-      (row.offset??0)!==offset||(row.size??bytes.length)!==size||
+      row.digest!==piece.digest||(row.offset??0)!==offset||(row.size??bytes.length)!==size||
       bytes.length!==(row.offset===undefined?size:Math.min(size-offset,downloadSize)))throw Error('Pièce incomplète. Relancez le téléchargement.')
     parts.push(bytes)
     offset+=bytes.length
   }while(offset<size)
-  return {name:piece.name,blob:new Blob(parts,{type:piece.mime||'application/octet-stream'})}
+  const blob=new Blob(parts,{type:piece.mime||'application/octet-stream'})
+  // Une seule vérification sur les octets assemblés, avant affichage ou export.
+  if(piece.digest!=null&&await fingerprint(await blob.arrayBuffer())!==piece.digest)
+    throw Error('La pièce a été modifiée. Vérifiez le fichier sur le poste d’origine.')
+  if(current!==initial)throw Error('Le poste actif a changé. Rouvrez la pièce.')
+  return {name:piece.name,blob}
 }
 // Conserver les miniatures sans garder plusieurs dizaines de grandes images
 // en base64. Les liens ne sont valables que dans cette fenêtre.
@@ -137,13 +144,15 @@ function associated(){
     .catch(()=>undefined).finally(()=>{checkingSession=null})
   return checkingSession
 }
-async function post(path,body,headers,reading=false,retry=false,limitedWrite=false){
-  const interrupted=()=>{
-    if(reading)throw Object.assign(Error('Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.'),{code:interruptedRead})
-    throw Error('Réponse interrompue. Vérifiez le résultat dans le Bureau avant de répéter cette action.')
+async function post(path,body,headers,reading=false,retry=false,timeoutMs=0){
+  const interrupted=(status=0)=>{
+    if(reading)throw Object.assign(Error('Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.'),{code:interruptedRead,status})
+    const error=Error('Réponse interrompue. Vérifiez le résultat dans le Bureau avant de répéter cette action.')
+    if(!status||[502,503,504].includes(status))error.transportInterrupted=true
+    throw error
   }
-  const res=await fetch('./'+path,{method:'POST',credentials:'same-origin',redirect:'error',headers:{...headers,Accept:'application/json'},body,cache:'no-store',signal:limitedWrite?AbortSignal.timeout(8000):undefined})
-    .catch(interrupted)
+  const res=await fetch('./'+path,{method:'POST',credentials:'same-origin',redirect:'error',headers:{...headers,Accept:'application/json'},body,cache:'no-store',signal:timeoutMs?AbortSignal.timeout(timeoutMs):undefined})
+    .catch(()=>interrupted())
   if(res.status===429){
     limitedUntil=Date.now()+60000
     throw Object.assign(Error('Trop de demandes depuis ce navigateur. La lecture reprendra automatiquement dans une minute. Vérifiez le résultat avant de répéter une action.'),{status:429})
@@ -151,7 +160,7 @@ async function post(path,body,headers,reading=false,retry=false,limitedWrite=fal
   if(res.status===401){
     const valid=await associated()
     if(valid===true&&retry)return post(path,body,headers,reading,false)
-    if(valid!==false)interrupted()
+    if(valid!==false)interrupted(res.status)
     // Une navigation ferme aussi les lectures, délais et composants de la session.
     // Ne pas retirer les nœuds pendant que ses autres réponses sont encore en vol.
     document.body.inert=true
@@ -168,7 +177,7 @@ async function post(path,body,headers,reading=false,retry=false,limitedWrite=fal
     // Une coupure du portail peut renvoyer du HTML ou tronquer le JSON.
     // Seules les lectures déjà rejouables ont droit à un second essai.
     if(reading&&retry&&!loggingOut&&(res.ok||[502,503,504].includes(res.status)))return post(path,body,headers,true,false)
-    interrupted()
+    interrupted(res.status)
   }
   if(!res.ok||!result.ok)throw Object.assign(Error(result.error||'Demande refusée par le poste.'),{status:res.status})
   return result.value
@@ -176,6 +185,7 @@ async function post(path,body,headers,reading=false,retry=false,limitedWrite=fal
 function call(name,params={},station=''){
   if(['draft','appendExcerpt','queueOffline','send'].includes(name))guardText(params.text)
   if(name==='intervene'){guardText(params.args?.text);guardText(params.args?.answer)}
+  if(name==='queueOffline')return submitOffline(params,station)
   if((name==='send'||name==='sendProtected')&&params.key&&params.thread)
     return submitOnce(name,params,station)
   return invoke(name,params,station)
@@ -196,10 +206,58 @@ async function submitOnce(name,params,station){
     throw Error('Réponse incomplète. Vérifiez le reçu du message avant tout nouvel envoi.')
   }catch(error){
     if([401,403,429].includes(error?.status)||loggingOut)throw error
-    const saved=await Promise.resolve().then(()=>invoke('receipt',
-      {key,submission:{thread,target},_expectedStation},station)).catch(()=>null)
-    if(!matches(saved))throw error
-    return saved
+    if(!globalThis.crypto?.subtle)throw error
+    const stamp=await submissionStamp(name,params)
+    const saved=await readDeposit({key,submission:{thread,target,stamp},_expectedStation},station).catch(()=>null)
+    if(!matches(saved)||saved.verified!==true)throw error
+    return saved.waiting?{waiting:key,thread}:{key,thread}
+  }
+}
+// Une coupure franche de la première consultation autorise une seule
+// seconde lecture. Ne jamais répéter l’écriture, un refus ou un reçu ambigu.
+async function readDeposit(params,station){
+  const start=performance.now()
+  try{return await invoke('receipt',params,station)}
+  catch(error){
+    if(error.code!==interruptedRead||error.status&&![502,503,504].includes(error.status)||
+      loggingOut||readOnly||globalThis.navigator?.onLine===false||performance.now()-start>500)throw error
+    return invoke('receipt',params,station)
+  }
+}
+function submissionStamp(name,params){
+  return fingerprint(new TextEncoder().encode(submissionEnvelope(name,params)))
+}
+async function fingerprint(bytes){
+  if(!globalThis.crypto?.subtle)throw Error('Ouvrez le Bureau en HTTPS ou dans l’application pour vérifier le contenu.')
+  const hash=await crypto.subtle.digest('SHA-256',bytes)
+  return Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('')
+}
+async function submitOffline({attempted,...params},station){
+  const {key,thread,target,_expectedStation}=params
+  const read=async()=>{
+    const stamp=await submissionStamp('queueOffline',params)
+    const r=await readDeposit({key,submission:{thread,target,stamp,offline:true},_expectedStation},station)
+    if(r?.key===key&&r.thread===thread){
+      if(r.verified===true&&!r.absent)return {key,thread,accepted:true}
+      if(r.absent===true&&!r.verified)return null
+    }
+    throw Error('Reçu différent ou indisponible. Le message reste sur cet appareil.')
+  }
+  if(attempted){
+    const saved=await read()
+    if(saved)return saved
+  }
+  try{
+    if(loggingOut||readOnly)throw Error('Envoi suspendu pendant la déconnexion.')
+    const result=await invoke('queueOffline',params,station)
+    if(result?.key===key&&result.thread===thread&&
+      (result.accepted===true&&!result.requiresReview||result.accepted===false&&result.requiresReview===true))return result
+    throw Error('Reçu du message incomplet.')
+  }catch(error){
+    if([401,403,429].includes(error?.status)||loggingOut||readOnly||!globalThis.crypto?.subtle)throw error
+    const saved=await read().catch(()=>null)
+    if(saved)return saved
+    throw error
   }
 }
 function invoke(name,params,station){
@@ -207,7 +265,7 @@ function invoke(name,params,station){
   return native?(station?native.remote(name,params,station):native[name](params)):
     post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
       retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','readCode','diff'].includes(name)||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op),
-      retry,['queueOffline','voiceFollow'].includes(name))
+      retry,name==='receipt'&&params.submission?2000:['queueOffline','voiceFollow'].includes(name)?8000:0)
 }
 // La destination du coffre ne suit jamais une tuile ni un changement de conversation.
 export async function vaultRequest(packet,pick=false){
@@ -255,8 +313,7 @@ export async function uploadFile(id,file,name=file.name,progress){
     const transfer=crypto.randomUUID(),total=file.size
     progress?.(name,0)
     const source=await file.arrayBuffer()
-    const hash=await crypto.subtle.digest('SHA-256',source)
-    const digest=Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('')
+    const digest=await fingerprint(source)
     for(let at=0;at<total;at+=partSize){
       const next=Math.min(total,at+partSize)
       const data=await encoded(new Blob([new Uint8Array(source,at,next-at)]))
@@ -422,12 +479,15 @@ function listenWebEvents(onEvent){
     clearTimeout(timer)
     timer=setTimeout(()=>{if(!stopped&&!document.hidden)connect();else clear()},250)
   }
+  const online=()=>{if(!document.hidden&&!sseHealthy){backoff=1200;connect()}}
+  window.addEventListener('online',online)
   document.addEventListener('visibilitychange',onVisible)
   connect()
   return ()=>{
     stopped=true
     refreshStream=null
     sseHealthy=false
+    window.removeEventListener('online',online)
     document.removeEventListener('visibilitychange',onVisible)
     clear()
   }
@@ -457,7 +517,8 @@ export const client=new Proxy({},{
         const station=current,params=scoped(name,args),question=questions(name,args)
         // Le clic explicite suffit pour le bouton du fil. Conserver la preuve
         // d’accord du client et toutes les autres confirmations.
-        const direct=name==='intervene'&&args.operation==='cancel'&&args.control&&!confirmStop()
+        const direct=!confirmStop()&&(name==='intervene'&&args.operation==='cancel'&&args.control||
+          name==='held'&&args.operation==='interrupt'&&args.expected?.control)
         if(question&&!direct&&!await ask(...question))return null
         if(question&&station?.id!==current?.id)throw Error('Le poste a changé. Aucune commande transmise.')
         return remember(name,await call(name,{...params,...(question?{confirmed:true}:{})},station&&!station.local?station.id:''))

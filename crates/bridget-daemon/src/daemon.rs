@@ -11,6 +11,7 @@ mod native_graphs;
 mod native_provider_catalogue;
 pub(crate) use native_delegation::catalogue_entries;
 mod agent_tracking;
+mod desktop_address;
 pub(crate) mod loop_control;
 mod maintenance;
 mod mobile_admin;
@@ -1333,6 +1334,7 @@ struct DaemonState {
     routing_admission_claims: Arc<Mutex<HashSet<(String, String)>>>,
     router: Router,
     circuit_breaker: CircuitBreaker,
+    desktop_burst: CircuitBreaker,
     execution_store: ExecutionStore,
     delegation_store: crate::delegation::DelegationStore,
     /// Permis HTTP 163 partagé par l'instance, conservé même si le demandeur
@@ -1380,6 +1382,7 @@ struct DaemonState {
     graph_launching_steps: HashSet<String>,
     /// Connexions MCP filles : elles portent le principal canonique pour les
     /// gardes, sans devenir propriétaires de la présence du wrapper.
+    desktop_inboxes: HashMap<String, String>,
     auxiliary_connections: HashSet<String>,
     /// Secrets éphémères détenus par les seules connexions propriétaires.
     identity_credentials: HashMap<String, bridget_transport::protocol::IdentityCredential>,
@@ -2282,7 +2285,9 @@ fn handle_wake_request(
     use crate::wake_schedules::{WakeSchedule, calculate_cadence, timezone_fingerprint};
     use bridget_transport::protocol::{WakeAction, WakeCadence, WakeResult, WakeTarget};
     let result = (|| -> Result<serde_json::Value, &'static str> {
-        if request.version != 1 {
+        let capabilities = request.version == crate::wake_schedules::WAKE_CAPABILITIES_QUERY
+            && matches!(&request.request, WakeAction::List {});
+        if request.version != bridget_transport::protocol::WAKE_CONTRACT_VERSION && !capabilities {
             return Err("invalid_request");
         }
         let (owner, native, admin) = {
@@ -2329,6 +2334,9 @@ fn handle_wake_request(
         };
         if matches!(request.request, WakeAction::CliOnce { .. }) && native.is_some() {
             return Err("identity_unavailable");
+        }
+        if capabilities {
+            return Ok(serde_json::json!({"status":"capabilities","once":true}));
         }
         match request.request {
             WakeAction::Schedule {
@@ -2515,10 +2523,9 @@ fn handle_wake_request(
                 if matches!(cadence, Some(WakeCadence::Once { .. }))
                     || policy.as_ref().is_none_or(|p| {
                         p.once_at.is_some()
+                            || p.expired(&current, now)
                             || p.expires_at.is_none_or(|t| {
-                                t <= now
-                                    || (cadence.is_some()
-                                        && t > current.anchor_at.saturating_add(86_400))
+                                cadence.is_some() && t > current.anchor_at.saturating_add(86_400)
                             })
                     })
                 {
@@ -2570,7 +2577,7 @@ fn handle_wake_request(
                         .store
                         .wake_limit(&current, now)
                         .map_err(|_| "storage_unavailable")?
-                        .is_some_and(|p| p.expires_at.is_none())
+                        .is_none_or(|p| p.expires_at.is_none() || p.expired(&current, now))
                 {
                     return Err("wake_unavailable");
                 }
@@ -2941,7 +2948,14 @@ fn deliver_frozen_wake(
                 .map_err(|_| "storage_unavailable")?
                 .ok_or("owner_unavailable")?;
             if current.cancelled_at.is_some()
-                || current.occurrence.as_ref().is_none_or(|w| w.id != wake.id)
+                || !st
+                    .store
+                    .wake_profile_current(&current)
+                    .map_err(|_| "storage_unavailable")?
+                || current
+                    .occurrence
+                    .as_ref()
+                    .is_none_or(|w| w.phase.terminal() || w != wake)
             {
                 return Ok(WakePhase::OwnerUnavailable);
             }
@@ -3124,7 +3138,14 @@ fn deliver_frozen_wake(
                     .map_err(|_| refusal())?
                     .ok_or_else(refusal)?;
                 if current.cancelled_at.is_some()
-                    || current.occurrence.as_ref().is_none_or(|w| w.id != wake.id)
+                    || !st
+                        .store
+                        .wake_profile_current(&current)
+                        .map_err(|_| refusal())?
+                    || current
+                        .occurrence
+                        .as_ref()
+                        .is_none_or(|w| w.phase.terminal() || w != wake)
                 {
                     return Err(refusal());
                 }
@@ -3277,6 +3298,29 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
         }
         let limit = limits.get(&schedule.schedule_id);
         let managed = limit.is_some();
+        let personal = if matches!(
+            schedule.target,
+            bridget_transport::protocol::WakeTarget::Agent { .. }
+        ) {
+            let st = state.lock().recover_poison();
+            match st.store.wake_is_profile(&schedule.schedule_id) {
+                Ok(false) => false,
+                Ok(true) if managed && frozen.is_none() && schedule.next_at > now => true,
+                Ok(true)
+                    if managed
+                        && matches!(
+                            desktop_address::holds_wake(&st, &schedule.schedule_id, now),
+                            Ok(false)
+                        )
+                        && frozen.is_none() =>
+                {
+                    true
+                }
+                _ => continue,
+            }
+        } else {
+            false
+        };
         if let Some(policy) = limit {
             if let Some(at) = policy.once_at {
                 schedule.cadence = bridget_transport::protocol::WakeCadence::Once { at };
@@ -3725,7 +3769,11 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                         );
                         continue;
                     }
-                    let target_guard = wake_target_guard(&st, &schedule.owner, &schedule.target);
+                    let target_guard = if personal {
+                        desktop_address::wake_guard(&st, &schedule)
+                    } else {
+                        wake_target_guard(&st, &schedule.owner, &schedule.target)
+                    };
                     let dormant = target_guard == Err("agent_dormant");
                     if target_guard.is_err() && !dormant {
                         continue;
@@ -3874,6 +3922,9 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                     );
                 }
             }
+        }
+        if personal {
+            continue;
         }
         if let Some(wake) = frozen
             && let Ok(phase) =
@@ -5828,7 +5879,7 @@ impl DaemonState {
         )?;
         let held_ids = {
             let mut rows = store.connection().prepare(
-                "SELECT delivery_id, message_bytes FROM send_deliveries WHERE phase = 'held'",
+                "SELECT delivery_id, message_bytes FROM send_deliveries WHERE phase = 'held' AND recipient_instance_id NOT LIKE 'desktop-inbox:%'",
             )?;
             let held = rows.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
@@ -5921,6 +5972,8 @@ impl DaemonState {
                 config.circuit_breaker_window,
                 config.circuit_breaker_limit,
             ),
+            // Le Bureau garde un plafond de rafale par paire de présences.
+            desktop_burst: CircuitBreaker::new(1, config.circuit_breaker_limit),
             deduplicator: Deduplicator::new(config.dedup_window),
             envelope_guard: EnvelopeGuard::new(Duration::from_secs(config.quarantine_window)),
             store,
@@ -5954,6 +6007,7 @@ impl DaemonState {
             conn_instances: HashMap::new(),
             graph_exec_identities: HashMap::new(),
             graph_launching_steps: HashSet::new(),
+            desktop_inboxes: HashMap::new(),
             auxiliary_connections: HashSet::new(),
             identity_credentials: HashMap::new(),
             hot_reload_grace_sessions: HashMap::new(),
@@ -6132,6 +6186,7 @@ impl DaemonState {
         self.conn_instances.remove(conn_id);
         self.conn_names.remove(conn_id);
         self.conn_hosts.remove(conn_id);
+        self.desktop_inboxes.remove(conn_id);
         self.communication_projects.remove(conn_id);
         self.communication_project_last_diag.remove(conn_id);
         self.native_project_retries.remove(conn_id);
@@ -8671,10 +8726,8 @@ fn handle_connection(
                     // Les erreurs Serde peuvent citer une valeur fournie,
                     // notamment un credential mal typé. Ne jamais la journaliser.
                     warn!("message de protocole illisible de {}", conn_id);
-                    if raw_guichet_frame(line) {
-                        let json = encode(&DaemonToWrapper::ServiceRejected {
-                            reason: ServiceRefusal::InvalidEnvelope,
-                        })?;
+                    if let Some(refusal) = undecodable_request_reply(line) {
+                        let json = encode(&refusal)?;
                         writeln!(my_writer, "{}", json)?;
                         my_writer.flush()?;
                     }
@@ -9039,29 +9092,57 @@ fn guichet_frame_exceeds_wire_limit(line: &str, wire_len: usize) -> bool {
 /// Classe la famille du message à partir du JSON, jamais d'une sous-chaîne :
 /// les espaces et l'ordre des clés ne doivent pas contourner la garde avant
 /// toute consommation de capacité ou écriture durable.
-fn raw_guichet_frame(line: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(line)
+fn raw_message_type(line: &str) -> Option<String> {
+    if !line.trim_start().starts_with('{') {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Kind {
+        #[serde(rename = "type")]
+        name: String,
+    }
+    serde_json::from_str::<Kind>(line)
         .ok()
-        .and_then(|value| {
-            value
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .is_some_and(|kind| {
-            matches!(
-                kind.as_str(),
-                "ServiceHello"
-                    | "project_registry_request"
-                    | "coordination_subscribe"
-                    | "service_request"
-                    | "guichet_claim_next"
-                    | "guichet_claim"
-                    | "guichet_lookup"
-                    | "guichet_reply"
-                    | "coordination_event"
-            )
-        })
+        .map(|kind| kind.name)
+}
+
+fn guichet_message_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ServiceHello"
+            | "project_registry_request"
+            | "coordination_subscribe"
+            | "service_request"
+            | "guichet_claim_next"
+            | "guichet_claim"
+            | "guichet_lookup"
+            | "guichet_reply"
+            | "coordination_event"
+    )
+}
+
+fn raw_guichet_frame(line: &str) -> bool {
+    raw_message_type(line)
+        .as_deref()
+        .is_some_and(guichet_message_type)
+}
+
+// La trame n'a pas franchi le décodage. Ne reprendre aucune valeur
+// de la demande dans le refus, même si sa forme évolue.
+fn undecodable_request_reply(line: &str) -> Option<DaemonToWrapper> {
+    match raw_message_type(line)?.as_str() {
+        "WakeRequest" => Some(DaemonToWrapper::WakeResult {
+            result: bridget_transport::protocol::WakeResult {
+                version: bridget_transport::protocol::WAKE_CONTRACT_VERSION,
+                result: serde_json::json!({"status":"refused","code":"wake_format_unsupported",
+                "message":"Le service n’a pas reconnu cette demande de rappel. Aucun changement appliqué. Vérifiez le format et la compatibilité des versions avant toute nouvelle demande."}),
+            },
+        }),
+        kind if guichet_message_type(kind) => Some(DaemonToWrapper::ServiceRejected {
+            reason: ServiceRefusal::InvalidEnvelope,
+        }),
+        _ => None,
+    }
 }
 
 fn guichet_request_is_valid(
@@ -9631,6 +9712,23 @@ fn handle_register_with_channel(
                 "auxiliary_credential_required : mettez à jour le wrapper et le client auxiliaire"
                     .into(),
         };
+    }
+    // Contrôler avant toute reprise de route, même pour une sonde éphémère.
+    match crate::agent_profile::personal::reserved(state.store.connection(), &agent_id) {
+        Ok(false) => {}
+        result => {
+            let reason = match result {
+                Ok(_) => "Utilisez l'identité de la session. Cette adresse est réservée au profil.",
+                Err(error) => {
+                    warn!("Contrôle des adresses réservées indisponible : {error}");
+                    "Vérifiez le registre des adresses avant de reconnecter cette session."
+                }
+            };
+            return DaemonToWrapper::Nack {
+                id: "register".into(),
+                reason: reason.into(),
+            };
+        }
     }
     // La sonde d'inventaire n'est pas un équipier. Sa route de réponse est
     // éphémère et ne doit pas créer une identité/un profil à chaque lecture.
@@ -11712,15 +11810,77 @@ fn reject_idempotent_send(
     ))
 }
 
+// Seul un envoi déjà réservé, issu du Bureau attesté, distingue deux gestes
+// volontaires. Le chemin classique et les missions gardent les limites usuelles.
+enum DispatchSource {
+    Automatic(String),
+    Desktop(String),
+}
+
+impl From<String> for DispatchSource {
+    fn from(sender: String) -> Self {
+        Self::Automatic(sender)
+    }
+}
+
+impl DispatchSource {
+    fn reserved(
+        st: &DaemonState,
+        conn: &str,
+        msg: &bridget_core::BridgetMessage,
+        sender: String,
+    ) -> Self {
+        if msg.in_reply_to.is_none()
+            && matches!(msg.origin, None | Some(bridget_core::MessageOrigin::Human))
+            && uuid::Uuid::parse_str(&msg.id).is_ok()
+            && !st.graph_exec_identities.contains_key(conn)
+            && live_connection_identity(st, conn).is_some_and(|(agent, instance)| {
+                agent == msg.from && desktop_operator(st, &agent, &instance)
+            })
+            && sent_by_desktop_operator(st, msg)
+        {
+            Self::Desktop(msg.from.clone())
+        } else {
+            Self::Automatic(sender)
+        }
+    }
+
+    fn check(&self, st: &DaemonState, to: &str) -> Result<(), (&'static str, String)> {
+        match self {
+            Self::Desktop(from) if !st.desktop_burst.check(from, to) => Err((
+                "circuit_breaker",
+                "Envois trop rapprochés vers ce destinataire. Ce message a été refusé avant remise. Attendez une seconde avant de réessayer.".into(),
+            )),
+            Self::Automatic(from) if !st.circuit_breaker.check(from, to) => Err((
+                "circuit_breaker",
+                format!(
+                    "disjoncteur: limite {} échanges / {}s",
+                    st.circuit_breaker.limit(),
+                    st.circuit_breaker.window_secs()
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn record(&self, st: &mut DaemonState, to: &str) {
+        match self {
+            Self::Desktop(from) => st.desktop_burst.record(from, to),
+            Self::Automatic(from) => st.circuit_breaker.record(from, to),
+        }
+    }
+}
+
 /// Gardes communes précédant toute remise. Les deux appels publics conservent
 /// leurs identités de déduplication propres, mais partagent les invariants de
 /// réponse, DND, sauts et routage.
 struct PreparedDispatch {
+    mailbox: Option<desktop_address::MailRoute>,
     project_warnings: Vec<bridget_transport::protocol::ProjectWarning>,
     content_key: String,
     message_guard_id: String,
     target_conn: String,
-    logical_sender: String,
+    source: DispatchSource,
     reply_sender_conn: Option<String>,
     valid_tracked_reply: bool,
 }
@@ -14130,7 +14290,7 @@ fn prepare_dispatch(
     st: &mut DaemonState,
     message: &mut bridget_core::BridgetMessage,
     conn_id: &str,
-    logical_sender: String,
+    source: impl Into<DispatchSource>,
     content_key: String,
     message_guard_id: String,
     native_task_exchange: bool,
@@ -14283,18 +14443,10 @@ fn prepare_dispatch(
     message.cross_project_reason = scope_reason;
 
     let store_only = message.intent == Some(bridget_core::MessageIntent::StoreOnly);
+    let source = source.into();
     // Ces gardes évitent les boucles de remise ; un dépôt ne remet ni ne relaie.
     if !store_only {
-        if !st.circuit_breaker.check(&logical_sender, &message.to) {
-            return Err((
-                "circuit_breaker",
-                format!(
-                    "disjoncteur: limite {} échanges / {}s",
-                    st.circuit_breaker.limit(),
-                    st.circuit_breaker.window_secs()
-                ),
-            ));
-        }
+        source.check(st, &message.to)?;
         if st.deduplicator.is_duplicate(&content_key, &message.to) {
             return Err((
                 "duplicate_content",
@@ -14329,6 +14481,7 @@ fn prepare_dispatch(
             format!("« {target} » ne souhaite pas être dérangé (encore {minutes} min)"),
         ));
     }
+    let mut mailbox = None;
     let target_conn = match st.router.resolve(
         &routing_from,
         &routing_to,
@@ -14353,21 +14506,30 @@ fn prepare_dispatch(
         // Enfant d'une mission terminée : l'agent n'existe plus. Le dire, et
         // nommer le propriétaire à contacter (inc. 11/12/2026, 68d04c43).
         RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(target)) => {
-            return Err((
-                "routing",
-                ended_mission_child_refusal(st, &target).unwrap_or_else(|| {
-                    bridget_core::router::RouterError::AgentNotFound(target).to_string()
-                }),
-            ));
+            if !native_task_exchange
+                && target == message.to
+                && let Some(route) = desktop_address::route(st, conn_id, message)?
+            {
+                mailbox = Some(route);
+                String::new()
+            } else {
+                return Err((
+                    "routing",
+                    ended_mission_child_refusal(st, &target).unwrap_or_else(|| {
+                        bridget_core::router::RouterError::AgentNotFound(target).to_string()
+                    }),
+                ));
+            }
         }
         RouterAction::Reject(error) => return Err(("routing", error.to_string())),
     };
     Ok(PreparedDispatch {
+        mailbox,
         project_warnings,
         content_key,
         message_guard_id,
         target_conn,
-        logical_sender,
+        source,
         reply_sender_conn,
         valid_tracked_reply,
     })
@@ -14907,7 +15069,6 @@ fn handle_idempotent_send_with_result_authority(
     // Les gardes historiques restent applicables à une clé neuve,
     // mais leur espace est celui de l'émetteur idempotent : deux
     // scopes sont deux émetteurs logiques et ne se contaminent pas.
-    let content_key = format!("{}:{}", key.issuer_scope, message.content_key());
     let scoped_message_id = format!("{}:{}", key.issuer_scope, message.id);
     let logical_sender = format!("client:{}", key.issuer_scope);
     let guidance_action = match message.intent {
@@ -14941,11 +15102,20 @@ fn handle_idempotent_send_with_result_authority(
             }
         }
     };
+    let source = if authority.is_none() && !native_task_exchange && !scoped_mobile_human {
+        DispatchSource::reserved(st, conn_id, &message, logical_sender)
+    } else {
+        DispatchSource::Automatic(logical_sender)
+    };
+    let content_key = match &source {
+        DispatchSource::Desktop(_) => format!("desktop:{scoped_message_id}"),
+        DispatchSource::Automatic(_) => format!("{}:{}", key.issuer_scope, message.content_key()),
+    };
     let prepared = match prepare_dispatch(
         st,
         &mut message,
         conn_id,
-        logical_sender,
+        source,
         content_key,
         scoped_message_id,
         native_task_exchange,
@@ -14961,6 +15131,18 @@ fn handle_idempotent_send_with_result_authority(
                 crate::guidance::GuidancePath::SendIdempotent,
                 category,
             );
+            // Une retenue antérieure peut se résoudre. Ne pas figer ce refus
+            // provisoire dans le registre ni déclarer le nouveau message remis.
+            if category == "personal_inbox_pending" {
+                return issue_response(
+                    &key,
+                    IdempotencyIssue::Rejected {
+                        category: category.to_string(),
+                        reason,
+                        expires_at,
+                    },
+                );
+            }
             // Agent connu dont le lien n'est pas encore revenu (redémarrage de Bridget,
             // fil T3 en reconnexion) : refus provisoire, clé laissée ouverte pour que le
             // rejeu à l'identique réévalue la route (inc. 11/12/2026, refus figé 3 fois).
@@ -15084,7 +15266,12 @@ fn handle_idempotent_send_with_result_authority(
         }
         _ => None,
     };
-    let Some(recipient_instance_id) = st.conn_instances.get(&prepared.target_conn).cloned() else {
+    let Some(recipient_instance_id) = prepared
+        .mailbox
+        .as_ref()
+        .map(|m| m.instance.clone())
+        .or_else(|| st.conn_instances.get(&prepared.target_conn).cloned())
+    else {
         if let Some(facts) = &guidance_admission
             && let Err(error) = record_guidance_outcome(
                 st,
@@ -15211,7 +15398,7 @@ fn handle_idempotent_send_with_result_authority(
                 "SELECT EXISTS(SELECT 1 FROM send_deliveries WHERE recipient_agent=?1 AND phase='held')",
                 [&message.to], |row| row.get::<_,bool>(0),
             ).unwrap_or(true)));
-    let held_for_agent = if mobile_hold {
+    let held_for_agent = if prepared.mailbox.is_some() || mobile_hold {
         Some((message.to.clone(), 32))
     } else if let Some(presence) = st.presences.get(&recipient_instance_id)
         && let Ok(definition) = st.registry.get(&presence.agent_type)
@@ -15429,7 +15616,11 @@ fn handle_idempotent_send_with_result_authority(
     }
     // La préparation durable est le premier point qui atteste l'envoi. Avant
     // lui, un refus ne doit jamais faire passer l'expéditeur pour actif.
-    if held_for_agent.is_some() {
+    if let Some(mail) = &prepared.mailbox {
+        if let Some(primary) = mail.notify.as_deref() {
+            defer_control(st, primary, DaemonToWrapper::DesktopInboxReady, controls);
+        }
+    } else if held_for_agent.is_some() {
         st.held_ids.insert(message.id.clone());
     }
     touch_message_sender_activity(st, &message.from);
@@ -15439,8 +15630,7 @@ fn handle_idempotent_send_with_result_authority(
         prepared.reply_sender_conn.clone(),
         prepared.target_conn.clone(),
     );
-    st.circuit_breaker
-        .record(&prepared.logical_sender, &message.to);
+    prepared.source.record(st, &message.to);
     st.deduplicator
         .mark_sent(&prepared.content_key, &message.to);
     st.envelope_guard
@@ -19310,6 +19500,9 @@ fn handle_wrapper_message_with_peer(
         // revérifiée avant publication ; permis relâché par RAII.
         WrapperToDaemon::LedgerSearch { request } => {
             wrapper_dispatch::on_ledger_search(request, conn_id, state)
+        }
+        WrapperToDaemon::DesktopAddress { request } => {
+            Some(desktop_address::handle(conn_id, state, request))
         }
         WrapperToDaemon::LedgerRead { request } => {
             wrapper_dispatch::on_ledger_read(request, conn_id, state)
