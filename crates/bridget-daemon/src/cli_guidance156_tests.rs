@@ -118,10 +118,29 @@ fn wake158b_cli_g7_formes_fermees_et_identifiant_retry() {
             // Maintenir la primaire et sa credential réelles jusqu'au retour CLI.
             drop(peer);
             drop(owner);
+        } else if args.len() == 1 {
+            run_with_args(vec!["bridget".into(), "wake".into(), args.remove(0)]);
         } else {
             cmd_wake(&args);
         }
         return;
+    }
+    for flag in ["--help", "-h", "help"] {
+        let (output, wire) = guidance156_cli_run(
+            "wake158b_cli_g7_formes_fermees_et_identifiant_retry",
+            &[flag],
+        );
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert!(wire.is_none(), "l’aide ne doit envoyer aucune requête");
+        let help = String::from_utf8(output.stdout).unwrap();
+        for usage in [
+            "bridget wake list",
+            "bridget wake cancel",
+            "--label",
+            "--id",
+        ] {
+            assert!(help.contains(usage), "{flag}: {help}");
+        }
     }
     let explicit = ["agent-connu", "--label", "libellé", "--id", "retry158b"].map(str::to_string);
     assert!(
