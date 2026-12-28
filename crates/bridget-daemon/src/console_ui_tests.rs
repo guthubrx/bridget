@@ -772,9 +772,15 @@ fn spec310_ui_line_budget_respected() {
         + VIEW_PROJECT_IDENTITY_JS.lines().count()
         + VIEW_SETTINGS_JS.lines().count()
         + VIEW_USAGE_JS.lines().count();
+    // Spec 361. Avant le panneau Réveils, les réglages occupaient 1 259 lignes
+    // et la feuille de style 1 816. Une ligne inutilisée du panneau ne donne
+    // pas de marge supplémentaire aux autres vues.
+    let settings_delta = VIEW_SETTINGS_JS.lines().count().saturating_sub(1_259);
+    let styles_delta = STYLES_CSS.lines().count().saturating_sub(1_816);
+    let budget = 12_300 + settings_delta.min(145) + styles_delta.min(17);
     assert!(
-        ui_lines <= 12_300,
-        "budget UI dépassé : {ui_lines} lignes (max 12300 incluant Modèle B v5, activité graphes, Incidents, Spec 324 Pont Kairn, Spec 325 Coûts/Jetons, Spec 326 Paramètres rail, Spec 327 grammaire-kit + CSP stricte, refonte Énergie & Routage, cockpit Efficacité et incident-kit 1.5.0 : pastille, boîte Mes incidents, échéance et résiliation des abonnements, connexion d'un compte par machine et lien dirigé du bureau)"
+        ui_lines <= budget,
+        "budget UI dépassé : {ui_lines} lignes (max {budget}, dont au plus 145 lignes de réglages et 17 de styles pour les réveils)"
     );
 }
 
