@@ -24,7 +24,12 @@ const choiceOf=f=>createHash('sha256').update(JSON.stringify([f.id,f.target,f.op
 function publicJob(job){
   if(!job)return null
   const p=job.payload
-  return {...job,details:{...job.details,human:(job.details.human||[]).map(h=>({...h,canAccept:sufficientFacts(h.facts)}))},payload:{target:p.target,name:p.name,question:p.question,options:p.options,files:p.files,
+  // Un ancien reçu a perdu le motif détaillé. Ne pas déduire une absence
+  // au catalogue, ni altérer le reçu privé ou remettre le message en file.
+  const legacy=job.phase==='refused'&&!job.task&&job.details.code==='routing_candidate_unavailable'&&
+    job.details.reason?.startsWith('Aucune combinaison compatible dans le catalogue.')
+  const details=legacy?{...job.details,reason:'Aucun agent n’a démarré pour cette demande. Votre message est conservé. Pour le reprendre sans le renvoyer, cliquez sur « Récupérer le texte ».'}:job.details
+  return {...job,details:{...details,human:(job.details.human||[]).map(h=>({...h,canAccept:sufficientFacts(h.facts)}))},payload:{target:p.target,name:p.name,question:p.question,options:p.options,files:p.files,
     address:p.address,reference:p.reference,base:p.args?.expected_base_commit,workspace:p.args?.workspace?.strategy,resume:Boolean(p.args?.resume_task_id),recap:p.recap}}
 }
 function agentData(row) {

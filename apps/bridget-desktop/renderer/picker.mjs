@@ -42,7 +42,7 @@ export function connections(r){
   const distinct=unique(r.connections.map(accountName)).length>1
   return '<details class="sharedQuota"><summary data-tip="Bridget rattache ces connexions au même abonnement. Les pourcentages restants ne s’additionnent pas.">'+
     'Quota commun · '+text+'</summary>'+r.connections.map(c=>'<div>'+esc(displayMachine(c.machine))+(distinct?' · '+esc(accountName(c)):'')+
-      (c.disabled?' · indisponible':c.fresh?'':' · à vérifier')+'</div>').join('')+'</details>'
+      (c.ended?' · abonnement terminé':c.disabled?' · indisponible':c.fresh?'':' · à vérifier')+'</div>').join('')+'</details>'
 }
 
 function anchorPicker(root,trigger,central){
@@ -89,7 +89,7 @@ export function modelFamilies(rows,engine){
     const version=m.name.match(/\d+(?:[.-]\d+)*/)?.[0]
     return {...m,label:modelLabel(m.name),family:m.name.replace(/-?\d+(?:[.-]\d+)*/,''),
       version:version?version.split(/[.-]/).map(Number):null,
-      state:m.rows.every(r=>r.disabled)?'Indisponible':m.rows.every(r=>r.disabled||r.exhausted)?'Quota épuisé':''}
+      state:m.rows.every(r=>r.ended)?'Abonnement terminé':m.rows.every(r=>r.disabled)?'Indisponible':m.rows.every(r=>r.disabled||r.exhausted)?'Quota épuisé':''}
   })
   const newer=(a,b)=>{for(let i=0;i<Math.max(a.length,b.length);i++){const d=(a[i]||0)-(b[i]||0);if(d)return d>0}return false}
   const versioned=list.some(m=>m.version)

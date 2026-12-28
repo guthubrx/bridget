@@ -1231,3 +1231,39 @@ test('mission close : question, résultat, heures et outils de la seule demande 
   archive.owner=randomUUID()
   await assert.rejects(read(),/mission sélectionnée/)
 })
+
+test('un abonnement résilié à échéance ne fixe plus la mission sur le poste du fil',()=>{
+  const here=hostname().split('.')[0], model='gemini-4-neon-high',engine='antigravity'
+  const ids=['local1','local2','local3']
+  const options=[...ids,'distant'].map(connection_id=>({engine,model,connection_id,machine_id:ids.includes(connection_id)?here:'serveur'}))
+  const sub={...usage.subscriptions[0],engine,connection_ids:ids,machines:[here]}
+  const project=(at,cancelled=true)=>catalogue({options},{...usage,subscriptions:[sub],arbitrage:[
+    {engine,ranking:[{account_key:sub.account_email,renewal_at:at,subscription_cancelled:cancelled}]}]})
+  const choice={engine,model,access:'edit'}, rows=project(now-600)
+  assert.ok(rows.filter(r=>r.here).every(r=>r.disabled&&!r.recommended))
+  assert.equal(rows.at(-1).disabled,false)
+  const args=missionArgs(base,choice,rows)
+  assert.equal(args.machine_id,undefined)
+  assert.equal(args.model,model)
+  assert.equal(args.engine,engine)
+  assert.equal(args.workspace.strategy,'worktree')
+  assert.equal(args.quota_fallback_authorized,false)
+  for(const pin of [{machine:here},{account:'local1'},{workspace:'shared'}]){
+    assert.throws(()=>missionArgs(base,{...choice,...pin},rows),/abonnement.*[ée]ch[ée]ance/i)
+  }
+  assert.throws(()=>missionArgs({...base,head:null},choice,rows),/abonnement/i)
+  assert.throws(()=>missionArgs(base,choice,rows.slice(0,3)),/abonnement/i)
+  for(const live of [project(now+1200),project(now-600,false)]){
+    assert.equal(missionArgs(base,choice,live).machine_id,here)
+  }
+})
+
+test('le refus distingue les motifs attestés sans publier de diagnostic privé',()=>{
+  const problem=detail=>bridgeProblem('routing_candidate_unavailable '+JSON.stringify({...detail,message:'privé@example.invalid'}))
+  assert.match(problem({stage:'catalogue_selection',blocking_axis:'model'}),/modèle/)
+  assert.match(problem({reasons:[{kind:'candidate',code:'workspace_busy'}]}),/dossier.*occupé/)
+  for(const msg of [problem({cause:'unobserved'}),bridgeProblem('routing_candidate_unavailable {'),problem({reasons:[{kind:'worker',code:'workspace_busy'}]})]){
+    assert.doesNotMatch(msg,/compatible|occupé|privé|@|\{/)
+    assert.match(msg,/cause précise/)
+  }
+})
