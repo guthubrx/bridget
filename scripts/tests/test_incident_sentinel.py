@@ -299,6 +299,64 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(back["wake_result"]["mode"], "direct_queue")
             self.assertEqual(passage(now + 36_300, "connected")["wake_count"], 0)
 
+    def test_inc921785c1_confirmation_after_busy_turn_needs_every_exact_ack(self):
+        now = 1_798_434_410
+        con = create_fixture_db(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        live = {"agent": {"state": "connected"}}
+        for rank in range(1, 6):
+            key = f"msg-{rank}"
+            con.execute(
+                "INSERT INTO idempotency_records VALUES ('sc','send',?,?,'dispatching',NULL,NULL,NULL,?,?)",
+                (key, b"x", now - 1114, now + 3600),
+            )
+            con.execute(
+                "INSERT INTO send_deliveries VALUES (?,?,'sc','send',?,'inst',1,'dispatching',?,?,'agent',0,NULL)",
+                (rank, key, key, now + 3600, b'{"_delivery_mode":"queued_peer_busy"}'),
+            )
+        con.commit()
+
+        def run():
+            return sentinel.detect_stuck_dispatching(con, now, live_agents=live, confirm_queued=True)
+
+        def finish(_seconds):
+            con.execute("UPDATE send_deliveries SET phase='acked',acked_at=?", (now + 4,))
+
+        with mock.patch.object(sentinel.time, "time", return_value=now + 5):
+            with mock.patch.object(sentinel.time, "sleep", side_effect=finish) as delay:
+                self.assertEqual(len(sentinel.detect_stuck_dispatching(con, now, live_agents=live)), 1)
+                delay.assert_not_called()
+                self.assertEqual(run(), [])
+                delay.assert_called_once_with(5)
+                con.rollback()
+
+            # La cinquième remise n'est pas dans les trois exemples de l'alerte.
+            for change in (
+                {"phase": "dispatching"}, {"phase": "indeterminate"}, {"ack": None},
+                {"ack": 1}, {"ack": now + 90}, {"instance": "other"},
+                {"generation": 2}, {"gate": 1}, {"agent": "other"},
+            ):
+                def incomplete(seconds, change=change):
+                    finish(seconds)
+                    con.execute(
+                        "UPDATE send_deliveries SET phase=:phase, acked_at=:ack, recipient_instance_id=:instance, "
+                        "delivery_generation=:generation, turn_gate=:gate, recipient_agent=:agent WHERE queue_rank=5",
+                        {"phase": "acked", "ack": now + 4, "instance": "inst", "generation": 1,
+                         "gate": 0, "agent": "agent", **change},
+                    )
+
+                with self.subTest(change=change), mock.patch.object(sentinel.time, "sleep", side_effect=incomplete):
+                    self.assertEqual(run()[0]["key"], "stuck_dispatching:agent")
+                    con.rollback()
+
+            for payload in (None, b'{}', b'bad json', b'[]'):
+                with self.subTest(payload=payload), mock.patch.object(sentinel.time, "sleep") as delay:
+                    con.execute("UPDATE send_deliveries SET message_bytes=? WHERE queue_rank=5", (payload,))
+                    con.commit()
+                    self.assertEqual(len(run()), 1)
+                    delay.assert_not_called()
+
     def test_inc446dfa5f_old_queue_advances_only_on_ordered_receipts(self):
         now = 1_798_390_776
         con = create_fixture_db(":memory:")

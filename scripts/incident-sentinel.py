@@ -426,6 +426,25 @@ def _native_delivery_enqueued_at(
     return best
 
 
+def _confirmed_after_busy_turn(con: sqlite3.Connection, rows: list[sqlite3.Row], now: int) -> bool:
+    """Exiger chaque reçu initial, y compris au-delà des trois exemples affichés."""
+    end = int(time.time())
+    for row in rows:
+        ack = con.execute(
+            """
+            SELECT 1 FROM send_deliveries
+            WHERE delivery_id=:delivery_id AND queue_rank=:queue_rank
+              AND recipient_agent=:recipient_agent AND recipient_instance_id=:recipient_instance_id
+              AND turn_gate=:turn_gate AND delivery_generation=:delivery_generation
+              AND idempotency_key=:idempotency_key AND phase='acked'
+              AND acked_at BETWEEN :start AND :end
+            """, {**dict(row), "start": now, "end": end},
+        ).fetchone()
+        if not ack:
+            return False
+    return True
+
+
 def detect_stuck_dispatching(
     con: sqlite3.Connection,
     now: int,
@@ -434,6 +453,7 @@ def detect_stuck_dispatching(
     live_agents: dict[str, dict[str, str]] | None = None,
     require_live: bool = False,
     progressing: list[dict[str, Any]] | None = None,
+    confirm_queued: bool = False,
 ) -> list[dict[str, Any]]:
     """Detecte les livraisons bloquees en dispatching vers un agent connecte non occupe.
 
@@ -467,6 +487,10 @@ def detect_stuck_dispatching(
                 d.turn_gate,
                 d.recipient_instance_id,
                 d.queue_rank,
+                d.delivery_generation,
+                CASE WHEN json_valid(CAST(d.message_bytes AS TEXT))
+                     THEN json_extract(CAST(d.message_bytes AS TEXT), '$._delivery_mode')
+                END AS delivery_mode,
                 i.issued_at,
                 a.snapshot
             FROM send_deliveries d
@@ -493,6 +517,10 @@ def detect_stuck_dispatching(
                 d.turn_gate,
                 d.recipient_instance_id,
                 d.queue_rank,
+                d.delivery_generation,
+                CASE WHEN json_valid(CAST(d.message_bytes AS TEXT))
+                     THEN json_extract(CAST(d.message_bytes AS TEXT), '$._delivery_mode')
+                END AS delivery_mode,
                 i.issued_at,
                 NULL AS snapshot
             FROM send_deliveries d
@@ -558,8 +586,10 @@ def detect_stuck_dispatching(
                 "max_age_secs": 0,
                 "delivery_ids": [],
                 "heads": {},
+                "pending": [],
             },
         )
+        bucket["pending"].append(row)
         lane = (row["recipient_instance_id"], row["turn_gate"])
         rank = row["queue_rank"]
         heads = bucket["heads"]
@@ -570,6 +600,7 @@ def detect_stuck_dispatching(
             bucket["delivery_ids"].append(str(row["delivery_id"]))
 
     anomalies: list[dict[str, Any]] = []
+    rechecked = False
     for recipient, info in sorted(grouped.items()):
         age_min = info["max_age_secs"] // 60
         # Un accusé passé devant la tête, ou celui d'une autre instance,
@@ -594,6 +625,21 @@ def detect_stuck_dispatching(
                     "last_ack_at": min(receipts[lane]["last_ack"] for lane in heads),
                 })
             continue
+        # À la fin du tour, la présence repasse à connecté avant les accusés.
+        # Une seule fenêtre commune, sans transaction ouverte ni reprise de message.
+        pending = info["pending"]
+        if confirm_queued and not con.in_transaction and all(
+            row["delivery_mode"] == "queued_peer_busy" and row["recipient_instance_id"] for row in pending
+        ):
+            if not rechecked:
+                time.sleep(5)
+                rechecked = True
+            try:
+                if _confirmed_after_busy_turn(con, pending, now):
+                    continue
+            except sqlite3.Error:
+                # Aucune preuve de remise si la seconde lecture échoue.
+                pass
         anomalies.append(
             {
                 "key": f"stuck_dispatching:{recipient}",
@@ -1120,6 +1166,7 @@ def run_sentinel(
                 live_agents=resolved_live,
                 require_live=require_live_for_stuck,
                 progressing=progressing,
+                confirm_queued=send,
             )
         )
         anomalies.extend(
