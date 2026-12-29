@@ -28964,6 +28964,52 @@ fn remise363_only_the_bound_unissued_graph_item_survives_a_new_parent_turn() {
         .unwrap();
     assert!(eligible(&st, &task, &current));
     remote_dispatch_decision(&st, &task, &task).expect("même lot, session et politique");
+    // Plan au tour A, réservation au tour B, première remise au tour C.
+    // Le plan et la tâche gardent chacun leur attestation initiale.
+    let mut earlier = graph.clone();
+    let mut original = frozen.clone();
+    original.run_id = "avant-reservation".into();
+    assert_ne!(original.run_id, frozen.run_id);
+    assert_ne!(original.run_id, current.run_id);
+    earlier.attested_permissions = Some(original.clone());
+    st.delegation_store.save_graph(&earlier).unwrap();
+    remote_dispatch_decision(&st, &task, &task)
+        .expect("incb67a59a0: trois tours du même coordinateur");
+    let stored = st
+        .delegation_store
+        .get_graph(&graph.graph_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.attested_permissions.as_ref(), Some(&original));
+    for (field, value) in [
+        ("revision", json!(original.revision + 1)),
+        ("provider_session_id", json!("autre-session")),
+        ("provider_instance_id", json!("autre-instance")),
+        ("provider_policy", json!({})),
+        ("cwd", json!("/autre")),
+        ("source", json!("provider_turn")),
+        ("run_id", json!("")),
+    ] {
+        let mut changed = serde_json::to_value(&original).unwrap();
+        changed[field] = value;
+        earlier.attested_permissions = Some(serde_json::from_value(changed).unwrap());
+        st.delegation_store.save_graph(&earlier).unwrap();
+        assert!(
+            !eligible(&st, &task, &current),
+            "preuve du plan différente: {field}"
+        );
+    }
+    // Une ancienne preuve du plan ne vaut pas nouveau tour courant.
+    earlier.attested_permissions = Some(current.clone());
+    st.delegation_store.save_graph(&earlier).unwrap();
+    assert!(!eligible(&st, &task, &current));
+    earlier.attested_permissions = None;
+    st.delegation_store.save_graph(&earlier).unwrap();
+    assert!(!eligible(&st, &task, &current));
+    graph.attested_permissions = Some(original);
+    st.delegation_store.save_graph(&graph).unwrap();
+    assert!(eligible(&st, &task, &current));
+
     let mut stale = task.clone();
     stale.mission = "autre-mission".into();
     assert!(remote_dispatch_decision(&st, &task, &stale).is_err());
@@ -29111,6 +29157,13 @@ fn inc080d1d67_graph_exposes_pending_handoff_only_for_exact_item_and_round() {
     );
     assert!(items[1].get("delivery").is_none());
     assert_eq!(view["pending_deliveries"], 1);
+    assert!(
+        view["delivery_guidance"]
+            .as_str()
+            .unwrap()
+            .contains("réservations")
+    );
+    assert!(items[0]["delivery"]["dispatch_refusal"]["recovery"].is_string());
     let detail = super::super::native_graphs::handle_activity_detail(
         "human-cli",
         "graph",
