@@ -518,7 +518,7 @@ export class Actions {
     if(project.settings.readOnly)opts.access='read'
     const kind=delegating?'delegate':agent.kind==='contact'?'message':agent.kind==='auto'?'mission':'local'
     if(beforeStop)requireThat(held&&held.id===q.key&&!held.next_choice?.wake&&!held.next_choice?.retryOf&&
-      (kind==='message'||kind==='local')&&!f.archived,'La destination a changé. Aucun arrêt demandé.')
+      (kind==='message'||kind==='local'||kind==='mission')&&!f.archived,'La destination a changé. Aucun arrêt demandé.')
     const text=clean(q.text)
     const key=q.key
     requireThat(uuid(key)&&q.target===f.target && !store.job(key),'Vérifiez la conversation et son destinataire.')
@@ -730,12 +730,12 @@ export class Actions {
       }else{
         const checks=this.bridge.authorize?.(project,opts)
         // Ces trois lectures sont indépendantes. Un refus de droits passe d'abord.
-        const reads=Promise.all([this.bridge.catalogue(project,Boolean(attachment||alternative)),this.workspace.head(project)])
+        const reads=Promise.all([this.bridge.catalogue(project,Boolean(attachment||alternative||beforeStop)),this.workspace.head(project)])
         reads.catch(()=>{})
         const known=Boolean(store.pref('launch',null))
         const rights=await checks
         // L'accès du poste vient d'être appris : repartir des réglages à jour, une fois.
-        if(!again&&Boolean(store.pref('launch',null))!==known)return this.send(q,wait,true)
+        if(!again&&Boolean(store.pref('launch',null))!==known)return this.#prepare(q,wait,true,beforeStop)
         const linked=f.kairn?.share&&enabled(store,project,'kairn')
         const share=delegating?Boolean(q.reference):!wake&&linked
         if(share){
@@ -821,7 +821,8 @@ export class Actions {
           if(!continuing){
             missionArgs({root:project.root,text,head,key,resumeHost,interactive:!wake&&!delegating,lifetime:agent.lifetime},routing,models,project.settings)
           }
-          await deliver(host,items=>prepareTask(items).task)
+          if(beforeStop)checkPieceSize(this.workspace,parts,host,items=>prepareTask(items).task)
+          else await deliver(host,items=>prepareTask(items).task)
         }
         const {task,coverage}=prepareTask(parts)
         if(coverage)payload.coverage=coverage
@@ -842,6 +843,10 @@ export class Actions {
           if(payload.reference)payload.args.roadmap_ref=payload.reference
           if(waking)payload.args.resume_task_id=last.task
         }
+      }
+      if(beforeStop){
+        requireThat(kind==='mission'&&permitted(),staleChoice)
+        return
       }
       // Revalider la liaison après une copie longue. La session active est réutilisée.
       if(this.bridge.session)await this.checkLink(project,Boolean(attachment))
@@ -994,9 +999,10 @@ export class Actions {
       const local=job.kind==='local'
       if(local?!this.local?.active?.has(job.key):!job.task)return null
       const requested=local?this.local.active.get(job.key).signal.aborted:!!store.pref('action:'+job.key+':cancel',null)
-      if(changesModel(job,runtime(store,f).options))return {id:job.key,requested,now:false,modelChange:true}
+      const mission=job.kind==='mission'&&job.phase==='working'&&uuid(job.task)
+      if(changesModel(job,runtime(store,f).options))return {id:job.key,requested,now:false,modelChange:true,mission}
       if(local&&!job.payload.protectedReply)return {id:job.key,requested,now:true,local:true}
-      return {id:job.key,requested,now:!local&&job.phase==='working'&&!!job.child}
+      return {id:job.key,requested,mission,now:!local&&job.phase==='working'&&!!job.child}
     }
     if(!f.origin||!enabled(store,store.must('projects',f.project),'bridget'))return null
     const live=followedTurn(this.archive,f)
@@ -1073,7 +1079,7 @@ export class Actions {
     // Une réouverture locale ne prouve pas la réactivation du destinataire.
     // Conserver la file au repos, y compris si le poste redémarre entre les deux.
     if(!force&&this.bridge?.trackingPending?.(store.must('agents',f.target)))return
-    const last=store.one("SELECT key,phase,details FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
+    const last=store.one("SELECT key,phase,details,task FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
     if(!force&&reserved){
       if(last?.key!==localStop.id||last.phase!=='cancelled'||last.details.localInterruption!==true||row.note!==stoppingNote||
         localStop.priority.stamp!==this.priorityStamp(row)){
@@ -1091,8 +1097,14 @@ export class Actions {
     }
     const stop=last&&store.pref('action:'+last.key+':cancel',null)
     // Seule la fin vérifiée de la réponse visée libère le message réservé au nouveau modèle.
-    const transition=Boolean(last&&choice?.after===last.key)
-    const stopped=transition&&last.phase==='cancelled'&&stop?.stage==='received'&&
+    if(!force&&stop?.priority&&(stop.priority.id!==row.id||stop.priority.stamp!==this.priorityStamp(row))){
+      store.waiting.mark(row.id,'held','Le message ou le choix a changé pendant l’arrêt. Vérifiez la file avant d’envoyer.')
+      this.emit({type:'text',thread})
+      return
+    }
+    const transition=Boolean(last&&(choice?.after===last.key||stop?.priority))
+    const stopped=transition&&last.phase==='cancelled'&&stop?.stage==='received'&&stop.value?.task_id===last.task&&
+      (!last.details.round||stop.value.round===last.details.round)&&
       ['cancelled','cancelling'].includes(stop.value?.status)
     if(!force&&transition&&last.phase==='cancelled'&&this.decisions.has(last.key+':cancel'))return
     if(!force&&!priority&&!row.wait_turn&&last&&!last.details.replaced&&!stopped&&
@@ -1139,7 +1151,12 @@ export class Actions {
       'Une remise reste à vérifier. Aucun arrêt demandé.')
     const unavailable='Ce moteur ne peut pas interrompre cette réponse seule. Message en pause. Vérifiez le fil avant de poursuivre.'
     const local=control.local&&!row.wait_turn&&!row.next_choice?.retryOf
-    if(!local&&(!control.followed||!row.wait_turn)){
+    const mission=control.mission&&expected.stopMission===true&&!row.wait_turn&&!row.next_choice?.retryOf
+    if(mission){
+      requireThat(expected.recipient===this.deliveryChoice(thread)&&choiceMatches(row.next_choice,runtime(store,f).options)&&
+        (control.modelChange?row.next_choice?.after===control.id:!row.next_choice?.after),
+        'Le modèle ou la destination a changé. Aucun arrêt demandé.')
+    }else if(!local&&(!control.followed||!row.wait_turn)){
       waiting.mark(row.id,'held',unavailable)
       throw Error(unavailable)
     }
@@ -1160,6 +1177,22 @@ export class Actions {
       requireThat(current.note===note&&waiting.list(thread)[0]?.id===row.id&&
         this.priorityStamp(current)===stamp,'La consigne ou la destination a changé. Vérifiez le fil.')
       return {id:row.id,stamp}
+    }
+    if(mission){
+      // L'inspection peut prendre du temps. Réserver la ligne uniquement
+      // au dernier contrôle, dans la transaction de l'ordre d'arrêt.
+      await this.intervene(control.id,'cancel',{},()=>{
+        const current=waiting.one(row.id),active=this.control(store.thread(thread))
+        waiting.editable(current)
+        this.requireAgentAccess(thread)
+        const rows=waiting.list(thread)
+        requireThat(active?.mission&&active.id===control.id&&!active.requested&&!current.note&&
+          rows.every(w=>w.state==='held')&&this.priorityStamp(current)===stamp&&
+          expected.recipient===this.deliveryChoice(thread),'La mission, le message ou le choix a changé. Aucun arrêt demandé.')
+        if(rows[0].id!==row.id)waiting.move(row.id,rows[0].id)
+        return {id:row.id,stamp}
+      })
+      return {requested:true}
     }
     if(!local){
       const live=followedTurn(this.archive,f,row.wait_turn)
@@ -1663,7 +1696,7 @@ export class Actions {
     if(latest.phase!=='finished')this.activity(latest)
     return latest
   }
-  async intervene(key,operation,args={}){
+  async intervene(key,operation,args={},reserve){
     guardText(args.text)
     guardText(args.answer)
     const j=this.store.job(key)
@@ -1701,7 +1734,11 @@ export class Actions {
       if(operation==='cancel')requireThat(!prior,'Arrêt déjà demandé. Vérifiez le reçu.')
       // Poser le verrou durable avant l’appel. Si le processus s’arrête après
       // écriture, aucun nouveau clic ne doit créer une seconde intervention.
-      this.store.setPref('action:'+lock,{action,payload,stage:'emitted'})
+      const order=this.store.transaction(()=>{
+        const entry={action,payload,...(reserve?{priority:reserve()}:{}),stage:'emitted'}
+        this.store.setPref('action:'+lock,entry)
+        return entry
+      })
       let value
       try{value=await this.bridge.call(p,action,payload,transmits?()=>this.requireAgentAccess(j.thread):undefined)}
       catch(error){
@@ -1714,7 +1751,7 @@ export class Actions {
         throw Error(note.text+' '+error.message)
       }
       const note=interventionReceipt(operation,payload,value,j)
-      if(!note.uncertain)this.store.setPref('action:'+lock,{action,payload,stage:'received',value})
+      if(!note.uncertain)this.store.setPref('action:'+lock,{...order,stage:'received',value})
       const result=this.store.recordIntervention(key,note)
       this.emit({type:'text',thread:j.thread})
       this.inspect(key).catch(()=>{})

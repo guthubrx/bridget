@@ -1032,3 +1032,83 @@ test('deux bifurcations gardent le texte et la date sans transporter la remise d
   }
   assert.equal(s.thread(f.id).messages[0].meta.receipt,receipt)
 })
+
+for(const switchModel of [true,false]){
+  test('Maintenant attend la fin de la mission ciblée et envoie une fois '+(switchModel?'au nouveau modèle':'au même modèle'),async t=>{
+    const {s,f}=setup(t),e=engine(s)
+    const first=await e.send(f,'Travail initial')
+    const next=switchModel?changeModel(s,f,e):null
+    const text='Reprends la correction'
+    const {waiting:id}=await e.send(f,text)
+    const expected={thread:f.id,target:f.target,text,control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}
+    const invoke=()=>e.actions.held({operation:'interrupt',id,expected},{fromClient:true})
+    const call=e.actions.bridge.call
+    const cancels=[]
+    e.actions.bridge.call=async(p,name,args)=>{
+      if(name!=='bridget_task_cancel')return call(p,name,args)
+      cancels.push(args.task_id)
+      return {task_id:args.task_id,status:'cancelling'}
+    }
+    assert.equal((await invoke()).requested,true)
+    await assert.rejects(invoke())
+    assert.deepEqual(cancels,[s.job(first.key).task])
+    assert.equal(s.job(id),undefined)
+    assert.equal(s.waiting.one(id).text,text)
+    e.state.status='cancelled'
+    await e.actions.inspect(first.key)
+    e.state.status='running'
+    await Promise.all([e.actions.release(f.id),e.actions.release(f.id)])
+    await until(()=>!!s.job(id))
+    if(next)assert.equal(s.job(id).payload.args.model,next.model)
+    assert.equal(e.calls.filter(([,a])=>a.request_id===id).length,1)
+    assert.equal(s.waiting.list(f.id).length,0)
+  })
+}
+
+test('Maintenant ne coupe aucune mission si le choix change pendant la vérification',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail initial')
+  changeModel(s,f,e)
+  const text='Reprends'
+  const {waiting:id}=await e.send(f,text)
+  const expected={thread:f.id,target:f.target,text,control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}
+  const call=e.actions.bridge.call
+  e.actions.bridge.call=async(p,name,args)=>{
+    if(name==='bridget_task_status')s.changeTarget(f.id,f.target,{},null)
+    return call(p,name,args)
+  }
+  await assert.rejects(e.actions.held({id,operation:'interrupt',expected},{fromClient:true}),/changé/)
+  assert.equal(e.calls.some(([name])=>name==='bridget_task_cancel'),false)
+  assert.equal(s.waiting.one(id).text,text)
+})
+
+for(const incident of ['autre reçu','texte modifié','message retiré']){
+  test('Maintenant ne substitue jamais un autre message après arrêt, '+incident,async t=>{
+    const {s,f}=setup(t),e=engine(s)
+    const first=await e.send(f,'Travail initial')
+    changeModel(s,f,e)
+    const older=await e.send(f,'À faire ensuite')
+    const text='Question urgente'
+    const {waiting:id}=await e.send(f,text)
+    const expected={thread:f.id,target:f.target,text,control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}
+    const call=e.actions.bridge.call
+    e.actions.bridge.call=async(p,name,args)=>name==='bridget_task_cancel'?
+      {task_id:incident==='autre reçu'?randomUUID():args.task_id,status:'cancelling'}:call(p,name,args)
+    const attempt=e.actions.held({operation:'interrupt',id,expected},{fromClient:true})
+    if(incident==='autre reçu')await assert.rejects(attempt,/incertaine/)
+    else await attempt
+    // Finir la lecture déclenchée par l'ordre, encore en cours d'arrêt.
+    await e.actions.inspect(first.key)
+    assert.equal(s.job(first.key).phase,'working')
+    assert.equal(s.waiting.list(f.id)[0].id,id)
+    if(incident==='texte modifié')s.waiting.edit(id,'Nouvelle consigne')
+    if(incident==='message retiré')s.waiting.remove(id)
+    e.state.status='cancelled'
+    await e.actions.inspect(first.key)
+    await e.actions.release(f.id)
+    assert.equal(s.job(first.key).phase,'cancelled')
+    assert.ok(s.waiting.one(older.waiting))
+    assert.ok(s.waiting.list(f.id)[0].note)
+    assert.equal(e.calls.filter(([name])=>name==='bridget_auto_delegate').length,1)
+  })
+}

@@ -3269,7 +3269,16 @@ impl LinkWorker {
             .iter()
             .any(|(frame, _)| groupable(delivery_message(frame)) && delivery_mid_turn_ok(frame));
         if self.observed_busy && !guidance_pending && !any_mid_turn_ready {
-            return;
+            // Les retours de commande peuvent occuper tous les relevés. Le
+            // Bureau réserve alors son propre tour dans la file du fil V2.
+            if !self
+                .queue
+                .iter()
+                .any(|(frame, _)| native_queue_request(delivery_message(frame)))
+                || !self.session.uses_v2()
+            {
+                return;
+            }
         }
         let snapshot = match self.session.call(|client| client.snapshot()) {
             Ok(snapshot) => snapshot,
@@ -3344,7 +3353,8 @@ impl LinkWorker {
         let delivery_intent = match message.intent.as_ref() {
             Some(bridget_core::MessageIntent::SteerCurrent) => Some("steer"),
             Some(bridget_core::MessageIntent::InterruptAndStart) => Some("restart"),
-            _ if busy => Some("steer"),
+            // Une réservation ne donne jamais le droit de guider le tour actif.
+            _ if busy && !native_queue_request(message) => Some("steer"),
             _ => None,
         };
         let guidance_frame = message
@@ -3589,6 +3599,12 @@ impl LinkWorker {
         self.awaiting_snapshot_change = Some(summary.change_key());
         self.publish_drain_state(false);
         match self.session.call_detached(|client| {
+            if delivery_intent.is_none() && summary_is_actively_busy(summary) && !client.uses_v2() {
+                return Err(ContractError::Transport(
+                    "La liaison a changé avant la mise en file. Vérifiez le reçu du message."
+                        .into(),
+                ));
+            }
             if !self.daemon_alive.load(Ordering::SeqCst)
                 || messages.iter().any(|message| {
                     self.cancelled
@@ -4685,9 +4701,9 @@ pub(crate) fn batch_envelope(messages: &[bridget_core::BridgetMessage]) -> Strin
 /// sert à relier une réponse à sa demande ; un message sans réponse attendue
 /// n'a rien à relier. Chez les fournisseurs dont T3 pilote le tour en cours
 /// (Claude, donc GLM, et Codex enV2), il est remis aussitôt si mid_turn_ok vaut true.
-/// Les demandes suivies, sollicitations de fil et notifications non groupables
-/// attendent la fin du tour. Pour les autres moteurs, T3 atteste la capacité
-/// du tour en cours (`mid_turn_steer`).
+/// Les demandes suivies attendent la fin du tour sauf réservation dans la
+/// file native V2. Une réservation n'injecte rien dans le travail en cours.
+/// Pour les autres moteurs, T3 atteste la capacité du tour en cours (`mid_turn_steer`).
 // Le guidage explicite V2 est distinct du regroupement automatique des notifications.
 fn explicit_steering_supported(provider: Option<&str>) -> bool {
     matches!(provider, Some("claude" | "codex"))
@@ -4720,6 +4736,21 @@ fn deliverable_while_busy(
     groupable_front && attested.unwrap_or(matches!(provider, Some("claude" | "codex")))
 }
 
+// Le maître atteste l'origine du Bureau à la projection. Un nom affiché
+// ou une demande déléguée ne suffit pas. Seule la file V2 lie le message à
+// son propre tour. Les échéances explicites restent contrôlées dans le pont
+// jusqu'au départ car la file native ne sait pas les faire respecter.
+fn native_queue_request(message: &bridget_core::BridgetMessage) -> bool {
+    message.origin == Some(bridget_core::MessageOrigin::Human)
+        && message.reply
+        && message.intent.is_none()
+        && message.delegated_origin.is_none()
+        && message.thread_notice.is_none()
+        && message.in_reply_to.is_none()
+        && message.reply_timeout == Some(i64::MAX as u64)
+        && message.deadline_at == Some(i64::MAX as u64)
+}
+
 /// Sur un fil occupé, évite l'effet bouchon (head-of-line blocking) : un réveil
 /// ou une notification autorisée en cours de tour (`mid_turn_ok = true`) peut
 /// dépasser un message pair en attente de fin de tour (`mid_turn_ok = false`).
@@ -4731,6 +4762,12 @@ fn pick_busy_deliverable_index(
 ) -> Option<usize> {
     if !v2 {
         return None;
+    }
+    if let Some(position) = queue
+        .iter()
+        .position(|(frame, _)| native_queue_request(delivery_message(frame)))
+    {
+        return Some(position);
     }
     queue.iter().position(|(frame, _)| {
         let message = delivery_message(frame);

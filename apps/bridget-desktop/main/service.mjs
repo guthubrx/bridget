@@ -1,3 +1,4 @@
+import {interruptionQuestion} from '../renderer/turn-states.mjs'
 import {submissionEnvelope} from '../renderer/envelope.mjs'
 import {sharedSpeech} from './voix-mac.mjs'
 import { layouts } from './layouts.mjs'
@@ -469,8 +470,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     startConversation:({project:id,label})=>syncProfile(s.startConversation({project:project(id).id,label})),
     fork:({thread:id,message,side,quote})=>syncProfile(s.fork({thread:id,message,side:side===true,quote})),
     held:async q=>{
-      if(q.operation==='interrupt'&&!await confirm('Interrompre cette réponse ?',
-        'Le message sélectionné partira après confirmation de l’arrêt.','Interrompre et envoyer',true))return null
+      if(q.operation==='interrupt'&&!await confirm(...interruptionQuestion(q.expected)))return null
       return actions.held(q,{fromClient:true})
     },
     queueOffline:q=>submit(q,'queueOffline',()=>actions.queueOffline(q)),

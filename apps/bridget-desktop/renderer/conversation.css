@@ -218,7 +218,8 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .heldActions .bt.ico svg{width:16px;height:16px}
 .heldClock{color:#f6cb59;margin-right:2px}
 [data-mode=light] .heldClock{color:#926000}
-.heldActions .bt[data-act=heldNow]{color:color-mix(in srgb,var(--accent) 53%,var(--text))}
+.heldText .missionNow{margin-top:4px;max-width:100%}
+.heldText .missionNow,.heldActions .bt[data-act=heldNow]{color:color-mix(in srgb,var(--accent) 53%,var(--text))}
 .heldActions :is(.bt,.heldClock):is(:hover,:focus-visible){background:color-mix(in srgb,var(--text) 9%,transparent)}
 @media(pointer:coarse){.heldClock,.heldActions .bt.ico{height:36px;width:34px}}
 .turnStop{display:contents}
