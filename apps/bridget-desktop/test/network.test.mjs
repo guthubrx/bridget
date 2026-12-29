@@ -254,7 +254,7 @@ test('le navigateur a les commandes de la fenêtre, sauf le terminal',async()=>{
     assert.equal(allowedRemote(name,{}),true,name)
   // Toute commande de la fenêtre absente du navigateur est un choix écrit ici.
   const window=readFileSync(new URL('../preload.cjs',import.meta.url),'utf8').match(/const methods = \[([\s\S]*?)\]/)[1].match(/'(\w+)'/g).map(x=>x.slice(1,-1))
-  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','browser','browserControl','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','diffusion','displayPosts','external','input',
+  assert.deepEqual(window.filter(n=>!allowedRemote(n,{})).sort(),['abortTransfer','browser','browserControl','closeReady','commitTransfer','copy','deviceCode','devicePolicy','deviceRevoke','devices','diffusion','displayPosts','external','input','limitChange',
     'openDocument','openFiles','overview','page','pageBounds','prepareTransfer','profileWake','profileWakeInfo','ready','resumeTransfer','revealDocument','savePiece','stations','subscription','terminal','transferInfo','vault','vaultOpen','version'])
   for(const name of ['label','unlabel','setAgentLabels','reorderTree','setQuickAccess']){
     assert.equal(allowedRemote(name,{}),true,name)
@@ -945,4 +945,32 @@ test('362 - le réseau peut être fermé avant la base, la nouvelle révision ex
   const after=await poll()
   assert.ok(after.revision)
   assert.notEqual(after.revision,before.revision)
+})
+
+test('363 T024 - le renouvellement du flux Web n’interrompt ni l’appareil associé ni les échanges',async t=>{
+  let subscriptions=0
+  const {request,pair,devices}=await portal(t,{
+    subscribe:()=>{
+      subscriptions++
+      return ()=>{}
+    },
+  })
+  const {cookie}=await pair()
+  const before=devices.list()
+  assert.equal(before.length,1)
+  const openStream=async()=>{
+    const ac=new AbortController()
+    const res=await request('events',{signal:ac.signal},{cookie})
+    assert.equal(res.status,200)
+    assert.match(res.headers.get('content-type')||'',/text\/event-stream/)
+    ac.abort()
+    await res.body?.cancel?.().catch(()=>{})
+  }
+  await openStream()
+  await openStream()
+  assert.equal(subscriptions,2)
+  assert.equal(devices.list().length,1)
+  assert.equal(devices.list()[0].id,before[0].id)
+  const policy=await (await request('session-policy',{},{cookie})).json()
+  assert.equal(policy.associated,true)
 })

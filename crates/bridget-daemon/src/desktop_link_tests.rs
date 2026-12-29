@@ -600,3 +600,86 @@ fn duree363_la_preuve_de_duree_est_privee_et_fermee() {
     args["reply_timeout"] = json!(0);
     assert!(!allowed("bridget_task_continue", &args));
 }
+
+#[test]
+fn limites363_le_profil_ne_peut_pas_imposer_sa_propre_duree() {
+    let id = || Uuid::new_v4().to_string();
+    let mission = json!({"cwd":std::env::current_dir().unwrap(),"request_id":id(),"task":"Vérifier",
+        "workspace":{"strategy":"shared"},"resume_on_limit":false,"reply_timeout":0,
+        "quota_fallback_authorized":false,"posture":"discovery",
+        "desktop_work":{"level":"profile","profile":id(),"generation":0,"address":id(),"revision":1,"work":id()}});
+    assert!(allowed("bridget_auto_delegate", &mission));
+    assert!(matches!(
+        crate::mcp::execute_tool_at_with_scope(
+            "agent",
+            "instance",
+            "bridget_auto_delegate",
+            mission.as_object().unwrap(),
+            Path::new("/inexistant")
+        ),
+        Err(ClientError::InvalidParams(_))
+    ));
+    for (field, val) in [
+        ("level", json!("project")),
+        ("work", Value::Null),
+        ("revision", json!(0)),
+        ("generation", json!(-1)),
+        ("choice", json!({"mode":"off"})),
+    ] {
+        let mut bad = mission.clone();
+        bad["desktop_work"][field] = val;
+        assert!(!allowed("bridget_auto_delegate", &bad), "{field}");
+    }
+}
+
+#[test]
+fn limites363_long_message_direct_conserve_la_trame_et_les_commandes_suivantes() {
+    let body = "é漢🌍".repeat(50_000);
+    let mut args = json!({"id":Uuid::new_v4().to_string(),"to":Uuid::new_v4().to_string(),
+        "body":body,"issued_at":4,"reply":true,"reply_timeout":0});
+    assert!(allowed("bridget_send", &args));
+    let input = format!(
+        "{}\n{}\n",
+        json!({"id":1,"action":"bridget_send","args":args}),
+        json!({"id":2,"action":"bridget_status","args":{}})
+    );
+    assert!(input.len() > INPUT_LIMIT as usize);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    route_calls(
+        input.as_bytes(),
+        |call| {
+            assert_eq!(
+                call.id as usize,
+                1 + count.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            );
+            if call.id == 1 {
+                assert_eq!(call.args["body"].as_str(), Some(body.as_str()));
+            }
+            Ok(())
+        },
+        |_| panic!("lecture inattendue"),
+    )
+    .unwrap();
+    assert_eq!(count.into_inner(), 2);
+    args["reply_timeout"] = json!(3600);
+    assert!(!allowed("bridget_send", &args));
+    args["reply_timeout"] = json!(0);
+    args["body"] = json!("🌍".repeat(MESSAGE_BODY_LIMIT / 4));
+    assert!(allowed("bridget_send", &args));
+    args["body"] = json!("\n".repeat(MESSAGE_BODY_LIMIT / 2) + "a");
+    assert!(!allowed("bridget_send", &args));
+    args["body"] = json!("a".repeat(MESSAGE_BODY_LIMIT + 1));
+    assert!(!allowed("bridget_send", &args));
+    let input = format!(
+        "{}\n",
+        json!({"id":1,"action":"bridget_status","args":args})
+    );
+    assert!(
+        route_calls(
+            input.as_bytes(),
+            |_| panic!("commande trop longue"),
+            |_| panic!("lecture inattendue")
+        )
+        .is_err()
+    );
+}

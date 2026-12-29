@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const INPUT_LIMIT: u64 = 384 * 1024;
+// Un message direct, consignes et extrait compris. Les requêtes de
+// contrôle et les missions gardent leur format d'origine.
+const MESSAGE_FRAME_LIMIT: u64 = 1024 * 1024;
+// L'enveloppe persistée (1 Mio) inclut aussi le routage et les identifiants.
+const MESSAGE_BODY_LIMIT: usize = 960 * 1024;
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Deserialize)]
@@ -155,6 +160,7 @@ fn allowed_delegation(a: &Value) -> bool {
             "request_id",
             "task",
             "resume_task_id",
+            "desktop_work",
             "expected_base_commit",
             "posture",
             "workspace",
@@ -174,6 +180,26 @@ fn allowed_delegation(a: &Value) -> bool {
     ) && reference(&a["request_id"])
         && text_input(&a["task"])
         && a.get("resume_task_id").is_none_or(reference)
+        && a.get("desktop_work").is_none_or(|v| {
+            a["reply_timeout"] == 0
+                && fields(
+                    v,
+                    &[
+                        "level",
+                        "profile",
+                        "generation",
+                        "address",
+                        "revision",
+                        "work",
+                    ],
+                )
+                && v["level"] == "profile"
+                && reference(&v["profile"])
+                && reference(&v["address"])
+                && reference(&v["work"])
+                && v["generation"].as_i64().is_some_and(|n| n >= 0)
+                && v["revision"].as_i64().is_some_and(|n| n > 0)
+        })
         && a["cwd"]
             .as_str()
             .is_some_and(|s| std::env::current_dir().is_ok_and(|p| p == Path::new(s)))
@@ -226,7 +252,14 @@ fn allowed(name: &str, a: &Value) -> bool {
                 .as_str()
                 .is_some_and(|s| bridget_core::router::validate_agent_id(s).is_ok())
                 && reference(&a["id"])
-                && text_input(&a["body"])
+                && (text_input(&a["body"])
+                    || a["reply_timeout"] == 0
+                        && a["body"].as_str().is_some_and(|s| {
+                            !s.trim().is_empty()
+                                && s.len() <= MESSAGE_BODY_LIMIT
+                                && serde_json::to_vec(s)
+                                    .is_ok_and(|bytes| bytes.len() <= MESSAGE_BODY_LIMIT + 2)
+                        }))
                 && a["issued_at"].is_u64()
                 && a.get("intent")
                     .is_none_or(|v| v == "steer" && a["reply"] == false)
@@ -370,6 +403,50 @@ fn release_idle(
             code: "idle_release_unconfirmed",
             message: "La fin de la session précédente reste à vérifier. Aucun nouveau départ."
                 .into(),
+        }),
+    }
+}
+
+fn desktop_limits(
+    agent: &str,
+    instance: &str,
+    socket: &Path,
+    args: &Value,
+) -> Result<Value, ClientError> {
+    use bridget_transport::protocol::{
+        CLIENT_CONTRACT_VERSION, ClientCapability, DesktopLimitsQuery,
+    };
+    let query: DesktopLimitsQuery = serde_json::from_value(args.clone()).map_err(|_| {
+        ClientError::InvalidParams("Vérifiez le réglage demandé et son destinataire.".into())
+    })?;
+    let capability = ClientCapability::DesktopLimitsReadV1;
+    let mut connection =
+        crate::communication::client::registered_connection(agent, instance, socket)?;
+    let hello = connection.exchange(&WrapperToDaemon::ClientHello {
+        contract_version: CLIENT_CONTRACT_VERSION,
+        issuer_scope: crate::communication::issuer_scope(instance),
+        capabilities: vec![capability],
+    });
+    if !matches!(hello,Ok(DaemonToWrapper::ClientWelcome{capabilities,..}) if capabilities.contains(&capability))
+    {
+        return Err(ClientError::Technical{code:"desktop_limits_unconfirmed",message:"La liaison ne confirme pas la lecture des limites. Vérifiez la connexion et les versions du service et du Bureau.".into()});
+    }
+    match connection.send_then_wait(&WrapperToDaemon::DesktopLimitsRead {
+        query: query.clone(),
+    })? {
+        DaemonToWrapper::DesktopLimitsResult { query: echo, view }
+            if echo == query && view["rule"] == query.rule && view["revision"].is_u64() =>
+        {
+            Ok(view)
+        }
+        DaemonToWrapper::Nack { id, reason } if id == "desktop-limits" => {
+            Err(ClientError::InvalidParams(reason))
+        }
+        _ => Err(ClientError::Technical {
+            code: "desktop_limits_mismatch",
+            message:
+                "Le service n’a pas confirmé le réglage de cette sélection. Actualisez les limites."
+                    .into(),
         }),
     }
 }
@@ -553,7 +630,9 @@ fn commands(
                 tx.send(Event::Lookup { id, key })?;
                 return Ok(());
             }
-            let result = if action == "desktop_address" {
+            let result = if action == "desktop_limits_read" {
+                desktop_limits(agent, instance, socket, &args)
+            } else if action == "desktop_address" {
                 desktop_address(agent, instance, socket, &args)
             } else if action == "desktop_release_idle" {
                 release_idle(agent, instance, socket, &args)
@@ -565,8 +644,10 @@ fn commands(
                 }
                 if action == "bridget_task_continue"
                     && args.get("desktop_default_request").is_some()
+                    || action == "bridget_auto_delegate" && args.get("desktop_work").is_some()
                 {
-                    crate::mcp::execute_desktop_continue(
+                    crate::mcp::execute_desktop_mission(
+                        &action,
                         agent,
                         instance,
                         args.as_object().ok_or("Format invalide.")?,
@@ -656,26 +737,41 @@ fn route_calls(
         let result = (|| -> Result<(), Failure> {
             loop {
                 let mut line = String::new();
-                if input.by_ref().take(INPUT_LIMIT).read_line(&mut line)? == 0 {
+                if input
+                    .by_ref()
+                    .take(MESSAGE_FRAME_LIMIT)
+                    .read_line(&mut line)?
+                    == 0
+                {
                     return Ok(());
                 }
                 if !line.ends_with('\n') {
                     return Err("Requête trop longue ou interrompue.".into());
                 }
                 let call: Call = serde_json::from_str(&line)?;
-                let queue =
-                    if call.action == "desktop_address" && address_request(&call.args).is_some() {
-                        &registry.get_or_insert_with(|| start(1)).0
-                    } else if matches!(
-                        call.action.as_str(),
-                        "bridget_ledger" | "bridget_task_status"
-                    ) && allowed(&call.action, &call.args)
-                    {
-                        &tx
-                    } else {
-                        dispatch(call)?;
-                        continue;
-                    };
+                if line.len() as u64 > INPUT_LIMIT
+                    && !(call.action == "bridget_send"
+                        && call.args["reply_timeout"] == 0
+                        && allowed(&call.action, &call.args))
+                {
+                    return Err("Requête trop longue ou interrompue.".into());
+                }
+                drop(line);
+                let queue = if call.action == "desktop_limits_read" {
+                    &tx
+                } else if call.action == "desktop_address" && address_request(&call.args).is_some()
+                {
+                    &registry.get_or_insert_with(|| start(1)).0
+                } else if matches!(
+                    call.action.as_str(),
+                    "bridget_ledger" | "bridget_task_status"
+                ) && allowed(&call.action, &call.args)
+                {
+                    &tx
+                } else {
+                    dispatch(call)?;
+                    continue;
+                };
                 match queue.try_send((Instant::now(), call)) {
                     Ok(()) => (),
                     Err(mpsc::TrySendError::Full((_, call))) => busy(call.id)?,
@@ -797,7 +893,12 @@ fn handle(
     match frame {
         DaemonToWrapper::ProjectContextResult { project, .. } => {
             // Le chemin et les références du projet restent dans le relais.
-            reply(&json!({"projectChecked":project.is_some(),"personalInbox":project.is_some()}))?;
+            let scope = project
+                .as_ref()
+                .and_then(crate::agent_profile::personal::project_scope);
+            reply(
+                &json!({"projectChecked":project.is_some(),"personalInbox":project.is_some(),"limitScope":scope}),
+            )?;
         }
         DaemonToWrapper::DesktopInboxReady => reply(&json!({"personalInbox":true}))?,
         DaemonToWrapper::Deliver { message, .. } => deliver(db, &message)?,
@@ -939,7 +1040,7 @@ pub fn run() -> Result<(), Failure> {
     if agent != registered {
         return Err("Le projet a reçu une autre identité.".into());
     }
-    reply(&json!({"ready":agent,"projectCheck":true}))?;
+    reply(&json!({"ready":agent,"projectCheck":true,"longMessageV1":true}))?;
     let mut replay = Replay::open(&db)?;
     for message in replay.pending(&db)? {
         reply(&json!({"incoming":message}))?;

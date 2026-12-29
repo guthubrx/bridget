@@ -1,3 +1,4 @@
+import {checkInstructions} from './text-size.mjs'
 import {messageLabel} from './message-state.mjs'
 import {inlineNames} from './inline-name.mjs'
 import {vaultButtons} from './vault-ui.mjs'
@@ -938,7 +939,7 @@ export async function reveal(p,id,agentId=null,removedQuick=null){
 }
 function basicFields(p,a){
   return input('name','Nom dans la colonne de gauche',a.name,'required maxlength="180"')+
-    area('mandate',a.kind==='contact'?'Consignes jointes à mes messages':'Rôle et consignes',a.mandate,'maxlength="8000" placeholder="Ce que cet agent doit faire et les limites à respecter"')+
+    area('mandate',a.kind==='contact'?'Consignes jointes à mes messages':'Rôle et consignes',a.mandate,'placeholder="Ce que cet agent doit faire et les limites à respecter"')+
     select('groupId','Groupe',groups(p),a.groupId)+
     '<div class="checkedLine">'+check('pilot','Pilote',a.pilot,'Afficher la couronne et classer cet agent en premier dans son groupe.')+
     check('favorite','Épinglé',a.favorite,'Garder cet agent en tête de son dossier.')+'</div>'
@@ -947,7 +948,7 @@ function lifetime(a){
   return select('lifetime','Durée de vie',[['persistent','Permanent'],['temporary','Temporaire']],a.lifetime||'persistent')+
     note('Un agent permanent peut poursuivre une mission si Bridget confirme qu’elle est encore ouverte. Une mission temporaire s’arrête après sa réponse. Le fil reste sur le Mac.')
 }
-const fields=v=>({name:v.name,mandate:v.mandate,groupId:v.groupId||null,pilot:!!v.pilot,favorite:!!v.favorite})
+const fields=v=>({name:v.name,mandate:checkInstructions(v.mandate??''),groupId:v.groupId||null,pilot:!!v.pilot,favorite:!!v.favorite})
 function describe(kind){
   return ({
     local:'Ce modèle répond sur le Mac avec Ollama. Il reçoit uniquement le contexte du fil et vos pièces, sans accès direct au dossier.',

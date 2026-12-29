@@ -826,3 +826,62 @@ test('362 - le retrait d’un seul rappel résiste à la perte du reçu et à un
   for(const op of cancelled)assert.deepEqual(op,{action:'cancel_wake',address:q.address,revision:q.revision,schedule:q.schedule,due})
   assert.equal(s.waiting.list(f.id).length,0)
 })
+
+test('les limites du travail restent rattachées au profil et l’aperçu ne modifie rien',async t=>{
+  const {s,p,agent,bridge,receipt,owner}=personalFixture(t)
+  const rule='work_seconds',work=randomUUID(),scope={project:'b'.repeat(64),agent:receipt.address,work}
+  const q={project:p.id,level:'work',profile:agent.id,generation:0,work,rule}
+  const saved={owner,project:p.id,root:p.root,identity:p.identity,receipt}
+  const key='personalAddress:'+agent.id
+  let calls=0
+  bridge.call=async(project,action,args,guard)=>{
+    calls++
+    guard()
+    assert.equal(project.id,p.id)
+    assert.equal(action,'desktop_limits_read')
+    assert.deepEqual(args.target,{level:'profile',profile:agent.id,generation:0,address:receipt.address,revision:1,work})
+    assert.ok(['read','preview'].includes(args.operation.action))
+    const preview=args.operation.action==='preview'
+    return {rule,revision:8,scope,history:[],history_from:1,
+      local:preview?args.operation.choice:{mode:'inherit'},
+      effective:preview?{source:'work',choice:args.operation.choice}:{source:'project',choice:{mode:'off'}}}
+  }
+  await assert.rejects(bridge.limitInfo(p,q),/portée/)
+  s.setPref(key,saved)
+  for(const delta of [{action:'set'},{work:null},{level:'agent'},{rule:'permissions'},{level:'instance'},{generation:1},
+    {preview:{revision:8,choice:{mode:'off',value:2}}}]){
+    await assert.rejects(bridge.limitInfo(p,{...q,...delta}),/portée/)
+  }
+  assert.equal(calls,0)
+  assert.equal((await bridge.limitInfo(p,q)).effective.source,'project')
+  const preview={revision:8,choice:{mode:'warn',value:43200}}
+  assert.deepEqual((await bridge.limitInfo(p,{...q,preview})).effective.choice,preview.choice)
+  assert.equal((await bridge.limitInfo(p,q)).local.mode,'inherit')
+  const call=bridge.call
+  for(const delta of [{rule:'queue_messages'},{scope:{...scope,agent:randomUUID()}},{revision:null},{history:[{rule,scope:{}}]},
+    {effective:{source:'work',choice:{mode:'limit',value:1}}}]){
+    bridge.call=async(...args)=>({...await call(...args),...delta})
+    await assert.rejects(bridge.limitInfo(p,q),/portée/)
+  }
+  bridge.call=async(...args)=>{
+    const seen=await call(...args)
+    s.setPref(key,{...saved,receipt:{...receipt,revision:2}})
+    return seen
+  }
+  await assert.rejects(bridge.limitInfo(p,q),/portée/)
+})
+
+test('la liaison refuse un ancien relais ou une réponse provenant d’un autre projet',async t=>{
+  const {p,bridge}=personalFixture(t)
+  const q={project:p.id,level:'project',rule:'work_seconds'}
+  const link={limitScope:'b'.repeat(64),call:async(action,args,check)=>{
+    check()
+    return {rule:q.rule,scope:{project:'a'.repeat(64)}}
+  }}
+  bridge.session=async()=>link
+  bridge.links.set(p.identity,link)
+  await assert.rejects(bridge.limitInfo(p,q),/liaison/)
+  link.limitScope=null
+  await assert.rejects(bridge.limitInfo(p,q),/liaison/)
+  bridge.links.clear()
+})

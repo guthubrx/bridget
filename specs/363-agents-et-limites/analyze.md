@@ -10,7 +10,7 @@ Les scripts setup-plan.sh, setup-tasks.sh et check-prerequisites.sh sont absents
 
 ## Contrôles de développement avant la première livraison
 
-- T004. Le contrôle direct vérifie la capacité sur la liaison utilisée et conserve le délai décidé après déconnexion. Les témoins distinguent la notification après une seconde de la fin normale à deux secondes, puis comparent la date volontaire et le travail libre à 25 heures simulées. L'essai local contrôle l'absence de minuterie de dix minutes et l'arrêt volontaire. L'épreuve réelle de douze heures reste suivie en T027.
+- T004. Le contrôle direct vérifie la capacité sur la liaison utilisée et conserve le délai décidé après déconnexion. Les témoins distinguent la notification après une seconde de la fin normale à deux secondes, puis comparent la date volontaire et le travail libre à 25 heures simulées. L'essai local contrôle l'absence de minuterie de dix minutes et l'arrêt volontaire. Le témoin T027 s'est terminé normalement après douze heures réelles avec un fournisseur fictif.
 - T006. Le test de réveil sur deux comptes refuse le départ pendant l'épuisement du seul compte choisi. Au retour, le premier travail et sa reprise gardent le compte, le modèle, l'effort et Fast. Les contrôles hors connexion et les temps du tour complètent ce test sur données fictives.
 - T007. Sur cent demandes simulées, cent clés distinctes, douze libérations au repos et aucune annulation. Le test de commande d'arrêt sur serveur fictif vérifie qu'elle ne touche pas la demande suivante.
 - T030. Le parcours avec un reçu ouvert a révélé une coupure du libellé à 1 220 pixels. Le contrôle vérifie désormais la hauteur en plus de la largeur et exige le choix de vitesse à côté du modèle compatible.

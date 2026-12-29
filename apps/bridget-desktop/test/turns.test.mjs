@@ -473,12 +473,11 @@ for(const mode of ['liaison','taille','pièce','poste absent','tour remplacé','
     const {waiting:id}=await send(text)
     const expected={thread:f.id,target:f.target,control:control().id,text,recipient:actions.deliveryChoice(f.id)}
     actions.workspace.content=async()=>[{source:files[0]}]
-    actions.workspace.verifiedBytes=async key=>{
+    actions.workspace.verifySource=async key=>{
       assert.equal(key,files[0].id)
       reads++
       if(mode==='pièce')throw Error('Copie altérée')
       if(mode==='tour remplacé'){end();active(4)}
-      return Buffer.alloc(30)
     }
     actions.workspace.deliverParts=async parts=>{
       copies++
@@ -522,3 +521,31 @@ for(const mode of ['liaison','taille','pièce','poste absent','tour remplacé','
     }
   })
 }
+
+test('363 - Maintenant en dernière page garde les autres messages et vérifie toute la file',async t=>{
+  const {api,actions,send,store,control,end,commands,openSocket,calls,f}=sample(t,async()=>true)
+  actions.stop=(thread,turn,reserve)=>stopFollowed(actions,thread,turn,async()=>openSocket(true),reserve)
+  const ids=[]
+  for(let n=1;n<=100;n++)ids.push((await send('Message '+n)).waiting)
+  const page=api.thread({id:f.id,waitingOffset:80})
+  assert.deepEqual(page.waiting.map(r=>r.id),ids.slice(80))
+  const {id,text}=page.waiting.at(-1)
+  const expected={thread:f.id,target:f.target,control:control().id,text,recipient:page.offlineRecipient}
+  const interrupt=()=>api.held({operation:'interrupt',id,expected,generation:page.generation})
+  // Le reçu incertain est sur une page qui n’est ni la première ni la page affichée.
+  store.waiting.mark(ids[46],'unknown','Remise à vérifier')
+  await assert.rejects(interrupt(),/remise reste à vérifier/i)
+  assert.equal(commands.length,0)
+  assert.deepEqual(store.waiting.list(f.id).map(r=>r.id),ids)
+  store.waiting.mark(ids[46],'held')
+  const results=await Promise.allSettled([interrupt(),interrupt()])
+  assert.equal(results.filter(r=>r.status==='fulfilled'&&r.value?.requested).length,1)
+  assert.deepEqual(commands.map(c=>c.runId),['a3'])
+  assert.equal(calls.length,0)
+  assert.equal(api.thread({id:f.id,waitingOffset:0}).waiting[0].id,id)
+  end('interrupted')
+  await actions.release(f.id)
+  await actions.running.get(id)
+  assert.deepEqual(calls.map(c=>c.args.id),[id])
+  assert.deepEqual(store.waiting.list(f.id).map(r=>r.id),ids.slice(0,-1))
+})

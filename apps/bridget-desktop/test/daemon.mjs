@@ -1,6 +1,7 @@
 import { spawn, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { homedir } from 'node:os'
@@ -33,6 +34,29 @@ export function isolated(dir) {
     }
     assert.ok(existsSync(sock),daemon.diagnostic)
   }
+  // Jamais la console persistante du poste. La console du test choisit son
+  // propre port et partage uniquement le dossier du démon fictif.
+  async function settings(){
+    const child=start(bin,['ui','--no-open','--port','0'])
+    const lines=createInterface({input:child.stdout})
+    const [line]=await once(lines,'line',{signal:AbortSignal.timeout(5000)})
+    const address=line.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=[a-f0-9]+$/)?.[0]
+    assert.ok(address,'Console de test indisponible')
+    const {origin}=new URL(address)
+    const login=await fetch(address,{redirect:'manual',signal:AbortSignal.timeout(3000)})
+    assert.equal(login.status,303)
+    const cookie=login.headers.get('set-cookie')?.split(';')[0]
+    const token=login.headers.get('location')?.split('#bt=')[1]
+    assert.ok(cookie&&token,'Session de test indisponible')
+    return async body=>{
+      const response=await fetch(origin+'/api/settings/instance',{method:'POST',redirect:'error',
+        signal:AbortSignal.timeout(5000),body:JSON.stringify(body),
+        headers:{origin,cookie,'x-bridget-token':token,'content-type':'application/json'}})
+      const result=await response.json()
+      if(!response.ok)throw Object.assign(Error('Réglage refusé'),{refusal:result.message})
+      return result
+    }
+  }
   async function closeChildren(){
     for(const proc of children.reverse()){
       if(!proc.pid||proc.exitCode!==null||proc.signalCode!==null)continue
@@ -46,5 +70,5 @@ export function isolated(dir) {
       assert.ok(proc.exitCode!==null||proc.signalCode!==null)
     }
   }
-  return {bin,env,start,ready,closeChildren}
+  return {bin,env,start,ready,settings,closeChildren}
 }

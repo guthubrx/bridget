@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 // Bornes V1 (contracts/thread-api.md). Constantes partagées, pas d'options.
 pub(crate) const MIN_MEMBERS: usize = 2;
-pub(crate) const MAX_MEMBERS: usize = 16;
+pub(crate) const MAX_MEMBERS: usize = 256;
 pub(crate) const TITLE_MAX_CHARS: usize = 160;
 pub(crate) const BODY_MAX_BYTES: usize = 16 * 1024;
 pub(crate) const ACTION_MAX_BYTES: usize = 2048;
@@ -817,7 +817,7 @@ fn add_members(
     if candidates.is_empty() || candidates.len() > MAX_MEMBERS {
         return Err(error(
             "invalid_request",
-            "members exige de 1 à 16 UUID distincts.",
+            format!("members exige de 1 à {MAX_MEMBERS} UUID distincts."),
             false,
         ));
     }

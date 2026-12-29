@@ -436,6 +436,17 @@ export function startReceipts(){
     readProjectQuestions:({container,project})=>questions(container,{project}),
     'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
     childThread,openChildThread:openMission,drawMission:ctx=>drawMission(ctx,verdicts),openDirect,
+    async missionDialogue(key,el){
+      const m=s.mission,proof=m?.data?.dialogue,view=viewEpoch
+      if(el.disabled||!proof||m.key!==key||m.query.job!==proof.job)return
+      el.disabled=true
+      try{
+        const f=await api.missionDialogue(proof)
+        if(s.mission!==m||viewEpoch!==view)return
+        await go('refresh')
+        if(s.mission===m&&viewEpoch===view)await go('open',f.id)
+      }finally{if(el.isConnected)el.disabled=false}
+    },
     moreMission:()=>go('paintOverview',{top:$('#overview').scrollTop,more:true}),
     openChild:id=>openDirect('child:'+id),
     async finishConfirmation(){closeDialog();await go('reload');if(s.panel?.type==='directory')await go('renderPanel')},

@@ -1,3 +1,4 @@
+import {checkLocalContext} from '../renderer/text-size.mjs'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -236,9 +237,6 @@ export class Local {
     requireThat(!detail.remote_model&&!detail.remote_host,'Le modèle indiqué nécessite un service distant.')
     if(vision)requireThat(detail.capabilities?.includes('vision'),'Ce modèle ne sait pas lire les images. Changez de modèle ou retirez la pièce.')
   }
-  history(store,f,agent){
-    return store.contextHistory(f,agent.id,10).map(m=>({role:m.role,content:m.body.slice(-5000)}))
-  }
   async chat(key,input,files,partial,check){
     const abort=new AbortController()
     this.active.set(key,abort)
@@ -246,7 +244,7 @@ export class Local {
       const images=await this.workspace.imageData(files)
       const messages=structuredClone(input.messages)
       if(images.length)messages.at(-1).images=images
-      requireThat(messages.reduce((n,m)=>n+m.content.length,0)<150000,'Ce message et les pièces dépassent la limite locale. Réduisez le contexte.')
+      checkLocalContext(messages)
       check?.()
       const response=await request('chat',{...input,messages,stream:true,think:false},
         abort.signal)

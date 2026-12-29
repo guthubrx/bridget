@@ -1,7 +1,7 @@
 import {immediateGesture} from './shortcuts.mjs'
 import {submissionEnvelope} from './envelope.mjs'
 import {guardText} from './secret-text.mjs'
-import {storedLimit,partSize,downloadSize,fileCount,fileHint} from './piece-limits.mjs'
+import {pieceLimit,imageLimit,partSize,downloadSize,checkFileCount,checkPieceSize} from './piece-limits.mjs'
 // Une seule interface. L'adresse réseau et les certificats des postes restent
 // dans le service. Un changement de poste ouvre une nouvelle vue sans rejouer.
 // L’identifiant HTML desktop est également exposé par le navigateur.
@@ -30,9 +30,12 @@ export function takeSentRequest(thread,request){
 }
 // Demandes parties de cette fenêtre dont la réponse n'est pas encore arrivée.
 export const sentRequests=thread=>[...requestsSentHere].filter(([,to])=>to===thread).map(([key])=>key)
-const critical=new Set(['agent','newThread','draft','editThread','removeThread','back','changeTarget','link','transform','send','previewProtected','sendProtected','attachIncoming','intervene','decision','fork','held','silenioForget','silenioRestoreMessage','silenioSaveScope'])
+const critical=new Set(['agent','newThread','draft','editThread','removeThread','back','changeTarget','link','transform','send','previewProtected','sendProtected','attachIncoming','intervene','decision','fork','missionDialogue','held','silenioForget','silenioRestoreMessage','silenioSaveScope'])
 function remember(name,data){
-  if(name==='tree')for(const a of data.agents)generations.set(a.id,a.generation||0)
+  if(name==='tree'){
+    uploadRoomStation=data.uploadRoomV1===true?current:null
+    for(const a of data.agents)generations.set(a.id,a.generation||0)
+  }
   if(name==='thread'||name==='newThread'){
     threads.set(data.id,data.agent)
     for(const job of data.jobs||[])jobs.set(job.key,data.agent)
@@ -42,6 +45,7 @@ function remember(name,data){
   return data
 }
 function scoped(name,params){
+  if(name==='thread'&&params.waitingOffset===undefined)params={...params,waitingOffset:0}
   if(current?.id&&!localOnly.has(name)&&!['overview','subscription'].includes(name))params={...params,_expectedStation:current.id}
   if(!critical.has(name)||params.generation!=null)return params
   const owner=name==='agent'?params.data?.id:name==='newThread'?params.agent:name==='transform'||name==='silenioRestoreMessage'?messages.get(params.id):
@@ -72,7 +76,7 @@ async function original(id,file){
     const bytes=Uint8Array.fromBase64?Uint8Array.fromBase64(row.data):Uint8Array.from(atob(row.data),c=>c.charCodeAt(0))
     // Les postes précédents renvoient le fichier entier à la première demande.
     if(!piece){piece=row;size=row.size??bytes.length}
-    if(!Number.isSafeInteger(size)||size>storedLimit||size<0||row.name!==piece.name||row.mime!==piece.mime||
+    if(!Number.isSafeInteger(size)||size>pieceLimit(piece.name,piece.mime)||size<0||row.name!==piece.name||row.mime!==piece.mime||
       row.digest!==piece.digest||(row.offset??0)!==offset||(row.size??bytes.length)!==size||
       bytes.length!==(row.offset===undefined?size:Math.min(size-offset,downloadSize)))throw Error('Pièce incomplète. Relancez le téléchargement.')
     parts.push(bytes)
@@ -93,7 +97,7 @@ const pictureKey=(id,file)=>JSON.stringify([current?.id,id,file])
 function rememberImage(key,blob){
   if(!/^image\/(png|jpeg|gif|webp)$/.test(blob.type))return null
   if(previews.has(key))return previews.get(key).src
-  while(previews.size>=60||previewBytes+blob.size>2*storedLimit){
+  while(previews.size>=60||previewBytes+blob.size>2*imageLimit){
     const [old,entry]=previews.entries().next().value
     URL.revokeObjectURL(entry.src)
     previewBytes-=entry.size
@@ -251,7 +255,8 @@ async function submitOffline({attempted,...params},station){
     if(loggingOut||readOnly)throw Error('Envoi suspendu pendant la déconnexion.')
     const result=await invoke('queueOffline',params,station)
     if(result?.key===key&&result.thread===thread&&
-      (result.accepted===true&&!result.requiresReview||result.accepted===false&&result.requiresReview===true))return result
+      (result.accepted===true&&!result.requiresReview||result.accepted===false&&
+        (result.requiresReview===true||Number.isSafeInteger(result.queueFull)&&result.queueFull>0)))return result
     throw Error('Reçu du message incomplet.')
   }catch(error){
     if([401,403,429].includes(error?.status)||loggingOut||readOnly||!globalThis.crypto?.subtle)throw error
@@ -301,8 +306,34 @@ function encoded(blob){
     reader.readAsDataURL(blob)
   })
 }
+let uploadRoomStation
+export async function uploadSelection(id,items,existing,progress,initial=current){
+  checkFileCount(items,existing)
+  let selectionBytes=0
+  for(const {blob,name} of items){
+    checkPieceSize(name,blob.size,blob.type)
+    selectionBytes+=blob.size
+  }
+  function check(){
+    if(initial!==current||readOnly)throw Error('Le poste actif n’est plus disponible. Vérifiez le fil avant de joindre la pièce.')
+  }
+  check()
+  // Le poste qui stocke la sélection peut différer du portail. Cette
+  // vérification ne réserve pas de place et ne transmet aucun contenu.
+  if(selectionBytes&&initial&&uploadRoomStation===initial){
+    const row=await call('uploadPart',scoped('uploadPart',{id,selectionBytes}),initial.local?'':initial.id)
+    if(row?.selectionBytes!==selectionBytes)throw Error('Espace disponible non confirmé. Aucune pièce transmise.')
+    check()
+  }
+  const files=[]
+  for(const {blob,name} of items){
+    files.push(await uploadFile(id,blob,name,progress))
+    check()
+  }
+  return files
+}
 export async function uploadFile(id,file,name=file.name,progress){
-  if(file.size>storedLimit)throw Error(fileHint)
+  checkPieceSize(name,file.size,file.type)
   const initial=current,station=current?.local?'':current?.id||''
   function check(){
     if(initial!==current||readOnly)throw Error('Le poste actif n’est plus disponible. Vérifiez le fil avant de joindre la pièce.')
@@ -318,7 +349,16 @@ export async function uploadFile(id,file,name=file.name,progress){
       const next=Math.min(total,at+partSize)
       const data=await encoded(new Blob([new Uint8Array(source,at,next-at)]))
       check()
-      const row=await call('uploadPart',scoped('uploadPart',{id,name,transfer,total,at,digest,data}),station)
+      const block=scoped('uploadPart',{id,name,transfer,total,at,digest})
+      let row
+      try{row=await call('uploadPart',{...block,data},station)}
+      catch(error){
+        check()
+        if(!error.transportInterrupted||loggingOut||globalThis.navigator?.onLine===false)throw error
+        // Une seule consultation du même bloc, jamais une seconde écriture.
+        row=await call('uploadPart',{...block,pieceStatus:true},station).catch(()=>null)
+        if(!row)throw error
+      }
       check()
       if(next===total&&row?.id&&row.size===total&&row.name===name){
         if(row.mime?.startsWith('image/'))rememberImage(pictureKey(id,row.id),new Blob([source],{type:row.mime}))
@@ -335,7 +375,8 @@ export async function uploadFile(id,file,name=file.name,progress){
   check()
   return call('upload',scoped('upload',{id,name,data}),station)
 }
-function upload({id},progress){
+function upload({id,existing=0},progress){
+  const initial=current
   return new Promise((resolve,reject)=>{
     const input=document.createElement('input')
     input.type='file'
@@ -343,11 +384,8 @@ function upload({id},progress){
     input.oncancel=()=>resolve([])
     input.onchange=async()=>{
       try{
-        const list=Array.from(input.files)
-        if(list.length>fileCount||list.some(f=>f.size>storedLimit))throw Error(fileHint)
-        const files=[]
-        for(const file of list)files.push(await uploadFile(id,file,file.name,progress))
-        resolve(files)
+        const items=Array.from(input.files,blob=>({blob,name:blob.name}))
+        resolve(await uploadSelection(id,items,existing,progress,initial))
       }catch(error){reject(error)}
     }
     input.click()

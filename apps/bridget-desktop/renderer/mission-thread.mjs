@@ -21,7 +21,9 @@ export async function drawMission({area,put,active,more},verdicts){
   let data=await api.subagents({...m.query,from})
   if(!valid())return
   const pending=data.phase==='accepted'&&!m.query.job
-  const write=pending||done(data)?'':button('openDirect','MessageSquareText','Écrire en direct','Ouvrir un échange séparé avec le sous-agent.','small outlined',m.key)
+  const write=data.dialogue?button('missionDialogue','MessagesSquare','Poursuivre la discussion',
+    'Retrouver la question et la réponse dans un fil indépendant, sans relancer la mission ni reprendre ses droits.','small outlined',m.key):
+    pending||done(data)?'':button('openDirect','MessageSquareText','Écrire en direct','Ouvrir un échange séparé avec le sous-agent.','small outlined',m.key)
   const intro='<div class="line wrap"><span class="ovQuiet">Mission confiée par '+esc(m.owner)+'</span><span class="gap"></span>'+write+'</div>'
   if(!Array.isArray(data?.events)){
     put('<div class="transcript">'+intro+note('Ce poste ne fournit pas encore le journal de mission. Vous pouvez ouvrir un échange direct.')+'</div>')

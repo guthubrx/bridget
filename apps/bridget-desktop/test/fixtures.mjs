@@ -83,6 +83,13 @@ export function fixtures(dir){
       'if(op==="brief"&&fs.existsSync(dir+"/proof.json"))out.brief.item.preuvesVisuelles=JSON.parse(fs.readFileSync(dir+"/proof.json"));\n'+
       'if(op==="source"){const [, , ,mediaId,mode,fichier]=process.argv;if(!/^[a-f0-9]{64}$/.test(mediaId)||mode!=="--output"||!fichier.includes("bridget-piece-"))process.exit(4);const bytes=fs.readFileSync(dir+"/"+mediaId);fs.writeFileSync(fichier,bytes,{flag:"wx"});out.source={mediaId,fichier,octets:bytes.length}}\n'+
       'if(op==="desktop-access"&&(process.argv.length!==4||process.argv[3]!=="full"))process.exit(4);'+
+      'if(op==="task"&&process.argv[3]==="history"){'+
+        'const [row]=out.task.items;const {child,owner,task_id}=row;const seq=Number(process.argv[5]);'+
+        'if(process.argv[4]!==child||![1,3].includes(seq)||process.argv[6]!=="--json")process.exit(4);'+
+        'const entries=[{seq:seq,event:"update",message_id:"mission",payload:{kind:"text",content:seq===1?"Les façades sont ":"alignées."}}];'+
+        'out.task={agent:child,owner,task_id,round:1,message_id:"mission",closed:false,machine:"Atelier",'+
+        'question:"Vérifie les façades du quartier.",answer:null,journal:{agent:child,task_id,entries,next_seq:seq+2,'+
+        'complete:seq===3,notices:seq===1?["excerpt_limit: suite"]:[]}};}'+
       'if(op==="questions"&&process.argv[3]==="list")out.questions.items[0].owner=process.argv[4];'+
       'if(op==="questions"&&process.argv[3]==="answer"){const a=JSON.parse(require("node:fs").readFileSync(process.argv.at(-1)));if(a.suite.selected[0]!=="initial")process.exit(3);require("node:fs").appendFileSync('+JSON.stringify(join(dir,'calls'))+',"traitée\\n");}'+
       'if(!Object.hasOwn(out,op))process.exit(1);console.log(JSON.stringify(out[op]));\n'

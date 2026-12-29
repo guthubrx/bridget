@@ -1075,6 +1075,7 @@ pub(super) fn on_client_hello(
                     capability,
                     ClientCapability::CommunicationProjectsV1
                         | ClientCapability::DesktopAddressV1
+                        | ClientCapability::DesktopLimitsReadV1
                         | ClientCapability::UserInputV1
                         | ClientCapability::ThreadMembersV1
                         | ClientCapability::SpecialistsV1
@@ -1472,6 +1473,8 @@ pub(super) fn on_daemon_identity_request(
                 "worker_execution_status_v1".to_string(),
                 "session_resume_v1".to_string(),
                 "desktop_duration_v1".to_string(),
+                "desktop_long_message_v1".to_string(),
+                "desktop_work_limits_v1".to_string(),
                 "worker_session_resume_v1".to_string(),
                 "worker_neutral_context_v1".to_string(),
                 "worker_program_compatibility_v1".to_string(),
@@ -4062,6 +4065,7 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::LedgerSearch { .. }
                 | WrapperToDaemon::LedgerRead { .. }
                 | WrapperToDaemon::DesktopAddress { .. }
+                | WrapperToDaemon::DesktopLimitsRead { .. }
                 | WrapperToDaemon::ObservedActivity { .. }
                 | WrapperToDaemon::ObservationCapabilities { .. }
                 | WrapperToDaemon::ObservationGap { .. }
@@ -4130,6 +4134,7 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::ControlStateRead { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
                 | WrapperToDaemon::DelegationJournalRead { .. }
+                | WrapperToDaemon::DelegationContactRead { .. }
                 | WrapperToDaemon::DelegationHaltSet { .. }
                 | WrapperToDaemon::DelegationCancel { .. }
                 | WrapperToDaemon::WakeRequest { .. }
@@ -4232,6 +4237,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::HumanInboxResolve { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
                 | WrapperToDaemon::DelegationJournalRead { .. }
+                | WrapperToDaemon::DelegationContactRead { .. }
                 | WrapperToDaemon::DelegationHaltSet { .. }
                 | WrapperToDaemon::DelegationCancel { .. }
 
@@ -4256,6 +4262,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::HumanInboxResolve { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
                 | WrapperToDaemon::DelegationJournalRead { .. }
+                | WrapperToDaemon::DelegationContactRead { .. }
                 | WrapperToDaemon::DelegationHaltSet { .. }
                 | WrapperToDaemon::DelegationCancel { .. }
 
@@ -4276,6 +4283,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::HumanInboxResolve { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
                 | WrapperToDaemon::DelegationJournalRead { .. }
+                | WrapperToDaemon::DelegationContactRead { .. }
                 | WrapperToDaemon::DelegationHaltSet { .. }
                 | WrapperToDaemon::DelegationCancel { .. }
  => None,
@@ -4381,6 +4389,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::LedgerSearch { .. }
                 | WrapperToDaemon::LedgerRead { .. }
                 | WrapperToDaemon::DesktopAddress { .. }
+                | WrapperToDaemon::DesktopLimitsRead { .. }
                 | WrapperToDaemon::ObservedActivity { .. }
                 | WrapperToDaemon::ObservationCapabilities { .. }
                 | WrapperToDaemon::ObservationGap { .. }
@@ -4480,6 +4489,7 @@ pub(super) fn client_refusal(
                     | WrapperToDaemon::HumanInboxResolve { .. }
                     | WrapperToDaemon::DelegationOverviewRead { .. }
                     | WrapperToDaemon::DelegationJournalRead { .. }
+                    | WrapperToDaemon::DelegationContactRead { .. }
                     | WrapperToDaemon::DelegationHaltSet { .. }
                     | WrapperToDaemon::DelegationCancel { .. }
             ) =>

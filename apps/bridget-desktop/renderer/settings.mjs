@@ -1,3 +1,4 @@
+import {limitControls} from './limit-controls.mjs'
 import {checkConnection,versionsFor} from './checks.mjs'
 import {frameSummary} from './timings.mjs'
 import {families,preferred,rememberLink} from './link-choice.mjs'
@@ -389,7 +390,7 @@ function humanRpcName(name,kind){
 
 async function execution(host){
   const p=s.p
-  const retentionVal=String([1,7,30].includes(Number(s.prefs.retentionDays))?Number(s.prefs.retentionDays):7)
+  const retentionVal=s.prefs.retentionDays==='off'?'off':String([1,7,30].includes(Number(s.prefs.retentionDays))?Number(s.prefs.retentionDays):7)
   host.innerHTML='<div class="linkSetting launchSetting"><div><strong>Lancer des agents depuis Bridget Desktop</strong><small>'+
     (s.launch?'Accès complet autorisé sur ce poste, pour tous les projets. Les agents travaillent sans demander d’autorisation.':
       'Aucun agent ne peut démarrer tant que l’accès complet n’est pas autorisé. Un seul accord vaut pour tous les projets de ce poste.')+'</small></div>'+
@@ -400,7 +401,7 @@ async function execution(host){
     head('Entretien automatique du stockage','Le Bureau conserve vos messages, vos réponses, vos pièces jointes et vos résumés vocaux. Le délai concerne les sorties volumineuses des outils et les journaux intermédiaires des missions terminées.')+
     '<div class="stack retentionBlock">'+
       select('retentionDays','Durée de conservation des détails techniques',[
-        ['1','24 heures'],['7','7 jours (recommandé)'],['30','30 jours']
+        ['1','24 heures'],['7','7 jours (recommandé)'],['30','30 jours'],['off','Désactiver le ménage automatique']
       ],retentionVal)+
       '<div class="retentionStatus" role="status">'+waiting('Lecture de l’état du stockage')+'</div>'+
       '<div class="line wrap"><button type="button" class="bt outlined" data-run-retention>'+icon('Sparkles',15)+'Nettoyer maintenant</button></div>'+
@@ -426,10 +427,11 @@ async function execution(host){
       if(retentionStatusBox.isConnected)retentionStatusBox.innerHTML=errorHtml(e)
     }
   }
+  const parseRetention=value=>value==='off'?'off':Number(value)
   retentionSelect.onchange=async()=>{
     retentionSelect.disabled=true
     try{
-      await write({retentionDays:Number(retentionSelect.value)})
+      await write({retentionDays:parseRetention(retentionSelect.value)})
       await refreshStorageView()
       toast('Durée de conservation enregistrée.')
     }catch(e){fail(e)}
@@ -439,7 +441,7 @@ async function execution(host){
     runBtn.disabled=true
     runBtn.lastChild.textContent='Entretien en cours…'
     try{
-      const res=await api.storageMaintenance({action:'run',retentionDays:Number(retentionSelect.value)})
+      const res=await api.storageMaintenance({action:'run',retentionDays:parseRetention(retentionSelect.value)})
       const r=res?.lastRun
       await refreshStorageView()
       if(res?.skipped==='transfer_active')toast('Entretien interrompu. Relancez-le après le transfert de l’agent.')
@@ -676,6 +678,7 @@ function settings(id='',node){
     notices(),
     section('project','Projets','Travail','compass',10,['liaisons','agents','groupe','icône','logo','voix','Bridget','Kairn','Iris','connexion','autorisation'],(host,ctx)=>projectsPane(host,ctx,selectedProject,project)),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser','rétention','ménage','stockage','purge'],execution),
+    section('limits','Limites','Travail','sliders',12,['seuil','prévenir','limiter','file','messages','plafond','hériter','attente','durée','missions','heures','rubriques','modèles','quota','brouillon','pièces','délégations','plan','lot','réveils','rappels','collectif','conservation','stockage','parole','portail','session','flux'],limitControls),
     section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
     section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
     ...(stations?.tools||stations?.toolsOrigin?[section('service','Gestion du service','Bridget','sliders',22,
@@ -724,7 +727,9 @@ function settings(id='',node){
       if(timings)perfRows.push('<details><summary>Délais observés, seuils à 95 % et à 99 %</summary>'+
         note('Mesures récentes du poste et de cette fenêtre. Les reçus incluent le temps de vérification. Les étapes sans mesure sont masquées.')+timings+'</details>')
       if(st?.dbBytes>0){
-        perfRows.push('<div class="detail"><span>Stockage local des conversations</span><strong>'+humanBytes(st.dbBytes)+(st.retentionDays?' · ménage à '+st.retentionDays+(st.retentionDays>1?' jours':' jour'):'')+'</strong></div>')
+        const retentionNote=st.retentionDays==='off'?' · ménage automatique désactivé':
+          st.retentionDays?' · ménage à '+st.retentionDays+(st.retentionDays>1?' jours':' jour'):''
+        perfRows.push('<div class="detail"><span>Stockage local des conversations</span><strong>'+humanBytes(st.dbBytes)+retentionNote+'</strong></div>')
       }
       const slowByLabel=new Map()
       for(const item of sum?.slowestRecent||[]){

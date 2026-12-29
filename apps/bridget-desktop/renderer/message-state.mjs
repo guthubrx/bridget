@@ -36,5 +36,6 @@ export function heldCaption(row,control){
     return 'Envoi · Après la réponse, interruption indisponible'
   return control?'Envoi · Après la réponse':'Envoi · En file'
 }
-export const localCaption=r=>r.review?'Bloqué · Vérifiez le destinataire':
+export const localCaption=r=>r.queueFull?'Bloqué · File pleine, en attente d’une place':
+  r.review?'Bloqué · Vérifiez le destinataire':
   r.attempted?'Bloqué · Remise à vérifier':'Envoi · Hors connexion'

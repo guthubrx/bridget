@@ -2,6 +2,12 @@
 // Aucun message, texte ou droit n'est copié ici. Le maître conserve l'adresse.
 export function installProfileAddresses(db){
   db.exec(`
+    CREATE TABLE IF NOT EXISTS mission_dialogues(
+      job TEXT PRIMARY KEY REFERENCES jobs(key) ON DELETE CASCADE,
+      task TEXT NOT NULL UNIQUE, child TEXT NOT NULL, result INTEGER NOT NULL, digest TEXT NOT NULL,
+      profile TEXT NOT NULL UNIQUE REFERENCES agents(id) ON DELETE CASCADE,
+      thread TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS profile_address_changes(
       profile TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
       project TEXT NOT NULL, identity TEXT NOT NULL, root TEXT NOT NULL,

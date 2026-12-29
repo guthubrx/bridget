@@ -100,9 +100,11 @@ def sockets(*flags):
             yield pid, name, fd, tag[1:]
 
 
-def web(pid, name):
-    if not re.match(r'^(node|next-server|deno|bun|python|php|ruby|vite|uvicorn|gunicorn|http-server|serve|dotnet)', name, re.I):
-        return False
+def web_program(name):
+    return re.match(r'^(node|next-server|deno|bun|python|php|ruby|vite|uvicorn|gunicorn|http-server|serve|dotnet)', name, re.I) is not None
+
+
+def web(pid):
     command = subprocess.check_output(['/bin/ps' if MAC else '/usr/bin/ps', '-ww', '-p', str(pid),
                                        '-o', 'command='], stderr=subprocess.DEVNULL, timeout=2).decode(errors='replace')
     if re.search(r'--(?:inspect|debug|remote-debugging)|\b(?:devtools|jupyter|electron|debugpy|redis|mcp-server)\b', command, re.I):
@@ -118,15 +120,14 @@ def discover(roots):
     candidates = []
     for pid, name, fd, endpoint in sockets('-iTCP', '-sTCP:LISTEN'):
         m = re.fullmatch(r'(\*|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):([0-9]+)', endpoint)
-        if not m or not fd.isdigit():
+        if not m or not fd.isdigit() or not web_program(name):
             continue
         port = int(m[2])
         if port < 1024 or port in RESERVED or 9222 <= port <= 9239:
             continue
         try:
             born = identity(pid)[1]
-            if web(pid, name):
-                candidates.append((pid, fd, port, str(born), '::1' if m[1].startswith('[') else '127.0.0.1'))
+            candidates.append((pid, fd, port, str(born), '::1' if m[1].startswith('[') else '127.0.0.1'))
         except (OSError, subprocess.SubprocessError):
             continue
     if not candidates:
@@ -143,8 +144,18 @@ def discover(roots):
         project = next((i for i, d in projects if len(d.parts) >= 3 and d != HOME and cwd.is_relative_to(d)), -1)
         if project < 0 and not agent(pid):
             continue
+        # Ne lire la commande qu'après avoir établi la portée du projet.
+        # Si le processus a été remplacé pendant l'examen, ne rien publier.
+        try:
+            if not web(pid):
+                continue
+            folder = cwd.stat()
+            if str(identity(pid)[1]) != birth:
+                continue
+        except (OSError, subprocess.SubprocessError):
+            continue
         results.append(dict(pid=pid, birth=birth, fd=fd, host=host, port=port, project=project,
-                            directory=str(cwd.stat().st_dev)+'.'+str(cwd.stat().st_ino)))
+                            directory=f'{folder.st_dev}.{folder.st_ino}'))
     return results[:64]
 
 

@@ -1,6 +1,7 @@
+import {checkDraft} from './text-size.mjs'
 import {marker,scanSecrets} from './secret-text.mjs'
 import { esc } from './escape.mjs'
-import {storedLimit,fileCount,fileHint} from './piece-limits.mjs'
+import {checkFileCount,checkPieceSize} from './piece-limits.mjs'
 
 const CUBE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>'
 const FILE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>'
@@ -209,11 +210,12 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
 
   async function uploadBlobs(blobs) {
     if (!blobs.length || field.readOnly) return
-    if(blobs.length>fileCount||blobs.some(b=>b.size>storedLimit))throw Error(fileHint)
+    checkFileCount(blobs)
     const list = []
     for (const blob of blobs) {
       const ext = blob.type === 'image/jpeg' ? '.jpg' : blob.type === 'image/webp' ? '.webp' : blob.type === 'image/gif' ? '.gif' : '.png'
       const name = blob.name && blob.name !== 'image.png' ? blob.name : 'capture-' + Date.now() + ext
+      checkPieceSize(name,blob.size,blob.type)
       list.push({blob,name})
     }
     await onFiles(list)
@@ -230,13 +232,11 @@ export function attachRichComposer({ field, composerEl, tokenHost, projectId, ap
     const a=field.selectionStart,b=field.selectionEnd
     const chunk=scanSecrets(data)
     const inserted=field.value.slice(0,a)+data+field.value.slice(b)
+    try{checkDraft(inserted.replace(/\r\n?/g,'\n'))}
+    catch(error){e.preventDefault();onError(error);return true}
     const scanned=scanSecrets(inserted)
     if(chunk.text===data&&scanned.text===inserted)return false
     e.preventDefault()
-    if(inserted.length>field.maxLength){
-      onError(Error('Texte trop long. Collez une seule valeur à la fois.'))
-      return true
-    }
     const match=scanned.text!==inserted?scanned:chunk
     if(match.many){
       onError(Error('Trop de valeurs confidentielles. Isolez celle à utiliser avec /secret.'))

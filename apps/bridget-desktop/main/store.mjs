@@ -1,3 +1,5 @@
+import {checkFileCount} from '../renderer/piece-limits.mjs'
+import {checkDraft,checkInstructions,checkHandoff} from '../renderer/text-size.mjs'
 import { installPersonalWakes } from './personal-wake.mjs'
 import { installProfileAddresses } from './profile-addresses.mjs'
 import {waitingStates} from '../renderer/turn-states.mjs'
@@ -772,7 +774,7 @@ export class Store {
       const match=this.one('SELECT * FROM agents WHERE project=? AND address=?',project,address)
       if(match) return match
     }
-    requireThat(typeof (row.mandate??'')==='string' && (row.mandate??'').length<=8000,'Consignes trop longues.')
+    checkInstructions(row.mandate??'')
     requireThat(['persistent','temporary'].includes(row.lifetime),'Durée de vie invalide.')
     this.run(`INSERT INTO agents(id,project,name,kind,address,groupId,pilot,favorite,mandate,options,lifetime) VALUES(?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET name=excluded.name,groupId=excluded.groupId,pilot=excluded.pilot,
@@ -908,7 +910,8 @@ export class Store {
     writable(this,target)
     requireThat(a.project===f.project,'Choisissez un agent du même projet.')
     // Sans extrait choisi, l'agent poursuit la conversation telle quelle.
-    requireThat(context===null&&target===f.target||typeof context==='string' && context.length<=12000,'Contexte trop long.')
+    if(context===null)requireThat(target===f.target,'Choisissez un extrait pour changer de destinataire.')
+    else checkHandoff(context)
     // Changer de modèle garde l'agent : seul un changement d'agent peut être annulé.
     const same=target===f.target
     const history=same?f.history:f.history.concat({target:f.target,options:f.options,handoff:f.handoff}).slice(-10)
@@ -960,7 +963,8 @@ export class Store {
   draft(id,version,draft){
     guardText(draft?.text)
     draft={files:[],...draft}
-    requireThat(typeof draft.text==='string' && draft.text.length<=150000 && Array.isArray(draft.files) && draft.files.length<=12,'Brouillon trop volumineux.')
+    checkDraft(draft.text)
+    checkFileCount(draft.files)
     const change=this.run('UPDATE threads SET draft=?, version=version+1 WHERE id=? AND version=?',json(draft),id,version)
     if(change.changes!==1)throw Object.assign(Error('Brouillon modifié ailleurs. Choisissez la version à conserver.'),{status:409})
     return {version:version+1}
@@ -1006,7 +1010,7 @@ export class Store {
     this.run('UPDATE threads SET updated=? WHERE id=?',Date.now(),thread)
     return r.lastInsertRowid
   }
-  thread(id,before,around) {
+  thread(id,before,around,waitingOffset=0) {
     const f=this.getThread(id)
     const anchor=(before||around)?this.one('SELECT id,time FROM messages WHERE thread=? AND id=?',id,before||around):null
     if(before||around)requireThat(anchor,'Le point de lecture n’appartient pas à ce fil.')
@@ -1045,7 +1049,7 @@ export class Store {
     // Une réponse importée peut se terminer sans notification locale.
     // Ne jamais acquitter un message qui ne figure pas sur la page renvoyée.
     const unseenReply=!before&&last&&this.unseenReply(id,last.id)
-    return {...f,messages,jobs,...(unseenReply?{unseenReply}:{}),voiceManaged:this.voiceFollow.managed(id),waiting:this.waiting.list(id),silenioActiveHandle:Boolean(silenioThread?.handle),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+    return {...f,messages,jobs,...(unseenReply?{unseenReply}:{}),voiceManaged:this.voiceFollow.managed(id),...(waitingOffset===null?{waiting:this.waiting.list(id)}:this.waiting.page(id,waitingOffset)),silenioActiveHandle:Boolean(silenioThread?.handle),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
       hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
       hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
   }

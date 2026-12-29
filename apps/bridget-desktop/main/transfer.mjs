@@ -1,3 +1,4 @@
+import {directLimit} from './direct-piece.mjs'
 import { resolveStoredThread } from './silenio.mjs'
 // Une passation ne lance pas de travail. Toute reprise utilise le même identifiant.
 // Le destinataire ne peut jamais décider seul que la source s'est retirée.
@@ -9,6 +10,8 @@ import { custody,writable } from './custody.mjs'
 import { requireThat,uuid } from './store.mjs'
 import { enabled } from './bridge.mjs'
 import { buildParcel,stageParcel,importParcel,verifyParcel,inspectFiles,parcelLimit,saveRetired } from './parcel.mjs'
+
+import {storedLimit,imageLimit} from '../renderer/piece-limits.mjs'
 
 const page=2*1024*1024
 const bad='La preuve de transfert ne correspond pas au poste et à la version attendus.'
@@ -213,6 +216,10 @@ export class Transfer {
     const checked=await this.mesh.manage(meta.target,{action:'check',meta})
     requireThat(checked?.status==='allowed'&&typeof checked.root==='string'&&checked.root&&
       (q.destinationRoot===undefined||checked.root===q.destinationRoot),'Le dossier d’arrivée ne correspond pas au choix affiché. Actualisez la liste.')
+    if(counts.largest>storedLimit)requireThat(Number.isSafeInteger(checked.directParcelV1)&&checked.directParcelV1>=counts.largest,
+      'Mettez à jour le poste de destination avant de transférer ce profil avec une pièce de plus de 50 Mio.')
+    else requireThat(counts.largest<=imageLimit||Number.isSafeInteger(checked.fileBytes)&&checked.fileBytes>=counts.largest,
+      'Mettez à jour le poste de destination avant de transférer ce profil. Un fichier dépasse 32 Mio.')
     meta.destinationRoot=checked.root
     this.s.transaction(()=>{
       writable(this.s,a.id,meta.generation)
@@ -344,7 +351,7 @@ export class Transfer {
           (token.kind==='contact'?uuid(token.address):!token.address)&&
           (token.mode==='same'||token.kind==='contact'&&['auto','local'].includes(token.mode)),bad)
         const project=await this.destination(token)
-        if(check)return {status:'allowed',root:project.root}
+        if(check)return {status:'allowed',root:project.root,fileBytes:storedLimit,directParcelV1:directLimit}
       }
       requireThat(isHash(token.hash)&&Number.isSafeInteger(token.size)&&token.size>0&&token.size<=parcelLimit,bad)
       const file=this.path(token.id,'.in'),stage=this.path(token.id,'.stage')

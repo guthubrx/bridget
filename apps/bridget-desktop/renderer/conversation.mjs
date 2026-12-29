@@ -1,3 +1,5 @@
+import {contactSection,mountContactHistory} from './contact-history.mjs'
+import {secondsLabel} from './limit-values.mjs'
 import {messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
@@ -16,10 +18,10 @@ import { publishedSteps } from './story.mjs'
 import { openLightbox } from './lightbox.mjs'
 import { readEnvelope,relayTarget,withoutRelay } from './envelope.mjs'
 import { echoes } from './echoes.mjs'
-import { forkMark,messageGestures,refChips,refreshAside } from './branches.mjs'
+import { forkMark,messageGestures,refChips,refreshAside,queuePages } from './branches.mjs'
 import { startSelection } from './selection.mjs'
 import { newPhrases,wholeNotes } from './narration.mjs'
-import { outboxRows,changeOutbox } from './outbox.mjs'
+import { outboxRows,outboxPage,changeOutbox } from './outbox.mjs'
 import { takeSpeaker,hasSpeaker,freeSpeaker } from './speaker.mjs'
 import { stopFollowPlayback,connectVoice,followBusy } from './follow-voice.mjs'
 import { assistantSilenioBadge, assistantSilenioWarning, userSilenioBadge } from './silenio-ui.mjs'
@@ -308,6 +310,7 @@ function active(j){
     icon(problem?'CircleAlert':j.phase==='cancelled'?'CircleStop':done(j)?'CircleCheck':j.phase==='working'?'CircleDashed':'Clock3',15)+
     '<strong>'+esc(show+messageCaption(j))+'</strong></div>'+
     (reason?'<p class="reason">'+esc(reason)+'</p>':'')+
+    (j.phase==='working'&&j.details.durationWarning?'<p class="note" role="status">Le seuil de '+esc(secondsLabel(j.details.durationWarning))+' est atteint. Le travail continue.</p>':'')+
     publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||'')+'</div>'+
     (j.details.pending||[]).map(p=>'<div class="need">'+icon('MessageCircleQuestion',15)+esc(p.summary||'Autorisation demandée')+'</div>').join('')+
     '<div class="line wrap jobActions">'+button('receipt',intervention?'MessageCircleQuestion':'ListChecks',intervention?'Examiner la demande':'Détails',
@@ -385,14 +388,18 @@ function outgoing(f){
   if(f.messages.some(m=>m.job===key)||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
   return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">Envoi</div></div>'
 }
+let localSelection=null
 function localMessages(f){
-  return outboxRows(f.id).filter(r=>!f.messages.some(m=>m.job===r.key)&&!f.waiting?.some(w=>w.id===r.key))
-    .map(r=>['local-'+r.key,'<div class="mine localMessage"><div class="mineText">'+esc(r.text)+'</div>'+
+  const page=outboxPage(f,localSelection?.thread===f.id?localSelection.offset:undefined)
+  if(page.total<=page.size||localSelection?.thread!==f.id)localSelection=null
+  const messages=page.rows.map(r=>['local-'+r.key,'<div class="mine localMessage"><div class="mineText">'+esc(r.text)+'</div>'+
       '<div class="outboxActions"><span class="localReceipt" role="status">'+
-      icon(r.attempted||r.review?'CircleAlert':'Clock3',15)+localCaption(r)+'</span>'+
+      icon(r.attempted||r.review||r.queueFull?'CircleAlert':'Clock3',15)+localCaption(r)+'</span>'+
       (r.attempted?'':(r.review?button('outboxCopy','Copy','','Copier le texte pour le reprendre dans la saisie.','small',r.key):
         button('outboxEdit','Pencil','','Modifier avant l’envoi.','small',r.key))+
         button('outboxRemove','X','','Retirer avant l’envoi.','small',r.key))+'</div></div>'])
+  if(page.total>page.size)messages.push(['outbox-pager',queuePages(page,'outboxPage')])
+  return messages
 }
 export function renderConversation({end=false,earlier=false}={}){
   const host=$('.feed'),f=s.f
@@ -408,9 +415,12 @@ export function renderConversation({end=false,earlier=false}={}){
   echo=echoes(f)
   const leaving=outgoing(f)
   const local=f.hasNewer?[]:localMessages(f)
-  if(f.messages.length||leaving||local.length){
+  const contact=!f.origin&&!f.recovering&&a.kind==='contact'&&a.address&&a.id===f.agent&&enabled('bridget',s.p)
+  const empty=!f.messages.length&&!leaving&&!local.length
+  if(contact||!empty){
     for(const mark of all('.transcript > .workMark',host))mark.remove()
     updateFeed(host,f.id,[
+      ['contact-history',contact?contactSection(a,empty):''],
       ['older',(f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')],
       ...echo.order.map(m=>[m.id,display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')]),
       ['sending',leaving],
@@ -422,6 +432,8 @@ export function renderConversation({end=false,earlier=false}={}){
     f.recovering?'<div class="emptyHome"><p role="status">Récupération des messages de cette conversation…</p></div>':
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||(a.kind==='contact'?'Vous pouvez écrire directement à cet agent. Seuls vos échanges directs apparaissent ici.':'Écrivez votre premier message dans la zone en bas de la fenêtre.'))+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
+  if(contact)mountContactHistory($('.contactHistory',host),a,empty,
+    ()=>s.f?.id===f.id&&target()?.address===a.address&&s.p?.id===a.project&&enabled('bridget',s.p))
   mountResults(host,f,speakMessage)
   markWork()
   wiredSteps(host,f,{openStates,voice:phraseControls,afterStory:part=>{hydrateImageThumbs(part,f.project);keepOpen(part)}})
@@ -985,11 +997,16 @@ export function startConversation(){
       renderConversation()
     },
     hideSending(){sending=null;renderConversation()},
-    paintOutbox(){renderConversation()},
+    paintOutbox(){localSelection=null;renderConversation({end:true})},
+    outboxPage(offset,el){
+      if(!s.f||el?.disabled)return
+      localSelection={thread:s.f.id,offset:Number(offset)}
+      renderConversation({end:true})
+    },
     outboxEdit(key){
       const id=s.f?.id,row=outboxRows(id).find(item=>item.key===key)
       if(!row||row.attempted)return
-      formDialog('Modifier le message',area('text','Message',row.text,'required maxlength="150000"'),
+      formDialog('Modifier le message',area('text','Message',row.text,'required'),
         'Enregistrer',async data=>{
           const text=data.text.trim()
           if(!text)throw Error('Écrivez un message ou retirez-le.')
@@ -1066,7 +1083,7 @@ export function startConversation(){
       }finally{if(b)b.disabled=false}
     },
     cancelWork:key=>intervene(key,'cancel'),switchAccount:key=>intervene(key,'switch'),
-    guide:key=>formDialog('Préciser la consigne du sous-agent',area('text','Précision à transmettre','','required maxlength="8000"')+
+    guide:key=>formDialog('Préciser la consigne du sous-agent',area('text','Précision à transmettre (64 Kio maximum)','','required')+
       note('Seul le sous-agent de cette mission recevra le message. Votre brouillon principal reste indépendant.'),
       'Transmettre',v=>intervene(key,'guide',{text:v.text})),
     intervene:({key,operation,args})=>intervene(key,operation,args)

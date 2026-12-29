@@ -2,16 +2,20 @@
 // d'extraction fourni par un tiers, ni commande à reprendre sur le nouveau poste.
 import { createHash } from 'node:crypto'
 import { closeSync,createReadStream,createWriteStream,fsyncSync,linkSync,openSync,renameSync,rmSync } from 'node:fs'
-import { link,mkdir,rename,rm,writeFile } from 'node:fs/promises'
+import { link,mkdir,rename,rm,statfs,writeFile } from 'node:fs/promises'
 import { join,basename,dirname } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { inflateRawSync } from 'node:zlib'
 import { Store,uuid,line,requireThat } from './store.mjs'
+import {IncomingDirect,readBlocks} from './direct-piece.mjs'
+import {checkContent} from './piece-uploads.mjs'
 import { bounded,storedLimit } from './workspace.mjs'
 import { digest } from './history.mjs'
 
 const bytesPerLine=48*1024*1024
+// Une ligne de pièce contient les octets encodés et ses métadonnées.
+const pieceLine=4*Math.ceil(storedLimit/3)+16384
 export const parcelLimit=12*1024*1024*1024
 const bad='Contenu de transfert incohérent ou incomplet. Le poste de départ conserve ses données.'
 const missing='Pièce manquante ou illisible. Rétablissez-la avant de transférer cet agent.'
@@ -73,14 +77,14 @@ function attachments(store,agent){
 export async function inspectFiles(service,agent){
   const p=service.store.must('projects',agent.project)
   const ids=attachments(service.store,agent.id)
-  let size=0
+  let size=0,largest=0
   for(const id of ids){
     const file=service.workspace.file(p,id)
-    const data=await service.workspace.verifiedBytes(id).catch(()=>null)
-    requireThat(data&&data.length===file.size,missing)
+    try{await service.workspace.verifySource(id)}catch{throw Error(missing)}
     size+=file.size
+    largest=Math.max(largest,file.size)
   }
-  return {files:ids.size,size}
+  return {files:ids.size,size,largest}
 }
 function groupNames(store,agent){
   const path=[]
@@ -116,9 +120,18 @@ async function *records(service,meta,local){
     move:meta.id,generation:meta.generation,groups:groupNames(s,a)}]
   for(const id of attachments(s,a.id)){
     const file=workspace.file(p,id)
+    const source=s.one('SELECT source FROM file_sources WHERE project=? AND file=?',p.id,id)?.source
+    if(file.size>storedLimit){
+      const large=workspace.directSource(id)
+      let at=0
+      for await(const bytes of readBlocks(large.source,large.size,large.digest)){
+        yield ['pieceBlock',{id,name:file.name,size:file.size,digest:large.digest,source,at,data:bytes.toString('base64')}]
+        at+=bytes.length
+      }
+      continue
+    }
     const buf=await workspace.verifiedBytes(id)
     requireThat(buf.length===file.size,missing)
-    const source=s.one('SELECT source FROM file_sources WHERE project=? AND file=?',p.id,id)?.source
     yield ['piece',{id,name:file.name,size:file.size,mime:file.mime,source,data:buf.toString('base64')}]
   }
   for(const [table,where] of Object.entries(queries)){
@@ -154,7 +167,7 @@ async function writeRecords(rows,file){
     for await(const row of rows){
       const buffer=Buffer.from(json(row)+'\n')
       size+=buffer.length
-      requireThat(buffer.length<=bytesPerLine&&size<=parcelLimit,'Ce transfert dépasse la taille admise. Aucune activation.')
+      requireThat(buffer.length<=(row[0]==='piece'?pieceLine:bytesPerLine)&&size<=parcelLimit,'Ce transfert dépasse la taille admise. Aucune activation.')
       hash.update(buffer)
       yield buffer
     }
@@ -169,22 +182,31 @@ async function writeRecords(rows,file){
 // base neuve avec son propre schéma, jamais avec une instruction reçue du pair.
 async function *readParcel(file,meta){
   const hash=createHash('sha256')
-  let pending=Buffer.alloc(0),size=0
+  let pending=[],length=0,size=0
   for await(const data of createReadStream(file,{highWaterMark:1024*1024})){
     size+=data.length
     requireThat(size<=meta.size,bad)
     hash.update(data)
-    const buffer=pending.length?Buffer.concat([pending,data]):data
     let pos=0
-    for(let n=buffer.indexOf(10);n!==-1;n=buffer.indexOf(10,pos)){
-      requireThat(n-pos<=bytesPerLine,bad)
-      const row=parse(buffer.toString('utf8',pos,n))
+    for(let n=data.indexOf(10);n!==-1;n=data.indexOf(10,pos)){
+      const total=length+n-pos
+      requireThat(total<=pieceLine,bad)
+      const last=data.subarray(pos,n)
+      const buffer=length?Buffer.concat([...pending,last],total):last
+      pending=[]
+      length=0
+      requireThat(total<=bytesPerLine||buffer.toString('ascii',0,9)==='["piece",',bad)
+      const row=parse(buffer.toString('utf8'))
+      requireThat(total<=bytesPerLine||row[0]==='piece',bad)
       requireThat(Array.isArray(row)&&row.length===2&&row[1]&&Object.getPrototypeOf(row[1])===Object.prototype,bad)
       yield row
       pos=n+1
     }
-    pending=buffer.subarray(pos)
-    requireThat(pending.length<=bytesPerLine,bad)
+    if(pos<data.length){
+      length+=data.length-pos
+      requireThat(length<=pieceLine,bad)
+      pending.push(data.subarray(pos))
+    }
   }
   requireThat(!pending.length&&size===meta.size&&hash.digest('hex')===meta.hash,bad)
 }
@@ -205,17 +227,24 @@ function addProfile(s,p,meta,r){
 }
 async function addPiece(s,p,dir,r,statements){
   requireThat(uuid(r.id)&&basename(r.name)===line(r.name,512)&&!r.name.includes('\\')&&typeof r.mime==='string',bad)
+  requireThat(Number.isSafeInteger(r.size)&&r.size>=0&&r.size<=storedLimit&&typeof r.data==='string'&&r.data.length===4*Math.ceil(r.size/3),bad)
   const data=Buffer.from(r.data,'base64')
+  checkContent(r.name,r.size,data,r.mime)
   requireThat(data.length===r.size&&data.length<=storedLimit&&data.toString('base64')===r.data,bad)
   await writeFile(join(dir,r.id),data,{mode:0o600,flag:'wx',flush:true})
   insert(s,'files',{...r,project:p,digest:digest(data)},statements)
   if(r.source)insert(s,'file_sources',{project:p,file:r.id,source:line(r.source,300)},statements)
 }
+async function serviceSpace(dir,size){
+  const disk=await statfs(dir)
+  requireThat(disk.bavail*disk.bsize>=size,'Vérifiez l’espace libre sur le poste destinataire.')
+}
 export async function stageParcel(meta,file,dir){
   await rm(dir,{recursive:true,force:true})
   await mkdir(dir,{mode:0o700})
   const s=new Store(join(dir,'verified.db')),p=meta.destination
-  const statements=new Map()
+  const statements=new Map(),incoming=new IncomingDirect()
+  let block=null
   try{
     s.db.exec('BEGIN IMMEDIATE')
     s.run('INSERT INTO projects(id,name,root,common,identity) VALUES(?,?,?,?,?)',p,'Réception','/','/',meta.id)
@@ -232,6 +261,18 @@ export async function stageParcel(meta,file,dir){
         profile=true
         continue
       }
+      if(kind==='pieceBlock'){
+        requireThat(uuid(r.id)&&(!block||block.id===r.id&&block.source===r.source),bad)
+        const result=await incoming.receive(r.id,{...r,transfer:r.id,total:r.size},
+          ()=>join(dir,r.id),90000,n=>serviceSpace(dir,n))
+        if(result.path){
+          insert(s,'files',{id:r.id,name:r.name,size:r.size,project:p,digest:result.digest,mime:'application/octet-stream'},statements)
+          if(r.source)insert(s,'file_sources',{project:p,file:r.id,source:line(r.source,300)},statements)
+          block=null
+        }else block={id:r.id,source:r.source}
+        continue
+      }
+      requireThat(!block,bad)
       if(kind==='piece'){
         await addPiece(s,p,dir,r,statements)
         continue
@@ -266,7 +307,7 @@ export async function stageParcel(meta,file,dir){
       }
       insert(s,kind,r,statements)
     }
-    requireThat(profile&&s.one('SELECT count(*) n FROM threads').n===meta.threads,bad)
+    requireThat(!block&&profile&&s.one('SELECT count(*) n FROM threads').n===meta.threads,bad)
     const refs=attachments(s,meta.agent)
     requireThat(refs.size===meta.files&&refs.size===s.one('SELECT count(*) n FROM files').n,bad)
     for(const id of refs)s.must('files',id)
@@ -274,6 +315,7 @@ export async function stageParcel(meta,file,dir){
   }finally{
     if(s.db.isTransaction)s.db.exec('ROLLBACK')
     s.close()
+    await incoming.close()
   }
 }
 
@@ -309,6 +351,18 @@ export async function verifyParcel(service,meta,dir,install=false){
   if(install)await mkdir(workspace.dir,{recursive:true,mode:0o700})
   for(const file of files){
     const path=join(dir,file.id),dest=join(workspace.dir,file.id)
+    if(file.size>storedLimit){
+      requireThat(typeof file.digest==='string'&&/^[a-f0-9]{64}$/.test(file.digest),bad)
+      const verify=async target=>{
+        for await(const _ of readBlocks(target,file.size,file.digest)){ /* vérifier tous les blocs */ }
+      }
+      await verify(path)
+      if(install)await link(path,dest).catch(e=>{if(e.code!=='EEXIST')throw e})
+      try{await verify(dest)}catch(error){
+        if(install||error.code!=='ENOENT')throw error
+      }
+      continue
+    }
     const data=await bounded(path,storedLimit)
     requireThat(data.length===file.size&&digest(data)===file.digest,bad)
     if(install)await link(path,dest).catch(e=>{if(e.code!=='EEXIST')throw e})

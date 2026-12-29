@@ -1,3 +1,4 @@
+import {checkDraft,referenceLimit} from './text-size.mjs'
 import {guardText} from './secret-text.mjs'
 // Seul le navigateur associé qui a préparé un message conserve sa copie.
 // Le poste décide de sa remise avec les règles ordinaires du fil.
@@ -22,10 +23,28 @@ const lock=(fn,owner=prefix)=>navigator.locks.request(owner,()=>{
 const scope=id=>prefix+id
 const read=key=>JSON.parse(localStorage.getItem(key)||'{"rows":[],"draft":null}')
 function write(key,state){
-  if(state.rows.length||state.draft)localStorage.setItem(key,JSON.stringify(state))
-  else localStorage.removeItem(key)
+  try{
+    if(state.rows.length||state.draft)localStorage.setItem(key,JSON.stringify(state))
+    else localStorage.removeItem(key)
+  }catch(error){
+    if(error?.name!=='QuotaExceededError')throw error
+    throw Error('Espace insuffisant dans ce navigateur. La modification locale n’a pas été enregistrée. Conservez votre saisie et vérifiez les messages en attente avant tout nouvel envoi.')
+  }
 }
 export const outboxRows=thread=>prefix?read(scope(thread)).rows:[]
+// Seule la page visible est mise en forme. En cas de coupure, montrer
+// d’abord le message dont le reçu manque ou le destinataire est à vérifier.
+export function outboxPage(f,requested){
+  const size=20,all=outboxRows(f.id)
+  if(!all.length)return {rows:[],offset:0,size,total:0}
+  const known=new Set(f.messages.map(m=>m.job))
+  for(const row of f.waiting||[])known.add(row.id)
+  const rows=all.filter(row=>!known.has(row.key))
+  const total=rows.length,last=Math.floor(Math.max(total-1,0)/size)*size
+  const offset=Number.isSafeInteger(requested)&&requested>=0&&requested%size===0?Math.min(requested,last):
+    rows[0]?.attempted||rows[0]?.review||rows[0]?.queueFull?0:last
+  return {rows:rows.slice(offset,offset+size),offset,size,total}
+}
 export const outboxDraft=thread=>prefix?read(scope(thread)).draft:null
 function localDraft(f,text){
   return {text,version:f.version,generation:f.generation,target:f.target,recipient:f.offlineRecipient,
@@ -48,11 +67,12 @@ export function combineReferences(remote=[],local=[]){
     const key=ref.message+'\n'+(ref.quote||'').trim()
     if(!unique.has(key))unique.set(key,ref)
   }
-  if(unique.size>8)throw Error('La fusion dépasse huit références. Les deux brouillons sont conservés. Choisissez la version à garder.')
+  if(unique.size>referenceLimit)throw Error(`La fusion dépasse ${referenceLimit} références. Les deux brouillons sont conservés. Choisissez la version à garder.`)
   return [...unique.values()]
 }
 export function keepOutboxDraft(f,text){
   guardText(text)
+  if(text!==null)checkDraft(text)
   const key=scope(f.id),state=read(key)
   state.draft=localDraft(f,text)
   write(key,state)
@@ -66,9 +86,9 @@ export function clearOutboxDraft(thread,expected){
 }
 export async function stageOutbox(f,text){
   guardText(text)
+  if(text!==null)checkDraft(text)
   return lock(()=>{
     const key=scope(f.id),state=read(key)
-    if(state.rows.length>=20)throw Error('Vingt messages sont déjà sur cet appareil.')
     const row={key:crypto.randomUUID(),thread:f.id,target:f.target,generation:f.generation,recipient:f.offlineRecipient,text,attempted:false}
     if(f.businessProject)row.businessProject=f.businessProject
     state.rows.push(row)
@@ -79,6 +99,7 @@ export async function stageOutbox(f,text){
 }
 export async function changeOutbox(thread,id,text){
   guardText(text)
+  if(text!==null)checkDraft(text)
   return lock(()=>{
     const key=scope(thread),state=read(key)
     const row=state.rows.find(item=>item.key===id)
@@ -104,17 +125,31 @@ export async function drainOutbox(send,onChange,canSend){
             const state=read(key),row=state.rows[0]
             if(!row||row.review||key!==scope(row.thread)||!active())return null
             const {key:id,thread,target,generation,recipient,text,businessProject,attempted}=row
+            delete row.queueFull
             row.attempted=true
             write(key,state)
             return {key:id,thread,target,generation,recipient,text,businessProject,attempted}
           },owner)
           if(!request||!active())break
           onChange()
+          let reply
           try{
             if(!active())return
-            const reply=await send(request)
+            reply=await send(request)
             if(prefix!==owner)return
             if(reply?.key!==request.key||reply?.thread!==request.thread)throw Error('Reçu différent')
+            if(!reply.requiresReview&&reply.accepted===false&&Number.isSafeInteger(reply.queueFull)&&reply.queueFull>0){
+              await lock(()=>{
+                const state=read(key),row=state.rows[0]
+                if(row?.key!==request.key)return
+                row.queueFull=reply.queueFull
+                row.attempted=false
+                write(key,state)
+              },owner)
+              retryAt.set(key,Date.now()+15000)
+              onChange()
+              break
+            }
             if(reply.requiresReview&&!reply.accepted){
               await lock(()=>{
                 const state=read(key),row=state.rows.find(item=>item.key===request.key)
@@ -137,7 +172,7 @@ export async function drainOutbox(send,onChange,canSend){
             write(key,state)
           },owner)
           retryAt.delete(key)
-          onChange(true)
+          onChange(true,reply.queueWarning)
         }
       }
     })

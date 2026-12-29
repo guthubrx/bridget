@@ -1258,6 +1258,9 @@ pub(crate) struct Task {
     /// et ne recommence jamais au départ effectif de l'enfant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_deadline_at: Option<i64>,
+    /// Règle choisie à l'admission. Absente des dossiers antérieurs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_rule: Option<crate::instance_settings::limits::WorkRule>,
     /// Horodatage de la pré-alerte douce avant échéance de mission (au plus une fois par ronde).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_timeout_warned_at: Option<i64>,

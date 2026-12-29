@@ -6129,3 +6129,34 @@ fn desktop362_personal_mailbox_reopens_only_for_the_same_active_profile() {
             .is_err()
     );
 }
+
+#[test]
+fn limites363_le_message_direct_complet_et_son_recu_tiennent_dans_le_journal() {
+    let mut store = IdempotencyStore::open_in_memory().unwrap();
+    let key = key();
+    let mut msg =
+        bridget_core::BridgetMessage::new("sender-peer", "peer-1", "🌍".repeat(960 * 1024 / 4));
+    msg.id = key.idempotency_key.clone();
+    msg.reply = true;
+    msg.reply_timeout = Some(crate::delegation::NO_DEADLINE as u64);
+    msg.cross_project_reason = Some("é".repeat(256));
+    let bytes = crate::communication::canonical_send(&key.issuer_scope, &msg.id, &msg, NOW);
+    assert!(matches!(
+        reserve(&store, &bytes),
+        Reservation::Prepared { .. }
+    ));
+    let delivery = SendDelivery {
+        delivery_id: "delivery-long".into(),
+        recipient_instance_id: "instance-1".into(),
+        delivery_generation: 1,
+        expires_at: NOW + HORIZON,
+        message_bytes: serde_json::to_vec(&msg).unwrap(),
+    };
+    store.begin_send_delivery(&key, &delivery).unwrap();
+    assert!(matches!(reserve(&store, &bytes), Reservation::Replayed(_)));
+    let stored = store.send_delivery(&key).unwrap().unwrap();
+    let saved: bridget_core::BridgetMessage =
+        serde_json::from_slice(&stored.message_bytes).unwrap();
+    assert_eq!(saved.body, msg.body);
+    assert_eq!(saved.id, msg.id);
+}

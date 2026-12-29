@@ -112,9 +112,12 @@ try{
   relay.config.peers[0].label=owner.config.label
   relay.config.portal={port:0,origin,requireSSO:true}
   relay.config.initial=owner.id
+  owner.config.measurements=relay.id
   await owner.open()
   await owner.call('link',{id:ids.f,item:'D3D-07',share:false})
   const readings=await measures(owner,relay,p,ids)
+  const settings=await daemon.settings(),subscriptions=relay.accountRequest
+  relay.accountRequest=(path,body)=>path==='settings/instance'?settings(body):subscriptions(path,body)
   station=(await relay.open()).station
   browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--mute-audio']})
   await checkDeliveryDisplay(browser)
@@ -123,7 +126,7 @@ try{
   page=await ctx.newPage()
   page.setDefaultTimeout(7500)
   page.on('pageerror',err=>failures.push(err.message))
-  let explained=0,conflicts=0,disconnecting=false,cutting=false,interruptedReads=0,outage=false
+  let stalePreview=false,staleRefusals=0,explained=0,conflicts=0,disconnecting=false,cutting=false,interruptedReads=0,outage=false
   page.on('request',req=>{
     if(!req.url().endsWith('/api')||req.method()!=='POST')return
     const {name,station}=req.postDataJSON()||{}
@@ -145,6 +148,7 @@ try{
         }))
     }
     if(res.status()===409&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='draft')conflicts++
+    else if(stalePreview&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='limitChange')staleRefusals++
     else if(readings.mode==='offline'&&res.status()===400&&res.url().endsWith('/api')&&res.request().postDataJSON().name==='overview')readings.refusals++
     // Une lecture périodique peut croiser l’arrêt volontaire avant le signal hors ligne.
     else if(cutting&&!owner.store.db.isOpen&&res.status()===400&&res.url().endsWith('/api')&&
@@ -214,9 +218,146 @@ try{
     if(output)await evidence(page,output,width===390?'web-versions-mobile':'web-versions')
   }
   await page.setViewportSize({width:1420,height:900})
+  await page.click('[data-settings-tab=limits]')
+  const pane=page.locator('[data-limits-body]')
+  const limitsHost=page.locator('[data-limit-filter]')
+  await pane.locator('select[name=mode]').waitFor()
+  // T011 : 8 rubriques (+ Toutes), filtre instantané et repères en consultation sans débordement.
+  assert.equal(await limitsHost.locator('select[name=rubric] option').count(),9,'Toutes + huit rubriques de limites attendues')
+  assert.ok(await page.locator('[data-limit-consult] .limitConsultDetails').count()>=1,'Repères en consultation visibles')
+  await limitsHost.locator('input[name=filter]').fill('profondeur')
+  assert.match(await page.locator('select[name=rule]').innerText(),/Profondeur/)
+  await limitsHost.locator('input[name=filter]').fill('')
+  await limitsHost.locator('select[name=rubric]').selectOption('all')
+  await page.locator('select[name=rule]').selectOption('queue_messages')
+  await pane.locator('select[name=mode]').selectOption('limit')
+  await pane.locator('input[name=value]').fill('100')
+  for(const [width,height] of [[1420,900],[390,844]]){
+    await page.setViewportSize({width,height})
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    assert.ok(await pane.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Seuil lisible sur '+width+' px')
+    if(output)await evidence(page,output,width===390?'web-seuil-mobile':'web-seuil')
+  }
+  await page.setViewportSize({width:1420,height:900})
+  // L'aperçu et le rétablissement passent par la vraie console isolée.
+  // Le premier dépôt reste en pause. Aucun moteur de travail ne démarre.
+  const {commands,actions:posting}=owner.station.service
+  const inspect=()=>commands.limitInfo({project:p.id,rule:'queue_messages',level:'project'})
+  const original=await inspect()
+  assert.equal(original.local.mode,'inherit')
+  const confirm=pane.getByRole('button',{name:'Confirmer',exact:true})
+  const preview=async()=>{
+    await pane.locator('button[type=submit]').click()
+    await confirm.waitFor()
+  }
+  await pane.locator('input[name=value]').fill('1')
+  await preview()
+  assert.deepEqual(await inspect(),original)
+  await confirm.click()
+  await pane.locator('details summary').waitFor()
+  const limited=await inspect()
+  assert.deepEqual(limited.local,{mode:'limit',value:1})
+  assert.equal(limited.revision,original.revision+1)
+  const waiting=owner.store.waiting
+  assert.deepEqual(waiting.list(ids.f),[])
+  const first=waiting.add({thread:ids.f,target:ids.profile,text:'Témoin conservé'})
+  waiting.mark(first.id,'held','En pause')
+  const deposit={thread:ids.f,target:ids.profile,key:crypto.randomUUID(),text:'Deuxième dépôt',recipient:posting.deliveryChoice(ids.f)}
+  const releaseBefore=posting.release
+  posting.release=()=>{}
+  try{
+    assert.deepEqual(await posting.queueOffline(deposit),{thread:ids.f,key:deposit.key,accepted:false,queueFull:1})
+    assert.deepEqual(waiting.list(ids.f).map(r=>r.id),[first.id])
+    await pane.locator('details summary').click()
+    await pane.locator('[data-limit="0"]').click()
+    await confirm.waitFor()
+    assert.deepEqual(await inspect(),limited)
+    await confirm.click()
+    await pane.locator('select[name=mode]').waitFor()
+    const restored=await inspect()
+    assert.deepEqual(restored.local,original.local)
+    assert.deepEqual(restored.effective,original.effective)
+    assert.equal(restored.revision,limited.revision+1)
+    assert.equal(restored.history.length,2)
+    const saved=await posting.queueOffline(deposit)
+    assert.equal(saved.accepted,true)
+    assert.deepEqual(await posting.queueOffline(deposit),saved)
+    assert.deepEqual(waiting.list(ids.f).map(r=>r.id),[first.id,deposit.key])
+    console.log('Seuil confirmé, dépôt différé, règle rétablie et reçu unique vérifiés')
+  }finally{
+    for(const id of [first.id,deposit.key])if(waiting.find(ids.f,id))waiting.remove(id)
+    posting.release=releaseBefore
+  }
+  await pane.locator('select[name=mode]').selectOption('off')
+  assert.equal(await pane.locator('input[name=value]').isDisabled(),true)
+  // Sens inverse du portail. Le Bureau local passe par son poste de gestion
+  // distant et conserve la même règle que le navigateur.
+  const nativeChange=async choice=>{
+    const before=await inspect()
+    const selection={project:p.id,rule:'queue_messages',level:'project',preview:{revision:before.revision,choice}}
+    const change=params=>owner.call('limitChange',{...params,_expectedStation:owner.id})
+    const {confirmation}=await change({action:'prepare',selection})
+    assert.deepEqual(await inspect(),before)
+    const {view}=await change({action:'apply',confirmation})
+    assert.deepEqual(view.local,choice)
+    assert.equal(view.revision,before.revision+1)
+  }
+  await nativeChange({mode:'warn',value:1})
+  await pane.locator('select[name=mode]').selectOption('limit')
+  await pane.locator('input[name=value]').fill('2')
+  stalePreview=true
+  await pane.locator('button[type=submit]').click()
+  await pane.locator('[data-limit=read]').waitFor()
+  stalePreview=false
+  assert.equal(staleRefusals,1)
+  assert.match(await pane.innerText(),/Actualisez les limites/)
+  await pane.locator('[data-limit=read]').click()
+  await pane.locator('select[name=mode]').waitFor()
+  assert.equal(await pane.locator('select[name=mode]').inputValue(),'warn')
+  assert.equal(await pane.locator('input[name=value]').inputValue(),'1')
+  await nativeChange({mode:'inherit'})
+  assert.deepEqual((await inspect()).effective,original.effective)
+  console.log('Changement depuis le Bureau, aperçu Web périmé refusé et relecture vérifiés')
+  const inspectDuration=()=>commands.limitInfo({project:p.id,rule:'work_seconds',level:'project'})
+  const initialDuration=await inspectDuration()
+  const queueAtRest=await inspect()
+  await page.selectOption('select[name=rule]','work_seconds')
+  const unit=pane.locator('select[name=unit]')
+  await unit.waitFor({state:'attached'})
+  await pane.locator('select[name=mode]').selectOption('limit')
+  await unit.selectOption('3600')
+  await pane.locator('input[name=value]').fill('10')
+  for(const [width,height] of [[1420,900],[390,844]]){
+    await page.setViewportSize({width,height})
+    await unit.waitFor()
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    assert.ok(await pane.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Durée lisible sur '+width+' px')
+    assert.ok(await pane.locator('button[type=submit]').evaluate(el=>{
+      const r=el.getBoundingClientRect()
+      return [r.top+3,r.bottom-3].every(y=>el.contains(document.elementFromPoint(r.x+r.width/2,y)))
+    }),'Bouton de prévisualisation entièrement accessible à '+width+' px')
+    if(output)await evidence(page,output,width===390?'web-duree-mobile':'web-duree')
+  }
+  await page.setViewportSize({width:1420,height:900})
+  await preview()
+  assert.match(await pane.innerText(),/Limiter à 10 h/)
+  assert.deepEqual(await inspectDuration(),initialDuration)
+  await confirm.click()
+  await pane.locator('details summary').waitFor()
+  assert.deepEqual((await inspectDuration()).local,{mode:'limit',value:36000})
+  assert.equal(await unit.inputValue(),'3600')
+  assert.equal(await pane.locator('input[name=value]').inputValue(),'10')
+  assert.deepEqual((await inspect()).local,queueAtRest.local)
+  await pane.locator('details summary').click()
+  await pane.locator('[data-limit="0"]').click()
+  await confirm.click()
+  await pane.locator('select[name=mode]').waitFor()
+  assert.deepEqual((await inspectDuration()).local,initialDuration.local)
+  assert.deepEqual((await inspectDuration()).effective,initialDuration.effective)
+  console.log('Durée de dix heures confirmée puis rétablie sans modifier la file')
   // Le fond est inerte. Un clic sur chaque icône doit atteindre son onglet,
   // même si une autre icône sous le dialogue occupe les mêmes coordonnées.
-  for(const name of ['apparence','notifications','about']){
+  for(const name of ['apparence','notifications','limits','about']){
     const tab=page.locator('[data-settings-tab="'+name+'"]')
     await tab.waitFor({timeout:3000})
     const point=await tab.evaluate(el=>{
@@ -416,8 +557,19 @@ try{
   await page.locator('.person[data-act=agent][data-id="'+linked.id+'"]').first().waitFor()
   await panel('iris')
   await panel('directory')
+  // Une fiche du terminal sans échange direct conserve un journal distinct.
   await page.locator('.roster button.connectProfile').click()
   await page.getByText('Fil déjà rattaché',{exact:true}).first().waitFor()
+  const history=page.locator('.feed .contactHistory')
+  await history.getByText('Les façades sont alignées.',{exact:true}).waitFor()
+  assert.equal(await history.getByText('Mission en cours · Atelier · Lecture seule',{exact:true}).count(),1)
+  assert.equal((await call('thread',{id:other.id})).messages.length,0)
+  if(await page.locator('#right').isVisible())await page.click('[data-act=togglePanel]')
+  await capture('web-historique-contact')
+  await page.setViewportSize({width:390,height:844})
+  await history.getByText('Les façades sont alignées.',{exact:true}).waitFor()
+  await capture('web-historique-contact-mobile')
+  await page.setViewportSize({width:1420,height:900})
   assert.equal((await call('thread',{id:other.id})).draft.text,'')
   await checkSidebar(page,linked.id,{id:ids.profile,latest:ids.f})
   await page.waitForFunction(t=>document.querySelector('#msg')?.value===t,draft)
@@ -620,6 +772,20 @@ try{
     await go('open',id)
   },id)
   await focus(testThread.id)
+  // L'insertion du navigateur respecte la longueur maximale du champ.
+  // Une affectation directe de value masquerait une coupure par le navigateur.
+  const complete='é漢🌍'.repeat(50000)
+  await page.focus('#msg')
+  await page.keyboard.insertText(complete)
+  assert.ok(await page.inputValue('#msg')===complete,'Insertion intégrale des 150 000 caractères')
+  await page.evaluate(async()=>{await (await import('./ui.mjs')).go('save')})
+  assert.ok((await call('thread',{id:testThread.id})).draft.text===complete,'Brouillon multilingue enregistré en entier')
+  await page.fill('#msg','')
+  await page.evaluate(async()=>{await (await import('./ui.mjs')).go('save')})
+  const clearedThread=await call('thread',{id:testThread.id})
+  assert.equal(clearedThread.draft.text,'')
+  assert.equal(clearedThread.version,testThread.version+2)
+  console.log('Saisie et relecture intégrales de 150 000 caractères, aucun envoi')
   await ctx.setOffline(true)
   await page.waitForSelector('.offlineStatus')
   await page.evaluate(async()=>{
@@ -643,6 +809,29 @@ try{
   assert.ok(await page.locator('.localMessage [data-act=outboxRemove]').first().evaluate(
     el=>el.checkVisibility({opacityProperty:true,visibilityProperty:true})))
   await capture('web-hors-ligne-envois')
+  const staged=await page.evaluate(async()=>{
+    const {state,go}=await import('./ui.mjs')
+    const {stageOutbox}=await import('./outbox.mjs')
+    const keys=[]
+    for(let i=1;i<=21;i++)keys.push((await stageOutbox(state.f,'Question hors ligne '+i)).key)
+    await go('paintOutbox')
+    return keys
+  })
+  assert.equal(await page.locator('.localMessage').count(),3)
+  await capture('web-file-locale')
+  await page.locator('[data-act=outboxPage][aria-label="Messages précédents"]').click()
+  assert.equal(await page.locator('.localMessage').count(),20)
+  await page.locator('.localMessage').getByText('Premier texte').waitFor({state:'attached'})
+  await page.locator('[data-act=outboxPage][aria-label="Messages suivants"]').click()
+  await page.locator('.localMessage').getByText('Question hors ligne 21').waitFor({state:'attached'})
+  await page.evaluate(async keys=>{
+    const {state,go}=await import('./ui.mjs')
+    const {changeOutbox}=await import('./outbox.mjs')
+    for(const key of keys)await changeOutbox(state.f.id,key,null)
+    await go('paintOutbox')
+  },staged)
+  assert.equal(await page.locator('.localMessage').count(),2)
+  assert.equal(await page.locator('[data-act=outboxPage]').count(),0)
   const writes=[],checks=[],draftWrites=[]
   let onlineAt
   await page.route('**/bureau/api',async route=>{
@@ -684,13 +873,46 @@ try{
   assert.deepEqual(owner.store.waiting.list(testThread.id).map(r=>r.id),rows.map(r=>r.id))
   assert.equal(await page.locator('[data-act=resolveDraft]').count(),0)
   assert.deepEqual(draftWrites,[],'Une saisie vide déjà enregistrée ne crée aucune version')
-  assert.equal((await call('thread',{id:testThread.id})).version,testThread.version)
-  for(const row of rows)owner.store.waiting.remove(row.id)
+  assert.equal((await call('thread',{id:testThread.id})).version,clearedThread.version)
+  // Le contrôle de vitesse ne dépend pas du nombre de saisies stockées.
+  const extras=Array.from({length:21},(_,i)=>owner.store.waiting.add({
+    thread:testThread.id,target:testThread.target,text:'Question en attente '+(i+1)
+  }))
+  const refreshQueue=()=>page.evaluate(async()=>{await (await import('./ui.mjs')).go('reload')})
+  await refreshQueue()
+  const nextQueue=page.locator('[data-act=heldPage][aria-label="Messages suivants"]')
+  await nextQueue.waitFor()
+  assert.equal(await page.locator('.heldRow').count(),20)
+  // L’actualisation périodique croise volontairement le clic avant sa réponse.
+  await nextQueue.evaluate(async button=>{
+    const {go}=await import('./ui.mjs')
+    button.click()
+    await go('reload',{background:true})
+  })
+  const finalRow=page.locator('[data-held="'+extras.at(-1).id+'"]')
+  await finalRow.waitFor()
+  await refreshQueue()
+  assert.equal(await page.locator('.heldRow').count(),3)
+  await capture('web-file-mobile')
+  const oldSize=page.viewportSize()
+  await page.setViewportSize({width:1420,height:900})
+  await capture('web-file-bureau')
+  await finalRow.locator('[data-act=heldFirst]').click()
+  await page.waitForFunction(async id=>(await import('./ui.mjs')).state.f.waitingPage?.first===id,extras.at(-1).id)
+  await page.locator('[data-act=heldPage][aria-label="Messages précédents"]').click()
+  await page.waitForFunction(id=>document.querySelector('[data-held]')?.dataset.held===id,extras.at(-1).id)
+  await capture('web-file-retour')
+  await page.setViewportSize(oldSize)
+  assert.deepEqual(owner.store.waiting.list(testThread.id).map(r=>r.id),
+    [extras.at(-1),...rows,...extras.slice(0,-1)].map(r=>r.id))
+  assert.equal(writes.length,2)
+  for(const row of [...rows,...extras])owner.store.waiting.remove(row.id)
+  await refreshQueue()
   // Deux textes vraiment différents restent arbitrables, sans aucun départ.
   await ctx.setOffline(true)
   await page.waitForSelector('.offlineStatus')
   await page.fill('#msg','Saisie du téléphone hors ligne')
-  await call('draft',{id:testThread.id,version:testThread.version,text:'Saisie du poste principal'})
+  await call('draft',{id:testThread.id,version:clearedThread.version,text:'Saisie du poste principal'})
   await ctx.setOffline(false)
   await page.click('[data-act=resolveDraft]')
   assert.equal(await page.inputValue('#modal [name=here]'),'Saisie du téléphone hors ligne')

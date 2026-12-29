@@ -13,7 +13,17 @@ const {client}=await import('../renderer/client.mjs')
 const json=value=>Response.json({ok:true,value})
 function fixture(t){
   const dir=mkdtempSync(join(tmpdir(),'remise-'))
-  const open=()=>desktopService({dir,binary:'/bin/true',emit:()=>{},pick:async()=>[],confirm:async()=>false})
+  const open=()=>{
+    const service=desktopService({dir,binary:'/bin/true',emit:()=>{},pick:async()=>[],confirm:async()=>false})
+    // Cette liaison fictive n’a pas de moteur. Les refus et les seuils
+    // de la file sont exercés séparément dans queue-policy.test.mjs.
+    service.bridge.limitInfo=async(p,q)=>{
+      assert.equal(q.project,p.id)
+      assert.equal(q.rule,'queue_messages')
+      return {...q,effective:{source:'factory',choice:{mode:'off'}}}
+    }
+    return service
+  }
   let service=open()
   t.after(async()=>{await service.close();rmSync(dir,{recursive:true,force:true})})
   const {store:s,commands:api}=service
@@ -425,8 +435,7 @@ test('un reçu hors ligne ne peut pas être attribué à un autre fil ou destina
     assert.equal(await check(other),null)
 })
 
-test('le navigateur ne vide jamais les messages d’un poste voisin ou remplacé pendant le verrou',async t=>{
-  const {openOutbox,stageOutbox,drainOutbox,outboxRows}=await import('../renderer/outbox.mjs')
+function browserStorage(t,openOutbox){
   const original=Object.getOwnPropertyDescriptor(globalThis,'localStorage')
   const locks=Object.getOwnPropertyDescriptor(navigator,'locks')
   t.after(()=>{
@@ -443,6 +452,12 @@ test('le navigateur ne vide jamais les messages d’un poste voisin ou remplacé
     if(switchTo&&key.endsWith('remise'))openOutbox('profil',switchTo)
     return fn()
   }}})
+  return station=>{switchTo=station}
+}
+
+test('le navigateur ne vide jamais les messages d’un poste voisin ou remplacé pendant le verrou',async t=>{
+  const {openOutbox,stageOutbox,drainOutbox,outboxRows}=await import('../renderer/outbox.mjs')
+  const switchPost=browserStorage(t,openOutbox)
   const f={id:randomUUID(),target:randomUUID(),offlineRecipient:'b'.repeat(64),generation:1}
   const sent=[]
   const run=()=>drainOutbox(async row=>{
@@ -455,7 +470,7 @@ test('le navigateur ne vide jamais les messages d’un poste voisin ou remplacé
   await stageOutbox(f,'Premier poste')
   await run()
   assert.deepEqual(sent,['Premier poste'])
-  switchTo='poste.fr'
+  switchPost('poste.fr')
   await run()
   assert.deepEqual(sent,['Premier poste'])
   assert.equal(outboxRows(f.id)[0].attempted,false)
@@ -559,11 +574,11 @@ test('une sauvegarde différée ne franchit pas un changement de mandat ou de de
 
 test('fusion de deux brouillons, aucune citation distincte ne disparaît',async()=>{
   const {combineReferences}=await import('../renderer/outbox.mjs')
-  const refs=Array.from({length:7},(_,i)=>({message:i+1,quote:'extrait'}))
-  const last={message:7,quote:'second passage'}
+  const refs=Array.from({length:99},(_,i)=>({message:i+1,quote:'extrait'}))
+  const last={message:99,quote:'second passage'}
   assert.deepEqual(combineReferences(refs,[...refs,last]),[...refs,last])
-  assert.throws(()=>combineReferences(refs,[last,{message:8}]),/huit références/)
-  assert.equal(refs.length,7)
+  assert.throws(()=>combineReferences(refs,[last,{message:100}]),/100 références/)
+  assert.equal(refs.length,99)
 })
 
 test('une délégation ne reprend pas le reçu d’un autre contexte ou d’une autre tâche liée',async t=>{
@@ -682,4 +697,106 @@ test('362 - confirmer le mandat relu autorise une seule remise manuelle',async t
   assert.equal((await send()).sent,true)
   await assert.rejects(send(),/attente/)
   assert.equal(sent.length,1)
+})
+
+test('363 - cent messages hors ligne conservent leur ordre après coupure et réouverture',async t=>{
+  const {s,api,p,restart}=fixture(t)
+  const {openOutbox,stageOutbox,drainOutbox,outboxRows,resumeOutbox,outboxPage}=await import('../renderer/outbox.mjs')
+  browserStorage(t,openOutbox)
+  const a=s.agent(p.id,{name:'Profil automatique',kind:'auto'})
+  const f=api.thread({id:s.newThread(a.id,'File durable').id})
+  const first=s.waiting.add({thread:f.id,target:f.target,text:'En attente'})
+  s.waiting.mark(first.id,'held','En pause')
+  openOutbox('profil','poste')
+  const rows=[]
+  for(let i=0;i<100;i++)rows.push(await stageOutbox(f,i===50||i===51?'Même consigne':'Message '+i))
+  assert.equal(new Set(rows.map(r=>r.key)).size,100)
+  assert.deepEqual(outboxPage(f).rows,rows.slice(80))
+  assert.deepEqual(outboxPage(f,0).rows,rows.slice(0,20))
+  const visible={...f,messages:[{job:rows[0].key}],waiting:[{id:rows[1].key}]}
+  assert.deepEqual(outboxPage(visible,0).rows,rows.slice(2,22))
+  assert.equal(outboxPage(visible,0).total,98)
+  let calls=0
+  await drainOutbox(async row=>{
+    const receipt=await api.queueOffline(row)
+    if(++calls===47)throw Error('Réponse perdue')
+    return receipt
+  },()=>{},()=>true)
+  assert.equal(calls,47)
+  assert.equal(outboxRows(f.id)[0].key,rows[46].key)
+  assert.equal(s.waiting.list(f.id).length,48)
+  assert.equal(outboxPage(f).rows[0].key,rows[46].key)
+  assert.equal(outboxPage(f,80).offset,40)
+  const next=await restart()
+  resumeOutbox()
+  const after=[]
+  t.mock.method(globalThis,'fetch',async(_path,options)=>{
+    const {name,params}=JSON.parse(options.body)
+    after.push([name,params.key])
+    return json(await next[name](params))
+  })
+  await drainOutbox(row=>client.queueOffline(row),()=>{},()=>true)
+  assert.deepEqual(after[0],['receipt',rows[46].key])
+  assert.deepEqual(after.slice(1),rows.slice(47).map(row=>['queueOffline',row.key]))
+  assert.deepEqual(outboxRows(f.id),[])
+  const entries=[]
+  for(let offset=0;offset<=100;offset+=20){
+    const page=next.thread({id:f.id,waitingOffset:offset})
+    assert.equal(page.waiting.length,Math.min(20,101-offset))
+    assert.equal(page.waitingPage.offset,offset)
+    assert.equal(page.waitingPage.total,101)
+    assert.equal(page.waitingPage.first,first.id)
+    entries.push(...page.waiting)
+  }
+  for(const waitingOffset of [-1,0.5,'1',Number.MAX_SAFE_INTEGER+1])
+    assert.throws(()=>next.thread({id:f.id,waitingOffset}),/page/i)
+  assert.equal(next.thread({id:f.id,waitingOffset:160}).waitingPage.offset,100)
+  assert.equal(next.thread({id:f.id}).waiting.length,101,'compatibilité du lecteur précédent')
+  assert.deepEqual(entries.map(row=>row.id),[first.id,...rows.map(row=>row.key)])
+  assert.deepEqual(entries.slice(1).map(row=>row.text),rows.map(row=>row.text))
+})
+
+test('363 - si le navigateur manque de place, la file et le dernier brouillon restent intacts',async t=>{
+  const {openOutbox,stageOutbox,keepOutboxDraft,outboxDraft,outboxRows}=await import('../renderer/outbox.mjs')
+  browserStorage(t,openOutbox)
+  openOutbox('profil','poste')
+  const f={id:randomUUID(),target:randomUUID(),offlineRecipient:'b'.repeat(64),generation:1}
+  const prior=await stageOutbox(f,'Déjà en attente')
+  keepOutboxDraft(f,'À conserver')
+  localStorage.setItem=()=>{throw new DOMException('Quota','QuotaExceededError')}
+  await assert.rejects(stageOutbox(f,'À conserver'),/espace/i)
+  assert.equal(outboxDraft(f.id).text,'À conserver')
+  assert.deepEqual(outboxRows(f.id),[prior])
+})
+
+test('363 - une file pleine conserve les deux consignes hors ligne puis admet chaque clé dans l’ordre',async t=>{
+  const {openOutbox,stageOutbox,drainOutbox,outboxRows,resumeOutbox}=await import('../renderer/outbox.mjs')
+  browserStorage(t,openOutbox)
+  openOutbox('profil','file-pleine')
+  const f={id:randomUUID(),target:randomUUID(),version:0,generation:0,offlineRecipient:'destination'}
+  const first=await stageOutbox(f,'Même texte')
+  const last=await stageOutbox(f,'Même texte')
+  const writes=[],alerts=[]
+  let full=true
+  t.mock.method(globalThis,'fetch',async(_path,options)=>{
+    const {name,params:{key,thread}}=JSON.parse(options.body)
+    assert.equal(name,'queueOffline')
+    writes.push(key)
+    return json(full?{key,thread,accepted:false,queueFull:1}:{key,thread,accepted:true,queueWarning:1})
+  })
+  const drain=()=>drainOutbox(row=>client.queueOffline(row),(ok,n)=>{if(ok)alerts.push(n)},()=>true)
+  await drain()
+  await drain()
+  assert.deepEqual(writes,[first.key])
+  const rows=outboxRows(f.id)
+  assert.equal(rows[0].queueFull,1)
+  assert.equal(rows[0].attempted,false)
+  assert.deepEqual(rows.map(row=>row.key),[first.key,last.key])
+  assert.deepEqual(alerts,[])
+  full=false
+  resumeOutbox()
+  await drain()
+  assert.deepEqual(writes,[first.key,first.key,last.key])
+  assert.deepEqual(alerts,[1,1])
+  assert.deepEqual(outboxRows(f.id),[])
 })

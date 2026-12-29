@@ -394,11 +394,21 @@ impl DelegationStore {
             .map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
     pub fn parent_lineage(&self, parent: &Task) -> Result<(String, Option<String>), String> {
+        self.parent_lineage_with_limit(parent, 32)
+    }
+
+    pub fn parent_lineage_with_limit(
+        &self,
+        parent: &Task,
+        max_depth: usize,
+    ) -> Result<(String, Option<String>), String> {
+        let bound = max_depth.max(1);
         let mut current = parent.clone();
         let mut visited = HashSet::new();
         loop {
-            if !visited.insert(current.task_id.clone()) || visited.len() >= 8 {
+            if !visited.insert(current.task_id.clone()) || visited.len() >= bound {
                 return Err("task_depth_limit".into());
             }
             let Some(id) = &current.parent_task_id else {
@@ -415,7 +425,7 @@ impl DelegationStore {
     pub fn descendants(&self, task_id: &str) -> Result<Vec<Task>, String> {
         let mut statement=self.conn.prepare("WITH RECURSIVE descendants(id,payload,depth) AS (
             SELECT task_id,payload,1 FROM native_delegations WHERE json_extract(payload,'$.parent_task_id')=?1
-            UNION ALL SELECT d.task_id,d.payload,p.depth+1 FROM native_delegations d JOIN descendants p ON json_extract(d.payload,'$.parent_task_id')=p.id WHERE p.depth<8)
+            UNION ALL SELECT d.task_id,d.payload,p.depth+1 FROM native_delegations d JOIN descendants p ON json_extract(d.payload,'$.parent_task_id')=p.id WHERE p.depth<128)
             SELECT payload FROM descendants ORDER BY depth, id LIMIT 4097").map_err(|e|e.to_string())?;
         let rows = statement
             .query_map([task_id], |r| r.get::<_, String>(0))

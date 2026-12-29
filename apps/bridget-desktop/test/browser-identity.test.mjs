@@ -93,3 +93,43 @@ test('Un pilote est identifié par le processus de la connexion, la commande ne 
   assert.equal(readFileSync(image).toString('base64'),'/9j/AA==')
   assert.deepEqual(calls,['read','click','capture'])
 })
+
+test('la détection ignore les commandes hors projet et revérifie le processus avant publication',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-ports-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const program=String.raw`
+from pathlib import Path
+import sys
+source=Path("main/browser-owner.py").read_text()
+exec(source[:source.index("def read(query)")])
+fixture=Path(sys.argv[1]).resolve()
+root=fixture/"projet"
+outside=fixture/"autre"
+root.mkdir()
+outside.mkdir()
+def sockets(*flags):
+    for pid in range(10,110):
+        if "-iTCP" in flags:
+            yield pid,"node","5","127.0.0.1:"+str(32000+pid)
+        else:
+            yield pid,"node","cwd",str(root if pid in (10,11,12) else HOME if pid==14 else outside)
+def agent(pid):
+    return pid in (13,14)
+calls=[]
+def identity(pid):
+    return 1, (456 if pid==12 and pid in calls else 123)
+def run(args,**kw):
+    pid=int(args[3])
+    calls.append(pid)
+    return b"node --inspect server.js" if pid==11 else b"node server.js"
+subprocess.check_output=run
+rows=discover([str(root)])
+print(json.dumps([calls,[(r["pid"],r["project"]) for r in rows]]))
+`
+  const {stdout}=await promisify(execFile)('/usr/bin/python3',['-I','-B','-S','-c',program,dir],
+    {cwd:join(import.meta.dirname,'..'),timeout:5000})
+  const [calls,rows]=JSON.parse(stdout)
+  assert.equal(calls.length,4)
+  assert.deepEqual(calls,[10,11,12,13])
+  assert.deepEqual(rows,[[10,0],[13,-1]])
+})

@@ -1,3 +1,5 @@
+import {missionDialogue,missionProof} from './branches.mjs'
+import {checkFileCount} from '../renderer/piece-limits.mjs'
 import {shortcuts} from '../renderer/shortcuts.mjs'
 import {submissionEnvelope} from '../renderer/envelope.mjs'
 import {sharedSpeech} from './voix-mac.mjs'
@@ -159,8 +161,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     if(expected!==undefined)requireThat(expected===choiceOf(s.getThread(id)),
       'Le choix de l’agent ou du modèle a changé. Vérifiez le fil avant de continuer. Aucun message envoyé.')
   }
-  const thread=(id,before,around)=>{
-    const row=s.thread(id,before,around)
+  const thread=(id,before,around,waitingOffset)=>{
+    const row=s.thread(id,before,around,waitingOffset)
     // Une conversation en lecture seule reste consultable après une passation.
     let offlineRecipient=null
     if(!row.archived&&row.custody==='active'){
@@ -377,7 +379,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
         await Promise.race([initialProbe,new Promise(r=>setTimeout(r,300).unref())])
       }
       const tree=s.tree()
-      return {...tree,marks:readMarks(s),projects:tree.projects.map(withoutIdentity),silenio:silenio.snapshot()}
+      return {...tree,uploadRoomV1:true,marks:readMarks(s),projects:tree.projects.map(withoutIdentity),silenio:silenio.snapshot()}
     },
     project:async()=>{
       const files=await pick('directory')
@@ -447,6 +449,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       requireThat(from?.thread&&!from.side,'Choisissez une bifurcation directe de ce projet.')
       return s.previewMigration({thread:from.thread,branch:thread})
     },
+    limitInfo:q=>bridge.limitInfo(project(q.project),q),
     profileMailbox:q=>verifiedMailbox(bridge,project(q.project),q),
     profileWakeInfo:async q=>{
       const verified=await verifiedMailbox(bridge,project(q.project),q)
@@ -476,13 +479,15 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     queueOffline:q=>submit(q,'queueOffline',()=>actions.queueOffline(q)),
     list:query=>s.list(query),
-    thread:({id,before,around,restoring,forRemoval})=>{
+    thread:({id,before,around,restoring,forRemoval,waitingOffset})=>{
       if(restoring&&!s.one('SELECT 1 FROM threads WHERE id=?',id))return {id,missing:true}
       if(forRemoval){
         const {agent,title,project,version,updated}=s.getThread(id)
         return {id,agent,title,project,version,updated}
       }
-      return thread(id,before,around)
+      // Les fenêtres antérieures ne savent pas demander la page suivante.
+      requireThat(waitingOffset!==null,'Vérifiez la page des messages en attente.')
+      return thread(id,before,around,waitingOffset===undefined?null:waitingOffset)
     },
     findMessages:q=>s.history.find(q),
     steps:q=>s.history.steps(q),
@@ -592,10 +597,14 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       requireThat(bytes.toString('base64')===data,'Pièce incomplète.')
       return workspace.saveBytes(project(id),name,bytes)
     },
-    openFiles:async({id})=>{
+    openFiles:async({id,existing=0})=>{
       const p=project(id),chosen=await pick('files')
-      requireThat(chosen.length<=12,'Choisissez jusqu’à douze fichiers.')
-      return Promise.all(chosen.map(path=>workspace.attach(p,path)))
+      checkFileCount(chosen,existing)
+      await workspace.checkSelection(chosen)
+      // Ne pas charger simultanément toutes les pièces du lot en mémoire.
+      const files=[]
+      for(const path of chosen)files.push(await workspace.attach(p,path))
+      return files
     },
     attach:({id,path})=>workspace.attach(project(id),path,true),
     preview:({id,path})=>workspace.preview(project(id),path),
@@ -659,13 +668,18 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       const origin=f?.project===id?s.desktopThreadProject(f):null
       return origin?rows.map(row=>row.address===origin.address?{...row,external:false}:row):rows
     },
+    missionDialogue:q=>{
+      requireThat(enabled(s,project(q.id),'bridget'),'Activez Bridget dans ce projet avant de reprendre la discussion.')
+      return syncProfile(missionDialogue(s,q))
+    },
     subagents:q=>{
       if(!q.job)return bridge.subagents(project(q.id),q)
       const j=s.job(q.job)
       requireThat(j?.kind==='delegate'&&j.project===q.id&&s.getThread(j.thread).agent===q.parent,
         'Cette mission ne correspond plus au fil.')
       const answer=j.result&&s.one('SELECT body,time FROM messages WHERE id=? AND thread=? AND job=?',j.result,j.thread,j.key)
-      return {phase:j.phase,question:j.payload.question,questionTime:j.started,events:j.events,answer:answer?.body,answerTime:answer?.time}
+      return {phase:j.phase,question:j.payload.question,questionTime:j.started,events:j.events,answer:answer?.body,
+        answerTime:answer?.time,dialogue:missionProof(s,j)}
     },
     rights:({id})=>bridge.rights(project(id)),
     advisors:async()=>{
@@ -830,7 +844,9 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       await closeTerminals()
       stopping=true
       clearTimeout(wakeTimer)
+      await workspace.delivery.close()
       workspace.uploads.close()
+      workspace.uploadReceipts.clear()
       const [released]=await Promise.all([bridge.close(),local.close()])
       s.close()
       requireThat(released,'Une liaison du Bureau utilise encore son identité. Vérifiez sa fermeture avant de rouvrir le poste.')

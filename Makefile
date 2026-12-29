@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check clippy lint lint-scripts build release test test-fiabilite test-remise test-remise-portable test-remise-suivi test-remise-bureau test-remise-parcours daemon install install-k1 test-install-k1-preflight install-ronde test-ronde uninstall clean clean-builds test-build-cleanup check-build-target
+.PHONY: fmt fmt-check clippy lint lint-scripts check-limits build release test test-fiabilite test-remise test-remise-portable test-remise-suivi test-remise-bureau test-remise-parcours daemon install install-k1 test-install-k1-preflight install-ronde test-ronde uninstall clean clean-builds test-build-cleanup check-build-target
 
 BINARY = bridget
 INSTALL_DIR = $(HOME)/.local/bin
@@ -12,6 +12,9 @@ MAICIE_CONFIG ?= $(HOME)/.config/maicie/config.json
 
 build:
 	python3 scripts/build.py cargo build
+
+check-limits:
+	python3 scripts/check-undeclared-limits.py
 
 release:
 	python3 scripts/build.py cargo build --release

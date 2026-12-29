@@ -1,7 +1,15 @@
 import {createHash} from 'node:crypto'
 import {basename} from 'node:path'
 import {requireThat,uuid} from './validation.mjs'
-import {storedLimit,partSize} from '../renderer/piece-limits.mjs'
+import {imageLimit,checkPieceSize,partSize} from '../renderer/piece-limits.mjs'
+
+export const isImage=b=>b.length>12&&(b.readUInt32BE(0)===0x89504e47||b.readUIntBE(0,3)===0xffd8ff||
+  b.toString('latin1',0,4)==='GIF8'||b.toString('latin1',0,4)==='RIFF'&&b.toString('latin1',8,12)==='WEBP')
+
+export function checkContent(name,total,header,mime){
+  checkPieceSize(name,total,mime)
+  if(total>imageLimit&&isImage(header))throw Error('Cette image dépasse 32 Mio.')
+}
 
 export function checkFilename(name){
   requireThat(typeof name==='string'&&name.length>0&&name.length<=512&&basename(name)===name&&name!=='.'&&name!=='..'&&!/[\p{Cc}\\]/u.test(name),'Nom de pièce invalide.')
@@ -19,9 +27,10 @@ export class PieceUploads {
   close(){for(const key of this.#pending.keys())this.#forget(key)}
   receive(owner,project,{transfer,name,total,at,digest,data},complete){
     checkFilename(name)
-    requireThat(owner&&project&&uuid(transfer)&&Number.isSafeInteger(total)&&total>0&&total<=storedLimit&&
+    checkPieceSize(name,total)
+    requireThat(owner&&project&&uuid(transfer)&&Number.isSafeInteger(total)&&total>0&&
       Number.isSafeInteger(at)&&at>=0&&at<total&&typeof digest==='string'&&/^[a-f0-9]{64}$/.test(digest),
-      'Transfert invalide. Vérifiez la pièce et sa taille (32 Mio au maximum).')
+      'Transfert invalide. Vérifiez la pièce et sa taille.')
     const key=JSON.stringify([owner,project,transfer])
     const pending=this.#pending.get(key)
     requireThat(pending?pending.next===at&&pending.name===name&&pending.total===total&&pending.digest===digest:at===0,
@@ -31,6 +40,7 @@ export class PieceUploads {
     const bytes=Buffer.from(data,'base64')
     requireThat(bytes.length===length&&bytes.toString('base64')===data,'Morceau de pièce invalide.')
     requireThat(pending||this.#pending.size<4,'Quatre transferts sont déjà en cours. Attendez la fin d’un transfert.')
+    if(at===0)checkContent(name,total,bytes)
     const item=pending||{name,total,digest,parts:[],hash:createHash('sha256')}
     item.parts.push(bytes)
     item.hash.update(bytes)

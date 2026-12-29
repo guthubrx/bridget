@@ -7,9 +7,10 @@ import {readFileSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {crc32,deflateSync} from 'node:zlib'
 import {chromium} from 'playwright-core'
+import {evidence} from './evidence.mjs'
 import {makeTlsCert,startHttpsFront,pairBrowser} from './portal-fixture.mjs'
 import {stations} from './stations.mjs'
-import {storedLimit} from '../renderer/piece-limits.mjs'
+import {imageLimit} from '../renderer/piece-limits.mjs'
 import {localHost} from '../main/bridge.mjs'
 import {attachSample,prefix} from './archive-sample.mjs'
 
@@ -48,7 +49,20 @@ try{
   const recipient={address,root:p.root,name:agent.name,state:'connected',host:localHost,projectHost:localHost}
   const bridge=station.service.bridge
   bridge.directory=async()=>[{...recipient}]
-  bridge.session=async()=>({address:randomUUID(),checkProject:async action=>assert.equal(action,'piece')})
+  let projectChecks=0
+  bridge.session=async project=>{
+    assert.equal(project.id,p.id)
+    return {address:randomUUID(),checkProject:async action=>{
+      assert.equal(action,'piece')
+      projectChecks++
+    }}
+  }
+  bridge.limitInfo=async(project,q)=>{
+    assert.equal(project.id,p.id)
+    assert.equal(q.project,p.id)
+    assert.equal(q.rule,'queue_messages')
+    return {...q,effective:{source:'factory',choice:{mode:'off'}}}
+  }
   bridge.cursor=async()=>null
   bridge.call=async(_p,name,args)=>{
     if(name!=='bridget_send')return {}
@@ -60,11 +74,63 @@ try{
   const {context,page}=await pairBrowser(browser,{station:relay.station,base})
   page.setDefaultTimeout(15000)
   page.on('pageerror',e=>errors.push(e.message))
+  step='cent références dans la saisie, sur ordinateur et téléphone'
+  const cited=store.newThread(agent.id,'Relecture des extraits')
+  const sources=Array.from({length:100},(_,i)=>({message:store.message(cited.id,'assistant',
+    'Passage '+(i+1)+' du dossier à examiner avant la réunion du groupe de travail.'+(i===0?' Texte.'.repeat(1800):''))}))
+  const selection=store.references(cited.id,sources)
+  store.draft(cited.id,store.getThread(cited.id).version,{text:'Compare ces passages.',files:[],refs:selection})
+  const original=page.viewportSize()
+  await page.goto(base+'#fil='+cited.id)
+  await page.waitForFunction(()=>document.querySelectorAll('.composerRefs .refChip').length===100)
+  for(const size of [original,{width:390,height:750}]){
+    await page.setViewportSize(size)
+    assert.equal(await page.locator('.composerRefs .refCount').innerText(),'100 références')
+    assert.match(await page.locator('.composerRefs .refChip').first().innerText(),/Début uniquement/)
+    if(process.env.DESKTOP_EVIDENCE)await evidence(page,process.env.DESKTOP_EVIDENCE,'web-references-'+size.width)
+    const result=await page.evaluate(()=>{
+      const clips=document.querySelector('.composerRefs .refChips')
+      const inFrame=el=>{const r=el.getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight&&r.left>=0&&r.right<=innerWidth}
+      const remove=clips.querySelector('.refDrop').getBoundingClientRect()
+      return {remove:remove.width>=21,first:inFrame(clips.querySelector('.refChip')),send:inFrame(document.querySelector('#send')),
+        input:inFrame(document.querySelector('#msg')),overflow:clips.scrollWidth>clips.clientWidth+1}
+    })
+    assert.deepEqual(result,{remove:true,first:true,send:true,input:true,overflow:false})
+  }
+  await page.locator('.composerRefs .refDrop').last().click()
+  await page.waitForFunction(()=>document.querySelectorAll('.composerRefs .refChip').length===99)
+  assert.equal(await page.locator('.composerRefs .refCount').innerText(),'99 références')
+  assert.equal(await page.inputValue('#msg'),'Compare ces passages.')
+  assert.equal(received.length,0)
+  await page.setViewportSize(original)
   await page.goto(base+'#fil='+thread.id)
   await page.waitForSelector('#msg')
-  const source=png(storedLimit),digest=sha(source),name='Capture du Bureau.png',file=join(relay.dir,name)
+  const source=png(imageLimit),digest=sha(source),name='Capture du Bureau.png',file=join(relay.dir,name)
   writeFileSync(file,source)
   step='joindre dans la fenêtre distante'
+  // Supprimer trois réponses déjà émises par le vrai portail. Ne pas
+  // interrompre la requête avant que le poste distant ait répondu.
+  await page.evaluate(()=>{
+    const network=window.fetch
+    const trace=window.uploadTrace={writes:[],reads:[]}
+    window.fetch=async(url,init)=>{
+      const result=await network(url,init)
+      if(!String(url).endsWith('/api')||typeof init?.body!=='string')return result
+      const {name,params:q}=JSON.parse(init.body)
+      if(name!=='uploadPart'||q.selectionBytes!==undefined)return result
+      if(q.pieceStatus){
+        if('data' in q)throw Error('Une consultation contient des octets de fichier.')
+        trace.reads.push(q.at)
+      }else{
+        trace.writes.push(q.at)
+        if(result.ok&&[0,q.total/2,q.total-512*1024].includes(q.at)){
+          await result.text()
+          throw Error('Réponse perdue après écriture')
+        }
+      }
+      return result
+    }
+  })
   const question='Que manque-t-il en bas de la colonne ?'
   await page.fill('#msg',question)
   const [dialog]=await Promise.all([page.waitForEvent('filechooser'),page.click('.composer [data-act="attach"]')])
@@ -72,6 +138,10 @@ try{
   await page.waitForSelector('.pieceProgress')
   assert.equal(await page.isDisabled('#send'),true)
   await page.locator('.composerThumb img').evaluate(img=>img.decode())
+  const trace=await page.evaluate(()=>window.uploadTrace)
+  assert.deepEqual(trace.writes,Array.from({length:64},(_,i)=>i*512*1024))
+  assert.deepEqual(trace.reads,[0,source.length/2,source.length-512*1024])
+  assert.equal(store.one('SELECT count(*) n FROM files').n,1)
   await page.click('.composerThumb')
   await page.locator('.lbStage img').evaluate(img=>img.decode())
   await page.click('.lbClose')
@@ -79,17 +149,44 @@ try{
   await page.reload()
   await page.locator('.composerThumb img').evaluate(img=>img.decode())
   const row=store.one('SELECT * FROM files WHERE name=?',name)
-  assert.equal(row.size,storedLimit)
+  assert.equal(row.size,imageLimit)
   assert.equal(sha(readFileSync(join(station.service.workspace.dir,row.id))),digest)
   assert.equal(relay.store.one('SELECT count(*) n FROM files').n,0)
   const [download]=await Promise.all([page.waitForEvent('download'),page.evaluate(async r=>
     (await import('./client.mjs')).client.savePiece({id:r.project,file:r.id}),row)])
   assert.equal(sha(readFileSync(await download.path())),digest)
   assert.equal(await page.inputValue('#msg'),question)
+  step='le sélecteur contrôle le total avant le premier transfert'
+  const countFiles=()=>store.one('SELECT count(*) n FROM files').n
+  const previousFiles=countFiles()
+  const [tooMany]=await Promise.all([page.waitForEvent('filechooser'),page.click('.composer [data-act="attach"]')])
+  await tooMany.setFiles(Array.from({length:100},(_,i)=>({name:'Note-'+i+'.txt',mimeType:'text/plain',buffer:Buffer.from('note')})))
+  await page.locator('#toast').filter({hasText:'100 pièces'}).waitFor()
+  assert.equal(countFiles(),previousFiles)
+  assert.equal(await page.locator('.composerThumb img').count(),1)
+  assert.equal(await page.inputValue('#msg'),question)
+  step='espace insuffisant pour la sélection complète sur le poste du fil'
+  const destination=station.service.workspace.delivery
+  const room=destination.availableBytes
+  let probes=0
+  destination.availableBytes=async()=>{probes++;return 6}
+  try{
+    const [batch]=await Promise.all([page.waitForEvent('filechooser'),page.click('.composer [data-act="attach"]')])
+    await batch.setFiles(['un','deux'].map(n=>({name:n+'.txt',mimeType:'text/plain',buffer:Buffer.from('note')})))
+    await page.waitForFunction(()=>document.querySelector('#toast')?.textContent.includes('espace libre')||
+      document.querySelectorAll('.attachments [data-act]').length>2)
+    assert.equal(countFiles(),previousFiles,'La place du lot se vérifie avant la copie de la première pièce')
+    assert.equal(probes,1)
+    await page.locator('#toast').filter({hasText:'espace libre'}).waitFor()
+    assert.equal(await page.inputValue('#msg'),question)
+    assert.deepEqual(store.getThread(thread.id).draft.files.map(f=>f.id),[row.id])
+  }finally{destination.availableBytes=room}
   step='poste incertain, brouillon intact'
   recipient.host='indisponible'
   await page.click('#send')
   await page.getByText(/Le poste de cet agent n’est pas confirmé/).first().waitFor()
+  assert.ok(projectChecks>0)
+  const checksBeforeSend=projectChecks
   assert.equal(received.length,0)
   assert.equal(store.getThread(thread.id).draft.files[0].id,row.id)
   assert.equal(await page.inputValue('#msg'),question)
@@ -101,6 +198,7 @@ try{
   ])
   assert.equal((await submitted.json()).ok,true)
   await page.waitForSelector('.mine .msgThumb img')
+  assert.ok(projectChecks>checksBeforeSend)
   assert.equal(received.length,1)
   const [result]=received
   assert.ok(result.text<2048)

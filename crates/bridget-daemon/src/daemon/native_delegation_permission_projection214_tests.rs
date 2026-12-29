@@ -2389,7 +2389,7 @@ fn oauth_session_expired_and_worker_sign_in_required_are_not_masked_by_definitio
 
 #[test]
 fn capabilities_and_oauth_recovery_document_local_pre_launch_fallback_scope() {
-    let cap = catalogue_projection177(Vec::new(), false, false, None, None, None);
+    let cap = catalogue_projection177(Vec::new(), false, false, None, None, None, 32);
     assert_eq!(cap["features"]["fallback"], true);
     assert_eq!(cap["features"]["fallback_max"], 3);
     assert_eq!(cap["features"]["fallback_scope"], "local_pre_launch_only");

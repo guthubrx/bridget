@@ -869,6 +869,7 @@ fn parse_auto_delegate_object(
     let parsed_tier_reason =
         parse_tier_reason_opt(obj.get("tier_reason"), &format!("{prefix}.tier_reason"))?;
     let mut built = AutoDelegateV2 {
+        desktop_work: None,
         context: None,
         quota_fallback_authorized: obj
             .get("quota_fallback_authorized")
@@ -1702,10 +1703,10 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
     let raw_steps = args
         .get("steps")
         .and_then(Value::as_array)
-        .filter(|arr| (1..=16).contains(&arr.len()))
+        .filter(|arr| (1..=256).contains(&arr.len()))
         .ok_or_else(|| {
             ClientError::InvalidParams(format!(
-                "steps doit être un tableau de 1 à 16 étapes. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
+                "steps doit être un tableau de 1 à 256 étapes. {GRAPH_MINIMAL_EXAMPLE} {GRAPH_LOCAL_REFUSAL_FOOTER}"
             ))
         })?;
 
@@ -1786,7 +1787,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
         };
         let merge_from_steps = match step_obj.get("merge_from_steps") {
             None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(arr)) if arr.len() <= 16 => arr
+            Some(Value::Array(arr)) if arr.len() <= 256 => arr
                 .iter()
                 .map(|v| {
                     v.as_str()
@@ -1802,7 +1803,7 @@ fn parse_delegate_graph(args: &Value) -> Result<DelegateGraphRequest, ClientErro
                 .collect::<Result<Vec<_>, _>>()?,
             _ => {
                 return Err(ClientError::InvalidParams(format!(
-                    "steps[{idx}].merge_from_steps doit etre un tableau de 0 a 16 step_id."
+                    "steps[{idx}].merge_from_steps doit etre un tableau de 0 a 256 step_id."
                 )));
             }
         };
@@ -2303,8 +2304,8 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         "type":"object",
         "description":"Même consigne appliquée à chaque élément de items : Bridget lance une mission par élément (au plus max_concurrency à la fois, chacune dans son worktree) et suit leur état. À utiliser au lieu de plusieurs étapes ou graphes presque identiques. Assembler ensuite par une étape aval merge_from_steps + git_join_only. Exclusif avec convergence.",
         "properties":{
-            "items":{"type":"array","minItems":2,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":512},"description":"2 à 16 éléments indépendants à traiter."},
-            "max_concurrency":{"type":"integer","minimum":1,"maximum":4,"default":2,"description":"Nombre maximal de workers parallèles (1 à 4, défaut 2)."},
+            "items":{"type":"array","minItems":MIN_GRAPH_MAP_ITEMS,"maxItems":MAX_GRAPH_MAP_ITEMS,"items":{"type":"string","minLength":1,"maxLength":MAX_GRAPH_MAP_ITEM_BYTES},"description":"2 à 1 000 éléments indépendants à traiter (64 Kio par élément)."},
+            "max_concurrency":{"type":"integer","minimum":1,"maximum":MAX_GRAPH_MAP_CONCURRENCY,"default":DEFAULT_GRAPH_MAP_CONCURRENCY,"description":"Nombre maximal de workers parallèles (1 à 64 selon postes disponibles, défaut 2)."},
             "reuse_workers":{"type":"boolean","default":true,"description":"Réutilise les workers chauds via Continue pour maximiser le cache KV."},
             "fail_fast":{"type":"boolean","default":false,"description":"Si true, saute les items restants au premier échec."}
         },
@@ -2374,7 +2375,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
             "tier_reason":tier_reason_schema.clone(),
             "pin":pin_schema.clone(),
             "owned_paths":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Motifs glob restreignant les chemins modifiables par cette étape parallèle."},
-            "merge_from_steps":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Étapes amont de depends_on dont le coordinateur fusionne les commits dans son dépôt (git_join). Le pin de l’agent ne déplace pas la fusion. Le coordinateur doit pouvoir lire les commits distants par SSH."},
+            "merge_from_steps":{"type":"array","maxItems":256,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Étapes amont de depends_on dont le coordinateur fusionne les commits dans son dépôt (git_join). Le pin de l’agent ne déplace pas la fusion. Le coordinateur doit pouvoir lire les commits distants par SSH."},
             "git_join_only":{"type":"boolean","default":false,"description":"Le coordinateur (daemon_host de bridget_status) assemble les commits de merge_from_steps sans producteur et exécute la gate locale, même avec un pin strict. Si cet hôte est exclu, ne soumettez pas ce graphe. Un pin de verify sur un autre poste ne garantit pas l’accès au commit."},
             "blackboard_reads":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Clés du tableau noir du graphe injectées en lecture dans le prompt de l'étape."},
             "blackboard_writes":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":64},"description":"Clés du tableau noir que cette étape est autorisée à publier via {\"blackboard\":{...}}."},
@@ -2403,7 +2404,7 @@ pub(crate) fn tools(brief_schema: &Value) -> Vec<Value> {
         json!({"name":"bridget_task_wait","description":"Attend le résultat d'une ou plusieurs de ses tâches natives, sans polling ni modification de la remise. Une expiration n'annule aucun enfant. Le message de résultat peut arriver après ce retour.","inputSchema":{"type":"object","properties":{"task_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1}},"wait_timeout":{"type":"integer","minimum":1,"maximum":WAIT_TIMEOUT_MAX_SECS,"default":WAIT_TIMEOUT_DEFAULT_SECS,"description":"Durée maximale d'attente en secondes (défaut 600, max 3600). Choisir une valeur inférieure au délai d'appel outil du client MCP (ex. 120 s sur un client borné à 180 s) ; une marge de retour de 5 s (>= 60 s) à 10 s (>= 120 s) est appliquée pour éviter une coupure RPC à la frontière."}},"required":["task_ids"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_task_ack","description":"Déclare avoir lu le résultat ou l'échec de ses tâches natives et annule les avis asynchrones encore en attente (native-result-*, native-failure-*) pour éviter tout doublon en fin de tour. Ne modifie ni nettoyage ni rétention. Tout le groupe est refusé sans ACK partiel si une tâche n’est pas prête ; le refus identifie ses task_id, ronde et état après contrôle de propriété du groupe. Facultatif : quality (bon, moyen ou mauvais) note le travail rendu, avec quality_reason en une phrase ; la note s’applique à toutes les tâches listées, remplace une note antérieure et sert à mieux choisir les prochains modèles. Une tâche déjà acquittée peut encore être notée.","inputSchema":{"type":"object","properties":{"task_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1}},"quality":{"type":"string","enum":["bon","moyen","mauvais"],"description":"Facultatif : ton avis sur le travail rendu."},"quality_reason":{"type":"string","minLength":1,"maxLength":280,"description":"Facultatif, seulement avec quality : raison courte (au plus 280 octets UTF-8)."}},"required":["task_ids"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_task_cancel","description":"Annule sa mission native et sa descendance ; aucune mission d'un autre parent n'est accessible, sauf à un conseiller nommé par l'utilisateur, dans sa portée (task_id accepte alors l'identifiant de l'agent).","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}}),
-        json!({"name":"bridget_delegate_graph","description":"Enchaîne des missions A->B+C avec dépendances, sans ronde de garde. Choix : une seule mission = bridget_auto_delegate ; même consigne sur une liste de 2 à 16 éléments semblables (fichiers, écrans, monuments) = UNE étape avec map {items, max_concurrency 1-4}, jamais une étape ni un graphe par élément, puis une étape git_join_only qui fusionne les branches sans jeton. Déclarez 1 à 16 étapes DAG (step_id, depends_on, when/when_outcomes pour replis, model_tier light|standard|frontier, blackboard_reads/blackboard_writes pour partager des clés JSON compactes, delegation au format bridget_auto_delegate), un budget dur optionnel (max_total_rounds, max_frontier_rounds, max_duration_secs), convergence (verify, gate 0 jeton, escalation, different_provider) et on_complete_handoff (passation automatique vers un spécialiste par role_id).","inputSchema":{"type":"object","properties":{"request_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":256},"on_failure":{"type":"string","enum":["stop_dependents","cancel_graph"],"default":"stop_dependents","description":"stop_dependents (défaut, requis avec branches de repli) saute les étapes dépendantes et laisse finir branches indépendantes ou replis ; cancel_graph annule tout le graphe dès le premier échec."},"notify_policy":{"type":"string","enum":["on_graph_done_or_failure","each_step"],"default":"on_graph_done_or_failure","description":"on_graph_done_or_failure (défaut) réveille le parent une seule fois en fin de graphe ; each_step conserve aussi chaque avis intermédiaire."},"budget":{"type":"object","description":"Budget dur optionnel du graphe : max_total_rounds (1..=128), max_frontier_rounds (0..=64), max_duration_secs (au moins 30 secondes, sans plafond de temps par défaut).","properties":{"max_total_rounds":{"type":"integer","minimum":1,"maximum":128},"max_frontier_rounds":{"type":"integer","minimum":0,"maximum":64},"max_duration_secs":{"type":"integer","minimum":30,"maximum":MAX_GRAPH_BUDGET_DURATION_SECS}},"additionalProperties":false},"on_complete_handoff":{"type":"object","description":"Passation automatique en fin de graphe vers un spécialiste persistant résolu par role_id.","properties":{"role_id":{"type":"string","minLength":1,"maxLength":128},"project_id":project_mapping_schema,"message":{"type":"string","minLength":1,"maxLength":4096},"include_blackboard":{"type":"boolean","default":true},"include_commits":{"type":"boolean","default":true},"on_states":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","enum":["completed","partial_failure","failed","cancelled"]}}},"required":["role_id"],"additionalProperties":false},"roadmap_ref":roadmap_ref_schema,"steps":{"type":"array","minItems":1,"maxItems":16,"items":graph_step_schema}},"required":["request_id","steps"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
+        json!({"name":"bridget_delegate_graph","description":"Enchaîne des missions A->B+C avec dépendances, sans ronde de garde. Choix : une seule mission = bridget_auto_delegate ; même consigne sur une liste de 2 à 1 000 éléments semblables (fichiers, écrans, monuments) = UNE étape avec map {items, max_concurrency 1-64}, jamais une étape ni un graphe par élément, puis une étape git_join_only qui fusionne les branches sans jeton. Déclarez 1 à 256 étapes DAG (step_id, depends_on, when/when_outcomes pour replis, model_tier light|standard|frontier, blackboard_reads/blackboard_writes pour partager des clés JSON compactes, delegation au format bridget_auto_delegate), un budget dur optionnel (max_total_rounds jusqu'à 4 096, max_frontier_rounds jusqu'à 2 048, max_duration_secs), convergence (verify, gate 0 jeton, escalation, different_provider) et on_complete_handoff (passation automatique vers un spécialiste par role_id).","inputSchema":{"type":"object","properties":{"request_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","minLength":1,"maxLength":256},"on_failure":{"type":"string","enum":["stop_dependents","cancel_graph"],"default":"stop_dependents","description":"stop_dependents (défaut, requis avec branches de repli) saute les étapes dépendantes et laisse finir branches indépendantes ou replis ; cancel_graph annule tout le graphe dès le premier échec."},"notify_policy":{"type":"string","enum":["on_graph_done_or_failure","each_step"],"default":"on_graph_done_or_failure","description":"on_graph_done_or_failure (défaut) réveille le parent une seule fois en fin de graphe ; each_step conserve aussi chaque avis intermédiaire."},"budget":{"type":"object","description":"Budget dur optionnel du graphe : max_total_rounds (1..=4096), max_frontier_rounds (0..=2048), max_duration_secs (au moins 30 secondes, sans plafond de temps par défaut).","properties":{"max_total_rounds":{"type":"integer","minimum":1,"maximum":MAX_GRAPH_BUDGET_ROUNDS},"max_frontier_rounds":{"type":"integer","minimum":0,"maximum":MAX_GRAPH_BUDGET_FRONTIER_ROUNDS},"max_duration_secs":{"type":"integer","minimum":30,"maximum":MAX_GRAPH_BUDGET_DURATION_SECS}},"additionalProperties":false},"on_complete_handoff":{"type":"object","description":"Passation automatique en fin de graphe vers un spécialiste persistant résolu par role_id.","properties":{"role_id":{"type":"string","minLength":1,"maxLength":128},"project_id":project_mapping_schema,"message":{"type":"string","minLength":1,"maxLength":4096},"include_blackboard":{"type":"boolean","default":true},"include_commits":{"type":"boolean","default":true},"on_states":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","enum":["completed","partial_failure","failed","cancelled"]}}},"required":["role_id"],"additionalProperties":false},"roadmap_ref":roadmap_ref_schema,"steps":{"type":"array","minItems":1,"maxItems":256,"items":graph_step_schema}},"required":["request_id","steps"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}}),
         json!({"name":"bridget_graph_status","description":"Lit depuis le fil propriétaire l'état d'un graphe de missions Bridget. Un pair peut demander ce statut au propriétaire. Sans effet ni polling obligatoire.","inputSchema":{"type":"object","properties":{"graph_id":{"type":"string","minLength":1,"maxLength":128}},"required":["graph_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"bridget_graph_cancel","description":"Annule un graphe de missions Bridget. Stoppe les étapes actives et annule celles en attente.","inputSchema":{"type":"object","properties":{"graph_id":{"type":"string","minLength":1,"maxLength":128}},"required":["graph_id"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}}),
     ];
@@ -2628,6 +2629,7 @@ fn execute_with_proof(
         ],
         "bridget_auto_delegate" => &[
             "request_id",
+            "desktop_work",
             "quota_fallback_authorized",
             "resume_on_limit",
             "machine_id",
@@ -2866,6 +2868,7 @@ fn execute_with_proof(
             brief: args.get("brief").map(parse_brief).transpose()?,
         },
         "bridget_auto_delegate" => NativeDelegationRequest::AutoDelegateV2(AutoDelegateV2 {
+            desktop_work: args.get("desktop_work").map(|v|serde_json::from_value(v.clone()).map_err(|_| ClientError::InvalidParams("Vérifiez le profil et le fil du Bureau.".into()))).transpose()?,
             quota_fallback_authorized: args.get("quota_fallback_authorized").map(|v|v.as_bool().ok_or_else(||ClientError::InvalidParams("quota_fallback_authorized exige un booléen ; true seulement après accord humain explicite pour cette mission.".into()))).transpose()?,
             resume_on_limit: match args.get("resume_on_limit") {
                 None => None,
@@ -3243,6 +3246,11 @@ fn execute_with_proof(
     if let Some((feature, refusal)) = required_feature {
         let supported = match connection.exchange(&WrapperToDaemon::DaemonIdentityRequest)? {
             DaemonToWrapper::DaemonIdentityReport { features, .. } => {
+                if matches!(&request, NativeDelegationRequest::AutoDelegateV2(auto) if auto.desktop_work.is_some())
+                    && !features.iter().any(|f| f == "desktop_work_limits_v1")
+                {
+                    return Err(ClientError::Technical {code:"native_delegation_refused", message:"desktop_work_upgrade_required : mettez à jour le service pour vérifier les limites du fil. Aucune demande transmise.".into()});
+                }
                 if matches!(&request, NativeDelegationRequest::AutoDelegateV2(auto) if auto.reply_timeout == Some(0))
                     && !features.iter().any(|f| f == "desktop_duration_v1")
                 {

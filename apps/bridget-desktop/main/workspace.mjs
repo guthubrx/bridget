@@ -1,3 +1,5 @@
+import {PieceReceipts} from './piece-receipts.mjs'
+import {directSize,copyDirect,readBlocks} from './direct-piece.mjs'
 import { FileWrites,readCode } from './code-file.mjs'
 import { constants } from 'node:fs'
 import { realpath, readdir, stat, lstat, open, mkdir, writeFile, rm } from 'node:fs/promises'
@@ -8,8 +10,8 @@ import { spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
-import { PieceUploads,checkFilename } from './piece-uploads.mjs'
-import { storedLimit,downloadSize,fileCount } from '../renderer/piece-limits.mjs'
+import { PieceUploads,checkFilename,checkContent } from './piece-uploads.mjs'
+import { storedLimit,imageLimit,downloadSize,checkFileCount,pieceLimit,fileCount } from '../renderer/piece-limits.mjs'
 import { digest } from './history.mjs'
 import { PieceDelivery } from './piece-delivery.mjs'
 export {storedLimit}
@@ -49,11 +51,16 @@ function describe(name,data){
   if(text!==null)return {name,mime:'text/plain',text}
   return {name,mime:'application/octet-stream',size:data.length}
 }
-export async function exportPiece(dir,id,size,destination){
+export async function exportPiece(dir,id,size,destination,expected){
   requireThat(uuid(id),'Pièce non reconnue.')
-  const data=await bounded(join(dir,id),storedLimit)
-  requireThat(data.length===size,'Cette pièce est incomplète.')
   try{
+    if(size>storedLimit){
+      requireThat(typeof expected==='string'&&/^[a-f0-9]{64}$/.test(expected),'Original non vérifié.')
+      await copyDirect(join(dir,id),destination,size,expected,{external:true})
+      return
+    }
+    const data=await bounded(join(dir,id),storedLimit)
+    requireThat(data.length===size,'Cette pièce est incomplète.')
     await writeFile(destination,data,{flag:'wx',mode:0o600,flush:true})
   }catch(error){
     if(error.code==='EEXIST')throw Error('Ce fichier existe déjà. Choisissez un autre nom pour la copie.')
@@ -145,19 +152,53 @@ export class Workspace {
     const name=basename(full)
     return {path,...describe(name,await bounded(full,4*1024*1024))}
   }
+  async checkSelection(paths){
+    let total=0
+    for(const path of paths){
+      const info=await lstat(path)
+      requireThat(info.isFile(),'Choisissez un fichier ordinaire.')
+      directSize(basename(path),info.size)
+      total+=info.size
+    }
+    if(total)await this.delivery.checkRoom(total,this.dir)
+  }
   async attach(p,path,fromProject=false){
     const file=fromProject?await this.inside(p,path):path
-    requireThat((await lstat(file)).isFile(),'Choisissez un fichier ordinaire.')
-    const bytes=await bounded(file,storedLimit)
+    const info=await lstat(file)
+    requireThat(info.isFile(),'Choisissez un fichier ordinaire.')
+    const name=basename(file),size=info.size
+    directSize(name,size)
+    if(size>storedLimit){
+      await this.delivery.checkRoom(size,this.dir)
+      const id=randomUUID(),mime='application/octet-stream'
+      const copy=await copyDirect(file,join(this.dir,id),size)
+      try{
+        this.store.run('INSERT INTO files(id,project,name,mime,size,digest) VALUES(?,?,?,?,?,?)',id,p.id,name,mime,size,copy.digest)
+        return {id,name,mime,size}
+      }catch(error){
+        await rm(copy.path,{force:true})
+        throw error
+      }
+    }
+    const bytes=await bounded(file,pieceLimit(name))
     return this.saveBytes(p,basename(file),bytes)
   }
   uploads=new PieceUploads()
+  uploadReceipts=new PieceReceipts(this.uploads.ttl)
   uploadPart(p,q,device){
-    return this.uploads.receive(device,p.id,q,(name,bytes)=>this.saveBytes(p,name,bytes))
+    if(q.selectionBytes!==undefined){
+      const size=q.selectionBytes
+      requireThat(device&&p.id&&Number.isSafeInteger(size)&&size>0&&size<=fileCount*storedLimit&&
+        !('data' in q||'transfer' in q||'pieceStatus' in q),'Volume de pièces invalide.')
+      return this.delivery.checkRoom(size,this.dir).then(()=>({selectionBytes:size}))
+    }
+    return this.uploadReceipts.handle(device,p.id,q,()=>
+      this.uploads.receive(device,p.id,q,(name,bytes)=>this.saveBytes(p,name,bytes)))
   }
   async saveBytes(p,name,bytes,source){
     checkFilename(name)
-    requireThat(Buffer.isBuffer(bytes)&&bytes.length<=storedLimit,'Cette pièce dépasse 32 Mio.')
+    requireThat(Buffer.isBuffer(bytes),'Contenu de la pièce invalide.')
+    checkContent(name,bytes.length,bytes)
     const id=randomUUID(),size=bytes.length
     const mime=imageTypes[extname(name).toLowerCase()]||(asText(bytes)===null?'application/octet-stream':'text/plain')
     await mkdir(this.dir,{recursive:true,mode:0o700})
@@ -180,9 +221,21 @@ export class Workspace {
     requireThat(f.project===p.id,'Cette pièce appartient à un autre projet.')
     return {id:f.id,project:f.project,name:f.name,mime:f.mime,size:f.size}
   }
+  directSource(id){
+    requireThat(uuid(id),'Pièce non reconnue.')
+    const {size,name,digest}=this.store.must('files',id)
+    directSize(name,size)
+    requireThat(size>storedLimit&&typeof digest==='string'&&/^[a-f0-9]{64}$/.test(digest),'Original non vérifié.')
+    return {source:join(this.dir,id),size,digest}
+  }
+  async verifySource(id){
+    if(this.store.must('files',id).size<=storedLimit){await this.verifiedBytes(id);return}
+    const {source,size,digest}=this.directSource(id)
+    for await(const _ of readBlocks(source,size,digest)){ /* vérifier tous les blocs */ }
+  }
   async verifiedBytes(id,limit=storedLimit){
     const file=this.store.must('files',id)
-    const bytes=await bounded(join(this.dir,id),limit)
+    const bytes=await bounded(join(this.dir,id),Math.min(limit,pieceLimit(file.name,file.mime)))
     requireThat(bytes.length===file.size,'Cette pièce est incomplète. Joignez de nouveau la pièce.')
     // Une ancienne installation ne conservait que la taille.
     requireThat(file.digest==null||digest(bytes)===file.digest,
@@ -191,7 +244,8 @@ export class Workspace {
   }
   async piece(p,id,infoOnly=false) {
     const file=this.file(p,id)
-    if(infoOnly)return {name:file.name,size:file.size,mime:file.mime}
+    if(infoOnly)return {name:file.name,size:file.size,mime:file.mime,
+      ...(file.size>storedLimit?{digest:this.directSource(id).digest}:{})}
     if(file.size>fileLimit){
       if(file.mime!=='text/plain')return {name:file.name,size:file.size,mime:file.mime,large:true}
       const bytes=await this.verifiedBytes(id)
@@ -204,6 +258,7 @@ export class Workspace {
   // Contenu d'origine, pour l'enregistrer depuis un navigateur.
   async pieceData(p,id,offset){
     const file=this.file(p,id)
+    requireThat(file.size<=storedLimit,'Pour enregistrer cette pièce de plus de 50 Mio, ouvrez le Bureau sur le poste du fil. La copie y est conservée.')
     if(offset!==undefined){
       const bytes=await bounded(join(this.dir,id),storedLimit,{at:offset,total:file.size})
       const {digest}=this.store.must('files',id)
@@ -231,7 +286,7 @@ export class Workspace {
     return full
   }
   async content(p,files,local,{masked=false,room=64000}={}) {
-    requireThat(Array.isArray(files)&&files.length<=fileCount,'Joignez au plus douze pièces.')
+    checkFileCount(files)
     const out=[]
     let textSize=0,images=0
     for(const entry of files) {
@@ -246,7 +301,7 @@ export class Workspace {
         requireThat(local&&f.mime.startsWith('image/'),'Le modèle local reçoit du texte ou des images. Vérifiez « '+f.name+' ».')
         requireThat(!masked,'Silenio ne masque pas les images. Retirez « '+f.name+' » pour conserver la protection locale.')
         images+=f.size
-        requireThat(images<=2*storedLimit,'Les images dépassent 64 Mio pour le modèle local. Répartissez-les entre plusieurs messages.')
+        requireThat(images<=2*imageLimit,'Les images dépassent 64 Mio pour le modèle local. Répartissez-les entre plusieurs messages.')
         continue
       }
       textSize+=f.size
@@ -260,12 +315,17 @@ export class Workspace {
     return out
   }
   async deliverParts(parts,host,permitted) {
+    // Le premier contrôle du poste doit aussi couvrir la dernière pièce du lot.
+    const largest=parts.reduce((max,item)=>Math.max(max,item.source?.size??0),0)
+    let remaining=parts.reduce((sum,item)=>sum+(item.source?.size??0),0)
     for(const piece of parts){
       if(!piece.source)continue
       const f=piece.source
       try{
-        const bytes=await this.verifiedBytes(f.id)
-        const {path}=await this.delivery.deliver(host,f.name,bytes,permitted)
+        const {path}=f.size>storedLimit?
+          await this.delivery.deliverFile(host,f.name,this.directSource(f.id),permitted,largest,remaining):
+          await this.delivery.deliver(host,f.name,await this.verifiedBytes(f.id),permitted,largest,remaining)
+        remaining-=f.size
         piece.reference={nom:f.name,chemin:path,octets:f.size}
       }catch(error){
         const reason=error.syscall?'Vérifiez la copie et l’espace libre sur le poste.':error.message

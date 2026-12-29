@@ -1,3 +1,4 @@
+import {checkHandoff,firstCharacters} from './text-size.mjs'
 import {manualModel} from './model-confirmation.mjs'
 import { $,all,state as s,api,esc,icon,button,defaults,enabled,runtime,target,go,register,toast,clamp,fold,unique,
   waiting,popup,dismiss,stamp,options,check,area,note,errorHtml,formDialog,fail,hideHint,webVisibility } from './ui.mjs'
@@ -337,7 +338,7 @@ function contextEditor(f,info){
     '<button type="button" class="bt small outlined" data-ctx="resetText">Début du texte</button>'+
     '<select class="textBox smallSelect" data-ctx="cap" aria-label="Limite par message">'+
       [['900','900'],['1800','1 800'],['3600','3 600']].map(([v,l])=>'<option value="'+v+'"'+(v==='1800'?' selected':'')+'>'+l+' car. max. par message</option>').join('')+
-    '</select></div></div>')+area('context','Extrait à transmettre',f.handoff??info.text,'maxlength="12000"')+
+    '</select></div></div>')+area('context','Extrait à transmettre',f.handoff??info.text)+
     note('Seul le texte affiché ci-dessus sera transmis si vous choisissez cet extrait.')
 }
 function bindContextPager(form,id,first){
@@ -413,7 +414,7 @@ async function openContextHandoffDialog(id,nextOptions=null){
     'Enregistrer le contexte',async v=>{
       await go('save')
       const opts=nextOptions?deltas(nextOptions,baseNow):f.options
-      await api.changeTarget({id,target:f.target,expectedChoice:f.choice,options:opts,context:v.autoResume&&sessionCompatible?null:v.context.trim()})
+      await api.changeTarget({id,target:f.target,expectedChoice:f.choice,options:opts,context:v.autoResume&&sessionCompatible?null:checkHandoff(v.context).trim()})
       await go('reload')
       $('#msg')?.focus()
     })
@@ -430,14 +431,14 @@ async function passOn(id){
   if(s.f?.id!==id)return
   const chosen=f.target!==f.agent?f.target:list[0].id
   const rowsOf=q=>list.filter(a=>fold(a.name).includes(fold(q))).map(a=>'<label class="passRow"><input type="radio" name="to" value="'+a.id+'"'+(a.id===chosen?' checked':'')+' required><span><b>'+esc(a.name)+'</b>'+
-    (a.mandate?'<small>'+esc(a.mandate.slice(0,120))+'</small>':'')+'</span></label>').join('')||note('Aucun agent correspondant.')
+    (a.mandate?'<small>'+esc(firstCharacters(a.mandate,120))+'</small>':'')+'</span></label>').join('')||note('Aucun agent correspondant.')
   const form=formDialog('Transmettre à un autre agent',
     '<h3 class="passTitle">Qui répond à la suite ?</h3>'+(list.length>7?'<input type="search" class="textBox passFind" aria-label="Rechercher un agent" placeholder="Rechercher un agent">':'')+
     '<div class="passList">'+rowsOf('')+'</div>'+check('include','Lui transmettre les derniers échanges',f.handoff!=='')+
     '<details class="contextPreview"><summary>Relire ou modifier l’extrait</summary>'+contextEditor(f,currentPage)+'</details>'+
     note('Rien ne part maintenant. Cet agent recevra votre prochain message.'),'Choisir cet agent',async v=>{
       await go('save')
-      await api.changeTarget({id,target:v.to,expectedChoice:f.choice,options:{},context:v.include?v.context.trim():''})
+      await api.changeTarget({id,target:v.to,expectedChoice:f.choice,options:{},context:v.include?checkHandoff(v.context).trim():''})
       await go('reload')
       $('#msg')?.focus()
     })

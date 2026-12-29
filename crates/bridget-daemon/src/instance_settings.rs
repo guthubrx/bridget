@@ -13,6 +13,8 @@
 //! - Ecriture atomique en permissions `0600`, garde `version == 1` (refus d'ecraser un
 //!   fichier `version > 1` lors d'un rollback), et cache de rechargement a chaud sur `(mtime, len)`.
 
+pub(crate) mod limits;
+
 use bridget_transport::poison::RecoverPoison;
 use bridget_transport::protocol::{CapabilityClass, QuotaExhaustionPolicy};
 use serde::{Deserialize, Serialize};
@@ -802,10 +804,31 @@ fn default_max_missions_fleet() -> u16 {
 /// Plafonds de missions actives réglés (agent parent, flotte), lus sans bloquer.
 pub fn mission_caps() -> (usize, usize) {
     let (settings, _, _) = settings_snapshot_nonblocking();
-    (
-        usize::from(settings.max_active_missions_per_agent),
-        usize::from(settings.max_active_missions_fleet),
-    )
+    let mut per_agent = usize::from(settings.max_active_missions_per_agent);
+    let mut fleet = usize::from(settings.max_active_missions_fleet);
+    if let Ok(path) = default_settings_path() {
+        if let Ok((source, choice)) =
+            limits::effective_rule_with_source(&path, None, limits::Rule::ActiveMissionsPerOwner)
+            && source != "factory"
+        {
+            per_agent = match choice {
+                limits::Choice::Limit { value } => (value as usize).clamp(1, 10_000),
+                limits::Choice::Off {} | limits::Choice::Warn { .. } => 10_000,
+                limits::Choice::Inherit {} => per_agent,
+            };
+        }
+        if let Ok((source, choice)) =
+            limits::effective_rule_with_source(&path, None, limits::Rule::ActiveMissionsTotal)
+            && source != "factory"
+        {
+            fleet = match choice {
+                limits::Choice::Limit { value } => (value as usize).clamp(1, 10_000),
+                limits::Choice::Off {} | limits::Choice::Warn { .. } => 10_000,
+                limits::Choice::Inherit {} => fleet,
+            };
+        }
+    }
+    (per_agent, fleet)
 }
 
 impl Default for InstanceSettings {

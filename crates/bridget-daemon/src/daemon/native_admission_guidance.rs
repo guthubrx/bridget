@@ -163,6 +163,16 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             "La source, son propriétaire, son mode ou son accès diffère de l'autorisation connue, ou cette autorisation manque au maître. Une nouvelle destination privée seule ne change pas ce droit. Le responsable Bridget doit comparer ces champs dans les trois registres : machine source, maître et machine cible. Une source approuvée pour une autre machine active vaut aussi pour un projet neuf. Conserver les dépôts préparés, la clé et l'enveloppe. Ne pas ajouter un accès pour contourner le refus ; si un nouveau périmètre est réellement nécessaire, demander à l'utilisateur cette seule décision. Ce refus concerne cette admission ; les autres travaux autorisés suivent leur propre état.",
             None,
         ),
+        "desktop_work_unconfirmed" => (
+            "Actualisez le fil et son adresse dans le Bureau, puis vérifiez le reçu du départ.",
+            "Le service ne peut plus confirmer le lien entre le profil et son projet pour cette mission. Les autres travaux gardent leurs propres réglages. Conservez la clé et le contenu avant toute nouvelle demande.",
+            None,
+        ),
+        "work_limits_unavailable" => (
+            "Vérifiez les limites de travail sur le poste de gestion, puis relisez le reçu avant toute nouvelle demande.",
+            "Le service ne peut pas confirmer la durée applicable à ce départ. Les tâches déjà admises gardent leur durée et leurs résultats. Conservez la clé et le contenu si l’issue reste inconnue.",
+            None,
+        ),
         "reply_timeout_out_of_range" => (
             "Omettez reply_timeout pour travailler sans durée imposée, dans la limite du parent. Pour fixer une durée, indiquez au moins 60 secondes en nombre entier représentable exactement.",
             "reply_timeout borne la durée de la mission, pas l'attente de la réponse de cet outil. Ce refus concerne cette demande. Lire detail.admission : si un refus durable sans tâche est enregistré, corriger la durée dans une nouvelle demande identifiée ; un rejeu identique conserve ce refus. Une demande en cours ou d'issue inconnue garde sa clé et son enveloppe. Les autres travaux autorisés suivent leur propre état. Aucun changement de droits ni décision humaine n'est nécessaire pour corriger ce paramètre dans le périmètre déjà autorisé.",

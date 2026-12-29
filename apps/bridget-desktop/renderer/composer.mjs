@@ -1,10 +1,12 @@
+import {checkFileCount} from './piece-limits.mjs'
+import {checkDraft,checkHandoff,referencePreview,referenceLimit} from './text-size.mjs'
 import {keyboardAction,shortcutHint} from './shortcuts.mjs'
 import {measureFrame} from './timings.mjs'
 import {scanSecrets,guardText} from './secret-text.mjs'
 import {preceding} from './passage.mjs'
 import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
-import { browser,stations,current,uploadFile,remote } from './client.mjs'
+import { browser,stations,current,uploadSelection,remote } from './client.mjs'
 import { atBottom } from './feed.mjs'
 import { fit } from './layout.mjs'
 import { displayMachine } from './subscriptions.mjs'
@@ -118,7 +120,7 @@ async function stopTurn(id,el){
   if(el)el.disabled=true
   try{
     const result=await api.intervene({operation:'cancel',control:id,thread:f.id,generation:f.generation})
-    if(result?.requested&&s.f?.id===f.id)toast(f.waiting?.[0]?.next_choice?.after===id?
+    if(result?.requested&&s.f?.id===f.id)toast((f.waitingPage?f.waitingPage.after:f.waiting?.[0]?.next_choice?.after)===id?
       'Arrêt demandé. Le message partira après confirmation de l’arrêt.':'Arrêt demandé. Le brouillon et les messages en attente sont conservés.')
   }finally{
     stopping.delete(id)
@@ -146,7 +148,7 @@ function updateButtons(){
   const pending=work&&(work.requested||stopping.has(work.id))
   paintBlock($('.turnStop'),work?button('stopTurn',pending?'Clock3':'Square','',
     pending?'Arrêt demandé. La fin de la réponse reste à confirmer.':
-      f.waiting?.[0]?.next_choice?.after===work.id?'Arrêter cette réponse puis envoyer le message au nouveau modèle.':
+      (f.waitingPage?f.waitingPage.after:f.waiting?.[0]?.next_choice?.after)===work.id?'Arrêter cette réponse puis envoyer le message au nouveau modèle.':
       'Arrêter cette réponse. La suite restera en attente et votre brouillon sera conservé.',
     'stopTurn'+(pending?' stopping':''),work.id,'',pending?'Arrêt demandé':'Arrêter la réponse en cours'):'')
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
@@ -200,7 +202,7 @@ function dictate(){
       const left=a&&/\S/.test(original[a-1])&&!/^[.,?!]/.test(text)?' ':''
       const right=b<original.length&&/[\p{Letter}\p{Number}]/u.test(original[b])?' ':''
       const insertion=left+text+right
-      if(original.length+insertion.length-(b-a)>field.maxLength)throw Error('Dictée trop longue.')
+      checkDraft(original.slice(0,a)+insertion+original.slice(b))
       field.setRangeText(insertion,a,b,'end')
       field.dispatchEvent(new Event('input',{bubbles:true}))
       if(!s.settingsOpen&&!$('#modal'))field.focus()
@@ -372,8 +374,8 @@ function buildComposer(){
     return
   }
   host.innerHTML='<div class="draftConflict" role="status"></div><div class="sendProblem"></div><div class="connectionNote"></div><div class="childRequests" aria-live="polite"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
-    '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre brouillon reste dans ce fil. Vous pouvez aussi coller une image. Maj + Entrée pour une nouvelle ligne."></textarea>'+
-    '<div class="line footbar">'+button('attach','Paperclip','','Joindre un fichier ou une photo de 32 Mio au maximum. Le poste du fil en conserve une copie.')+
+    '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier)" aria-label="Écrire un message" data-tip="Votre brouillon reste dans ce fil. Vous pouvez aussi coller une image. Maj + Entrée pour une nouvelle ligne."></textarea>'+
+    '<div class="line footbar">'+button('attach','Paperclip','',remote()?'Joindre une image de 32 Mio ou un autre fichier de 50 Mio au maximum. Le poste du fil en conserve une copie.':'Joindre une image de 32 Mio ou un fichier de 50 Mio au maximum. Jusqu’à 2 Gio en transfert direct entre postes compatibles.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
     '<span class="dictationSlot"></span><span class="voiceBar"></span><span class="silenioBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
     '<span class="turnStop"></span>'+button('sendNow','Zap','','Envoyer maintenant','instantSend','','hidden','Envoyer maintenant')+
@@ -438,11 +440,7 @@ function buildComposer(){
     tokenHost:$('.composerTokens',host),
     projectId:f.project,
     api,
-    onFiles:blobs=>attachBatch(ed,async progress=>{
-      const files=[]
-      for(const {blob,name} of blobs)files.push(await uploadFile(f.project,blob,name,progress))
-      return files
-    }),
+    onFiles:blobs=>attachBatch(ed,progress=>uploadSelection(f.project,blobs,ed.files.length,progress)),
     onTextMutated:changed,
     onSecret:values=>doAction('vault',values),
     onOpenImage:(fileId,name)=>openImageLightbox(f.project,fileId,name),
@@ -588,7 +586,7 @@ async function attachBatch(ed,load){
 async function addFiles(files,ed=editor){
   if(!ed||ed!==editor||s.sending)throw Error('Ouvrez un fil actif avant de joindre les pièces.')
   const added=files.filter(f=>!ed.files.some(old=>old.id===f.id))
-  if(added.length+ed.files.length>12)throw Error('Vous pouvez joindre au plus douze pièces.')
+  checkFileCount(added,ed.files.length)
   ed.files.push(...added)
   changed()
   controls()
@@ -658,7 +656,7 @@ async function sendNow(){
   if(!$('#msg').value.trim()&&!editor.files.length&&!editor.refs.length){
     const first=f.waiting?.[0]
     const button=$('.heldRow [data-act=heldNow]')
-    if(first&&!first.note&&first.target===f.target&&button?.dataset.id===first.id&&!button.disabled)return go('heldNow',first.id,button)
+    if(first&&(!f.waitingPage||first.id===f.waitingPage.first)&&!first.note&&first.target===f.target&&button?.dataset.id===first.id&&!button.disabled)return go('heldNow',first.id,button)
     if(first)throw Error('Le premier message ne peut pas partir maintenant. Vérifiez la file.')
     return
   }
@@ -740,6 +738,7 @@ async function send(pieceChoice=null,immediate=null){
       }
       if(result?.problem)toast(result.problem,true)
       else if(result?.requested)toast('Arrêt demandé. Envoi dès l’arrêt effectif.')
+      else if(result?.queueWarning)toast('Seuil de la file dépassé. Message enregistré en attente.')
       if(result?.pieceChoice){
         await giveBack()
         showIssue(ed,{choice:result.pieceChoice,version:ed.version,expectedChoice})
@@ -767,9 +766,9 @@ async function delegate(){
   const f=s.f,p=s.p
   const link=f.kairn?.share&&enabled('kairn',p)?f.kairn:null
   let opts={}
-  const d=dialog('Déléguer une mission','<form class="stack">'+area('task','Travail à confier au sous-agent','','required maxlength="64000" placeholder="Décrivez le résultat attendu et les vérifications à faire."')+
+  const d=dialog('Déléguer une mission','<form class="stack">'+area('task','Travail à confier au sous-agent','','required placeholder="Décrivez le résultat attendu et les vérifications à faire."')+
     check('share','Joindre un extrait de cette conversation',false,'Prévisualiser et modifier les derniers échanges avant l’envoi. Aucune pièce du brouillon ne sera jointe.')+
-    '<div id="excerpt" hidden>'+area('context','Extrait transmis','','maxlength="10000"')+'</div>'+
+    '<div id="excerpt" hidden>'+area('context','Extrait transmis')+'</div>'+
     (link?check('taskLink','Joindre la référence Kairn · '+link.title,true,
       'Partager la référence '+link.project+' / '+link.item+' choisie dans ce fil. Décocher pour cette mission uniquement. Les pièces ne sont pas jointes.'):'')+
     '<div class="stack" id="delegationDefaults"></div>'+
@@ -788,6 +787,8 @@ async function delegate(){
   actForm(form,async v=>{
     await save()
     if(f.id!==s.f?.id)throw Error('La conversation a changé.')
+    checkDraft(v.task)
+    if(v.share)checkHandoff(v.context)
     const reference=link&&v.taskLink?{project_id:link.project,item_id:link.item}:null
     await api.send({key,thread:f.id,target:f.target,generation:editor.generation,version:editor.version,text:v.task,options:opts,delegate:true,reference,context:v.share?v.context:''})
     closeDialog()
@@ -902,7 +903,8 @@ export function startComposer(){
     mobileVoice:()=>openVoiceMenu('',$('#mobileComposerTools')),
     async attach(){
       if(!editor)throw Error('Ouvrez une conversation pour joindre une pièce.')
-      await attachBatch(editor,progress=>remote()?api.openFiles({id:s.p.id},progress):api.openFiles({id:s.p.id}))
+      const selection={id:s.p.id,existing:editor.files.length}
+      await attachBatch(editor,progress=>remote()?api.openFiles(selection,progress):api.openFiles(selection))
     },
     attachPiece:load=>attachBatch(editor,load),
     addFiles,
@@ -910,9 +912,9 @@ export function startComposer(){
       const ed=editor,m=s.f?.messages.find(v=>v.id===message)
       if(!ed||!m||s.sending)throw Error('Ouvrez une conversation pour répondre à un message.')
       if(ed.refs.some(r=>r.message===message&&(r.quote||'')===quote)){$('#msg').focus();return}
-      if(ed.refs.length>=8)throw Error('Votre message contient déjà huit références.')
+      if(ed.refs.length>=referenceLimit)throw Error(`Votre message contient déjà ${referenceLimit} références.`)
       const name=m.role==='user'?'Vous':agent(m.meta?.target)?.name||agent(s.f.agent)?.name||'Agent'
-      ed.refs.push({message,quote,role:m.role,name,time:m.time,excerpt:(quote||m.body).replace(/\s+/g,' ').trim().slice(0,160)})
+      ed.refs.push({message,quote,role:m.role,name,time:m.time,...referencePreview(quote||m.body)})
       changed()
       controls()
       $('#msg').focus()
@@ -925,7 +927,7 @@ export function startComposer(){
       const f=$('#msg')
       if(!f||s.sending)throw Error('Ouvrez une conversation pour ajouter du texte au brouillon.')
       const content=(f.value&&!f.value.endsWith('\n')?'\n':'')+String(text)
-      if(f.value.length+content.length>f.maxLength)throw Error('Ce texte est trop long pour le brouillon.')
+      checkDraft(f.value+content)
       f.value+=content
       changed()
       f.focus()

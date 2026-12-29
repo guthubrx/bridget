@@ -2317,6 +2317,48 @@ fn spec327_console_assets_enforce_grammaire_kit_v011_strict_csp_and_zero_dashes(
 }
 
 #[tokio::test]
+async fn limites363_instance_requires_private_session_origin_and_revision() {
+    let dir = temp_private_dir("limites363");
+    let reg = dir.join("agents.json");
+    write_private_registry(&reg, true);
+    let (port, launch, state) = spawn_test_server(
+        Some(reg.clone()),
+        Some(reg),
+        dir.join("ui-prefs.json"),
+        Duration::from_secs(60),
+    )
+    .await;
+    let endpoint = "/api/settings/instance";
+    let payload = json!({"section":"limits","action":"set","scope":{},"rule":"work_seconds",
+        "revision":0,"choice":{"mode":"warn","value":3600}})
+    .to_string();
+    let request = raw_http(port, "POST", endpoint, &[], Some(&payload)).await;
+    assert!(matches!(request.status, 401 | 403));
+    let boot = raw_http(port, "GET", &format!("/?token={launch}"), &[], None).await;
+    assert_eq!(boot.status, 303);
+    let cookie = format!("bridget_console_sid_{port}={}", state.session_id);
+    let origin = format!("http://127.0.0.1:{port}");
+    let auth = [
+        ("cookie", cookie.as_str()),
+        ("x-bridget-token", state.client_token.as_str()),
+        ("origin", origin.as_str()),
+    ];
+    let missing = raw_http(port, "POST", endpoint, &auth[..2], Some(&payload)).await;
+    assert_eq!(missing.status, 403);
+    assert!(!dir.join("settings.json.limits").exists());
+    let saved = raw_http(port, "POST", endpoint, &auth, Some(&payload)).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let view: Value = serde_json::from_str(&saved.body).unwrap();
+    assert_eq!(view["revision"], 1);
+    assert_eq!(view["effective"]["choice"]["mode"], "warn");
+    assert_eq!(view["effective"]["source"], "instance");
+    let stale = raw_http(port, "POST", endpoint, &auth, Some(&payload)).await;
+    assert_eq!(stale.status, 400);
+    assert!(stale.body.contains("révision"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn spec327_console_routes_serve_strict_csp_and_grammaire_kit_assets() {
     let dir = temp_private_dir("spec327");
     let prefs = dir.join("ui-prefs.json");

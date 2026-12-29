@@ -1090,6 +1090,17 @@ impl IdempotencyStore {
                 [],
             )?;
         }
+        // Une demande close ne doit pas redevenir à notifier quand la purge
+        // efface la preuve utilisée par pending_orphan_emitter_notices.
+        // La suppression en cascade garde les autres avis et les reçus émis.
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS expire_unconfirmed_peer_notice
+             AFTER DELETE ON send_deliveries WHEN OLD.phase='indeterminate'
+             BEGIN
+                 DELETE FROM orphan_emitter_notices
+                 WHERE delivery_id=OLD.delivery_id AND notified_at IS NULL;
+             END;",
+        )?;
         tx.commit()?;
         Ok(())
     }

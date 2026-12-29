@@ -10,7 +10,9 @@ import { homedir } from 'node:os'
 import { setImmediate as giveTime } from 'node:timers/promises'
 import { requireThat, uuid } from './store.mjs'
 import { recordedTurn as statusOf } from '../renderer/turn-states.mjs'
-import { bounded,storedLimit } from './workspace.mjs'
+import {isImage} from './piece-uploads.mjs'
+import {pieceLimit} from '../renderer/piece-limits.mjs'
+import { bounded } from './workspace.mjs'
 import { run } from './system.mjs'
 import { custody,writable } from './custody.mjs'
 
@@ -33,8 +35,7 @@ const detailFields={
 }
 const viewable=/\.(?:png|jpe?g|webp|gif)$/i
 const viewLimit=8*1024*1024
-export const isImage=b=>b.length>12&&(b.readUInt32BE(0)===0x89504e47||b.readUIntBE(0,3)===0xffd8ff||
-  b.toString('latin1',0,4)==='GIF8'||b.toString('latin1',0,4)==='RIFF'&&b.toString('latin1',8,12)==='WEBP')
+export {isImage} from './piece-uploads.mjs'
 const forbidden=/^(?:thoughts?|thinking|reasoning|private[_-]?reasoning|encrypted[_-]?content|access[_-]?token|authorization|cookie|password|secret|api[_-]?key)$/i
 function printable(v){
   if(typeof v==='string')return v
@@ -470,7 +471,7 @@ export class Archive {
     }
     const file=this.paths.get(a.id)
     if(!file)return missing
-    const data=await bounded(join(dir,file),storedLimit).catch(()=>null)
+    const data=await bounded(join(dir,file),pieceLimit(label,a.mimeType)).catch(()=>null)
     if(!data||(Number.isInteger(a.sizeBytes)&&a.sizeBytes!==data.length))return missing
     return this.workspace.saveBytes(project,label,data,key)
   }

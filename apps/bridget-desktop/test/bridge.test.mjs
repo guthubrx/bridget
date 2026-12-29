@@ -1457,3 +1457,71 @@ test('service363 la validité du catalogue est indépendante de la mesure de quo
   assert.throws(()=>missionArgs(base,{...choice,service:'priority'},expired),/Fast est indisponible/)
   assert.equal(missionArgs(base,{...choice,service:''},expired).service_tier,undefined)
 })
+
+test('la durée choisie avertit pendant le travail sans annoncer une interruption ni conserver une alerte périmée',()=>{
+  const status={status:'working',task_id:'mission',work_duration_rule:{
+    revision:1,source:'project',choice:{mode:'warn',value:36000},warning:'message interne'}}
+  const active=taskProgress(status)
+  assert.equal(active.phase,'working')
+  assert.equal(active.details.durationWarning,36000)
+  for(const sample of [
+    {...status,status:'result_available',result:'terminé'},
+    {...status,status:'failed'},
+    {...status,status:'suspended'},
+    {...status,work_state:'waiting_for_children'},
+    {...status,work_duration_rule:{choice:{mode:'warn',value:10}}},
+    {...status,work_duration_rule:{choice:{mode:'limit',value:10},warning:'aucune'}},
+    {...status,work_duration_rule:{choice:{mode:'warn',value:-1},warning:'invalide'}},
+    {...status,work_duration_rule:null}
+  ])assert.equal(taskProgress(sample).details.durationWarning,null)
+})
+
+test('363 - une ancienne liaison rouverte après le contrôle ne reçoit pas le message long',async t=>{
+  const s=new Store(':memory:'),p=s.project('/permutation')
+  t.after(()=>s.close())
+  const bridge=new Bridge({store:s})
+  let writes=0
+  bridge.session=async()=>({call:async()=>{writes++;return {}}})
+  const args={body:'é'.repeat(32769),reply:true,reply_timeout:0}
+  await assert.rejects(bridge.call(p,'bridget_send',args),e=>e.notWritten===true&&/64 Kio/.test(e.message))
+  assert.equal(writes,0)
+  await bridge.call(p,'bridget_send',{...args,body:'court'})
+  assert.equal(writes,1)
+})
+
+test('le journal conserve une consigne longue et les mentions de fin citées dans le texte',()=>{
+  const question=body=>publicEvents([{event:'turn_start',message_id:'suite',payload:{body}}],'initial',['initial','suite'])[0]?.text
+  const prefix='Carte\n\nMission Bridget :\n',end='\n\nExécute la mission ci-dessus'
+  const original='𐐷'.repeat(149999)+'Z'
+  const plain='Préambule'+end+' avec les données suivantes.'
+  const quoted=plain+'\n\nMission Bridget :\nCeci est une citation.'
+  assert.ok(question(prefix+original+end)===original,'la dernière lettre manque ou un caractère a été coupé')
+  assert.equal(question(plain),plain)
+  assert.equal(question(prefix+quoted+end+' dans ce tour, dans les limites de ton mandat.'),quoted)
+})
+
+test('363 - une précision garde tous ses caractères jusqu’à la limite réelle de transmission',async t=>{
+  const text='🌍'.repeat(16384)
+  const {actions,key,calls,store}=intervention(t,(args,{child})=>{
+    assert.equal(args.to,child)
+    assert.equal(args.intent,'steer')
+    assert.equal(args.body,text)
+    return {id:args.id,status:'accepted'}
+  })
+  for(const [bad,why] of [[text+'a',/64 Kio.*1 octet\./],['fin\ud800',/caractère incomplet/],[42,/Précisez/]]){
+    await assert.rejects(actions.intervene(key,'guide',{text:bad}),why)
+    assert.equal(store.pref('action:'+key+':guide',null),null)
+    assert.deepEqual(calls,[])
+  }
+  await actions.intervene(key,'guide',{text})
+  assert.deepEqual(calls,['bridget_send'])
+})
+
+test('363 - la mission vérifie les octets et les caractères entiers avant transmission',()=>{
+  const models=catalogue(raw,usage)
+  const task=text=>missionArgs({...base,text},{},models).task
+  const exact='é'.repeat(32768)
+  assert.equal(task(exact),exact)
+  assert.throws(()=>task('fin\ud800'),/caractère incomplet/)
+  assert.throws(()=>task(exact+'a'),/64 Kio.*1 octet\./)
+})

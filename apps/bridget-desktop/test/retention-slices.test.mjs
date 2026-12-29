@@ -223,6 +223,11 @@ test('un réglage inconnu ne raccourcit jamais la durée conservée',async t=>{
   store.setPref('prefs',{retentionDays:90})
   await assert.rejects(runRetention(store,options),/durée/i)
   assert.equal(kept(),3)
+  // Désactivation explicite ('off') : conserve les sorties sans erreur et sans purge.
+  const disabled=await runRetention(store,{...options,days:'off',manual:true})
+  assert.equal(disabled.lastRun.disabled,true)
+  assert.equal(disabled.lastRun.expiredSteps,0)
+  assert.equal(kept(),3)
 })
 
 test('la disparition du plafond ne bloque ni la prochaine importation ni le retour aux premières lignes',async t=>{

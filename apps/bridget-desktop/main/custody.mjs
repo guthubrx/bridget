@@ -6,7 +6,7 @@ import { requireThat } from './validation.mjs'
 const locked='Transfert en cours ou terminé. Cette copie est en lecture seule.'
 const stale='Le poste responsable a changé. Actualisez le fil avant de poursuivre.'
 const byId=new Set(['editThread','removeThread','draft','appendExcerpt','changeTarget','back','link'])
-const byThread=new Set(['migrationPreview','send','previewProtected','sendProtected','queueOffline','fork','attachIncoming','silenioForget','writeCode'])
+const byThread=new Set(['missionDialogue','migrationPreview','send','previewProtected','sendProtected','queueOffline','fork','attachIncoming','silenioForget','writeCode'])
 const context=new AsyncLocalStorage()
 
 export function installCustody(store){

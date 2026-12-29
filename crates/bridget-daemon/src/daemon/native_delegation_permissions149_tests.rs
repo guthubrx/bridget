@@ -732,7 +732,7 @@ fn native149_catalogue_avec_fait_ouvre_le_developpement_sans_grant_humain() {
     assert_eq!(catalogue["cwd_scope"], "project");
     assert_eq!(catalogue["cwd_root"], racine.to_str().unwrap());
     assert_eq!(catalogue["max_children"], 16);
-    assert_eq!(catalogue["max_depth"], 8);
+    assert_eq!(catalogue["max_depth"], 32);
     // Aucune invitation à un grant humain : la forme de la réponse est fermée.
     let mut clés: Vec<&str> = catalogue
         .as_object()
@@ -1147,6 +1147,7 @@ fn tache_enregistree(
         mission: Uuid::new_v4().to_string(),
         mission_deadline_at: None,
         parent_deadline_at: None,
+        work_rule: None,
         pre_timeout_warned_at: None,
         created_at: unix_timestamp(),
         state: "queued".into(),

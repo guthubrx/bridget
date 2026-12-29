@@ -7,6 +7,7 @@ import {execFileSync} from 'node:child_process'
 import {join,resolve} from 'node:path'
 import {isolated} from './daemon.mjs'
 import {Store} from '../main/store.mjs'
+import {missionProof,missionDialogue} from '../main/branches.mjs'
 import {verifiedMailbox} from '../main/personal-inbox.mjs'
 import {profileReminders,requestProfileWake,withdrawProfileWake,collectPersonalWake,wakeReader} from '../main/personal-wake.mjs'
 import {Tracer} from '../main/tracer.mjs'
@@ -185,6 +186,47 @@ try{
   assert.deepEqual(arrivals,[thread.id])
   console.log('Bifurcation autonome avec parent archivé puis restauré, adresses et rappels séparés.')
   console.log('Rappel personnel confirmé après coupure et redémarrage, une seule entrée, aucun modèle lancé.')
+
+  // Le reçu terminé est fictif. La réservation, la remise et la reprise
+  // utilisent le registre natif et la liaison du Bureau isolé.
+  const key=randomUUID(),child=randomUUID(),task=randomUUID(),question='Compter les fenêtres'
+  store.begin({key,thread:parent.id,kind:'delegate',consume:false,payload:{target:parent.agent,question},text:question})
+  store.claim(key)
+  store.progress(key,'working',{task,child,details:{round:1}})
+  store.progress(key,'finished',{body:'Trois fenêtres.'})
+  const finished=store.job(key)
+  const proof=missionProof(store,finished)
+  const discussion=missionDialogue(store,proof)
+  await bridge.syncAddresses(p)
+  const route=await bridge.personalAddress(p,discussion.agent,'read')
+  assert.equal(new Set([route.address,child,address,owner,initial.address]).size,5)
+  assert.equal(profileReminders(store,discussion.agent).length,0)
+  await close()
+  await ready()
+  open()
+  assert.equal((await bridge.session(p)).address,owner)
+  assert.equal((await bridge.session(origin)).address,sender)
+  assert.equal(missionDialogue(store,proof).id,discussion.id)
+  store.editThread(parent.id,{archived:true})
+  await bridge.syncAddresses(p)
+  assert.equal((await bridge.personalAddress(p,parent.agent,'read')).archived,true)
+  assert.deepEqual(await bridge.personalAddress(p,discussion.agent,'read'),route)
+  const confirmation=Promise.withResolvers(),native=bridge.call.bind(bridge)
+  bridge.call=async(project,name,args,check)=>{
+    const value=await native(project,name,args,check)
+    if(name==='desktop_address'&&args.profile===discussion.agent&&args.operation.action==='confirm')
+      confirmation.resolve(value.confirmed)
+    return value
+  }
+  const notice={...ask,to:route.address,id:randomUUID(),issued_at:Math.floor(Date.now()/1000),body:'Relevé de contrôle prêt'}
+  const sent=await bridge.call(origin,'bridget_send',notice)
+  assert.ok(sent.delivery_id)
+  assert.equal(await observed(confirmation),sent.delivery_id)
+  assert.deepEqual(arrivals,[thread.id,discussion.id])
+  assert.equal(store.one('SELECT count(*) n FROM messages WHERE thread=? AND body=?',discussion.id,notice.body).n,1)
+  assert.equal(store.one('SELECT count(*) n FROM jobs WHERE thread=?',discussion.id).n,0)
+  assert.deepEqual(store.job(key),finished)
+  console.log('Après redémarrage, la discussion de mission reçoit un seul avis, parent archivé, sans nouveau départ.')
 }finally{
   await close()
   rmSync(dir,{recursive:true,force:true})
