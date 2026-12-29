@@ -210,6 +210,8 @@ class RulesTests(unittest.TestCase):
                 self.assertIn("réservation", result.get("guidance") or "")
                 self.assertIn("même tâche", result["guidance"])
                 self.assertIn("sans relance", result["guidance"])
+                self.assertIn("fil parent", result["guidance"])
+                self.assertIn("première consigne", result["guidance"])
         result = evaluate("permission_not_inherited", "bridget_task_continue")
         self.assertIn("changement de fournisseur", result["guidance"])
 

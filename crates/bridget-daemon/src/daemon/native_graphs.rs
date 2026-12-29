@@ -5108,6 +5108,8 @@ impl PendingDeliveries {
                 "observed_at",
                 "authorizes_dispatch",
                 "message",
+                "recovery",
+                "human_action",
             ] {
                 if let Some(value) = refusal.get(key) {
                     compact[key] = value.clone();
@@ -5151,6 +5153,9 @@ impl PendingDeliveries {
         if count > 0 {
             view["pending_deliveries"] = json!(count);
             view["pending_confirmations"] = json!(confirmations);
+            view["delivery_guidance"] = json!(
+                "Le plan compte les réservations en cours. Vérifiez la remise de chaque tâche et sa ronde avec bridget_task_status avant de conclure que le travail a démarré. Conservez les tâches en attente sans les relancer."
+            );
         }
     }
 }
@@ -9798,6 +9803,18 @@ pub(crate) fn apply_verifier_verdict(
     }
 }
 
+// Le plan, la réservation et la remise peuvent relever de trois tours
+// distincts. Seul le numéro de tour peut varier, jamais le mandat.
+// Comparer les structures entières protège aussi les futurs champs.
+fn same_parent_across_turns(initial: &ProviderPermissions, next: &ProviderPermissions) -> bool {
+    if initial.run_id.is_empty() || next.run_id.is_empty() {
+        return false;
+    }
+    let mut expected = initial.clone();
+    expected.run_id.clone_from(&next.run_id);
+    expected == *next
+}
+
 // Une réservation initiale reste celle du plan actif. Aucune clé déduite
 // du seul préfixe, aucun transfert de droit entre missions ou entre rondes.
 pub(super) fn initial_dispatch_in_live_graph(
@@ -9839,9 +9856,7 @@ pub(super) fn initial_dispatch_in_live_graph(
     {
         return false;
     }
-    let mut expected = frozen.clone();
-    expected.run_id.clone_from(&current.run_id);
-    if expected != *current {
+    if !same_parent_across_turns(frozen, current) {
         return false;
     }
     let Some(route) = st.router.get_agent(&task.owner) else {
@@ -9872,7 +9887,9 @@ pub(super) fn initial_dispatch_in_live_graph(
         || graph.owner != task.owner
         || graph.owner_instance != task.owner_instance
         || graph.parent_thread.is_some()
-        || graph.attested_permissions.as_ref() != Some(frozen)
+        || !graph.attested_permissions.as_ref().is_some_and(|initial| {
+            initial.run_id != current.run_id && same_parent_across_turns(initial, frozen)
+        })
         || graph_deadline(&graph).is_some_and(|end| end <= unix_timestamp())
     {
         return false;
@@ -9943,12 +9960,9 @@ impl GraphExecIdentityGuard {
                 None,
             )
             && &current == live
+            && same_parent_across_turns(frozen, &current)
         {
-            let mut expected = frozen.clone();
-            expected.run_id.clone_from(&current.run_id);
-            if expected == current {
-                return Some(current);
-            }
+            return Some(current);
         }
         Some(frozen.clone())
     }

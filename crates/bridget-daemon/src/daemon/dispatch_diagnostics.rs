@@ -145,7 +145,7 @@ impl Record {
                 "observed_at":self.observed_at,"stage":self.stage,"code":"permission_not_inherited",
                 "reason":"parent_turn_changed","worker":self.worker,
                 "message":"Le fil parent a changé de tour après la réservation. La consigne de cette tâche reste en attente.",
-                "recovery":"Conservez le dossier et la demande initiale. Vérifiez le dernier état de cette tâche avant toute reprise. Les autres tâches gardent leur propre état.",
+                "recovery":"Conservez la même tâche, sa clé, son dossier et les droits du fil parent. Vérifiez sa ronde avec bridget_task_status. Une réservation en cours dans le plan ne prouve pas la remise. Ne lancez ni continuation ni remplacement. Les autres tâches gardent leur propre état.",
                 "human_action":"Si ce refus persiste, faites vérifier la preuve du tour initial par le mainteneur. Ne créez pas de mission de remplacement."});
         }
         let (message, recovery, human_action) = if self.code == "provider_quota_exhausted" {
