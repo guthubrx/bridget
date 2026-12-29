@@ -213,7 +213,9 @@ def catalog_advice(code, action, facts, recovered=False):
         catalog = rules.load()
         action = action.strip().lower()
         entry = rules.lookup(catalog, code, action)
-        options = rules.placement_rules(catalog, code, action)
+        options = rules.alternative_rules(catalog, code, action)
+        if options and entry and entry["requires"]:
+            options.append(entry)
         if options:
             # Une seule cause entièrement attestée, jamais un mélange de candidats.
             matches = [r for r in options if set(r["requires"]) == set(facts)]
@@ -276,6 +278,13 @@ def evaluate_incident(
         norm_code = "workspace_base_unavailable:source_head_unresolved"
     advice = catalog_advice(norm_code, action, facts, recovered)
     allow_filter = not blocking and not unexpected
+    # La fin de la mission doit être attestée. Un état contraire impose une vérification.
+    if "peer_task_closed" in facts and rec_state not in ("", "stopped"):
+        allow_filter = False
+        advice["guidance"] = (
+            "La clôture du pair et son état déclaré sont contradictoires. Vérifiez la mission, "
+            "sa ronde et son adresse dans bridget_who avant toute action. Gardez les reçus sans renvoi."
+        )
     strict_replay = advice.pop("strict_replay", False)
     if advice.pop("confirmed", False) and allow_filter:
         if strict_replay:

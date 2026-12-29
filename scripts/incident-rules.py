@@ -64,6 +64,9 @@ FACTS = (
     "journal_recovered",
     "strict_replay_confirmed",
     "own_child",
+    "peer_task_closed",
+    "question_acked_after_close",
+    "owner_notified",
     "confinement_confirmed",
     "selected_probe_permissions_only",
     "refused_without_task",
@@ -184,9 +187,12 @@ def lookup(rules, code, action):
     return rules.get(("remote_start_failed", "*"))
 
 
-def placement_rules(rules, code, action):
+def alternative_rules(rules, code, action):
     # Le refus général recouvre plusieurs causes. Garder l'identité de la
     # demande initiale et exiger une preuve distincte pour chaque branche.
+    if (code, action) == ("unknown_recipient", "bridget_send"):
+        peer = rules.get(("unknown_recipient:closed_peer", action))
+        return [peer] if peer and peer["requires"] else []
     if (code, action) != ("routing_candidate_unavailable", "bridget_auto_delegate"):
         return []
     return [rules[key, action] for key in
@@ -210,7 +216,7 @@ def dismissal_review(rules, signature, title):
         return manual
     entry = lookup(rules, code, action)
     result = {"code": code, "action": action}
-    conditions = placement_rules(rules, code, action)
+    conditions = alternative_rules(rules, code, action)
     if entry and entry["requires"]:
         conditions.append(entry)
     if conditions:
