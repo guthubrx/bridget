@@ -257,6 +257,26 @@ fn inject_auto_oauth_code(session: &Arc<Mutex<LoginSession>>, raw_code: &str) ->
     false
 }
 
+const OAUTH_CLIPBOARD_ACTIVE_POLL: Duration = Duration::from_millis(350);
+const OAUTH_CLIPBOARD_IDLE_POLL: Duration = Duration::from_secs(5);
+
+fn oauth_clipboard_poll_delay(active: bool, consecutive_errors: u32) -> Duration {
+    if consecutive_errors > 0 {
+        let secs = match consecutive_errors {
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => 15,
+        };
+        return Duration::from_secs(secs);
+    }
+    if active {
+        OAUTH_CLIPBOARD_ACTIVE_POLL
+    } else {
+        OAUTH_CLIPBOARD_IDLE_POLL
+    }
+}
+
 /// Fil d'arrière-plan lancé dans les workers de postes disposant d'un presse-papiers
 /// système (macOS `pbpaste`, Linux desktop `wl-paste`/`xclip`/`xsel`).
 /// Au repos (aucune session OAuth armée sur le maître), le presse-papiers n'est jamais lu.
@@ -274,6 +294,7 @@ pub(crate) fn spawn_worker_oauth_clipboard_bridge(master_socket: std::path::Path
             let mut tracked_sid: Option<String> = None;
             let mut last_fp: Option<String> = None;
             let mut submitted_for_sid = false;
+            let mut consecutive_errors: u32 = 0;
             loop {
                 let poll_res = crate::communication::client::oauth_clipboard_relay(
                     &master_socket,
@@ -287,15 +308,17 @@ pub(crate) fn spawn_worker_oauth_clipboard_bridge(master_socket: std::path::Path
                     tracked_sid = None;
                     last_fp = None;
                     submitted_for_sid = false;
-                    std::thread::sleep(Duration::from_secs(2));
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    std::thread::sleep(oauth_clipboard_poll_delay(false, consecutive_errors));
                     continue;
                 };
+                consecutive_errors = 0;
                 let active = val.get("active").and_then(Value::as_bool).unwrap_or(false);
                 if !active {
                     tracked_sid = None;
                     last_fp = None;
                     submitted_for_sid = false;
-                    std::thread::sleep(Duration::from_millis(800));
+                    std::thread::sleep(oauth_clipboard_poll_delay(false, 0));
                     continue;
                 }
                 let sid = val
@@ -309,7 +332,7 @@ pub(crate) fn spawn_worker_oauth_clipboard_bridge(master_socket: std::path::Path
                     .unwrap_or_default()
                     .to_string();
                 if sid.is_empty() || eng.is_empty() {
-                    std::thread::sleep(Duration::from_millis(800));
+                    std::thread::sleep(oauth_clipboard_poll_delay(false, 0));
                     continue;
                 }
                 if tracked_sid.as_deref() != Some(sid.as_str()) {
@@ -335,7 +358,7 @@ pub(crate) fn spawn_worker_oauth_clipboard_bridge(master_socket: std::path::Path
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(oauth_clipboard_poll_delay(true, 0));
             }
         });
 }
@@ -1289,5 +1312,22 @@ mod tests {
         // 7. `clear` nettoie proprement.
         let _ = apply_oauth_clipboard_relay("clear", Some("sess-491-a".into()), None, None, None)
             .expect("clear");
+    }
+
+    #[test]
+    fn oauth_clipboard_poll_delay_calms_idle_and_backs_off_on_errors() {
+        assert_eq!(
+            oauth_clipboard_poll_delay(true, 0),
+            Duration::from_millis(350)
+        );
+        assert_eq!(oauth_clipboard_poll_delay(false, 0), Duration::from_secs(5));
+        assert_eq!(oauth_clipboard_poll_delay(false, 1), Duration::from_secs(2));
+        assert_eq!(oauth_clipboard_poll_delay(false, 2), Duration::from_secs(4));
+        assert_eq!(oauth_clipboard_poll_delay(false, 3), Duration::from_secs(8));
+        assert_eq!(
+            oauth_clipboard_poll_delay(false, 4),
+            Duration::from_secs(15)
+        );
+        assert_eq!(oauth_clipboard_poll_delay(true, 9), Duration::from_secs(15));
     }
 }

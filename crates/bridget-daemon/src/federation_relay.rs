@@ -23,14 +23,16 @@ const MAX_FRAME_LEN: usize = 64 * 1024;
 const INITIAL_WINDOW: u32 = 256 * 1024;
 const WINDOW_ACK_THRESHOLD: u32 = 64 * 1024;
 const MUX_OUT_HIGH_WATER: usize = 4 * 1024 * 1024;
+const MAX_MUX_OUT_BYTES: usize = MUX_OUT_HIGH_WATER * 2;
+const MAX_CTRL_FRAMES: usize = 4096;
 const MAX_CONCURRENT_STREAMS: usize = 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(15);
-const PONG_TIMEOUT: Duration = Duration::from_secs(35);
+const PONG_TIMEOUT: Duration = Duration::from_secs(45);
 // Tant que le tunnel ne s'est pas identifié, ne garder que des descripteurs,
 // jamais des commandes. Laisser de la place aux autres fichiers du relais.
 const MAX_CONNECTING: usize = MAX_CONCURRENT_STREAMS / 4;
 const CONNECTING_TIMEOUT: Duration = Duration::from_secs(5);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL_SLICE_MS: i32 = 500;
 
 /// Tours de boucle, tous moteurs confondus : repère d'une boucle à vide.
@@ -218,7 +220,17 @@ struct MuxEngine<'a> {
     mux_rx_fd: RawFd,
     mux_tx_fd: RawFd,
     mux_in: Vec<u8>,
+    /// Trame (ou bannière) en cours d'écriture sur `mux_tx_fd` pour ne jamais
+    /// couper une trame BRMX au milieu de son envoi.
     mux_out: VecDeque<u8>,
+    /// Trames de contrôle prioritaires (PING, PONG, WINDOW, OPEN) qui passent
+    /// devant la file de données volumineuses dès la prochaine frontière de trame.
+    mux_out_ctrl: VecDeque<Vec<u8>>,
+    /// Trames ordonnées par flux (DATA, EOF, CLOSE) afin qu'un EOF/CLOSE ne
+    /// double jamais les données de son propre flux.
+    mux_out_data: VecDeque<Vec<u8>>,
+    mux_out_queued_bytes: usize,
+    ping_queued: bool,
     handshake_received: bool,
     connecting: VecDeque<(Instant, UnixStream)>,
     accept_after: Instant,
@@ -226,6 +238,7 @@ struct MuxEngine<'a> {
     refused: usize,
     started_at: Instant,
     last_ping_sent: Instant,
+    last_peer_rx: Instant,
     last_pong_received: Instant,
     ping_seq: u32,
     streams: HashMap<u32, StreamState>,
@@ -242,6 +255,10 @@ impl<'a> MuxEngine<'a> {
             mux_tx_fd,
             mux_in: Vec::with_capacity(64 * 1024),
             mux_out,
+            mux_out_ctrl: VecDeque::new(),
+            mux_out_data: VecDeque::new(),
+            mux_out_queued_bytes: 0,
+            ping_queued: false,
             handshake_received: false,
             connecting: VecDeque::new(),
             accept_after: now,
@@ -249,21 +266,72 @@ impl<'a> MuxEngine<'a> {
             refused: 0,
             started_at: now,
             last_ping_sent: now,
+            last_peer_rx: now,
             last_pong_received: now,
             ping_seq: 0,
             streams: HashMap::new(),
         }
     }
 
-    fn enqueue_frame(&mut self, kind: u8, stream_id: u32, payload: &[u8]) {
-        let mut header = [0u8; FRAME_HEADER_LEN];
-        header[0] = kind;
-        header[1..5].copy_from_slice(&stream_id.to_be_bytes());
-        header[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        self.mux_out.extend(header);
-        if !payload.is_empty() {
-            self.mux_out.extend(payload);
+    fn mux_out_pending_len(&self) -> usize {
+        self.mux_out.len().saturating_add(self.mux_out_queued_bytes)
+    }
+
+    fn has_mux_out(&self) -> bool {
+        !self.mux_out.is_empty() || !self.mux_out_ctrl.is_empty() || !self.mux_out_data.is_empty()
+    }
+
+    fn check_mux_out_bounds(&self) -> io::Result<()> {
+        if self.mux_out_ctrl.len() > MAX_CTRL_FRAMES
+            || self.mux_out_pending_len() > MAX_MUX_OUT_BYTES
+        {
+            return Err(io::Error::new(
+                ErrorKind::WriteZero,
+                "file de sortie mux saturée",
+            ));
         }
+        Ok(())
+    }
+
+    fn enqueue_frame(&mut self, kind: u8, stream_id: u32, payload: &[u8]) {
+        if kind == FRAME_PING {
+            if self.ping_queued {
+                return;
+            }
+            self.ping_queued = true;
+        }
+        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+        frame.push(kind);
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        if !payload.is_empty() {
+            frame.extend_from_slice(payload);
+        }
+        self.mux_out_queued_bytes = self.mux_out_queued_bytes.saturating_add(frame.len());
+        if matches!(kind, FRAME_PING | FRAME_PONG | FRAME_WINDOW | FRAME_OPEN) {
+            self.mux_out_ctrl.push_back(frame);
+        } else {
+            self.mux_out_data.push_back(frame);
+        }
+    }
+
+    fn promote_next_mux_frame(&mut self) -> bool {
+        if !self.mux_out.is_empty() {
+            return true;
+        }
+        let next = self
+            .mux_out_ctrl
+            .pop_front()
+            .or_else(|| self.mux_out_data.pop_front());
+        let Some(frame) = next else {
+            return false;
+        };
+        if frame.first().copied() == Some(FRAME_PING) {
+            self.ping_queued = false;
+        }
+        self.mux_out_queued_bytes = self.mux_out_queued_bytes.saturating_sub(frame.len());
+        self.mux_out.extend(frame);
+        true
     }
 
     fn enqueue_window(&mut self, stream_id: u32, delta: u32) {
@@ -273,7 +341,7 @@ impl<'a> MuxEngine<'a> {
     }
 
     fn flush_mux_out(&mut self) -> io::Result<()> {
-        while !self.mux_out.is_empty() {
+        while self.promote_next_mux_frame() {
             let (front, _) = self.mux_out.as_slices();
             if front.is_empty() {
                 self.mux_out.make_contiguous();
@@ -331,6 +399,7 @@ impl<'a> MuxEngine<'a> {
             let now = Instant::now();
             self.handshake_received = true;
             self.last_ping_sent = now;
+            self.last_peer_rx = now;
             self.last_pong_received = now;
             cursor = BANNER.len();
         }
@@ -363,6 +432,9 @@ impl<'a> MuxEngine<'a> {
             let payload = self.mux_in[payload_start..payload_end].to_vec();
             cursor = payload_end;
             self.handle_frame(kind, stream_id, &payload)?;
+            // Toute trame BRMX valide reçue met à jour l'activité RX du pair ;
+            // seul FRAME_PONG réinitialise `last_pong_received` (plafond dur bidirectionnel).
+            self.last_peer_rx = Instant::now();
         }
 
         if cursor > 0 {
@@ -642,7 +714,7 @@ impl<'a> MuxEngine<'a> {
         let mut frames_data: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut frames_eof: Vec<u32> = Vec::new();
         let mut frames_window: Vec<(u32, u32)> = Vec::new();
-        let mut mux_out_budget = MUX_OUT_HIGH_WATER.saturating_sub(self.mux_out.len());
+        let mut mux_out_budget = MUX_OUT_HIGH_WATER.saturating_sub(self.mux_out_pending_len());
 
         for &(stream_id, revents) in ready {
             let Some(st) = self.streams.get_mut(&stream_id) else {
@@ -745,7 +817,11 @@ impl<'a> MuxEngine<'a> {
             } = self.role
                 && self.handshake_received
             {
-                if now.duration_since(self.last_pong_received) > pong_timeout {
+                let rx_expired = now.duration_since(self.last_peer_rx) > pong_timeout;
+                let pong_expired = now.duration_since(self.last_pong_received) > pong_timeout;
+                let hard_pong_expired =
+                    now.duration_since(self.last_pong_received) > pong_timeout.saturating_mul(3);
+                if (rx_expired && pong_expired) || hard_pong_expired {
                     return Err(io::Error::new(
                         ErrorKind::TimedOut,
                         "délai dépassé sur le battement PONG du tunnel SSH",
@@ -758,6 +834,7 @@ impl<'a> MuxEngine<'a> {
                     self.flush_mux_out()?;
                 }
             }
+            self.check_mux_out_bounds()?;
 
             let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(self.streams.len() + 3);
             pollfds.push(libc::pollfd {
@@ -765,7 +842,7 @@ impl<'a> MuxEngine<'a> {
                 events: libc::POLLIN,
                 revents: 0,
             });
-            let tx_idx = if !self.mux_out.is_empty() {
+            let tx_idx = if self.has_mux_out() {
                 let idx = pollfds.len();
                 pollfds.push(libc::pollfd {
                     fd: self.mux_tx_fd,
@@ -791,7 +868,7 @@ impl<'a> MuxEngine<'a> {
                 _ => None,
             };
 
-            let allow_stream_reads = self.mux_out.len() < MUX_OUT_HIGH_WATER;
+            let allow_stream_reads = self.mux_out_pending_len() < MUX_OUT_HIGH_WATER;
             let mut stream_entries: Vec<(u32, usize)> = Vec::with_capacity(self.streams.len());
             for (&stream_id, st) in &self.streams {
                 let mut events: i16 = 0;
@@ -1454,8 +1531,11 @@ mod tests {
         assert_eq!(current.mux_out.len(), BANNER.len());
         current.mux_in.extend_from_slice(&BANNER[4..]);
         current.process_mux_frames().unwrap();
-        assert_eq!(current.mux_out.len(), BANNER.len() + FRAME_HEADER_LEN);
-        assert_eq!(current.mux_out[BANNER.len()], FRAME_OPEN);
+        assert_eq!(
+            current.mux_out_pending_len(),
+            BANNER.len() + FRAME_HEADER_LEN
+        );
+        assert_eq!(current.mux_out_ctrl.front().unwrap()[0], FRAME_OPEN);
         assert_eq!(current.streams.len(), 1);
         let mut request = [0; 7];
         let peer = &mut current.streams.values_mut().next().unwrap().stream;
@@ -1563,6 +1643,178 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(blackhole_end);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_frames_preempt_queued_bulk_data_while_preserving_stream_eof_order() {
+        let dir = temp_dir("ctrl-prio");
+        let sock = dir.join("client.sock");
+        let (listener, _) = bind_private_unix_listener(&sock).unwrap();
+        let (tx_end, mut rx_end) = UnixStream::pair().unwrap();
+        set_nonblocking(tx_end.as_raw_fd()).unwrap();
+        let mut engine = MuxEngine::new(
+            RelayRole::Client {
+                listener: &listener,
+                next_stream_id: 1,
+                ping_interval: PING_INTERVAL,
+                pong_timeout: PONG_TIMEOUT,
+            },
+            -1,
+            tx_end.as_raw_fd(),
+        );
+        // Empiler d'abord des données volumineuses puis un EOF sur le flux 1,
+        // suivis de trames de contrôle PING, PONG, WINDOW et OPEN.
+        engine.enqueue_frame(FRAME_DATA, 1, b"payload-1");
+        engine.enqueue_frame(FRAME_EOF, 1, &[]);
+        engine.enqueue_frame(FRAME_PING, 0, &7u32.to_be_bytes());
+        engine.enqueue_frame(FRAME_PONG, 0, &8u32.to_be_bytes());
+        engine.enqueue_window(2, 65536);
+        engine.enqueue_frame(FRAME_OPEN, 3, &[]);
+
+        engine.flush_mux_out().unwrap();
+        assert!(!engine.has_mux_out());
+        drop(tx_end);
+
+        let mut raw = Vec::new();
+        rx_end.read_to_end(&mut raw).unwrap();
+        assert_eq!(&raw[..BANNER.len()], BANNER);
+        let mut kinds = Vec::new();
+        let mut pos = BANNER.len();
+        while pos < raw.len() {
+            let kind = raw[pos];
+            let len = u32::from_be_bytes([raw[pos + 5], raw[pos + 6], raw[pos + 7], raw[pos + 8]])
+                as usize;
+            kinds.push(kind);
+            pos += FRAME_HEADER_LEN + len;
+        }
+        assert_eq!(
+            kinds,
+            vec![
+                FRAME_PING,
+                FRAME_PONG,
+                FRAME_WINDOW,
+                FRAME_OPEN,
+                FRAME_DATA,
+                FRAME_EOF
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_watchdog_stays_alive_on_valid_peer_frames_without_pong() {
+        let dir = temp_dir("watchdog-live");
+        let client_sock = dir.join("client.sock");
+        let (listener, _) = bind_private_unix_listener(&client_sock).unwrap();
+        let (client_end, mut peer_end) = UnixStream::pair().unwrap();
+        peer_end.write_all(BANNER).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_peer = shutdown.clone();
+        let peer_thread = thread::spawn(move || {
+            // Envoie des trames WINDOW valides (sans PONG) au-delà d'un simple
+            // pong_timeout (200 ms) mais sous le plafond dur bidirectionnel (600 ms).
+            let mut win = [0u8; FRAME_HEADER_LEN + 4];
+            win[0] = FRAME_WINDOW;
+            win[1..5].copy_from_slice(&1u32.to_be_bytes());
+            win[5..9].copy_from_slice(&4u32.to_be_bytes());
+            win[9..13].copy_from_slice(&1024u32.to_be_bytes());
+            for _ in 0..6 {
+                thread::sleep(Duration::from_millis(60));
+                if peer_end.write_all(&win).is_err() {
+                    return;
+                }
+            }
+            shutdown_peer.store(true, Ordering::Relaxed);
+        });
+        let engine = MuxEngine::new(
+            RelayRole::Client {
+                listener: &listener,
+                next_stream_id: 1,
+                ping_interval: Duration::from_millis(50),
+                pong_timeout: Duration::from_millis(200),
+            },
+            client_end.as_raw_fd(),
+            client_end.as_raw_fd(),
+        );
+        let res = engine.run(&shutdown);
+        peer_thread.join().unwrap();
+        assert!(
+            res.is_ok(),
+            "le tunnel vivant ne doit pas expirer : {res:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_watchdog_detects_half_dead_tx_after_hard_pong_ceiling() {
+        let dir = temp_dir("watchdog-half-dead");
+        let client_sock = dir.join("client.sock");
+        let (listener, _) = bind_private_unix_listener(&client_sock).unwrap();
+        let (client_end, mut peer_end) = UnixStream::pair().unwrap();
+        peer_end.write_all(BANNER).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::new(AtomicBool::new(false));
+        let stop_peer_bg = stop_peer.clone();
+        let peer_thread = thread::spawn(move || {
+            let mut win = [0u8; FRAME_HEADER_LEN + 4];
+            win[0] = FRAME_WINDOW;
+            win[1..5].copy_from_slice(&1u32.to_be_bytes());
+            win[5..9].copy_from_slice(&4u32.to_be_bytes());
+            win[9..13].copy_from_slice(&1024u32.to_be_bytes());
+            while !stop_peer_bg.load(Ordering::Relaxed) {
+                if peer_end.write_all(&win).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let started = Instant::now();
+        let engine = MuxEngine::new(
+            RelayRole::Client {
+                listener: &listener,
+                next_stream_id: 1,
+                ping_interval: Duration::from_millis(40),
+                pong_timeout: Duration::from_millis(120),
+            },
+            client_end.as_raw_fd(),
+            client_end.as_raw_fd(),
+        );
+        let err = engine.run(&shutdown).unwrap_err();
+        stop_peer.store(true, Ordering::Relaxed);
+        peer_thread.join().unwrap();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_queue_coalesces_pings_and_enforces_hard_bound() {
+        let dir = temp_dir("ctrl-bound");
+        let sock = dir.join("client.sock");
+        let (listener, _) = bind_private_unix_listener(&sock).unwrap();
+        let mut engine = MuxEngine::new(
+            RelayRole::Client {
+                listener: &listener,
+                next_stream_id: 1,
+                ping_interval: PING_INTERVAL,
+                pong_timeout: PONG_TIMEOUT,
+            },
+            -1,
+            -1,
+        );
+        for seq in 1u32..=10 {
+            engine.enqueue_frame(FRAME_PING, 0, &seq.to_be_bytes());
+        }
+        assert_eq!(engine.mux_out_ctrl.len(), 1);
+        assert!(engine.check_mux_out_bounds().is_ok());
+
+        for i in 0..MAX_CTRL_FRAMES {
+            engine.enqueue_window(i as u32 + 1, 64);
+        }
+        let err = engine.check_mux_out_bounds().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
