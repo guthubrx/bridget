@@ -1888,6 +1888,7 @@ pub(crate) fn execute_desktop_continue(
     execute_tool_at_with_identity_once(&identity, "bridget_task_continue", arguments, socket, None)
 }
 
+#[cfg(feature = "desktop-link")]
 pub(crate) fn execute_desktop_send(
     agent: &str,
     instance_id: &str,
