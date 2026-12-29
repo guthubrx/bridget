@@ -16175,7 +16175,21 @@ fn spec172_continuation_provider_session_renewal_keeps_the_same_policy() {
 
 #[test]
 fn inc20261229_3d9be097_continue_wrapper_racine_nouveau_tour_meme_session() {
-    let (mut st, _config, mut task, _) = remote162_capture_fixture_guarded(true);
+    let (mut st, config, mut task, _) = remote162_capture_fixture_guarded(true);
+    st.registry = AgentRegistry::from_json(
+        &json!({
+            "agents":{},
+            "machines":{"cartae":{"enabled":true,"worker_id":"worker-cartae",
+                "provisioning_revision":1,"credential_fingerprint":"c".repeat(64),
+                "allowed_agent_types":["native-test"],
+                "mappings":{"project":{"source_host":"mac","source_root":task.cwd,
+                    "remote_root":"/tmp","expected_git_identity":"git:fixture162","mapping_revision":1}}
+            }}
+        })
+        .to_string(),
+        "inc20261229-3d9be097-registry.json",
+    )
+    .unwrap();
     let mut frozen = continuation172_parent();
     frozen.source = "native_wrapper".into();
     frozen.provider_instance_id = task.owner_instance.clone();
@@ -16263,6 +16277,8 @@ fn inc20261229_3d9be097_continue_wrapper_racine_nouveau_tour_meme_session() {
     task.state = "working".into();
     task.round = 2;
     assert!(remote_dispatch_decision(&st, &task, &task).is_ok());
+    drop(st);
+    cleanup(&config);
 }
 
 #[test]
