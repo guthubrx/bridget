@@ -320,7 +320,7 @@ fn spec147_v2_v1_detection_preserves_legacy_detail() {
     server.join().unwrap();
 }
 
-fn shell() -> Value {
+pub(crate) fn shell() -> Value {
     json!({"schemaVersion":2,"snapshotSequence":17,"projects":[{"id":"p","workspaceRoot":"/fixture/project"}],
             "threads":[{"id":"t","projectId":"p","title":"test","providerInstanceId":"claude_glm",
                 "modelSelection":{"instanceId":"claude_glm"},"runtimeMode":"approval-required","interactionMode":"default",

@@ -98,13 +98,16 @@ function taken(){
 
 const heldNote=(row,control)=>row.state==='unknown'?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note||'Remise à vérifier.')+'</small>':
   row.note?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note)+'</small>':
-  control&&!control.followed&&!control.local&&!control.requested&&row.state==='held'&&!row.next_choice?.after?
+  control?.requested&&row.state==='held'?'<small class="heldNote">Arrêt demandé. En attente de confirmation.</small>':
+  control?.mission&&row.state==='held'?'<small class="heldNote">'+(row.next_choice?.after===control.id?
+    'Le nouveau modèle prendra la suite après cette réponse.':'En file après la réponse en cours.')+'</small>':
+  control&&!control.followed&&!control.local&&row.state==='held'&&!row.next_choice?.after?
     '<small class="heldNote">Après la réponse. Ce moteur ne permet pas de l’interrompre seule.</small>':''
 function heldClock(row,control){
   const label=row.state==='unknown'?'À vérifier':row.state==='sending'?'Envoi en cours':
     row.note?'En pause':row.next_choice&&row.next_choice.after===control?.id?
       (control.requested?'Envoi au nouveau modèle après confirmation de l’arrêt':'Nouveau modèle après la réponse ou son arrêt'):
-      control?.requested?'Arrêt demandé':control&&!control.followed&&!control.local?'Après la réponse. Ce moteur ne permet pas de l’interrompre seule.':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
+      control?.requested?'Arrêt demandé':control?.mission?'En file après la réponse en cours':control&&!control.followed&&!control.local?'Après la réponse. Ce moteur ne permet pas de l’interrompre seule.':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
   return '<span class="heldClock" role="img" tabindex="0" aria-label="'+label+'" data-tip="'+label+'">'+icon('Clock3',14)+'</span>'
 }
 function heldText(row){
@@ -115,11 +118,18 @@ function heldText(row){
     esc(f.name)).join(', ')
   return text?text+'<small class="heldNote">'+icon('Paperclip',13)+'<span>'+files+'</span></small>':'<div class="heldFiles" dir="auto">'+files+'</div>'
 }
+function missionNow(f,row){
+  const c=f.control
+  return c?.mission&&!c.requested&&row.state==='held'&&!row.note&&row.target===f.target&&
+    !row.wait_turn&&!row.next_choice?.wake&&!row.next_choice?.retryOf&&
+    (c.modelChange?row.next_choice?.after===c.id:!row.next_choice?.after)&&f.waiting.every(w=>w.state==='held')?
+    button('heldNow','Zap','Maintenant','Arrêter la mission et envoyer ce message en premier avec le modèle choisi.','small missionNow',row.id,'data-stop-mission="'+esc(c.id)+'"'):''
+}
 export function heldList(f){
   const rows=f?.waiting||[]
   if(!rows.length)return ''
   return '<section class="heldBox" aria-label="Messages en attente">'+
-    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r,f.control)+'</div>'+
+    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r,f.control)+missionNow(f,r)+'</div>'+
       '<div class="heldActions">'+heldClock(r,f.control)+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
         (!f.control||(f.control.followed&&r.wait_turn||f.control.local&&!r.wait_turn)&&!r.note&&!f.control.requested?
@@ -281,6 +291,10 @@ export function startBranches(){
       if(el)el.disabled=true
       try{
         const expected={thread:f.id,target:f.target,control:f.control?.id??null,text:row.text,recipient:f.offlineRecipient,note:row.note}
+        if(el?.dataset.stopMission){
+          if(!f.control?.mission||el.dataset.stopMission!==f.control.id)throw Error('La mission a changé. Vérifiez le fil.')
+          expected.stopMission=true
+        }
         if(row.target!==f.target&&!await askDialog('Confirmer le nouveau destinataire ?',
           'Ce message était destiné à '+(agent(row.target)?.name||'un autre agent')+'. Il sera transmis à '+(agent(f.target)?.name||'l’agent actuel')+', avec ses éventuelles pièces jointes.','Envoyer'))return
         if(s.f?.id!==f.id||s.f?.generation!==f.generation)return

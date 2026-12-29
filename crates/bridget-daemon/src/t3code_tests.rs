@@ -4911,3 +4911,153 @@ fn la_reponse_transmise_perd_seulement_son_en_tete_de_relais() {
         assert_eq!(without_relay_heading(intact), intact);
     }
 }
+
+fn question_bureau_0927() -> bridget_core::BridgetMessage {
+    let mut m = plain114("demande-bureau-0927");
+    m.origin = Some(bridget_core::MessageOrigin::Human);
+    m.reply = true;
+    m.reply_timeout = Some(i64::MAX as u64);
+    m.deadline_at = Some(i64::MAX as u64);
+    m
+}
+
+#[test]
+fn bureau0927_seule_la_question_humaine_sans_echeance_peut_reserver_un_tour_v2() {
+    let pick = |m, v2| {
+        let q = VecDeque::from([(
+            DaemonToWrapper::Deliver {
+                message: m,
+                mid_turn_ok: Some(false),
+            },
+            Instant::now(),
+        )]);
+        pick_busy_deliverable_index(&q, v2, None, Some(false))
+    };
+    let m = question_bureau_0927();
+    assert_eq!(pick(m.clone(), false), None);
+    let mut peer = m.clone();
+    peer.origin = None;
+    peer.from = "humain".into();
+    assert_eq!(pick(peer, true), None);
+    let mut short = m.clone();
+    short.reply_timeout = Some(30);
+    assert_eq!(pick(short, true), None);
+    let mut short = m.clone();
+    short.deadline_at = Some(unix_now() + 30);
+    assert_eq!(pick(short, true), None);
+    let mut info = m.clone();
+    info.reply = false;
+    assert_eq!(pick(info, true), None);
+    assert_eq!(pick(m, true), Some(0));
+}
+
+#[test]
+fn bureau0927_la_file_native_reserve_sans_piloter_le_travail_qui_a_pris_la_place() {
+    use crate::t3code_contract_v2::tests::{http_reply, rpc_reply};
+    let (mut worker, _peer) = worker099();
+    observe_busy282(&mut worker, true);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    {
+        let mut inner = worker.session.lock();
+        inner.runtime.port = listener.local_addr().unwrap().port();
+        inner.client = Client::for_base_url(
+            &format!("http://127.0.0.1:{}", inner.runtime.port),
+            "fixture",
+        );
+        inner.client.set_test_protocol(true);
+    }
+    let m = question_bureau_0927();
+    worker.requests.insert(
+        m.id.clone(),
+        RequestInfo {
+            id: m.id.clone(),
+            sender: m.from.clone(),
+            target: worker.agent_id.clone(),
+            state: "open".into(),
+            created_at: unix_now() as i64,
+            deadline_at: i64::MAX,
+            cancel_reason: None,
+            deferred_reminder_level: None,
+            deferred_reminder_at: None,
+        },
+    );
+    worker.handle_frame(DaemonToWrapper::Deliver {
+        message: m.clone(),
+        mid_turn_ok: Some(false),
+    });
+    let mut snapshot = crate::t3code_contract_v2::tests::shell();
+    snapshot["threads"][0]["id"] = json!(worker.thread_id);
+    let server = thread::spawn(move || {
+        http_reply(
+            &listener,
+            200,
+            &snapshot.to_string(),
+            "GET /api/orchestration/shell ",
+        );
+        rpc_reply(
+            &listener,
+            "server.getConfig",
+            Some(json!({"providers":[{"instanceId":"claude_glm","driver":"claude"}]})),
+        );
+        rpc_reply(
+            &listener,
+            "orchestration.dispatchCommand",
+            Some(json!({"sequence":42})),
+        )
+    });
+    let (_tx, inbox) = mpsc::channel();
+    worker.drive_queue(&inbox);
+    assert!(
+        worker.queue.is_empty(),
+        "le fil reste occupé entre deux relevés"
+    );
+    let command = server.join().unwrap();
+    assert_eq!(command["commandId"], m.id);
+    assert_eq!(command["dispatchMode"]["type"], "queue_after_active");
+    assert!(command.get("deliveryIntent").is_none());
+    let saved = ThreadState::load(&worker.state_path);
+    assert_eq!(saved.pending.len(), 1);
+    assert_eq!(command["messageId"], saved.pending[0].message_id);
+    let mut detail = detail116(
+        vec![
+            message(
+                "travail",
+                "assistant",
+                "résultat de commande",
+                Some("r"),
+                false,
+            ),
+            message(
+                &saved.pending[0].message_id,
+                "user",
+                "demande",
+                Some("tour-bureau"),
+                false,
+            ),
+        ],
+        ("r", "completed"),
+    );
+    detail.activities.push(contract::Activity {
+        id: "v2-run:tour-bureau".into(),
+        kind: "t3v2.run".into(),
+        turn_id: Some("tour-bureau".into()),
+        payload: json!({"status":"queued","userMessageId":saved.pending[0].message_id}),
+    });
+    worker.settle_pending(&detail, &summary(Some(("r", "completed"))));
+    assert!(worker.state.pending[0].response.is_none());
+    detail.activities.last_mut().unwrap().payload["status"] = json!("completed");
+    detail.messages.push(message(
+        "fin",
+        "assistant",
+        "réponse du Bureau",
+        Some("tour-bureau"),
+        false,
+    ));
+    worker.settle_pending(&detail, &summary(Some(("tour-bureau", "completed"))));
+    assert_eq!(
+        worker.state.pending[0].response.as_deref(),
+        Some("réponse du Bureau")
+    );
+    worker.journal.stop();
+    worker.relay.shutdown();
+}
