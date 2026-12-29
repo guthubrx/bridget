@@ -141,6 +141,11 @@ def load(path=CATALOG):
 
 
 def advice_code(code, action):
+    # Le code système seul ne situe pas la coupure dans le parcours de la demande.
+    if action in ("bridget_send", "bridget_status") and code in (
+        "connectionrefused", "connection_refused_(os_error_61)", "connection_refused_(os_error_111)",
+    ):
+        return "daemon_unreachable"
     # Le délai de lecture seul ne prouve ni l'étape ni la remise.
     if action == "bridget_send" and code == "réponse_daemon_indisponible_:_délai_de_lecture_jsonl_dépassé":
         return "daemon_unreachable"

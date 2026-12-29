@@ -26,6 +26,10 @@ const MUX_OUT_HIGH_WATER: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_STREAMS: usize = 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const PONG_TIMEOUT: Duration = Duration::from_secs(35);
+// Tant que le tunnel ne s'est pas identifié, ne garder que des descripteurs,
+// jamais des commandes. Laisser de la place aux autres fichiers du relais.
+const MAX_CONNECTING: usize = MAX_CONCURRENT_STREAMS / 4;
+const CONNECTING_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_SLICE_MS: i32 = 500;
 
@@ -216,6 +220,10 @@ struct MuxEngine<'a> {
     mux_in: Vec<u8>,
     mux_out: VecDeque<u8>,
     handshake_received: bool,
+    connecting: VecDeque<(Instant, UnixStream)>,
+    accept_after: Instant,
+    expired: usize,
+    refused: usize,
     started_at: Instant,
     last_ping_sent: Instant,
     last_pong_received: Instant,
@@ -235,6 +243,10 @@ impl<'a> MuxEngine<'a> {
             mux_in: Vec::with_capacity(64 * 1024),
             mux_out,
             handshake_received: false,
+            connecting: VecDeque::new(),
+            accept_after: now,
+            expired: 0,
+            refused: 0,
             started_at: now,
             last_ping_sent: now,
             last_pong_received: now,
@@ -305,7 +317,8 @@ impl<'a> MuxEngine<'a> {
 
     fn process_mux_frames(&mut self) -> io::Result<()> {
         let mut cursor = 0usize;
-        if !self.handshake_received {
+        let opening = !self.handshake_received;
+        if opening {
             if self.mux_in.len() < BANNER.len() {
                 return Ok(());
             }
@@ -354,6 +367,20 @@ impl<'a> MuxEngine<'a> {
 
         if cursor > 0 {
             self.mux_in.drain(..cursor);
+        }
+        if opening {
+            self.expire_connecting(Instant::now());
+            // Sur macOS POLLHUP signale aussi une simple fin d'écriture.
+            // Un envoi vide teste le sens retour sans lire ni écrire de données.
+            self.connecting
+                .retain_mut(|(_, client)| match client.write(&[]) {
+                    Ok(_) => true,
+                    Err(e) => matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+                });
+            self.note_connecting("ready");
+            while let Some((_, stream)) = self.connecting.pop_front() {
+                self.open_local(stream);
+            }
         }
         Ok(())
     }
@@ -487,46 +514,125 @@ impl<'a> MuxEngine<'a> {
         Ok(())
     }
 
-    fn accept_local_clients(&mut self) {
-        let mut opened = Vec::new();
+    fn expire_connecting(&mut self, now: Instant) {
+        while self
+            .connecting
+            .front()
+            .is_some_and(|(until, _)| *until <= now)
         {
-            let (listener, next_id) = match &mut self.role {
-                RelayRole::Client {
-                    listener,
-                    next_stream_id,
-                    ..
-                } => (*listener, next_stream_id),
-                RelayRole::Server { .. } => return,
-            };
-            while self.streams.len() < MAX_CONCURRENT_STREAMS {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if set_cloexec(stream.as_raw_fd()).is_err()
-                            || stream.set_nonblocking(true).is_err()
-                        {
-                            continue;
-                        }
-                        let mut id = *next_id;
-                        loop {
-                            id = id.wrapping_add(1);
-                            if id == 0 {
-                                id = 1;
-                            }
-                            if !self.streams.contains_key(&id) {
-                                break;
-                            }
-                        }
-                        *next_id = id;
-                        self.streams.insert(id, StreamState::new(stream));
-                        opened.push(id);
-                    }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => break,
-                }
+            self.connecting.pop_front();
+            self.expired += 1;
+        }
+    }
+
+    fn note_connecting(&self, outcome: &str) {
+        if self.connecting.is_empty() && self.refused == 0 && self.expired == 0 {
+            return;
+        }
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        eprintln!(
+            "bridget_relay_handshake observed_at={at} outcome={outcome} elapsed_ms={} waiting={} expired={} refused={}",
+            self.started_at.elapsed().as_millis(),
+            self.connecting.len(),
+            self.expired,
+            self.refused
+        );
+    }
+
+    fn open_local(&mut self, stream: UnixStream) {
+        let RelayRole::Client { next_stream_id, .. } = &mut self.role else {
+            return;
+        };
+        let mut id = *next_stream_id;
+        loop {
+            id = id.wrapping_add(1).max(1);
+            if !self.streams.contains_key(&id) {
+                break;
             }
         }
-        for id in opened {
-            self.enqueue_frame(FRAME_OPEN, id, &[]);
+        *next_stream_id = id;
+        self.streams.insert(id, StreamState::new(stream));
+        self.enqueue_frame(FRAME_OPEN, id, &[]);
+    }
+
+    // Le délai avant la prochaine tentative de transport reste intégral.
+    // Le relais accepte les connexions locales sans traiter leurs requêtes.
+    fn wait_for_transport(&mut self, delay: Duration, shutdown: &AtomicBool) -> io::Result<()> {
+        let RelayRole::Client { listener, .. } = self.role else {
+            return Ok(());
+        };
+        let until = Instant::now() + delay;
+        while !shutdown.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            self.expire_connecting(now);
+            if now >= until {
+                break;
+            }
+            let mut fd = libc::pollfd {
+                fd: if now < self.accept_after {
+                    -1
+                } else {
+                    listener.as_raw_fd()
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = (until - now).as_millis().clamp(1, 100) as i32;
+            // SAFETY: un seul descripteur du listener vivant ou -1, ignoré par poll.
+            let rc = unsafe { libc::poll(&mut fd, 1, ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return Err(io::Error::other("écoute locale interrompue"));
+            }
+            if fd.revents & libc::POLLIN != 0 {
+                self.accept_local_clients();
+            }
+        }
+        Ok(())
+    }
+
+    fn accept_local_clients(&mut self) {
+        let RelayRole::Client { listener, .. } = self.role else {
+            return;
+        };
+        // Une rafale ne doit pas retarder la lecture de la bannière. Avant
+        // celle-ci, aucun descripteur en attente n'entre dans le poll métier.
+        for _ in 0..MAX_CONNECTING {
+            if self.streams.len() >= MAX_CONCURRENT_STREAMS {
+                break;
+            }
+            let (stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    // Une pénurie de descripteurs laisse le listener lisible.
+                    // Continuer à servir les connexions déjà admises.
+                    self.accept_after = Instant::now() + Duration::from_millis(100);
+                    eprintln!("bridget_relay_accept error={:?}", err.kind());
+                    break;
+                }
+            };
+            if set_cloexec(stream.as_raw_fd()).is_err() || stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            if self.handshake_received {
+                self.open_local(stream);
+            } else if self.connecting.len() < MAX_CONNECTING {
+                self.connecting
+                    .push_back((Instant::now() + CONNECTING_TIMEOUT, stream));
+            } else {
+                self.refused += 1;
+            }
         }
     }
 
@@ -611,12 +717,21 @@ impl<'a> MuxEngine<'a> {
     }
 
     fn run(mut self, shutdown: &AtomicBool) -> io::Result<()> {
+        let result = self.run_tunnel(shutdown);
+        if !self.handshake_received {
+            self.note_connecting("closed");
+        }
+        result
+    }
+
+    fn run_tunnel(&mut self, shutdown: &AtomicBool) -> io::Result<()> {
         set_nonblocking(self.mux_rx_fd)?;
         set_nonblocking(self.mux_tx_fd)?;
         self.flush_mux_out()?;
 
         while !shutdown.load(Ordering::Relaxed) {
             let now = Instant::now();
+            self.expire_connecting(now);
             if !self.handshake_received && now.duration_since(self.started_at) > HANDSHAKE_TIMEOUT {
                 return Err(io::Error::new(
                     ErrorKind::TimedOut,
@@ -663,7 +778,7 @@ impl<'a> MuxEngine<'a> {
             };
             let listener_idx = match &self.role {
                 RelayRole::Client { listener, .. }
-                    if self.handshake_received && self.streams.len() < MAX_CONCURRENT_STREAMS =>
+                    if now >= self.accept_after && self.streams.len() < MAX_CONCURRENT_STREAMS =>
                 {
                     let idx = pollfds.len();
                     pollfds.push(libc::pollfd {
@@ -905,7 +1020,26 @@ pub fn run_client(args: &[String]) {
     };
 
     let mut backoff_ms = 500u64;
+    let mut delay = Duration::ZERO;
     while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+        // Une tentative, une file. Aucun descripteur de la tentative précédente.
+        let mut engine = MuxEngine::new(
+            RelayRole::Client {
+                listener: &listener,
+                next_stream_id: 1,
+                ping_interval: PING_INTERVAL,
+                pong_timeout: PONG_TIMEOUT,
+            },
+            -1,
+            -1,
+        );
+        if let Err(err) = engine.wait_for_transport(delay, &SHUTDOWN_REQUESTED) {
+            eprintln!("bridget federation relay-client : {err}");
+            break;
+        }
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            break;
+        }
         let started = Instant::now();
         let mut child = match Command::new(&transport_cmd[0])
             .args(&transport_cmd[1..])
@@ -919,7 +1053,8 @@ pub fn run_client(args: &[String]) {
                 eprintln!(
                     "bridget federation relay-client : échec lancement transport ({err}), nouvelle tentative dans {backoff_ms} ms"
                 );
-                sleep_interruptible(Duration::from_millis(backoff_ms));
+                engine.note_connecting("spawn_failed");
+                delay = Duration::from_millis(backoff_ms);
                 backoff_ms = (backoff_ms * 2).min(5000);
                 continue;
             }
@@ -927,16 +1062,9 @@ pub fn run_client(args: &[String]) {
 
         let child_stdin = child.stdin.take().expect("stdin pipé");
         let child_stdout = child.stdout.take().expect("stdout pipé");
-        let engine = MuxEngine::new(
-            RelayRole::Client {
-                listener: &listener,
-                next_stream_id: 1,
-                ping_interval: PING_INTERVAL,
-                pong_timeout: PONG_TIMEOUT,
-            },
-            child_stdout.as_raw_fd(),
-            child_stdin.as_raw_fd(),
-        );
+        engine.mux_rx_fd = child_stdout.as_raw_fd();
+        engine.mux_tx_fd = child_stdin.as_raw_fd();
+        engine.started_at = Instant::now();
         let outcome = engine.run(&SHUTDOWN_REQUESTED);
         drop(child_stdin);
         drop(child_stdout);
@@ -956,23 +1084,12 @@ pub fn run_client(args: &[String]) {
                 "bridget federation relay-client : tunnel interrompu ({err}), reconnexion dans {backoff_ms} ms"
             ),
         }
-        sleep_interruptible(Duration::from_millis(backoff_ms));
+        delay = Duration::from_millis(backoff_ms);
         backoff_ms = (backoff_ms * 2).min(5000);
     }
 
     drop(listener);
     cleanup_bound_socket(&socket_path, bound_dev_ino);
-}
-
-fn sleep_interruptible(total: Duration) {
-    let deadline = Instant::now() + total;
-    while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
-    }
 }
 
 #[cfg(test)]
@@ -1291,6 +1408,135 @@ mod tests {
         let mut buf = [0u8; 16];
         let res = client.read(&mut buf);
         assert!(matches!(res, Ok(0)) || res.is_err());
+    }
+
+    #[test]
+    fn inc22f09c47_no_open_before_banner_and_no_replay_after_failure() {
+        let dir = temp_dir("banner");
+        let sock = dir.join("client.sock");
+        let (listener, _) = bind_private_unix_listener(&sock).unwrap();
+        let new_engine = || {
+            MuxEngine::new(
+                RelayRole::Client {
+                    listener: &listener,
+                    next_stream_id: 1,
+                    ping_interval: PING_INTERVAL,
+                    pong_timeout: PONG_TIMEOUT,
+                },
+                -1,
+                -1,
+            )
+        };
+        let mut engine = new_engine();
+        let mut old = UnixStream::connect(&sock).unwrap();
+        old.write_all(b"old").unwrap();
+        engine.accept_local_clients();
+        assert_eq!(engine.mux_out.len(), BANNER.len());
+        assert!(engine.streams.is_empty());
+        old.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        drop(engine);
+        let mut byte = [0];
+        let result = old.read(&mut byte);
+        assert!(
+            matches!(result, Ok(0))
+                || result.is_err_and(|e| e.kind() == ErrorKind::ConnectionReset)
+        );
+        let mut current = new_engine();
+        let gone = UnixStream::connect(&sock).unwrap();
+        current.accept_local_clients();
+        drop(gone);
+        let mut fresh = UnixStream::connect(&sock).unwrap();
+        fresh.write_all(b"request").unwrap();
+        fresh.shutdown(Shutdown::Write).unwrap();
+        current.accept_local_clients();
+        current.mux_in.extend_from_slice(&BANNER[..4]);
+        current.process_mux_frames().unwrap();
+        assert_eq!(current.mux_out.len(), BANNER.len());
+        current.mux_in.extend_from_slice(&BANNER[4..]);
+        current.process_mux_frames().unwrap();
+        assert_eq!(current.mux_out.len(), BANNER.len() + FRAME_HEADER_LEN);
+        assert_eq!(current.mux_out[BANNER.len()], FRAME_OPEN);
+        assert_eq!(current.streams.len(), 1);
+        let mut request = [0; 7];
+        let peer = &mut current.streams.values_mut().next().unwrap().stream;
+        peer.read_exact(&mut request).unwrap();
+        assert_eq!(request, *b"request");
+        peer.write_all(b"r").unwrap();
+        fresh.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"r");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inc22f09c47_reconnect_delay_accepts_but_never_dispatches_or_shortens_backoff() {
+        let dir = temp_dir("pause");
+        let sock = dir.join("client.sock");
+        let (listener, _) = bind_private_unix_listener(&sock).unwrap();
+        let mut engine = MuxEngine::new(
+            RelayRole::Client {
+                listener: &listener,
+                next_stream_id: 1,
+                ping_interval: PING_INTERVAL,
+                pong_timeout: PONG_TIMEOUT,
+            },
+            -1,
+            -1,
+        );
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client.write_all(b"test").unwrap();
+        let start = Instant::now();
+        let delay = Duration::from_millis(40);
+        engine
+            .wait_for_transport(delay, &AtomicBool::new(false))
+            .unwrap();
+        assert!(start.elapsed() >= delay);
+        assert!(engine.streams.is_empty());
+        assert_eq!(engine.connecting.len(), 1);
+        assert_eq!(engine.mux_out.len(), BANNER.len());
+        engine.mux_in.extend_from_slice(BANNER);
+        engine.process_mux_frames().unwrap();
+        assert_eq!(engine.streams.len(), 1);
+        let mut data = [0; 4];
+        engine
+            .streams
+            .values_mut()
+            .next()
+            .unwrap()
+            .stream
+            .read_exact(&mut data)
+            .unwrap();
+        assert_eq!(&data, b"test");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inc22f09c47_saturation_is_bounded_and_expired_connections_never_open() {
+        let dir = temp_dir("burst");
+        let sock = dir.join("client.sock");
+        let (listener, _) = bind_private_unix_listener(&sock).unwrap();
+        let mut engine = MuxEngine::new(
+            RelayRole::Client {
+                listener: &listener,
+                next_stream_id: 1,
+                ping_interval: PING_INTERVAL,
+                pong_timeout: PONG_TIMEOUT,
+            },
+            -1,
+            -1,
+        );
+        for _ in 0..MAX_CONNECTING + 3 {
+            let _local = UnixStream::connect(&sock).unwrap();
+            engine.accept_local_clients();
+        }
+        assert_eq!(engine.connecting.len(), MAX_CONNECTING);
+        assert_eq!(engine.refused, 3);
+        engine.expire_connecting(Instant::now() + CONNECTING_TIMEOUT);
+        assert_eq!(engine.expired, MAX_CONNECTING);
+        engine.mux_in.extend_from_slice(BANNER);
+        engine.process_mux_frames().unwrap();
+        assert_eq!(engine.mux_out.len(), BANNER.len());
+        assert!(engine.streams.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

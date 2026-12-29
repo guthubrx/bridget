@@ -185,9 +185,30 @@ pub(crate) fn format_auxiliary_identity_unproven(
     }
 }
 
-/// Validation commune des deux outils d'attente : forme JSON puis bornes métier.
+/// Avant toute commande métier, une panne de liaison ne tranche pas le sort des appels antérieurs.
 pub(crate) fn pre_dispatch_failure(error: ClientError, stage: &str, args: &Value) -> ClientError {
     match error {
+        ClientError::Technical {
+            code: "daemon_unreachable",
+            message,
+        } if message.starts_with(crate::communication::client::LOCAL_CONNECT_REFUSED) => {
+            let reference = if args.get("id").is_some() {
+                "l’identifiant et la date d’émission d’origine (id, issued_at)".to_owned()
+            } else if args.get("task_id").is_some()
+                || args.get("request_id").is_some()
+                || args.get("task_ids").is_some()
+            {
+                pre_dispatch_reference(args)
+            } else {
+                "la référence de cet appel".to_owned()
+            };
+            ClientError::Technical {
+                code: "daemon_unreachable",
+                message: format!(
+                    "Vérifiez la liaison depuis ce poste avec bridget_status. La commande de cet appel n'a pas été transmise. Conservez {reference} et tout reçu antérieur. Après reconnexion, vérifiez le journal et les reçus avant toute reprise à clé identique. Un journal vide ne suffit pas. En cas de doute, ne renvoyez rien. {message} Étape : {stage}. La cause du refus local reste à vérifier sur le relais. Les travaux indépendants peuvent continuer selon leur état. Si le refus persiste, signalez au responsable Bridget le poste et l’heure du refus."
+                ),
+            }
+        }
         ClientError::Technical { code, message }
             if matches!(code, "daemon_unreachable" | "outcome_unknown") =>
         {

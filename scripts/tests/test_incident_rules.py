@@ -41,6 +41,22 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_inc22f09c47_refus_local_ne_prouve_pas_le_sort_du_message(self):
+        for code in ("daemon_unreachable", "ConnectionRefused", "Connection refused (os error 61)",
+                     "Connection refused (os error 111)"):
+            for opts in ({}, {"blocking": True}, {"recovered": True}):
+                status = evaluate(code, "bridget_status", **opts)
+                self.assertEqual(status["verdict"], "send")
+                self.assertIn("même poste", status["guidance"])
+                self.assertIn("ne renvoyez rien", status["guidance"])
+                send = evaluate(code, "bridget_send", **opts)
+                self.assertEqual(send["verdict"], "send")
+                for mark in ("id et issued_at", "bridget_ledger", "ne renvoyez rien"):
+                    self.assertIn(mark, send["guidance"])
+        for code in ("Connection refused (os error 61) distant", "os error 61", "Connection refused (os error 2)"):
+            self.assertNotIn("bridget_ledger", evaluate(code, "bridget_send").get("guidance", ""))
+        self.assertNotIn("bridget_ledger", evaluate("ConnectionRefused", "bridget_runtime").get("guidance", ""))
+
     def test_inc3a33298d_wake_relink_does_not_hide_unconfirmed_operations(self):
         for cause in ("primary_absent", "primary_not_live"):
             reason = "binding_registration_refused : " + cause
