@@ -533,7 +533,10 @@ fn capture_send_capabilities(
                     db_path: "fixture".into(),
                     instance_id: "fixture".into(),
                     features: if supported && long_message {
-                        vec!["desktop_duration_v1".into(), "desktop_long_message_v1".into()]
+                        vec![
+                            "desktop_duration_v1".into(),
+                            "desktop_long_message_v1".into(),
+                        ]
                     } else if supported {
                         vec!["desktop_duration_v1".into()]
                     } else {

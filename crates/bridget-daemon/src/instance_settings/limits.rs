@@ -14,22 +14,80 @@ const RECENT_CHANGES: usize = 100;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
-enum Rule {
+pub(crate) enum Rule {
+    // 1. Conversations et exécution
     WorkSeconds,
+    LocalChatSeconds,
+    LocalTitleSeconds,
+    // 2. Modèles et consommation
+    QuotaWaitAttempts,
+    GraphModelRetries,
+    // 3. Messages et files
     QueueMessages,
+    // 4. Images, fichiers et contexte
+    DraftCharacters,
+    ReferenceCount,
+    PieceCount,
+    // 5. Agents et délégations
+    ActiveMissionsPerOwner,
+    ActiveMissionsTotal,
+    DelegationDepth,
+    GraphSteps,
+    GraphMapItems,
+    GraphMapConcurrency,
+    GraphBudgetRounds,
+    // 6. Réveils et automatisations
+    WakesPerAuthor,
+    WakesTotal,
+    #[serde(rename = "wake_preparations_24h")]
+    WakePreparations24h,
+    ThreadMembers,
+    // 7. Stockage et conservation
+    PieceRetentionDays,
+    OutputRetentionDays,
+    SpeechCharacters,
+    // 8. Réseau et connexions
+    PortalInactivityMinutes,
+    PortalSessionHours,
+    PortalStreamMinutes,
 }
 
 impl Rule {
-    fn factory(self) -> Choice {
+    pub(crate) fn factory(self) -> Choice {
         match self {
-            Self::WorkSeconds | Self::QueueMessages => Choice::Off {},
+            Self::WorkSeconds
+            | Self::LocalChatSeconds
+            | Self::QueueMessages
+            | Self::GraphMapConcurrency => Choice::Off {},
+            Self::LocalTitleSeconds => Choice::Limit { value: 180 },
+            Self::QuotaWaitAttempts => Choice::Limit { value: 2 },
+            Self::GraphModelRetries => Choice::Limit { value: 2 },
+            Self::DraftCharacters => Choice::Limit { value: 150_000 },
+            Self::ReferenceCount => Choice::Limit { value: 100 },
+            Self::PieceCount => Choice::Limit { value: 100 },
+            Self::ActiveMissionsPerOwner => Choice::Limit { value: 16 },
+            Self::ActiveMissionsTotal => Choice::Limit { value: 128 },
+            Self::DelegationDepth => Choice::Limit { value: 32 },
+            Self::GraphSteps => Choice::Limit { value: 256 },
+            Self::GraphMapItems => Choice::Limit { value: 1_000 },
+            Self::GraphBudgetRounds => Choice::Limit { value: 4_096 },
+            Self::WakesPerAuthor => Choice::Limit { value: 16 },
+            Self::WakesTotal => Choice::Limit { value: 128 },
+            Self::WakePreparations24h => Choice::Limit { value: 24 },
+            Self::ThreadMembers => Choice::Limit { value: 256 },
+            Self::PieceRetentionDays => Choice::Limit { value: 30 },
+            Self::OutputRetentionDays => Choice::Limit { value: 7 },
+            Self::SpeechCharacters => Choice::Limit { value: 20_000 },
+            Self::PortalInactivityMinutes => Choice::Limit { value: 30 },
+            Self::PortalSessionHours => Choice::Limit { value: 8 },
+            Self::PortalStreamMinutes => Choice::Limit { value: 60 },
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-enum Choice {
+pub(crate) enum Choice {
     Inherit {},
     Off {},
     Warn { value: u64 },
@@ -537,6 +595,47 @@ impl WorkRule {
                 json!("La durée choisie pour l’avertissement est atteinte. Le travail continue.");
         }
         value
+    }
+}
+
+/// Lecture générique d'une règle d'instance avec sa source (`factory`, `instance`, `project`).
+/// Si le fichier n'existe pas encore, renvoie la valeur d'usine.
+/// Si le fichier est corrompu, renvoie `Err` afin de ne pas lever un plafond à l'aveugle.
+pub(crate) fn effective_rule_with_source(
+    settings: &Path,
+    project: Option<&str>,
+    rule: Rule,
+) -> Result<(&'static str, Choice), String> {
+    let policy = Policy::load(&document_path(settings))?;
+    let scope = match project {
+        Some(project) => Scope::Project {
+            project: project.into(),
+        },
+        None => Scope::Instance {},
+    };
+    Ok(policy.effective(&scope, rule))
+}
+
+/// Lecture générique d'une règle d'instance (hors verrou de remise).
+pub(crate) fn effective_rule(
+    settings: &Path,
+    project: Option<&str>,
+    rule: Rule,
+) -> Result<Choice, String> {
+    Ok(effective_rule_with_source(settings, project, rule)?.1)
+}
+
+/// Retourne le plafond numérique effectif d'une règle :
+/// - `Some(v)` quand la règle est en mode `Limit { value: v }` ;
+/// - `None` quand la règle est en mode `Off` ou `Warn` (avertissement sans blocage).
+pub(crate) fn effective_limit(
+    settings: &Path,
+    project: Option<&str>,
+    rule: Rule,
+) -> Result<Option<u64>, String> {
+    match effective_rule(settings, project, rule)? {
+        Choice::Limit { value } => Ok(Some(value)),
+        Choice::Off {} | Choice::Warn { .. } | Choice::Inherit {} => Ok(None),
     }
 }
 

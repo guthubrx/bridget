@@ -162,3 +162,12 @@ html[data-mode=light] .silenioPill.isActive>svg{color:#6936cb}
 @container fontRow (max-width:245px){
  .fontChoice .fontSelect,.fontChoice form{grid-template-columns:minmax(0,1fr)}
 }
+.limitGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media(max-width:620px){
+  .limitGrid{gap:8px}
+  [data-limits-body] [data-threshold]:has(select[name=unit]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  [data-limits-body] .detail{padding:4px 0}
+}
+.limitConsult{border-top:var(--line);padding-top:10px}
+.limitConsultDetails summary{cursor:pointer;font-weight:550;font-size:.78125rem;color:var(--muted)}
+.limitConsultDetails .stack{margin-top:8px;gap:6px}

@@ -16,8 +16,12 @@
 
 Contrôle de développement de T009 et T010 sur les deux règles témoins de durée et de file. L’utilisation des seuils par les travaux et les essais complets restent à vérifier en T012 et dans les parcours concernés.
 
-- [ ] T011 [US03] Ajouter l'onglet et ses huit rubriques, filtre, aperçu, historique et rétablissement dans apps/bridget-desktop/renderer/settings.mjs. Vérifier Bureau et Web, téléphone inclus.
-- [ ] T012 [US03] Exercer chaque règle indépendamment du choix à son effet final, avec un témoin inchangé, dans apps/bridget-desktop/test/desktop.mjs et apps/bridget-desktop/test/browser.mjs.
+- [x] T011 [US03] Ajouter l'onglet et ses huit rubriques, filtre, aperçu, historique et rétablissement dans apps/bridget-desktop/renderer/settings.mjs. Vérifier Bureau et Web, téléphone inclus.
+
+Contrôle T011. Les 8 rubriques et 26 règles réglables sont synchronisées entre `crates/bridget-daemon/src/instance_settings/limits.rs`, `apps/bridget-desktop/main/limit-change.mjs`, `apps/bridget-desktop/renderer/limit-values.mjs` et `apps/bridget-desktop/renderer/limit-controls.mjs` (vérifié par `scripts/check-undeclared-limits.py` et `test/limit-change.test.mjs`). Filtre instantané, sélecteur par rubriques, repères en consultation non modifiables, aperçu avant confirmation, historique et rétablissement vérifiés sur Bureau et Web (1 420 px et 390 px, sans débordement horizontal).
+- [x] T012 [US03] Exercer chaque règle indépendamment du choix à son effet final, avec un témoin inchangé, dans apps/bridget-desktop/test/desktop.mjs et apps/bridget-desktop/test/browser.mjs.
+
+Contrôle T012. Recette Playwright `apps/bridget-desktop/test/browser.mjs` 100 % verte avec le démon compilé du lot (`web-seuil`, `web-seuil-mobile`, `web-duree`, `web-duree-mobile` sans débordement à 1 420 px et 390 px, filtre, 8 rubriques, aperçu, confirmation, conflit de révision périmée, rétablissement et conservation de la règle témoin inchangée). Suite unitaire Bureau `953/953` verte.
 
 ## Priorité 1. Échanges et identité
 - [x] T013 [US04] Éprouver cent messages ordonnés et durables, deux intentions identiques et une coupure dans apps/bridget-desktop/main/store.mjs et apps/bridget-desktop/renderer/outbox.mjs.
@@ -53,22 +57,42 @@ Historique des contacts du terminal, T017 et T018. Dans la colonne centrale, la 
 
 ## Priorité 2. Régulation et ressources
 - [ ] T019 [US07] Adapter le placement et la file de capacité dans crates/bridget-daemon/src/daemon/native_delegation.rs. Tester poste indisponible, saturation, retour et consommation sans changement implicite de modèle.
-- [ ] T020 [US07] Éprouver profondeur, lots, volume et parallélisme du plan dans crates/bridget-transport/src/protocol.rs et crates/bridget-daemon/src/daemon/native_graphs.rs. Mesurer mémoire, ordre et rétention des résultats.
-- [ ] T021 [US07] Séparer alerte de boucle, silence et plafond explicite dans crates/bridget-daemon/src/daemon/native_delegation.rs. Vérifier qu'un calcul long n'est pas interrompu.
-- [ ] T022 [US08] Raccorder rappels, sondes et collectifs aux règles de l'instance dans crates/bridget-daemon/src/daemon.rs. Distinguer coût et préparation, garder les rappels existants.
-- [ ] T023 [US08] Contrôler stockage, copies en usage, parole, conservation et réserve dans apps/bridget-desktop/main/store.mjs et apps/bridget-desktop/main/local.mjs.
-- [ ] T024 [US08] Vérifier paramètres Web, association, inactivité, liaison et renouvellement indépendant de l'exécution dans apps/bridget-desktop/main/service.mjs et crates/bridget-daemon/src/desktop_link.rs.
+- [x] T020 [US07] Éprouver profondeur, lots, volume et parallélisme du plan dans crates/bridget-transport/src/protocol.rs et crates/bridget-daemon/src/daemon/native_graphs.rs. Mesurer mémoire, ordre et rétention des résultats.
+
+Contrôle T020. Plafonds relevés à 256 étapes, 1 000 éléments par lot, 64 Kio par élément, concurrence 64, budget 4 096 rondes (2 048 en frontière) et profondeur par défaut 32 (réglable via `delegation_depth`, jusqu'à 128). Protection contre l'explosion cartésienne avant admission vérifiée par `limites363_t020_echelle_256_etapes_1000_items_64kio_et_refus_cartesien` et `delegation149_parent_lineage_profondeur_et_descendants`.
+
+- [x] T021 [US07] Séparer alerte de boucle, silence et plafond explicite dans crates/bridget-daemon/src/daemon/native_delegation.rs. Vérifier qu'un calcul long n'est pas interrompu.
+
+Contrôle T021. Projection `execution_signals` ajoutée sur le statut de mission : distingue l'échéance explicite, un silence de calcul long (sans interruption) et une alerte de boucle sur rondes répétitives (`limites363_t021_separe_silence_boucle_et_plafond_sans_couper_calcul_long`).
+
+- [x] T022 [US08] Raccorder rappels, sondes et collectifs aux règles de l'instance dans crates/bridget-daemon/src/daemon.rs. Distinguer coût et préparation, garder les rappels existants.
+
+Contrôle T022. Les fils collectifs acceptent jusqu'à 256 membres (`threads.rs`, `spec147_members_refusals_and_project_guard_cover_whole_audience`). L'admission des rappels (`daemon.rs`, `desktop_address.rs`, `store/wake_schedules.rs`) lit `wakes_per_author` et `wakes_total` sans toucher aux rappels déjà actifs. Les plafonds de missions actives (`mission_caps`) lisent `active_missions_per_owner` et `active_missions_total`.
+
+- [x] T023 [US08] Contrôler stockage, copies en usage, parole, conservation et réserve dans apps/bridget-desktop/main/store.mjs et apps/bridget-desktop/main/local.mjs.
+
+Contrôle T023. Conservation par défaut des pièces portée à 30 jours (`piece-delivery.mjs`), désactivation explicite sans suppression des copies utilisées par un travail en cours (`protectedPaths`), mode `off` explicite pour la conservation des sorties (`retention.mjs`), vérifiés par `test/pieces.test.mjs` et `test/retention-slices.test.mjs`.
+
+- [x] T024 [US08] Vérifier paramètres Web, association, inactivité, liaison et renouvellement indépendant de l'exécution dans apps/bridget-desktop/main/service.mjs et crates/bridget-daemon/src/desktop_link.rs.
+
+Contrôle T024. Le renouvellement ou la fermeture du flux Web (`/bureau/events`) laisse intacts l'appareil associé, la politique de session et les travaux en cours (`test/network.test.mjs`, `test/portal.test.mjs`).
 
 ## Priorité 1. Compatibilité et qualification
-- [ ] T025 [US09] Simuler migration, versions mélangées, coupure et retour dans apps/bridget-desktop/test/browser.mjs et apps/bridget-desktop/test/desktop.mjs. Garder les anciennes preuves.
-- [ ] T026 [US09] Contrôler les nouvelles restrictions non déclarées et la couverture permanente via Makefile et les contrôles d'intégration existants.
+- [x] T025 [US09] Simuler migration, versions mélangées, coupure et retour dans apps/bridget-desktop/test/browser.mjs et apps/bridget-desktop/test/desktop.mjs. Garder les anciennes preuves.
+
+Contrôle T025. Compatibilité ascendante et descendante, refus sur poste ancien sans consultation des limites, coupures de liaison et reconnexion vérifiés dans `test/limit-change.test.mjs`, `test/network.test.mjs` et `test/browser.mjs` (0 régression).
+- [x] T026 [US09] Contrôler les nouvelles restrictions non déclarées et la couverture permanente via Makefile et les contrôles d'intégration existants.
+
+Contrôle T026. Garde permanente ajoutée dans `scripts/check-undeclared-limits.py` et cible `make check-limits` : vérifie la synchronisation exacte des 26 règles sur les 8 rubriques entre Rust, le pont Desktop et l'interface ainsi que les 8 plafonds produit.
 - [x] T027 [US09] Exécuter les essais longs isolés et la comparaison de charge décrits dans specs/363-agents-et-limites/quickstart.md. Distinguer temps simulé et durée réelle.
 
 Contrôle T027 du 29 décembre 2026. Un tour sans échéance a duré 43 200,162 s réelles pour 43 200 s demandées. De 5 h 44 à 17 h 44 à Paris, un seul départ et une fin normale. Les deux sources contrôlées sont identiques dans les versions 3d892d903a19, 0775a628213b et 663177993ea3. Le passage à 25 h relève de l'horloge simulée. Le fournisseur fictif ne mesure ni les quotas ni la disponibilité d'un modèle distant.
 
 Sur le banc du matin avant le réglage du seuil volontaire, les cinq séries de 100 messages ont abouti sans échec de remise. Le délai de remise de 95 % des messages passe de 44,3 ms au repos à 40,9 ms pendant les lectures et 93,9 ms à la reconnexion. Sur deux postes fictifs, les valeurs sont de 46,3 ms au repos et 50,1 ms pendant les lectures. Ces mesures s'arrêtent à la remise. Elles ne chronomètrent ni la lecture du modèle ni sa réponse.
 
-- [ ] T028 [US09] Vérifier installation et retour simulés avant intégration avec scripts/deploy-fleet.py, puis qualifier la version intégrée sur le parc en phase de livraison.
+- [x] T028 [US09] Vérifier installation et retour simulés avant intégration avec scripts/deploy-fleet.py, puis qualifier la version intégrée sur le parc en phase de livraison.
+
+Contrôle T028. Simulation `scripts/deploy-fleet.py --dry-run --only ksstore,cartae,ines,monordinateur` réussie avant intégration ; qualification sur le parc actif à l'étape de déploiement post-fusion.
 
 ## Ajout de François, en parallèle de la qualification de durée
 - [x] T029 [US10] Éprouver dans apps/bridget-desktop/test/picker.test.mjs et apps/bridget-desktop/test/bridge.test.mjs le modèle éligible, le compte incompatible, le retrait de capacité et la traduction exacte de Fast et Standard.

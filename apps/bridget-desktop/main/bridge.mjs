@@ -1,4 +1,5 @@
 import {contactHistory,journalTime} from './contact-history.mjs'
+import {LIMIT_RULE_IDS} from './limit-change.mjs'
 import {bodyBytes,checkTransport,directBodyBytes} from './text-transport.mjs'
 import {manualModel,serviceAvailable} from '../renderer/model-confirmation.mjs'
 import { receivePersonal, collectPersonal, collectPending } from './personal-inbox.mjs'
@@ -752,7 +753,7 @@ export class Bridge {
     const s=this.store,{project,level,rule,profile,generation,work,preview}=q
     const reason='Actualisez les limites du projet. La règle ou sa portée n’a pas été confirmée.'
     requireThat(Object.keys(q).every(k=>['project','level','rule','profile','generation','work','preview'].includes(k))&&
-      p.id===project&&['work_seconds','queue_messages'].includes(rule)&&['instance','project','agent','work'].includes(level),reason)
+      p.id===project&&LIMIT_RULE_IDS.includes(rule)&&['instance','project','agent','work'].includes(level),reason)
     const hasProfile=level==='agent'||level==='work'
     requireThat((hasProfile?uuid(profile)&&Number.isSafeInteger(generation)&&generation>=0:profile===undefined&&generation===undefined)&&
       (level==='work'?uuid(work):work===undefined),reason)

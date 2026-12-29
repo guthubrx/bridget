@@ -346,3 +346,74 @@ fn limites363_la_fin_decriture_libere_le_verrou_meme_si_un_descripteur_est_dupli
     drop(duplicate);
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn limites363_toutes_les_regles_catalogue_et_lecture_effective() {
+    let (path, global, project, ..) = sample();
+    let project_id = project["project"].as_str().unwrap();
+    assert_eq!(
+        effective_limit(&path, None, Rule::DelegationDepth).unwrap(),
+        Some(32)
+    );
+    assert_eq!(
+        effective_limit(&path, None, Rule::GraphSteps).unwrap(),
+        Some(256)
+    );
+    assert_eq!(
+        effective_limit(&path, None, Rule::GraphMapItems).unwrap(),
+        Some(1_000)
+    );
+    assert_eq!(
+        effective_limit(&path, None, Rule::GraphMapConcurrency).unwrap(),
+        None
+    );
+    assert_eq!(
+        effective_limit(&path, None, Rule::GraphBudgetRounds).unwrap(),
+        Some(4_096)
+    );
+    assert_eq!(
+        effective_limit(&path, None, Rule::ThreadMembers).unwrap(),
+        Some(256)
+    );
+    assert_eq!(
+        serde_json::to_string(&Rule::WakePreparations24h).unwrap(),
+        "\"wake_preparations_24h\""
+    );
+    assert_eq!(
+        serde_json::from_str::<Rule>("\"wake_preparations_24h\"").unwrap(),
+        Rule::WakePreparations24h
+    );
+    assert_eq!(
+        effective_limit(&path, None, Rule::PieceRetentionDays).unwrap(),
+        Some(30)
+    );
+    // Une surcharge sur une règle laisse ses voisines intactes.
+    request(
+        &path,
+        json!({"section":"limits","action":"set","scope":global,"rule":"delegation_depth","revision":0,"choice":{"mode":"limit","value":48}}),
+    )
+    .unwrap();
+    assert_eq!(
+        effective_limit(&path, Some(project_id), Rule::DelegationDepth).unwrap(),
+        Some(48)
+    );
+    assert_eq!(
+        effective_limit(&path, Some(project_id), Rule::GraphSteps).unwrap(),
+        Some(256)
+    );
+    // Désactiver une durée de conservation retire la borne automatique.
+    request(
+        &path,
+        json!({"section":"limits","action":"set","scope":project,"rule":"piece_retention_days","revision":1,"choice":{"mode":"off"}}),
+    )
+    .unwrap();
+    assert_eq!(
+        effective_limit(&path, Some(project_id), Rule::PieceRetentionDays).unwrap(),
+        None
+    );
+    assert_eq!(
+        effective_limit(&path, None, Rule::PieceRetentionDays).unwrap(),
+        Some(30)
+    );
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

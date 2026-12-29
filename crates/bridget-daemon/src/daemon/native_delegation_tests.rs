@@ -34812,3 +34812,40 @@ fn limites363_arret_du_pair_classe_la_remise_sans_rejouer_et_accepte_un_recu_tar
     drop(st);
     cleanup(&config);
 }
+
+#[test]
+fn limites363_t021_separe_silence_boucle_et_plafond_sans_couper_calcul_long() {
+    let (shared, config, id, _, _) = parent_en_cours_150(request("signals363"), 0);
+    let mut task = shared
+        .lock()
+        .unwrap()
+        .delegation_store
+        .get(&id)
+        .unwrap()
+        .unwrap();
+    task.state = "working".into();
+    task.reply_timeout = Some(crate::delegation::NO_DEADLINE);
+    task.mission_issued_at = Some(1_000);
+    task.updated_at = 1_000;
+
+    // 2 heures de calcul silencieux : aucune interruption, pas d'alerte de boucle.
+    let signals = super::native_delegation::execution_signals_view(&task, 1_000 + 7_200);
+    assert!(signals["explicit_deadline_secs"].is_null());
+    assert_eq!(signals["silence_secs"], 7_200);
+    assert_eq!(signals["silent_long_calculation"], true);
+    assert!(
+        signals["silence_notice"]
+            .as_str()
+            .unwrap()
+            .contains("aucune interruption automatique")
+    );
+    assert!(signals["loop_warning"].is_null());
+
+    // Avec plafond explicite de 3 600 s : le plafond reste distinct du silence.
+    task.reply_timeout = Some(3_600);
+    let bounded = super::native_delegation::execution_signals_view(&task, 1_000 + 120);
+    assert_eq!(bounded["explicit_deadline_secs"], 3_600);
+    assert_eq!(bounded["silent_long_calculation"], false);
+    assert!(bounded["loop_warning"].is_null());
+    cleanup(&config);
+}

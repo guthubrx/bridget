@@ -2454,8 +2454,34 @@ fn handle_wake_request(
                         seconds: i64::MAX as u64 / 2,
                     };
                 }
+                let (max_per_author, max_total) =
+                    match crate::instance_settings::default_settings_path() {
+                        Ok(path) => (
+                            crate::instance_settings::limits::effective_limit(
+                                &path,
+                                None,
+                                crate::instance_settings::limits::Rule::WakesPerAuthor,
+                            )
+                            .unwrap_or(Some(16))
+                            .map(|v| v as i64),
+                            crate::instance_settings::limits::effective_limit(
+                                &path,
+                                None,
+                                crate::instance_settings::limits::Rule::WakesTotal,
+                            )
+                            .unwrap_or(Some(128))
+                            .map(|v| v as i64),
+                        ),
+                        Err(_) => (Some(16), Some(128)),
+                    };
                 st.store
-                    .insert_wake(&stored, Some(once))
+                    .insert_bound_wake_with_limits(
+                        &stored,
+                        Some(once),
+                        None,
+                        max_per_author,
+                        max_total,
+                    )
                     .map_err(|e| match e {
                         crate::store::StoreError::Invariant("schedule_limit") => "schedule_limit",
                         _ => "storage_unavailable",

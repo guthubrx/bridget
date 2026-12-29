@@ -173,6 +173,7 @@ impl Store {
     pub(crate) fn create_wake_schedule(&self, schedule: &WakeSchedule) -> Result<(), StoreError> {
         self.insert_wake(schedule, None)
     }
+    #[cfg(test)]
     pub(crate) fn insert_wake(
         &self,
         schedule: &WakeSchedule,
@@ -181,11 +182,23 @@ impl Store {
         self.insert_bound_wake(schedule, managed, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_bound_wake(
         &self,
         schedule: &WakeSchedule,
         managed: Option<Option<i64>>,
         grant: Option<PersonalInbox<'_>>,
+    ) -> Result<(), StoreError> {
+        self.insert_bound_wake_with_limits(schedule, managed, grant, Some(16), Some(128))
+    }
+
+    pub(crate) fn insert_bound_wake_with_limits(
+        &self,
+        schedule: &WakeSchedule,
+        managed: Option<Option<i64>>,
+        grant: Option<PersonalInbox<'_>>,
+        max_per_author: Option<i64>,
+        max_total: Option<i64>,
     ) -> Result<(), StoreError> {
         validate_schedule(schedule).map_err(StoreError::Invariant)?;
         if schedule.cancelled_at.is_some()
@@ -197,9 +210,12 @@ impl Store {
         {
             return Err(StoreError::Invariant("invalid_request"));
         }
+        let author_cap = max_per_author.unwrap_or(10_000).clamp(1, 10_000);
+        let total_cap = max_total.unwrap_or(10_000).clamp(1, 10_000);
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(StoreError::Sqlite)?;
         for owner_only in [true, false] {
+            let cap = if owner_only { author_cap } else { total_cap };
             loop {
                 let count: i64 = if owner_only {
                     tx.query_row(
@@ -211,7 +227,7 @@ impl Store {
                     tx.query_row("SELECT count(*) FROM wake_schedules", [], |r| r.get(0))
                 }
                 .map_err(StoreError::Sqlite)?;
-                if count < if owner_only { 16 } else { 128 } {
+                if count < cap {
                     break;
                 }
                 let removable:Option<String>=tx.query_row("SELECT schedule_id FROM wake_schedules WHERE cancelled_at IS NOT NULL AND (?1=0 OR owner=?2) AND (json_extract(payload,'$.occurrence') IS NULL OR json_extract(payload,'$.occurrence.phase') IN ('committed_thread','confirmed','outcome_unknown','missed_before_departure','owner_unavailable')) ORDER BY cancelled_at,schedule_id LIMIT 1",params![owner_only as i32,schedule.owner],|r|r.get(0)).optional().map_err(StoreError::Sqlite)?;
@@ -229,12 +245,12 @@ impl Store {
         }
         tx.commit().map_err(StoreError::Sqlite)
     }
-    /// O(128+B). owner=None réservé au chemin humain attesté, jamais MCP.
+    /// O(N+B). owner=None réservé au chemin humain attesté, jamais MCP.
     pub(crate) fn list_wake_schedules(
         &self,
         owner: Option<&str>,
     ) -> Result<Vec<WakeSchedule>, StoreError> {
-        let mut statement=self.conn.prepare("SELECT payload FROM wake_schedules WHERE (?1 IS NULL OR owner=?1) ORDER BY next_at,schedule_id LIMIT 128").map_err(StoreError::Sqlite)?;
+        let mut statement=self.conn.prepare("SELECT payload FROM wake_schedules WHERE (?1 IS NULL OR owner=?1) ORDER BY cancelled_at IS NOT NULL, next_at, schedule_id LIMIT 10000").map_err(StoreError::Sqlite)?;
         let rows = statement
             .query_map([owner], |r| r.get::<_, String>(0))
             .map_err(StoreError::Sqlite)?;

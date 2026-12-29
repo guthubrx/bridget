@@ -220,7 +220,16 @@ try{
   await page.setViewportSize({width:1420,height:900})
   await page.click('[data-settings-tab=limits]')
   const pane=page.locator('[data-limits-body]')
+  const limitsHost=page.locator('[data-limit-filter]')
   await pane.locator('select[name=mode]').waitFor()
+  // T011 : 8 rubriques (+ Toutes), filtre instantané et repères en consultation sans débordement.
+  assert.equal(await limitsHost.locator('select[name=rubric] option').count(),9,'Toutes + huit rubriques de limites attendues')
+  assert.ok(await page.locator('[data-limit-consult] .limitConsultDetails').count()>=1,'Repères en consultation visibles')
+  await limitsHost.locator('input[name=filter]').fill('profondeur')
+  assert.match(await page.locator('select[name=rule]').innerText(),/Profondeur/)
+  await limitsHost.locator('input[name=filter]').fill('')
+  await limitsHost.locator('select[name=rubric]').selectOption('all')
+  await page.locator('select[name=rule]').selectOption('queue_messages')
   await pane.locator('select[name=mode]').selectOption('limit')
   await pane.locator('input[name=value]').fill('100')
   for(const [width,height] of [[1420,900],[390,844]]){

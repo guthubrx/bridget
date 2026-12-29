@@ -946,3 +946,31 @@ test('362 - le réseau peut être fermé avant la base, la nouvelle révision ex
   assert.ok(after.revision)
   assert.notEqual(after.revision,before.revision)
 })
+
+test('363 T024 - le renouvellement du flux Web n’interrompt ni l’appareil associé ni les échanges',async t=>{
+  let subscriptions=0
+  const {request,pair,devices}=await portal(t,{
+    subscribe:()=>{
+      subscriptions++
+      return ()=>{}
+    },
+  })
+  const {cookie}=await pair()
+  const before=devices.list()
+  assert.equal(before.length,1)
+  const openStream=async()=>{
+    const ac=new AbortController()
+    const res=await request('events',{signal:ac.signal},{cookie})
+    assert.equal(res.status,200)
+    assert.match(res.headers.get('content-type')||'',/text\/event-stream/)
+    ac.abort()
+    await res.body?.cancel?.().catch(()=>{})
+  }
+  await openStream()
+  await openStream()
+  assert.equal(subscriptions,2)
+  assert.equal(devices.list().length,1)
+  assert.equal(devices.list()[0].id,before[0].id)
+  const policy=await (await request('session-policy',{},{cookie})).json()
+  assert.equal(policy.associated,true)
+})

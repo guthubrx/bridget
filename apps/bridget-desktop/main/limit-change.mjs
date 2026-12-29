@@ -2,6 +2,26 @@ import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual as same} from 'node:util'
 import {requireThat,uuid} from './validation.mjs'
 
+export const LIMIT_RULE_IDS=Object.freeze([
+  // 1. Conversations et exécution
+  'work_seconds','local_chat_seconds','local_title_seconds',
+  // 2. Modèles et consommation
+  'quota_wait_attempts','graph_model_retries',
+  // 3. Messages et files
+  'queue_messages',
+  // 4. Images, fichiers et contexte
+  'draft_characters','reference_count','piece_count',
+  // 5. Agents et délégations
+  'active_missions_per_owner','active_missions_total','delegation_depth',
+  'graph_steps','graph_map_items','graph_map_concurrency','graph_budget_rounds',
+  // 6. Réveils et automatisations
+  'wakes_per_author','wakes_total','wake_preparations_24h','thread_members',
+  // 7. Stockage et conservation
+  'piece_retention_days','output_retention_days','speech_characters',
+  // 8. Réseau et connexions
+  'portal_inactivity_minutes','portal_session_hours','portal_stream_minutes',
+])
+
 const refresh='Actualisez les limites et vérifiez de nouveau le réglage avant de le confirmer.'
 const uncertain='Enregistrement non confirmé. Relisez la règle avant toute nouvelle modification.'
 const fields=(obj,keys)=>obj&&typeof obj==='object'&&!Array.isArray(obj)&&
@@ -71,7 +91,7 @@ export async function administerLimit(request,command){
   const msg='Vérifiez la portée et le seuil du réglage.'
   requireThat(fields(command,['section','action','rule','scope','revision','choice'])&&
     command.section==='limits'&&['preview','set'].includes(command.action)&&
-    ['work_seconds','queue_messages'].includes(command.rule)&&
+    LIMIT_RULE_IDS.includes(command.rule)&&
     Number.isSafeInteger(command.revision)&&command.revision>=0,msg)
   const {scope,choice}=command
   const keys=['project','agent','work']

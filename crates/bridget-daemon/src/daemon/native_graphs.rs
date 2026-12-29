@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub(super) const MAX_GRAPH_STEPS: usize = 16;
+pub(super) const MAX_GRAPH_STEPS: usize = 256;
 const MAX_STEP_ID_LEN: usize = 64;
 /// Résultat d'une étape transmis aux étapes qui en dépendent (consigne bornée à 64 Kio).
 const MAX_DEP_EXCERPT_CHARS: usize = 6000;
@@ -233,6 +233,21 @@ pub(crate) fn validate_and_order_graph(
         return Err((
             "graph_invalid".into(),
             format!("steps doit contenir entre 1 et {MAX_GRAPH_STEPS} étapes."),
+        ));
+    }
+
+    // Aucun produit cartésien illimité en mémoire (ex. 256 étapes x 1 000 éléments).
+    let total_planned_tasks: usize = request
+        .steps
+        .iter()
+        .map(|s| s.map.as_ref().map_or(1, |m| m.items.len()))
+        .fold(0usize, usize::saturating_add);
+    if total_planned_tasks > MAX_GRAPH_BUDGET_ROUNDS as usize {
+        return Err((
+            "graph_invalid".into(),
+            format!(
+                "Le plan demande {total_planned_tasks} tâches cumulées (plafond {MAX_GRAPH_BUDGET_ROUNDS}). Réduisez le nombre d'étapes ou d'éléments de lot."
+            ),
         ));
     }
 
@@ -14670,7 +14685,7 @@ mod tests {
         next.delegation.posture = Some(SpawnPosture::Discovery);
         next.delegation.workspace = Some(WorkspaceRequest::CommitView {});
         next.base_from_step = Some("lot".into());
-        let (code, msg) = validate_and_order_graph(&DelegateGraphRequest {
+        let err = validate_and_order_graph(&DelegateGraphRequest {
             request_id: "lot-332".into(),
             title: None,
             roadmap_ref: None,
@@ -14682,8 +14697,99 @@ mod tests {
             on_approve_land: None,
         })
         .unwrap_err();
-        assert_eq!(code, "graph_invalid");
-        assert!(msg.contains("merge_from_steps"), "{msg}");
+        assert_eq!(err.0, "graph_invalid");
+        assert!(err.1.contains("merge_from_steps"), "{}", err.1);
+    }
+
+    #[test]
+    fn limites363_t020_echelle_256_etapes_1000_items_64kio_et_refus_cartesien() {
+        // 256 étapes DAG acceptées et ordonnées en un passage.
+        let steps_256: Vec<_> = (0..MAX_GRAPH_STEPS)
+            .map(|i| sample_step(&format!("s{i}"), &[], "Consigne"))
+            .collect();
+        let req_256 = DelegateGraphRequest {
+            request_id: "t020-256-etapes".into(),
+            title: Some("256 etapes".into()),
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: Some(GraphBudget {
+                max_total_rounds: Some(MAX_GRAPH_BUDGET_ROUNDS),
+                max_frontier_rounds: Some(2048),
+                max_duration_secs: None,
+            }),
+            on_complete_handoff: None,
+            roadmap_ref: None,
+            steps: steps_256,
+            on_approve_land: None,
+        };
+        assert_eq!(validate_and_order_graph(&req_256).unwrap().len(), 256);
+
+        // Lot de 1 000 éléments, 64 Kio par élément, concurrence 16 (> ancien plafond 4).
+        let big_item = "x".repeat(MAX_GRAPH_MAP_ITEM_BYTES);
+        let items_1000: Vec<String> = (0..MAX_GRAPH_MAP_ITEMS)
+            .map(|i| {
+                if i == 0 {
+                    big_item.clone()
+                } else {
+                    format!("item-{i}")
+                }
+            })
+            .collect();
+        let mut lot_step = sample_step("lot", &[], "Traiter l'element");
+        lot_step.delegation.workspace = Some(WorkspaceRequest::Worktree {
+            base_ref: None,
+            branch: None,
+        });
+        lot_step.delegation.expected_base_commit =
+            Some("0123456789abcdef0123456789abcdef01234567".into());
+        lot_step.map = Some(GraphMapSpec {
+            items: items_1000,
+            max_concurrency: 16.min(MAX_GRAPH_MAP_CONCURRENCY),
+            reuse_workers: true,
+            fail_fast: false,
+        });
+        let req_map = DelegateGraphRequest {
+            request_id: "t020-1000-items".into(),
+            title: None,
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            on_complete_handoff: None,
+            roadmap_ref: None,
+            steps: vec![lot_step],
+            on_approve_land: None,
+        };
+        assert_eq!(validate_and_order_graph(&req_map).unwrap(), vec!["lot"]);
+
+        // Produit cartésien (5 lots de 1 000 = 5 000 > 4 096) refusé avant admission.
+        let five_lots: Vec<_> = (0..5)
+            .map(|i| {
+                let mut step = sample_step(&format!("lot-{i}"), &[], "Traiter");
+                step.map = Some(GraphMapSpec {
+                    items: (0..MAX_GRAPH_MAP_ITEMS)
+                        .map(|j| format!("el-{i}-{j}"))
+                        .collect(),
+                    max_concurrency: 1,
+                    reuse_workers: true,
+                    fail_fast: false,
+                });
+                step
+            })
+            .collect();
+        let req_cartesian = DelegateGraphRequest {
+            request_id: "t020-cartesien".into(),
+            title: None,
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            on_complete_handoff: None,
+            roadmap_ref: None,
+            steps: five_lots,
+            on_approve_land: None,
+        };
+        let err = validate_and_order_graph(&req_cartesian).unwrap_err();
+        assert_eq!(err.0, "graph_invalid");
+        assert!(err.1.contains("4096"), "{}", err.1);
     }
 
     #[test]

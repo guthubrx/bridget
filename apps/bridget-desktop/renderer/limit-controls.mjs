@@ -1,12 +1,33 @@
-import {asSeconds,durationField,describeLimit,units} from './limit-values.mjs'
+import {asSeconds,durationField,describeLimit,isDurationRule,LIMIT_RUBRICS,LIMIT_RULES,units} from './limit-values.mjs'
 import { $,api,state as s,agent,select,submit,input,note,row,esc,stamp,waiting,errorHtml,enabled } from './ui.mjs'
 import { browser,current,stations } from './client.mjs'
 
 const origins={factory:'Valeur par défaut',instance:'Tous les projets',project:'Projet',agent:'Agent',work:'Fil'}
 const choices=[['inherit','Hériter'],['off','Désactiver'],['warn','Prévenir sans bloquer'],['limit','Limiter']]
-const rules=[['queue_messages','Messages en attente'],['work_seconds','Durée des missions']]
 const summary=(view,title='Règle appliquée')=>row(title,describeLimit(view.effective.choice,view.rule))+row('Origine',origins[view.effective.source])
 const button=(id,label)=>'<button type="button" class="bt outlined" data-limit="'+id+'">'+esc(label)+'</button>'
+
+function normalizeText(value){
+  return String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim()
+}
+
+function fieldLabelFor(ruleId){
+  const meta=LIMIT_RULES.get(ruleId)
+  if(!meta)return 'Seuil'
+  if(meta.kind==='duration')return 'Durée'
+  if(meta.kind==='days')return 'Nombre de jours'
+  if(meta.kind==='minutes')return 'Nombre de minutes'
+  if(meta.kind==='hours')return 'Nombre d’heures'
+  return 'Nombre de '+meta.plural
+}
+
+function effectNoteFor(ruleId){
+  const meta=LIMIT_RULES.get(ruleId)
+  if(ruleId==='work_seconds')return 'La durée changera pour les nouvelles missions uniquement.'
+  if(ruleId==='queue_messages')return 'Le changement concernera les prochains messages du périmètre sélectionné.'
+  if(meta?.kind==='days')return 'Le changement s’appliquera aux prochaines opérations de conservation. Aucune donnée déjà enregistrée n’est supprimée immédiatement.'
+  return 'Le changement s’appliquera uniquement aux nouveaux travaux du périmètre sélectionné.'
+}
 
 // La confirmation appartient à la sélection affichée. Toute navigation ou
 // nouvelle lecture invalide aussi les réponses tardives de la vue précédente.
@@ -20,22 +41,91 @@ export function limitControls(host){
   const scopes=[['instance','Tous les projets'],['project','Projet · '+p.name]]
   const personal=a?.project===p.id&&f?.project===p.id&&a.kind==='auto'&&a.lifetime==='persistent'
   const personalScopes=personal?[...scopes,['agent','Agent · '+a.name],['work','Fil · '+f.title]]:scopes
-  host.innerHTML=select('rule','Règle',rules,'queue_messages')+'<div data-limit-scope></div><div class="stack" data-limits-body></div>'
-  const rule=$('[name=rule]',host),area=$('[data-limit-scope]',host),body=$('[data-limits-body]',host)
+  const rubricOptions=[['all','Toutes les rubriques'],...LIMIT_RUBRICS.map(r=>[r.id,r.title])]
+  host.innerHTML=
+    '<div class="limitGrid" data-limit-filter>'+
+      select('rubric','Rubrique',rubricOptions,'all')+
+      '<label class="field"><span>Filtrer</span>'+
+        '<input type="search" name="filter" placeholder="Durée, file, lot, rappel…" autocomplete="off">'+
+      '</label>'+
+    '</div>'+
+    '<div class="limitGrid">'+
+      '<label class="field"><span>Règle</span><select name="rule" aria-label="Règle"></select></label>'+
+      '<div data-limit-scope></div>'+
+    '</div>'+
+    '<p class="note" data-limit-help></p>'+
+    '<div class="stack" data-limits-body></div>'+
+    '<div class="stack limitConsult" data-limit-consult></div>'
+  const rubricSelect=$('[name=rubric]',host)
+  const filterInput=$('input[name=filter]',host)
+  const rule=$('[name=rule]',host)
+  const area=$('[data-limit-scope]',host)
+  const helpNote=$('[data-limit-help]',host)
+  const body=$('[data-limits-body]',host)
+  const consultBox=$('[data-limit-consult]',host)
   let scope
-  function selectRule(){
-    const timed=rule.value==='work_seconds'
-    const levels=personalScopes
-    const level=scope?.value??'project'
-    area.innerHTML=select('level','Appliquer à',levels,levels.some(([id])=>id===level)?level:'project')+
-      note(timed?'Par tour des nouvelles missions. Un délai plus court reste prioritaire.':
-        'Le seuil s’applique à chaque fil. Les messages déjà enregistrés restent dans la file.')
-    scope=$('[name=level]',area)
-    scope.onchange=read
-    return read()
-  }
   let epoch=0
   const valid=token=>token===epoch&&host.isConnected
+
+  function matchingRubrics(){
+    const q=normalizeText(filterInput.value)
+    const activeRubric=rubricSelect.value||'all'
+    return LIMIT_RUBRICS.map(rubric=>{
+      if(activeRubric!=='all'&&rubric.id!==activeRubric)return null
+      if(!q)return rubric
+      const rubricMatch=normalizeText(rubric.title+' '+rubric.keywords).includes(q)
+      const rules=rubricMatch?rubric.rules:rubric.rules.filter(r=>normalizeText(r.label+' '+r.help+' '+r.id).includes(q))
+      const consult=rubricMatch?rubric.consult:rubric.consult.filter(c=>normalizeText(c.label+' '+c.value+' '+c.origin).includes(q))
+      if(!rules.length&&!consult.length)return null
+      return {...rubric,rules:rules.length?rules:rubric.rules,consult}
+    }).filter(Boolean)
+  }
+
+  function renderConsult(){
+    const meta=LIMIT_RULES.get(rule.value)
+    const rubric=LIMIT_RUBRICS.find(r=>r.id===meta?.rubricId)
+    if(!rubric?.consult?.length){consultBox.innerHTML='';return}
+    consultBox.innerHTML='<details class="limitConsultDetails"><summary>Repères en consultation · '+esc(rubric.title)+'</summary>'+
+      '<div class="stack">'+note('Ces limites techniques, matérielles ou de sécurité restent en consultation.')+
+      rubric.consult.map(item=>'<div class="detail"><span>'+esc(item.label)+' · '+esc(item.origin)+'</span><strong>'+esc(item.value)+'</strong></div>').join('')+
+      '</div></details>'
+  }
+
+  function rebuildRuleOptions(preferredRule){
+    const previous=preferredRule||rule.value||'queue_messages'
+    const groups=matchingRubrics()
+    if(!groups.length){
+      rule.innerHTML=''
+      rule.disabled=true
+      area.innerHTML=''
+      helpNote.textContent=''
+      consultBox.innerHTML=''
+      body.innerHTML=note('Aucune règle ne correspond à ce filtre.')
+      return
+    }
+    rule.disabled=false
+    rule.innerHTML=groups.map(g=>
+      '<optgroup label="'+esc(g.title)+'">'+
+        g.rules.map(r=>'<option value="'+esc(r.id)+'">'+esc(r.label)+'</option>').join('')+
+      '</optgroup>'
+    ).join('')
+    const available=groups.flatMap(g=>g.rules.map(r=>r.id))
+    rule.value=available.includes(previous)?previous:available[0]
+    selectRule()
+  }
+
+  function selectRule(){
+    const meta=LIMIT_RULES.get(rule.value)
+    const levels=personalScopes
+    const level=scope?.value??'project'
+    area.innerHTML=select('level','Appliquer à',levels,levels.some(([id])=>id===level)?level:'project')
+    helpNote.textContent=meta?.help||'Le changement s’applique uniquement aux nouveaux travaux.'
+    scope=$('[name=level]',area)
+    scope.onchange=read
+    renderConsult()
+    return read()
+  }
+
   function check(token){
     const who=agent(a?.id)
     if(!valid(token)||station!==current||s.p?.id!==p.id||s.p?.name!==p.name||
@@ -67,11 +157,11 @@ export function limitControls(host){
     }
     const changes=view.history.slice().reverse()
     const describe=c=>describeLimit(c,selection.rule)
-    const timed=selection.rule==='work_seconds'
+    const timed=isDurationRule(selection.rule)
     const saved=view.local.value??view.effective.choice.value
     const field=timed?durationField(saved):{value:saved??''}
     body.innerHTML=summary(view)+'<form class="stack">'+select('mode','Choix pour cette portée',choices,view.local.mode)+
-      '<div data-threshold class="line wrap">'+input('value',timed?'Durée':'Nombre de messages',field.value,'type="number" min="1" step="1" inputmode="numeric" required')+
+      '<div data-threshold class="line wrap">'+input('value',fieldLabelFor(selection.rule),field.value,'type="number" min="1" step="1" inputmode="numeric" required')+
       (timed?select('unit','Unité',units,field.unit):'')+'</div>'+
       '<div class="line end">'+submit('Voir l’effet')+'</div></form>'+
       (changes.length?'<details><summary>Historique de cette règle</summary><div class="stack">'+
@@ -111,7 +201,7 @@ export function limitControls(host){
       check(token)
       const describe=c=>describeLimit(c,selection.rule)
       body.innerHTML=row('Actuellement',describe(before.effective.choice))+row('Votre choix',describe(choice))+
-        summary(view,'Après confirmation')+note(selection.rule==='work_seconds'?'La durée changera pour les nouvelles missions uniquement.':'Le changement concernera les prochains messages du périmètre sélectionné.')+
+        summary(view,'Après confirmation')+note(effectNoteFor(selection.rule))+
         '<form class="line end">'+button('back','Annuler')+submit('Confirmer')+'</form>'
       $('[data-limit=back]',body).onclick=read
       $('form',body).onsubmit=async event=>{
@@ -129,6 +219,8 @@ export function limitControls(host){
       }
     }catch(error){failed(token,error)}
   }
+  rubricSelect.onchange=()=>rebuildRuleOptions(rule.value)
+  filterInput.oninput=()=>rebuildRuleOptions(rule.value)
   rule.onchange=selectRule
-  return selectRule()
+  return rebuildRuleOptions('queue_messages')
 }

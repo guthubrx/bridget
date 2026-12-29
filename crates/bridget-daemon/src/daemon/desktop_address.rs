@@ -652,10 +652,40 @@ fn profile_wake(
                 last_path_digest: None,
                 probe_suppressed_count: 0,
             };
-            st.store.insert_bound_wake(&schedule,Some(Some(*due)),Some(grant)).map_err(|e|match e{
-                crate::store::StoreError::Invariant("schedule_limit")=>"La limite de rappels est atteinte. Vérifiez les rappels actifs avant un autre départ.",
-                _=>STORAGE,
-            })?;
+            let (max_per_author, max_total) =
+                match crate::instance_settings::default_settings_path() {
+                    Ok(path) => (
+                        crate::instance_settings::limits::effective_limit(
+                            &path,
+                            None,
+                            crate::instance_settings::limits::Rule::WakesPerAuthor,
+                        )
+                        .unwrap_or(Some(16))
+                        .map(|v| v as i64),
+                        crate::instance_settings::limits::effective_limit(
+                            &path,
+                            None,
+                            crate::instance_settings::limits::Rule::WakesTotal,
+                        )
+                        .unwrap_or(Some(128))
+                        .map(|v| v as i64),
+                    ),
+                    Err(_) => (Some(16), Some(128)),
+                };
+            st.store
+                .insert_bound_wake_with_limits(
+                    &schedule,
+                    Some(Some(*due)),
+                    Some(grant),
+                    max_per_author,
+                    max_total,
+                )
+                .map_err(|e| match e {
+                    crate::store::StoreError::Invariant("schedule_limit") => {
+                        "La limite de rappels est atteinte. Vérifiez les rappels actifs avant un autre départ."
+                    }
+                    _ => STORAGE,
+                })?;
         }
         return Ok(result(*due, "scheduled", None));
     }

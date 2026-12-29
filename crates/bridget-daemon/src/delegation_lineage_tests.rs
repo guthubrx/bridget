@@ -1289,8 +1289,8 @@ fn delegation149_parent_lineage_profondeur_et_descendants() {
     );
     store.insert(&racine, "req-p1", b"c").unwrap();
 
-    // Une chaîne de 7 nœuds existants admet un descendant de profondeur 8.
-    for i in 2..=7 {
+    // Une chaîne de 31 nœuds existants admet un descendant de profondeur 32.
+    for i in 2..=31 {
         let parent = store.get(&format!("t-p{}", i - 1)).unwrap().unwrap();
         let (racine, parent_id) = store.parent_lineage(&parent).unwrap();
         let mut enfant = task(
@@ -1307,26 +1307,26 @@ fn delegation149_parent_lineage_profondeur_et_descendants() {
         enfant.parent_task_id = parent_id;
         store.insert(&enfant, &format!("req-p{i}"), b"c").unwrap();
     }
-    let septieme = store.get("t-p7").unwrap().unwrap();
-    let (racine, parent_id) = store.parent_lineage(&septieme).unwrap();
+    let avant_dernier = store.get("t-p31").unwrap().unwrap();
+    let (racine, parent_id) = store.parent_lineage(&avant_dernier).unwrap();
     assert_eq!(racine, "humain");
-    assert_eq!(parent_id.as_deref(), Some("t-p7"));
-    let mut huitieme = task(
-        "t-p8",
+    assert_eq!(parent_id.as_deref(), Some("t-p31"));
+    let mut dernier = task(
+        "t-p32",
         "humain",
         "inst",
         "inst",
-        "agent-p8",
+        "agent-p32",
         Some("inst-c"),
         "queued",
-        108,
+        132,
     );
-    huitieme.root_owner_agent_id = racine;
-    huitieme.parent_task_id = parent_id;
-    store.insert(&huitieme, "req-p8", b"c").unwrap();
+    dernier.root_owner_agent_id = racine;
+    dernier.parent_task_id = parent_id;
+    store.insert(&dernier, "req-p32", b"c").unwrap();
 
-    // Une chaîne existante de 8 nœuds refuse un 9e maillon.
-    let profond = store.get("t-p8").unwrap().unwrap();
+    // Une chaîne existante de 32 nœuds refuse un 33e maillon.
+    let profond = store.get("t-p32").unwrap().unwrap();
     assert_eq!(
         store.parent_lineage(&profond).unwrap_err(),
         "task_depth_limit"
@@ -1334,17 +1334,17 @@ fn delegation149_parent_lineage_profondeur_et_descendants() {
 
     // Racine croisée et parent absent : refus de filiation.
     let mut etranger = task(
-        "t-p9",
+        "t-p33",
         "humain",
         "inst",
         "inst",
-        "agent-p9",
+        "agent-p33",
         Some("inst-c"),
         "queued",
-        109,
+        133,
     );
     etranger.root_owner_agent_id = "autre".into();
-    etranger.parent_task_id = Some("t-p8".into());
+    etranger.parent_task_id = Some("t-p32".into());
     assert_eq!(
         store.parent_lineage(&etranger).unwrap_err(),
         "parent_task_unavailable"
@@ -1368,10 +1368,8 @@ fn delegation149_parent_lineage_profondeur_et_descendants() {
     // Descendants : ordre par profondeur, racines séparées.
     let descendants = store.descendants("t-p1").unwrap();
     let ids: Vec<String> = descendants.iter().map(|t| t.task_id.clone()).collect();
-    assert_eq!(
-        ids,
-        vec!["t-p2", "t-p3", "t-p4", "t-p5", "t-p6", "t-p7", "t-p8"]
-    );
+    let expected: Vec<String> = (2..=32).map(|i| format!("t-p{i}")).collect();
+    assert_eq!(ids, expected);
     assert!(store.descendants("t-absent").unwrap().is_empty());
 
     // Plafond descendant : 4097 fils directs ferment la lecture.

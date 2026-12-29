@@ -732,7 +732,7 @@ fn native149_catalogue_avec_fait_ouvre_le_developpement_sans_grant_humain() {
     assert_eq!(catalogue["cwd_scope"], "project");
     assert_eq!(catalogue["cwd_root"], racine.to_str().unwrap());
     assert_eq!(catalogue["max_children"], 16);
-    assert_eq!(catalogue["max_depth"], 8);
+    assert_eq!(catalogue["max_depth"], 32);
     // Aucune invitation à un grant humain : la forme de la réponse est fermée.
     let mut clés: Vec<&str> = catalogue
         .as_object()

@@ -22,8 +22,9 @@ const MAX_WRITE_BYTES=256*1024
 const closedSteps=new Set(['completed','failed','cancelled','interrupted','rolled_back'])
 
 export function normalizeRetentionDays(value=DEFAULT_RETENTION_DAYS){
+  if(value==='off')return 'off'
   const days=ALLOWED_RETENTION_DAYS.find(n=>value===n||value===String(n))
-  requireThat(days!==undefined,'Durée de conservation invalide. Choisissez 1, 7 ou 30 jours dans les paramètres.')
+  requireThat(days!==undefined,'Durée de conservation invalide. Choisissez 1, 7 ou 30 jours, ou désactivez la purge automatique dans les paramètres.')
   return days
 }
 
@@ -182,7 +183,7 @@ function isProtectedStep(row){
 export function storageStatus(store,{cacheRoot=defaultSystemCacheRoot()}={}){
   const prefs=store.pref('prefs')||{}
   const retentionDays=normalizeRetentionDays(prefs.retentionDays)
-  const cutoff=Date.now()-retentionDays*DAY_MS
+  const cutoff=retentionDays==='off'?0:Date.now()-retentionDays*DAY_MS
   const dbPath=store.db.location?.()||''
   const pageSize=store.db.prepare('PRAGMA page_size').get()?.page_size||4096
   const freelistPages=store.db.prepare('PRAGMA freelist_count').get()?.freelist_count||0
@@ -234,6 +235,12 @@ export async function runRetention(store,options={}){
     if(isTransferActive?.())return interrupted()
     if(manual&&days!==undefined&&prefs.retentionDays!==retentionDays)
       store.setPref('prefs',{...prefs,retentionDays})
+    if(retentionDays==='off'){
+      const status=storageStatus(store,{cacheRoot})
+      const report={ranAt:Date.now(),retentionDays:'off',disabled:true,scannedSteps:0,expiredSteps:0,freedOutputBytes:0,compactedDelegateJobs:0,purgedAgentNames:0,purgedAgentPids:0,vacuumedPages:0,dbBytes:status.dbBytes,freelistBytes:status.freelistBytes,autoVacuumMode:status.autoVacuumMode}
+      store.setPref('retention:last',report)
+      return {...status,lastRun:report}
+    }
     const parts=maintain(store,{...options,cacheRoot,retentionDays})
     let longest=0
     for(;;){

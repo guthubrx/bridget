@@ -926,6 +926,7 @@ fn native154_partage_discovery_termine_et_statut_compatibles150() {
         // 54addd7e (fiche factuelle faisant autorité, calculée par Bridget).
         "round_limit":8,"rounds_remaining":7,"session_resumed":false});
     // Fiche calculée à part : la macro json! atteint sa limite de récursion sinon.
+    expected["execution_signals"] = json!({"explicit_deadline_secs":null,"loop_warning":null,"silence_notice":null,"silence_secs":null,"silent_long_calculation":false});
     expected["factual_summary"] = json!({"agent_type":"native-test","authority":"bridget","duration_secs":null,"effort":"high",
         "fallback":{"used":false},"git":{"report_status":"not_applicable","strategy":"shared"},
         "lines":["Exécution : local · native-test / custom/model [effort high] (codex_app_server, development) · ronde 1",

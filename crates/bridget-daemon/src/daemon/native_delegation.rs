@@ -9407,6 +9407,50 @@ fn remote_start_error_message(error: &str) -> Option<&'static str> {
 }
 
 // Projection pure : le texte historique ne permet pas d'inventer sa sous-cause.
+/// Sépare explicitement alerte de boucle, silence prolongé et plafond d'échéance (T021).
+/// Un calcul long silencieux n'est jamais interrompu automatiquement.
+pub(crate) fn execution_signals_view(task: &Task, now: i64) -> Value {
+    let budget = task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS);
+    let explicit_deadline_secs = (budget != crate::delegation::NO_DEADLINE).then_some(budget);
+    let last_activity = task
+        .mission_issued_at
+        .map_or(task.updated_at, |issued| task.updated_at.max(issued));
+    let silence_secs = if task.state == "working" {
+        Some(now.saturating_sub(last_activity))
+    } else {
+        None
+    };
+    let silent_long_calculation = silence_secs.is_some_and(|secs| secs >= 600);
+    let recovery_churn = task
+        .start_recovery
+        .as_ref()
+        .map_or(0, |r| r.history.len() + r.local_refusals.len());
+    let repeated_identical_rounds = task.rounds.len() >= 4
+        && task.rounds.last().is_some_and(|last| {
+            task.rounds
+                .iter()
+                .rev()
+                .take(4)
+                .all(|r| r.digest == last.digest)
+        });
+    let loop_warning = if recovery_churn >= 2 || repeated_identical_rounds {
+        Some(
+            "Alerte de boucle : plusieurs relances ou échecs consécutifs détectés ; vérifiez la progression avant toute nouvelle reprise.",
+        )
+    } else {
+        None
+    };
+    let silence_notice = silent_long_calculation
+        .then_some("Calcul long sans message intermédiaire : aucune interruption automatique.");
+    json!({
+        "explicit_deadline_secs": explicit_deadline_secs,
+        "silence_secs": silence_secs,
+        "silent_long_calculation": silent_long_calculation,
+        "silence_notice": silence_notice,
+        "loop_warning": loop_warning,
+    })
+}
+
 fn project_sender_and_prepare_refusals(task: &Task, view: &mut Value) {
     let error = task.projected_error().unwrap_or("");
     let sender_cause = match error {
@@ -10150,6 +10194,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
     let budget = task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS);
     view["mission_reply_timeout_secs"] =
         json!((budget != crate::delegation::NO_DEADLINE).then_some(budget));
+    view["execution_signals"] = execution_signals_view(task, unix_timestamp());
     permission_change::project_task(task, &mut view);
     workspace_preparation::project(task, &mut view);
     project_sender_and_prepare_refusals(task, &mut view);
@@ -11908,6 +11953,7 @@ fn foreign_catalogue177(
         Some(&parent),
         permission.as_ref(),
         Some(Path::new(&parent.cwd)),
+        effective_delegation_depth(&st),
     );
     let origin_machine = super::origin_proof::host_for_owner(&st, &owner)?;
     result["verdict_context"]["machine_id"] = json!(origin_machine);
@@ -13077,8 +13123,15 @@ fn handle_with_fact_inner_core(
                         result: failure("control_state_unavailable"),
                     };
                 };
-                let mut result =
-                    catalogue_projection177(vec![], false, control.halted, None, None, None);
+                let mut result = catalogue_projection177(
+                    vec![],
+                    false,
+                    control.halted,
+                    None,
+                    None,
+                    None,
+                    effective_delegation_depth(&st),
+                );
                 result["operator_grant"] = json!("none");
                 return DaemonToWrapper::NativeDelegationResult { result };
             }
@@ -15192,7 +15245,7 @@ fn start_remote_task_with(
                 project: None,
                 role: "native_delegate".into(),
                 max_children: Some(crate::instance_settings::mission_caps().0),
-                max_depth: Some(8),
+                max_depth: Some(effective_delegation_depth(&st)),
             }),
         };
         // Un plan encore Prepared prouve qu'aucun Start n'a été envoyé.
@@ -16052,6 +16105,28 @@ pub(crate) fn catalogue_entries(
     catalogue_read.into_inner().finish(entries)
 }
 
+fn effective_delegation_depth(_st: &DaemonState) -> usize {
+    #[cfg(test)]
+    let path = _st
+        .fixture_root
+        .as_ref()
+        .map(|root| root.0.join("settings.json"));
+    #[cfg(not(test))]
+    let path = crate::instance_settings::default_settings_path().ok();
+    match path.as_deref().and_then(|p| {
+        crate::instance_settings::limits::effective_limit(
+            p,
+            None,
+            crate::instance_settings::limits::Rule::DelegationDepth,
+        )
+        .ok()
+    }) {
+        Some(Some(v)) => usize::try_from(v).unwrap_or(128).clamp(1, 128),
+        Some(None) => 128,
+        None => 32,
+    }
+}
+
 fn catalogue_projection177(
     entries: Vec<Value>,
     caller_held_queue: bool,
@@ -16059,8 +16134,9 @@ fn catalogue_projection177(
     fact: Option<&bridget_transport::protocol::ProviderPermissions>,
     permission: Option<&ParentPermission>,
     verdict_cwd: Option<&Path>,
+    max_depth: usize,
 ) -> Value {
-    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"desktop_duration_v1":true,"desktop_long_message_v1":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":null,"mission_reply_default_secs":null,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
+    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"desktop_duration_v1":true,"desktop_long_message_v1":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":max_depth,"mission_reply_limit_secs":null,"mission_reply_default_secs":null,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
     if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
         result["operator_grant"] = json!(if bridget_transport::protocol::operator_has_full_access(
             operator
@@ -17248,7 +17324,9 @@ fn admit_delegate(
                 let end = effective_deadline(st, &parent, unix_timestamp())?
                     .filter(|&deadline| deadline != crate::delegation::NO_DEADLINE);
                 parent_deadline_at = end.into_iter().chain(graph_end).min();
-                st.delegation_store.parent_lineage(&parent)?
+                let max_depth = effective_delegation_depth(st);
+                st.delegation_store
+                    .parent_lineage_with_limit(&parent, max_depth)?
             }
             None => (owner.clone(), None),
         };
@@ -17581,6 +17659,7 @@ fn handle_locked_with_remote_proof(
                 fact.as_ref(),
                 permission.as_ref(),
                 verdict_cwd.as_deref(),
+                effective_delegation_depth(st),
             );
             super::native_provider_catalogue::enrich(
                 st,
@@ -18774,8 +18853,8 @@ fn spawn_task(st: &mut DaemonState, task: &mut Task) -> Result<(), String> {
             delegation_id: Some(task.task_id.clone()),
             project: None,
             role: "native_delegate".into(),
-            max_children: Some(16),
-            max_depth: Some(8),
+            max_children: Some(crate::instance_settings::mission_caps().0),
+            max_depth: Some(effective_delegation_depth(st)),
         }),
     };
     // Le superviseur possède déjà ce lancement. Attendre son issue ne lance

@@ -9,7 +9,8 @@ import {partSize,storedLimit,imageLimit,fileCount} from '../renderer/piece-limit
 import {localHost} from './bridge.mjs'
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
-const lifetime=7*24*3600000
+export const DEFAULT_PIECE_RETENTION_DAYS=30
+const DAY_MS=24*3600000
 const suffix=name=>/^\.(?:png|jpe?g|gif|webp|heic|avif|pdf|txt|csv|json|md|log|zip|docx|xlsx|pptx|mp[34]|mov|wav)$/i.test(extname(name))?extname(name).toLowerCase():'.bin'
 const copyPath=(dir,name,digest,id)=>join(dir,'piece-'+digest+'-'+id+suffix(name))
 // Même taille JSON que la copie locale. Seul le préfixe distant reste inconnu.
@@ -152,15 +153,18 @@ export class PieceDelivery {
     throw Error('Pièce vide.')
   }
 
-  // Ne retirer que nos copies intactes. L'original appartient toujours au fil.
-  async clean(now=Date.now()){
+  // Ne retirer que nos copies intactes et inutilisées. L'original appartient toujours au fil.
+  async clean(now=Date.now(),{retentionDays=DEFAULT_PIECE_RETENTION_DAYS,protectedPaths=null}={}){
+    if(retentionDays===0||retentionDays===null||retentionDays===false)return
+    const days=Number.isFinite(retentionDays)&&retentionDays>0?retentionDays:DEFAULT_PIECE_RETENTION_DAYS
     const root=await lstat(this.dir).catch(()=>null)
     if(!root?.isDirectory()||!owned(root))return
-    const limit=now-lifetime
+    const limit=now-days*DAY_MS
     for(const name of await readdir(this.dir)){
       const match=generated.exec(name)
       if(!match)continue
       const path=join(this.dir,name)
+      if(protectedPaths?.has?.(path)||protectedPaths?.has?.(name))continue
       const file=await open(path,constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW).catch(()=>null)
       if(!file)continue
       try{

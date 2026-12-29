@@ -517,6 +517,127 @@ def compact_project_packs_in_dir(
     }
 
 
+def prune_master_ephemeral_traces(
+    master_ssh: str,
+    *,
+    min_age_hours: int = 48,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Purge conservatrice sur le maître des traces Antigravity (> 48 h, si aucun processus agy actif) et rotation des anciennes versions bridget-desktop (active + 1 retour)."""
+    py_script = f"""
+import json, os, re, shutil, subprocess, time
+from pathlib import Path
+
+home = Path.home()
+now = time.time()
+cutoff = now - {max(24, int(min_age_hours))} * 3600
+dry_run = {bool(dry_run)!r}
+freed = 0
+removed = []
+preserved = []
+
+def dir_size(p: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(p):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+# 1. Traces éphémères brain/ et conversations/ d'Antigravity > 48 h (aucun identifiant ni config touché)
+def has_active_antigravity() -> bool:
+    self_pids = {{os.getpid(), os.getppid()}}
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in self_pids:
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            argv0 = raw.split(b"\\x00", 1)[0].decode("utf-8", "ignore").lower()
+            full = raw.replace(b"\\x00", b" ").decode("utf-8", "ignore").lower()
+            if "antigravity" in argv0 or argv0.endswith("/agy") or argv0 == "agy" or "antigravity-acp" in full:
+                return True
+        return False
+    return subprocess.run(["pgrep", "-f", "[a]ntigravity-acp|[a]ntigravity/"], capture_output=True).returncode == 0
+
+agy_active = has_active_antigravity()
+if agy_active:
+    preserved.append({{"path": "provider-accounts/*/antigravity-bridget", "reason": "processus_antigravity_actif"}})
+else:
+    accounts = home / ".cache" / "bridget-core" / "provider-accounts"
+    if accounts.is_dir():
+        for root in accounts.glob("*/antigravity/antigravity-bridget"):
+            for sub in ("brain", "conversations"):
+                sub_dir = root / sub
+                if not sub_dir.is_dir() or sub_dir.is_symlink():
+                    continue
+                for entry in sorted(sub_dir.iterdir()):
+                    try:
+                        st = entry.lstat()
+                    except OSError:
+                        continue
+                    if st.st_mtime >= cutoff:
+                        continue
+                    sz = dir_size(entry) if entry.is_dir() and not entry.is_symlink() else st.st_size
+                    if not dry_run:
+                        if entry.is_dir() and not entry.is_symlink():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
+                    freed += sz
+                    removed.append(str(entry))
+
+# 2. Rotation des anciennes versions bridget-desktop/versions (garder version active ExecStart + 1 retour le plus récent)
+versions_dir = home / ".local" / "share" / "bridget-desktop" / "versions"
+unit_file = home / ".config" / "systemd" / "user" / "bridget-desktop.service"
+active_ver = None
+if unit_file.is_file():
+    m = re.search(r"/versions/([^/]+)/app/main/server\\.mjs", unit_file.read_text(errors="replace"))
+    if m:
+        active_ver = m.group(1)
+if versions_dir.is_dir() and active_ver:
+    candidates = []
+    for entry in versions_dir.iterdir():
+        if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("1.4."):
+            try:
+                candidates.append((entry.stat().st_mtime, entry))
+            except OSError:
+                pass
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    kept_rollback = None
+    for _mtime, entry in candidates:
+        if entry.name == active_ver:
+            continue
+        if kept_rollback is None:
+            kept_rollback = entry.name
+            continue
+        sz = dir_size(entry)
+        if not dry_run:
+            shutil.rmtree(entry, ignore_errors=True)
+        freed += sz
+        removed.append(str(entry))
+
+print(json.dumps({{"ok": True, "freed_bytes": freed, "removed_count": len(removed), "preserved": preserved}}))
+"""
+    res = run_cmd(["ssh", "-o", "ConnectTimeout=10", master_ssh, "python3", "-c", py_script], timeout=60)
+    if res.returncode != 0:
+        return {"ok": False, "error": res.stderr.strip()[:240], "freed_bytes": 0}
+    try:
+        return json.loads(res.stdout.strip().splitlines()[-1])
+    except Exception:
+        return {"ok": False, "error": "sortie_json_invalide", "freed_bytes": 0}
+
+
 def clean_master_legacy_binaries(
     master_ssh: str,
     *,
@@ -875,6 +996,11 @@ def run_post_delivery(
         if master_ssh
         else None
     )
+    master_ephemeral_traces = (
+        prune_master_ephemeral_traces(master_ssh, dry_run=dry_run)
+        if master_ssh
+        else None
+    )
     notifications = send_notifications(
         waiting_agents=waiting_agents or [],
         info_agents=info_agents or [],
@@ -888,6 +1014,7 @@ def run_post_delivery(
         + int((master_backups or {}).get("freed_bytes", 0))
         + int((master_legacy_bins or {}).get("freed_bytes", 0))
         + int((master_project_packs or {}).get("freed_bytes", 0))
+        + int((master_ephemeral_traces or {}).get("freed_bytes", 0))
     )
     return {
         "build_name": build_name,
@@ -898,6 +1025,7 @@ def run_post_delivery(
         "cleanup_master_db_backups": master_backups,
         "cleanup_master_legacy_binaries": master_legacy_bins,
         "cleanup_master_project_packs": master_project_packs,
+        "cleanup_master_ephemeral_traces": master_ephemeral_traces,
         "total_freed_bytes": total_freed,
         "total_freed_human": format_bytes(total_freed),
         "notifications": notifications,

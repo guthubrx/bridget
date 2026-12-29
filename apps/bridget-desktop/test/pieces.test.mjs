@@ -140,7 +140,17 @@ test('photographie de 32 Mio et grand texte envoyés une seule fois à un contac
   chmodSync(note.chemin,0o600)
   writeFileSync(note.chemin,'Changement à conserver')
   chmodSync(note.chemin,0o400)
+  // Par défaut (30 jours), une copie à 8 jours reste conservée.
   await w.delivery.clean(Date.now()+8*86400000)
+  assert.ok(existsSync(ref.chemin))
+  // Conservation désactivée (0) : aucune suppression même après 31 jours.
+  await w.delivery.clean(Date.now()+31*86400000,{retentionDays:0})
+  assert.ok(existsSync(ref.chemin))
+  // Copie protégée car encore utilisée par un travail actif : conservée.
+  await w.delivery.clean(Date.now()+31*86400000,{protectedPaths:new Set([ref.chemin])})
+  assert.ok(existsSync(ref.chemin))
+  // Une fois libre et au-delà de 30 jours, la copie intacte est purgée et la modifiée reste intacte.
+  await w.delivery.clean(Date.now()+31*86400000)
   assert.equal(existsSync(ref.chemin),false)
   assert.equal(readFileSync(note.chemin,'utf8'),'Changement à conserver')
   assert.equal(sha(readFileSync(join(w.dir,photo.id))),sha(data))

@@ -145,3 +145,20 @@ test('les durées et les seuils de file gardent leurs unités sans tronquer une 
   assert.equal(describeLimit(choice,'work_seconds'),'Prévenir après 10 h 1 min 1 s')
   assert.equal(describeLimit({mode:'limit',value:1},'queue_messages'),'Limiter à 1 message')
 })
+
+test('les huit rubriques exposent exactement les 26 règles autorisées et leurs repères de consultation',async()=>{
+  const {LIMIT_RULE_IDS}=await import('../main/limit-change.mjs')
+  const {LIMIT_RUBRICS,LIMIT_RULES,describeLimit}=await import('../renderer/limit-values.mjs')
+  assert.equal(LIMIT_RUBRICS.length,8)
+  const rubricIds=LIMIT_RUBRICS.flatMap(r=>r.rules.map(rule=>rule.id))
+  assert.deepEqual([...rubricIds].sort(),[...LIMIT_RULE_IDS].sort())
+  assert.equal(LIMIT_RULES.size,LIMIT_RULE_IDS.length)
+  for(const rubric of LIMIT_RUBRICS){
+    assert.ok(rubric.rules.length>=1,'rubrique sans règle: '+rubric.id)
+    assert.ok(rubric.consult.length>=1,'rubrique sans repère en consultation: '+rubric.id)
+  }
+  assert.equal(describeLimit({mode:'off'},'piece_retention_days'),'Conservation sans suppression automatique')
+  assert.equal(describeLimit({mode:'limit',value:30},'piece_retention_days'),'Limiter à 30 jours')
+  assert.equal(describeLimit({mode:'limit',value:1000},'graph_map_items'),'Limiter à 1\u202f000 éléments')
+  assert.equal(describeLimit({mode:'warn',value:30},'portal_inactivity_minutes'),'Prévenir au-delà de 30 minutes')
+})

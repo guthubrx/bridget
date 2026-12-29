@@ -636,7 +636,14 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     if(config.autoRetention!==false){
       const runIdle=()=>{
         if(closing||active>0||sync?.checkpoint||transfer?.pending?.size||!service?.store?.db?.isOpen)return
-        service.workspace.delivery.clean().catch(()=>{})
+        const protectedPaths=new Set()
+        try{
+          for(const row of service.store.all("SELECT payload FROM jobs WHERE phase NOT IN ('finished','cancelled','refused','failed')")){
+            for(const m of String(row.payload||'').matchAll(/piece-[a-f0-9]{64}-[a-f0-9-]{36}\.[a-z0-9]{1,6}/g))
+              protectedPaths.add(m[0])
+          }
+        }catch{/* Conservation par défaut. */}
+        service.workspace.delivery.clean(Date.now(),{protectedPaths}).catch(()=>{})
         runRetention(service.store,{cacheRoot:effectiveCacheRoot,isClosing:()=>closing,checkpoint:()=>sync?.checkpoint,
           isTransferActive:()=>Boolean(transfer?.pending?.size),tracer})
           .catch(()=>{/* Une interruption conserve la position du passage précédent. */})

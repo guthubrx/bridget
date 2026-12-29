@@ -2417,10 +2417,10 @@ pub const DEFAULT_ESCALATION_CANDIDATES: u8 = 1;
 pub const MAX_ESCALATION_CANDIDATES: u8 = 3;
 pub const MAX_ESCALATION_CANDIDATES_WITHOUT_GATE: u8 = 2;
 pub const MIN_GRAPH_MAP_ITEMS: usize = 2;
-pub const MAX_GRAPH_MAP_ITEMS: usize = 16;
+pub const MAX_GRAPH_MAP_ITEMS: usize = 1_000;
 pub const DEFAULT_GRAPH_MAP_CONCURRENCY: u8 = 2;
-pub const MAX_GRAPH_MAP_CONCURRENCY: u8 = 4;
-pub const MAX_GRAPH_MAP_ITEM_BYTES: usize = 512;
+pub const MAX_GRAPH_MAP_CONCURRENCY: u8 = 64;
+pub const MAX_GRAPH_MAP_ITEM_BYTES: usize = 65_536;
 
 fn default_escalation_extra_iterations() -> u8 {
     DEFAULT_ESCALATION_EXTRA_ITERATIONS
@@ -2713,8 +2713,8 @@ pub enum GraphStepCondition {
     OnOutcome,
 }
 
-pub const MAX_GRAPH_BUDGET_ROUNDS: u32 = 128;
-pub const MAX_GRAPH_BUDGET_FRONTIER_ROUNDS: u32 = 64;
+pub const MAX_GRAPH_BUDGET_ROUNDS: u32 = 4_096;
+pub const MAX_GRAPH_BUDGET_FRONTIER_ROUNDS: u32 = 2_048;
 pub const MIN_GRAPH_BUDGET_DURATION_SECS: u64 = 30;
 /// Limite de représentation exacte commune aux clients JSON et au moteur.
 /// Elle ne fixe aucune échéance lorsque le champ est absent.

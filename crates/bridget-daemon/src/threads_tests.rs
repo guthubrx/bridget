@@ -294,17 +294,26 @@ fn spec147_members_refusals_and_project_guard_cover_whole_audience() {
         &*directory.0.borrow(),
         &vec![UUID_A.to_string(), UUID_B.to_string(), c.to_string()]
     );
-    let candidates: Vec<_> = (0..14)
-        .map(|n| format!("14700000-ffff-4fff-8fff-{n:012x}"))
+    let candidates: Vec<_> = (0..(crate::threads::MAX_MEMBERS - 2))
+        .map(|n| format!("14700000-ffff-4fff-8fff-{:012x}", 0x100 + n))
         .collect();
     assert_eq!(
         run(UUID_A, json!(candidates), Some("mandat")).0["status"],
         "members_added"
     );
     let view = f.store.thread_show(UUID_A, UUID_T).unwrap().unwrap();
-    assert_eq!(view.members.len(), 16);
+    assert_eq!(view.members.len(), crate::threads::MAX_MEMBERS);
+    let overflow_member = format!(
+        "14700000-ffff-4fff-8fff-{:012x}",
+        0x100 + crate::threads::MAX_MEMBERS
+    );
     assert_eq!(
-        run(UUID_A, json!([c, c.to_uppercase()]), Some("mandat")).0["code"],
+        run(
+            UUID_A,
+            json!([overflow_member.clone(), overflow_member.to_uppercase()]),
+            Some("mandat")
+        )
+        .0["code"],
         "capacity_exceeded"
     );
     assert_eq!(
