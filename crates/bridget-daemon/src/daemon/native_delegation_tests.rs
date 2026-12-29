@@ -28707,6 +28707,141 @@ fn inc080d1d67_parent_turn_is_a_distinct_refusal_without_reauthorizing() {
 }
 
 #[test]
+fn remise363_only_the_bound_unissued_graph_item_survives_a_new_parent_turn() {
+    use super::super::native_graphs::{init_map_state, initial_dispatch_in_live_graph as eligible};
+    let (mut st, config, mut task) = diagnostics190_fixture();
+    st.registry = AgentRegistry::from_json(&json!({
+        "agents":{},
+        "machines":{"cartae":{"enabled":true,"worker_id":"worker-cartae",
+            "provisioning_revision":1,"credential_fingerprint":"c".repeat(64),
+            "allowed_agent_types":["native-test"],
+            "mappings":{"project":{"source_host":"mac","source_root":task.cwd,
+                "remote_root":"/tmp","expected_git_identity":"git:fixture162","mapping_revision":1}}
+        }}
+    }).to_string(), "remise363-registry.json").unwrap();
+    task.error = None;
+    task.mission_deadline_at = None;
+    let mut frozen = continuation172_parent();
+    frozen.source = "native_wrapper".into();
+    frozen.cwd.clone_from(&task.cwd);
+    frozen.provider_instance_id.clone_from(&task.owner_instance);
+    frozen.runtime_mode = "approval-required".into();
+    frozen.provider_policy["sandbox_policy"] = json!({"type":"workspaceWrite","networkAccess":false,
+        "writableRoots":[],"excludeTmpdirEnvVar":false,"excludeSlashTmp":false});
+    task.permission_snapshot = Some(crate::native_permissions::snapshot(
+        &task.owner,
+        &task.owner_instance,
+        frozen.clone(),
+        json!({"kind":"codex"}),
+        Path::new(&task.cwd),
+    ));
+    let mut current = frozen.clone();
+    current.run_id = "nouveau".into();
+    st.native_permission_facts
+        .insert("conn-1".into(), (current.clone(), None));
+    let mut graph:crate::delegation::NativeGraphRecord=serde_json::from_value(json!({
+        "graph_id":"graph-363","owner":task.owner,"owner_instance":task.owner_instance,"request_id":"r",
+        "on_failure":"stop_dependents","notify_policy":"on_graph_done_or_failure",
+        "state":"running","topological_order":["dessin"],"created_at":1,"updated_at":1,
+        "attested_permissions":frozen,
+        "steps":[{"step_id":"dessin","depends_on":[],"when":"all_succeeded","pass_dependency_results":true,
+        "git_join_only":false,"blackboard_reads_injected":0,"blackboard_writes_applied":0,"metrics_recorded":false,
+        "delegation":{"request_id":"r:dessin","task":"Dessin fictif","cwd":"/tmp"},"state":"running"}]
+    })).unwrap();
+    let mut map = init_map_state(&bridget_transport::protocol::GraphMapSpec {
+        items: vec!["lot A".into(), "lot B".into()],
+        max_concurrency: 2,
+        reuse_workers: false,
+        fail_fast: false,
+    });
+    let item = &mut map.items[0];
+    item.state = "running".into();
+    item.task_id = Some(task.task_id.clone());
+    item.expected_round = task.round_no();
+    graph.steps[0].map_state = Some(map);
+    let NativeDelegationRequest::Delegate { request_id, .. } = &mut task.request else {
+        panic!()
+    };
+    *request_id = "r:dessin:map:0:new".into();
+    st.delegation_store.save(&task).unwrap();
+    st.delegation_store.save_graph(&graph).unwrap();
+    assert!(!eligible(&st, &task, &current));
+    st.delegation_store
+        .bind_graph_step_task(&task.task_id, &graph.graph_id, "dessin", true)
+        .unwrap();
+    assert!(eligible(&st, &task, &current));
+    remote_dispatch_decision(&st, &task, &task).expect("même lot, session et politique");
+    let mut stale = task.clone();
+    stale.mission = "autre-mission".into();
+    assert!(remote_dispatch_decision(&st, &task, &stale).is_err());
+    let mut other = task.clone();
+    other.state = "starting".into();
+    assert!(eligible(&st, &other, &current));
+    other.mission_issued_at = Some(1);
+    assert!(!eligible(&st, &other, &current));
+    other = task.clone();
+    other.round = 2;
+    assert!(!eligible(&st, &other, &current));
+    other = task.clone();
+    other.mission_deadline_at = Some(1);
+    assert!(!eligible(&st, &other, &current));
+    let mut expired = graph.clone();
+    expired.budget = Some(serde_json::from_value(json!({"max_duration_secs":3600})).unwrap());
+    st.delegation_store.save_graph(&expired).unwrap();
+    assert!(!eligible(&st, &task, &current));
+    let mut closed = graph.clone();
+    closed.state = "cancelled".into();
+    st.delegation_store.save_graph(&closed).unwrap();
+    assert!(!eligible(&st, &task, &current));
+    let mut replaced = graph.clone();
+    replaced.steps[0].map_state.as_mut().unwrap().items[0].key_generation = 1;
+    st.delegation_store.save_graph(&replaced).unwrap();
+    assert!(!eligible(&st, &task, &current));
+    st.delegation_store.save_graph(&graph).unwrap();
+    for (field, val) in [
+        ("revision", json!(18)),
+        ("provider_session_id", json!("different")),
+        ("provider_policy", json!({})),
+        ("cwd", json!("/autre")),
+        ("source", json!("provider_turn")),
+    ] {
+        let mut changed = serde_json::to_value(&current).unwrap();
+        changed[field] = val;
+        let fact: bridget_transport::protocol::ProviderPermissions =
+            serde_json::from_value(changed).unwrap();
+        st.native_permission_facts
+            .insert("conn-1".into(), (fact.clone(), None));
+        assert!(!eligible(&st, &task, &fact), "{field}");
+    }
+    st.native_permission_facts
+        .insert("conn-1".into(), (current.clone(), None));
+    st.managed_by_instance
+        .insert(task.owner_instance.clone(), "autre-mission".into());
+    assert!(!eligible(&st, &task, &current));
+    st.managed_by_instance.remove(&task.owner_instance);
+    st.native_permission_facts.remove("conn-1");
+    assert!(!eligible(&st, &task, &current));
+    st.native_permission_facts
+        .insert("conn-1".into(), (current.clone(), None));
+    assert!(eligible(&st, &task, &current));
+    st.delegation_store
+        .grant(
+            &task.owner_instance,
+            Path::new(&task.cwd),
+            SpawnPosture::Development,
+            true,
+        )
+        .unwrap();
+    assert!(remote_dispatch_decision(&st, &task, &task).is_err());
+    assert!(!eligible(&st, &task, &current));
+    let saved = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert_eq!(saved.permission_snapshot, task.permission_snapshot);
+    assert!(saved.mission_issued_at.is_none());
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
 fn inc080d1d67_graph_exposes_pending_handoff_only_for_exact_item_and_round() {
     use super::super::{
         dispatch_diagnostics::{Stage, record_locked},
