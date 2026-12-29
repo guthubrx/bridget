@@ -1,4 +1,5 @@
-import { $,state as s,icon,esc,register,dismiss,closeDialog,webVisibility,api,done,statusNames } from './ui.mjs'
+import {messageLabel} from './message-state.mjs'
+import { $,state as s,icon,esc,register,dismiss,closeDialog,webVisibility,api,done } from './ui.mjs'
 import {browser,stations} from './client.mjs'
 import {stopVoice} from './conversation.mjs'
 import {stopFollowPlayback} from './follow-voice.mjs'
@@ -24,7 +25,7 @@ function refresh(){
   change.hidden=!messages.length
   change.textContent=details?'Masquer le texte':'Afficher le texte filtré'
   change.setAttribute('aria-pressed',String(details))
-  const status=running&&Object.hasOwn(statusNames,running.phase)?statusNames[running.phase]:''
+  const status=running?messageLabel(running):''
   const html='<div class="broadcastKicker">'+icon('ShieldCheck',18)+'<span>'+(f?'Conversation':'Bureau')+'</span>'+
     (status?'<span class="broadcastPhase">'+esc(status)+'</span>':'')+'</div>'+
     (messages.length?messages.map(m=>{

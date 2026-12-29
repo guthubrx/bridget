@@ -32,8 +32,6 @@ export const target=()=>agent(state.f?.target)
 export const enabled=(kind,p=state.p)=>Boolean(p&&(p.settings[kind]??state.prefs[kind]??false))
 export const defaults=(a=target(),p=state.p)=>({...state.prefs.runtime,...p?.settings.runtime,...a?.options})
 export const runtime=()=>({...defaults(),...state.f?.options,...(state.p?.settings.readOnly?{access:'read'}:{})})
-export const statusNames={prepared:'Préparé',emitted:'Envoi en cours',unknown:'À vérifier',delivered:'Remis',accepted:'Admis',working:'En cours',
-  decision:'À décider',paused:'En pause',finished:'Terminé',failed:'Échec',refused:'Refusé',cancelled:'Annulé'}
 export const done=j=>['finished','failed','refused','cancelled'].includes(j.phase)
 export const storage=k=>({lire:()=>{try{return JSON.parse(localStorage.getItem('bureau.'+k))}catch{return null}},
   ecrire:v=>localStorage.setItem('bureau.'+k,JSON.stringify(v))})

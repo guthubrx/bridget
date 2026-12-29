@@ -1,3 +1,4 @@
+import {heldCaption} from './message-state.mjs'
 // Gestes sur les messages : répondre, citer, bifurquer, lire d'ici, question
 // annexe et messages en attente. Aucun de ces gestes ne lance un travail seul.
 import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done,askDialog,dialog } from './ui.mjs'
@@ -96,19 +97,10 @@ function taken(){
   return value
 }
 
-const heldNote=(row,control)=>row.state==='unknown'?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note||'Remise à vérifier.')+'</small>':
-  row.note?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note)+'</small>':
-  control?.requested&&row.state==='held'?'<small class="heldNote">Arrêt demandé. Envoi dès l’arrêt effectif.</small>':
-  control?.mission&&row.state==='held'?'<small class="heldNote">'+(row.next_choice?.after===control.id?
-    'Le nouveau modèle prendra la suite après cette réponse.':'En file après la réponse en cours.')+'</small>':
-  control&&!control.followed&&!control.local&&row.state==='held'&&!row.next_choice?.after?
-    '<small class="heldNote">Après la réponse. Ce moteur ne permet pas de l’interrompre seule.</small>':''
-function heldClock(row,control){
-  const label=row.state==='unknown'?'À vérifier':row.state==='sending'?'Envoi en cours':
-    row.note?'En pause':row.next_choice&&row.next_choice.after===control?.id?
-      (control.requested?'Envoi au nouveau modèle après confirmation de l’arrêt':'Nouveau modèle après la réponse ou son arrêt'):
-      control?.requested?'Arrêt demandé':control?.mission?'En file après la réponse en cours':control&&!control.followed&&!control.local?'Après la réponse. Ce moteur ne permet pas de l’interrompre seule.':row.files.length?'Pièce jointe · après la réponse':'Après la réponse'
-  return '<span class="heldClock" role="img" tabindex="0" aria-label="'+label+'" data-tip="'+label+'">'+icon('Clock3',14)+'</span>'
+function heldNote(row,control){
+  const blocked=row.state==='unknown'||row.note
+  return '<small class="heldNote'+(blocked?' warn':'')+'">'+
+    (blocked?icon('CircleAlert',13):icon('Clock3',13))+esc(heldCaption(row,control))+'</small>'
 }
 function heldText(row){
   const text=row.text?'<p dir="auto">'+esc(row.text)+'</p>':''
@@ -130,7 +122,7 @@ export function heldList(f){
   if(!rows.length)return ''
   return '<section class="heldBox" aria-label="Messages en attente">'+
     rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r,f.control)+missionNow(f,r)+'</div>'+
-      '<div class="heldActions">'+heldClock(r,f.control)+
+      '<div class="heldActions">'+
       (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
         (!f.control||(f.control.followed&&r.wait_turn||f.control.local&&!r.wait_turn)&&!r.note&&!f.control.requested?
           button('heldNow','Zap','',f.control?'Interrompre la réponse et envoyer maintenant':'Envoyer maintenant','small',r.id):'')+

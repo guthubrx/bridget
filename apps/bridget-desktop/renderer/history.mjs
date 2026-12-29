@@ -7,8 +7,8 @@ import { loadStory,storyGroups,storyParts } from './story.mjs'
 import { readEnvelope,publicationNotice } from './envelope.mjs'
 import { prose } from './prose.mjs'
 
-const overview={queued:'En attente',running:'Travail en cours',pending:'En attente',waiting:'En attente',preparing:'Préparation',starting:'Démarrage',
-  cancelled:'Annulé',failed:'En échec',interrupted:'Interrompu',rolled_back:'Annulé dans la source'}
+const overview={queued:'Envoi · En file',running:'En cours',pending:'Envoi · En file',waiting:'Envoi · En file',preparing:'Envoi',starting:'Envoi',
+  cancelled:'Terminé · Annulé',failed:'Bloqué · Échec',interrupted:'Bloqué · Travail interrompu',rolled_back:'Terminé · Annulé dans la source'}
 const abnormalStatus=new Set(['cancelled','failed','interrupted','rolled_back'])
 const kinds={thread_created:'Conversation créée',secret_request:'Demande de secret (contenu exclu)',command_execution:'Commande',file_change:'Fichier modifié',file_search:'Recherche de fichiers',dynamic_tool:'Outil',
   assistant_message:'Réflexion',reasoning:'Réflexion',thinking:'Réflexion',notification:'Notification',approval_request:'Autorisation',user_input_request:'Question',
@@ -199,9 +199,9 @@ export function priorActivity(m,openStates,notice){
   const openAttr=openStates?.has(key)?' open':''
   const hint='Déplier les messages d’avancement et les opérations publiées. Les heures proviennent de l’historique conservé. Aucune commande ne sera relancée.'
   if(activeTurn(status)&&!ended){
-    const running=working(status)
-    const elapsed=notice&&!running?'Notification en attente':overview[status]||'Travail en cours'
-    const clock=running&&started?' data-since="'+Number(started)+'" data-since-prefix="Travail en cours · "':''
+    const running=working(status)&&!['starting','preparing'].includes(status)
+    const elapsed=notice&&!running?'Envoi · Notification':overview[status]||'En cours'
+    const clock=running&&started?' data-since="'+Number(started)+'" data-since-prefix="En cours · "':''
     return '<div class="liveActivity" data-live-story="'+m.id+'"><div class="story"></div>'+
       '<div class="liveHead"><span'+clock+'>'+esc(elapsed)+'</span><i></i><time>'+esc(stamp(started))+'</time></div></div>'
   }
