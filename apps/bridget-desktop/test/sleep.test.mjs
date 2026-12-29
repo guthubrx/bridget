@@ -356,6 +356,7 @@ for(const reason of ['poste','mandat'])test('une reprise automatique ne change p
   }
   const call=b.actions.bridge.call
   b.actions.bridge.call=async(p,n,args)=>{
+    if(args.resume_task_id&&reason==='poste')b.actions.bridge.catalogue=async()=>[{machine:localHost}]
     if(args.resume_task_id&&reason==='mandat')b.s.run("UPDATE agents SET mandate='Autre rôle' WHERE id=?",b.f.target)
     return call(p,n,args)
   }
@@ -828,3 +829,54 @@ test('service363 réveil en Fast sur le seul compte choisi, sans redemander le m
   }
   await b.finish(second)
 })
+
+for(const incident of ['compatible','local disponible','indisponible','non associé','service expiré'])test(
+  'reprise avec capture sur plusieurs postes, poste initial '+incident,async t=>{
+    const b=bench(t),remote='atelier',copies=[]
+    const options={engine:'codex',model:'gpt-6.3-astra',service:'priority',effort:'high'}
+    b.s.changeTarget(b.f.id,b.f.target,options,null)
+    const model=machine=>({machine,engine:options.engine,model:options.model,services:['priority'],efforts:['high'],fresh:true})
+    b.sim.extra={machine_id:remote}
+    let retry=false
+    b.actions.bridge.catalogue=async()=>[model('autre'),model('troisième'),
+      ...(incident==='local disponible'?[model(localHost)]:[]),
+      {...model(remote),disabled:retry&&incident==='indisponible',stale:true,fresh:!retry||incident!=='service expiré'}]
+    b.actions.workspace.delivery={paired:machine=>!(retry&&machine===remote&&incident==='non associé')}
+    const first=await b.send('Premier échange')
+    b.sim.status='cancelled'
+    await b.actions.inspect(first.key)
+    const files=[{id:randomUUID(),name:'capture.png'}]
+    b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Voir la capture',files})
+    b.actions.workspace.content=async(_p,entries)=>entries.map(source=>({source}))
+    b.actions.workspace.deliverParts=async(parts,host,permitted)=>{
+      assert.ok(permitted())
+      assert.deepEqual(parts.map(p=>p.source),files)
+      copies.push(host)
+      parts[0].reference={nom:'capture.png',chemin:'/copie/capture.png',octets:30}
+    }
+    const call=b.actions.bridge.call
+    b.actions.bridge.call=async(p,n,args)=>{
+      if(args.resume_task_id)retry=true
+      return call(p,n,args)
+    }
+    b.sim.refuse='resume_capability_unavailable'
+    const refused=await b.send('Voir la capture')
+    await until(()=>b.started().length>2||b.s.waiting.list(b.f.id)[0]?.note)
+    const rows=b.s.waiting.list(b.f.id)
+    if(!['compatible','local disponible'].includes(incident)){
+      assert.deepEqual(copies,[remote])
+      assert.equal(b.started().length,2)
+      assert.equal(rows[0].next_choice.retryOf,refused.key)
+      assert.deepEqual(rows[0].files,files)
+      return
+    }
+    assert.deepEqual(copies,[remote,remote],rows[0]?.note)
+    assert.equal(rows.length,0)
+    assert.equal(b.started().length,3)
+    const args=b.started()[2][1]
+    assert.equal(args.machine_id,remote)
+    assert.equal(args.model,options.model)
+    assert.equal(args.service_tier,options.service)
+    assert.equal(args.resume_task_id,undefined)
+    assert.equal(args.request_id,b.s.job(refused.key).details.replacementKey)
+  })

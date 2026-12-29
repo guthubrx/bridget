@@ -261,7 +261,7 @@ function matchingModels(options,models){
 
 // La préparation des pièces et celle du départ utilisent la même combinaison.
 // Le maître conserve le dernier mot sur la disponibilité réelle.
-export function deliveryPlan(options,models,head,{original,paired,attachment,resume}){
+export function deliveryPlan(options,models,head,{original,paired,attachment,resume,pieceHost}){
   const {matching,ready,filters}=matchingModels(options,models)
   const here=ready.some(m=>m.machine===localHost)
   const modelUnavailable=Boolean(resume&&original&&
@@ -272,7 +272,13 @@ export function deliveryPlan(options,models,head,{original,paired,attachment,res
   const blocked=modelUnavailable||unpaired
   const hosts=new Set(ready.filter(m=>m.machine&&m.machine!==localHost&&receives(m.machine)).map(m=>m.machine))
   const remote=head&&options.workspace!=='shared'&&hosts.size===1?[...hosts][0]:null
-  const destination=options.machine?(ready.length&&receives(options.machine)?options.machine:null):(here?localHost:remote)
+  // Une copie déjà remise fixe le poste, même si d’autres sont devenus disponibles.
+  // La reprise vérifie encore le catalogue, le projet et l’association du poste.
+  let destination=options.machine?(ready.length&&receives(options.machine)?options.machine:null):(here?localHost:remote)
+  if(attachment&&pieceHost&&!options.machine){
+    const eligible=pieceHost===localHost?here:head&&options.workspace!=='shared'&&hosts.has(pieceHost)
+    destination=eligible?pieceHost:null
+  }
   return {blocked,modelUnavailable,unpaired,destination}
 }
 
