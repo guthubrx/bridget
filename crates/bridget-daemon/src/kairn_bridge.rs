@@ -1506,7 +1506,7 @@ mod tests {
             graph: Some(KairnPresenceGraph {
                 title: "Fuite /Users/moi/secret rdm_abc".into(),
                 status: "running".into(),
-                steps: (0..20)
+                steps: (0..260)
                     .map(|i| KairnPresenceGraphStep {
                         step_id: format!("step-{i}"),
                         label: if i == 0 {
@@ -1554,8 +1554,8 @@ mod tests {
         assert_eq!(g["title"], "Graphe Bridget");
         assert_eq!(
             g["steps"].as_array().unwrap().len(),
-            16,
-            "borne a 16 etapes"
+            256,
+            "borne a 256 etapes"
         );
         assert_eq!(
             g["steps"][0]["label"], "step 0",

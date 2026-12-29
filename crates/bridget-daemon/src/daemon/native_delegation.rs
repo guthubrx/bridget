@@ -13416,7 +13416,10 @@ fn handle_with_fact_inner_core(
                 return Err("result_delivery_pending".into());
             }
             let current = parent_fact(&st, &owner, &instance, Some(request_id), fact.as_ref())?;
-            if !continuation_parent_matches(
+            if !continuation_parent_matches_for_owner(
+                &st,
+                &owner,
+                &instance,
                 task.permission_snapshot
                     .as_ref()
                     .map(|snapshot| &snapshot.parent),
@@ -13682,6 +13685,55 @@ fn continuation_parent_matches(
             comparable == *current
         }
         _ => frozen == current,
+    }
+}
+
+/// Un wrapper natif racine interactif (non géré comme sous-agent d'une mission)
+/// avance son `run_id` à chaque nouveau tour dans la même session fournisseur.
+/// Source, session, instance, révision, pilote, dossier, modes et politique
+/// doivent rester strictement identiques.
+fn root_interactive_wrapper_same_session(
+    st: &DaemonState,
+    owner: &str,
+    owner_instance: &str,
+    frozen: &bridget_transport::protocol::ProviderPermissions,
+    current: &bridget_transport::protocol::ProviderPermissions,
+) -> bool {
+    if frozen.source != "native_wrapper" || current.source != "native_wrapper" {
+        return false;
+    }
+    if frozen.run_id.is_empty()
+        || current.run_id.is_empty()
+        || current.provider_session_id.is_empty()
+        || current.provider_instance_id != owner_instance
+    {
+        return false;
+    }
+    if st.managed_by_instance.contains_key(owner_instance)
+        || !matches!(st.delegation_store.for_child(owner), Ok(None))
+    {
+        return false;
+    }
+    let mut expected = frozen.clone();
+    expected.run_id.clone_from(&current.run_id);
+    expected == *current
+}
+
+fn continuation_parent_matches_for_owner(
+    st: &DaemonState,
+    owner: &str,
+    owner_instance: &str,
+    frozen: Option<&bridget_transport::protocol::ProviderPermissions>,
+    current: Option<&bridget_transport::protocol::ProviderPermissions>,
+) -> bool {
+    if continuation_parent_matches(frozen, current) {
+        return true;
+    }
+    match (frozen, current) {
+        (Some(frozen), Some(current)) => {
+            root_interactive_wrapper_same_session(st, owner, owner_instance, frozen, current)
+        }
+        _ => false,
     }
 }
 
@@ -14660,23 +14712,34 @@ fn remote_dispatch_decision(st: &DaemonState, task: &Task, proof: &Task) -> Resu
             && current != snapshot.parent
             && !super::native_graphs::initial_dispatch_in_live_graph(st, task, &current)
         {
-            // Le tour d'un parent géré peut désigner une autre mission.
-            // Le diagnostic ne renouvelle jamais la preuve d'une tâche admise.
-            if !snapshot.parent.run_id.is_empty()
-                && !current.run_id.is_empty()
-                && !current.provider_session_id.is_empty()
-                && current.provider_instance_id == task.owner_instance
-                && current.run_id != snapshot.parent.run_id
-                && !st.managed_by_instance.contains_key(&task.owner_instance)
-                && matches!(st.delegation_store.for_child(&task.owner), Ok(None))
+            // Lors d'une continuation explicite (ronde 2+) par le même wrapper
+            // natif racine interactif, seul run_id avance dans la même session.
+            if (task.state == "result_available" || task.round_no() > 1)
+                && root_interactive_wrapper_same_session(
+                    st,
+                    &task.owner,
+                    &task.owner_instance,
+                    &snapshot.parent,
+                    &current,
+                )
             {
-                let mut expected = snapshot.parent.clone();
-                expected.run_id.clone_from(&current.run_id);
-                if current == expected {
+                // Identité, session, révision, dossier et politique inchangés.
+            } else {
+                // Le tour d'un parent géré peut désigner une autre mission.
+                // Le diagnostic ne renouvelle jamais la preuve d'une tâche admise.
+                if current.run_id != snapshot.parent.run_id
+                    && root_interactive_wrapper_same_session(
+                        st,
+                        &task.owner,
+                        &task.owner_instance,
+                        &snapshot.parent,
+                        &current,
+                    )
+                {
                     return Err("parent_turn_changed".into());
                 }
+                return Err("permission_not_inherited".into());
             }
-            return Err("permission_not_inherited".into());
         }
     }
     let placement = task
@@ -18141,7 +18204,10 @@ fn handle_locked_with_remote_proof(
                     &saved,
                     remote_proof.ok_or("remote_permission_proof_required")?,
                 )?;
-                if !continuation_parent_matches(
+                if !continuation_parent_matches_for_owner(
+                    st,
+                    &owner,
+                    &instance,
                     saved
                         .permission_snapshot
                         .as_ref()
