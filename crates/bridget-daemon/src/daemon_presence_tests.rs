@@ -4706,6 +4706,12 @@ fn control158_overview_client_agent_negocie_refuse() {
             if capabilities.contains(&ClientCapability::ControlStateV1))
     );
     for request in [
+        WrapperToDaemon::DelegationContactRead {
+            version: 1,
+            child: tasks[0].child.clone(),
+            project_root: "/tmp".into(),
+            from_seq: 1,
+        },
         WrapperToDaemon::DelegationJournalRead {
             version: 1,
             task_id: tasks[0].task_id.clone(),
@@ -26778,6 +26784,109 @@ fn message_ordinaire_vers_enfant_en_mission_annonce_la_remise_en_fin_de_tour() {
 }
 
 #[test]
+fn limites363_le_rappel_ne_devance_pas_la_question_apres_un_tour_occupe() {
+    let label = "queue-peer-order";
+    let (mut st, config) = state_with_registered_agent(label);
+    let (writer, _reader) = control_socket(label);
+    st.connections.insert("conn-1".into(), writer);
+    let shared = Arc::new(Mutex::new(st));
+    negotiate_idempotent_client(
+        &shared,
+        "peer-client",
+        "012_scope_queue_peer_busy",
+        "89000000-0000-4000-8000-000000000200",
+    );
+    let mut message = idempotent_message("rappel pair vers fil occupe");
+    message.reply = true;
+    message.reply_timeout = Some(60);
+    {
+        let mut st = shared.lock().unwrap();
+        let inst = st.conn_instances["conn-1"].clone();
+        st.presences.get_mut(&inst).unwrap().state = "busy".into();
+    }
+    let response = handle_wrapper_message(
+        "peer-client",
+        WrapperToDaemon::SendIdempotent {
+            message,
+            message_id: "queue-peer-order-1".into(),
+            issued_at: unix_now_secs(),
+        },
+        &shared,
+    )
+    .unwrap();
+    let DaemonToWrapper::IdempotencyResult {
+        issue:
+            IdempotencyIssue::OutcomeUnknown {
+                delivery_id: Some(delivery_id),
+                delivery_mode,
+                ..
+            },
+        ..
+    } = response
+    else {
+        panic!("remise en vol attendue : {response:?}")
+    };
+    assert_eq!(
+        delivery_mode.as_deref(),
+        Some(crate::mcp::QUEUED_PEER_BUSY_MODE)
+    );
+
+    let mut st = shared.lock().unwrap();
+    let pending = st
+        .pending_replies
+        .iter()
+        .find(|p| p.msg_id == "queue-peer-order-1")
+        .unwrap();
+    let start = pending.created_at;
+    let (generation, created): (u64, i64) = st
+        .store
+        .connection()
+        .query_row(
+            "SELECT d.delivery_generation,r.created_at FROM send_deliveries d
+         JOIN tracked_requests r ON d.idempotency_key=r.id WHERE d.delivery_id=?1",
+            [&delivery_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let tick = |st: &mut DaemonState, secs| {
+        collect_reminder_actions(st, start + Duration::from_secs(secs))
+    };
+    let reminder = |a: &ReminderAction| {
+        matches!(
+            a,
+            ReminderAction::Gentle { .. } | ReminderAction::Firm { .. }
+        )
+    };
+    assert!(!tick(&mut st, 20).iter().any(reminder));
+    let instance = st.conn_instances["conn-1"].clone();
+    st.set_turn_state("conn-1", false).unwrap();
+    assert!(
+        !tick(&mut st, 21).iter().any(reminder),
+        "le rappel a devancé la question"
+    );
+    st.idempotency
+        .acknowledge_send_delivery_at(&delivery_id, &instance, generation, created + 22)
+        .unwrap();
+    assert!(
+        !tick(&mut st, 40).iter().any(reminder),
+        "le temps de file ne compte pas comme un silence"
+    );
+    assert!(
+        tick(&mut st, 42)
+            .iter()
+            .any(|a| matches!(a, ReminderAction::Gentle { .. }))
+    );
+    assert!(
+        tick(&mut st, 60)
+            .iter()
+            .any(|a| matches!(a, ReminderAction::Timeout { .. }))
+    );
+    drop(st);
+    drop(shared);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
 fn message_ordinaire_vers_pair_busy_annonce_la_mise_en_file() {
     let label = "queue-peer-busy";
     let (mut st, config) = state_with_registered_agent(label);
@@ -28009,7 +28118,58 @@ fn spec360_journal_clos_reste_lie_au_projet_et_a_la_mission() {
             .unwrap();
     }
     drop(journal);
+    let history = |child: &str, root: &str, from_seq| {
+        handle_wrapper_message(
+            "human158",
+            WrapperToDaemon::DelegationContactRead {
+                version: 1,
+                child: child.into(),
+                project_root: root.into(),
+                from_seq,
+            },
+            &state,
+        )
+    };
+    for (child, root, seq) in [
+        (&t.child, "/autre", 1),
+        (&t.child, "/tmp", 0),
+        (&tasks[1].child, "/tmp", 1),
+    ] {
+        assert!(matches!(
+            history(child, root, seq),
+            Some(DaemonToWrapper::DelegationControlRejected { .. })
+        ));
+    }
+    let mut live = tasks[1].clone();
+    live.state = "working".into();
+    live.mission_issued_at = Some(unix_now_secs());
+    state.lock().unwrap().delegation_store.save(&live).unwrap();
+    let Some(DaemonToWrapper::NativeDelegationResult { result }) = history(&live.child, "/tmp", 1)
+    else {
+        panic!("historique en cours")
+    };
+    assert_eq!(result["closed"], false);
+    assert_eq!(result["owner"], live.owner);
+    assert!(matches!(
+        read(&live, "/tmp", 1),
+        Some(DaemonToWrapper::DelegationControlRejected { .. })
+    ));
+    let Some(DaemonToWrapper::NativeDelegationResult { result }) =
+        history(&uuid::Uuid::new_v4().to_string(), "/tmp", 1)
+    else {
+        panic!("fiche sans mission")
+    };
+    assert_eq!(result["unassigned"], true);
     for seq in [1, 3] {
+        let Some(DaemonToWrapper::NativeDelegationResult { result }) =
+            history(&t.child, "/tmp", seq)
+        else {
+            panic!("historique de la fiche")
+        };
+        assert_eq!(result["task_id"], t.task_id);
+        assert_eq!(result["closed"], true);
+        assert_eq!(result["answer"], "Réponse conservée");
+        assert_eq!(result["journal"]["entries"][0]["seq"], seq);
         let Some(DaemonToWrapper::NativeDelegationResult { result }) = read(&t, "/tmp", seq) else {
             panic!("lecture refusée")
         };
@@ -28404,4 +28564,124 @@ fn desktop362_personal_address_needs_current_operator_and_verified_project() {
         DaemonToWrapper::Nack { .. }
     ));
     refusal();
+}
+
+#[test]
+fn limites363_lecture_du_bureau_exige_projet_actif_et_capacite_distincte() {
+    use bridget_transport::protocol::{
+        CommunicationProject, DesktopLimitRead, DesktopLimitTarget, DesktopLimitsQuery,
+    };
+    let (mut st, _config) = state_with_registered_agent("limites-projet");
+    let (writer, _peer) = control_socket("limites-projet");
+    st.connections.insert("conn-1".into(), writer);
+    let agent = st.conn_names["conn-1"].clone();
+    let instance = st.conn_instances["conn-1"].clone();
+    let aux = "lecture-limites";
+    st.conn_names.insert(aux.into(), agent);
+    st.conn_instances.insert(aux.into(), instance.clone());
+    st.auxiliary_connections.insert(aux.into());
+    let project = CommunicationProject {
+        host: "essai".into(),
+        root: "/essai/.git".into(),
+    };
+    let p = st.presences.get_mut(&instance).unwrap();
+    p.host = project.host.clone();
+    st.communication_projects.insert(
+        "conn-1".into(),
+        (Some(project.clone()), Some(project.clone()), false),
+    );
+    st.client_negotiations.insert(
+        aux.into(),
+        NegotiatedClient {
+            version: CLIENT_CONTRACT_VERSION,
+            issuer_scope: crate::communication::issuer_scope(&instance),
+            capabilities: vec![ClientCapability::DesktopLimitsReadV1],
+        },
+    );
+    let dir = std::env::temp_dir().join(format!("bridget-limites-{}", uuid::Uuid::new_v4()));
+    let file = dir.join("settings.json");
+    let scope = crate::agent_profile::personal::project_scope(&project).unwrap();
+    let body = serde_json::json!({"section":"limits","action":"set","scope":{"project":scope},
+       "revision":0,"rule":"work_seconds","choice":{"mode":"warn","value":39600}});
+    crate::instance_settings::limits::request(&file, body).unwrap();
+    let state = Arc::new(Mutex::new(st));
+    let query = DesktopLimitsQuery {
+        target: DesktopLimitTarget::Project {},
+        rule: "work_seconds".into(),
+        operation: DesktopLimitRead::Read {},
+    };
+    let read = || desktop_address::limits(aux, &state, query.clone(), Ok(file.clone()));
+    assert!(matches!(read(), DaemonToWrapper::Nack { .. }));
+    {
+        let mut st = state.lock().unwrap();
+        let p = st.presences.get_mut(&instance).unwrap();
+        p.transport = "operator".into();
+        p.agent_type = "operator".into();
+        p.mode = Some(PresenceMode::Cli);
+        st.client_negotiations.get_mut(aux).unwrap().capabilities =
+            vec![ClientCapability::DesktopAddressV1];
+    }
+    assert!(matches!(read(), DaemonToWrapper::Nack { .. }));
+    state
+        .lock()
+        .unwrap()
+        .client_negotiations
+        .get_mut(aux)
+        .unwrap()
+        .capabilities = vec![ClientCapability::DesktopLimitsReadV1];
+    let DaemonToWrapper::DesktopLimitsResult { query: echo, view } = read() else {
+        panic!("projet vérifié attendu")
+    };
+    assert_eq!(echo, query);
+    assert_eq!(view["scope"]["project"], scope);
+    assert_eq!(view["revision"], 1);
+    assert_eq!(view["effective"]["choice"]["value"], 39600);
+    let mut store = crate::agent_profile::AgentProfileStore::open(&_config.db_path).unwrap();
+    let operator = state.lock().unwrap().conn_names[aux].clone();
+    let profile = uuid::Uuid::new_v4().to_string();
+    let work = uuid::Uuid::new_v4().to_string();
+    let binding = crate::agent_profile::personal::ProfileBinding {
+        operator: &operator,
+        project: &scope,
+        profile: &profile,
+        generation: 0,
+    };
+    let address = store.reserve_personal_address(binding).unwrap();
+    let target = DesktopLimitTarget::Profile {
+        profile: profile.clone(),
+        address: address.address.clone(),
+        revision: address.revision,
+        generation: 0,
+        work: Some(work.clone()),
+    };
+    let verified = || desktop_address::work_scope(&state.lock().unwrap(), aux, &target);
+    assert_eq!(
+        verified(),
+        Some((scope.clone(), address.address.as_str(), work.as_str()))
+    );
+    let archived = store.set_personal_archive(binding, &address, true).unwrap();
+    assert!(verified().is_none());
+    store
+        .set_personal_archive(binding, &archived, false)
+        .unwrap();
+    assert!(verified().is_none());
+
+    state
+        .lock()
+        .unwrap()
+        .communication_projects
+        .get_mut("conn-1")
+        .unwrap()
+        .2 = true;
+    assert!(matches!(read(), DaemonToWrapper::Nack { .. }));
+    state
+        .lock()
+        .unwrap()
+        .communication_projects
+        .get_mut("conn-1")
+        .unwrap()
+        .2 = false;
+    state.lock().unwrap().conn_instances.remove("conn-1");
+    assert!(matches!(read(), DaemonToWrapper::Nack { .. }));
+    std::fs::remove_dir_all(dir).unwrap();
 }

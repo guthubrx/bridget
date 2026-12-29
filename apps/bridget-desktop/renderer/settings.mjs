@@ -1,3 +1,4 @@
+import {limitControls} from './limit-controls.mjs'
 import {checkConnection,versionsFor} from './checks.mjs'
 import {frameSummary} from './timings.mjs'
 import {families,preferred,rememberLink} from './link-choice.mjs'
@@ -676,6 +677,7 @@ function settings(id='',node){
     notices(),
     section('project','Projets','Travail','compass',10,['liaisons','agents','groupe','icône','logo','voix','Bridget','Kairn','Iris','connexion','autorisation'],(host,ctx)=>projectsPane(host,ctx,selectedProject,project)),
     section('execution','Exécution','Travail','sliders',11,['modèle','effort','machine','abonnement','agents','permissions','droits','délégation','lancer','accès complet','autoriser','rétention','ménage','stockage','purge'],execution),
+    section('limits','Limites','Travail','sliders',12,['seuil','prévenir','limiter','file','messages','plafond','hériter','attente','durée','missions','heures'],limitControls),
     section('accounts','Comptes et quotas','Bridget','key',20,['abonnements','limites','usage'],host=>accountView(host),p),
     section('machines','Machines','Bridget','terminal',21,['moteurs','serveurs','connexion'],host=>accountView(host,true),p),
     ...(stations?.tools||stations?.toolsOrigin?[section('service','Gestion du service','Bridget','sliders',22,

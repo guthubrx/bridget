@@ -1155,6 +1155,33 @@ impl IdempotencyStore {
             .map(|delivery| delivery.phase))
     }
 
+    /// Délai de file à retirer du temps sans réponse. Seuls les envois
+    /// historiques sans reçu durable utilisent directement le temps écoulé.
+    /// Une remise absente du poste courant ou ambiguë ne justifie aucun rappel.
+    pub(crate) fn reminder_queue_delay(
+        &self,
+        id: &str,
+        sender: &str,
+        target: &str,
+        instance: Option<&str>,
+    ) -> Result<Option<u64>, IdempotencyError> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT CASE
+                 WHEN count(*)=0 THEN 0
+                 WHEN count(*)=1 AND d.phase='acked' AND d.acked_at IS NOT NULL
+                      AND d.recipient_agent=?3 AND d.recipient_instance_id=?4
+                      AND r.state='open' AND r.sender=?2 AND r.target=?3
+                      AND d.acked_at>=r.created_at
+                 THEN d.acked_at-r.created_at END
+             FROM send_deliveries d
+             LEFT JOIN tracked_requests r ON r.id=d.idempotency_key
+             WHERE d.operation_kind='send' AND d.idempotency_key=?1",
+        )?;
+        query
+            .query_row(params![id, sender, target, instance], |row| row.get(0))
+            .map_err(Into::into)
+    }
+
     pub(crate) fn stored_send_delivery(
         &self,
         key: &IdempotencyKey,
@@ -1424,6 +1451,93 @@ impl IdempotencyStore {
             .map_err(Into::into)
     }
 
+    /// Appelé après arrêt attesté du groupe. Seul l'accusé prouve la remise.
+    /// La demande reste ouverte pour une réponse tardive, avec sa date initiale.
+    /// Index instance/phase, puis une lecture par demande et par remise.
+    pub(crate) fn settle_stopped_peer(
+        &mut self,
+        agent: &str,
+        instance: &str,
+        now: i64,
+    ) -> Result<(), IdempotencyError> {
+        if agent.is_empty() || instance.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut candidates = tx.prepare(
+                "SELECT d.delivery_id, d.delivery_generation, d.idempotency_key,
+                        d.message_bytes
+                 FROM send_deliveries d
+                 WHERE d.recipient_instance_id=?1 AND d.recipient_agent=?2
+                   AND d.phase='dispatching' AND d.operation_kind='send'
+                   AND d.acked_at IS NULL AND d.message_bytes IS NOT NULL
+                   AND NOT EXISTS(SELECT 1 FROM send_delivery_execution_links l
+                                  WHERE l.delivery_id=d.delivery_id)",
+            )?;
+            let mut rows = candidates.query(params![instance, agent])?;
+            let mut pending = Vec::new();
+            while let Some(row) = rows.next()? {
+                let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(3)? else {
+                    continue;
+                };
+                let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                    continue;
+                };
+                if envelope.get("_delivery_mode").and_then(|v| v.as_str())
+                    != Some(crate::mcp::QUEUED_PEER_BUSY_MODE)
+                {
+                    continue;
+                }
+                let Ok(message) = serde_json::from_value::<bridget_core::BridgetMessage>(envelope)
+                else {
+                    continue;
+                };
+                if message.to != agent
+                    || message.id != row.get::<_, String>(2)?
+                    || message.from.is_empty()
+                {
+                    continue;
+                }
+                pending.push((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    message.id,
+                    message.from,
+                    message.reply,
+                ));
+            }
+            drop(rows);
+            drop(candidates);
+            for (delivery, generation, key, sender, reply) in pending {
+                if tx.execute(
+                    "UPDATE send_deliveries SET phase='indeterminate',turn_gate=0
+                     WHERE delivery_id=?1 AND recipient_instance_id=?2 AND delivery_generation=?3
+                       AND recipient_agent=?4 AND phase='dispatching' AND acked_at IS NULL",
+                    params![delivery, instance, generation, agent],
+                )? != 1
+                {
+                    return Err(IdempotencyError::DispatchUnavailable);
+                }
+                if reply {
+                    let body = format!(
+                        "Vérifiez la réponse et le reçu de la demande {key} avant toute nouvelle action. La session de {agent} s'est arrêtée sans confirmer la réception. Le message peut avoir été lu. Bridget ne le transfère pas à une autre session. Ne le renvoyez pas en double. Les autres demandes restent indépendantes."
+                    );
+                    tx.execute(
+                        "INSERT INTO orphan_emitter_notices(delivery_id,sender,body,created_at,notified_at)
+                         SELECT ?1,?2,?3,?4,NULL FROM tracked_requests
+                         WHERE id=?5 AND sender=?2 AND target=?6 AND state='open' AND deadline_at>?4",
+                        params![delivery,sender,body,now,key,agent],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Une marque `Seen` sans observable d'injection reste indéterminée : le
     /// daemon conserve OutcomeUnknown jusqu'à l'expiration et ne réinjecte pas.
     pub fn mark_delivery_indeterminate(
@@ -1652,8 +1766,12 @@ impl IdempotencyStore {
         &self,
     ) -> Result<Vec<(String, String, String)>, IdempotencyError> {
         let mut statement = self.conn.prepare(
-            "SELECT delivery_id, sender, body FROM orphan_emitter_notices
-             WHERE notified_at IS NULL ORDER BY created_at, delivery_id",
+            "SELECT n.delivery_id, n.sender, n.body FROM orphan_emitter_notices n
+             LEFT JOIN send_deliveries d ON d.delivery_id=n.delivery_id
+             WHERE n.notified_at IS NULL AND (d.phase IS NOT 'indeterminate' OR EXISTS(
+                 SELECT 1 FROM tracked_requests r WHERE r.id=d.idempotency_key AND r.sender=n.sender
+                 AND r.target=d.recipient_agent AND r.state='open' AND r.deadline_at>unixepoch()))
+             ORDER BY n.created_at, n.delivery_id",
         )?;
         statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
@@ -1802,6 +1920,13 @@ impl IdempotencyStore {
         }
         if row.4 == "indeterminate" && row.5.is_none() {
             return Err(IdempotencyError::InvalidDelivery);
+        }
+        if row.4 == "indeterminate" {
+            // Si le reçu devance l'avis, ne plus prévenir d'une incertitude levée.
+            tx.execute(
+                "DELETE FROM orphan_emitter_notices WHERE delivery_id=?1 AND notified_at IS NULL",
+                [delivery_id],
+            )?;
         }
         let envelope_missing = row.5.is_none();
         let message = row

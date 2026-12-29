@@ -869,6 +869,7 @@ fn parse_auto_delegate_object(
     let parsed_tier_reason =
         parse_tier_reason_opt(obj.get("tier_reason"), &format!("{prefix}.tier_reason"))?;
     let mut built = AutoDelegateV2 {
+        desktop_work: None,
         context: None,
         quota_fallback_authorized: obj
             .get("quota_fallback_authorized")
@@ -2628,6 +2629,7 @@ fn execute_with_proof(
         ],
         "bridget_auto_delegate" => &[
             "request_id",
+            "desktop_work",
             "quota_fallback_authorized",
             "resume_on_limit",
             "machine_id",
@@ -2866,6 +2868,7 @@ fn execute_with_proof(
             brief: args.get("brief").map(parse_brief).transpose()?,
         },
         "bridget_auto_delegate" => NativeDelegationRequest::AutoDelegateV2(AutoDelegateV2 {
+            desktop_work: args.get("desktop_work").map(|v|serde_json::from_value(v.clone()).map_err(|_| ClientError::InvalidParams("Vérifiez le profil et le fil du Bureau.".into()))).transpose()?,
             quota_fallback_authorized: args.get("quota_fallback_authorized").map(|v|v.as_bool().ok_or_else(||ClientError::InvalidParams("quota_fallback_authorized exige un booléen ; true seulement après accord humain explicite pour cette mission.".into()))).transpose()?,
             resume_on_limit: match args.get("resume_on_limit") {
                 None => None,
@@ -3243,6 +3246,11 @@ fn execute_with_proof(
     if let Some((feature, refusal)) = required_feature {
         let supported = match connection.exchange(&WrapperToDaemon::DaemonIdentityRequest)? {
             DaemonToWrapper::DaemonIdentityReport { features, .. } => {
+                if matches!(&request, NativeDelegationRequest::AutoDelegateV2(auto) if auto.desktop_work.is_some())
+                    && !features.iter().any(|f| f == "desktop_work_limits_v1")
+                {
+                    return Err(ClientError::Technical {code:"native_delegation_refused", message:"desktop_work_upgrade_required : mettez à jour le service pour vérifier les limites du fil. Aucune demande transmise.".into()});
+                }
                 if matches!(&request, NativeDelegationRequest::AutoDelegateV2(auto) if auto.reply_timeout == Some(0))
                     && !features.iter().any(|f| f == "desktop_duration_v1")
                 {

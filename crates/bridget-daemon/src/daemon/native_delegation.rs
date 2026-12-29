@@ -5911,6 +5911,12 @@ fn admit_auto_routing_with_producer(
         {
             return current_task_view(&st, &task, true);
         }
+        if let Some(target) = &request.desktop_work
+            && (request.reply_timeout != Some(0)
+                || super::desktop_address::work_scope(&st, conn, target).is_none())
+        {
+            return Err("desktop_work_unconfirmed".into());
+        }
         if check_imposed_model {
             let (settings, from_file, _) =
                 crate::instance_settings::settings_snapshot_nonblocking();
@@ -6729,6 +6735,8 @@ fn auto_terminal_refusal_code(code: &str) -> Option<&str> {
             | "permission_not_inherited"
             | "provider_quota_exhausted"
             | "referent_paused"
+            | "work_limits_unavailable"
+            | "desktop_work_unconfirmed"
             | "reply_timeout_out_of_range"
             | "retention_saturated"
             | "parent_execution_ambiguous"
@@ -10132,6 +10140,13 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         view["error_message"] = hint["detail"]["message"].clone();
         view["error_recovery"] = hint["detail"]["recovery"].clone();
     }
+    if let Some(rule) = &task.work_rule {
+        let elapsed = task
+            .mission_issued_at
+            .filter(|_| task.state == "working")
+            .map(|issued| unix_timestamp().saturating_sub(issued));
+        view["work_duration_rule"] = rule.view(elapsed);
+    }
     let budget = task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS);
     view["mission_reply_timeout_secs"] =
         json!((budget != crate::delegation::NO_DEADLINE).then_some(budget));
@@ -12076,16 +12091,24 @@ pub(super) fn closed_journal(
     request: WrapperToDaemon,
 ) -> Result<DaemonToWrapper, bridget_transport::protocol::DelegationControlRefusal> {
     use bridget_transport::protocol::DelegationControlRefusal as E;
-    let WrapperToDaemon::DelegationJournalRead {
-        version: 1,
-        task_id,
-        owner,
-        child,
-        project_root,
-        from_seq,
-    } = request
-    else {
-        return Err(E::InvalidRequest);
+    let (expected, child, project_root, from_seq) = match request {
+        WrapperToDaemon::DelegationJournalRead {
+            version: 1,
+            task_id,
+            owner,
+            child,
+            project_root,
+            from_seq,
+        } => (Some((task_id, owner)), child, project_root, from_seq),
+        WrapperToDaemon::DelegationContactRead {
+            version: 1,
+            child,
+            project_root,
+            from_seq,
+        } if crate::threads::canonical_uuid(&child).as_deref() == Some(child.as_str()) => {
+            (None, child, project_root, from_seq)
+        }
+        _ => return Err(E::InvalidRequest),
     };
     if from_seq == 0
         || from_seq > bridget_transport::protocol::HUMAN_LINEAGE_MAX_SEQ
@@ -12098,11 +12121,18 @@ pub(super) fn closed_journal(
         if control_client_actor(st, conn).is_none() {
             return Err(E::HumanActorRequired);
         }
-        let task = st
-            .delegation_store
-            .get(&task_id)
-            .map_err(|_| E::StoreUnavailable)?
-            .ok_or(E::TaskUnavailable)?;
+        // L'index unique de l'enfant couvre aussi les missions sorties des listes récentes.
+        let task = match &expected {
+            Some((task_id, _)) => st.delegation_store.get(task_id),
+            None => st.delegation_store.for_child(&child),
+        }
+        .map_err(|_| E::StoreUnavailable)?;
+        let Some(task) = task else {
+            if expected.is_none() {
+                return Ok(None);
+            }
+            return Err(E::TaskUnavailable);
+        };
         let origin = if let Some(remote) = &task.remote_placement {
             &remote.origin_cwd
         } else if let Some(workspace) = &task.workspace {
@@ -12110,23 +12140,34 @@ pub(super) fn closed_journal(
         } else {
             &task.cwd
         };
-        if !task.terminal()
-            || task.owner != owner
+        if expected
+            .as_ref()
+            .is_some_and(|(_, owner)| !task.terminal() || &task.owner != owner)
             || task.child != child
             || *origin != project_root
             || task.mission.is_empty()
+            || (!task.terminal() && task.mission_issued_at.is_none())
         {
             return Err(E::TaskUnavailable);
         }
-        Ok(task)
+        Ok(Some(task))
     };
-    let task = snapshot(&state.lock().recover_poison())?;
+    let Some(task) = snapshot(&state.lock().recover_poison())? else {
+        return Ok(DaemonToWrapper::NativeDelegationResult {
+            result: serde_json::json!({"unassigned":true,"agent":child}),
+        });
+    };
+    let task_id = task.task_id.clone();
+    let owner = task.owner.clone();
     // Aucun verrou du maître pendant la lecture du poste.
     let page = preserved_journal(state, &task, Some(from_seq), None);
     let mut references = {
         let st = state.lock().recover_poison();
-        let now = snapshot(&st)?;
-        if now.child_instance != task.child_instance
+        let now = snapshot(&st)?.ok_or(E::TaskUnavailable)?;
+        if now.task_id != task_id
+            || now.owner != owner
+            || now.terminal() != task.terminal()
+            || now.child_instance != task.child_instance
             || now.owner_instance != task.owner_instance
             || now.mission != task.mission
             || now.remote_placement != task.remote_placement
@@ -12185,9 +12226,14 @@ pub(super) fn closed_journal(
         });
         excerpt
     });
-    let result = serde_json::json!({"task_id":task_id,"agent":child,"owner":owner,"message_id":task.mission,
+    let mut result = serde_json::json!({"task_id":task_id,"agent":child,"owner":owner,"message_id":task.mission,
         "references":references, "question":question,"started":if task.round_no()>1 {task.created_at} else {task.mission_issued_at.unwrap_or(task.created_at)},
         "answer":task.result,"ended":task.completed_at,"journal":journal,"round":task.round_no()});
+    if expected.is_none() {
+        result["closed"] = serde_json::json!(task.terminal());
+        result["machine"] =
+            serde_json::json!(task.remote_placement.as_ref().map(|r| &r.machine_id));
+    }
     Ok(DaemonToWrapper::NativeDelegationResult { result })
 }
 
@@ -12432,6 +12478,22 @@ fn handle_with_fact(
     resp
 }
 
+fn refresh_work_rules(state: &Arc<Mutex<DaemonState>>) {
+    #[cfg(test)]
+    let path = {
+        let st = state.lock().recover_poison();
+        let Some(root) = &st.fixture_root else { return };
+        Ok(root.0.join("settings.json"))
+    };
+    #[cfg(not(test))]
+    let path = crate::instance_settings::default_settings_path();
+    let rules = crate::instance_settings::limits::WorkRules::load(path);
+    let mut st = state.lock().recover_poison();
+    if rules.observed >= st.work_rules.observed {
+        st.work_rules = rules;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_with_fact_ext(
     conn: &str,
@@ -12444,6 +12506,14 @@ fn handle_with_fact_ext(
     producer_source: Option<&GraphProducerCommitSource>,
     check_imposed_model: bool,
 ) -> DaemonToWrapper {
+    if matches!(
+        &request,
+        NativeDelegationRequest::Delegate { .. }
+            | NativeDelegationRequest::AutoDelegate(_)
+            | NativeDelegationRequest::AutoDelegateV2(_)
+    ) {
+        refresh_work_rules(state);
+    }
     let explicit =
         matches!(&request, NativeDelegationRequest::Delegate { .. }).then(|| request.clone());
     let mut response = handle_with_fact_inner(
@@ -15990,7 +16060,7 @@ fn catalogue_projection177(
     permission: Option<&ParentPermission>,
     verdict_cwd: Option<&Path>,
 ) -> Value {
-    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"desktop_duration_v1":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":null,"mission_reply_default_secs":null,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
+    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"desktop_duration_v1":true,"desktop_long_message_v1":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":null,"mission_reply_default_secs":null,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
     if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
         result["operator_grant"] = json!(if bridget_transport::protocol::operator_has_full_access(
             operator
@@ -17198,7 +17268,8 @@ fn admit_delegate(
             .map(recovered_routing_request)
             .transpose()?;
         let service_tier = auto_v2.as_ref().and_then(|auto| auto.service_tier.clone());
-        let roadmap_ref = auto_v2.and_then(|auto| auto.roadmap_ref);
+        let desktop_work = auto_v2.as_ref().and_then(|auto| auto.desktop_work.as_ref());
+        let roadmap_ref = auto_v2.as_ref().and_then(|auto| auto.roadmap_ref.clone());
         // Une preuve fraîche, déjà vérifiée par le port natif, autorise cette
         // mission seulement. Le marqueur ne provient jamais du canon appelant.
         let admission_authority_version = attested
@@ -17209,6 +17280,27 @@ fn admit_delegate(
                     .is_some_and(|snapshot| snapshot.parent == **fact)
             })
             .map(|_| 1);
+        // La demande et son empreinte restent intactes. Le budget figé est
+        // calculé seulement après le contrôle des doublons et de la date parente.
+        let work_rule = if let Some(target) = desktop_work {
+            if !interactive {
+                return Err("desktop_work_unconfirmed".into());
+            }
+            let scope = super::desktop_address::work_scope(st, conn, target)
+                .ok_or("desktop_work_unconfirmed")?;
+            st.work_rules.for_work(scope)?
+        } else {
+            let project = super::agent_communication_project(st, &owner)
+                .as_ref()
+                .and_then(crate::agent_profile::personal::project_scope);
+            st.work_rules.for_project(project)?
+        };
+        let budget = match reply_timeout {
+            Some(secs) if !interactive => {
+                i64::try_from(*secs).map_err(|_| "reply_timeout_out_of_range")?
+            }
+            _ => crate::delegation::NO_DEADLINE,
+        };
         let record = Task {
             service_tier,
             roadmap_ref,
@@ -17265,11 +17357,8 @@ fn admit_delegate(
             session_resumed: resumed.is_none().then_some(false),
             cleanup_done: false,
             failure_sent: false,
-            reply_timeout: if interactive || reply_timeout.is_none() {
-                Some(crate::delegation::NO_DEADLINE)
-            } else {
-                reply_timeout.and_then(|secs| i64::try_from(secs).ok())
-            },
+            reply_timeout: Some(work_rule.as_ref().map_or(budget, |r| r.constrain(budget))),
+            work_rule,
             delivery_acked: false,
             acknowledged_at: None,
             round: 1,
@@ -21448,6 +21537,9 @@ fn recover_auto_admissions(state: &Arc<Mutex<DaemonState>>) {
             return;
         }
     };
+    if !receipts.is_empty() {
+        refresh_work_rules(state);
+    }
     for receipt in receipts {
         let result = (|| -> Result<(), String> {
             {
@@ -23888,7 +23980,7 @@ fn complete_commit_view_conservation(state: &Arc<Mutex<DaemonState>>, snapshot: 
 }
 
 fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
-    let (root_id, members, task_ids) = {
+    let (root_id, members, targets) = {
         let st = state.lock().recover_poison();
         let Ok(Some(mut root)) = st.delegation_store.get(&task.task_id) else {
             return;
@@ -24043,7 +24135,7 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
             members,
             tasks
                 .into_iter()
-                .map(|entry| entry.task_id)
+                .map(|entry| (entry.task_id, entry.child, entry.child_instance))
                 .collect::<Vec<_>>(),
         )
     };
@@ -24101,23 +24193,37 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
             let mut st = state.lock().recover_poison();
             // Les demandes ne retardent jamais les arrêts ci-dessus. Elles
             // protègent seulement la finalisation et le nettoyage après arrêt.
-            for id in &task_ids {
+            for (id, child, instance) in &targets {
                 let Ok(Some(task)) = st.delegation_store.get(id) else {
                     return;
                 };
+                if task.child != *child || task.child_instance != *instance {
+                    warn!("arrêt natif: la session a changé pendant le contrôle");
+                    return;
+                }
+                // Arrêt attesté de tous les membres. Une remise entre pairs
+                // appartient à cette instance, jamais à son successeur.
+                if let Some(instance) = task.child_instance.as_deref()
+                    && let Err(error) =
+                        st.idempotency
+                            .settle_stopped_peer(&task.child, instance, unix_timestamp())
+                {
+                    warn!("arrêt natif: vérification des remises entre pairs différée: {error}");
+                    return;
+                }
                 if let Err(error) = native_child_requests::settle_after_stop(&st, &task) {
                     warn!("annulation native: règlement après arrêt refusé : {error}");
                     return;
                 }
             }
-            if task_ids.iter().any(|id| {
+            if targets.iter().any(|(id, _, _)| {
                 st.delegation_store
                     .child_closure_pending(id)
                     .unwrap_or(true)
             }) {
                 return;
             }
-            for id in &task_ids {
+            for (id, _, _) in &targets {
                 if let Ok(Some(mut entry)) = st.delegation_store.get(id) {
                     if matches!(entry.state.as_str(), "cancelling" | "cancelled") {
                         if let Err(error) = reconcile_quota_relaunch(
@@ -25339,16 +25445,6 @@ pub(super) fn effective_routable_class_for_model(
     } else {
         Some(neutral_factory_model_class(candidate_model))
     }
-}
-
-#[cfg(test)]
-pub(super) fn classify_catalog_model_tier(
-    model: &str,
-) -> bridget_transport::protocol::GraphModelTier {
-    let (settings, from_file, _) = crate::instance_settings::settings_snapshot_nonblocking();
-    effective_capability_class_for_model(&settings, from_file, model)
-        .0
-        .to_legacy_graph_tier()
 }
 
 pub(super) fn mapped_online_alternative_machines(
@@ -27150,6 +27246,7 @@ mod spec326_lot1_tests {
     #[test]
     fn spec326_lot1_resume_on_limit_defaults_to_false_and_respects_explicit_true() {
         let mut req = AutoDelegateV2 {
+            desktop_work: None,
             context: None,
             request_id: "r-326-1".into(),
             quota_fallback_authorized: None,
@@ -27295,6 +27392,7 @@ mod spec326_lot1_tests {
         let resolved = settings.resolve_for_project(None);
 
         let mut req = AutoDelegateV2 {
+            desktop_work: None,
             context: None,
             request_id: "r-326-pol".into(),
             quota_fallback_authorized: None,
@@ -27385,6 +27483,7 @@ mod spec326_lot1_tests {
     #[test]
     fn lot504_soft_pin_explicit_model_never_switches_provider_under_propose() {
         let mut req = AutoDelegateV2 {
+            desktop_work: None,
             context: None,
             request_id: "r-504-v3".into(),
             quota_fallback_authorized: None,
@@ -27686,6 +27785,7 @@ mod spec326_lot1_tests {
         // siege de concile en posture `discovery` + `commit_view`, `tier=A`, avec `pin` souple
         // (`strict=false`) sur `engine=codex`, `model=gpt-6.2-astra`, `machine_id=monordinateur`.
         let mut council_req = AutoDelegateV2 {
+            desktop_work: None,
             context: None,
             request_id: "concile-cerveau-20261209-r1-astra".into(),
             quota_fallback_authorized: None,

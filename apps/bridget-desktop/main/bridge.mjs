@@ -1,3 +1,5 @@
+import {contactHistory,journalTime} from './contact-history.mjs'
+import {bodyBytes,checkTransport,directBodyBytes} from './text-transport.mjs'
 import {manualModel,serviceAvailable} from '../renderer/model-confirmation.mjs'
 import { receivePersonal, collectPersonal, collectPending } from './personal-inbox.mjs'
 import { randomUUID } from 'node:crypto'
@@ -36,6 +38,22 @@ function routingProblem(detail){
   }
   return 'Bridget n’a pas pu démarrer cette mission. Le reçu ne donne pas la cause précise. Vérifiez le compte et la machine dans le sélecteur.'
 }
+// Le motif décrit cet appel. Le reçu décrit le sort de la demande, y compris
+// si une première réponse a été perdue. Ne pas exposer le diagnostic brut.
+function admissionState(message,code,request){
+  if(!request||!code)return
+  const rest=message.slice(code.length).trim()
+  if(!rest.startsWith('{'))return
+  if(rest.length>65536)return 'unknown'
+  let detail
+  try{detail=JSON.parse(rest)}catch{return 'unknown'}
+  if(detail.task_id!=null||detail.tracked_task_id!=null)return 'unknown'
+  if(!Object.hasOwn(detail,'admission'))return
+  const a=detail.admission
+  if(a?.request_id!==request||a.task_id!==null)return 'unknown'
+  return ['refused','not_recorded'].includes(a.state)?a.state:'unknown'
+}
+
 export function bridgeProblem(message,code='') {
   const text=cut(message,2100).trim()
   const status=text.split(/[ :{]/,1)[0]
@@ -331,18 +349,23 @@ export function missionArgs({root,text,head,key,lifetime,resumeHost,interactive=
       if(confirmed)args.pin.model=options.model
     }
   }
-  requireThat(Buffer.byteLength(text,'utf8')<=65536,'Le texte et le contexte dépassent 64 Kio. Raccourcissez le message ou les extraits. Vos pièces restent dans le fil.')
+  checkTransport(text)
   return args
 }
 
 function missionText(body){
-  const raw=cut(body,100000)
+  // La page du journal est déjà bornée. Un second découpage en unités UTF-16
+  // perdait la fin et pouvait laisser un caractère incomplet.
+  if(typeof body!=='string')return ''
   const mark='\n\nMission Bridget :\n'
-  return (raw.includes(mark)?raw.slice(raw.indexOf(mark)+mark.length):raw).split('\n\nExécute la mission ci-dessus')[0]
-}
-function journalTime(ts){
-  const date=typeof ts==='number'?(ts>1e12?ts:ts*1000):Date.parse(ts)
-  return Number.isFinite(date)&&date>0?date:undefined
+  const start=body.indexOf(mark)
+  if(start<0)return body
+  const text=body.slice(start+mark.length)
+  const footer='\n\nExécute la mission ci-dessus'
+  const end=text.lastIndexOf(footer)
+  if(end<0)return text
+  const rest=text.slice(end+footer.length)
+  return rest===''||rest.startsWith(' dans ce tour, dans les limites de ton mandat')?text.slice(0,end):text
 }
 // L'absence de référence de message est volontairement traitée comme une absence de preuve.
 export function publicEvents(entries,ref,rounds) {
@@ -403,6 +426,9 @@ export function taskProgress(v) {
     receipt:state,summary:cut(v.summary,1200),reason:cut(v.error?.message||v.error||v.detail?.message||v.detail||v.reason||v.message,1600),
     quota:cut(v.quota_wait?.message||v.quota_wait?.reason,450),quotaWait:Boolean(v.quota_wait),resumesAt:Number(v.quota_wait?.resumes_at)||0,fallback:f.fallback?.used===true,
     lines:list(f.lines).map(l=>cut(l,400)),duration:f.duration_secs}
+  const rule=v.work_duration_rule,threshold=rule?.choice?.value
+  details.durationWarning=phase==='working'&&!waiting&&!incomplete&&rule?.choice?.mode==='warn'&&
+    typeof rule.warning==='string'&&rule.warning.trim()&&Number.isSafeInteger(threshold)&&threshold>0?threshold:null
   if(phase==='refused'&&v.code==='routing_candidate_unavailable'){
     details.code=v.code
     details.reason=routingProblem(v.detail)
@@ -479,11 +505,13 @@ class Link {
             clearTimeout(startup)
             this.address=frame.ready
             store.setPref('owner:'+project.identity,this.address)
+            this.longMessage=frame.longMessageV1===true
             this.checksProject=frame.projectCheck===true
             if(!this.checksProject)finishProject(false)
             resolve(this.address)
           }else if(typeof frame.projectChecked==='boolean'){
             // Le maître peut obtenir la preuve à un battement ultérieur.
+            this.limitScope=frame.projectChecked&&typeof frame.limitScope==='string'&&/^[a-f0-9]{64}$/.test(frame.limitScope)?frame.limitScope:null
             this.projectChecked=Promise.resolve(frame.projectChecked)
             finishProject(frame.projectChecked)
             if(frame.projectChecked&&frame.personalInbox===true)onMail()
@@ -507,7 +535,8 @@ class Link {
             this.waiters.delete(frame.id)
             if(frame.error){
               const refusal=frame.code==='native_delegation_refused'?cut(frame.error,140).trim().split(/[ :{]/,1)[0]:undefined
-              cb.reject(Object.assign(Error(bridgeProblem(frame.error,frame.code)),{code:frame.code,refusal}))
+              const admission=admissionState(frame.error,refusal,cb.request)
+              cb.reject(Object.assign(Error(bridgeProblem(frame.error,frame.code)),{code:frame.code,refusal,admission}))
             }else cb.resolve(frame.data)
           }
         }catch(e){diagnostic=e.message;this.close()}
@@ -517,14 +546,20 @@ class Link {
   }
   write(req){
     requireThat(!this.closed && this.child.stdin.writable,'Session Bridget interrompue.')
-    this.child.stdin.write(JSON.stringify(req)+'\n')
+    const line=JSON.stringify(req)+'\n'
+    const extended=this.longMessage&&req.action==='bridget_send'&&req.args?.reply_timeout===0
+    requireThat(Buffer.byteLength(line)<=(extended?1024:384)*1024,
+      'Le message encodé dépasse la capacité de cette liaison. Aucun envoi effectué. Vérifiez la version du poste.')
+    this.child.stdin.write(line)
   }
   async checkProject(action){
     let timer
     try{
       const checked=await Promise.race([this.projectChecked,
         new Promise(resolve=>{timer=setTimeout(()=>resolve(null),10000)})])
-      if(action==='desktop_address')
+      if(action==='desktop_limits_read')
+        requireThat(checked===true&&this.limitScope&&!this.closed,'Vérifiez la version de la liaison et le projet. Le projet reste à vérifier. Aucune limite confirmée.')
+      else if(action==='desktop_address')
         requireThat(checked&&!this.closed,'Le projet de cette liaison reste à vérifier. Aucune demande d’adresse transmise.')
       else if(action==='desktop_release_idle')
         requireThat(checked&&!this.closed,'Le projet reste à vérifier. La session précédente reste ouverte.')
@@ -541,7 +576,7 @@ class Link {
       // La liaison est utilisable pour lire les reçus avant le résultat du
       // contrôle du projet. Un premier envoi ne doit pas devancer ce résultat.
       // Un ancien relais sans annonce de contrôle conserve son contrat.
-      if(action==='desktop_address'||action==='desktop_release_idle'||action==='bridget_send')await this.checkProject(action)
+      if(action==='desktop_address'||action==='desktop_limits_read'||action==='desktop_release_idle'||action==='bridget_send')await this.checkProject(action)
       beforeWrite?.()
     }catch(e){throw notWritten(e)}
     const id=++this.id
@@ -550,7 +585,8 @@ class Link {
         this.waiters.delete(id)
         reject(Error('Délai de réponse dépassé. La demande peut avoir été admise. Vérifiez son reçu.'))
       },timeout)
-      this.waiters.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)}})
+      const request=action==='bridget_auto_delegate'?args.request_id:null
+      this.waiters.set(id,{request,resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)}})
       try{this.write({action,id,args})}catch(e){this.waiters.get(id)?.reject(notWritten(e));this.waiters.delete(id)}
     })
   }
@@ -573,6 +609,20 @@ async function releaseLinks(links){
 
 export function enabled(store,p,kind) {
   return (p.settings[kind]??store.pref('prefs')[kind]??false)===true
+}
+
+function archivePage(archive,task,address,from){
+  requireThat(archive?.task_id,'Le service ne fournit pas le journal demandé.')
+  const {journal,owner,agent,message_id:ref,references=[ref]}=archive
+  requireThat(archive.task_id===task.task_id&&owner===task.owner&&agent===address&&ref&&Array.isArray(references)&&references.at(-1)===ref&&
+    (journal===null||journal?.agent===address&&journal.task_id===task.task_id&&Array.isArray(journal.entries)),
+    'Ce journal ne correspond plus à la mission sélectionnée.')
+  const next=journal?.next_seq
+  const notices=list(journal?.notices)
+  const more=Number.isSafeInteger(next)&&next>from&&notices.some(n=>String(n).startsWith('excerpt_limit:'))
+  return {archived:true,question:archive.question,questionTime:journalTime(archive.started),
+    answer:archive.answer,answerTime:journalTime(archive.ended),events:publicEvents(journal?.entries,ref,references),next,more,
+    partial:!journal||archive.round>references.length||(!more&&!journal.complete)||notices.some(n=>!String(n).startsWith('excerpt_limit:'))}
 }
 
 export class Bridge {
@@ -695,6 +745,56 @@ export class Bridge {
     if(this.store.pref('reprise',false)!==resumable)this.store.setPref('reprise',resumable)
     return {full,scope,mandate,resumable,desktopDuration:v?.features?.desktop_duration_v1===true,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
       record:last?.record||null,pending:Boolean(last&&['preparing','unknown'].includes(last.stage))}
+  }
+  // L'identité du projet est établie sur la connexion. Un aperçu ne réserve
+  // aucune adresse et ne se transforme jamais en écriture après une coupure.
+  async limitInfo(p,q){
+    const s=this.store,{project,level,rule,profile,generation,work,preview}=q
+    const reason='Actualisez les limites du projet. La règle ou sa portée n’a pas été confirmée.'
+    requireThat(Object.keys(q).every(k=>['project','level','rule','profile','generation','work','preview'].includes(k))&&
+      p.id===project&&['work_seconds','queue_messages'].includes(rule)&&['instance','project','agent','work'].includes(level),reason)
+    const hasProfile=level==='agent'||level==='work'
+    requireThat((hasProfile?uuid(profile)&&Number.isSafeInteger(generation)&&generation>=0:profile===undefined&&generation===undefined)&&
+      (level==='work'?uuid(work):work===undefined),reason)
+    const saved=hasProfile?s.pref('personalAddress:'+profile,null):null
+    const receipt=saved?.receipt
+    const check=()=>{
+      const current=s.must('projects',project)
+      this.assert(current)
+      requireThat(!this.stopping&&current.root===p.root&&current.identity===p.identity,reason)
+      if(!hasProfile)return
+      const now=s.pref('personalAddress:'+profile,null),lease=custody(s,profile)
+      requireThat(s.must('agents',profile).project===project&&lease.generation===generation&&lease.state==='active'&&
+        uuid(receipt?.address)&&receipt.archived===false&&receipt.profile===profile&&receipt.generation===generation&&
+        Number.isSafeInteger(receipt.revision)&&receipt.revision>0&&uuid(saved.owner)&&saved.owner===s.pref('owner:'+p.identity,null)&&
+        saved.root===p.root&&saved.identity===p.identity&&saved.project===project&&now?.owner===saved.owner&&
+        now.receipt?.address===receipt.address&&now.receipt?.revision===receipt.revision&&now.receipt?.archived===false&&
+        now.receipt?.generation===generation&&now.receipt?.profile===profile&&now.project===project&&now.identity===p.identity&&now.root===p.root,reason)
+    }
+    check()
+    const target=hasProfile?{level:'profile',profile,generation,address:receipt.address,revision:receipt.revision,
+      ...(work?{work}:{})}:{level}
+    const choice=(v,inherit)=>v&&typeof v==='object'&&!Array.isArray(v)&&
+      (v.mode==='off'||inherit&&v.mode==='inherit'?Object.keys(v).length===1:
+        ['warn','limit'].includes(v.mode)&&Object.keys(v).length===2&&Number.isSafeInteger(v.value)&&v.value>0)
+    if(preview!==undefined)requireThat(Number.isSafeInteger(preview?.revision)&&preview.revision>=0&&choice(preview.choice,true)&&Object.keys(preview).length===2,reason)
+    const operation=preview?{action:'preview',revision:preview.revision,choice:preview.choice}:{action:'read'}
+    const view=await this.call(p,'desktop_limits_read',{target,rule,operation},check)
+    check()
+    const scope=view?.scope,source=view?.effective?.source
+    const levels=['factory','instance','project','agent','work']
+    requireThat(view?.rule===rule&&Number.isSafeInteger(view.revision)&&view.revision>=0&&
+      (!preview||view.revision===preview.revision&&view.local?.mode===preview.choice.mode&&view.local?.value===preview.choice.value)&&
+      scope&&typeof scope==='object'&&!Array.isArray(scope)&&Object.keys(scope).length===levels.indexOf(level)-1&&
+      (level==='instance'||typeof scope.project==='string'&&/^[a-f0-9]{64}$/.test(scope.project))&&
+      scope.agent===receipt?.address&&scope.work===work&&choice(view.local,true)&&choice(view.effective?.choice,false)&&
+      levels.includes(source)&&levels.indexOf(source)<=levels.indexOf(level)&&
+      (view.local.mode==='inherit'?source!==level:source===level&&view.local.mode===view.effective.choice.mode&&view.local.value===view.effective.choice.value)&&
+      Array.isArray(view.history)&&view.history.every(c=>c?.rule===rule&&c.scope?.project===scope.project&&
+        c.scope?.agent===scope.agent&&c.scope?.work===scope.work&&Number.isSafeInteger(c.revision)&&c.revision>0&&
+        c.revision<=view.revision&&choice(c.before,true)&&choice(c.after,true)),reason)
+    return {project,level,rule,profile,generation,work,scope,revision:view.revision,local:view.local,effective:view.effective,
+      history:view.history.map(({at,before,after,revision})=>({at,before,after,revision})),historyFrom:view.history_from}
   }
   async syncAddresses(p){
     const stopped=()=>this.stopping||!this.store.db.isOpen
@@ -819,7 +919,11 @@ export class Bridge {
     if(options.access==='edit')requireThat(rights.mandate==='edit','Ce mandat autorise la lecture seule. Choisissez Lecture ou vérifiez les autorisations du bureau.')
     return rights
   }
+  projectMember(p,hits){
+    return projectAgents(hits,projectRoots(p),localHost)[0]
+  }
   async subagents(p,query={}){
+    if(query.contact!==undefined)return contactHistory(this,p,query,archivePage)
     this.assert(p)
     const contacts=this.store.all("SELECT id,address,name FROM agents WHERE project=? AND kind='contact'",p.id)
     const jobs=this.store.all(`SELECT DISTINCT j.task,j.child,
@@ -872,17 +976,7 @@ export class Bridge {
         if(!/usage: bridget task|invalid_arguments/i.test(error.cause?.message||''))throw error
       }
       if(archive!==undefined){
-        requireThat(archive?.task_id,'Le service ne fournit pas le journal demandé.')
-        const {journal,owner,agent,message_id:ref,references=[ref]}=archive
-        requireThat(archive.task_id===task.task_id&&owner===task.owner&&agent===address&&ref&&Array.isArray(references)&&references.at(-1)===ref&&
-          (journal===null||journal?.agent===address&&journal.task_id===task.task_id&&Array.isArray(journal.entries)),
-          'Ce journal ne correspond plus à la mission sélectionnée.')
-        const next=journal?.next_seq
-        const notices=list(journal?.notices)
-        const more=Number.isSafeInteger(next)&&next>from&&notices.some(n=>String(n).startsWith('excerpt_limit:'))
-        return {...closed,archived:true,question:archive.question,questionTime:journalTime(archive.started),
-          answer:archive.answer,answerTime:journalTime(archive.ended),events:publicEvents(journal?.entries,ref,references),next,more,
-          partial:!journal||archive.round>references.length||(!more&&!journal.complete)||notices.some(n=>!String(n).startsWith('excerpt_limit:'))}
+        return {...closed,...archivePage(archive,task,address,from)}
       }
     }
     const first=await read(1)
@@ -1201,6 +1295,22 @@ export class Bridge {
     try{
       let link
       try{link=await this.session(p)}catch(e){throw notWritten(e)}
+      if(action==='bridget_send'&&typeof args.body==='string'){
+        const extended=link.longMessage===true&&args.reply_timeout===0
+        try{checkTransport(args.body,false,extended?directBodyBytes:bodyBytes)}
+        catch(e){throw notWritten(e)}
+      }
+      if(action==='desktop_limits_read'){
+        let proof
+        const result=await link.call(action,args,()=>{
+          beforeWrite?.()
+          proof=link.limitScope
+        })
+        requireThat(proof&&!link.closed&&this.links.get(p.identity)===link&&link.limitScope===proof&&
+          (args.target.level==='instance'||result?.scope?.project===proof),
+          'La liaison du projet a changé. Actualisez ses limites.')
+        return result
+      }
       return await link.call(action,args,beforeWrite)
     }finally{
       if(!--lease.count)this.activeRoots.delete(p.identity)

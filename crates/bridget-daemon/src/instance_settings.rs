@@ -13,6 +13,8 @@
 //! - Ecriture atomique en permissions `0600`, garde `version == 1` (refus d'ecraser un
 //!   fichier `version > 1` lors d'un rollback), et cache de rechargement a chaud sur `(mtime, len)`.
 
+pub(crate) mod limits;
+
 use bridget_transport::poison::RecoverPoison;
 use bridget_transport::protocol::{CapabilityClass, QuotaExhaustionPolicy};
 use serde::{Deserialize, Serialize};

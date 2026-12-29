@@ -56,7 +56,7 @@ pub(crate) const URGENT_IN_TURN_MODE: &str = "urgent_in_turn";
 const URGENT_IN_TURN_REASON: &str = "Urgence admise : le message entre dans le tour en cours du destinataire entre deux outils, sans couper son travail. Si son moteur ne l'accepte pas, il arrive à la fin du tour. Ne le renvoyez pas";
 pub(crate) const URGENT_AS_ORDINARY_MODE: &str = "urgent_as_ordinary";
 const URGENT_AS_ORDINARY_REASON: &str = "Urgence non retenue : trois urgences par heure au plus vers ce destinataire, ou destinataire en mission ou en pause. Le message est conservé et arrivera à sa prochaine pause, avec les autres. Ne le renvoyez pas";
-const QUEUED_PEER_BUSY_REASON: &str = "Le destinataire est en cours de tour (état busy) : ce message ordinaire est enregistré et mis en file d'attente jusqu'à la fin de son tour en cours. Il n'est pas perdu et sera remis automatiquement dès que le destinataire se libère ; ne le renvoyez pas en doublon.";
+const QUEUED_PEER_BUSY_REASON: &str = "Le destinataire était en cours de tour à l’envoi. Le message a été mis en file pour cette session. Vérifiez le reçu et la réponse si elle s’arrête. Ne renvoyez pas le message en double.";
 /// Refus passagers juste après une mise à jour de Bridget (reconnexion des liens).
 pub(crate) const STOPPED_ROUTE_PREFIX: &str =
     "refus provisoire, non enregistré : destinataire arrêté sans route.";
@@ -1155,7 +1155,9 @@ fn execute_tool_at_with_identity(
     arguments: &serde_json::Map<String, Value>,
     socket: &Path,
 ) -> Result<Value, ToolError> {
-    if name == "bridget_task_continue" && arguments.contains_key("desktop_default_request") {
+    if (name == "bridget_task_continue" && arguments.contains_key("desktop_default_request"))
+        || (name == "bridget_auto_delegate" && arguments.contains_key("desktop_work"))
+    {
         return Err(ToolError::InvalidParams(
             "Cette preuve de reprise est réservée au Bureau.".into(),
         ));
@@ -1874,7 +1876,8 @@ fn execute_send(
 }
 
 #[cfg(feature = "desktop-link")]
-pub(crate) fn execute_desktop_continue(
+pub(crate) fn execute_desktop_mission(
+    name: &str,
     agent: &str,
     instance_id: &str,
     arguments: &serde_json::Map<String, Value>,
@@ -1885,7 +1888,12 @@ pub(crate) fn execute_desktop_continue(
         instance_id: instance_id.to_owned(),
         delegated_origin: None,
     };
-    execute_tool_at_with_identity_once(&identity, "bridget_task_continue", arguments, socket, None)
+    if !matches!(name, "bridget_task_continue" | "bridget_auto_delegate") {
+        return Err(ToolError::InvalidParams(
+            "Opération du Bureau inconnue.".into(),
+        ));
+    }
+    execute_tool_at_with_identity_once(&identity, name, arguments, socket, None)
 }
 
 #[cfg(feature = "desktop-link")]
@@ -2159,6 +2167,14 @@ fn execute_send_with_context(
                 .map_err(|e| e.before_send("vérification de la durée du message"))?
             {
                 DaemonToWrapper::DaemonIdentityReport { features, .. } => {
+                    if message.body.len() > 65_536
+                        && !features.iter().any(|f| f == "desktop_long_message_v1")
+                    {
+                        return Err(ToolError::Technical {
+                            code: "desktop_long_message_upgrade_required",
+                            message: "La liaison a changé. Mettez à jour le service pour transmettre plus de 64 Kio. Aucun message transmis.".into(),
+                        });
+                    }
                     if !features.iter().any(|f| f == "desktop_duration_v1") {
                         return Err(ToolError::Technical {
                             code: "desktop_duration_upgrade_required",

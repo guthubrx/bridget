@@ -3649,7 +3649,7 @@ authentifié qui exécute la commande. Utilisez --request-id pour un rejeu contr
 
 const TASK_USAGE: &str = "usage: bridget task \\
   list [--state active|all] [--limit 1..100] [--json] | \\
-  journal TASK_ID PILOTE AGENT PREMIERE_SEQUENCE --json | \\
+  journal TASK_ID PILOTE AGENT PREMIERE_SEQUENCE --json | history AGENT PREMIERE_SEQUENCE --json | \\
   status TASK_ID [--json] | wait TASK_ID... [--timeout SECONDES] [--json] | \\
   repair-workspace TASK_ID DOSSIER --expected-head SHA --request-id ID [--json] | \\\n  continue TASK_ID MISSION [--request-id ID] [--brief JSON] [--json] | \\
   respond TASK_ID REQUEST_ID accept|decline|cancel [--answer JSON] [--json] | \\
@@ -3680,6 +3680,10 @@ struct ParsedNativeCli {
 
 #[derive(Debug, Clone, PartialEq)]
 enum TaskCliAction {
+    History {
+        child: String,
+        from_seq: u64,
+    },
     Journal {
         task_id: String,
         owner: String,
@@ -3825,6 +3829,23 @@ fn parse_task_args(
         .first()
         .map(String::as_str)
         .ok_or_else(|| TASK_USAGE.to_string())?;
+    if operation == "history" {
+        let [_, child, seq, format] = args else {
+            return Err(TASK_USAGE.into());
+        };
+        if format != "--json" || crate::threads::canonical_uuid(child).as_ref() != Some(child) {
+            return Err(TASK_USAGE.into());
+        }
+        let from_seq = seq
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or(TASK_USAGE)?;
+        return Ok(TaskCliAction::History {
+            child: child.clone(),
+            from_seq,
+        });
+    }
     if operation == "journal" {
         let [_, task_id, owner, child, seq, format] = args else {
             return Err(TASK_USAGE.into());
@@ -4365,24 +4386,36 @@ fn cmd_task(args: &[String]) {
         }
         exit_coordination_error("task", json, "invalid_arguments", &error, None, 2)
     }) {
-        TaskCliAction::Journal {
-            task_id,
-            owner,
-            child,
-            from_seq,
-        } => {
+        request @ (TaskCliAction::Journal { .. } | TaskCliAction::History { .. }) => {
             let project_root = std::env::current_dir()
                 .ok()
                 .and_then(|p| p.into_os_string().into_string().ok())
                 .unwrap_or_default();
-            match send_control_request(WrapperToDaemon::DelegationJournalRead {
-                version: 1,
-                task_id,
-                owner,
-                child,
-                project_root,
-                from_seq,
-            }) {
+            let read = match request {
+                TaskCliAction::Journal {
+                    task_id,
+                    owner,
+                    child,
+                    from_seq,
+                } => WrapperToDaemon::DelegationJournalRead {
+                    version: 1,
+                    task_id,
+                    owner,
+                    child,
+                    project_root,
+                    from_seq,
+                },
+                TaskCliAction::History { child, from_seq } => {
+                    WrapperToDaemon::DelegationContactRead {
+                        version: 1,
+                        child,
+                        project_root,
+                        from_seq,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            match send_control_request(read) {
                 Ok(DaemonToWrapper::NativeDelegationResult { result }) => println!("{result}"),
                 _ => exit_coordination_error(
                     "task",

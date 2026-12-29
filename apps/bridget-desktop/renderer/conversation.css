@@ -171,12 +171,15 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .archivedStep>summary>svg:nth-child(2){color:var(--muted);margin-right:2px}
 
 .refChips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px}
+.composerRefs .refCount{font-size:.75rem;color:var(--text-2);margin-bottom:5px}
+.composerRefs .refChips{max-height:94px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+@media (max-height:600px){.composerRefs .refChips{max-height:61px}}
 .composerRefs:empty{display:none}
 .refChip{display:inline-flex;align-items:center;max-width:min(100%,420px);border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text-2);font-size:.75rem}
 .refOpen,.refDrop{display:inline-flex;align-items:center;gap:6px;min-width:0;min-height:26px;border:0;background:transparent;color:inherit;font:inherit;padding:0 8px;cursor:pointer;border-radius:7px}
 .refOpen>svg{flex:none;color:var(--accent)}
 .refOpen>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.refDrop{padding:0 7px 0 2px;color:var(--muted)}
+.refDrop{flex:none;padding:0 7px 0 2px;color:var(--muted)}
 .refOpen:hover,.refDrop:hover{color:var(--text-strong,var(--text))}
 .mine .refChips{justify-content:flex-end}
 .mine .refChip{background:var(--canvas,var(--bg))}
@@ -356,3 +359,11 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .gk-codeblock-btn{font-size:.6875rem}
 
 .pieceProgress{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:.8125rem;padding:3px 8px}
+
+.contactHistory { margin-block: 12px 24px; min-width: 0; overflow-wrap: anywhere }
+.contactHistory > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 600; padding-block: 10px }
+.contactHistory[open] > summary svg { transform: rotate(90deg) }
+.contactHistory .historyOrigin { font-size: .8125rem; color: var(--muted); margin-block: 0 16px }
+.contactHistory .contactBody > button { margin-top: 16px }
+.contactHistory .contactBody { padding-bottom: 12px }
+.contactHistory .emptyHome { min-height: auto }

@@ -16,15 +16,32 @@ struct Authority {
 }
 
 fn authority(st: &DaemonState, conn: &str) -> Option<Authority> {
+    verified_operator(st, conn, ClientCapability::DesktopAddressV1)
+}
+
+fn verified_operator(
+    st: &DaemonState,
+    conn: &str,
+    capability: ClientCapability,
+) -> Option<Authority> {
     let hello = st.client_negotiations.get(conn)?;
     let (operator, instance) = live_connection_identity(st, conn)?;
     if !st.auxiliary_connections.contains(conn)
-        || !hello
-            .capabilities
-            .contains(&ClientCapability::DesktopAddressV1)
+        || !hello.capabilities.contains(&capability)
         || hello.issuer_scope != crate::communication::issuer_scope(&instance)
-        || !desktop_operator(st, &operator, &instance)
     {
+        return None;
+    }
+    bound_operator(st, conn, operator, instance)
+}
+
+fn bound_operator(
+    st: &DaemonState,
+    conn: &str,
+    operator: String,
+    instance: String,
+) -> Option<Authority> {
+    if !desktop_operator(st, &operator, &instance) {
         return None;
     }
     let primary = &st.router.get_agent(&operator)?.connection_id;
@@ -51,6 +68,104 @@ fn authority(st: &DaemonState, conn: &str) -> Option<Authority> {
         primary: primary.clone(),
         scope,
     })
+}
+
+fn limits_authority(
+    st: &DaemonState,
+    conn: &str,
+    target: &bridget_transport::protocol::DesktopLimitTarget,
+) -> Option<Authority> {
+    let owner = verified_operator(st, conn, ClientCapability::DesktopLimitsReadV1)?;
+    check_target(st, owner, target)
+}
+
+fn check_target(
+    st: &DaemonState,
+    owner: Authority,
+    target: &bridget_transport::protocol::DesktopLimitTarget,
+) -> Option<Authority> {
+    if st.delegation_store.revoked_agent(&owner.operator).ok()?
+        || st.delegation_store.revoked(&owner.instance).ok()?
+        || st.operator_grants_in_progress.contains_key(&owner.operator)
+    {
+        return None;
+    }
+    if let bridget_transport::protocol::DesktopLimitTarget::Profile {
+        profile,
+        generation,
+        address,
+        revision,
+        ..
+    } = target
+    {
+        let inbox = PersonalInbox {
+            binding: ProfileBinding {
+                operator: &owner.operator,
+                project: &owner.scope,
+                profile,
+                generation: *generation,
+            },
+            address,
+            revision: *revision,
+        };
+        if !inbox.current(st.store.connection()).ok()? {
+            return None;
+        }
+    }
+    Some(owner)
+}
+
+// Un départ utilise la connexion de délégation. Vérifier le même titulaire,
+// le même projet et le même reçu que pour la lecture des réglages.
+pub(super) fn work_scope<'a>(
+    st: &DaemonState,
+    conn: &str,
+    target: &'a bridget_transport::protocol::DesktopLimitTarget,
+) -> Option<(String, &'a str, &'a str)> {
+    let bridget_transport::protocol::DesktopLimitTarget::Profile {
+        address,
+        work: Some(work),
+        ..
+    } = target
+    else {
+        return None;
+    };
+    bridget_core::router::validate_agent_id(work).ok()?;
+    let (operator, instance) = live_connection_identity(st, conn)?;
+    let owner = bound_operator(st, conn, operator, instance)?;
+    let checked = check_target(st, owner, target)?;
+    Some((checked.scope, address, work))
+}
+
+// Les lectures lentes du fichier de configuration restent hors du verrou des
+// remises. Ne rien publier si la liaison, le profil ou son projet a changé.
+pub(super) fn limits(
+    conn: &str,
+    state: &Arc<Mutex<DaemonState>>,
+    query: bridget_transport::protocol::DesktopLimitsQuery,
+    path: Result<std::path::PathBuf, String>,
+) -> DaemonToWrapper {
+    let deny = |reason: &str| DaemonToWrapper::Nack {
+        id: "desktop-limits".into(),
+        reason: reason.into(),
+    };
+    let unverified = "Vérifiez la liaison du projet et le profil avant de consulter les limites.";
+    let Some(before) = limits_authority(&state.lock().recover_poison(), conn, &query.target) else {
+        return deny(unverified);
+    };
+    let Ok(path) = path else {
+        return deny("Vérifiez le dossier de réglages du service avant de consulter les limites.");
+    };
+    let result = crate::instance_settings::limits::consult(&path, &before.scope, &query);
+    if limits_authority(&state.lock().recover_poison(), conn, &query.target).as_ref()
+        != Some(&before)
+    {
+        return deny(unverified);
+    }
+    match result {
+        Ok(view) => DaemonToWrapper::DesktopLimitsResult { query, view },
+        Err(reason) => deny(&reason),
+    }
 }
 
 fn refuse(reason: &str) -> DaemonToWrapper {

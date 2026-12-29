@@ -103,6 +103,7 @@ pub(crate) fn task(
         mission: format!("mission-{task_id}"),
         mission_deadline_at: None,
         parent_deadline_at: None,
+        work_rule: None,
         pre_timeout_warned_at: None,
         created_at,
         state: state.into(),

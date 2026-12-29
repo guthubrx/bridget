@@ -3,7 +3,7 @@ import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
 import {startDiffusion,sharing} from './diffusion.mjs'
 import {startVault,vaultNotice} from './vault-ui.mjs'
-import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,fail,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
+import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,fail,toast,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
 import { initialize,beginView,interruptedRead,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
@@ -64,15 +64,25 @@ async function refresh({keepRevision=false}={}){
   if(!s.f)homeScreen()
   fit()
 }
-async function reload({resetDraft=false,end=false,background=false,observed}={}){
+// Une actualisation du même fil peut finir avant la lecture demandée au clic.
+// Tant que le fil affiché ne change pas, elle doit demander la même page.
+const pendingPages=new WeakMap()
+async function reload({resetDraft=false,end=false,background=false,observed,waitingOffset}={}){
   const before=s.f,epoch=viewEpoch,token=++reloadEpoch
   if(!before)return refresh()
   // Une actualisation peut commencer après le clic mais avant le changement
   // du fil à l'écran. Elle partage alors le même numéro de navigation.
-  const stale=()=>before!==s.f||epoch!==viewEpoch||token!==reloadEpoch&&!resetDraft
+  if(waitingOffset!==undefined)pendingPages.set(before,waitingOffset)
+  const requestedPage=()=>pendingPages.get(before)??before.waitingPage?.offset??0
+  const offset=requestedPage()
+  const stale=()=>before!==s.f||epoch!==viewEpoch||token!==reloadEpoch&&(!resetDraft||offset!==requestedPage())
   let f
-  try{f=await api.thread({id:before.id})}
-  catch(error){if(stale())return;throw error}
+  try{f=await api.thread({id:before.id,waitingOffset:offset})}
+  catch(error){
+    if(stale())return
+    pendingPages.delete(before)
+    throw error
+  }
   if(stale())return
   if(f?.id!==before.id||current?.id&&current.id!==f.hostStation)throw Error('Impossible de confirmer le poste de cette conversation.')
   if(before.generation!==f.generation){
@@ -258,7 +268,8 @@ async function refreshChildren(){
 const readReceipts=createReceiptReader()
 function flushOutbox(){
   if(!browser)return
-  drainOutbox(row=>api.queueOffline(row),accepted=>{
+  drainOutbox(row=>api.queueOffline(row),(accepted,warning)=>{
+    if(warning)toast('Seuil de la file dépassé. Message enregistré en attente.')
     if(accepted)changed({type:'remote-change'})
     else renderConversation()
   },()=>!document.hidden&&!s.sending&&!s.offline&&!s.stopping&&limitedUntil<=Date.now()).catch(fail)

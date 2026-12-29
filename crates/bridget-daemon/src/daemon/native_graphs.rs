@@ -934,20 +934,66 @@ pub(crate) fn map_item_request_id(
 /// Délais des reprises d'admission d'un élément de map après un refus passager.
 const MAP_ITEM_ADMISSION_RETRY_DELAYS_SECS: &[i64] = &[30, 60, 120, 240, 300];
 
-/// Refus d'admission passager d'un élément de map : `Some(true)` quand le refus clôt
-/// l'admission (une clé neuve est requise), `Some(false)` quand la même clé reste
-/// rejouable sans doublon. `None` : refus durable, l'élément échoue.
 fn is_capacity_refusal(code: &str) -> bool {
-    code == "task_limit"
+    matches!(code, "task_limit" | "resource_saturated")
 }
 
-fn map_item_transient_refusal(code: &str) -> Option<bool> {
+// Le maître vérifie déjà le propriétaire et le contenu avant de projeter le reçu.
+// Un constat de saturation seul ne permet jamais de changer de clé.
+fn refusal_without_task(result: &Value, request_id: &str, state: &str) -> bool {
+    let receipt = &result["detail"]["admission"];
+    result["status"] == "refused"
+        && !request_id.is_empty()
+        && receipt["request_id"] == request_id
+        && receipt["state"] == state
+        && receipt.get("task_id") == Some(&Value::Null)
+        && result["task_id"].is_null()
+        && result["detail"]["task_id"].is_null()
+        && result["detail"]["tracked_task_id"].is_null()
+}
+
+pub(super) fn closed_capacity_refusal(result: &Value, request_id: &str) -> bool {
+    refusal_without_task(result, request_id, "refused")
+}
+
+// Un refus tardif peut masquer une première réservation encore active.
+// Les refus locaux sans reçu gardent leurs propres règles de reprise.
+fn admission_needs_reconciliation(result: &Value, request_id: &str) -> bool {
+    !result["task_id"].is_null()
+        || !result["detail"]["task_id"].is_null()
+        || !result["detail"]["tracked_task_id"].is_null()
+        || (result["detail"].get("admission").is_some()
+            && !closed_capacity_refusal(result, request_id)
+            && !refusal_without_task(result, request_id, "not_recorded"))
+}
+
+// Un poste peut manquer avant même la réservation. Dans ce cas, conserver
+// la clé initiale. Un démarrage déjà suivi interdit une deuxième admission.
+fn worker_wait_key(result: &Value, request_id: &str) -> Option<bool> {
+    if !is_transient_worker_refusal(result) {
+        return None;
+    }
+    if closed_capacity_refusal(result, request_id) {
+        Some(true)
+    } else {
+        refusal_without_task(result, request_id, "not_recorded").then_some(false)
+    }
+}
+
+/// Clé neuve seulement pour un refus de capacité clos. Pour un verrou
+/// de préparation occupé, conserver la clé de la demande.
+fn map_item_transient_refusal(code: &str, result: &Value, request_id: &str) -> Option<bool> {
+    if admission_needs_reconciliation(result, request_id) {
+        return None;
+    }
     match code {
-        _ if is_capacity_refusal(code) => Some(true),
+        _ if is_capacity_refusal(code) => {
+            closed_capacity_refusal(result, request_id).then_some(true)
+        }
         "project_preparation_source_busy"
         | "project_preparation_busy"
         | "origin_project_preparation_busy" => Some(false),
-        _ => None,
+        _ => worker_wait_key(result, request_id),
     }
 }
 
@@ -4915,6 +4961,7 @@ fn extract_admission_error_detail(result: &Value) -> Option<Value> {
         "scope",
         "context_status",
         "admission",
+        "tracked_task_id",
         "project_checks",
         "probe_targets",
         "probe_checks",
@@ -4994,13 +5041,21 @@ fn apply_admission_response_locked(
                 }
                 let step = &graph.steps[idx];
                 let worker = is_transient_worker_refusal(&result);
-                if let Some(attempt) = start_wait_attempt(
-                    code,
-                    worker,
-                    step.start_capacity_waits,
-                    step.start_worker_waits,
-                ) {
-                    // Aucun lancement effectif : rendre la ronde et changer la clé une seule fois.
+                let closed = closed_capacity_refusal(&result, &req_id);
+                let can_wait = if worker {
+                    worker_wait_key(&result, &req_id).is_some()
+                } else {
+                    closed && is_capacity_refusal(code)
+                };
+                if can_wait
+                    && let Some(attempt) = start_wait_attempt(
+                        code,
+                        worker,
+                        step.start_capacity_waits,
+                        step.start_worker_waits,
+                    )
+                {
+                    // Rendre la ronde sans changer la clé d’une demande non enregistrée.
                     let frontier = step_is_frontier_launch(
                         graph.steps[idx].model_tier,
                         0,
@@ -5029,13 +5084,16 @@ fn apply_admission_response_locked(
                             &graph.graph_id,
                             step_id,
                             "étape",
+                            code,
                             now,
                         );
                     }
                     let step = &mut graph.steps[idx];
                     let waits = step.start_capacity_waits;
-                    step.delegation.request_id =
-                        capacity_wait_request_id(&step.delegation.request_id, waits, waits + 1);
+                    if closed {
+                        step.delegation.request_id =
+                            capacity_wait_request_id(&step.delegation.request_id, waits, waits + 1);
+                    }
                     step.start_capacity_waits += 1;
                     step.start_worker_waits += u16::from(worker);
                     step.start_not_before =
@@ -5048,11 +5106,17 @@ fn apply_admission_response_locked(
                     Some(format_admission_refusal_error(None, &result, code, "", 768));
                 let mut detail =
                     extract_admission_error_detail(&result).unwrap_or_else(|| json!({}));
-                // Le graphe ne rejoue pas cette clé et l'entretien clôt son admission :
-                // le dire au parent, qui sinon ignore s'il peut relancer sans doublon.
-                detail["graph_step_closed"] = json!(
-                    "Étape close avant toute tâche sous cette clé. Consultez le graphe et les autres tentatives avant de décider si le travail reste nécessaire."
-                );
+                if !admission_needs_reconciliation(&result, &req_id)
+                    && ((!is_capacity_refusal(code) && !worker) || closed)
+                {
+                    detail["graph_step_closed"] = json!(
+                        "Étape close avant toute tâche sous cette clé. Consultez le graphe et les autres tentatives avant de décider si le travail reste nécessaire."
+                    );
+                } else {
+                    detail["recovery"] = json!(
+                        "Vérifiez le reçu de cette demande et les tâches associées. Ce refus seul ne confirme pas l’absence de tâche. Ne relancez pas cette étape."
+                    );
+                }
                 graph.steps[idx].error_detail = Some(detail);
                 graph.steps[idx].finished_at = Some(now);
                 if let Some(cs) = graph.steps[idx].convergence_state.as_mut() {
@@ -8657,12 +8721,19 @@ fn notify_capacity_wait(
     graph_id: &str,
     step_id: &str,
     what: &str,
+    code: &str,
     now: i64,
 ) {
-    let (per_agent, fleet) = crate::instance_settings::mission_caps();
-    let body = format!(
-        "Bridget : plafond de missions atteint ({per_agent} missions actives par agent, ou {fleet} sur la flotte). La {what} « {step_id} » du graphe {graph_id} attend qu'une place se libère ; nouvel essai dans 30 s, puis jusqu'à 5 min d'intervalle, pendant 4 h au plus. Rien à faire : le travail déjà produit est conservé. Pour aller plus vite, terminez ou annulez une mission devenue inutile. Ce plafond se règle dans la console Bridget, onglet Quotas & cache."
-    );
+    let body = if code == "resource_saturated" {
+        format!(
+            "Bridget conserve le travail du plan {graph_id}. Les ressources disponibles ne permettent pas le départ pour « {step_id} » ({what}). Nouvelle vérification dans 30 secondes, puis à intervalles de 5 minutes au maximum, dans le budget du plan et pendant 4 heures au plus. Conservez la demande initiale."
+        )
+    } else {
+        let (per_agent, fleet) = crate::instance_settings::mission_caps();
+        format!(
+            "Bridget : plafond de missions atteint ({per_agent} missions actives par agent, ou {fleet} sur la flotte). La {what} « {step_id} » du graphe {graph_id} attend qu'une place se libère ; nouvel essai dans 30 s, puis jusqu'à 5 min d'intervalle, pendant 4 h au plus. Rien à faire : le travail déjà produit est conservé. Pour aller plus vite, terminez ou annulez une mission devenue inutile. Ce plafond se règle dans la console Bridget, onglet Quotas & cache."
+        )
+    };
     let id = format!("capacity-wait:{graph_id}:{step_id}:{what}");
     if let Err(error) =
         crate::information_notices::post(st.store.connection(), owner, &id, &body, now)
@@ -8746,7 +8817,7 @@ fn notify_worker_wait(
     now: i64,
 ) {
     let body = format!(
-        "Bridget : le worker de {machines} est momentanément déconnecté. L'étape « {step_id} » du graphe {graph_id} attend son retour au lieu d'échouer ; nouvel essai dans 30 s, puis jusqu'à 5 min d'intervalle, pendant 30 min au plus. Rien à faire : aucune mission n'a démarré et le graphe relance seul sous une nouvelle clé. Si l'attente dure, vérifiez que la machine est allumée et joignable."
+        "L’étape « {step_id} » du plan {graph_id} attend le retour du poste ({machines}). Bridget vérifiera le poste dans 30 secondes, puis toutes les 5 minutes au maximum pendant 30 minutes. Ne relancez pas cette étape. Si le problème persiste, vérifiez que le poste est allumé et joignable."
     );
     let id = format!("worker-wait:{graph_id}:{step_id}");
     if let Err(error) =
@@ -10245,6 +10316,7 @@ fn admit_graph_delegation_with_retry(
                 "code": err_code,
                 "scope": "this_task",
                 "message": format!("Le démarrage distant de l’étape a échoué ({err_code}) malgré les reprises."),
+                "detail": {"tracked_task_id": stalled_tid},
             });
             describe_start_refusal(&mut result, &stalled_tid);
             return DaemonToWrapper::NativeDelegationResult { result };
@@ -10254,6 +10326,12 @@ fn admit_graph_delegation_with_retry(
         {
             cancel_if_stalled(&tid);
             if let DaemonToWrapper::NativeDelegationResult { result } = &mut resp {
+                if result["detail"].is_null() {
+                    result["detail"] = json!({});
+                }
+                if result["detail"].is_object() {
+                    result["detail"]["tracked_task_id"] = json!(tid);
+                }
                 describe_start_refusal(result, &tid);
             }
         }
@@ -10266,6 +10344,8 @@ fn admit_graph_delegation_with_retry(
     if auto_orthogonal_fallback
         && delegation.engine.is_some()
         && refusal_code(&response).is_some_and(is_orthogonal_fallback_refusal)
+        && matches!(&response, DaemonToWrapper::NativeDelegationResult {result}
+            if !admission_needs_reconciliation(result, &delegation.request_id))
     {
         let mut relaxed = delegation;
         relaxed.request_id = fallback_request_id(&relaxed.request_id);
@@ -12936,13 +13016,17 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                     .as_str()
                                     .or_else(|| result["error"].as_str())
                                     .unwrap_or("verifier_admission_refused");
-                                // Filet de sécurité : si une course ou un redémarrage a déjà créé la
-                                // tâche pour `(owner, verify_req_id)`, l'adopter au lieu de tuer le graphe.
+                                let actual_key = if used_orth_fallback {
+                                    fallback_request_id(&verify_req_id)
+                                } else {
+                                    verify_req_id.clone()
+                                };
+                                // Une course peut déjà avoir créé la tâche pour la clé réellement transmise.
                                 if code == "envelope_mismatch"
                                     && let Ok(Some(task_id)) =
                                         st.delegation_store.find_task_id_by_owner_and_request_id(
                                             &current.owner,
-                                            &verify_req_id,
+                                            &actual_key,
                                         )
                                 {
                                     current.steps[pos].task_id = Some(task_id.clone());
@@ -12958,10 +13042,11 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                     let _ = st.delegation_store.bind_graph_step_task(
                                         &task_id, &graph_id, &step_id, suppress,
                                     );
-                                } else if current.steps[pos]
-                                    .convergence_state
-                                    .as_ref()
-                                    .is_some_and(|cs| cs.pre_verify_active)
+                                } else if !admission_needs_reconciliation(&result, &actual_key)
+                                    && current.steps[pos]
+                                        .convergence_state
+                                        .as_ref()
+                                        .is_some_and(|cs| cs.pre_verify_active)
                                 {
                                     // Fail-open à l'admission du pré-vérificateur rapide :
                                     // ne jamais jeter le commit du producteur, passer la main
@@ -12977,13 +13062,14 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                     }
                                 } else if current.steps[pos].convergence_state.as_ref().is_some_and(
                                     |cs| {
-                                        start_wait_attempt(
-                                            code,
-                                            false,
-                                            cs.verifier_capacity_waits,
-                                            0,
-                                        )
-                                        .is_some()
+                                        closed_capacity_refusal(&result, &actual_key)
+                                            && start_wait_attempt(
+                                                code,
+                                                false,
+                                                cs.verifier_capacity_waits,
+                                                0,
+                                            )
+                                            .is_some()
                                     },
                                 ) {
                                     // Plafond de missions actives : le travail produit est
@@ -12999,6 +13085,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                             &current.graph_id,
                                             &step_id,
                                             "vérification de l'étape",
+                                            code,
                                             now,
                                         );
                                     }
@@ -13012,20 +13099,21 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                         cs.verifier_task_id = None;
                                         cs.phase = "pending_verify".into();
                                     }
-                                } else if (is_orthogonal_fallback_refusal(code)
-                                    || matches!(
-                                        code,
-                                        "worker_unavailable"
-                                            | "origin_worker_unavailable"
-                                            | "origin_binding_unavailable"
-                                            | "origin_proof_unavailable"
-                                            | "origin_proof_busy"
-                                            | "permission_attestation_unavailable"
-                                    )
-                                    || (code.starts_with("remote_start_failed")
-                                        && !super::native_delegation::workspace_trust_failure(
+                                } else if !admission_needs_reconciliation(&result, &actual_key)
+                                    && (is_orthogonal_fallback_refusal(code)
+                                        || matches!(
                                             code,
-                                        )))
+                                            "worker_unavailable"
+                                                | "origin_worker_unavailable"
+                                                | "origin_binding_unavailable"
+                                                | "origin_proof_unavailable"
+                                                | "origin_proof_busy"
+                                                | "permission_attestation_unavailable"
+                                        )
+                                        || (code.starts_with("remote_start_failed")
+                                            && !super::native_delegation::workspace_trust_failure(
+                                                code,
+                                            )))
                                     && current.steps[pos].convergence_state.as_ref().is_some_and(
                                         |cs| cs.verifier_start_retries < MAX_VERIFIER_START_RETRIES,
                                     )
@@ -13513,7 +13601,8 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                             &step_id,
                                             suppress,
                                         );
-                                    } else if let Some(new_key) = map_item_transient_refusal(code)
+                                    } else if let Some(new_key) =
+                                        map_item_transient_refusal(code, &result, &fallback_req_id)
                                         && let Some(ms) = current.steps[pos].map_state.as_mut()
                                         && ms.items.get(item_index).is_some_and(|it| {
                                             (it.admission_retries as usize)
@@ -14223,6 +14312,7 @@ mod tests {
 
     fn sample_auto(task: &str) -> AutoDelegateV2 {
         AutoDelegateV2 {
+            desktop_work: None,
             context: None,
             request_id: String::new(),
             machine_id: None,
@@ -16973,30 +17063,35 @@ mod tests {
         assert_eq!(denied, 0);
         assert!(!g.blackboard.contains_key("sneaky"));
 
-        // 4) Classification par jetons (évite le faux positif `mini` dans `gemini`).
-        assert_eq!(
-            super::native_delegation::classify_catalog_model_tier("gemini-2.5-pro"),
-            GraphModelTier::Frontier
-        );
-        assert!(super::native_delegation::is_frontier_model_name(
-            "gemini-2.5-pro"
-        ));
-        assert_eq!(
-            super::native_delegation::classify_catalog_model_tier("gemini-2.5-flash"),
-            GraphModelTier::Light
-        );
-        assert_eq!(
-            super::native_delegation::classify_catalog_model_tier("gpt-5-mini"),
-            GraphModelTier::Light
-        );
-        assert_eq!(
-            super::native_delegation::classify_catalog_model_tier("claude-opus-4-6"),
-            GraphModelTier::Frontier
-        );
-        assert_eq!(
-            super::native_delegation::classify_catalog_model_tier("claude-sonnet-4-6"),
-            GraphModelTier::Standard
-        );
+        // La classification lexicale ne s'applique que sans réglages enregistrés.
+        // Exercer aussi le cas où le même modèle est classé explicitement.
+        use bridget_transport::protocol::CapabilityClass;
+        let mut settings = crate::instance_settings::InstanceSettings::factory_defaults();
+        for (model, expected) in [
+            ("gemini-2.5-pro", GraphModelTier::Frontier),
+            ("gemini-2.5-flash", GraphModelTier::Light),
+            ("gpt-5-mini", GraphModelTier::Light),
+            ("claude-opus-4-6", GraphModelTier::Frontier),
+            ("claude-sonnet-4-6", GraphModelTier::Standard),
+        ] {
+            let (class, _) = super::native_delegation::effective_capability_class_for_model(
+                &settings, false, model,
+            );
+            assert_eq!(class.to_legacy_graph_tier(), expected, "{model}");
+            assert_eq!(
+                class == CapabilityClass::S,
+                expected == GraphModelTier::Frontier
+            );
+        }
+        let model = "gemini-2.5-pro";
+        settings
+            .classes
+            .insert(CapabilityClass::A, vec![model.into()]);
+        let (class, unclassified) =
+            super::native_delegation::effective_capability_class_for_model(&settings, true, model);
+        assert!(!unclassified);
+        assert_eq!(class, CapabilityClass::A);
+        assert_eq!(class.to_legacy_graph_tier(), GraphModelTier::Standard);
     }
 
     #[test]
@@ -20213,12 +20308,27 @@ mod tests {
     #[test]
     fn inc3cad7fbb_refus_passager_d_un_element_de_map_est_remis_en_file() {
         // task_limit clôt l'admission : clé neuve ; verrou occupé : même clé rejouable.
-        assert_eq!(map_item_transient_refusal("task_limit"), Some(true));
+        let closed = json!({"status":"refused","detail":{"admission":{
+            "request_id":"lot","state":"refused","task_id":null}}});
+        for code in ["task_limit", "resource_saturated"] {
+            assert_eq!(map_item_transient_refusal(code, &closed, "lot"), Some(true));
+            assert_eq!(map_item_transient_refusal(code, &closed, "autre"), None);
+            assert_eq!(map_item_transient_refusal(code, &Value::Null, "lot"), None);
+        }
         assert_eq!(
-            map_item_transient_refusal("project_preparation_source_busy"),
+            map_item_transient_refusal("project_preparation_source_busy", &Value::Null, "lot"),
             Some(false)
         );
-        assert_eq!(map_item_transient_refusal("provider_quota_exhausted"), None);
+        assert_eq!(
+            map_item_transient_refusal("provider_quota_exhausted", &closed, "lot"),
+            None
+        );
+        let mut interrupted = closed;
+        interrupted["detail"]["tracked_task_id"] = json!("existing");
+        assert_eq!(
+            map_item_transient_refusal("resource_saturated", &interrupted, "lot"),
+            None
+        );
         assert_eq!(map_item_new_mode(0), "new");
         assert_eq!(map_item_new_mode(2), "new-g2");
         assert_ne!(
@@ -20305,6 +20415,177 @@ mod tests {
             canonical: b"{}".to_vec(),
             created_at: 1,
             updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn limites363_capacity_wait_keeps_the_choice_and_refunds_the_unstarted_round() {
+        let (st, _config) =
+            super::super::presence_tests::state_with_registered_agent("graph-363-wait");
+        let mut graph = admission_graph("launching", None);
+        graph.state = "running".into();
+        graph.steps[0].finished_at = None;
+        graph.budget_usage.total_rounds_used = 1;
+        let step_id = graph.steps[0].step_id.clone();
+        let launch = &mut graph.steps[0].delegation;
+        launch.machine_id = Some("poste-a".into());
+        launch.model = Some("gpt-6.3-astra".into());
+        launch.connection_id = Some("compte-a".into());
+        launch.reply_timeout = Some(36000);
+        let mut expected = launch.clone();
+        let result = json!({"status":"refused","code":"resource_saturated",
+            "detail":{"admission":{"request_id":launch.request_id,"state":"refused","task_id":null}}});
+        apply_admission_response_locked(
+            &mut graph,
+            0,
+            &step_id,
+            DaemonToWrapper::NativeDelegationResult { result },
+            true,
+            &st,
+            100,
+        );
+        assert_eq!(graph.steps[0].state, "waiting_dependencies");
+        assert_eq!(graph.budget_usage.total_rounds_used, 0);
+        assert_eq!(graph.steps[0].start_not_before, Some(130));
+        assert!(graph.steps[0].task_id.is_none());
+        expected.request_id.push_str("-w1");
+        assert_eq!(graph.steps[0].delegation, expected);
+        st.delegation_store.save_graph(&graph).unwrap();
+        let mut saved = st
+            .delegation_store
+            .get_graph(&graph.graph_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.steps[0].start_not_before, Some(130));
+        assert_eq!(saved.steps[0].delegation, expected);
+        assert_eq!(ready_waiting_steps(&saved), vec![step_id.clone()]);
+        saved.steps[0].state = "launching".into();
+        saved.budget_usage.total_rounds_used = 1;
+        apply_admission_response_locked(
+            &mut saved,
+            0,
+            &step_id,
+            DaemonToWrapper::NativeDelegationResult {
+                result: json!({"status":"running","task_id":"task-a"}),
+            },
+            true,
+            &st,
+            130,
+        );
+        assert_eq!(saved.steps[0].task_id.as_deref(), Some("task-a"));
+        assert_eq!(saved.steps[0].state, "running");
+        assert_eq!(saved.budget_usage.total_rounds_used, 1);
+        assert_eq!(saved.steps[0].delegation, expected);
+    }
+
+    #[test]
+    fn limites363_worker_wait_keeps_unrecorded_key_and_blocks_uncertain_starts() {
+        let (st, _config) =
+            super::super::presence_tests::state_with_registered_agent("graph-363-worker");
+        for (state, tracked, expected) in [
+            ("not_recorded", false, Some(false)),
+            ("refused", false, Some(true)),
+            ("pending", false, None),
+            ("unknown", false, None),
+            ("admitted", false, None),
+            ("refused", true, None),
+            ("not_recorded", true, None),
+        ] {
+            let mut graph = admission_graph("launching", None);
+            graph.state = "running".into();
+            graph.steps[0].finished_at = None;
+            graph.budget_usage.total_rounds_used = 1;
+            let step_id = graph.steps[0].step_id.clone();
+            let launch = &mut graph.steps[0].delegation;
+            launch.machine_id = Some("poste-a".into());
+            launch.model = Some("choix-explicite".into());
+            let mut original = launch.clone();
+            let code = "routing_candidate_unavailable";
+            let mut result = json!({"status":"refused","code":code,"detail":{
+                "admission":{"request_id":launch.request_id,"state":state,"task_id":null},
+                "reasons":[{"code":"worker_unavailable"}]}});
+            if tracked {
+                result["detail"]["tracked_task_id"] = json!("deja-suivie");
+            }
+            assert_eq!(
+                map_item_transient_refusal(code, &result, &original.request_id),
+                expected
+            );
+            assert_eq!(map_item_transient_refusal(code, &result, "autre"), None);
+            assert!(admission_needs_reconciliation(&result, "autre"));
+            assert_eq!(
+                admission_needs_reconciliation(&result, &original.request_id),
+                expected.is_none()
+            );
+            apply_admission_response_locked(
+                &mut graph,
+                0,
+                &step_id,
+                DaemonToWrapper::NativeDelegationResult { result },
+                true,
+                &st,
+                100,
+            );
+            let step = &graph.steps[0];
+            if let Some(new_key) = expected {
+                if new_key {
+                    original.request_id.push_str("-w1");
+                }
+                assert_eq!(step.state, "waiting_dependencies");
+                assert_eq!(graph.budget_usage.total_rounds_used, 0);
+                assert_eq!(step.start_not_before, Some(130));
+                assert_eq!(step.start_worker_waits, 1);
+            } else {
+                assert_eq!(step.state, "failed");
+                assert_eq!(graph.budget_usage.total_rounds_used, 1);
+                assert_eq!(step.start_not_before, None);
+                let detail = step.error_detail.as_ref().unwrap();
+                assert!(detail.get("graph_step_closed").is_none());
+                if tracked {
+                    assert_eq!(detail["tracked_task_id"], "deja-suivie");
+                }
+            }
+            assert_eq!(step.delegation, original);
+        }
+    }
+
+    #[test]
+    fn limites363_capacity_wait_needs_the_exact_closed_receipt_without_task() {
+        let (st, _config) =
+            super::super::presence_tests::state_with_registered_agent("graph-363-refusal");
+        for receipt in [
+            Value::Null,
+            json!({"request_id":"other","state":"refused","task_id":null}),
+            json!({"request_id":"req-g:controles_m1","state":"pending","task_id":null}),
+            json!({"request_id":"req-g:controles_m1","state":"unknown","task_id":null}),
+            json!({"request_id":"req-g:controles_m1","state":"not_recorded","task_id":null}),
+            json!({"request_id":"req-g:controles_m1","state":"admitted","task_id":"task-a"}),
+            json!({"request_id":"req-g:controles_m1","state":"refused","task_id":"task-a"}),
+            json!({"request_id":"req-g:controles_m1","state":"refused"}),
+        ] {
+            for code in ["task_limit", "resource_saturated"] {
+                let mut graph = admission_graph("launching", None);
+                let step_id = graph.steps[0].step_id.clone();
+                let key = graph.steps[0].delegation.request_id.clone();
+                let result = json!({"status":"refused","code":code,"detail":{"admission":receipt}});
+                assert_eq!(map_item_transient_refusal(code, &result, &key), None);
+                apply_admission_response_locked(
+                    &mut graph,
+                    0,
+                    &step_id,
+                    DaemonToWrapper::NativeDelegationResult { result },
+                    true,
+                    &st,
+                    100,
+                );
+                let step = &graph.steps[0];
+                assert_eq!(step.delegation.request_id, key);
+                assert_eq!(step.start_capacity_waits, 0);
+                assert!(step.start_not_before.is_none());
+                let detail = step.error_detail.as_ref().unwrap();
+                assert!(detail.get("graph_step_closed").is_none());
+                assert_eq!(detail["admission"], receipt);
+            }
         }
     }
 
@@ -21431,7 +21712,9 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut st = DaemonState::new(&config, tx).unwrap();
         let now = unix_timestamp();
-        // Deux familles orthogonales disponibles sur la machine : codex (qui vient d'echouer) et antigravity (sain).
+        // Le registre et les catalogues du scénario sont indépendants du poste de test.
+        st.registry =
+            AgentRegistry::from_json(r#"{"agents":{}}"#, dir.join("agents.json")).unwrap();
         let mut catalogues = std::collections::HashMap::new();
         for eng in ["claude", "codex", "antigravity"] {
             catalogues.insert(
@@ -21598,17 +21881,19 @@ mod tests {
             cs.last_producer_commit.as_deref(),
             Some("961203d681cddad8a3ec84bf0a72f939e1ee672c")
         );
-        // La selection suivante exclut claude (producteur) et codex (epuise) -> choisit antigravity.
-        // Cursor est un moteur integre du registre par defaut (a3fa9447) : on l'exclut aussi pour que
-        // seul antigravity reste candidat, sans dependre de l'ordre alphabetique du departage.
-        let pick = super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
-            &st,
-            &["claude", "codex", "cursor"],
-            Some("monordinateur"),
-        )
-        .expect("antigravity disponible");
-        assert_eq!(pick.family, "antigravity");
-        assert_eq!(pick.engine, "antigravity");
+        // Le registre de base ajoute deux familles hors du scénario. Ne pas laisser
+        // leur ordre de préférence déterminer le seul secours disponible ici.
+        let pick = |excluded: &[&str]| {
+            super::native_delegation::pick_diverse_healthy_engine_pick_for_machine_pub(
+                &st,
+                excluded,
+                Some("monordinateur"),
+            )
+        };
+        let spare = pick(&["claude", "codex", "cursor", "glm"]).expect("antigravity disponible");
+        assert_eq!(spare.family, "antigravity");
+        assert_eq!(spare.engine, "antigravity");
+        assert!(pick(&["claude", "codex", "cursor", "glm", "antigravity"]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

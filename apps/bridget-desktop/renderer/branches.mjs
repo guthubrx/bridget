@@ -1,3 +1,4 @@
+import {characters,quoteLimit} from './text-size.mjs'
 // Gestes sur les messages : répondre, citer, bifurquer, lire d'ici, question
 // annexe et messages en attente. Aucun de ces gestes ne lance un travail seul.
 import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done,askDialog,dialog } from './ui.mjs'
@@ -5,24 +6,24 @@ import {atBottom} from './feed.mjs'
 import {activeTurn} from './turn-states.mjs'
 import { prose,userProse } from './prose.mjs'
 
-const quoteLimit=4000
 let bar=null,selection=null
 
 export function refChips(refs,removable=false){
   if(!refs?.length)return ''
-  return '<div class="refChips">'+refs.map((r,i)=>'<span class="refChip">'+
+  const count=removable&&refs.length>3?'<div class="refCount">'+refs.length+' références</div>':''
+  return count+'<div class="refChips">'+refs.map((r,i)=>'<span class="refChip">'+
     '<button type="button" class="refOpen" data-act="openRef" data-id="'+esc(r.message)+'" data-tip="'+esc((r.quote?'Passage cité':'Message visé')+' · '+r.name+' · '+stamp(r.time)+'. Ouvrir dans la conversation.')+'">'+
-    icon(r.quote?'Quote':'Reply',13)+'<span>'+esc(r.excerpt)+'</span></button>'+
+    icon(r.quote?'Quote':'Reply',13)+'<span>'+(r.shortened?'Début uniquement · ':'')+esc(r.excerpt)+'</span></button>'+
     (removable?'<button type="button" class="refDrop" data-act="dropRef" data-id="'+i+'" aria-label="Retirer cette référence">'+icon('X',12)+'</button>':'')+'</span>').join('')+'</div>'
 }
 export function forkMark(f){
   const from=f.forkedFrom
   if(!from)return ''
   const known=agent(agent(f.agent)?.parent)
-  return '<div class="forkMark">'+icon(from.side?'MessageCircleQuestion':'GitFork',13)+'<span>'+(from.side?'Question annexe à':'Bifurqué depuis')+'</span>'+
+  return '<div class="forkMark">'+icon(from.side?'MessageCircleQuestion':'GitFork',13)+'<span>'+(from.mission?'Mission confiée par':from.side?'Question annexe à':'Bifurqué depuis')+'</span>'+
     (known?'<button type="button" class="textlink" data-act="openSource" data-tip="Ouvrir la réponse d’origine. Ce fil garde sa propre copie.">'+esc(from.name||from.title)+'</button>':'<span>'+esc(from.name||from.title)+'</span>')+
     '<time>'+esc(stamp(from.time))+'</time>'+
-    (known&&!from.side&&!s.offline?'<button class="textlink" type="button" data-act="migrationPreview" data-tip="Comparer les deux fils sans changer leurs droits.">Comparer les fils</button>':'')+'</div>'
+    (known&&!from.side&&!from.mission&&!s.offline?'<button class="textlink" type="button" data-act="migrationPreview" data-tip="Comparer les deux fils sans changer leurs droits.">Comparer les fils</button>':'')+'</div>'
 }
 // Aucun contenu de message ni justificatif privé ne figure dans cette vue.
 function migrationSummary({simulation,authorized,history:h,source,destination}){
@@ -74,7 +75,7 @@ function showBar(){
   if(!found||s.offline||s.f?.archived){hideBar();return}
   hideBar()
   selection=found
-  const long=found.text.length>quoteLimit
+  const long=characters(found.text)>quoteLimit
   bar=document.createElement('div')
   bar.className='selectionBar'
   bar.setAttribute('role','toolbar')
@@ -118,6 +119,16 @@ function heldText(row){
     esc(f.name)).join(', ')
   return text?text+'<small class="heldNote">'+icon('Paperclip',13)+'<span>'+files+'</span></small>':'<div class="heldFiles" dir="auto">'+files+'</div>'
 }
+export function queuePages(page,action){
+  if(!page||page.total<=page.size)return ''
+  const {offset,size,total}=page
+  const title=action==='heldPage'?'En attente':'Sur cet appareil'
+  return '<div class="line end pager" role="group" aria-label="'+title+'">'+
+    button(action,'ChevronLeft','','Messages précédents.','small',offset-size,offset?'':'disabled')+
+    '<span role="status">'+title+' · '+(offset+1)+' à '+Math.min(offset+size,total)+' sur '+total+'</span>'+
+    button(action,'ChevronRight','','Messages suivants.','small',offset+size,offset+size<total?'':'disabled')+
+    '</div>'
+}
 function missionNow(f,row){
   const c=f.control
   return c?.mission&&!c.requested&&row.state==='held'&&!row.note&&row.target===f.target&&
@@ -128,10 +139,12 @@ function missionNow(f,row){
 export function heldList(f){
   const rows=f?.waiting||[]
   if(!rows.length)return ''
-  return '<section class="heldBox" aria-label="Messages en attente">'+
+  const page=f.waitingPage
+  const nav=queuePages(page,'heldPage')
+  return nav+'<section class="heldBox" aria-label="Messages en attente">'+
     rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r,f.control)+missionNow(f,r)+'</div>'+
       '<div class="heldActions">'+heldClock(r,f.control)+
-      (r.state==='held'?(i?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
+      (r.state==='held'?(i||page?.offset?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
         (!f.control||(f.control.followed&&r.wait_turn||f.control.local&&!r.wait_turn)&&!r.note&&!f.control.requested?
           button('heldNow','Zap','',f.control?'Interrompre la réponse et envoyer maintenant':'Envoyer maintenant','small',r.id):'')+
         button('heldEdit','Pencil','','Modifier le message','small',r.id):'')+
@@ -148,7 +161,7 @@ async function editHeld(id){
   await held(id,'beginEdit',{expected})
   const host=$('[data-held="'+id+'"]')
   if(!host||s.f?.id!==f.id||s.f.generation!==f.generation)return
-  host.innerHTML='<form class="heldForm"><textarea dir="auto" aria-label="Modifier le message en attente" maxlength="150000" rows="3">'+esc(row.text)+'</textarea><div class="line end">'+
+  host.innerHTML='<form class="heldForm"><textarea dir="auto" aria-label="Modifier le message en attente" rows="3">'+esc(row.text)+'</textarea><div class="line end">'+
     '<button type="button" class="bt small" data-cancel>Annuler</button><button type="submit" class="bt small primary">Enregistrer</button></div></form>'
   const form=$('form',host),field=$('textarea',form)
   field.focus()
@@ -185,7 +198,7 @@ function asideBody(f){
     (active?'<div class="asideWork" role="status">'+(active.phase==='decision'?icon('MessageCircleQuestion',14)+'Une décision est attendue. ':'<i class="spinning">'+icon('LoaderCircle',14)+'</i>L’agent prépare sa réponse. ')+
       (active.phase==='decision'?button('open','ArrowRight','Ouvrir','Ouvrir cette question comme une conversation.','small outlined',f.id):'')+'</div>':
     problem&&f.jobs.at(-1)===problem?'<div class="problem" role="alert">'+icon('CircleAlert')+'<span>'+esc(problem.details.reason||'La question n’a pas abouti.')+'</span></div>':'')+later+
-    '</div>'
+    (f.waitingPage?button('open','ArrowRight','Voir les '+f.waitingPage.total+' messages en attente','Ouvrir cette conversation.','small',f.id):'')+'</div>'
 }
 async function paintAside({t,host}){
   const f=await api.thread({id:t.id})
@@ -307,7 +320,11 @@ export function startBranches(){
         toast(r?.later?'Le moteur a gardé ce message pour le tour suivant.':r?.sent?'Transmission demandée. La lecture reste à confirmer.':'Remise à vérifier. Rien n’est renvoyé.',r?.sent===false)
       }finally{if(el?.isConnected)el.disabled=false}
     },
-    heldFirst:id=>held(id,'move',{before:s.f.waiting[0].id}),
+    async heldPage(offset,el){
+      if(el?.disabled||!s.f?.waitingPage||$('.heldForm'))return
+      await go('reload',{waitingOffset:Number(offset)})
+    },
+    heldFirst:id=>held(id,'move',{before:s.f.waitingPage?.first||s.f.waiting[0].id}),
     heldEdit:editHeld,
     async heldRemove(id){
       const row=s.f?.waiting?.find(r=>r.id===id),field=$('#msg')

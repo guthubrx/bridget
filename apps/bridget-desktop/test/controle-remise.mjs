@@ -3,9 +3,15 @@ import {run} from 'node:test'
 import {basename} from 'node:path'
 import {fileURLToPath} from 'node:url'
 
-const suites=['receipts','live-activity','echoes','envelope','inbox','client-response',
+const suites=['text-size','queue-policy','receipts','live-activity','echoes','envelope','inbox','client-response',
   'worklist','connection','picker','store','piece-uploads','sleep','remise-stricte','pieces','branches']
 const required=[
+  ['text-size','150 000 caractères multilingues'],
+  ['text-size','les décomptes de la saisie'],
+  ['queue-policy','la mission porte uniquement la preuve du fil'],
+  ['queue-policy','la limite choisie préserve le brouillon'],
+  ['queue-policy','le dépôt hors ligne attend une place'],
+  ['remise-stricte','363 - une file pleine conserve les deux consignes'],
   ['branches','362 - changer ensemble mandat et réglages'],
   ['branches','362 - Maintenant conserve la réponse locale si image illisible'],
   ['branches','362 - Maintenant conserve la réponse locale si modèle indisponible'],
@@ -17,6 +23,10 @@ const required=[
   ['remise-stricte','362 - confirmer le mandat relu'],
   ['sleep','une panne pendant la clôture du refus'],
   ['sleep','la file pleine préserve les vingt messages'],
+  ['sleep','la remise vérifie toute la file sans charger le texte'],
+  ['sleep','363 - une autre page peut passer en tête'],
+  ['remise-stricte','363 - cent messages hors ligne conservent leur ordre'],
+  ['remise-stricte','363 - si le navigateur manque de place'],
   ['sleep','362 - retirer un rappel en attente'],
   ['sleep','362 - après dix minutes le rappel expiré'],
   ['sleep','362 - un échec du retrait conserve la file'],
@@ -63,8 +73,12 @@ const required=[
 // locaux et les deux extrémités privées de la liaison.
 if(process.argv.length>2){
   if(process.argv.length!==3||process.argv[2]!=='--bureau')throw Error('Option de qualification inconnue')
-  suites.push('turns','ordre-fils','silenio','bridge','advisor','transfer','network','realtime-rayonx-retention')
+  suites.push('limit-change','turns','ordre-fils','silenio','bridge','advisor','transfer','network','realtime-rayonx-retention')
   required.push(
+    ['limit-change','la confirmation est unique'],
+    ['limit-change','un autre appareil, une autre portée'],
+    ['bridge','la durée choisie avertit'],
+    ['turns','363 - Maintenant en dernière page'],
     ['turns','362 - Maintenant via le Bureau avec pièce, liaison'],
     ['turns','362 - Maintenant via le Bureau avec pièce, taille'],
     ['turns','362 - Maintenant via le Bureau avec pièce, pièce'],

@@ -2,13 +2,14 @@ import { desktopService } from '../main/service.mjs'
 import {manualModel} from '../renderer/model-confirmation.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync,rmSync } from 'node:fs'
+import { mkdtempSync,rmSync,writeFileSync,truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { Bridge } from '../main/bridge.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
-import { branchContext } from '../main/branches.mjs'
+import { branchContext,missionDialogue,missionProof } from '../main/branches.mjs'
 import { passageStart } from '../main/local.mjs'
 import { isImage } from '../main/archive.mjs'
 import { readFileSync,readdirSync } from 'node:fs'
@@ -318,7 +319,7 @@ test('le modèle enregistré avant la mise à jour reste valable',async t=>{
   assert.deepEqual(s.getThread(f.id).options,choice)
 })
 
-test('le modèle et les droits choisis valent pour toute la conversation et pour ses branches',async t=>{
+test('le modèle reste commun aux branches, le droit de modifier reste dans la conversation',async t=>{
   const {s,p,a,f,say}=setup(t),e=engine(s)
   const choice={engine:'claude',model:'claude-opus-5-6',effort:'high',access:'edit',reason:manualModel}
   const seen=(await import('../main/bridge.mjs')).catalogue({options:['compte','autre'].map(connection_id=>({engine:'claude',model:choice.model,machine_id:'serveur',connection_id,supported_efforts:['high','max']}))},{})
@@ -326,7 +327,10 @@ test('le modèle et les droits choisis valent pour toute la conversation et pour
   s.changeTarget(f.id,a.id,choice,null)
   assert.equal(s.getThread(f.id).handoff,null,'la conversation se poursuit')
   assert.deepEqual(s.getThread(f.id).history,[],'un choix de modèle ne s’annule pas comme un relais')
-  assert.throws(()=>s.changeTarget(f.id,s.agent(p.id,{name:'Autre'}).id,{},null),/Contexte/)
+  const other=s.agent(p.id,{name:'Autre'})
+  const before=s.getThread(f.id)
+  assert.throws(()=>s.changeTarget(f.id,other.id,{},null),/Choisissez un extrait pour changer de destinataire/)
+  assert.deepEqual(s.getThread(f.id),before,'un refus conserve le destinataire, le modèle et les droits')
   const first=await e.send(f,'Premier')
   assert.deepEqual(s.getThread(f.id).options,choice)
   e.state.status='result_available'
@@ -338,7 +342,7 @@ test('le modèle et les droits choisis valent pour toute la conversation et pour
   assert.equal(start.pin?.model,choice.model,'le choix confirmé est transmis au moteur')
   assert.equal(start.posture,'development')
   const cut=say('assistant','Réponse',Date.now())
-  assert.deepEqual(s.must('agents',s.fork({thread:f.id,message:cut}).agent).options,choice)
+  assert.deepEqual(s.must('agents',s.fork({thread:f.id,message:cut}).agent).options,{...choice,access:'read'})
   assert.equal(s.must('agents',s.fork({thread:f.id,message:cut,side:true}).agent).options.access,'read')
   // Un autre modèle reçoit les échanges sans aucune case à cocher.
   const job=s.all("SELECT key FROM jobs WHERE phase<>'finished'")
@@ -347,6 +351,28 @@ test('le modèle et les droits choisis valent pour toute la conversation et pour
   await e.send(f,'Troisième')
   assert.equal(e.calls.at(-1)[0],'bridget_auto_delegate')
   assert.match(e.calls.at(-1)[1].task,/Premier[\s\S]*Troisième/)
+})
+
+for(const kind of ['auto','contact'])test('Un clone de '+kind+' démarre en lecture même si le projet autorise les modifications',async t=>{
+  const {s,p,a,f,say}=setup(t,{kind}),e=engine(s)
+  s.editProject(p.id,{settings:{bridget:true,runtime:{access:'edit'}}})
+  s.agent(p.id,{id:a.id,options:{access:'edit'},mandate:'Mandat du titulaire'})
+  const cut=say('assistant','Réponse publique',1)
+  const child=s.fork({thread:f.id,message:cut})
+  assert.equal(e.calls.length,0)
+  assert.equal(s.must('agents',f.agent).options.access,'edit')
+  const run=await e.send(child,'Examiner')
+  assert.equal(e.calls.length,1)
+  assert.equal(e.calls[0][1].posture,'discovery')
+  assert.doesNotMatch(e.calls[0][1].task,/Mandat du titulaire/)
+  e.state.status='result_available'
+  await e.actions.inspect(run.key)
+  s.changeTarget(child.id,child.agent,{access:'edit'},null)
+  assert.equal(e.calls.length,2,'changer le réglage ne rejoue rien')
+  await e.send(child,'Modifier')
+  assert.equal(e.calls.at(-1)[0],'bridget_auto_delegate')
+  assert.equal(e.calls.at(-1)[1].posture,'development')
+  assert.equal(s.must('agents',f.agent).options.access,'edit')
 })
 
 test('une conversation neuve reprend le dernier modèle, reste visible et prend le nom de sa demande',async t=>{
@@ -383,6 +409,26 @@ test('deux envois au même instant ne lancent qu’un travail',async t=>{
   const done=await Promise.allSettled([e.actions.send(q('Un')),e.actions.send(q('Deux'))])
   assert.equal(done.filter(r=>r.status==='fulfilled').length,1)
   assert.equal(e.calls.filter(c=>c[0]==='bridget_auto_delegate').length,1)
+})
+
+test('le brouillon signale toute référence abrégée, jamais un passage cité en entier',t=>{
+  const {s,f,say}=setup(t)
+  const full='a'.repeat(11999)+'🌍'
+  const first=say('assistant',full,10)
+  const second=say('assistant',full+'z',20)
+  const refs=s.references(f.id,[{message:first},{message:second},{message:second,quote:'🌍'}])
+  assert.deepEqual(refs.map(r=>Boolean(r.shortened)),[false,true,false])
+  assert.equal(refs[0].excerpt.length,160)
+  assert.equal(refs[2].excerpt,'🌍')
+})
+
+test('100 références distinctes restent dans leur ordre, le brouillon résiste à la 101e',t=>{
+  const {s,f,say}=setup(t)
+  const list=Array.from({length:101},(_,i)=>({message:say('assistant','Réponse '+i,i+1)}))
+  const refs=s.references(f.id,list.slice(0,100))
+  s.draft(f.id,s.getThread(f.id).version,{text:'Compare',refs,files:[]})
+  assert.throws(()=>s.references(f.id,list),/100 références/)
+  assert.deepEqual(s.getThread(f.id).draft.refs.map(r=>r.message),list.slice(0,100).map(r=>r.message))
 })
 
 test('les références copiées visent les messages de la branche',t=>{
@@ -718,6 +764,41 @@ test('les échanges protégés ne repartent jamais en clair avec une reprise ou 
   assert.equal(s.thread(branch.id).messages.length,3)
 })
 
+test('le sélecteur tient compte des pièces déjà jointes avant la première lecture',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-lot-'))
+  const paths=Array.from({length:100},(_,i)=>join(dir,'pièce-'+i))
+  const service=desktopService({dir,binary:'/bin/true',emit:()=>{},pick:async()=>paths,confirm:async()=>false})
+  t.after(async()=>{await service.close();rmSync(dir,{recursive:true,force:true})})
+  const p=service.store.project(dir)
+  let reads=0,active=0,peak=0
+  service.workspace.attach=async(project,path)=>{
+    reads++
+    peak=Math.max(peak,++active)
+    await Promise.resolve()
+    active--
+    return path
+  }
+  for(const existing of [1,-1,0.5,'1'])await assert.rejects(service.commands.openFiles({id:p.id,existing}),/100 pièces/)
+  assert.equal(reads,0)
+  for(const path of paths)writeFileSync(path,'')
+  truncateSync(paths.at(-1),2*1024**3+1)
+  await assert.rejects(service.commands.openFiles({id:p.id}),/2 Gio/)
+  assert.equal(reads,0)
+  truncateSync(paths.at(-1),30)
+  truncateSync(paths[0],20)
+  let available=49
+  service.workspace.delivery.availableBytes=async folder=>{
+    assert.equal(folder,service.workspace.dir)
+    return available
+  }
+  await assert.rejects(service.commands.openFiles({id:p.id}),/espace libre/)
+  assert.equal(reads,0)
+  available=50
+  assert.deepEqual(await service.commands.openFiles({id:p.id}),paths)
+  assert.equal(peak,1)
+  assert.equal(reads,100)
+})
+
 function localInterruption(t){
   const dir=mkdtempSync(join(tmpdir(),'bridget-local-priorite-'))
   const service=desktopService({dir,binary:'/bin/true',emit:()=>{},pick:async()=>[],confirm:async()=>true})
@@ -771,6 +852,52 @@ for(const outcome of ['interrompue','terminée','erreur','modifiée','autre mod�
     assert.equal(s.waiting.one(id).text,outcome==='modifiée'?'Modifier':text)
     assert.ok(s.waiting.one(id).note)
   }
+})
+
+test('Maintenant vérifie le contexte local complet avant de couper la réponse',async t=>{
+  const {s,f,service}=localInterruption(t)
+  s.changeTarget(f.id,f.target,{localModel:'local'},null)
+  s.agent(f.project,{id:f.target,mandate:'Consigne propre au profil'})
+  const key=randomUUID(),controller=new AbortController()
+  const local={active:new Map([[key,controller]]),cancel(){controller.abort()},assert:async()=>{}}
+  const actions=Object.assign(service.actions,{local,workspace:{content:async()=>[]}})
+  s.begin({key,kind:'local',text:'Question',thread:f.id,version:s.getThread(f.id).version,payload:{target:f.target}})
+  s.claim(key)
+  s.progress(key,'working')
+  const text='é'.repeat(150000),row=s.waiting.add({thread:f.id,target:f.target,text})
+  const expected={thread:f.id,target:f.target,text,control:key,recipient:actions.deliveryChoice(f.id)}
+  await assert.rejects(service.commands.held({operation:'interrupt',id:row.id,expected}),/150 000/)
+  assert.equal(controller.signal.aborted,false)
+  assert.equal(s.job(key).phase,'working')
+  assert.equal(s.waiting.one(row.id).text,text)
+  assert.match(s.waiting.one(row.id).note,/150 000/)
+})
+
+test('L’éclair contrôle la taille protégée sans changer la table de la réponse en cours',async t=>{
+  const {s,f,service}=localInterruption(t)
+  s.changeTarget(f.id,f.target,{localModel:'local'},null)
+  const key=randomUUID(),controller=new AbortController(),previews=[]
+  const local={active:new Map([[key,controller]]),cancel(){controller.abort()},assert:async()=>{}}
+  const effective={enabled:true,maskLocal:true,mode:'jetons',profile:'privé'}
+  const silenio={resolveForThread:()=>({effective}),maskForThread:async()=>assert.fail('Masquage prématuré'),
+    previewForThread:async(thread,value)=>{
+      assert.equal(thread,f.id)
+      previews.push(value)
+      return {enabled:true,texte:value==='À traiter'?'x'.repeat(150001):value,profil:effective.profile,mode:effective.mode}
+    }}
+  const actions=Object.assign(service.actions,{local,silenio,workspace:{content:async()=>[]}})
+  s.begin({key,kind:'local',text:'Question',thread:f.id,version:s.getThread(f.id).version,payload:{target:f.target}})
+  s.claim(key)
+  s.progress(key,'working')
+  const id=randomUUID(),text='À traiter'
+  const result=await actions.submit({key:id,thread:f.id,target:f.target,version:s.getThread(f.id).version,text,
+    immediate:{control:key,recipient:actions.deliveryChoice(f.id)}})
+  assert.match(result.problem,/150 000/)
+  assert.equal(previews.at(-1),text)
+  assert.equal(controller.signal.aborted,false)
+  assert.equal(s.job(key).phase,'working')
+  assert.equal(s.waiting.one(id).text,text)
+  assert.equal(s.waiting.list(f.id).length,1)
 })
 
 for(const reason of ['image illisible','modèle indisponible'])test('362 - Maintenant conserve la réponse locale si '+reason,async t=>{
@@ -1014,6 +1141,30 @@ test('362 - changer ensemble mandat et réglages ne crée pas une boucle de conf
   assert.equal(s.job(id).payload.options.access,'read')
 })
 
+test('le reçu du Bureau signale chaque extrait local sans divulguer le contexte',async t=>{
+  const {s,f,service}=localInterruption(t)
+  s.changeTarget(f.id,f.target,{localModel:'local'},null)
+  const previous=randomUUID()
+  s.begin({thread:f.id,kind:'local',key:previous,text:'PRIVE_DEBUT'+'🌍'.repeat(5000),version:s.getThread(f.id).version,payload:{target:f.target}})
+  s.claim(previous)
+  s.progress(previous,'finished',{body:'Réponse locale'})
+  let supplied
+  const local={active:new Map(),assert:async()=>{},async chat(key,input){
+    supplied=input.messages
+    return 'Fin'
+  }}
+  const actions=Object.assign(service.actions,{workspace:{content:async()=>[]},local})
+  const key=randomUUID()
+  await actions.submit({key,thread:f.id,target:f.target,version:s.getThread(f.id).version,text:'La suite'})
+  await until(()=>s.job(key)?.phase==='finished')
+  assert.match(supplied[0].content,/début du message non recopié/u)
+  const receipt=service.commands.receipt({key})
+  assert.equal(receipt.payload.coverage.messages,2)
+  assert.equal(receipt.payload.coverage.shortened,1)
+  assert.equal(receipt.payload.coverage.older,false)
+  assert.doesNotMatch(JSON.stringify(receipt),/PRIVE_DEBUT|🌍|Réponse locale/u)
+})
+
 test('deux bifurcations gardent le texte et la date sans transporter la remise du parent',t=>{
   const {s,f,say}=setup(t)
   const receipt=randomUUID()
@@ -1169,3 +1320,151 @@ for(const via of ['saisie','file']){
     assert.equal(s.waiting.one(key).text,text)
   })
 }
+
+for(const mode of ['limit','warn','off','fin pendant la lecture']){
+  test('Envoi immédiat avec une deuxième page et une règle de file, '+mode,async t=>{
+    const {s,f}=setup(t),e=engine(s)
+    const first=await e.send(f,'Travail initial')
+    for(let i=0;i<21;i++)s.waiting.add({thread:f.id,target:f.target,text:'En file '+i})
+    const text='Consigne immédiate',key=randomUUID()
+    s.draft(f.id,s.getThread(f.id).version,{text,files:[]})
+    const version=s.getThread(f.id).version
+    e.actions.bridge.limitInfo=async(_p,q)=>{
+      if(mode==='fin pendant la lecture')s.progress(first.key,'finished')
+      return {...q,effective:{choice:{mode:mode==='fin pendant la lecture'?'off':mode,value:21}}}
+    }
+    const call=e.actions.bridge.call,stops=[]
+    e.actions.bridge.call=async(p,name,args)=>{
+      if(name!=='bridget_task_cancel')return call(p,name,args)
+      stops.push(args.task_id)
+      return {task_id:args.task_id,status:'cancelling'}
+    }
+    const request={key,thread:f.id,target:f.target,version,text,immediate:{
+      control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}}
+    const attempt=e.actions.send(request)
+    if(mode==='limit'||mode==='fin pendant la lecture'){
+      await assert.rejects(attempt,mode==='limit'?/Limite de 21/:/changé/)
+      assert.deepEqual(stops,[])
+      assert.equal(s.getThread(f.id).draft.text,text)
+      assert.equal(s.waiting.page(f.id,20).waitingPage.total,21)
+      return
+    }
+    assert.equal((await attempt).requested,true)
+    assert.deepEqual(stops,[s.job(first.key).task])
+    const page=s.waiting.page(f.id,20)
+    assert.equal(page.waitingPage.first,key)
+    assert.equal(page.waitingPage.total,22)
+    assert.equal(page.waiting.length,2)
+  })
+}
+
+test('363 - un message trop long sur le nouveau modèle ne coupe pas la mission active',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail initial')
+  changeModel(s,f,e)
+  const key=randomUUID(),text='🌍'.repeat(16384)+'a'
+  s.draft(f.id,s.getThread(f.id).version,{text,files:[]})
+  const q={key,thread:f.id,target:f.target,version:s.getThread(f.id).version,text,
+    immediate:{control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}}
+  const result=await e.actions.send(q)
+  assert.match(result.problem,/64 Kio|contexte du fil/)
+  assert.equal(s.waiting.one(key).text,text)
+  assert.ok(s.waiting.one(key).note)
+  assert.equal(e.calls.some(([n])=>n==='bridget_task_cancel'),false)
+  assert.equal(s.job(first.key).phase,'working')
+  assert.equal(s.job(key),undefined)
+})
+
+function finishedDelegation(s,p){
+  const a=s.agent(p.id,{kind:'auto',name:'Pilote',pilot:true,mandate:'Mandat confidentiel',options:{access:'edit'}})
+  const f=s.newThread(a.id)
+  s.message(f.id,'user','Contexte du pilote')
+  const key=randomUUID(),task=randomUUID(),child=randomUUID()
+  const question='Relever les fenêtres'
+  s.begin({key,thread:f.id,kind:'delegate',consume:false,payload:{target:a.id,question,options:{access:'edit'},args:{task:'Contexte réservé'}},text:question})
+  s.claim(key)
+  s.progress(key,'working',{task,child,details:{round:1}})
+  s.progress(key,'finished',{body:'Trois fenêtres.'})
+  return missionProof(s,s.job(key))
+}
+
+test('363 - la discussion de mission survit à la fin du parent sans reprendre ses droits ni son travail',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'discussion-')),file=join(dir,'essai.db')
+  let s=new Store(file)
+  t.after(()=>{s.close();rmSync(dir,{recursive:true,force:true})})
+  const p=s.editProject(s.project(dir).id,{settings:{bridget:true}})
+  const q=finishedDelegation(s,p),receipt=s.job(q.job)
+  const f=missionDialogue(s,q)
+  assert.equal(missionDialogue(s,q).id,f.id)
+  const a=s.must('agents',f.agent)
+  assert.notEqual(a.id,q.parent)
+  assert.notEqual(a.id,q.child)
+  assert.equal(a.kind,'auto')
+  assert.equal(a.lifetime,'persistent')
+  assert.equal(a.mandate,'')
+  assert.ok(!a.pilot)
+  assert.deepEqual(a.options,{access:'read'})
+  assert.equal(s.one('SELECT intent FROM profile_address_changes WHERE profile=?',a.id).intent,'restore')
+  assert.equal(s.one('SELECT count(*) n FROM jobs').n,1)
+  assert.deepEqual(s.all('SELECT body FROM messages WHERE thread=? ORDER BY id',f.id).map(x=>x.body),['Relever les fenêtres','Trois fenêtres.'])
+  s.close()
+  s=new Store(file)
+  assert.equal(missionDialogue(s,q).id,f.id)
+  s.editThread(q.thread,{archived:true})
+  const e=engine(s)
+  await e.send(s.getThread(f.id),'Et les portes ?')
+  assert.equal(e.calls.length,1)
+  const args=e.calls[0][1]
+  assert.equal(args.resume_task_id,undefined)
+  assert.match(args.task,/Relever les fenêtres[\s\S]*Trois fenêtres.[\s\S]*Et les portes/)
+  assert.doesNotMatch(JSON.stringify(args),/Contexte réservé|Contexte du pilote|Mandat confidentiel/)
+  assert.deepEqual(s.job(q.job),receipt)
+})
+
+test('363 - un reçu différent, privé ou incomplet ne permet pas de rouvrir la mission',async t=>{
+  const {s,f}=setup(t),q=finishedDelegation(s,s.must('projects',f.project))
+  const count=()=>s.one('SELECT count(*) n FROM agents').n
+  const n=count()
+  assert.ok(q?.digest)
+  for(const field of Object.keys(q)){
+    assert.throws(()=>missionDialogue(s,{...q,[field]:randomUUID()}),/mission|responsable|fil/i)
+  }
+  for(const meta of [{personal:true},{silenio:{masked:true}},{protectedReply:true},{silenioRestored:true},{partial:true}]){
+    s.run('UPDATE messages SET meta=? WHERE id=?',JSON.stringify({target:q.parent,...meta}),q.result)
+    assert.throws(()=>missionDialogue(s,q),/mission/i)
+  }
+  assert.equal(count(),n)
+})
+
+test('363 - une discussion a sa propre adresse et refuse la session, un autre reçu ou une seconde copie',async t=>{
+  const {s,f}=setup(t),p=s.must('projects',f.project)
+  const q=finishedDelegation(s,p),dialogue=missionDialogue(s,q)
+  s.setPref('owner:'+p.identity,randomUUID())
+  const bridge=new Bridge({store:s}),registered=new Map()
+  bridge.call=async(_p,name,{profile,generation,operation},guard)=>{
+    guard()
+    assert.equal(name,'desktop_address')
+    assert.equal(operation.action,'reserve')
+    const record={address:randomUUID(),generation,profile,revision:1,archived:false}
+    registered.set(profile,record)
+    return record
+  }
+  await bridge.syncAddresses(p)
+  const record=registered.get(dialogue.agent)
+  assert.ok(record)
+  assert.notEqual(record.address,registered.get(q.parent).address)
+  assert.notEqual(record.address,q.child)
+  const packet={...record,sender:randomUUID(),delivery:randomUUID(),reference:'avis',body:'Publication disponible'}
+  assert.throws(()=>bridge.receivePersonal(p,{...packet,address:q.child}),/destinataire/)
+  assert.deepEqual(bridge.receivePersonal(p,packet),{thread:dialogue.id,inserted:true})
+  assert.deepEqual(bridge.receivePersonal(p,packet),{thread:dialogue.id,inserted:false})
+  assert.equal(s.one("SELECT count(*) n FROM messages WHERE thread=? AND body='Publication disponible'",q.thread).n,0)
+  s.editThread(dialogue.id,{archived:true})
+  assert.throws(()=>missionDialogue(s,q),/archivé/)
+  s.editThread(dialogue.id,{archived:false})
+  assert.equal(missionDialogue(s,q).id,dialogue.id)
+  s.run("UPDATE messages SET body='Autre résultat' WHERE id=?",q.result)
+  assert.throws(()=>missionDialogue(s,q),/reçu a changé/)
+  assert.throws(()=>missionDialogue(s,missionProof(s,s.job(q.job))),/fil de cette mission/)
+  assert.equal(s.one('SELECT count(*) n FROM mission_dialogues').n,1)
+})

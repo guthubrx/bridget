@@ -1381,6 +1381,7 @@ struct DaemonState {
     /// Verrou anti-doublon des étapes de graphes en cours d'admission asynchrone.
     graph_launching_steps: HashSet<String>,
     /// Date du graphe durant une admission seulement, par propriétaire et clé exacte.
+    work_rules: crate::instance_settings::limits::WorkRules,
     graph_admission_deadlines: HashMap<(String, String), i64>,
     /// Connexions MCP filles : elles portent le principal canonique pour les
     /// gardes, sans devenir propriétaires de la présence du wrapper.
@@ -6009,6 +6010,16 @@ impl DaemonState {
             conn_instances: HashMap::new(),
             graph_exec_identities: HashMap::new(),
             graph_launching_steps: HashSet::new(),
+            work_rules: crate::instance_settings::limits::WorkRules::load({
+                #[cfg(not(test))]
+                {
+                    crate::instance_settings::default_settings_path()
+                }
+                #[cfg(test)]
+                {
+                    Ok(config.db_path.with_extension("test-settings"))
+                }
+            }),
             graph_admission_deadlines: HashMap::new(),
             desktop_inboxes: HashMap::new(),
             auxiliary_connections: HashSet::new(),
@@ -10927,6 +10938,32 @@ fn collect_reminder_actions(state: &mut DaemonState, now: Instant) -> Vec<Remind
             continue;
         }
         if !should_remind(undisturbed.contains(&pending.to), pending.escalation_level) {
+            continue;
+        }
+        // Une connexion libre ne prouve pas la remise. Un rappel envoyé
+        // avant le reçu pourrait prendre la place de la question dans la file.
+        // La date de fin ci-dessus reste celle choisie par l’émetteur.
+        if pending.escalation_level >= 2 || elapsed < timeout / 3 {
+            continue;
+        }
+        let delay = match state.idempotency.reminder_queue_delay(
+            &pending.msg_id,
+            &pending.from,
+            &pending.to,
+            state
+                .conn_instances
+                .get(&pending.target_conn)
+                .map(String::as_str),
+        ) {
+            Ok(Some(delay)) => delay,
+            Ok(None) => continue,
+            Err(error) => {
+                warn!("reçu de remise illisible, rappel différé : {error}");
+                continue;
+            }
+        };
+        let elapsed = elapsed.saturating_sub(delay);
+        if elapsed < timeout / 3 {
             continue;
         }
         if let Some(level) = deferred_reminder_level(
@@ -19524,6 +19561,12 @@ fn handle_wrapper_message_with_peer(
         WrapperToDaemon::LedgerSearch { request } => {
             wrapper_dispatch::on_ledger_search(request, conn_id, state)
         }
+        WrapperToDaemon::DesktopLimitsRead { query } => Some(desktop_address::limits(
+            conn_id,
+            state,
+            query,
+            crate::instance_settings::default_settings_path(),
+        )),
         WrapperToDaemon::DesktopAddress { request } => {
             Some(desktop_address::handle(conn_id, state, request))
         }
@@ -19537,7 +19580,8 @@ fn handle_wrapper_message_with_peer(
             wrapper_dispatch::on_observed_activity(seq, event, file, conn_id, state)
         }
         WrapperToDaemon::RoleHandshake { .. } => unreachable!("handshake traité avant le dispatch"),
-        request @ WrapperToDaemon::DelegationJournalRead { .. } => Some(
+        request @ (WrapperToDaemon::DelegationJournalRead { .. }
+        | WrapperToDaemon::DelegationContactRead { .. }) => Some(
             native_delegation::closed_journal(state, conn_id, request)
                 .unwrap_or_else(|reason| DaemonToWrapper::DelegationControlRejected { reason }),
         ),

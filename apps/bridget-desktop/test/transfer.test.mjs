@@ -54,7 +54,7 @@ test('un original de plus de 12 Mio se conserve et se transfère sans être inje
   data.write('fin',data.length-3)
   const attached=await w.saveBytes(a.p,'copie.txt',data)
   assert.equal(attached.size,data.length)
-  await assert.rejects(w.saveBytes(a.p,'texte.txt',Buffer.alloc(32*1024*1024+1)),/32 Mio/)
+  await assert.rejects(w.saveBytes(a.p,'image.png',Buffer.alloc(32*1024*1024+1)),/32 Mio/)
   const file=await w.saveBytes(a.p,'texte.txt',data,'t3:historique')
   a.store.message(f.id,'user','Annexe',{files:[file,attached]})
   const preview=await w.piece(a.p,file.id)
@@ -340,4 +340,46 @@ test('une passation ne peut pas faire disparaître la protection Silenio',async 
   await assert.rejects(a.call('prepareTransfer',plan),/Silenio/)
   assert.equal(a.store.getThread(f.id).draft.text,'Conserver ma saisie.')
   assert.equal(b.store.one('SELECT id FROM threads WHERE id=?',f.id),undefined)
+})
+
+test('un original de 50 Mio reste au départ si le poste ancien ne sait pas le lire, puis passe intact',async t=>{
+  const {a,b,f,plan}=await setup(t)
+  const data=Buffer.alloc(50*1024*1024,27)
+  const file=await a.station.service.workspace.saveBytes(a.p,'archives.zip',data)
+  a.store.message(f.id,'user','Dossier',{files:[file]})
+  const manage=a.mesh.manage
+  a.mesh.manage=async(to,q)=>{
+    const result=await manage(to,q)
+    return q.action==='check'?{status:result.status,root:result.root}:result
+  }
+  await assert.rejects(a.call('prepareTransfer',plan),/Mettez à jour/)
+  assert.equal(a.store.one('SELECT count(*) n FROM movements').n,0)
+  a.mesh.manage=manage
+  assert.equal((await a.call('prepareTransfer',plan)).status,'ready')
+  assert.equal((await a.call('commitTransfer',plan)).status,'done')
+  assert.ok(readFileSync(join(b.station.service.workspace.dir,file.id)).equals(data))
+})
+
+test('363 - une pièce directe accompagne son profil par blocs uniquement sur un poste compatible',async t=>{
+  const {a,b,f,plan}=await setup(t)
+  const {truncateSync,writeFileSync}=await import('node:fs')
+  const w=a.station.service.workspace
+  const path=join(a.dir,'archive.zip')
+  writeFileSync(path,'grand fichier')
+  truncateSync(path,50*1024*1024+29)
+  const file=await w.attach(a.p,path)
+  a.store.message(f.id,'user','Grande pièce',{files:[file]})
+  const manage=a.mesh.manage
+  a.mesh.manage=async(to,q)=>{
+    const result=await manage(to,q)
+    return q.action==='check'?{status:result.status,root:result.root,fileBytes:50*1024*1024}:result
+  }
+  await assert.rejects(a.call('prepareTransfer',plan),/Mettez à jour/)
+  assert.equal(a.store.one('SELECT count(*) n FROM movements').n,0)
+  a.mesh.manage=manage
+  assert.equal((await a.call('prepareTransfer',plan)).status,'ready')
+  assert.equal((await a.call('commitTransfer',plan)).status,'done')
+  const dest=b.station.service.workspace
+  await dest.verifySource(file.id)
+  assert.equal(dest.directSource(file.id).digest,w.directSource(file.id).digest)
 })

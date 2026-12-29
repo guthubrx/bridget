@@ -6060,6 +6060,9 @@ pub(crate) async fn route_api_settings_instance_post(
     let reg_path = resolve_target_registry(&state).ok();
     let db_path = resolve_console_introspection_db_path(&state);
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        if body.get("section").and_then(Value::as_str) == Some("limits") {
+            return crate::instance_settings::limits::request(&settings_path, body);
+        }
         let _ = crate::instance_settings::mutate_settings_section_at_path(&settings_path, &body)?;
         build_instance_settings_payload(&settings_path, reg_path.as_deref(), db_path.as_deref())
     })

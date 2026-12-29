@@ -450,6 +450,15 @@ fn guidance156_capture_send_with_information(
     arguments: Value,
     supported: bool,
 ) -> Result<(String, Value), ToolError> {
+    capture_send_capabilities(arguments, supported, true)
+}
+
+fn capture_send_capabilities(
+    arguments: Value,
+    supported: bool,
+    long_message: bool,
+) -> Result<(String, Value), ToolError> {
+    let needs_long = arguments["body"].as_str().is_some_and(|s| s.len() > 65_536);
     let information = arguments.get("intent").and_then(Value::as_str) == Some("information");
     let unlimited =
         arguments["reply_timeout"].as_u64() == Some(crate::delegation::NO_DEADLINE as u64);
@@ -523,7 +532,9 @@ fn guidance156_capture_send_with_information(
                     host: "fixture".into(),
                     db_path: "fixture".into(),
                     instance_id: "fixture".into(),
-                    features: if supported {
+                    features: if supported && long_message {
+                        vec!["desktop_duration_v1".into(), "desktop_long_message_v1".into()]
+                    } else if supported {
                         vec!["desktop_duration_v1".into()]
                     } else {
                         vec![]
@@ -531,7 +542,7 @@ fn guidance156_capture_send_with_information(
                 },
             );
         }
-        if (information || unlimited) && !supported {
+        if (information || unlimited) && !supported || unlimited && needs_long && !long_message {
             assert!(
                 reader.read_line(&mut String::new()).unwrap() == 0,
                 "aucun Send après capacité absente"
@@ -700,6 +711,26 @@ fn guidance156_mcp_queue_egal_absent() {
             .get("intent")
             .is_none()
     );
+}
+
+#[test]
+fn limites363_le_service_qui_recoit_le_message_long_doit_confirmer_sa_capacite() {
+    let body = "é漢🌍".repeat(50_000);
+    let args = json!({"to":"89000000-0000-4000-8000-000000000157", "body":body,
+        "id":"guidance156", "issued_at":1_700_000_000, "reply":true,
+        "reply_timeout":crate::delegation::NO_DEADLINE});
+    assert!(matches!(
+        capture_send_capabilities(args.clone(), true, false),
+        Err(ToolError::Technical {
+            code: "desktop_long_message_upgrade_required",
+            ..
+        })
+    ));
+    let (wire, _) = capture_send_capabilities(args, true, true).unwrap();
+    let WrapperToDaemon::SendIdempotent { message, .. } = decode(&wire).unwrap() else {
+        panic!("envoi absent")
+    };
+    assert_eq!(message.body, body);
 }
 
 #[test]

@@ -180,10 +180,11 @@ test('lecture locale, pièce immuable, Git et refus des évasions',async t=>{
   assert.equal(await work.head(p),null)
 })
 
-test('le modèle local respecte également le refus de transmettre un extrait',t=>{
+test('le modèle local respecte également le refus de transmettre un extrait',async t=>{
   const s=new Store(':memory:'),p=s.project('/projet'),agent=s.agent(p.id,{kind:'local',name:'Local'})
   t.after(()=>s.close())
-  const local=new Local(),f=s.newThread(agent.id)
+  const {prepareLocalHistory}=await import('../main/branches.mjs')
+  const f=s.newThread(agent.id)
   function message(text,version){
     const key=randomUUID()
     s.begin({thread:f.id,kind:'local',key,text,version,payload:{target:agent.id,handoff:s.getThread(f.id).handoff}})
@@ -191,11 +192,11 @@ test('le modèle local respecte également le refus de transmettre un extrait',t
     s.progress(key,'finished',{body:'Réponse '+text})
   }
   message('privé',0)
-  assert.equal(local.history(s,f,agent).length,2)
+  assert.equal((await prepareLocalHistory(s,f,agent)).messages.length,2)
   s.changeTarget(f.id,agent.id,{localModel:'autre'},'')
-  assert.deepEqual(local.history(s,s.getThread(f.id),agent),[])
+  assert.deepEqual((await prepareLocalHistory(s,s.getThread(f.id),agent)).messages,[])
   message('public',1)
-  assert.deepEqual(local.history(s,s.getThread(f.id),agent).map(row=>row.content),['public','Réponse public'])
+  assert.deepEqual((await prepareLocalHistory(s,s.getThread(f.id),agent)).messages.map(row=>row.content),['public','Réponse public'])
 })
 
 test('fermer le bureau attend la dernière notification des terminaux, même repliés',{skip:process.platform!=='darwin'},async t=>{

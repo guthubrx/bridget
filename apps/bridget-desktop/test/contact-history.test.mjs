@@ -1,0 +1,130 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {randomUUID as id} from 'node:crypto'
+import {Bridge,localHost} from '../main/bridge.mjs'
+
+function fixture(){
+  const p={id:id(),identity:id(),root:'/projet'},contact=id(),child=id(),owner=id(),task=id()
+  const a={id:contact,kind:'contact',project:p.id,address:child}
+  const b=new Bridge({store:{must:t=>t==='projects'?p:a}})
+  b.assert=()=>{}
+  const legacy=()=>{throw Object.assign(Error('Commande inconnue',{cause:Error('usage: bridget task')}),{code:'invalid_arguments'})}
+  const row={child,owner,task_id:task,state:'result_available'}
+  const page={agent:child,owner,task_id:task,message_id:'demande',references:['demande'],round:1,
+    question:'Consigne',answer:'Réponse',journal:{agent:child,task_id:task,entries:[
+      {message_id:'demande',event:'update',payload:{kind:'text',content:'Étape'}},
+      {message_id:'privé',event:'update',payload:{kind:'text',content:'Autre mission'}}],
+      next_seq:3,notices:['excerpt_limit: suite']}}
+  const calls=[]
+  b.read=async(project,args)=>{
+    assert.equal(project,p)
+    if(args[1]==='history')return legacy()
+    calls.push(args)
+    if(args[1]==='list')return {items:[row]}
+    assert.deepEqual(args,['task','journal',task,owner,child,args[5],'--json'])
+    return page
+  }
+  return {a,p,b,row,page,calls,legacy,read:(extra={})=>b.subagents(p,{contact,...extra})}
+}
+test('une fiche enregistrée sans projet annoncé retrouve la mission close, y compris au-delà de la première page',async()=>{
+  const {read,calls,page}=fixture()
+  const data=await read({address:id()})
+  assert.equal(data.answer,'Réponse')
+  assert.equal(data.question,'Consigne')
+  assert.deepEqual(data.events.map(e=>e.text),['Étape'])
+  assert.equal(data.more,true)
+  page.journal={...page.journal,entries:[],complete:true,notices:[],next_seq:4}
+  const end=await read({from:data.next,cursor:data.cursor})
+  assert.equal(end.more,false)
+  assert.deepEqual(calls.map(c=>c[1]),['list','journal','journal'])
+  assert.equal(calls.at(-1)[5],'3')
+})
+test('la relecture interdit tout changement de projet, d’adresse, de mission ou de ronde',async()=>{
+  for(const key of ['project','address','task','round','owner','message']){
+    const {read,a,page}=fixture()
+    const {cursor,next}=await read()
+    if(key==='project')a.project=id()
+    if(key==='address')a.address=id()
+    if(key==='task')page.journal.task_id=id()
+    if(key==='round')page.round++
+    if(key==='owner')page.owner=id()
+    if(key==='message')page.message_id=id()
+    await assert.rejects(read({from:next,cursor}))
+  }
+})
+test('aucune ouverture par nom, adresse fournie ou réponse ambiguë',async()=>{
+  const {b,read,row,legacy}=fixture()
+  b.read=async(_,args)=>{
+    if(args[1]==='history')return legacy()
+    assert.equal(args[1],'list')
+    return {items:[row,{...row,task_id:id()}]}
+  }
+  await assert.rejects(read(),/plusieurs missions/i)
+  await assert.rejects(read({from:2,cursor:id()}))
+})
+test('un terminal du projet expose le texte des échanges, jamais les sorties ni la réflexion privée',async()=>{
+  const {b,read,p,a}=fixture()
+  const present={agent_id:a.address,communication_project:{root:p.root,host:localHost},mode:'cli',state:'busy',host:localHost,transport:'unix'}
+  b.rosterRows=async()=>[present]
+  b.read=async(_,args)=>args[1]==='history'?{agent:a.address,unassigned:true}:{agent:a.address,complete:true,entries:[
+    {seq:1,event:'turn_start',payload:{from:'human',body:'Bonjour'}},
+    {seq:2,event:'update',payload:{kind:'reasoning',text:'privé'}},
+    {seq:3,event:'update',payload:{kind:'text',content:'Oui'}},
+    {seq:4,event:'update',payload:{kind:'command',output:'privé'}},
+    {seq:5,event:'turn_start',payload:{from:id(),body:'privé'}},
+    {seq:6,event:'update',payload:{kind:'text',content:'privé'}}
+  ]}
+  const r=await read()
+  assert.deepEqual(r.events.map(e=>e.text),['Bonjour','Oui'])
+  present.communication_project.root='/autre'
+  assert.equal((await read()).unavailable,true)
+})
+test('une mission ancienne ou en cours se lit par son adresse sans parcourir le répertoire global',async()=>{
+  for(const closed of [true,false]){
+    const {b,read,page,a}=fixture()
+    let count=0
+    b.read=async(_,args)=>{
+      assert.deepEqual(args,['task','history',a.address,count++?'3':'1','--json'])
+      return {...page,closed,machine:'atelier'}
+    }
+    const start=await read()
+    assert.equal(start.machine,'atelier')
+    assert.equal(start.closed,closed)
+    assert.equal(start.answer,'Réponse')
+    page.owner=id()
+    await assert.rejects(read({from:start.next,cursor:start.cursor}))
+    assert.equal(count,2)
+  }
+})
+test('un refus ne permet ni recherche globale ni accès au journal brut',async()=>{
+  const {b,read}=fixture()
+  const calls=[]
+  b.read=async(_,args)=>{calls.push(args[1]);throw Error('refus du service')}
+  await assert.rejects(read(),/refus du service/)
+  assert.deepEqual(calls,['history'])
+})
+
+test('les heures et le tour humain suivent la pagination sans lire une autre session du terminal',async()=>{
+  const {b,read,p,a}=fixture()
+  b.rosterRows=async()=>[{agent_id:a.address,communication_project:{root:p.root,host:localHost},
+    mode:'cli',state:'busy',host:localHost,transport:'unix'}]
+  b.read=async(_,args)=>{
+    if(args[1]==='history')return {agent:a.address,unassigned:true}
+    if(args[3]==='1')return {agent:a.address,next_seq:2,notices:['excerpt_limit: suite'],entries:[
+      {seq:1,ts:'2026-12-29T13:00:00Z',session_id:'a',message_id:'question',event:'turn_start',payload:{from:'human',body:'Question'}}
+    ]}
+    return {agent:a.address,complete:true,entries:[
+      {seq:2,ts:1798549201,session_id:'a',message_id:'réponse',event:'update',payload:{kind:'text',text:'Une '}},
+      {seq:3,ts:1798549202,session_id:'a',message_id:'réponse',event:'update',payload:{kind:'text',text:'réponse'}},
+      {seq:4,session_id:'b',event:'update',payload:{kind:'text',text:'autre session'}},
+      {seq:5,session_id:'b',event:'turn_start',payload:{from:'human',body:'Autre question'}},
+      {seq:6,session_id:'b',event:'prompt_dispatched',payload:{from:'agent'}},
+      {seq:7,session_id:'b',event:'update',payload:{kind:'text',text:'autre destinataire'}}
+    ]}
+  }
+  const first=await read()
+  const second=await read({cursor:first.cursor,from:first.next})
+  assert.deepEqual(second.events.map(e=>e.text),['Une réponse','Autre question'])
+  assert.equal(first.events[0].time,Date.parse('2026-12-29T13:00:00Z'))
+  assert.equal(second.events[0].time,1798549201000)
+})

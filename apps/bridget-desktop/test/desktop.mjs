@@ -581,6 +581,11 @@ async function permissionScenario(thread,calls){
   assert.equal((await thread()).jobs.find(j=>j.payload.question==='Mesure des pentes').phase,'decision')
   await click('guide',undefined,'.jobActions ')
   await page.waitForSelector('#modal textarea')
+  // Un collage trop long doit rester intégralement modifiable, sans transmission.
+  await page.focus('#modal textarea')
+  const longGuide='🌍'.repeat(16384)+'a'
+  await page.keyboard.insertText(longGuide)
+  assert.equal(await page.inputValue('#modal textarea'),longGuide)
   await escape()
   await click('delegate')
   await page.fill('#modal [name=task]','Vérifier la continuité avec les façades voisines.')
@@ -764,6 +769,18 @@ async function settingsScenario(ids,calls){
   await click('returnToWork')
   await settings('Machines')
   await shot('20-machines')
+  // Cette fenêtre autonome n'a pas de poste de gestion. Elle doit lire
+  // la règle et ne jamais proposer de la changer avec une commande absente.
+  await settings('Limites')
+  const limits=page.locator('[data-limits-body]')
+  await limits.getByText('Sans plafond',{exact:true}).waitFor()
+  assert.match(await limits.innerText(),/Lecture seule/)
+  assert.equal(await limits.locator('form,button').count(),0)
+  await shot('20a-limites')
+  await page.selectOption('select[name=rule]','work_seconds')
+  await limits.getByText('Sans plafond',{exact:true}).waitFor()
+  assert.match(await limits.innerText(),/Lecture seule/)
+  assert.equal(await limits.locator('form').count(),0)
   await settings('Exécution')
   await page.waitForSelector('.defaultRow')
   await page.locator('.defaultRow').first().click()

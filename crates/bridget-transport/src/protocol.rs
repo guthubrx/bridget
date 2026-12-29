@@ -201,6 +201,41 @@ pub struct PersonalPacket {
     pub body: String,
 }
 
+/// Le poste n'envoie ni identité d'opérateur ni chemin de projet au maître.
+/// Version de consultation uniquement. Une mutation de réglage ne passe pas ici.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopLimitsQuery {
+    pub rule: String,
+    pub target: DesktopLimitTarget,
+    pub operation: DesktopLimitRead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "level", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopLimitTarget {
+    Instance {},
+    Project {},
+    Profile {
+        profile: String,
+        generation: i64,
+        address: String,
+        revision: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopLimitRead {
+    Read {},
+    Preview {
+        revision: u64,
+        choice: serde_json::Value,
+    },
+}
+
 /// Seule la liaison authentifiée du projet peut demander une réservation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -288,6 +323,7 @@ pub enum ClientCapability {
     CommunicationProjectsV1,
     DesktopThreadProjectV1,
     DesktopAddressV1,
+    DesktopLimitsReadV1,
     SendIdempotent,
     /// Dépôt silencieux251 ; doit être négocié avant toute émission.
     SendInformationV1,
@@ -2960,6 +2996,13 @@ pub enum AutoDelegateWorkload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoDelegateV2 {
+    /// Portée du réglage personnel, contrôlée par le maître, sans octroi de droits.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_optional"
+    )]
+    pub desktop_work: Option<DesktopLimitTarget>,
     pub request_id: String,
     /// Accord humain explicite déjà reçu pour cette mission seulement.
     /// Aucun droit de fichier, compte nouveau ou budget supplémentaire.
@@ -7261,6 +7304,11 @@ pub enum WrapperToDaemon {
         request: LedgerReadRequest,
     },
     /// L'opérateur et le projet sont déterminés par le maître.
+    #[serde(rename = "desktop_limits_read")]
+    DesktopLimitsRead {
+        query: DesktopLimitsQuery,
+    },
+    /// Réservation et courrier du profil.
     #[serde(rename = "desktop_address")]
     DesktopAddress {
         request: DesktopAddressRequest,
@@ -7411,6 +7459,14 @@ pub enum WrapperToDaemon {
         version: u16,
         state: String,
         limit: u32,
+    },
+    /// Consultation humaine par l'adresse unique de l'enfant, dans son projet d'origine.
+    #[serde(rename = "delegation_contact_read")]
+    DelegationContactRead {
+        version: u16,
+        child: String,
+        project_root: String,
+        from_seq: u64,
     },
     /// Consultation humaine d'une mission close, liée au dossier d'origine.
     #[serde(rename = "delegation_journal_read")]
@@ -8416,6 +8472,11 @@ pub enum DaemonToWrapper {
     DesktopInboxProfiles {
         profiles: Vec<String>,
         more: bool,
+    },
+    #[serde(rename = "desktop_limits_result")]
+    DesktopLimitsResult {
+        query: DesktopLimitsQuery,
+        view: serde_json::Value,
     },
     #[serde(rename = "desktop_address_result")]
     DesktopAddressResult {

@@ -203,7 +203,7 @@ function openDesktop(){
       const item=await (shared?service.call('piece',request):service.commands.piece(request))
       const {filePath,canceled}=await dialog.showSaveDialog(win,{title:'Enregistrer une copie',defaultPath:basename(item.name)})
       if(canceled||!filePath)return false
-      await exportPiece(join(dir,'pieces'),file,item.size,filePath)
+      await exportPiece(join(dir,'pieces'),file,item.size,filePath,item.digest)
       return true
     },
     openDocument:payload=>externalDocument(app,payload),

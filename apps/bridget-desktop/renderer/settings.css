@@ -72,6 +72,7 @@
   #desktop .sk-modal{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);height:calc(100dvh - 16px)}
   #desktop .sk-head{align-items:flex-start;padding:12px 14px;gap:8px}
   #desktop .sk-head-desc{line-height:1.4}
+  #desktop [data-limits-body],#desktop [data-limits-body] form.stack{gap:10px}
   #desktop .sk-nav{min-height:0;max-height:min(225px,34dvh)}
   #desktop .sk-nav-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));overflow:auto;scrollbar-width:thin;padding:5px 10px 8px;min-height:44px}
   #desktop .sk-nav-btn{padding:7px;min-height:36px}
@@ -143,6 +144,9 @@ html[data-mode=light] .silenioPill.isActive>svg{color:#6936cb}
 /* Le panneau hérite du même agrandissement que les fils. */
 #desktop .sk-nav-btn,#desktop .sk-search-input{font-size:.78125rem}
 #desktop .sk-nav-btn{min-height:2rem;height:auto}
+@media (min-width:721px){
+  #desktop .sk-nav-btn{min-height:1.84rem;padding-block:5px}
+}
 #desktop .sk-group-lbl{font-size:.6875rem}
 .preferences:has(.fontChoice){gap:13px}
 .fontChoice{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;container:fontRow / inline-size}

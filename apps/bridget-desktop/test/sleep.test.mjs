@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { Waiting } from '../main/waiting.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
 import { Bridge,missionArgs,taskProgress,localHost } from '../main/bridge.mjs'
@@ -312,6 +313,7 @@ test('une panne pendant la clôture du refus ne laisse pas de reprise isolée',a
 test('la file pleine préserve les vingt messages et le refus certain',async t=>{
   const b=bench(t),first=await b.send('Contexte')
   await b.finish(first)
+  b.s.waiting=new Waiting(b.s,thread=>thread===b.f.id?20:null)
   const call=b.actions.bridge.call
   b.actions.bridge.call=async(p,n,args)=>{
     if(args.resume_task_id)for(let i=0;i<20;i++)b.s.waiting.add({thread:b.f.id,target:b.f.target,text:String(i)})
@@ -829,6 +831,74 @@ test('service363 réveil en Fast sur le seul compte choisi, sans redemander le m
   }
   await b.finish(second)
 })
+
+test('la remise vérifie toute la file sans charger le texte des cent messages suivants',async t=>{
+  const {s,f,actions,started}=bench(t)
+  const insert=s.db.prepare('INSERT INTO waiting (id,thread,target,text,position,created) VALUES(?,?,?,?,?,?)')
+  const ids=Array.from({length:101},()=>randomUUID())
+  for(const [i,id] of ids.entries())insert.run(id,f.id,f.target,'Texte '+i,i,Date.now())
+  s.waiting.mark(ids.at(-1),'unknown','Réception à contrôler')
+  const list=s.waiting.list.bind(s.waiting)
+  let read=0
+  s.waiting.list=thread=>{
+    const rows=list(thread)
+    read+=rows.length
+    return rows
+  }
+  s.waiting.capacity=()=>100
+  assert.equal(s.waiting.full(f.id),true)
+  await actions.releaseNext(f.id)
+  assert.equal(started().length,0)
+  assert.equal(read,0,'aucun chargement intégral pour vérifier le seuil ou le départ')
+  assert.equal(s.waiting.first(f.id).id,ids[0])
+  assert.equal(s.waiting.busy(f.id,ids.at(-1)),false)
+  assert.equal(s.waiting.busy(f.id,ids[0]),true)
+  assert.deepEqual(list(f.id).map(r=>r.id),ids)
+})
+
+test('363 - une autre page peut passer en tête sans déplacer un autre fil',t=>{
+  const {s,f}=bench(t)
+  const add=(thread,text)=>s.waiting.add({thread:thread.id,target:thread.target,text})
+  const other=s.newThread(f.agent,'Séparé')
+  const untouched=add(other,'Autre conversation')
+  const ids=Array.from({length:42},(_,i)=>add(f,'En attente '+i).id)
+  const last=s.waiting.page(f.id,40)
+  assert.equal(last.waitingPage.first,ids[0])
+  assert.deepEqual(last.waiting.map(r=>r.id),ids.slice(40))
+  s.waiting.move(last.waiting[1].id,last.waitingPage.first)
+  ids.unshift(ids.pop())
+  assert.equal(s.waiting.first(f.id).id,ids[0])
+  s.run('UPDATE waiting SET position=30 WHERE id=?',ids[4])
+  s.waiting.move(ids[11],ids[4])
+  ids.splice(4,0,...ids.splice(11,1))
+  assert.throws(()=>s.waiting.move(ids[0],untouched.id),/position/)
+  s.waiting.move(ids[0])
+  ids.push(ids.shift())
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),ids)
+  assert.deepEqual(s.waiting.list(other.id),[untouched])
+})
+
+for(const awake of [true,false]){
+  test('363 - une consigne à la limite préserve la mission '+(awake?'éveillée':'endormie')+' et son brouillon en cas de dépassement',async t=>{
+    const b=bench(t),first=await b.send('Calcul initial')
+    await b.finish(first)
+    b.sim.awake=awake
+    const exact='🌍'.repeat(16384)
+    const draft=text=>b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text,files:[]})
+    draft(exact+'a')
+    await assert.rejects(b.send(exact+'a'),/64 Kio.*1 octet\./)
+    assert.equal(b.s.getThread(b.f.id).draft.text,exact+'a')
+    assert.equal(b.started().length,1)
+    assert.equal(b.s.job(first.key).phase,'finished')
+    draft(exact)
+    await b.send(exact)
+    assert.equal(b.started().length,2)
+    const [action,args]=b.started()[1]
+    assert.equal(action,awake?'bridget_task_continue':'bridget_auto_delegate')
+    assert.equal(awake?args.task_id:args.resume_task_id,s_task(b,first))
+    assert.equal(args.task,exact)
+  })
+}
 
 for(const incident of ['compatible','local disponible','indisponible','non associé','service expiré'])test(
   'reprise avec capture sur plusieurs postes, poste initial '+incident,async t=>{

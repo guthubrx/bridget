@@ -1,3 +1,4 @@
+import {queuePolicy} from '../main/queue-policy.mjs'
 // Deux Bureaux fictifs, un moteur privé, aucun compte ni réseau extérieur.
 // L'horloge de mesure est celle du même processus pour les deux extrémités.
 import {checkDelays} from './delais.mjs'
@@ -65,6 +66,20 @@ try{
       return store.pref('personalAddress:'+fork.agent).receipt
     }
     const first=await sync()
+    const checkQueue=await queuePolicy(store,bridge,fork.id)
+    assert.deepEqual(checkQueue(),{})
+    const rule={project:sender.id,level:'agent',profile:fork.agent,generation:0,rule:'work_seconds'}
+    const initial=await bridge.limitInfo(sender,rule)
+    assert.equal(initial.effective.source,'factory')
+    assert.equal(initial.effective.choice.mode,'off')
+    const preview=await bridge.limitInfo(sender,{...rule,preview:{revision:initial.revision,choice:{mode:'warn',value:3600}}})
+    assert.equal(preview.effective.choice.value,3600)
+    assert.equal(preview.effective.source,'agent')
+    assert.deepEqual(await bridge.limitInfo(sender,rule),initial)
+    const target={level:'profile',profile:fork.agent,generation:0,address:first.address,revision:first.revision}
+    await assert.rejects(bridge.call(recipient,'desktop_limits_read',{target,rule:rule.rule,operation:{action:'read'}}),/profil/)
+    await assert.rejects(bridge.call(sender,'desktop_limits_read',{target,rule:rule.rule,operation:{action:'set'}}),
+      error=>error.code==='invalid_arguments')
     // Contrat de la vraie liaison et du service privé, sans démarrer de mission.
     const guard={task_id:randomUUID(),round:8,idle_deadline_at:Math.floor(Date.now()/1000)+60}
     await assert.rejects(bridge.call(sender,'desktop_release_idle',{...guard,operation:'cancel'}),
@@ -267,8 +282,38 @@ try{
     checkDelays(summary,{admission:null,remise:!reconnect&&n>=100?300:null,
       confirmation:null,confirmationBureau:reconnect?3000:null,storage:n>=100?150:null},n)
   }
+  // Mesurer les petits envois séparément. La saisie maximale doit aussi
+  // franchir la liaison et le journal sans être raccourcie ni dédoublée.
+  if(repeat){
+    const actions=new Actions({store,bridge,workspace:{content:async()=>[]},emit:()=>{}})
+    const f=store.newThread(target.id),key=randomUUID(),wait=Promise.withResolvers()
+    const text='𐐷'.repeat(149999)+'Z'
+    const before=seen.size
+    pending.set(key,{project:recipient.id,resolve:wait.resolve})
+    const job=await actions.send({thread:f.id,target:f.target,version:f.version,key,text,scope})
+    assert.equal(job.phase,'accepted',job.details.reason)
+    const timer=setTimeout(()=>wait.reject(Error('Texte long non reçu')),4000)
+    const {m}=await wait.promise.finally(()=>clearTimeout(timer))
+    pending.delete(key)
+    assert.equal(m.from,owner)
+    assert.equal(m.to,address)
+    assert.ok(m.body.includes(text),'le texte intégral doit parvenir au bon destinataire')
+    assert.ok(m.body===job.payload.args.body,'le corps reçu diffère de la demande')
+    const same=await bridge.call(sender,'bridget_send',job.payload.args)
+    assert.equal(same.status,'accepted')
+    assert.equal(same.id,key)
+    const proof=await bridge.call(sender,'bridget_ledger',{action:'read',id:key,target:address,
+      digest:createHash('sha256').update(m.body).digest('hex')})
+    assert.equal(proof.delivery_status,'recu')
+    assert.equal(proof.sender,owner)
+    assert.equal(proof.target,address)
+    await actions.journals.get(key)?.promise
+    assert.deepEqual(unexpected,[])
+    assert.equal(seen.size,before+1)
+    console.log('150 000 caractères, dernier caractère et reçu unique vérifiés.')
+  }
   assert.equal(pending.size,0)
-  assert.equal(seen.size,reconnect?count:2*count+Math.min(count,4)+(repeat?3:0))
+  assert.equal(seen.size,reconnect?count:2*count+Math.min(count,4)+(repeat?4:0))
 }finally{
   assert.equal(await bridge.close(),true)
   store.close()

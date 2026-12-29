@@ -21,6 +21,7 @@ import { readRequest, checkRequest, checkAnchors, json, replyFailure, handleRemo
 import { browserControls } from './browser-control.mjs'
 import { Devices, createPortal } from './web.mjs'
 import { anchorScope,localReferences,verifiedLinks } from './anchors.mjs'
+import { limitChanges,administerLimit } from './limit-change.mjs'
 import { accountManager } from './accounts.mjs'
 import { checkOverview,readIsolated,accountRequest as localAccounts } from './overview.mjs'
 import { ArchiveSync } from './sync.mjs'
@@ -31,17 +32,17 @@ import { Tracer } from './tracer.mjs'
 import { defaultSystemCacheRoot, isStandardProfileDir, runRetention } from './retention.mjs'
 
 const modifying=new Set(['profileWake','writeCode','agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
-  'send','previewProtected','sendProtected','fork','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
+  'send','previewProtected','sendProtected','fork','missionDialogue','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
   'silenioSetKey','silenioClearKey','silenioSaveScope','silenioForget','silenioRestoreMessage'])
 const threadFieldByCommand=new Map([
   ['send','thread'],['previewProtected','thread'],['sendProtected','thread'],['held','thread'],['queueOffline','thread'],['attachIncoming','thread'],
-  ['draft','id'],['appendExcerpt','id'],['editThread','id'],['removeThread','id'],['changeTarget','id'],['back','id'],['link','id'],['fork','id']
+  ['draft','id'],['appendExcerpt','id'],['editThread','id'],['removeThread','id'],['changeTarget','id'],['back','id'],['link','id'],['fork','id'],['missionDialogue','thread']
 ])
 const MAX_STREAMS_PER_DEVICE=6
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
 // le statut et les notifications restent disponibles, sans différer un envoi.
-const readsJournal=new Set(['profileWake','profileWakeInfo','migrationPreview','profileMailbox','tree','thread','list','findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
+const readsJournal=new Set(['profileWake','profileWakeInfo','migrationPreview','limitInfo','profileMailbox','tree','thread','list','findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
 
 export async function listen(server,...args){
   server.listen(...args)
@@ -155,7 +156,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         return navigation.handle(q.params,device||'desktop')
       }
       // Le dernier poste contrôle lui-même la destination, y compris derrière le portail.
-      if(modifying.has(q.name)||['profileWakeInfo','migrationPreview','profileMailbox','seen','upload','uploadPart','view','decision','voiceFollow','layouts'].includes(q.name))
+      if(modifying.has(q.name)||['profileWakeInfo','migrationPreview','limitInfo','profileMailbox','seen','upload','uploadPart','view','decision','voiceFollow','layouts'].includes(q.name))
         requireThat(q.params._expectedStation===id,'Poste non confirmé. Actualisez le Bureau avant de continuer.')
       if(Object.hasOwn(q.params,'_expectedStation')){
         const {_expectedStation,...params}=q.params
@@ -207,6 +208,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       }
     }
     const reports=new Map()
+    const changeLimit=limitChanges()
     const subscription=accountManager(accountRequest)
     const resolving=new Map()
     const journalMemo={} // Local à ce profil, jamais transmis au poste demandeur.
@@ -229,6 +231,12 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       if(q.action==='vault'||q.action==='vaultDeliver'){
         requireThat(vault,'Le coffre est indisponible sur ce poste.')
         return vault.admin(from,q)
+      }
+      if(q.action==='limitChange'){
+        requireThat(!closing&&control&&id===config.measurements&&config.tools===true&&portal?.requireSSO===true&&
+          (from===id||!q.device),'Gestion réservée au poste de contrôle.')
+        active++
+        return administerLimit(accountRequest,q.params).finally(()=>{active--})
       }
       if(q.action==='subscription'){
         requireThat(control&&id===config.measurements&&config.tools===true&&portal?.requireSSO===true&&
@@ -409,6 +417,21 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       const target=q.station||id
       requireThat(!Object.hasOwn(q.params,'_expectedStation')||q.params._expectedStation===target,
         'Le poste demandé ne correspond plus au destinataire. Action annulée, rouvrez le fil.')
+      if(q.name==='limitChange'){
+        const {_expectedStation,...params}=q.params
+        requireThat(!closing&&_expectedStation===target&&stationId(config.measurements)&&
+          (!device||config.tools===true&&portal?.requireSSO===true&&id===config.measurements),
+          'Ouvrez le bureau de gestion et vérifiez le poste choisi.')
+        active++
+        const manager=config.measurements
+        return changeLimit({actor:JSON.stringify([id,device||null]),station:target,manager,params,
+          inspect:selection=>invoke({name:'limitInfo',station:target,params:{...selection,_expectedStation:target}},device),
+          manage:command=>{
+            requireThat(!closing&&manager===config.measurements,'Vérifiez le poste de gestion avant de continuer.')
+            return manage(manager,{action:'limitChange',params:command,device:device||''})
+          }
+        }).finally(()=>{active--})
+      }
       if(q.name==='browserControl'){
         requireThat(!device&&!q.station,'Autorisez le navigateur sur le Mac.')
         return controls.set(q.params)

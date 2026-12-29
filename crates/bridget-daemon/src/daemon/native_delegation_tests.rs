@@ -27072,6 +27072,10 @@ fn spec255_capacity_guidance_follows_observed_receipt_without_creating_work() {
         assert_eq!(view["code"], "resource_saturated");
         assert_eq!(view["detail"]["admission"]["state"], expected);
         assert!(view["detail"]["admission"]["task_id"].is_null());
+        assert_eq!(
+            super::super::native_graphs::closed_capacity_refusal(&view, &request.request_id),
+            expected == "refused"
+        );
         let recovery = view["detail"]["recovery"].as_str().unwrap();
         assert!(recovery.contains("detail.admission.recovery"));
         assert!(!recovery.contains("nouvelle request_id"));
@@ -34452,4 +34456,359 @@ fn inc551a7f3c_confinement_receipt_distinguishes_incompatible_and_unknown_target
     assert_eq!(projection["cause"], "multiple");
     assert_eq!(projection["checks"].as_array().unwrap().len(), 3);
     assert_eq!(mixed["detail"]["probe_checks"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn limites363_duree_figee_sans_modification_du_recu_ou_de_la_demande() {
+    let (st, config, _rx, _reader) = fixture("duree-production");
+    let path = st.fixture_root.as_ref().unwrap().0.join("settings.json");
+    let state = Arc::new(Mutex::new(st));
+    let change = |revision, choice: Value| {
+        crate::instance_settings::limits::request(&path,json!({"section":"limits","action":"set","scope":{},"rule":"work_seconds","revision":revision,"choice":choice})).unwrap();
+        refresh_work_rules(&state);
+    };
+    let admit = |name: &str, secs| {
+        let mut st = state.lock().unwrap();
+        let req = request_delai_150(name, secs);
+        let receipt = handle_locked("conn-1", req.clone(), &mut st).unwrap();
+        let task = st
+            .delegation_store
+            .get(receipt["task_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.request, req);
+        task
+    };
+    change(0, json!({"mode":"limit","value":39600}));
+    let first = admit("travail-long", None);
+    assert_eq!(deadline_from(&first, 7), 39607);
+    let short = admit("travail-court", Some(65));
+    assert_eq!(deadline_from(&short, 7), 72);
+    change(1, json!({"mode":"off"}));
+    let same = admit("travail-long", None);
+    assert_eq!(same.task_id, first.task_id);
+    assert_eq!(deadline_from(&same, 7), 39607);
+    let free = admit("travail-libre", None);
+    assert_eq!(deadline_from(&free, 7), i64::MAX);
+    let mut broken = path.as_os_str().to_os_string();
+    broken.push(".limits");
+    std::fs::write(broken, b"{").unwrap();
+    refresh_work_rules(&state);
+    assert_eq!(admit("travail-long", None).task_id, first.task_id);
+    let mut st = state.lock().unwrap();
+    assert_eq!(
+        handle_locked("conn-1", request("travail-inconnu"), &mut st).unwrap_err(),
+        "work_limits_unavailable"
+    );
+    cleanup(&config);
+}
+
+#[test]
+#[cfg(not(feature = "operator-recovery"))]
+fn limites363_admission_reelle_du_fil_garde_la_duree_et_rejette_une_ancienne_adresse() {
+    use crate::agent_profile::{
+        AgentProfileStore,
+        personal::{ProfileBinding, project_scope},
+    };
+    use bridget_transport::protocol::{
+        CommunicationProjectSource, DesktopLimitTarget, IdentityCredential,
+    };
+    let (shared, config, _rx, _reader, mut auto, _root) = routing168_fixture(1);
+    let cwd = PathBuf::from(&auto.cwd)
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (host, root) = desktop_client(&shared, "conn-1", "instance-1");
+    crate::mcp_identity::save_credential(
+        &root,
+        OWNER,
+        "instance-1",
+        IdentityCredential::new("cle-du-client".into()),
+    )
+    .unwrap();
+    let conn = "bureau-mission";
+    {
+        let mut st = shared.lock().unwrap();
+        st.delegation_store.set_operator_host(&host, true).unwrap();
+        st.conn_names.insert(conn.into(), OWNER.into());
+        st.conn_instances.insert(conn.into(), "instance-1".into());
+        st.auxiliary_connections.insert(conn.into());
+    }
+    announce_communication_project(
+        &shared,
+        "conn-1",
+        &cwd,
+        CommunicationProjectSource::Git,
+        &host,
+        None,
+    );
+    let (scope, path) = {
+        let st = shared.lock().unwrap();
+        let project = super::super::agent_communication_project(&st, OWNER).unwrap();
+        (
+            project_scope(&project).unwrap(),
+            st.fixture_root.as_ref().unwrap().0.join("settings.json"),
+        )
+    };
+    let mut store = AgentProfileStore::open(&config.db_path).unwrap();
+    let profile = uuid::Uuid::new_v4().to_string();
+    let work = uuid::Uuid::new_v4().to_string();
+    let binding = ProfileBinding {
+        operator: OWNER,
+        project: &scope,
+        profile: &profile,
+        generation: 0,
+    };
+    let address = store.reserve_personal_address(binding).unwrap();
+    let change = |revision, secs| {
+        crate::instance_settings::limits::request(&path,json!({"section":"limits","action":"set","scope":{"project":scope,"agent":address.address,"work":work},"rule":"work_seconds","revision":revision,"choice":{"mode":"limit","value":secs}})).unwrap();
+        refresh_work_rules(&shared);
+    };
+    change(0, 36000);
+    auto.cwd = cwd;
+    auto.request_id = uuid::Uuid::new_v4().to_string();
+    auto.reply_timeout = Some(0);
+    auto.desktop_work = Some(DesktopLimitTarget::Profile {
+        profile: profile.clone(),
+        generation: 0,
+        address: address.address.clone(),
+        revision: address.revision,
+        work: Some(work.clone()),
+    });
+    routing168_service(&shared, "http://127.0.0.1:1/v1/systemone");
+    let submit = |request: &AutoDelegateV2| {
+        admit_auto_routing(conn, request, None, None, None, None, &shared)
+    };
+    let first = submit(&auto).unwrap();
+    let id = first["task_id"].as_str().unwrap();
+    let read = || {
+        shared
+            .lock()
+            .unwrap()
+            .delegation_store
+            .get(id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(read().reply_timeout, Some(36000));
+    change(1, 60);
+    assert_eq!(submit(&auto).unwrap()["task_id"], id);
+    assert_eq!(read().reply_timeout, Some(36000));
+    store.set_personal_archive(binding, &address, true).unwrap();
+    assert_eq!(submit(&auto).unwrap()["task_id"], id);
+    let mut next = auto.clone();
+    next.request_id = uuid::Uuid::new_v4().to_string();
+    assert_eq!(submit(&next).unwrap_err(), "desktop_work_unconfirmed");
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .delegation_store
+            .auto_admission_receipt(OWNER, &next.request_id)
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+    cleanup(&config);
+}
+
+#[test]
+fn limites363_arret_du_pair_classe_la_remise_sans_rejouer_et_accepte_un_recu_tardif() {
+    let (mut st, config, rx, _reader) = fixture("pair-stop");
+    let view = handle_locked("conn-1", request("pair-stop"), &mut st).unwrap();
+    let mut task = st
+        .delegation_store
+        .get(view["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    spawn_task(&mut st, &mut task).unwrap();
+    let ManagedSupervisorCommand::Start { stop, .. } = rx.try_recv().unwrap() else {
+        panic!("démarrage attendu")
+    };
+    let instance = task.child_instance.clone().unwrap();
+    let now = unix_timestamp();
+    let scope = st.idempotency.supervisor_scope().unwrap();
+    let mut saved = Vec::new();
+    for kind in [
+        "pair",
+        "confirme",
+        "autre-instance",
+        "autre-agent",
+        "hors-file",
+        "ferme",
+        "sans-reponse",
+        "execution",
+        "clos-apres",
+    ] {
+        let target = if kind == "autre-agent" {
+            "autre"
+        } else {
+            &task.child
+        };
+        let mut msg = bridget_core::BridgetMessage::new("emetteur", target, "secret-du-message");
+        msg.reply = kind != "sans-reponse";
+        let key = IdempotencyKey::new(scope.clone(), OperationKind::Send, &msg.id).unwrap();
+        let canonical = canonical_send(&key.issuer_scope, &key.idempotency_key, &msg, now);
+        let Reservation::Prepared { expires_at } = st
+            .idempotency
+            .reserve(
+                &key,
+                &canonical,
+                now,
+                CLIENT_IDEMPOTENCY_HORIZON_SECS,
+                now,
+                CLIENT_ISSUED_AT_TOLERANCE_SECS,
+            )
+            .unwrap()
+        else {
+            panic!("clé neuve attendue")
+        };
+        let mut envelope = serde_json::to_value(&msg).unwrap();
+        if kind != "hors-file" {
+            envelope["_delivery_mode"] = json!(crate::mcp::QUEUED_PEER_BUSY_MODE);
+        }
+        let delivery = crate::idempotency::SendDelivery {
+            delivery_id: format!("pair-{kind}"),
+            recipient_instance_id: if kind == "autre-instance" {
+                "autre".into()
+            } else {
+                instance.clone()
+            },
+            delivery_generation: 52,
+            expires_at,
+            message_bytes: serde_json::to_vec(&envelope).unwrap(),
+        };
+        let tracking = msg.reply.then(|| crate::idempotency::ReplyTracking {
+            request_id: msg.id.clone(),
+            sender: msg.from.clone(),
+            target: msg.to.clone(),
+            created_at: now,
+            deadline_at: now + 1800,
+        });
+        let link = (kind == "execution").then(|| crate::idempotency::DeliveryExecutionLink {
+            delivery_id: delivery.delivery_id.clone(),
+            submission_id: msg.id.clone(),
+            execution_id: Uuid::new_v4().to_string(),
+        });
+        st.idempotency
+            .begin_send_delivery_with_guidance(
+                &key,
+                &delivery,
+                tracking.as_ref(),
+                link.as_ref(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        if kind == "confirme" {
+            st.idempotency
+                .acknowledge_send_delivery(&delivery.delivery_id, &instance, 52)
+                .unwrap();
+        }
+        if kind == "ferme" {
+            st.store.cancel_request(&msg.id, &msg.from, None).unwrap();
+        }
+        saved.push((kind, key));
+    }
+    let shared = Arc::new(Mutex::new(st));
+    let (done, observer) = observer_arrets_152(vec![stop]);
+    cancel_tree(&shared, &task);
+    done.send(()).unwrap();
+    assert_eq!(observer.join().unwrap(), vec![true]);
+    cancel_tree(&shared, &task);
+    let mut st = shared.lock().unwrap();
+    assert!(
+        st.delegation_store
+            .get(&task.task_id)
+            .unwrap()
+            .unwrap()
+            .cleanup_done
+    );
+    for (kind, key) in &saved {
+        let row = st.idempotency.stored_send_delivery(key).unwrap().unwrap();
+        assert_eq!(
+            row.phase,
+            match *kind {
+                "pair" | "ferme" | "sans-reponse" | "clos-apres" => "indeterminate",
+                "confirme" => "acked",
+                _ => "dispatching",
+            },
+            "{kind}"
+        );
+    }
+    assert_eq!(
+        st.idempotency
+            .pending_orphan_emitter_notices()
+            .unwrap()
+            .len(),
+        2
+    );
+    let late = saved
+        .iter()
+        .find(|(kind, _)| *kind == "clos-apres")
+        .unwrap();
+    st.store
+        .cancel_request(&late.1.idempotency_key, "emetteur", None)
+        .unwrap();
+    let notices = st.idempotency.pending_orphan_emitter_notices().unwrap();
+    assert_eq!(notices.len(), 1);
+    let (id, sender, body) = &notices[0];
+    assert_eq!(id, "pair-pair");
+    assert_eq!(sender, "emetteur");
+    assert!(body.contains(&saved[0].1.idempotency_key) && !body.contains("secret-du-message"));
+    assert!(
+        st.idempotency
+            .acknowledge_send_delivery(id, &instance, 53)
+            .is_err()
+    );
+    st.idempotency
+        .acknowledge_send_delivery(id, &instance, 52)
+        .unwrap();
+    assert_eq!(
+        st.idempotency
+            .stored_send_delivery(&saved[0].1)
+            .unwrap()
+            .unwrap()
+            .phase,
+        "acked"
+    );
+    assert!(
+        st.idempotency
+            .pending_orphan_emitter_notices()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        st.store
+            .get_request(&saved[0].1.idempotency_key)
+            .unwrap()
+            .unwrap()
+            .state,
+        "open"
+    );
+    // Après expiration, la demande close reste silencieuse. Les avis
+    // ordinaires, même sans ligne de remise, restent consultables.
+    st.store
+        .connection()
+        .execute(
+            "INSERT INTO orphan_emitter_notices(delivery_id,sender,body,created_at)
+             VALUES('autre-avis','emetteur','avis ordinaire',?1)",
+            [now],
+        )
+        .unwrap();
+    let expiry = now + CLIENT_IDEMPOTENCY_HORIZON_SECS + 1;
+    assert!(st.idempotency.purge_expired_sends(expiry, 0).unwrap() > 0);
+    assert!(
+        st.idempotency
+            .stored_send_delivery(&late.1)
+            .unwrap()
+            .is_none()
+    );
+    let remaining = st.idempotency.pending_orphan_emitter_notices().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0, "autre-avis");
+    drop(st);
+    cleanup(&config);
 }
