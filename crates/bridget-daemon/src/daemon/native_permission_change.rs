@@ -127,6 +127,9 @@ fn message(code: &str) -> String {
     let Some((_, changes)) = detail(code) else {
         return "Le lancement de cette mission a été refusé pendant le contrôle des permissions. Le détail de la différence n’a pas été conservé. Ce message ne déclare pas tout Bridget ou le serveur indisponible.".into();
     };
+    if code == "permission_changed:before_release_parent:run_id" {
+        return "Vérifiez le reçu de cette mission avant toute reprise. Le tour de travail du demandeur a changé avant la première remise. Cette différence seule ne prouve aucun retrait de droits. Conservez la clé et le dossier. Pour un plan, vérifiez aussi la relève de cette étape avant de demander un autre départ.".into();
+    }
     let labels: Vec<_> = changes
         .iter()
         .map(|field| match *field {
@@ -309,6 +312,17 @@ mod tests {
             assert!(!advice.contains("tout est disponible"));
             assert!(!advice.contains("aucun blocage"));
         }
+        let turn = failure("permission_changed:before_release_parent:run_id");
+        assert!(
+            turn["message"]
+                .as_str()
+                .unwrap()
+                .contains("avant la première remise")
+        );
+        assert!(
+            !message("permission_changed:before_release_parent:run_id,revision")
+                .contains("Cette différence seule")
+        );
         let legacy = failure("permission_changed");
         assert!(
             legacy["message"]

@@ -2198,8 +2198,23 @@ fn spec174_child_answer_invalidated_after_decision_is_visible() {
 
 #[test]
 fn spec184_slow_release_confirmation_keeps_existing_task() {
+    check_remote_release(false);
+}
+
+#[test]
+fn inc07d9057f_first_release_survives_parent_turn_during_worker_start() {
+    check_remote_release(true);
+}
+
+fn check_remote_release(turn_change: bool) {
+    use crate::daemon::native_graphs::{init_map_state, launch};
     use bridget_transport::protocol::*;
-    let fixture = RequestFixture155::with_remote_start("r184-slow-release", true, false);
+    let label = if turn_change {
+        "r:dessin:map:0:new"
+    } else {
+        "r184-slow-release"
+    };
+    let fixture = RequestFixture155::with_remote_start(label, true, false);
     let parent = fixture
         .task
         .permission_snapshot
@@ -2247,6 +2262,32 @@ fn spec184_slow_release_confirmation_keeps_existing_task() {
             },
         );
     }
+    let graph = turn_change.then(|| {
+        let mut map = init_map_state(&GraphMapSpec {
+            items: vec!["lot fictif".into()],
+            max_concurrency: 1,
+            reuse_workers: false,
+            fail_fast: false,
+        });
+        map.items[0].state = "launching".into();
+        map.items[0].worker_slot = Some(0);
+        map.worker_slots[0].busy = true;
+        let mut initial = parent.clone();
+        initial.run_id = "plan-initial".into();
+        let graph: crate::delegation::NativeGraphRecord = serde_json::from_value(json!({
+            "graph_id":"graph-07d9","owner":fixture.task.owner,"owner_instance":fixture.task.owner_instance,
+            "request_id":"r","on_failure":"stop_dependents","notify_policy":"on_graph_done_or_failure",
+            "state":"running","topological_order":["dessin"],"created_at":1,"updated_at":1,
+            "attested_permissions":initial,
+            "steps":[{"step_id":"dessin","depends_on":[],"when":"all_succeeded","pass_dependency_results":true,
+                "git_join_only":false,"blackboard_reads_injected":0,"blackboard_writes_applied":0,"metrics_recorded":false,
+                "delegation":{"request_id":"r:dessin","task":"Dessin fictif","cwd":"/tmp"},"state":"running","map_state":map}]
+        })).unwrap();
+        let mut st = fixture.state.lock().unwrap();
+        st.graph_launching_steps.insert("graph-07d9:dessin:map:item:0".into());
+        st.delegation_store.save_graph(&graph).unwrap();
+        graph
+    });
     let shared = fixture.state.clone();
     let server = std::thread::spawn(move || {
         for step in 0..3 {
@@ -2257,6 +2298,11 @@ fn spec184_slow_release_confirmation_keeps_existing_task() {
             };
             let response = match request.request {
                 WorkerRequestOperation::Start { .. } if step == 0 => {
+                    if turn_change {
+                        let mut st = shared.lock().unwrap();
+                        let (live, _) = st.native_permission_facts.get_mut("conn-1").unwrap();
+                        live.run_id = "tour-suivant".into();
+                    }
                     WorkerResponseOperation::ReadyToRelease {
                         ready_at: unix_timestamp(),
                     }
@@ -2273,7 +2319,9 @@ fn spec184_slow_release_confirmation_keeps_existing_task() {
                         WORKER_RELEASE_LEASE_SECS
                     );
                     // Une revalidation distante peut dépasser l'ancien budget de cinq secondes.
-                    std::thread::sleep(Duration::from_secs(6));
+                    if !turn_change {
+                        std::thread::sleep(Duration::from_secs(6));
+                    }
                     assert!(
                         unix_timestamp() < permit.expires_at,
                         "le permis doit rester valable"
@@ -2301,26 +2349,45 @@ fn spec184_slow_release_confirmation_keeps_existing_task() {
             );
         }
     });
-    let outcome = start_remote_task(
-        &fixture.state,
-        &fixture.task.task_id,
-        &prepared,
-        &parent,
-        "conn-1",
-        None,
-        None,
-    );
-    server.join().unwrap();
+    let start = || {
+        start_remote_task(
+            &fixture.state,
+            &fixture.task.task_id,
+            &prepared,
+            &parent,
+            "conn-1",
+            None,
+            None,
+        )
+    };
+    let outcome = if let Some(graph) = &graph {
+        launch::during(graph, label, || {
+            launch::reserved(&fixture.task.owner, label, &fixture.task.task_id);
+            start()
+        })
+    } else {
+        start()
+    };
     assert!(
         outcome.is_ok(),
-        "la confirmation lente doit être acceptée : {outcome:?}"
+        "confirmation du démarrage attendue : {outcome:?}"
     );
+    server.join().unwrap();
+
     let st = fixture.state.lock().unwrap();
     assert_eq!(
         st.delegation_store.tasks().unwrap().len(),
         1,
         "aucune mission dupliquée"
     );
+    let saved = st
+        .delegation_store
+        .get(&fixture.task.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.permission_snapshot, fixture.task.permission_snapshot);
+    assert_eq!(saved.mission, fixture.task.mission);
+    assert!(saved.mission_issued_at.is_none());
     assert!(st.pending_worker_responses.is_empty());
 }
 

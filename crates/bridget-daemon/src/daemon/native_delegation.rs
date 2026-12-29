@@ -14038,6 +14038,9 @@ fn delegate_remote_with_routing(
             _ => return Err("remote_admission_invalid".into()),
         }
     }
+    if auto_receipt.is_some() {
+        super::native_graphs::launch::reserved(&owner, request_id, &task_id);
+    }
     // Garder les deux valeurs d'origine figées après transfert de Prepare.
     let resume_anchor = prepare
         .resume
@@ -14935,6 +14938,24 @@ fn dispatch_remote_pause_resume(
     Ok(())
 }
 
+fn check_release_parent_turn(
+    st: &DaemonState,
+    task: &Task,
+    parent: &bridget_transport::protocol::ProviderPermissions,
+    current: Option<&bridget_transport::protocol::ProviderPermissions>,
+) -> Result<(), String> {
+    // La preuve du poste reste celle de la mission. Seul le numéro de
+    // tour peut être actualisé pour la comparaison locale du parent vivant.
+    let mut expected = std::borrow::Cow::Borrowed(parent);
+    if let Some(live) = current
+        && live != parent
+        && super::native_graphs::initial_dispatch_in_live_graph(st, task, live)
+    {
+        expected.to_mut().run_id.clone_from(&live.run_id);
+    }
+    permission_change::check_reattested_parent("before_release_parent", &expected, current, false)
+}
+
 fn start_remote_task(
     state: &Arc<Mutex<DaemonState>>,
     task_id: &str,
@@ -15332,21 +15353,7 @@ fn start_remote_task_with(
             Some(request_id),
             task.admitted_parent()?.or(fresh_attested.as_ref()),
         )?;
-        // La preuve du poste reste celle de la mission. Seul le numéro de
-        // tour peut être actualisé pour la comparaison locale du parent vivant.
-        let mut expected = std::borrow::Cow::Borrowed(parent);
-        if let Some(live) = current.as_ref()
-            && live != parent
-            && super::native_graphs::initial_dispatch_in_live_graph(&st, &task, live)
-        {
-            expected.to_mut().run_id.clone_from(&live.run_id);
-        }
-        permission_change::check_reattested_parent(
-            "before_release_parent",
-            &expected,
-            current.as_ref(),
-            false,
-        )?;
+        check_release_parent_turn(&st, &task, parent, current.as_ref())?;
         let provision = st.registry.machine(&worker.machine_id)?;
         let mapping = st
             .registry
