@@ -411,7 +411,7 @@ try{
   await page.locator('.roster button.connectProfile').click()
   await page.getByText('Fil déjà rattaché',{exact:true}).first().waitFor()
   assert.equal((await call('thread',{id:other.id})).draft.text,'')
-  await page.locator('.person').filter({hasText:'Pilote 3D'}).first().click()
+  await checkSidebar(page,linked.id,{id:ids.profile,latest:ids.f})
   await page.waitForFunction(t=>document.querySelector('#msg')?.value===t,draft)
   if(await page.locator('#right').isVisible())await page.click('[data-act=togglePanel]')
   const creates=[]
@@ -804,6 +804,44 @@ try{
   await owner.close()
   await daemon.closeChildren()
   for(const end of cleanup)await end()
+}
+
+// Le titre et la ligne doivent suivre le fil lu même si la liste complète tarde.
+async function checkSidebar(page,from,to){
+  const check=await page.evaluate(async({from,to})=>{
+    const {state,go}=await import('./ui.mjs')
+    const original=window.fetch
+    const row=id=>document.querySelector('.as-nav-stack .person[data-act=agent][data-id="'+CSS.escape(id)+'"]')
+    const selected=id=>row(id)?.getAttribute('aria-current')==='true'&&row(id)?.closest('.aRow').classList.contains('on')
+    const shown=id=>state.f?.agent===id&&document.querySelector('#heading .name')?.dataset.id===id&&selected(id)
+    const result={before:shown(from)}
+    const prior=state.f.id,draft=document.querySelector('#msg').value
+    // Une ligne périmée ne doit désigner ni un autre agent ni son brouillon.
+    try{await go('open',{id:prior,fromAgent:to.id})}
+    catch(error){
+      result.refused=error.message.includes('ne correspond plus')&&shown(from)&&
+        document.querySelector('#msg').value===draft&&!row(to.id)?.hasAttribute('aria-busy')
+    }
+    window.fetch=async(path,opts)=>{
+      if(path==='./api'&&typeof opts?.body==='string'){
+        const {name}=JSON.parse(opts.body)
+        if(name==='tree'&&state.f?.id===to.latest&&result.atRefresh===undefined){
+          result.atRefresh=shown(to.id)&&!selected(from)&&!row(to.id)?.hasAttribute('aria-busy')
+        }
+      }
+      return original(path,opts)
+    }
+    try{
+      // Un choix immédiatement remplacé ne doit pas annuler le second.
+      const superseded=go('agent',from,row(from))
+      const change=go('agent',to.id,row(to.id))
+      result.waiting=shown(from)&&row(to.id)?.getAttribute('aria-busy')==='true'
+      await Promise.all([superseded,change])
+      result.after=shown(to.id)&&!selected(from)&&!row(to.id)?.hasAttribute('aria-busy')
+      return result
+    }finally{window.fetch=original}
+  },{from,to})
+  assert.deepEqual(check,{before:true,refused:true,waiting:true,atRefresh:true,after:true})
 }
 
 // Simuler des arrivées dans la vue, sans écrire dans l'historique du poste.

@@ -7,7 +7,7 @@ import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,r
 import {destinationOf,rememberPage} from './passage.mjs'
 import { initialize,beginView,interruptedRead,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
-import { navigation,header,homeScreen,startNavigation,reveal } from './navigation.mjs'
+import { navigation,header,homeScreen,startNavigation,reveal,openingAgent } from './navigation.mjs'
 import { latestDraft,mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
 import { startPicker } from './picker.mjs'
 import { startConversation,renderConversation,chunk,stopVoice } from './conversation.mjs'
@@ -118,11 +118,16 @@ async function reload({resetDraft=false,end=false,background=false,observed}={})
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
 }
-async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,passage,restoring=false,layout,fromAgent}){
+async function selectView(request){
   const opened=performance.now()
-  // Réserver le choix dès le clic. Un autre clic peut le remplacer pendant la sauvegarde.
-  if(!id)keepEdits(null)
+  if(!request.id)keepEdits(null)
+  // Réserver le choix dès le clic, avant la sauvegarde du brouillon.
   const ticket=beginView()
+  const finish=openingAgent(request.fromAgent,ticket)
+  try{await showView(request,ticket,finish,opened)}
+  finally{finish()}
+}
+async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passage,restoring=false,layout,fromAgent},ticket,finish,opened){
   reconnected=null
   await saveForView(ticket)
   if(ticket!==viewEpoch)return
@@ -176,12 +181,16 @@ async function selectView({id,index,home,link,fromHistory,keepReturn,receipt,pas
   s.termFull=false
   s.wide=false
   $('#find').value=''
+  finish()
   if(f){
     if(index!=null)s.index=index
     else if(s.trail[s.index]!==id){
       s.trail=s.trail.slice(0,s.index+1).concat(id).slice(-100)
       s.index=s.trail.length-1
     }
+    // Le fil vérifié, le titre et la ligne changent dans le même rendu,
+    // avant la lecture de l'ensemble des agents et l'enregistrement de la vue.
+    header()
     mountComposer()
     if(link?.message||passage)await go('showPassage',link?.message||passage,link?.focus)
     else {
