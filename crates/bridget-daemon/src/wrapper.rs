@@ -1021,11 +1021,19 @@ impl DeferredNativeMissionContext {
     fn project(&self, message: &bridget_core::BridgetMessage) -> bridget_core::BridgetMessage {
         let mut projected = message_for_provider(message);
         if message.id == self.mission_id {
-            let budget_note = message
-                .reply_timeout
-                .filter(|&secs| secs > 0 && secs != crate::delegation::NO_DEADLINE as u64)
-                .map(format_mission_budget_note)
-                .unwrap_or_default();
+            let budget_note = match message.reply_timeout {
+                Some(secs) if secs == crate::delegation::NO_DEADLINE as u64 => {
+                    if message.deadline_at.is_some() {
+                        "\nBudget de cette ronde : durée libre bornée par l'échéance de la mission parente ; bridget_task_status est réservé au parent propriétaire."
+                            .to_string()
+                    } else {
+                        "\nBudget de cette ronde : durée libre (aucune échéance fixée par Bridget) ; bridget_task_status est réservé au parent propriétaire."
+                            .to_string()
+                    }
+                }
+                Some(secs) if secs > 0 => format_mission_budget_note(secs),
+                _ => String::new(),
+            };
             let repo_note = std::env::current_dir()
                 .map(|cwd| prepared_repository_note(&cwd))
                 .unwrap_or("");
