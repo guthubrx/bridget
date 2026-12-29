@@ -784,7 +784,8 @@ export class Actions {
         const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true):null
         const route=continuation?.route
         const [models,head]=route==='continue'?[[],null]:await reads
-        const plan=deliveryPlan(opts,models,head,{original,paired,attachment,resume:route==='resume'})
+        const plan=deliveryPlan(opts,models,head,{original,paired,attachment,resume:route==='resume',
+          pieceHost:retry?originalJob.payload.pieceHost:undefined})
         if(alternative)requireThat(plan.blocked&&alternative.after===last?.key&&plan.destination&&
           plan.destination===alternative.host&&alternative.original===original&&
           Boolean(alternative.modelUnavailable)===plan.modelUnavailable,staleChoice)
@@ -842,6 +843,7 @@ export class Actions {
             missionArgs({root:project.root,text,head,key,resumeHost,interactive:!wake&&!delegating,lifetime:agent.lifetime},routing,models,project.settings)
           }
           const host=next?original:plan.destination
+          if(retry)requireThat(host,'Le poste qui a reçu la pièce ne peut plus traiter cette demande. Vérifiez sa disponibilité et le modèle choisi. Le message et ses pièces restent dans la file.')
           requireThat(host,'Aucun message envoyé. Aucun poste unique ne réunit le modèle choisi et la réception des pièces. Votre brouillon est conservé.')
           requireThat(!next||!opts.machine||opts.machine===host,'Le poste de la mission a changé. Vérifiez la machine avant de joindre la pièce.')
           if(!next&&!opts.machine)routing={...routing,machine:host,reason:routing.reason||'Recevoir les pièces jointes avec le modèle choisi.'}
