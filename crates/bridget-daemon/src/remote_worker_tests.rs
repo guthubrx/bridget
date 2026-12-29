@@ -12463,14 +12463,14 @@ fn spec262_protected_path_reason_is_closed_scoped_and_negotiated() {
         "machine_path_protected"
     );
     let old = CandidateProbeRefusal::PermissionsChanged;
-    assert_eq!(diagnostics.refusal("c001", old, false), old);
-    assert_eq!(diagnostics.refusal("c002", old, true), old);
+    assert_eq!(diagnostics.refusal("c001", old, false, false), old);
+    assert_eq!(diagnostics.refusal("c002", old, true, false), old);
     assert_eq!(
-        diagnostics.refusal("c001", old, true),
+        diagnostics.refusal("c001", old, true, false),
         CandidateProbeRefusal::PermissionPathProtected
     );
     assert_eq!(
-        diagnostics.refusal("c001", CandidateProbeRefusal::ResourceLimit, true),
+        diagnostics.refusal("c001", CandidateProbeRefusal::ResourceLimit, true, false),
         CandidateProbeRefusal::ResourceLimit
     );
     assert_eq!(
@@ -12483,11 +12483,11 @@ fn spec262_protected_path_reason_is_closed_scoped_and_negotiated() {
         "machine_path_protected",
     );
     assert_eq!(
-        diagnostics.refusal("c001", old, true),
+        diagnostics.refusal("c001", old, true, false),
         CandidateProbeRefusal::PermissionPathProtected
     );
     assert_eq!(
-        diagnostics.refusal("c002", old, true),
+        diagnostics.refusal("c002", old, true, false),
         CandidateProbeRefusal::PermissionPathProtected
     );
     diagnostics.emitted.set(MAX_PROBE_PERMISSION_NOTES);
@@ -12501,7 +12501,7 @@ fn spec262_protected_path_reason_is_closed_scoped_and_negotiated() {
             .is_none()
     );
     assert_eq!(
-        diagnostics.refusal("c003", old, true),
+        diagnostics.refusal("c003", old, true, false),
         CandidateProbeRefusal::PermissionPathProtected
     );
     let old_master = MasterWorkerFeatures {
@@ -13244,5 +13244,66 @@ fn spec423_collect_skips_missing_closed_view_dir_and_cooldowns_corrupted_card() 
             .unwrap()
             .contains_key(&key_corrupt),
         "un echec de compactage sur dossier present doit activer le cooldown anti-boucle"
+    );
+}
+
+#[test]
+fn inc551a7f3c_exact_confinement_diagnostic_survives_projection() {
+    let batch = ProbePermissionDiagnostics::new(
+        "36300000-0000-4000-8000-000000000001",
+        "a-36300000000000000000000000000001",
+    );
+    let code = "provider_confinement_unavailable";
+    let mut note = String::new();
+    let refusal = map_probe_projection_failure171(
+        code,
+        Some((&batch, "c001")),
+        None,
+        &serde_json::Value::Null,
+        |v| note = v.to_owned(),
+    );
+    assert!(matches!(refusal, WorkerRefusal::PermissionsChanged));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&note).unwrap()["code"],
+        code
+    );
+    let old = CandidateProbeRefusal::PermissionsChanged;
+    let new = CandidateProbeRefusal::ProviderConfinementUnavailable;
+    assert_eq!(batch.refusal("c001", old, true, false), old);
+    assert_eq!(batch.refusal("c001", old, false, true), new);
+    assert_eq!(batch.refusal("c002", old, true, true), old);
+    assert_eq!(
+        batch.refusal("c001", CandidateProbeRefusal::ResourceLimit, true, true),
+        CandidateProbeRefusal::ResourceLimit
+    );
+    batch.emitted.set(MAX_PROBE_PERMISSION_NOTES);
+    assert!(
+        batch
+            .note("c003", ProbePermissionSite::Projection, code)
+            .is_none()
+    );
+    assert_eq!(batch.refusal("c003", old, true, true), new);
+    assert!(
+        batch
+            .note("c004", ProbePermissionSite::Refresh, code)
+            .is_none()
+    );
+    assert_eq!(batch.refusal("c004", old, true, true), old);
+    let capability = WorkerCapability::CandidateProbeConfinementV1;
+    let prior = MasterWorkerFeatures {
+        probe_v2: true,
+        permission_reasons: true,
+        ..Default::default()
+    };
+    let current = MasterWorkerFeatures {
+        confinement: true,
+        ..prior
+    };
+    assert!(!prior.capabilities().contains(&capability));
+    assert!(!current.admits(&[capability]));
+    assert!(current.admits(&[WorkerCapability::CandidateProbeV2, capability]));
+    assert_eq!(
+        permission_diagnostic_code("provider_confinement_unavailable:secret"),
+        "unknown"
     );
 }

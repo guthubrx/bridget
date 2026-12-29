@@ -1,3 +1,4 @@
+import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
 import { browser,current as post,picture,limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
@@ -207,8 +208,8 @@ function disclosure(key,summary,body,cls='',tip=''){
 function publicActivity(j){
   if(!j)return ''
   const events=wholeNotes(echo.activity.get(j.key)?.tail??j.events)
-  const reportedDuration=j.ended&&Number.isFinite(j.details.duration)&&j.details.duration>=0
-  const dt=duration(reportedDuration?j.details.duration*1000:(j.ended||Date.now())-j.started)
+  const {reported:reportedDuration,milliseconds}=turnDuration(j)
+  const dt=duration(milliseconds)
   const times='<time>'+(j.ended?'':'Demande à ')+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
   const publicLines=(j.details.lines||[]).map(line=>'<p>'+esc(line)+'</p>').join('')
   const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')

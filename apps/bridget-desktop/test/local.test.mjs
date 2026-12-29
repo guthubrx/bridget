@@ -245,3 +245,21 @@ test('les annonces de méthode sont exclues du résumé automatique sauf demande
   assert.match(consigne('summary'),/Omets les annonces.*sauf si la question demande explicitement/)
   assert.doesNotMatch(consigne('title'),/compétences/)
 })
+
+test('une conversation locale garde la main sur son arrêt, sans minuterie de dix minutes',async t=>{
+  const local=new Local({imageData:async()=>[]})
+  const timeouts=[]
+  const timeout=AbortSignal.timeout.bind(AbortSignal)
+  t.mock.method(AbortSignal,'timeout',ms=>{timeouts.push(ms);return timeout(ms)})
+  const started=Promise.withResolvers()
+  t.mock.method(globalThis,'fetch',async(_url,{signal})=>{
+    started.resolve()
+    return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+  })
+  const pending=local.chat('discussion',{messages:[{role:'user',content:'Travail long'}]},[],()=>{})
+  await started.promise
+  local.cancel('discussion')
+  await assert.rejects(pending,{name:'AbortError'})
+  assert.equal(local.active.size,0)
+  assert.deepEqual(timeouts,[])
+})

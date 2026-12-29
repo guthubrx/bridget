@@ -1023,7 +1023,7 @@ impl DeferredNativeMissionContext {
         if message.id == self.mission_id {
             let budget_note = message
                 .reply_timeout
-                .filter(|&secs| secs > 0)
+                .filter(|&secs| secs > 0 && secs != crate::delegation::NO_DEADLINE as u64)
                 .map(format_mission_budget_note)
                 .unwrap_or_default();
             let repo_note = std::env::current_dir()

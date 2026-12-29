@@ -2497,7 +2497,12 @@ fn spec221_probe_targets_keep_machine_without_new_probe_or_private_text() {
 fn spec229_reply_timeout_refusal_names_mission_duration_and_recovery() {
     let view = failure("reply_timeout_out_of_range");
     assert_eq!(view["code"], "reply_timeout_out_of_range");
-    assert!(view["message"].as_str().unwrap().contains("60 et 86400"));
+    assert!(
+        view["message"]
+            .as_str()
+            .unwrap()
+            .contains("au moins 60 secondes")
+    );
     assert!(
         view["detail"]["recovery"]
             .as_str()
@@ -10701,6 +10706,7 @@ fn native153_limites_lecteur_lignee() {
         let view = handle_locked(
             "conn-1",
             NativeDelegationRequest::Continue {
+                desktop_default_request: None,
                 task_id: id.clone(),
                 request_id: "lineage-round-2".into(),
                 task: "corrige les points de la revue".into(),
@@ -10864,6 +10870,7 @@ fn tracking230_continuation_refuse_nouvelle_ronde_dormante_et_conserve_rejeu_adm
         saved.child_instance
     };
     let request = NativeDelegationRequest::Continue {
+        desktop_default_request: None,
         task_id: id.clone(),
         request_id: "receipt-round-2".into(),
         task: "suite de la même tâche".into(),
@@ -11032,6 +11039,7 @@ fn native153_ronde_meme_enfant_rejeu_et_plafond() {
         let brief = json!({"objective":format!("Ronde {round}"),"summary":"Delta confirmé"});
         let instruction = format!("Consigne de ronde {round}");
         let next = NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: id.clone(),
             request_id: format!("round-{round}"),
             task: instruction.clone(),
@@ -11196,6 +11204,7 @@ fn native153_ronde_meme_enfant_rejeu_et_plafond() {
     let refusal = handle_locked(
         "conn-1",
         NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: id.clone(),
             request_id: "round-9".into(),
             task: "encore".into(),
@@ -11369,6 +11378,7 @@ fn native153_ronde_refus_ordonnes_et_fin_durable() {
         let meta = st.delegation_store.projection_meta().unwrap();
         st.delegation_store.take_changes();
         let request = NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: id.clone(),
             request_id: "round-refused".into(),
             task: "instruction suivante".into(),
@@ -11423,6 +11433,7 @@ fn native153_ronde_continue_avant_envoi_reessayable() {
         super::super::presence_tests::control_socket("n153-before-parent");
     let (child_writer, _child) = super::super::presence_tests::control_socket("n153-before-child");
     let next = NativeDelegationRequest::Continue {
+        desktop_default_request: None,
         task_id: id.clone(),
         request_id: "round-after-result".into(),
         task: "suite".into(),
@@ -11600,6 +11611,7 @@ fn native153_ronde_resultat_id_distinct_par_ronde() {
             let DaemonToWrapper::NativeDelegationResult { result } = handle(
                 "conn-1",
                 NativeDelegationRequest::Continue {
+                    desktop_default_request: None,
                     task_id: id.clone(),
                     request_id: "results-round-2".into(),
                     task: "nouvelle consigne".into(),
@@ -11650,6 +11662,7 @@ fn native153_ronde_echeance_deuxieme_ronde_arrete_enfant() {
         handle_locked(
             "conn-1",
             NativeDelegationRequest::Continue {
+                desktop_default_request: None,
                 task_id: id.clone(),
                 request_id: "timeout-round-2".into(),
                 task: "suite".into(),
@@ -11702,6 +11715,7 @@ fn native153_limites_accuse_tardif_de_n_autorise_la_purge() {
     let old_mission = task.mission.clone();
     let old_delivery = remise_native_150(&mut st, &task, "native-result-", false);
     let canonical = serde_json::to_vec(&NativeDelegationRequest::Continue {
+        desktop_default_request: None,
         task_id: id.clone(),
         request_id: "late-ack-second".into(),
         task: "deuxième".into(),
@@ -11716,6 +11730,7 @@ fn native153_limites_accuse_tardif_de_n_autorise_la_purge() {
             1,
             unix_timestamp,
             crate::delegation::RoundRecord {
+                desktop_default_request: None,
                 round: 2,
                 request_id: "late-ack-second".into(),
                 digest: format!("{:x}", sha2::Sha256::digest(&canonical)),
@@ -16254,6 +16269,7 @@ fn spec172_continuation_rotated_session_cannot_take_another_owner_task() {
     let response = handle_with_fact(
         "conn-1",
         NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: task.task_id.clone(),
             request_id: "rotated-owner172-r2".into(),
             task: "Achever la correction.".into(),
@@ -16341,6 +16357,7 @@ fn spec172_continuation_rotated_parent_begins_one_round_on_same_child() {
     current.run_id = "run:852".into();
     current.revision = 1;
     let next = NativeDelegationRequest::Continue {
+        desktop_default_request: None,
         task_id: id.clone(),
         request_id: "session172-next".into(),
         task: "Même enfant, seconde ronde.".into(),
@@ -16411,6 +16428,7 @@ fn spec172_continuation_renewed_turn_reaches_worker_proof_without_mutating_task(
     let response = handle_with_fact(
         "conn-1",
         NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: task.task_id.clone(),
             request_id: "continuation172-r2".into(),
             task: "Achever la correction, même enfant.".into(),
@@ -22342,6 +22360,7 @@ fn control158_halt_et_pause_4_combinaisons_a_l_admission() {
             )
             .unwrap();
         let next = NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: id.clone(),
             request_id: "ronde-2-158".into(),
             task: "corrige la revue".into(),
@@ -22576,6 +22595,7 @@ fn mcp158_plafond_enfant_conserve_entre_rondes() {
     let next = handle_locked(
         "conn-1",
         NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: task_id.clone(),
             request_id: "scope-round2-158".into(),
             task: "relis le résultat".into(),
@@ -22823,9 +22843,178 @@ fn request_delai_150(key: &str, reply_timeout: Option<u64>) -> NativeDelegationR
 }
 
 #[test]
+fn interactive363_unbounded_requires_live_desktop_and_preserves_receipt() {
+    let (mut st, config, _rx, _reader) = fixture("interactive363");
+    let request = || request_delai_150("live", Some(0));
+    assert_eq!(
+        handle_locked("conn-1", request(), &mut st).unwrap_err(),
+        "reply_timeout_out_of_range"
+    );
+    let presence = st.presences.get_mut("instance-1").unwrap();
+    presence.transport = "operator".into();
+    presence.agent_type = "operator".into();
+    presence.mode = Some(bridget_transport::protocol::PresenceMode::Cli);
+    presence.host = "macbook".into();
+    let result = handle_locked("conn-1", request(), &mut st).unwrap();
+    let mut task = st
+        .delegation_store
+        .get(result["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.reply_timeout, Some(i64::MAX));
+    let tracked = st
+        .store
+        .create_request(&task.mission, &task.owner, &task.child, i64::MAX as u64)
+        .unwrap();
+    assert_eq!(tracked.deadline_at, i64::MAX);
+    let mut msg = bridget_core::BridgetMessage::new(&task.owner, &task.child, "question");
+    msg.id = task.mission.clone();
+    stamp_mission_deadline_for_delivery(&st, &mut msg).unwrap();
+    assert_eq!(msg.deadline_at, Some(i64::MAX as u64));
+    task.mission_deadline_at = Some(tracked.deadline_at);
+    assert_eq!(
+        effective_deadline(&st, &task, tracked.created_at + 172_800).unwrap(),
+        Some(i64::MAX)
+    );
+    assert!(task.overview_row(tracked.created_at)["deadline_in_secs"].is_null());
+    assert_eq!(
+        handle_locked("conn-1", request(), &mut st).unwrap()["task_id"],
+        result["task_id"]
+    );
+    assert_eq!(
+        handle_locked("conn-1", request_delai_150("live", Some(3600)), &mut st).unwrap_err(),
+        "envelope_mismatch"
+    );
+    cleanup(&config);
+}
+
+#[test]
+fn duree363_sans_date_parent_et_descendant_franchissent_les_anciens_plafonds() {
+    let (shared, config, parent_id, deadline, message) =
+        parent_en_cours_150(request_delai_150("racine-libre", None), 30);
+    let mut st = shared.lock().unwrap();
+    let parent = st.delegation_store.get(&parent_id).unwrap().unwrap();
+    let child = handle_locked(
+        "child-conn",
+        request_delai_150("descendant-libre", None),
+        &mut st,
+    )
+    .unwrap();
+    let mut task = st
+        .delegation_store
+        .get(child["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.parent_task_id.as_deref(), Some(parent_id.as_str()));
+    assert_eq!(deadline, i64::MAX);
+    assert_eq!(message.deadline_at, Some(i64::MAX as u64));
+    let mut legacy = serde_json::to_value(&parent).unwrap();
+    let fields = legacy.as_object_mut().unwrap();
+    assert!(!fields.contains_key("parent_deadline_at"));
+    fields.remove("reply_timeout");
+    fields.remove("mission_deadline_at");
+    let historical: Task = serde_json::from_value(legacy).unwrap();
+    assert_eq!(deadline_from(&historical, 1000), 4600);
+    let tracked = st
+        .store
+        .create_request(
+            &task.mission,
+            &task.owner,
+            &task.child,
+            task.reply_timeout.unwrap() as u64,
+        )
+        .unwrap();
+    assert_eq!(tracked.deadline_at, i64::MAX);
+    task.mission_deadline_at = Some(tracked.deadline_at);
+    for hours in [1, 8, 10, 12, 25] {
+        let then = tracked.created_at + 3600 * hours;
+        for work in [&parent, &task] {
+            assert_eq!(effective_deadline(&st, work, then).unwrap(), Some(i64::MAX));
+            assert!(work.overview_row(then)["deadline_in_secs"].is_null());
+        }
+    }
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
+fn duree363_la_date_du_parent_borne_la_remise_differee_sans_choix_enfant() {
+    let (shared, config, _, deadline, _) =
+        parent_en_cours_150(request_delai_150("racine-bornee", Some(600)), 0);
+    let mut st = shared.lock().unwrap();
+    let child = handle_locked(
+        "child-conn",
+        request_delai_150("descendant-borne", None),
+        &mut st,
+    )
+    .unwrap();
+    let task = st
+        .delegation_store
+        .get(child["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    st.store
+        .create_request(&task.mission, &task.owner, &task.child, 3600)
+        .unwrap();
+    st.store
+        .connection()
+        .execute(
+            "UPDATE tracked_requests SET created_at=created_at+120 WHERE id=?1",
+            rusqlite::params![task.mission],
+        )
+        .unwrap();
+    let mut message = bridget_core::BridgetMessage::new(&task.owner, &task.child, "test");
+    message.id = task.mission;
+    stamp_mission_deadline_for_delivery(&st, &mut message).unwrap();
+    assert_eq!(message.deadline_at, Some(deadline as u64));
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
+fn duree363_la_date_du_graphe_se_transmet_uniquement_a_son_etape() {
+    let (mut st, config, _rx, _reader) = fixture("n363-graphe");
+    let end = unix_timestamp() + 600;
+    st.graph_admission_deadlines
+        .insert((OWNER.into(), "etape".into()), end);
+    for (key, bound) in [("autre", None), ("etape", Some(end))] {
+        let admitted = handle_locked("conn-1", request_delai_150(key, None), &mut st).unwrap();
+        let task = st
+            .delegation_store
+            .get(admitted["task_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.parent_deadline_at, bound);
+        assert_eq!(deadline_from(&task, end - 30), bound.unwrap_or(i64::MAX));
+    }
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
+fn duree363_parent_et_graphe_la_date_la_plus_proche_prime() {
+    let (shared, config, _, end, message) =
+        parent_en_cours_150(request_delai_150("racine-date", Some(900)), 0);
+    let mut st = shared.lock().unwrap();
+    for (key, delta) in [("court", -300), ("long", 300)] {
+        st.graph_admission_deadlines
+            .insert((message.to.clone(), key.into()), end + delta);
+        let admitted = handle_locked("child-conn", request_delai_150(key, None), &mut st).unwrap();
+        let task = st
+            .delegation_store
+            .get(admitted["task_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.parent_deadline_at, Some(end.min(end + delta)));
+    }
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
 fn native150_delai_bornes() {
     let (mut st, config, _rx, _reader) = fixture("n150-delai-bornes");
-    for hors_bornes in [0, 59, 86_401, u64::MAX] {
+    for hors_bornes in [0, 59, MISSION_REPLY_MAX_SECS + 1, u64::MAX] {
         assert_eq!(
             handle_locked(
                 "conn-1",
@@ -22841,7 +23030,7 @@ fn native150_delai_bornes() {
         st.delegation_store.tasks().unwrap().is_empty(),
         "aucune tâche, aucune valeur corrigée"
     );
-    for (cle, secs) in [("min", 60), ("max", 86_400), ("milieu", 1_800)] {
+    for (cle, secs) in [("min", 60), ("long", 90_000), ("milieu", 1_800)] {
         let admise = handle_locked("conn-1", request_delai_150(cle, Some(secs)), &mut st).unwrap();
         let task = st
             .delegation_store
@@ -22850,7 +23039,7 @@ fn native150_delai_bornes() {
             .unwrap();
         assert_eq!(task.reply_timeout, Some(secs as i64));
     }
-    // Sans valeur : rien n'est stocké, le défaut 3600 s s'applique plus tard.
+    // Le défaut libre est figé uniquement sur les nouvelles admissions.
     let defaut = handle_locked("conn-1", request_delai_150("defaut", None), &mut st).unwrap();
     assert_eq!(
         st.delegation_store
@@ -22858,7 +23047,7 @@ fn native150_delai_bornes() {
             .unwrap()
             .unwrap()
             .reply_timeout,
-        None
+        Some(i64::MAX)
     );
     cleanup(&config);
 }
@@ -23652,7 +23841,7 @@ fn native174_projet_statut_distingue_echec_mission_et_lecture() {
 #[test]
 fn native150_delai_enfant_explicite_trop_long() {
     let (shared, config, parent_id, deadline, _) =
-        parent_en_cours_150(request_delai_150("parent", None), 0);
+        parent_en_cours_150(request_delai_150("parent", Some(3600)), 0);
     let mut st = shared.lock().unwrap();
     // Il reste au plus 3600 s au parent : 3601 s explicites le dépassent.
     assert!(deadline - unix_timestamp() <= 3600);
@@ -23705,7 +23894,7 @@ fn native150_delai_enfant_implicite_inchange() {
         .get(implicite["task_id"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    assert_eq!(sous.reply_timeout, None);
+    assert_eq!(sous.reply_timeout, Some(i64::MAX));
     drop(st);
     cleanup(&config);
 }
@@ -23734,10 +23923,10 @@ fn native150_delai_applique_echeance_et_suivi() {
     );
     drop(shared);
     cleanup(&config);
-    // Sans délai explicite : 3600 s, comme en 149.
+    // La durée implicite ne coupe plus la mission.
     let (shared, config, _task_id, _deadline, message) =
         parent_en_cours_150(request_delai_150("parent", None), 0);
-    assert_eq!(message.reply_timeout, Some(3600));
+    assert_eq!(message.reply_timeout, Some(i64::MAX as u64));
     drop(shared);
     cleanup(&config);
 }
@@ -24059,7 +24248,7 @@ fn native150_entretien_borne_et_age_cumulent_au_plus_128() {
 
 #[test]
 fn native174_delai_transport_suit_mission_courte_longue_et_defaut() {
-    for timeout in [Some(120), Some(14_400), None] {
+    for timeout in [Some(120), Some(14_400), Some(90_000), None] {
         let (shared, config, _, deadline, message) =
             parent_en_cours_150(request_delai_150("transport174", timeout), 30);
         assert_eq!(
@@ -24351,7 +24540,7 @@ fn native150_delai_suivi_aligne_sur_admission_apres_lancement_retarde() {
     assert_eq!(message.reply_timeout, Some(120));
     drop(shared);
     cleanup(&config);
-    // FR-010 : le défaut3600 part aussi de la première émission de mission.
+    // Sans durée, la date d’émission reste vérifiable pour le suivi.
     let (shared, config, task_id, deadline, message) =
         parent_en_cours_150(request_delai_150("parent", None), 30);
     {
@@ -24363,12 +24552,12 @@ fn native150_delai_suivi_aligne_sur_admission_apres_lancement_retarde() {
             .unwrap()
             .expect("demande suivie");
         assert_eq!(suivi.created_at, task.mission_issued_at.unwrap());
-        assert_eq!(suivi.deadline_at, task.mission_issued_at.unwrap() + 3600);
+        assert_eq!(suivi.deadline_at, i64::MAX);
         assert_eq!(suivi.deadline_at, deadline);
-        assert!(deadline - task.created_at >= 3630);
+        assert_eq!(deadline, i64::MAX);
         assert_eq!(message.id, task.mission);
     }
-    assert_eq!(message.reply_timeout, Some(3600));
+    assert_eq!(message.reply_timeout, Some(i64::MAX as u64));
     drop(shared);
     cleanup(&config);
 }
@@ -26975,6 +27164,7 @@ fn spec221_probe_refusal_guidance_covers_closed_candidates_and_replay() {
         DefinitionUnavailable,
         PermissionsChanged,
         PermissionPathProtected,
+        ProviderConfinementUnavailable,
         WorkspaceUnavailable,
         WorkspaceLimit,
         WorkspaceDirty,
@@ -27004,7 +27194,10 @@ fn spec221_probe_refusal_guidance_covers_closed_candidates_and_replay() {
         assert_eq!(check["scope"], "candidate_subset");
         assert_eq!(
             check["underlying_cause"],
-            if reason == PermissionPathProtected {
+            if matches!(
+                reason,
+                PermissionPathProtected | ProviderConfinementUnavailable
+            ) {
                 code.clone()
             } else {
                 json!("unobserved")
@@ -27167,7 +27360,7 @@ fn spec221_probe_refusal_all_distinct_codes_fit_existing_frame() {
     for (kind, codes) in [
         (
             "candidate",
-            "invalid_request mapping_unavailable definition_unavailable permissions_changed workspace_unavailable workspace_limit workspace_dirty workspace_busy workspace_diverged workspace_base_unavailable capability_unavailable resource_limit program_upgrade_check_pending program_protocol_incompatible program_check_unavailable",
+            "invalid_request mapping_unavailable definition_unavailable permissions_changed permission_path_protected provider_confinement_unavailable workspace_unavailable workspace_limit workspace_dirty workspace_busy workspace_diverged workspace_base_unavailable capability_unavailable resource_limit program_upgrade_check_pending program_protocol_incompatible program_check_unavailable",
         ),
         (
             "worker",
@@ -27178,14 +27371,14 @@ fn spec221_probe_refusal_all_distinct_codes_fit_existing_frame() {
             reasons.push(json!({"kind":kind,"code":code,"candidates":1}));
         }
     }
-    assert_eq!(reasons.len(), 38);
-    // Cas le plus large accepté par le parseur historique :38codes
-    // distincts et128raisons, compte maximal sur chaque raison.
+    assert_eq!(reasons.len(), 40);
+    // Le parseur historique reçoit 40 codes
+    // distincts et 128 raisons, compte maximal sur chaque raison.
     for reason in &mut reasons {
         reason["candidates"] = json!(128);
     }
-    for i in 38..MAX_ROUTING_PROBE_REFUSAL_NOTES {
-        reasons.push(reasons[i % 38].clone());
+    for i in 40..MAX_ROUTING_PROBE_REFUSAL_NOTES {
+        reasons.push(reasons[i % 40].clone());
     }
     let encoded = serde_json::to_string(&reasons).unwrap();
     assert!(
@@ -27195,13 +27388,13 @@ fn spec221_probe_refusal_all_distinct_codes_fit_existing_frame() {
     let result = failure(&format!("routing_candidate_unavailable:{encoded}"));
     assert_eq!(
         result["detail"]["probe_checks"].as_array().unwrap().len(),
-        38
+        40
     );
     assert_eq!(result["detail"]["reasons"], json!(reasons));
     let frame = DaemonToWrapper::NativeDelegationResult { result };
     let bytes = serde_json::to_vec(&frame).unwrap();
     eprintln!(
-        "spec221_probe_distinct38_reasons128_wire_bytes={}",
+        "spec221_probe_distinct40_reasons128_wire_bytes={}",
         bytes.len()
     );
     assert!(
@@ -28781,6 +28974,9 @@ fn remise363_only_the_bound_unissued_graph_item_survives_a_new_parent_turn() {
     assert!(!eligible(&st, &other, &current));
     other = task.clone();
     other.round = 2;
+    assert!(!eligible(&st, &other, &current));
+    other = task.clone();
+    other.parent_deadline_at = Some(1);
     assert!(!eligible(&st, &other, &current));
     other = task.clone();
     other.mission_deadline_at = Some(1);
@@ -32151,6 +32347,7 @@ fn spec503_continue_remote_cancelled_task_returns_keep_alive_ended_with_worktree
     let DaemonToWrapper::NativeDelegationResult { result } = handle(
         "conn-1",
         NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: id.clone(),
             request_id: "spec503-continue-1".into(),
             task: "Reprendre dans le dossier de travail".into(),
@@ -34069,4 +34266,34 @@ fn inc603a8d08_cloture_distante_reutilise_uniquement_les_arrets_attestes() {
         drop(st);
         cleanup(&config);
     }
+}
+
+#[test]
+fn inc551a7f3c_confinement_receipt_distinguishes_incompatible_and_unknown_targets() {
+    let reason =
+        json!({"kind":"candidate","code":"provider_confinement_unavailable","candidates":3});
+    let view = failure(&format!(
+        "routing_candidate_unavailable:{}",
+        json!([reason])
+    ));
+    assert_eq!(
+        view["detail"]["permission_projection"]["cause"],
+        reason["code"]
+    );
+    assert_eq!(
+        view["detail"]["probe_checks"][0]["underlying_cause"],
+        reason["code"]
+    );
+    assert!(view["message"].as_str().unwrap().contains("moteur"));
+    let mixed = failure(&format!(
+        "routing_candidate_unavailable:{}",
+        json!([
+            reason,{"kind":"candidate","code":"permissions_changed","candidates":1},
+            {"kind":"candidate","code":"permission_path_protected","candidates":2}
+        ])
+    ));
+    let projection = &mixed["detail"]["permission_projection"];
+    assert_eq!(projection["cause"], "multiple");
+    assert_eq!(projection["checks"].as_array().unwrap().len(), 3);
+    assert_eq!(mixed["detail"]["probe_checks"].as_array().unwrap().len(), 3);
 }

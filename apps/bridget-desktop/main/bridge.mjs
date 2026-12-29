@@ -1,4 +1,4 @@
-import {manualModel} from '../renderer/model-confirmation.mjs'
+import {manualModel,serviceAvailable} from '../renderer/model-confirmation.mjs'
 import { receivePersonal, collectPersonal, collectPending } from './personal-inbox.mjs'
 import { randomUUID } from 'node:crypto'
 import { personalThread, syncProfiles } from './profile-addresses.mjs'
@@ -39,6 +39,8 @@ function routingProblem(detail){
 export function bridgeProblem(message,code='') {
   const text=cut(message,2100).trim()
   const status=text.split(/[ :{]/,1)[0]
+  if(status==='desktop_duration_origin_unconfirmed')return 'La durée du premier échange reste à vérifier. Aucune nouvelle consigne lancée. Conservez le texte et vérifiez le reçu du premier échange.'
+  if(status==='desktop_duration_upgrade_required')return 'Mettez à jour le service pour reprendre ce fil sans limite automatique. Aucune nouvelle consigne lancée.'
   if(code==='invalid_arguments'&&text.startsWith('bridget_auto_delegate : le modèle ')&&text.includes(' est de classe S, la plus coûteuse en quota.')){
     return 'Aucun agent n’a démarré. Ce modèle consomme davantage de quota. Pour confirmer votre choix, cliquez sur son nom dans le sélecteur, puis sur « Récupérer le texte ».'
   }
@@ -192,7 +194,9 @@ export function catalogue(raw,usage={}) {
       Boolean(sub?.logged_in===false)
     const label=cut(sub?.account_label,100)
     return {account,model,engine,machine,tier:option.tier,here:machine===localHost,quotaGroup,usageUnavailable:usage===null,efforts:list(option.supported_efforts),defaultEffort:option.default_effort,
-      services:list(cap?.authorized_service_tiers),disabled,observed,stale,windows,
+      services:list(cap?.authorized_service_tiers),
+      serviceUntil:source?.auth==='reported_present'&&Number.isFinite(source.age_secs)&&Number.isFinite(source.ttl_secs)?
+        at+source.ttl_secs-source.age_secs:0,disabled,observed,stale,windows,
       label:label && !label.includes('@')?label:account.replace(/^account-/,''),
       renewal,ended,observationsStale:old,ttl:usage?.cache_ttl_secs||300,
       exhausted:empty&&!hasCredits,hasCredits,empty,
@@ -250,7 +254,7 @@ export function childLinks(rows,contacts,jobs,directory) {
 function matchingModels(options,models){
   const filters=Object.keys(axes).filter(k=>options[k])
   const matching=models.filter(m=>filters.every(k=>k==='effort'?m.efforts?.includes(options.effort):
-    k==='service'?m.services?.includes(options.service):m[k]===options[k]))
+    k==='service'?m.services?.includes(options.service)&&serviceAvailable(m):m[k]===options[k]))
   const ready=matching.filter(m=>!m.disabled&&!m.exhausted&&!m.ended)
   return {filters,matching,ready}
 }
@@ -272,7 +276,7 @@ export function deliveryPlan(options,models,head,{original,paired,attachment,res
   return {blocked,modelUnavailable,unpaired,destination}
 }
 
-export function missionArgs({root,text,head,key,lifetime,resumeHost},options,models,policy={}) {
+export function missionArgs({root,text,head,key,lifetime,resumeHost,interactive=true},options,models,policy={}) {
   const access=options.access||'read'
   requireThat(access==='read'||(access==='edit'&&!policy.readOnly),'Ce niveau d’accès n’est pas autorisé pour le projet.')
   const localRequired=access==='edit'&&!options.machine&&!resumeHost&&(options.workspace==='shared'||!head)
@@ -286,16 +290,14 @@ export function missionArgs({root,text,head,key,lifetime,resumeHost},options,mod
   const constrained=filters.length||localRequired||resumeHost
   if(constrained&&!candidates.length){
     requireThat(!required.some(m=>m.exhausted&&!m.ended),'Quota épuisé pour ce choix. Choisissez un autre compte ou attendez le renouvellement. Votre brouillon est conservé.')
+    requireThat(!['priority','fast'].includes(options.service),'Fast est indisponible pour ce choix. Sélectionnez Standard ou un autre compte compatible. Votre brouillon est conservé.')
     requireThat(!filters.length&&(!models.length||resumeHost&&!required.length),'Aucune combinaison disponible pour cette machine, ce compte et ce modèle.')
   }
-  // Un poste décidé pour le dossier ou la pièce ne peut pas confirmer le coût du modèle.
-  const confirmed=Boolean(options.model&&options.reason===manualModel)
-  // Même garde que enforce_class_s_model_confirmation avant toute copie.
-  // Les anciens catalogues peuvent omettre la classe. Celle de Néon dépend
-  // des réglages du maître et ne se déduit jamais de son nom.
-  if(options.model&&!confirmed&&(/opus|fable|astra/i.test(options.model)||candidates.some(m=>m.tier==='S'))){
-    throw Error('Ce modèle consomme davantage de quota. Confirmez son nom dans le sélecteur. Votre brouillon est conservé.')
-  }
+  // Un choix de profil, de fil ou ponctuel vaut aussi après réveil.
+  // Une machine imposée sans modèle ne choisit jamais la classe coûteuse.
+  const costly=options.model&&(/opus|fable|astra/i.test(options.model)||candidates.some(m=>m.tier==='S'))
+  const confirmed=Boolean(options.model&&(interactive||options.reason===manualModel))
+  if(costly&&!confirmed)throw Error('Ce modèle consomme davantage de quota. Confirmez son nom dans le sélecteur. Votre brouillon est conservé.')
   // Comme un agent ouvert dans le projet : même dossier, donc même poste. Ailleurs,
   // ou pour une copie demandée, le travail se fait dans un dossier Git isolé.
   const here=access==='edit'&&!resumeHost&&!options.machine&&options.workspace!=='worktree'&&candidates.some(m=>m.machine===localHost)
@@ -308,16 +310,17 @@ export function missionArgs({root,text,head,key,lifetime,resumeHost},options,mod
   requireThat(['shared','worktree'].includes(strategy) && (strategy==='shared'||head),'Un dossier de travail isolé exige un dépôt Git avec un commit.')
   const args={request_id:key,task:text,cwd:root,posture:access==='edit'?'development':'discovery',
     workspace:{strategy},quota_fallback_authorized:false,
-    resume_on_limit:options.resume??lifetime==='persistent',reply_timeout:3600}
+    resume_on_limit:options.resume??lifetime==='persistent',reply_timeout:0}
   if(head)args.expected_base_commit=head
   if(lifetime==='persistent')args.keep_alive_secs=1800
   for(const k of Object.keys(axes).filter(k=>options[k]))args[axes[k]]=options[k]
   if(options.machine||options.model){
     const reason=String(options.reason||'').trim()
     if(options.machine)requireThat(reason.length>=12,'Précisez la raison du choix de machine en au moins douze caractères.')
-    if(reason&&(options.machine||confirmed)) {
-      requireThat(reason.length>=12 && reason.length<=240,'La justification doit tenir entre 12 et 240 caractères.')
-      args.pin={reason,strict:true}
+    const pinReason=confirmed&&!options.machine&&reason.length<12?'Conserver le modèle choisi pour cette conversation.':reason
+    if(pinReason&&(options.machine||confirmed)) {
+      requireThat(pinReason.length>=12 && pinReason.length<=240,'La justification doit tenir entre 12 et 240 caractères.')
+      args.pin={reason:pinReason,strict:true}
       if(options.machine)args.pin.machine_id=options.machine
       if(confirmed)args.pin.model=options.model
     }
@@ -618,6 +621,7 @@ export class Bridge {
     try {
       const rows=await data
       for(const row of rows){
+        if(row.services?.length&&row.serviceUntil*1000>started)entry.until=Math.min(entry.until,row.serviceUntil*1000)
         if(!row.stale&&row.validUntil)entry.until=Math.min(entry.until,row.validUntil*1000)
         if(row.renewal?.cancelled&&row.renewal.at*1000>started)entry.until=Math.min(entry.until,row.renewal.at*1000)
       }
@@ -683,7 +687,7 @@ export class Bridge {
     const mandate=({discovery:'read',development:'edit',full:'edit'})[v?.operator_grant]||null
     const resumable=v?.features?.resume_task_id===true
     if(this.store.pref('reprise',false)!==resumable)this.store.setPref('reprise',resumable)
-    return {full,scope,mandate,resumable,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
+    return {full,scope,mandate,resumable,desktopDuration:v?.features?.desktop_duration_v1===true,root:cut(v?.cwd_root,2048),editors:[...new Set(editors)].slice(0,20),
       record:last?.record||null,pending:Boolean(last&&['preparing','unknown'].includes(last.stage))}
   }
   async syncAddresses(p){

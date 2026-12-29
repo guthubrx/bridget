@@ -1743,6 +1743,7 @@ pub(super) struct ProbeReadContext {
     pub(super) command_roots: RefCell<Option<Result<Vec<PathBuf>, CandidateProbeRefusal>>>,
     pub(super) provider_accounts_negotiated: bool,
     pub(super) permission_reasons_negotiated: bool,
+    pub(super) confinement_negotiated: bool,
     pub(super) host_resources: crate::host_resources::HostResourceCollector,
 }
 impl ProbeReadContext {
@@ -2273,6 +2274,7 @@ impl ProbeReadContext {
                                 &candidate.candidate_id,
                                 reason,
                                 self.permission_reasons_negotiated,
+                                self.confinement_negotiated,
                             ),
                         }
                     }
@@ -2299,6 +2301,7 @@ impl ProbeReadContext {
                             candidate_id,
                             CandidateProbeRefusal::PermissionsChanged,
                             self.permission_reasons_negotiated,
+                            self.confinement_negotiated,
                         ),
                     };
                 }

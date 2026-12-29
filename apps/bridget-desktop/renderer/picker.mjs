@@ -1,7 +1,7 @@
 import {manualModel} from './model-confirmation.mjs'
 import { $,all,state as s,api,esc,icon,button,defaults,enabled,runtime,target,go,register,toast,clamp,fold,unique,
   waiting,popup,dismiss,stamp,options,check,area,note,errorHtml,formDialog,fail,hideHint,webVisibility } from './ui.mjs'
-import { accountName,displayMachine,subscriptionSummary,suggestion } from './subscriptions.mjs'
+import { accountName,displayMachine,subscriptionSummary,suggestion,fastTier } from './subscriptions.mjs'
 
 const engines={codex:'Codex',claude:'Claude',cursor:'Cursor',antigravity:'Antigravity',ollama:'Ollama',glm:'GLM',gemini:'Gemini'}
 const efforts={low:'Faible',medium:'Moyen',high:'Élevé',xhigh:'Très élevé',max:'Maximal',ultra:'Ultra',persistent:'Persistant'}
@@ -107,11 +107,20 @@ function choose(m,effort,o,clicked=false){
   const wanted=levels.includes(effort)?effort:levels.includes('high')?'high':levels.at(-1)||''
   const model=m.levels.get(wanted)||m.name
   const confirmed=clicked||o.reason===manualModel&&o.engine===m.engine&&modelChoice(o).name===m.name
-  return {...o,engine:m.engine,model,effort:model===m.name?wanted:'',service:'',machine:'',reason:confirmed?manualModel:''}
+  return {...o,engine:m.engine,model,effort:model===m.name?wanted:'',service:o.engine===m.engine&&modelChoice(o).name===m.name?o.service||'':'',machine:'',reason:confirmed?manualModel:''}
 }
 const rights={read:['Lecture seule','Eye','Lit les fichiers et répond. Ne modifie rien.'],
   edit:['Accès complet','ShieldOff','Modifie les fichiers, lance les commandes et utilise le réseau sans demander.']}
 export const accessName=id=>rights[id==='edit'?'edit':'read'][0]
+function serviceChoice(rows,o){
+  const tier=fastTier(rows,o)
+  if(!tier&&!o.service)return ''
+  const current=o.service||''
+  const choices=[['','Standard']]
+  if(tier)choices.push([tier,'Fast'])
+  if(current&&current!==tier)choices.push([current,'Fast indisponible',true])
+  return '<select class="speedChoice" name="service" aria-label="Vitesse de réponse" data-tip="Fast peut consommer plus de quota. Le choix vaut pour les prochains messages.">'+options(choices,current)+'</select>'
+}
 function slider(levels,effort){
   if(!levels.length)return ''
   const at=Math.max(0,levels.indexOf(effort)),last=levels.length-1
@@ -244,7 +253,8 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     root.innerHTML='<div class="pickBody'+(local?' localBody':'')+'">'+(local?'':'<div class="providers">'+unique(rows.map(r=>r.engine)).map(id=>
         selectButton('engine',id,provider(id,21),tab===id,engineName(id)+'. Voir ses modèles.')).join('')+'</div>')+
       '<div class="modelList">'+(local?'':'<label class="modelSearch">'+icon('Search')+'<input type="search" name="query" autocomplete="off" value="'+esc(query)+'" aria-label="Rechercher un modèle" placeholder="Rechercher un modèle"></label>')+
-      '<div class="modelRows">'+listing()+'</div></div></div>'+slider(levels,now.effort)+'<div class="pickError" role="alert"></div>'+
+      '<div class="modelRows">'+listing()+'</div></div></div>'+slider(levels,now.effort)+
+      (local?'':'<div class="speedSlot">'+serviceChoice(rows,o)+'</div>')+'<div class="pickError" role="alert"></div>'+
       (local?'':'<div class="pickEnd"><label class="footChoice">Compte <select name="account" aria-label="Compte">'+options([['','Automatique'],...accounts(m?m.rows:rows.filter(r=>r.engine===tab),o.account)],o.account)+'</select></label><span class="gap"></span>'+
       (hasMessages?'<button type="button" class="pickRow" data-pick="handoff" data-tip="Préparer ou paginer l’extrait borné transmis lors du changement de modèle ou de compte.">'+icon('FileText',14)+'Contexte</button>':'')+
       '<button type="button" class="pickRow rightsBtn" data-pick="rights" aria-expanded="'+panel+'" data-tip="Ce que l’agent peut faire dans cette conversation.">'+icon(rights[level()][1],15)+accessName(level())+icon('ChevronUp',13)+'</button>'+
@@ -262,6 +272,7 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     if(e.target.name==='effort'){
       const m=current(),levels=Object.keys(efforts).filter(k=>m.levels.has(k)),picked=levels[e.target.value]
       o=choose(m,picked,o)
+      $('.speedSlot',root).innerHTML=serviceChoice(rows,o)
       $('.effortSlide b',root).textContent=effortName(picked)
       e.target.setAttribute('aria-valuetext',effortName(picked))
       place(root)
@@ -269,7 +280,12 @@ async function openPicker({trigger,p=s.p,base,options:initial,onChange,direct=fa
     }
   })
   root.addEventListener('change',e=>{
-    if(e.target.name==='account'){o={...o,account:e.target.value};keep()}
+    if(e.target.name==='account'){
+      o={...o,account:e.target.value}
+      $('.speedSlot',root).innerHTML=serviceChoice(rows,o)
+      keep()
+    }
+    if(e.target.name==='service'){o={...o,service:e.target.value};keep()}
   })
   root.addEventListener('click',async e=>{
     if(e.target.closest('[data-act=refreshCatalog]')){e.stopPropagation();loading=true;draw();return load(true)}
@@ -463,7 +479,10 @@ function warning(rows,o){
     exhausted:['Quotas épuisés','Les comptes de ce modèle ont atteint leur limite. Voyez les renouvellements dans Consommation.']})[type]
 }
 function quotaExpiry(rows){
-  return rows.reduce((time,r)=>!r.stale&&r.validUntil?Math.min(time,r.validUntil*1000):time,Date.now()+45000)
+  return rows.reduce((time,r)=>{
+    if(r.services?.length&&r.serviceUntil*1000>Date.now())time=Math.min(time,r.serviceUntil*1000)
+    return !r.stale&&r.validUntil?Math.min(time,r.validUntil*1000):time
+  },Date.now()+45000)
 }
 let badgeTimer
 export function rememberQuota(p,rows){
@@ -472,6 +491,31 @@ export function rememberQuota(p,rows){
   if(s.quota?.rows!==rows||s.quota?.project!==p.id)s.quota={project:p.id,rows,until:quotaExpiry(rows)}
   const spot=$('.routeQuota')
   if(!spot)return
+  const slot=$('.routeSpeed')
+  if(slot&&target()?.kind==='auto'){
+    const thread=s.f,expectedChoice=thread.choice,to=thread.target
+    const hadFocus=slot.contains(document.activeElement)
+    slot.innerHTML=serviceChoice(rows,runtime())
+    if(hadFocus)slot.querySelector('select')?.focus({preventScroll:true})
+    slot.onchange=e=>{
+      if(writingChoice||s.sending||s.f?.id!==thread.id||s.f.target!==to||s.f.choice!==expectedChoice){
+        rememberQuota(p,rows)
+        return
+      }
+      const next=deltas({...runtime(),service:e.target.value},defaults())
+      e.target.setAttribute('aria-busy','true')
+      writingChoice=api.changeTarget({id:thread.id,target:to,options:next,context:thread.handoff??null,expectedChoice}).then(f=>{
+        if(s.f?.id!==thread.id||s.f.target!==to||s.f.choice!==expectedChoice)return
+        s.f.options=f.options
+        s.f.choice=f.choice
+        return go('composerControls')
+      }).finally(()=>{writingChoice=null})
+      writingChoice.catch(err=>{
+        fail(err)
+        if(s.f?.id===thread.id)go('reload').catch(fail)
+      })
+    }
+  }
   const r=rows.length&&target()?.kind==='auto'?warning(rows,runtime()):null
   spot.textContent=r?.[0]||''
   spot.classList.toggle('ovIssue',!!r)

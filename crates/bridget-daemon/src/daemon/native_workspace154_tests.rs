@@ -1681,6 +1681,7 @@ fn native154_rapport_erreur_indisponible_marqueur_durable_et_ronde_suivante() {
             1,
             unix_timestamp,
             crate::delegation::RoundRecord {
+                desktop_default_request: None,
                 round: 2,
                 request_id: "round-two".into(),
                 digest: "fixture-round-two".into(),

@@ -1055,7 +1055,10 @@ fn native150_delai_schema_liste_blanche_et_forme() {
     assert_eq!(property["type"], "integer");
     assert_eq!(
         (property["minimum"].as_u64(), property["maximum"].as_u64()),
-        (Some(60), Some(86_400))
+        (
+            Some(60),
+            Some(bridget_transport::protocol::MAX_EXACT_DURATION_SECS)
+        )
     );
     assert!(
         !delegate["inputSchema"]["required"]

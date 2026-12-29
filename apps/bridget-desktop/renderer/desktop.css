@@ -170,8 +170,11 @@ button.hit:hover,.hit.on{background:var(--hover)}
  .browser #appShell #appSidebar.is-mobile-open{transform:none;visibility:visible}
  .browser #appShell #mobileMenuBtn{display:inline-flex;min-width:34px;min-height:36px}
  .browser #appShell #mobileComposerTools{display:inline-flex}
- .browser #desktop .footbar :is(.routebox,.voicePick,.voiceLbl,#delegate,#draftLamp){display:none}
- .browser #desktop .footbar #send{margin-left:auto}
+ .browser #desktop .footbar :is(.voicePick,.voiceLbl,#delegate,#draftLamp),
+ .browser #desktop .footbar .routebox:not(:has(.speedChoice)){display:none}
+ .browser #desktop .footbar .routebox .route{display:none}
+ .browser #desktop .footbar .speedChoice{min-height:36px}
+ .browser #desktop .footbar:not(:has(.speedChoice)) #send{margin-left:auto}
  .browser #appShell #mobileNavBackdrop.is-open{display:block;position:fixed;inset:0;z-index:100}
  .browser #appShell #sidebarResizer{display:none}
  .browser #appShell .as-topbar{min-height:48px;padding-inline:5px;gap:3px}

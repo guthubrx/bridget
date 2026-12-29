@@ -267,7 +267,7 @@ test('une nouvelle conversation avec image respecte le modèle et choisit le seu
   assert.equal(calls.length,1)
   assert.equal(calls[0].args.pin.machine_id,'distant')
   assert.equal(calls[0].args.model,'dessin')
-  assert.equal(calls[0].args.pin.model,undefined,'la pièce ne confirme pas le coût du modèle')
+  assert.equal(calls[0].args.pin.model,'dessin')
   assert.equal(store.job(q.key).payload.options.machine,undefined)
 })
 
@@ -400,7 +400,7 @@ for(const refusal of ['quota','association']){
 }
 
 for(const [model,tier] of [['dessin','S'],['gpt-6.3-astra'],['Claude-Opus'],['claude-fable']]){
-test('362 - coût, une image ne confirme pas le modèle hérité et ne quitte pas le poste, '+model,async t=>{
+test('une image et le modèle du fil sont remis ensemble sur le poste associé, '+model,async t=>{
   const {actions,workspace:w,store,p,f,calls,message,bridge}=sample(t,{kind:'auto',options:{workspace:'worktree',model}})
   const photo=await w.saveBytes(p,'Vue.png',Buffer.alloc(50000,9))
   w.head=async()=>'1'.repeat(40)
@@ -409,10 +409,12 @@ test('362 - coût, une image ne confirme pas le modèle hérité et ne quitte pa
   let copies=0
   w.delivery.deliver=async()=>{copies++;return {path:'/exemple/lecture.png'}}
   const q=message([photo])
-  await assert.rejects(actions.send(q),/quota.*sélecteur/i)
-  assert.equal(copies,0)
-  assert.equal(calls.length,0)
-  assert.equal(store.getThread(f.id).draft.files[0].id,photo.id)
+  await actions.send(q)
+  assert.equal(copies,1)
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].args.pin.model,model)
+  assert.equal(calls[0].args.pin.machine_id,'distant')
+  assert.equal(store.job(q.key).thread,f.id)
 })
 }
 

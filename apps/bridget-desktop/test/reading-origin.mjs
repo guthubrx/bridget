@@ -23,7 +23,7 @@ state.f={id:'lecture',project:1,agent:1,target:1,messages:[],jobs:[],waiting:[],
 document.querySelector('.chat').style.minHeight='100dvh'
 events()
 startConversation()
-register({insert:text=>{window.added=text}})
+if(!location.search)register({insert:text=>{window.added=text}})
 window.publish=body=>{
   owner.auto_speak=false
   state.f.messages=[{id:7,thread:state.f.id,role:'assistant',body,results:[12],time:Date.now(),meta:{},files:[]}]
@@ -91,7 +91,7 @@ async function windowOf(native){
       if(!data.ok)throw Error(data.error)
       return data.value
     }
-    window.desktop={stations:()=>null,resultCatalogue:q=>call('resultCatalogue',q),thread:q=>call('thread',q),publication:q=>call('publication',q),send:q=>call('send',q),speak:q=>call('speak',q)}
+    window.desktop={catalogue:q=>call('catalogue',q),changeTarget:q=>call('changeTarget',q),stations:()=>null,resultCatalogue:q=>call('resultCatalogue',q),thread:q=>call('thread',q),publication:q=>call('publication',q),send:q=>call('send',q),speak:q=>call('speak',q)}
   },native)
   await page.route(address+'**',async route=>{
     const path=new URL(route.request().url()).pathname
@@ -111,6 +111,8 @@ async function windowOf(native){
           {title:'Essai',height:160,html:'<strong>Résultat</strong><script>parent.compromis=true</script><img src="https://invalid.test/leak"><a href="https://invalid.test">Lien</a>'}
         return route.fulfill({json:{ok:true,value}})
       }
+      if(name==='catalogue')return route.fulfill({json:{ok:true,value:[{engine:'codex',machine:'mac',model:'m',efforts:['high'],services:['priority'],windows:[],account:'a',here:true}]}})
+      if(name==='changeTarget')return route.fulfill({json:{ok:true,value:{options:params.options,choice:params.expectedChoice+1}}})
       if(name==='speak'){
         return route.fulfill({status:503,json:{ok:false,error:'Pas de synthèse dans cette recette.'}})
       }
@@ -120,7 +122,7 @@ async function windowOf(native){
     if(!statSync(file,{throwIfNoEntry:false})?.isFile())return route.fulfill({status:404,body:''})
     return route.fulfill({path:file,...(path.endsWith('.mjs')?{contentType:'text/javascript'}:{})})
   })
-  await page.goto(address)
+  await page.goto(address+(scenario.startsWith('speed')?'?speed':''))
   await page.locator('body[data-ready=true]').waitFor()
   return {page,errors}
 }
@@ -133,7 +135,94 @@ try{
   async function assertReads(expected){
     assert.deepEqual(await Promise.all([mac,phone].map(({page})=>page.evaluate(()=>window.reads))),expected)
   }
-  if(scenario==='results'||scenario==='before'){
+  if(scenario==='speed'||scenario==='speed-before'){
+    for(const {page,errors} of [mac,phone]){
+      page.setDefaultTimeout(2400)
+      await page.evaluate(async()=>{
+        const {state}=await import('./ui.mjs')
+        const {startComposer,mountComposer}=await import('./composer.mjs')
+        const {startPicker}=await import('./picker.mjs')
+        startPicker()
+        startComposer()
+        state.agents[0].kind='auto'
+        state.launch=true
+        state.p.settings.bridget=true
+        state.f.options={engine:'codex',model:'m',effort:'high'}
+        state.f.choice=1
+        window.serviceChoisi=()=>state.f.options.service||''
+        mountComposer()
+        window.repaint()
+      })
+      const width=page.viewportSize().width
+      if(width<600){
+        await page.evaluate(async()=>{
+          const {button}=await import('./ui.mjs')
+          document.body.classList.add('browser')
+          const chat=document.querySelector('.chat')
+          chat.style.minHeight='0'
+          chat.insertAdjacentHTML('beforebegin','<div id="appShell" class="as-main-col"><header class="as-topbar">'+
+            button('mobileComposerTools','SlidersHorizontal','','Options de ce fil.','mobileComposerTools',null,
+              'id="mobileComposerTools" data-popup="true" aria-haspopup="true"')+'</header></div>')
+          document.querySelector('#appShell').append(chat)
+        })
+      }
+      const select=page.locator('.routeSpeed select')
+      if(scenario==='speed'){
+        await select.waitFor({state:'visible'})
+        assert.equal(await select.inputValue(),'')
+        if(width>600)await select.press('f')
+        else await select.selectOption('priority')
+        await page.waitForFunction(()=>window.serviceChoisi()==='priority')
+        assert.equal(await page.locator('#msg').inputValue(),'Le brouillon')
+        assert.equal(await select.inputValue(),'priority')
+      }
+      if(process.env.RESULT_DIR){
+        const path=join(process.env.RESULT_DIR,scenario+'-'+width)
+        await page.screenshot({path:path+'.png'})
+        writeFileSync(path+'.html',await page.content())
+      }
+      if(scenario==='speed'){
+        if(width>600){
+          assert.ok(await select.evaluate(el=>document.activeElement===el))
+          await page.keyboard.press('s')
+        }
+        else{
+          await page.locator('#mobileComposerTools').click()
+          await page.locator('[data-act=mobilePicker]').click()
+          const option=page.locator('.speedSlot select')
+          assert.equal(await option.inputValue(),'priority')
+          await option.selectOption('')
+        }
+        await page.waitForFunction(()=>window.serviceChoisi()==='')
+        assert.equal(await page.locator('#msg').inputValue(),'Le brouillon')
+        assert.equal(await select.inputValue(),'')
+        assert.deepEqual(errors,[])
+      }
+    }
+  }else if(scenario==='duration'||scenario==='duration-before'){
+    for(const {page} of [mac,phone]){
+      await page.evaluate(async()=>{
+        const {state}=await import('./ui.mjs')
+        const end=Date.now(),key=crypto.randomUUID()
+        state.agents[0].auto_speak=false
+        state.f.jobs.push({key,thread:state.f.id,kind:'mission',phase:'finished',result:8,
+          details:{duration:9429},events:[],payload:{name:'Carnet de test'},started:end-3685807,ended:end})
+        window.reply(8,key)
+      })
+      const width=page.viewportSize().width
+      if(process.env.RESULT_DIR){
+        const path=join(process.env.RESULT_DIR,scenario+'-'+width)
+        await page.screenshot({path:path+'.png'})
+        writeFileSync(path+'.html',await page.content())
+      }
+      const text=await page.locator('.feed').innerText()
+      if(scenario==='duration-before')assert.match(text,/2 h 37 min 9 s/)
+      else{
+        assert.match(text,/1 h 1 min 25 s/)
+        assert.doesNotMatch(text,/2 h 37 min 9 s/)
+      }
+    }
+  }else if(scenario==='results'||scenario==='before'){
     for(const {page} of [mac,phone]){
       const width=page.viewportSize().width
       page.setDefaultTimeout(4000)

@@ -882,6 +882,7 @@ fn guidance156_e2e_completed_round_requires_continue_before_new_work() {
     let continued = f.request(
         &mut parent,
         NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: task_id.into(),
             request_id: "g156-round2".into(),
             task: "WAIT_CANCEL_148 GUIDANCE156_ACTIVE".into(),

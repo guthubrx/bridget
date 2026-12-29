@@ -1,3 +1,4 @@
+import {serviceAvailable} from './model-confirmation.mjs'
 let machines
 export function machineNames(stations){
   if(stations)machines=new Map(stations.map(m=>[m.id,m.label]))
@@ -33,6 +34,13 @@ export function subscriptionSummary(rows){
 const axes=['engine','model','effort','machine','account','service']
 export const activeRows=(rows,o,without=[])=>rows.filter(r=>axes.every(k=>without.includes(k)||!o[k]||
   (k==='effort'?r.efforts.includes(o[k]):k==='service'?r.services.includes(o[k]):r[k]===o[k])))
+
+// Le niveau de service appartient à une combinaison complète du catalogue.
+export function fastTier(rows,o){
+  if(!o.model)return ''
+  const choices=activeRows(rows,o,['service']).filter(r=>!r.disabled&&!r.exhausted&&!r.ended&&serviceAvailable(r))
+  return [o.service,'priority','fast'].find(t=>['priority','fast'].includes(t)&&choices.some(r=>r.services?.includes(t)))||''
+}
 
 // Le compte pressenti n'est jamais recopié dans les contraintes d'envoi.
 export function suggestion(rows,o,now=Date.now()/1000){

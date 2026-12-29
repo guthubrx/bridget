@@ -44,6 +44,7 @@ h2{font-size:1.1875rem}h3{font-size:.875rem}p{line-height:1.62}input::placeholde
 .aRow.on{background:var(--tint);color:var(--accent)}
 .aRow:hover,.gRow:hover{background:var(--hover)}
 .aRow.on:hover{background:var(--accent-soft)}
+.aRow:has(>.person[aria-busy=true]){box-shadow:inset 3px 0 var(--accent)}
 .gRow .fold,.aRow .person{justify-content:flex-start;height:35px;font-size:.8125rem;width:100%;padding:0 7px;gap:8px;background:transparent}
 .gRow .fold{font-weight:600;gap:6px;padding:0 5px}
 .gRow .fold>svg,.arrow{color:var(--muted)}

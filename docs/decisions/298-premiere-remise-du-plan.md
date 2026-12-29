@@ -8,6 +8,8 @@ Un coordinateur peut recevoir une réponse pendant la préparation des postes. S
 
 ## Décision
 
+Avant de réserver les étapes obligatoires, écarter les moteurs dont la politique connue est incompatible avec l’écriture demandée. Respecter les choix imposés, les contrôles du poste et les vérifications finales de chaque cible.
+
 Lors de la première remise distante, accepter le changement du seul numéro de tour si le coordinateur interactif est toujours présent avec la même instance, la même session, la même révision et exactement les mêmes droits. Exiger une preuve courante non limitée à une autre demande et le rattachement durable de la tâche à l’étape active du plan initial. Pour une série, vérifier aussi le rang, la ronde et la génération de la clé. Le plan doit porter la preuve initiale de cette tâche.
 
 Conserver le refus en cas de preuve absente ou contradictoire. Cette règle exclut les missions parentes gérées, les remises commencées, les changements de session, les tâches isolées, les continuations et les travaux clos. Les contrôles de révocation, de l’échéance, du dossier, du poste et de l’identité de la mission restent obligatoires.

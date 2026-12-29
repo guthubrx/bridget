@@ -41,6 +41,33 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_inc3a33298d_wake_relink_does_not_hide_unconfirmed_operations(self):
+        for cause in ("primary_absent", "primary_not_live"):
+            reason = "binding_registration_refused : " + cause
+            for code in (reason, "t3_session_unavailable: " + reason):
+                for opts in ({}, {"recovered": True}, {"blocking": True}, {"unexpected": True}):
+                    result = evaluate(code, "bridget_wake", **opts)
+                    self.assertEqual(result["verdict"], "send")
+                    for step in ("bridget_status", "bridget_wake action=list", "schedule_id"):
+                        self.assertIn(step, result["guidance"])
+            for other in (cause, reason + ":unknown", "binding_registration_refused:credential_mismatch"):
+                self.assertNotIn("schedule_id", evaluate(other, "bridget_wake").get("guidance", ""))
+            self.assertNotIn("schedule_id", evaluate(reason, "bridget_send").get("guidance", ""))
+
+    def test_inc551a7f3c_confinement_requires_explicit_probe_and_no_task(self):
+        code = "provider_confinement_unavailable"
+        facts = ("confinement_confirmed", "refused_without_task", "rights_unchanged")
+        for action in ("bridget_delegate_graph", "bridget_auto_delegate"):
+            result = evaluate(code, action, facts=facts)
+            self.assertEqual(result["verdict"], "expected")
+            self.assertIn("moteur", result["next_action"])
+            for missing in facts:
+                partial = tuple(f for f in facts if f != missing)
+                self.assertEqual(evaluate(code, action, facts=partial)["verdict"], "send")
+            for override in (dict(blocking=True), dict(unexpected=True)):
+                self.assertEqual(evaluate(code, action, facts=facts, **override)["verdict"], "send")
+            self.assertEqual(evaluate("permissions_changed", action, facts=facts)["verdict"], "send")
+
     def test_runtime_empty_declaration_needs_explicit_read_only_intent(self):
         facts = ("schema_confirmed", "empty_arguments", "no_declaration_requested")
         action = "bridget_runtime"

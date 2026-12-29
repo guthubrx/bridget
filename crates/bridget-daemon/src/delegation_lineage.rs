@@ -60,6 +60,33 @@ fn tree_age(tree: &[Task]) -> i64 {
 }
 
 impl Task {
+    // Une ancienne durée ne prouve rien seule. Vérifier la clé de la première
+    // demande, le mandat enregistré et les paramètres émis par l'ancien Bureau.
+    pub(crate) fn matches_desktop_default(&self, origin: &str) -> bool {
+        matches!(&self.request, NativeDelegationRequest::Delegate {
+            request_id, reply_timeout: Some(3600), keep_alive_secs: Some(1800),
+            quota_fallback_authorized: Some(false), resume_on_limit: Some(_), ..
+        } if request_id == origin)
+            && uuid::Uuid::parse_str(origin).is_ok()
+            && self.root_owner_agent_id == self.owner
+            && self.parent_task_id.is_none()
+            && self.guarded
+            && (self.reply_timeout == Some(3600)
+                || (self.reply_timeout == Some(super::NO_DEADLINE)
+                    && self
+                        .rounds
+                        .iter()
+                        .any(|r| r.desktop_default_request.as_deref() == Some(origin))))
+            && self.permission_snapshot.as_ref().is_some_and(|p| {
+                p.version == 1
+                    && p.source == "operator_grant"
+                    && p.parent.source == "operator_grant"
+                    && p.owner_agent_id == self.owner
+                    && p.owner_instance_id == self.origin_owner_instance
+                    && p.parent.provider_instance_id == self.origin_owner_instance
+            })
+    }
+
     pub(crate) fn conversation(&self) -> &str {
         self.session_resume
             .as_ref()
@@ -879,6 +906,13 @@ impl DelegationStore {
             return Err("invalid_request".into());
         }
         let mut next = old.clone();
+        if let Some(origin) = record.desktop_default_request.as_deref() {
+            if !old.matches_desktop_default(origin) {
+                return Err("desktop_duration_origin_unconfirmed".into());
+            }
+            // Ne modifier ni la demande historique ni la borne du parent.
+            next.reply_timeout = Some(super::NO_DEADLINE);
+        }
         next.round = expected_round + 1;
         next.mission = mission.into();
         next.round_body = Some(round_body.into());

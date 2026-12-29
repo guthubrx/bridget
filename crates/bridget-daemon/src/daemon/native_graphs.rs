@@ -2354,6 +2354,51 @@ fn prepare_graph_land_train_inputs(
     })
 }
 
+fn graph_deadline(graph: &NativeGraphRecord) -> Option<i64> {
+    let seconds = graph.budget.as_ref()?.max_duration_secs?;
+    Some(
+        graph
+            .created_at
+            .saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX)),
+    )
+}
+
+// Les chemins de préparation partagent parfois la connexion du propriétaire.
+// Ne jamais attribuer l'échéance à une autre demande en cours sur la même liaison.
+struct GraphAdmissionDeadline<'a> {
+    state: &'a Mutex<DaemonState>,
+    key: (String, String),
+}
+
+impl<'a> GraphAdmissionDeadline<'a> {
+    fn install(
+        state: &'a Mutex<DaemonState>,
+        owner: &str,
+        request_id: &str,
+        deadline: i64,
+    ) -> Option<Self> {
+        let key = (owner.to_owned(), request_id.to_owned());
+        let mut st = state.lock().recover_poison();
+        let std::collections::hash_map::Entry::Vacant(slot) =
+            st.graph_admission_deadlines.entry(key.clone())
+        else {
+            return None;
+        };
+        slot.insert(deadline);
+        Some(Self { state, key })
+    }
+}
+
+impl Drop for GraphAdmissionDeadline<'_> {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .recover_poison()
+            .graph_admission_deadlines
+            .remove(&self.key);
+    }
+}
+
 fn check_graph_budget(
     graph: &NativeGraphRecord,
     is_frontier: bool,
@@ -2362,9 +2407,7 @@ fn check_graph_budget(
     let Some(budget) = graph.budget.as_ref() else {
         return Ok(());
     };
-    if let Some(max_secs) = budget.max_duration_secs
-        && now.saturating_sub(graph.created_at) >= max_secs as i64
-    {
+    if graph_deadline(graph).is_some_and(|end| now >= end) {
         return Err("max_duration_secs");
     }
     if let Some(max_total) = budget.max_total_rounds
@@ -3953,13 +3996,26 @@ pub(super) fn handle_submit(
                 if field == "delegation" && s.model_tier.is_some() && !entry.required {
                     continue;
                 }
-                match super::native_delegation::preflight_auto_delegate_static(
+                match super::native_delegation::preflight_auto_delegate_for_parent(
                     &st.registry,
                     &st.host,
                     delegation,
+                    (entry.required && (field != "delegation" || !s.git_join_only))
+                        .then_some(&attested),
                 ) {
                     Ok(machines) => {
                         candidates.insert((s.step_id.as_str(), field), machines);
+                    }
+                    Err((code, msg)) if code == "provider_confinement_unavailable" => {
+                        let mut refusal = graph_failure_with_action(
+                            &code,
+                            &format!("Étape '{}' ({field}). {msg}", s.step_id),
+                            "Gardez les droits du parent. Si le choix est libre, sélectionnez un moteur compatible dans le catalogue. Si le moteur ou le modèle est imposé, demandez un arbitrage avant de le changer. Une confirmation identique ne suffit pas. Les autres travaux restent inchangés.",
+                        );
+                        refusal["detail"]["step_id"] = json!(s.step_id);
+                        refusal["detail"]["field"] = json!(field);
+                        refusal["detail"]["outcome"] = json!("not_recorded");
+                        return refusal;
                     }
                     Err((code, msg)) => {
                         return graph_failure(
@@ -4301,6 +4357,7 @@ pub(super) fn handle_submit(
             continue;
         }
         let (response, _) = admit_graph_delegation_with_retry(
+            &graph,
             conn,
             step_delegation,
             fact.clone(),
@@ -7070,7 +7127,7 @@ pub(super) fn handle_activity_detail(
                     "started_at": task.started_at,
                     "updated_at": task.updated_at.max(task.created_at),
                     "completed_at": task.completed_at,
-                    "reply_timeout": task.reply_timeout,
+                    "reply_timeout": task.reply_timeout.filter(|&d| d != crate::delegation::NO_DEADLINE),
                     "rounds": task.round_no(),
                     "phases": phases,
                     "usage": usage,
@@ -9764,6 +9821,9 @@ pub(super) fn initial_dispatch_in_live_graph(
         || task
             .mission_deadline_at
             .is_some_and(|end| end <= unix_timestamp())
+        || task
+            .parent_deadline_at
+            .is_some_and(|end| end <= unix_timestamp())
         || snapshot.version != 1
         || snapshot.source != "native_wrapper"
         || frozen.source != "native_wrapper"
@@ -9813,13 +9873,7 @@ pub(super) fn initial_dispatch_in_live_graph(
         || graph.owner_instance != task.owner_instance
         || graph.parent_thread.is_some()
         || graph.attested_permissions.as_ref() != Some(frozen)
-        || graph
-            .budget
-            .as_ref()
-            .and_then(|b| b.max_duration_secs)
-            .is_some_and(|duration| {
-                unix_timestamp().saturating_sub(graph.created_at) >= duration as i64
-            })
+        || graph_deadline(&graph).is_some_and(|end| end <= unix_timestamp())
     {
         return false;
     }
@@ -10047,6 +10101,7 @@ fn fallback_request_id(request_id: &str) -> String {
 ///    saturation de démarrage.
 #[allow(clippy::too_many_arguments)]
 fn admit_graph_delegation_with_retry(
+    graph: &NativeGraphRecord,
     conn: &str,
     delegation: AutoDelegateV2,
     fact: Option<bridget_transport::protocol::ProviderPermissions>,
@@ -10063,6 +10118,21 @@ fn admit_graph_delegation_with_retry(
     ];
     const START_RECOVERY_DELAYS_MS: &[u64] = &[1500, 3000, 5000];
     let call_once_with_pending = |del: &AutoDelegateV2| -> DaemonToWrapper {
+        let _bound = if let Some(deadline) = graph_deadline(graph) {
+            let Some(bound) =
+                GraphAdmissionDeadline::install(state, &graph.owner, &del.request_id, deadline)
+            else {
+                return DaemonToWrapper::NativeDelegationResult {
+                    result: graph_failure(
+                        "admission_pending",
+                        "La même demande est déjà en cours. Consultez son reçu avant toute autre action.",
+                    ),
+                };
+            };
+            Some(bound)
+        } else {
+            None
+        };
         let mut resp = super::native_delegation::handle_with_fact_and_producer_commit_pub(
             conn,
             NativeDelegationRequest::AutoDelegateV2(del.clone()),
@@ -10196,6 +10266,7 @@ fn continue_graph_task_with_retry(
     let mut resp = super::native_delegation::handle_with_fact_pub(
         conn,
         NativeDelegationRequest::Continue {
+            desktop_default_request: None,
             task_id: task_id.clone(),
             request_id: request_id.clone(),
             task: task.clone(),
@@ -10215,6 +10286,7 @@ fn continue_graph_task_with_retry(
         resp = super::native_delegation::handle_with_fact_pub(
             conn,
             NativeDelegationRequest::Continue {
+                desktop_default_request: None,
                 task_id: task_id.clone(),
                 request_id: request_id.clone(),
                 task: task.clone(),
@@ -12603,6 +12675,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     let response = match prepare_exec_conn(&graph_snapshot, &step_id, &state_bg) {
                         Ok((exec_conn, guard)) => {
                             admit_graph_delegation_with_retry(
+                                &graph_snapshot,
                                 &exec_conn,
                                 delegation,
                                 guard.new_launch_permissions(&graph_snapshot),
@@ -12777,6 +12850,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     let (response, used_orth_fallback) =
                         match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                             Ok((exec_conn, guard)) => admit_graph_delegation_with_retry(
+                                &graph_snapshot,
                                 &exec_conn,
                                 delegation,
                                 guard.new_launch_permissions(&graph_snapshot),
@@ -13073,6 +13147,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                             }
                             if continued.is_none() {
                                 let (resp, _) = admit_graph_delegation_with_retry(
+                                    &graph_snapshot,
                                     &exec_conn,
                                     fallback_delegation,
                                     guard.new_launch_permissions(&graph_snapshot),
@@ -13296,6 +13371,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                             }
                             if continued.is_none() {
                                 let (resp, _) = admit_graph_delegation_with_retry(
+                                    &graph_snapshot,
                                     &exec_conn,
                                     fallback_delegation,
                                     guard.new_launch_permissions(&graph_snapshot),
@@ -13520,6 +13596,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     let response = match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                         Ok((exec_conn, guard)) => {
                             admit_graph_delegation_with_retry(
+                                &graph_snapshot,
                                 &exec_conn,
                                 delegation,
                                 guard.new_launch_permissions(&graph_snapshot),
@@ -13753,6 +13830,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     let response = match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                         Ok((exec_conn, guard)) => {
                             admit_graph_delegation_with_retry(
+                                &graph_snapshot,
                                 &exec_conn,
                                 delegation,
                                 guard.new_launch_permissions(&graph_snapshot),
@@ -14196,6 +14274,23 @@ mod tests {
     }
 
     #[test]
+    fn duree363_graph_bound_is_scoped_to_owner_and_request_and_released_after_admission() {
+        let (st, _config) =
+            super::super::presence_tests::state_with_registered_agent("graph-bound");
+        let state = Mutex::new(st);
+        let first = GraphAdmissionDeadline::install(&state, "owner", "id", 123).unwrap();
+        assert!(GraphAdmissionDeadline::install(&state, "owner", "id", 456).is_none());
+        let other = GraphAdmissionDeadline::install(&state, "other", "id", 789).unwrap();
+        drop(other);
+        assert_eq!(
+            state.lock().unwrap().graph_admission_deadlines[&("owner".into(), "id".into())],
+            123
+        );
+        drop(first);
+        assert!(state.lock().unwrap().graph_admission_deadlines.is_empty());
+    }
+
+    #[test]
     fn graph_turn_renewal_only_uses_the_same_live_interactive_parent_for_new_work() {
         let (mut st, _config) =
             super::super::presence_tests::state_with_registered_agent("graph-turn");
@@ -14576,6 +14671,109 @@ mod tests {
             "runtime_mode":"approval-required","interaction_mode":"default",
             "provider_policy":{"kind":"acp","permission_mode":"approval-required"}
         })).unwrap()
+    }
+
+    #[test]
+    fn inc551a7f3c_graph_checks_write_scope_before_recording_and_keeps_astra() {
+        let (mut st, config) =
+            super::super::presence_tests::state_with_registered_agent("graph-363");
+        let (writer, _reader) = super::super::presence_tests::control_socket("graph-363");
+        st.connections.insert("conn-1".into(), writer);
+        let (owner, instance) = live_connection_identity(&st, "conn-1").unwrap();
+        let registry = json!({
+            "agents":{
+                "borne":{"command":"/bin/sh","protocol":"codex_app_server","forbidden_env":[],"pass_env":[]},
+                "large":{"command":"/bin/sh","protocol":"acp","forbidden_env":[],"pass_env":[]}
+            },
+            "machines":{"atelier":{
+                "worker_id":"worker-atelier","enabled":true,"provisioning_revision":1,
+                "credential_fingerprint":"1".repeat(64),"allowed_agent_types":["borne","large"],
+                "mappings":{}}},
+            "routing_policy":{
+                "version":2,"revision":1,"enabled":true,
+                "machine_policies":{"local":{"enabled":true},"atelier":{"enabled":true}},
+                "connections":[
+                    {"connection_id":"travail","machine_id":"atelier","engine":"codex","agent_type":"borne","enabled":true},
+                    {"connection_id":"autre","machine_id":"atelier","engine":"antigravity","agent_type":"large","enabled":true}
+                ],
+                "model_catalog":{
+                    "travail":[{"model":"gpt-6.3-astra","supported_efforts":["high"],"default_effort":"high","provenance":"declared"}],
+                    "autre":[{"model":"modele-test","supported_efforts":["high"],"default_effort":"high","provenance":"declared"}]
+                }
+            }
+        });
+        st.registry =
+            AgentRegistry::from_json(&registry.to_string(), "registre-fictif-363").unwrap();
+        let mut parent = graph362_permissions();
+        parent.driver = "codex_app_server".into();
+        parent.provider_policy = json!({"kind":"codex","approval_policy":"on-request","approvals_reviewer":"auto_review",
+            "sandbox_policy":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[],
+                "excludeTmpdirEnvVar":false,"excludeSlashTmp":false}});
+        let mut step = sample_step("lots", &[], "Travail fictif sans lancement");
+        let req = &mut step.delegation;
+        req.cwd = "/projets/site".into();
+        req.machine_id = Some("atelier".into());
+        req.project_id = Some("introuvable".into());
+        req.engine = Some("antigravity".into());
+        req.model = Some("modele-test".into());
+        req.posture = Some(SpawnPosture::Development);
+        let request = DelegateGraphRequest {
+            request_id: "precontrole-363".into(),
+            title: None,
+            roadmap_ref: None,
+            on_failure: GraphFailurePolicy::StopDependents,
+            notify_policy: GraphNotifyPolicy::OnGraphDoneOrFailure,
+            budget: None,
+            on_complete_handoff: None,
+            steps: vec![step],
+            on_approve_land: None,
+        };
+        let before = st.delegation_store.admission_counts(&instance).unwrap();
+        let state = Arc::new(Mutex::new(st));
+        let submit = |request| {
+            super::handle_submit(
+                "conn-1",
+                request,
+                Some(parent.clone()),
+                None,
+                None,
+                &state,
+                None,
+            )
+        };
+        let refusal = submit(request.clone());
+        assert_eq!(
+            refusal["code"], "provider_confinement_unavailable",
+            "{refusal}"
+        );
+        assert_eq!(refusal["detail"]["step_id"], "lots");
+        assert_eq!(refusal["detail"]["outcome"], "not_recorded");
+        // Le projet fictif absent permet de vérifier que le contrôle suivant
+        // reste actif pour une lecture et une écriture compatible.
+        let mut read = request.clone();
+        read.steps[0].delegation.posture = Some(SpawnPosture::Discovery);
+        let mut bounded = request;
+        bounded.steps[0].delegation.engine = Some("codex".into());
+        bounded.steps[0].delegation.model = Some("gpt-6.3-astra".into());
+        for attempt in [read, bounded] {
+            let result = submit(attempt);
+            assert_eq!(result["code"], "project_mapping_unknown", "{result}");
+        }
+        let st = state.lock().unwrap();
+        assert_eq!(
+            before,
+            st.delegation_store.admission_counts(&instance).unwrap()
+        );
+        assert!(
+            st.delegation_store
+                .graph_by_owner_request(&owner, "precontrole-363")
+                .unwrap()
+                .is_none()
+        );
+        assert!(st.graph_launching_steps.is_empty());
+        drop(st);
+        drop(state);
+        let _ = std::fs::remove_file(config.db_path);
     }
 
     #[test]
@@ -16711,6 +16909,17 @@ mod tests {
             check_graph_budget(&g, false, 1_600),
             Err("max_duration_secs")
         );
+        let mut long = g.clone();
+        let budget = long.budget.as_mut().unwrap();
+        budget.max_duration_secs = Some(90_000);
+        validate_graph_budget(budget).unwrap();
+        assert!(check_graph_budget(&long, false, long.created_at + 89_999).is_ok());
+        assert_eq!(
+            check_graph_budget(&long, false, long.created_at + 90_000),
+            Err("max_duration_secs")
+        );
+        long.budget = None;
+        assert!(check_graph_budget(&long, false, long.created_at + 90_001).is_ok());
         // Quand l'étape 0 échoue sur budget_exhausted, B_light devient prête.
         fail_step_budget_exhausted(&mut g, 0, "max_frontier_rounds", 1_025);
         propagate_graph_state(&mut g, 1_025);

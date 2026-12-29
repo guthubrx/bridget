@@ -707,3 +707,124 @@ test('362 - un échec du retrait conserve la file et le reçu du rappel',async t
   assert.equal(b.s.waiting.one(b.id).state,'held')
   assert.equal(b.s.one('SELECT revoked FROM profile_wake_grants WHERE schedule=?',b.id).revoked,0)
 })
+
+test('duree363 cent demandes franchissent la huitième ronde sans perte ni annulation',async t=>{
+  const b=bench(t)
+  for(let i=0;i<100;i++){
+    b.sim.guard=i>0&&i%8===0
+    b.sim.awake=i>0&&!b.sim.guard
+    const j=await b.send('Demande numéro '+(i+1))
+    await b.finish(j)
+    const [call,args]=b.started()[i]
+    assert.equal(call,i%8?'bridget_task_continue':'bridget_auto_delegate')
+    if(i%8===0)assert.equal(args.reply_timeout,0)
+    if(i>0&&i%8===0)assert.equal(args.resume_task_id,b.s.job(b.started()[i-1][1].request_id).task)
+  }
+  assert.equal(new Set(b.started().map(([,args])=>args.request_id)).size,100)
+  assert.equal(b.started().length,100)
+  assert.equal(b.calls.filter(([name])=>name==='desktop_release_idle').length,12)
+  assert.ok(!b.calls.some(([name])=>name==='bridget_task_cancel'))
+  const messages=b.s.all("SELECT body FROM messages WHERE thread=? AND role='user' ORDER BY id",b.f.id)
+  assert.deepEqual(messages.map(m=>m.body),Array.from({length:100},(_,i)=>'Demande numéro '+(i+1)))
+})
+
+test('service363 Fast choisi en cours de travail attend son tour et ne modifie pas la demande active',async t=>{
+  const b=bench(t)
+  const opts={model:'alpha',engine:'codex',effort:'high'}
+  const change=service=>b.s.changeTarget(b.f.id,b.f.target,{...opts,service},null)
+  b.actions.bridge.catalogue=async()=>[{...opts,machine:localHost,efforts:['high'],services:['priority']}]
+  change('')
+  const first=await b.send('En Standard')
+  await until(()=>b.s.job(first.key)?.phase==='working')
+  change('priority')
+  await b.send('Ensuite en Fast')
+  const [held]=b.s.waiting.list(b.f.id)
+  assert.equal(held.next_choice.after,first.key)
+  assert.equal(b.started().length,1)
+  assert.equal(b.started()[0][1].service_tier,undefined)
+  await b.finish(first)
+  await until(()=>b.started().length===2)
+  const [call,args]=b.started()[1]
+  assert.equal(call,'bridget_auto_delegate')
+  assert.equal(args.service_tier,'priority')
+  assert.equal(args.model,opts.model)
+  assert.equal(args.effort,opts.effort)
+  assert.ok(!b.calls.some(([name])=>name==='bridget_task_cancel'))
+})
+
+async function oldConversation(t,change=()=>{}){
+  const b=bench(t),first=await b.send('Ancienne consigne')
+  await b.finish(first)
+  const payload=b.s.job(first.key).payload
+  payload.args.reply_timeout=3600
+  delete payload.durationOrigin
+  change(payload)
+  b.s.run('UPDATE jobs SET payload=? WHERE key=?',JSON.stringify(payload),first.key)
+  b.actions.bridge.authorize=async()=>({resumable:true,desktopDuration:true})
+  b.sim.awake=true
+  return {b,first}
+}
+test('duree363 ancien défaut du Bureau attesté par la demande de départ, même après deux tours',async t=>{
+  const {b,first}=await oldConversation(t)
+  for(const text of ['Nouvelle consigne','Suite']){
+    const next=await b.send(text)
+    const [call,args]=b.started().at(-1)
+    assert.equal(call,'bridget_task_continue')
+    assert.equal(args.desktop_default_request,first.key)
+    assert.equal(args.task_id,s_task(b,first))
+    assert.equal(args.task,text)
+    await b.finish(next)
+  }
+  assert.equal(b.s.job(first.key).payload.args.reply_timeout,3600)
+  assert.equal(b.started().length,3)
+})
+for(const [kind,change] of [
+  ['heure choisie',p=>{p.durationOrigin='explicit'}],
+  ['durée différente',p=>{p.args.reply_timeout=7200}],
+  ['origine différente',p=>{p.args.request_id=randomUUID()}],
+  ['ancienne garde inconnue',p=>{delete p.args.keep_alive_secs}],
+  ['réveil',p=>{p.personalWake='ancien'}],
+  ['clé non reconnue',p=>{p.args.custom_deadline=3600}]
+])test('duree363 aucune conversion sans preuve, '+kind,async t=>{
+  const {b}=await oldConversation(t,change)
+  await b.send('Suite')
+  const [call,args]=b.started().at(-1)
+  assert.equal(call,'bridget_task_continue')
+  assert.equal(Object.hasOwn(args,'desktop_default_request'),false)
+})
+test('duree363 ancien maître sans prise en charge garde la nouvelle demande avant émission',async t=>{
+  const {b}=await oldConversation(t)
+  b.actions.bridge.authorize=async()=>({resumable:true})
+  await assert.rejects(b.send('À garder'),/mise à jour/i)
+  assert.equal(b.started().length,1)
+  assert.equal(b.calls.some(([name])=>name==='desktop_release_idle'||name==='bridget_task_cancel'),false)
+})
+
+test('service363 réveil en Fast sur le seul compte choisi, sans redemander le modèle enregistré',async t=>{
+  const b=bench(t)
+  const choice={engine:'codex',model:'gpt-6.3-astra',account:'compte-principal',service:'priority',effort:'high'}
+  const row={...choice,machine:localHost,tier:'S',efforts:['high'],services:['priority']}
+  const other={...row,account:'compte-secondaire'}
+  b.s.changeTarget(b.f.id,b.f.target,choice,null)
+  b.actions.bridge.catalogue=async()=>[other,row]
+  const first=await b.send('Premier échange')
+  await b.finish(first)
+  b.actions.bridge.catalogue=async()=>[other,{...row,exhausted:true}]
+  await assert.rejects(b.send('Avant recharge'),/Quota épuisé/)
+  assert.equal(b.started().length,1)
+  b.actions.bridge.catalogue=async()=>[other,row]
+  const second=await b.send('Après recharge')
+  assert.equal(b.started().length,2)
+  assert.equal(b.started()[1][1].resume_task_id,s_task(b,first))
+  for(const [name,args] of b.started()){
+    assert.equal(name,'bridget_auto_delegate')
+    assert.equal(args.pin.strict,true)
+    assert.equal(args.pin.model,choice.model)
+    assert.equal(args.model,choice.model)
+    assert.equal(args.connection_id,choice.account)
+    assert.equal(args.service_tier,choice.service)
+    assert.equal(args.effort,choice.effort)
+    assert.equal(args.reply_timeout,0)
+  }
+  await b.finish(second)
+})

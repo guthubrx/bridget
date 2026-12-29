@@ -30,6 +30,15 @@ fn permissions_and_routing_are_closed() {
         "workspace":{"strategy":"shared"},"resume_on_limit":false,"reply_timeout":3600,
         "quota_fallback_authorized":false,"posture":"discovery"});
     assert!(allowed("bridget_auto_delegate", &mission));
+    for (name, mut args) in [
+        ("bridget_auto_delegate", mission.clone()),
+        ("bridget_send", message.clone()),
+    ] {
+        args["reply_timeout"] = json!(0);
+        assert!(allowed(name, &args));
+        args["reply_timeout"] = json!(9999);
+        assert!(!allowed(name, &args));
+    }
     let mut pinned = mission.clone();
     pinned["model"] = json!("modele");
     pinned["pin"] = json!({"model":"modele","reason":"Seul modèle retenu","strict":true});
@@ -561,4 +570,33 @@ fn desktop362_idle_release_rejects_incomplete_or_extended_requests_before_connec
     let exact = json!({"task_id":task,"round":1,"idle_deadline_at":2});
     assert!(!allowed("bridget_task_cancel", &exact));
     assert!(!allowed("desktop_release_idle", &exact));
+}
+
+#[test]
+fn duree363_la_preuve_de_duree_est_privee_et_fermee() {
+    use bridget_transport::protocol::NativeDelegationRequest;
+    let id = Uuid::new_v4().to_string();
+    let mut args = json!({"task_id":id,"request_id":Uuid::new_v4().to_string(),"task":"Suite"});
+    let legacy =
+        json!({"operation":"continue","task_id":id,"request_id":args["request_id"],"task":"Suite"});
+    let old: NativeDelegationRequest = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&old).unwrap(), legacy);
+    for value in [Value::Null, json!(""), json!(3600), json!(false)] {
+        args["desktop_default_request"] = value;
+        assert!(!allowed("bridget_task_continue", &args));
+    }
+    args["desktop_default_request"] = json!(Uuid::new_v4().to_string());
+    assert!(allowed("bridget_task_continue", &args));
+    assert!(matches!(
+        crate::mcp::execute_tool_at_with_scope(
+            "agent",
+            "instance",
+            "bridget_task_continue",
+            args.as_object().unwrap(),
+            Path::new("/inexistant")
+        ),
+        Err(ClientError::InvalidParams(_))
+    ));
+    args["reply_timeout"] = json!(0);
+    assert!(!allowed("bridget_task_continue", &args));
 }

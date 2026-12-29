@@ -23,8 +23,12 @@ const nav=()=>$('.as-nav-stack')
 const rendered=new WeakMap()
 let navDirectDraw=false
 let lastNavPartsSig=''
+let lastVisibleAgent
 function draw(host,html){
-  if(rendered.get(host)===html)return false
+  if(rendered.get(host)===html){
+    if(host===nav())syncSelection()
+    return false
+  }
   resetRows(host)
   host.innerHTML=html
   rendered.set(host,html)
@@ -165,7 +169,6 @@ function scope(key,el){
 function person(a,short=false,opts={}){
   const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false}=opts
   const unfiled=a.terminal&&!a.project
-  const current=s.screen!=='mission'&&!unfiled&&s.f?.agent===a.id
   const isMulti=selectedIds.size>=2&&selectedIds.has(a.id)
   const links=agentLabelLinks(a.id)
   const badge=moving(a)?'<i class="crown" data-tip="Cette copie est en lecture seule. Consultez le transfert depuis la fiche.">'+icon(a.custody==='frozen'?'LockKeyhole':'ArrowRightLeft',14)+'</i>':a.pilot?'<i class="crown" data-tip="Pilote désigné dans la fiche de cet agent.">'+icon('Crown',15)+'</i>':''
@@ -179,11 +182,11 @@ function person(a,short=false,opts={}){
   const section=inQuick?'quick':inside?'branches':inUngrouped?'unclassified':opts.projectList?'project':''
   const scope=section==='quick'?'quick':JSON.stringify([section,a.project,inside?a.parent:opts.projectList?a.groupId:null])
   const dndAttrs=!short&&!s.offline&&!onlyPinned&&!moving(a)?(section?' data-order-section="'+section+'" data-order-scope="'+esc(scope)+'"':'')+' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
-  const rowCls='aRow actorRow'+(current&&!isMulti?' on':'')+(isMulti?' multiSelected':'')
+  const rowCls='aRow actorRow'+(isMulti?' multiSelected':'')
   const kind=unfiled?'terminalCard':'agent'
   const tools=unfiled?'<span class="agentTools">'+button('classTerminal','Pin','','Épingler dans un dossier','pinToggle','pinAgent:'+a.id)+contextButton(kind,a.id,a.name)+'</span>':agentTools(a,parentLabel)
   let result='<div class="'+rowCls+'"'+(unfiled?'':rowData(stationNow,a))+rightMenu(kind,a.id,parentLabel||'')+dndAttrs+'>'+
-    '<button class="person" data-act="'+kind+'" data-id="'+esc(a.id)+'" aria-label="'+esc(a.name)+'" '+(current?'aria-current="true"':'')+
+    '<button class="person" data-act="'+kind+'" data-id="'+esc(a.id)+'" aria-label="'+esc(a.name)+'"'+
     describeState(s,a)+' aria-keyshortcuts="F2">'+
     (isMulti?'<span class="multiCheck" aria-hidden="true">✓</span>':'')+
     (inside?'<span class="forkIcon">'+icon(a.relation==='side'?'MessageCircleQuestion':'GitFork',13)+'</span>':emblem(s,stationNow,'agent',a.id,'UserRound',parentLabel))+agentBody(s,stationNow,a,flags+badge,snoozed?' · '+formatSnoozeUntil(a.snoozedUntil):'')+'</button>'+tools+'</div>'
@@ -198,10 +201,9 @@ function person(a,short=false,opts={}){
       (open?'<div class="branch">'+tasks.map(j=>{
         const child=j.key?'job:'+j.key:'child:'+a.id+':'+j.id
         const name=j.key?j.question||'Mission':j.name
-        const selected=s.screen==='mission'&&s.mission.key===child
-        const link=button('openChildThread','',name,'Lire la mission du sous-agent. '+name,'person',child,selected?'aria-current="true"':'')
+        const link=button('openChildThread','',name,'Lire la mission du sous-agent. '+name,'person',child)
         const info=button(j.key?'job':'subagent','Info','','Détails de la mission. Voir la demande et son état.','childTile',j.key||child.slice(6))
-        return '<div class="aRow childRow'+(selected?' on':'')+(done(j)?' ended':'')+'" data-child-tile="'+esc(child)+'" draggable="true">'+
+        return '<div class="aRow childRow'+(done(j)?' ended':'')+'" data-child-tile="'+esc(child)+'" draggable="true">'+
           link.replace('</button>',status(j)+'</button>')+info+(s.f?button('tileChild','PanelsTopLeft','','Ouvrir le sous-agent à côté. Une session existante est rattachée sans envoi.', 'childTile',child):'')+'</div>'
       }).join('')+'</div>':'')+'</div>'
   }
@@ -380,7 +382,41 @@ function visibleAgentOrder(){
   }
   return order
 }
+// La sélection appartient au fil affiché. La garder hors du HTML des groupes
+// évite de remplacer leurs boutons au simple passage d'un fil à l'autre.
+let opening
+function syncSelection(){
+  const panel=nav()
+  if(!panel)return
+  const mission=s.screen==='mission'
+  const id=mission?s.mission?.key:s.f?.agent
+  const action=mission?'openChildThread':'agent'
+  const pending=opening?.ticket===viewEpoch?opening?.agent:null
+  const selector=['.person[aria-current]','.person[aria-busy]']
+  if(id)selector.push('.person[data-act="'+action+'"][data-id="'+CSS.escape(id)+'"]')
+  if(pending)selector.push('.person[data-act=agent][data-id="'+CSS.escape(pending)+'"]')
+  for(const el of panel.querySelectorAll(selector.join(','))){
+    const row=el.closest('.aRow')
+    const selected=el.dataset.act===action&&el.dataset.id===id
+    row?.classList.toggle('on',selected&&!row.classList.contains('multiSelected'))
+    if(selected)el.setAttribute('aria-current','true')
+    else el.removeAttribute('aria-current')
+    if(el.dataset.act==='agent'&&el.dataset.id===pending)el.setAttribute('aria-busy','true')
+    else el.removeAttribute('aria-busy')
+  }
+}
+export function openingAgent(agent,ticket){
+  const previous=opening
+  opening={agent,ticket}
+  if(agent||previous?.agent)syncSelection()
+  return ()=>{
+    if(opening?.ticket!==ticket)return
+    opening=null
+    syncSelection()
+  }
+}
 function refreshCards(){
+  syncSelection()
   loadMarks(nav())
   preview?.refresh()
 }
@@ -511,7 +547,9 @@ export function navigation(){
         changed=true
       }
     }
-    if(changed&&!scoped){
+    const active=s.f?.agent
+    const checkEmpty=active!==lastVisibleAgent&&(agent(lastVisibleAgent)?.emptyCandidate||agent(active)?.emptyCandidate)
+    if(!scoped&&(changed||checkEmpty)){
       // Une fiche directe vide créée par une ancienne version ne doit
       // masquer ni une vraie conversation ni une branche du collaborateur.
       const nested=new Set()
@@ -529,6 +567,7 @@ export function navigation(){
           !s.children.get(a.project)?.some(j=>j.agent===a.id)&&!s.jobs.some(j=>j.owner===a.id)&&nested.has(a.project+':'+a.address))
       }
     }
+    lastVisibleAgent=active
     if(!navDirectDraw)refreshCards()
     if(nav().scrollTop!==scroll)nav().scrollTop=scroll
     if(changed&&!scoped&&!s.offline&&!onlyPinned){

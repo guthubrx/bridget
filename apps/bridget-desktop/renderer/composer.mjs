@@ -99,7 +99,8 @@ function route(){
   const name=short===full?'<span>'+esc(full)+'</span>':'<span class="routeFull">'+esc(full)+'</span><span class="routeShort">'+esc(short)+'</span>'
   return '<button class="bt route" type="button" aria-haspopup="true" data-act="picker" data-popup="true" data-tip="'+esc(a.kind==='auto'?full+'\n'+help:help)+'" aria-label="Choisir le modèle. '+esc(full)+'">'+
     provider(a.kind==='local'?'ollama':opts.engine,16)+name+
-    (a.kind==='auto'?'<span class="routeQuota" hidden></span>':'')+icon('ChevronDown',13)+'</button>'
+    (a.kind==='auto'?'<span class="routeQuota" hidden></span>':'')+icon('ChevronDown',13)+'</button>'+
+    (a.kind==='auto'&&!s.f.archived?'<span class="routeSpeed"></span>':'')
 }
 function attachment(f){
   return '<div class="line chip">'+button('attachment','File',f.name,'Voir la copie locale jointe au prochain message.','small',f.id)+button('detach','X','','Retirer '+f.name+' du brouillon. Le fichier d’origine est conservé.','small',f.id)+'</div>'

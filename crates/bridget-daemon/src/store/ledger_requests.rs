@@ -484,7 +484,7 @@ impl Store {
             target: target.to_string(),
             state: "open".to_string(),
             created_at,
-            deadline_at: created_at + timeout_secs as i64,
+            deadline_at: created_at.saturating_add(i64::try_from(timeout_secs).unwrap_or(i64::MAX)),
             escalation_level: 0,
             cancel_reason: None,
             completed_at: None,

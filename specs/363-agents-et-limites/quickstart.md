@@ -1,0 +1,12 @@
+# Vérifier dans un projet fictif
+
+Depuis le dossier Iris, lancer les contrôles du moteur avec python3 scripts/build.py cargo --local test --locked -p bridget-daemon --lib puis make test-remise-bureau avec les binaires de test adaptés. Lancer les tests du Bureau avec node --test --test-concurrency=4 test/*.test.mjs depuis son dossier, après contrôle des scripts du paquet. Ne pas utiliser les comptes ou données métier.
+
+1. Sauvegarder le réglage de référence. Sur une horloge contrôlée, ouvrir racine, clone et deux générations de descendants. Passer 1 h, 8 h, 10 h, 12 h et 25 h. Contrôler reçus uniques, activité et arrêt manuel. Éprouver aussi un travail réel de douze heures sur une charge fictive sans modèle payant. Distinguer les deux preuves.
+2. Refaire avec fin volontaire, héritage, quota indisponible et redémarrage. Vérifier local, distant, plan et reprise d'ancien fil.
+3. Modifier une règle, conserver les voisines, contrôler héritage, conflit et restauration sur le poste. Vérifier les huit rubriques, cent échanges, cent messages en file, sélection du modèle et transfert avec empreinte.
+4. Mettre un poste hors ligne, perdre une confirmation, rétablir le poste. Vérifier au plus un effet, ordre et modèle. Refaire sur deux versions, revenir en arrière et contrôler les reçus. Vérifier les droits du clone et du suppléant.
+
+Pour exercer le transport, lancer `python3 scripts/build.py cargo --local test --locked -p bridget-transport --lib -- duree363_tour_reel_depasse_la_notification`. Le fournisseur local fictif termine après deux secondes malgré un délai de notification d'une seconde. Pour la variante longue, sur un poste de test isolé, demander le filtre exact `-- --ignored --exact acp::tests::duree363_douze_heures_reelles --nocapture`. Vérifier un seul départ, une fin normale et le temps écoulé. Ne jamais compter une sélection de zéro test comme une réussite. Cet essai ne mesure ni les quotas ni la disponibilité d'un fournisseur distant.
+
+Pour les mesures du navigateur, utiliser une horloge réelle. Isoler toute avance de temps dans un contexte distinct, y compris si la page simulée est fermée avant les mesures. Sur Mac, lancer le parcours dans la session interactive de test. Pour diagnostiquer un dépassement, comparer les intervalles entre deux images sur une page blanche et sur le même écran figé, avec le même lanceur. Ne soustraire aucun temps aux mesures et conserver les seuils du parcours complet.

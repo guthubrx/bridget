@@ -945,7 +945,7 @@ test('avec l’accès complet, l’agent travaille dans le dossier du projet, su
   assert.deepEqual(args.workspace,{strategy:'shared'})
   assert.equal(args.machine_id,here)
   assert.deepEqual([args.pin.machine_id,args.model,args.pin.strict],[here,'m',true])
-  assert.equal(args.pin.model,undefined,'le dossier ne confirme pas le coût du modèle')
+  assert.equal(args.pin.model,'m')
   assert.ok(args.pin.reason.length>=12)
   assert.equal(args.child_requests,undefined,'Bridget refuse cette option à Bridget Desktop')
   // Lecture seule : Bridget garde le choix du poste.
@@ -1396,20 +1396,64 @@ test('362 - le poste imposé par le dossier doit satisfaire tous les choix sur u
   assert.throws(()=>missionArgs(base,choice,[{machine:here,model:'dessin'}]),/disponible/i)
 })
 
-test('362 - coût, retenir le dossier local ne confirme jamais un modèle mémorisé',()=>{
+test('le modèle du fil reste choisi avec ou sans dossier local',()=>{
   const machine_id=hostname().split('.')[0]
   const models=catalogue({options:[{...row,machine_id,tier:'S'}]})
   for(const extra of [{},{workspace:'worktree'},{machine:machine_id,reason:'Choix de la machine locale.'}]){
-    assert.throws(()=>missionArgs(base,{access:'edit',model:'m',...extra},models),/quota.*sélecteur/i)
+    const args=missionArgs(base,{access:'edit',model:'m',...extra},models)
+    assert.equal(args.pin.model,'m')
+    assert.equal(args.pin.strict,true)
   }
   const ordinary=catalogue({options:[{...row,machine_id,tier:'A'}]})
   const args=missionArgs(base,{access:'edit',model:'m'},ordinary)
   assert.equal(args.model,'m')
   assert.equal(args.pin.machine_id,machine_id)
-  assert.equal(args.pin.model,undefined)
+  assert.equal(args.pin.model,'m')
 })
 
 test('362 - coût, une connexion désactivée ne doit pas recevoir un départ explicite',()=>{
   const models=catalogue({options:[{...row,enabled:false}]})
   assert.throws(()=>missionArgs(base,{model:row.model},models),/disponible/i)
+})
+
+test('les conversations et les tâches automatiques travaillent sans échéance implicite',()=>{
+  const model='gpt-6.3-astra'
+  const all=[{engine:'codex',model,tier:'S',machine:'serveur',efforts:['high']}]
+  const opts={engine:'codex',model,effort:'high',reason:'Modèle demandé pour ce profil.'}
+  for(const lifetime of ['persistent','temporary']){
+    const args=missionArgs({...base,lifetime},opts,all)
+    assert.equal(args.reply_timeout,0)
+    assert.equal(args.pin.model,model)
+    assert.equal(args.pin.strict,true)
+    assert.equal(args.quota_fallback_authorized,false)
+    assert.equal(args.keep_alive_secs,lifetime==='persistent'?1800:undefined)
+  }
+  assert.equal(missionArgs(base,{...opts,reason:'Choix'},all).pin.model,model)
+  assert.equal(missionArgs({...base,interactive:false},{},all).reply_timeout,0)
+  assert.throws(()=>missionArgs({...base,interactive:false},opts,all),/quota/i)
+  assert.equal(missionArgs(base,{},all).pin,undefined)
+})
+
+test('service363 Standard ne force aucun service et Fast ne disparaît pas en silence',()=>{
+  const models=catalogue(raw,usage)
+  for(const service of ['fast','priority']){
+    const opts={model:'m',effort:'high',account:'compte',service}
+    const available=models.map(m=>({...m,services:[service]}))
+    assert.equal(missionArgs(base,opts,available).service_tier,service)
+    assert.equal(missionArgs(base,{...opts,service:''},available).service_tier,undefined)
+    assert.throws(()=>missionArgs(base,opts,models.map(m=>({...m,services:[]}))),/Fast.*Standard/)
+  }
+})
+
+test('service363 la validité du catalogue est indépendante de la mesure de quota',async()=>{
+  const {fastTier}=await import('../renderer/subscriptions.mjs')
+  const choice={engine:'codex',model:'m',account:'compte',effort:'high'}
+  const rows=catalogue(raw,null)
+  assert.equal(rows[0].stale,true)
+  assert.equal(fastTier(rows,choice),'priority')
+  assert.equal(missionArgs(base,{...choice,service:'priority'},rows).service_tier,'priority')
+  const expired=catalogue({...raw,connection_catalogues:[{...raw.connection_catalogues[0],age_secs:181}]},usage)
+  assert.equal(fastTier(expired,choice),'')
+  assert.throws(()=>missionArgs(base,{...choice,service:'priority'},expired),/Fast est indisponible/)
+  assert.equal(missionArgs(base,{...choice,service:''},expired).service_tier,undefined)
 })
