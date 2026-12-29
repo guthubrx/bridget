@@ -25,3 +25,11 @@ Le coordinateur peut changer de tour avant la réservation, puis de nouveau avan
 Comparer les trois preuves, du plan à la réservation puis de la réservation au tour actif. La session, l’instance, la révision, le dossier et tous les droits doivent rester identiques. Les trois numéros de tour doivent être renseignés. Une ancienne preuve du plan ne peut pas remplacer la preuve du tour actif après une réservation dans un autre tour. Les autres contrôles de la première remise restent obligatoires.
 
 Le compteur des étapes en cours inclut les réservations. Le statut du plan indique comment vérifier la remise de chaque tâche et conserve le conseil du dernier refus. Une réservation seule ne prouve aucun début de travail.
+
+## Démarrage avant l’enregistrement du lien définitif, 29 décembre 2026
+
+Le coordinateur enregistre le lien définitif entre l’étape et sa tâche au retour du démarrage distant. Le poste demande son autorisation de démarrer avant ce retour. À cet instant le plan enregistré indique encore un lancement en cours. Un changement de tour peut donc bloquer la première consigne malgré un mandat inchangé.
+
+Pendant cet appel synchrone, conserver l’identité du plan, le propriétaire et la clé exacte de la demande. Ajouter l’identifiant de la tâche seulement à la création de sa réservation distante. Si le lien définitif est absent, vérifier ce contexte, le plan relu dans le stockage et le lancement actif. Pour un lot, exiger aussi le rang, la génération, la première ronde et une place réservée. Les vérifications du mandat, de la session, des révocations et des échéances restent les mêmes.
+
+Ce contexte disparaît au retour de l’appel. Un autre fil d’exécution, une reprise après redémarrage, une tâche préexistante ou une clé identique présentée seule ne peuvent pas le réutiliser. Un lien définitif contradictoire ou illisible maintient le refus. Aucune modification du stockage, des reçus, des missions terminées ou du protocole du poste. Si le démarrage devient asynchrone, transmettre explicitement cette preuve avant de changer de fil d’exécution.

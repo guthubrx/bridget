@@ -6,6 +6,7 @@
 //! suivantes en parallèle dès que leurs dépendances sont terminées, propage les échecs selon
 //! `on_failure`, et réveille le parent une seule fois avec le bilan consolidé.
 
+pub(super) mod launch;
 mod map_hint;
 mod project_readiness;
 
@@ -9876,8 +9877,18 @@ pub(super) fn initial_dispatch_in_live_graph(
     {
         return false;
     }
-    let Ok(Some((graph_id, step_id))) = store.task_graph_link(&task.task_id) else {
+    let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
         return false;
+    };
+    let (graph_id, step_id) = match store.task_graph_link(&task.task_id) {
+        Ok(Some((id, step))) => (id, Some(step)),
+        Ok(None) => {
+            let Some(id) = launch::graph_for(task, request_id) else {
+                return false;
+            };
+            (id, None)
+        }
+        Err(_) => return false,
     };
     let Ok(Some(graph)) = store.get_graph(&graph_id) else {
         return false;
@@ -9894,8 +9905,8 @@ pub(super) fn initial_dispatch_in_live_graph(
     {
         return false;
     }
-    let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
-        return false;
+    let Some(step_id) = step_id else {
+        return launch::matches_launch(st, &graph, request_id);
     };
     let Some(step) = graph
         .steps
@@ -10249,7 +10260,9 @@ fn admit_graph_delegation_with_retry(
         resp
     };
 
-    let response = run_with_pending(delegation.clone());
+    let response = launch::during(graph, &delegation.request_id, || {
+        run_with_pending(delegation.clone())
+    });
     if auto_orthogonal_fallback
         && delegation.engine.is_some()
         && refusal_code(&response).is_some_and(is_orthogonal_fallback_refusal)

@@ -28959,6 +28959,92 @@ fn remise363_only_the_bound_unissued_graph_item_survives_a_new_parent_turn() {
     st.delegation_store.save(&task).unwrap();
     st.delegation_store.save_graph(&graph).unwrap();
     assert!(!eligible(&st, &task, &current));
+    // Le poste est prêt avant le retour de l'admission. Le lien définitif
+    // n'est pas encore écrit par le coordinateur du plan.
+    let mut launching = graph.clone();
+    let map = launching.steps[0].map_state.as_mut().unwrap();
+    map.items[0].task_id = None;
+    map.items[0].state = "launching".into();
+    map.items[0].worker_slot = Some(0);
+    map.worker_slots[0].busy = true;
+    let mut fresh = task.clone();
+    fresh.state = "starting".into();
+    let launch_key = "graph-363:dessin:map:item:0".to_string();
+    st.graph_launching_steps.insert(launch_key.clone());
+    st.delegation_store.save(&fresh).unwrap();
+    st.delegation_store.save_graph(&launching).unwrap();
+    {
+        use super::super::native_graphs::launch;
+        let key = "r:dessin:map:0:new";
+        assert!(!eligible(&st, &fresh, &current));
+        launch::during(&launching, key, || {
+            launch::reserved("autre", key, &fresh.task_id);
+            launch::reserved(&fresh.owner, "autre", &fresh.task_id);
+            assert!(!eligible(&st, &fresh, &current));
+            launch::reserved(&fresh.owner, key, &fresh.task_id);
+            check_release_parent_turn(&st, &fresh, &frozen, Some(&current))
+                .expect("inc07d9057f: avant le retour du lancement");
+            remote_dispatch_decision(&st, &fresh, &fresh).unwrap();
+            let mut other = fresh.clone();
+            other.task_id = "autre".into();
+            assert!(!eligible(&st, &other, &current));
+            assert!(!eligible(&st, &task, &current));
+            other = fresh.clone();
+            other.mission_issued_at = Some(1);
+            assert!(!eligible(&st, &other, &current));
+            other = fresh.clone();
+            other.round = 2;
+            assert!(!eligible(&st, &other, &current));
+            let mut changed = current.clone();
+            changed.revision += 1;
+            st.native_permission_facts
+                .insert("conn-1".into(), (changed.clone(), None));
+            assert!(!eligible(&st, &fresh, &changed));
+            st.native_permission_facts
+                .insert("conn-1".into(), (current.clone(), None));
+            st.graph_launching_steps.remove(&launch_key);
+            assert!(!eligible(&st, &fresh, &current));
+            st.graph_launching_steps.insert(launch_key.clone());
+            for field in ["generation", "slot", "state", "task", "closed", "instance"] {
+                let mut changed = launching.clone();
+                let map = changed.steps[0].map_state.as_mut().unwrap();
+                match field {
+                    "generation" => map.items[0].key_generation += 1,
+                    "slot" => map.worker_slots[0].busy = false,
+                    "state" => map.items[0].state = "pending".into(),
+                    "task" => map.items[0].task_id = Some("autre".into()),
+                    "closed" => changed.state = "cancelled".into(),
+                    _ => changed.owner_instance = "autre".into(),
+                }
+                st.delegation_store.save_graph(&changed).unwrap();
+                assert!(!eligible(&st, &fresh, &current), "{field}");
+            }
+            st.delegation_store.save_graph(&launching).unwrap();
+            assert!(eligible(&st, &fresh, &current));
+        });
+        assert!(!eligible(&st, &fresh, &current));
+        let mut single = launching.clone();
+        single.steps[0].map_state = None;
+        single.steps[0].state = "launching".into();
+        st.delegation_store.save_graph(&single).unwrap();
+        let mut root = fresh.clone();
+        let NativeDelegationRequest::Delegate { request_id, .. } = &mut root.request else {
+            panic!()
+        };
+        *request_id = "r:dessin".into();
+        st.delegation_store.save(&root).unwrap();
+        let root_key = "graph-363:dessin:start:1".to_string();
+        st.graph_launching_steps.insert(root_key.clone());
+        launch::during(&single, "r:dessin", || {
+            launch::reserved(&root.owner, "r:dessin", &root.task_id);
+            assert!(eligible(&st, &root, &current));
+            st.graph_launching_steps.remove(&root_key);
+            assert!(!eligible(&st, &root, &current));
+        });
+    }
+    st.graph_launching_steps.remove(&launch_key);
+    st.delegation_store.save(&task).unwrap();
+    st.delegation_store.save_graph(&graph).unwrap();
     st.delegation_store
         .bind_graph_step_task(&task.task_id, &graph.graph_id, "dessin", true)
         .unwrap();
