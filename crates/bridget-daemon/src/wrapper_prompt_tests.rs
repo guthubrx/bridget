@@ -179,6 +179,73 @@ fn native397_deferred_mission_context_announces_round_budget_and_parent_only_sta
         short_projected.body
     );
     assert!(!short_projected.body.contains("pré-alerte automatique"));
+
+    let mut unlimited_mission =
+        bridget_core::BridgetMessage::new("parent", "child", "mission duree libre");
+    unlimited_mission.reply_timeout = Some(crate::delegation::NO_DEADLINE as u64);
+    let unlimited_context = DeferredNativeMissionContext {
+        mission_id: unlimited_mission.id.clone(),
+        card: "carte durable".into(),
+    };
+    let unlimited_projected = unlimited_context.project(&unlimited_mission);
+    assert!(
+        unlimited_projected.body.contains(
+            "\nBudget de cette ronde : durée libre (aucune échéance fixée par Bridget) ; bridget_task_status est réservé au parent propriétaire."
+        ),
+        "{}",
+        unlimited_projected.body
+    );
+    assert!(!unlimited_projected.body.contains("pré-alerte automatique"));
+    assert!(
+        !unlimited_projected
+            .body
+            .contains(&crate::delegation::NO_DEADLINE.to_string())
+    );
+
+    // Sous-mission sans délai propre mais bornée par une échéance parente.
+    let mut parent_bounded_mission =
+        bridget_core::BridgetMessage::new("parent", "child", "mission bornee par parent");
+    parent_bounded_mission.reply_timeout = Some(crate::delegation::NO_DEADLINE as u64);
+    parent_bounded_mission.deadline_at = Some(1_800_000_000);
+    let parent_bounded_context = DeferredNativeMissionContext {
+        mission_id: parent_bounded_mission.id.clone(),
+        card: "carte durable".into(),
+    };
+    let parent_bounded_projected = parent_bounded_context.project(&parent_bounded_mission);
+    assert!(
+        parent_bounded_projected.body.contains(
+            "\nBudget de cette ronde : durée libre bornée par l'échéance de la mission parente ; bridget_task_status est réservé au parent propriétaire."
+        ),
+        "{}",
+        parent_bounded_projected.body
+    );
+    assert!(
+        !parent_bounded_projected
+            .body
+            .contains("aucune échéance fixée")
+    );
+    assert!(
+        !parent_bounded_projected
+            .body
+            .contains(&crate::delegation::NO_DEADLINE.to_string())
+    );
+
+    // Absence de durée transmise (None) ou zéro : aucune durée libre inventée.
+    for invalid_timeout in [None, Some(0)] {
+        let mut unknown_mission =
+            bridget_core::BridgetMessage::new("parent", "child", "mission sans champ duree");
+        unknown_mission.reply_timeout = invalid_timeout;
+        let unknown_context = DeferredNativeMissionContext {
+            mission_id: unknown_mission.id.clone(),
+            card: "carte durable".into(),
+        };
+        let unknown_projected = unknown_context.project(&unknown_mission);
+        assert!(
+            !unknown_projected.body.contains("Budget de cette ronde"),
+            "{}",
+            unknown_projected.body
+        );
+    }
 }
 
 const BEFORE: &str = include_str!("../tests/fixtures/prompts/v1-before.txt");
