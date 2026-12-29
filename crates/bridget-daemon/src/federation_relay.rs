@@ -1711,33 +1711,43 @@ mod tests {
         peer_end.write_all(BANNER).unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_peer = shutdown.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_peer = done.clone();
         let peer_thread = thread::spawn(move || {
             // Envoie des trames WINDOW valides (sans PONG) au-delà d'un simple
-            // pong_timeout (200 ms) mais sous le plafond dur bidirectionnel (600 ms).
+            // pong_timeout (300 ms) mais sous le plafond dur bidirectionnel (900 ms).
             let mut win = [0u8; FRAME_HEADER_LEN + 4];
             win[0] = FRAME_WINDOW;
             win[1..5].copy_from_slice(&1u32.to_be_bytes());
             win[5..9].copy_from_slice(&4u32.to_be_bytes());
             win[9..13].copy_from_slice(&1024u32.to_be_bytes());
-            for _ in 0..6 {
-                thread::sleep(Duration::from_millis(60));
+            for _ in 0..5 {
+                thread::sleep(Duration::from_millis(80));
                 if peer_end.write_all(&win).is_err() {
                     return;
                 }
             }
             shutdown_peer.store(true, Ordering::Relaxed);
+            // Réveiller poll() sans fermer peer_end avant engine.run() :
+            // sous Linux, fermer avec des PING non lus déclenche ECONNRESET.
+            let _ = peer_end.write_all(&win);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !done_peer.load(Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
         });
         let engine = MuxEngine::new(
             RelayRole::Client {
                 listener: &listener,
                 next_stream_id: 1,
-                ping_interval: Duration::from_millis(50),
-                pong_timeout: Duration::from_millis(200),
+                ping_interval: Duration::from_millis(60),
+                pong_timeout: Duration::from_millis(300),
             },
             client_end.as_raw_fd(),
             client_end.as_raw_fd(),
         );
         let res = engine.run(&shutdown);
+        done.store(true, Ordering::Relaxed);
         peer_thread.join().unwrap();
         assert!(
             res.is_ok(),
