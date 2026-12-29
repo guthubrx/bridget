@@ -32698,6 +32698,12 @@ fn incident626_invalid_prompt_keeps_the_mission_and_explains_the_refusal() {
 
 #[test]
 fn mandate335_operator_requires_explicit_human_and_rechecks_project_and_revocation() {
+    for duration in [None, Some(7200)] {
+        check_operator_revocation(duration);
+    }
+}
+
+fn check_operator_revocation(duration: Option<u64>) {
     use bridget_transport::protocol::{CommunicationProjectSource, PresenceMode};
     let (shared, config, rx, _reader, mut auto, _root) = routing168_fixture(1);
     let mut st = shared.lock().unwrap();
@@ -32885,8 +32891,11 @@ fn mandate335_operator_requires_explicit_human_and_rechecks_project_and_revocati
         assert!(rx.try_recv().is_err());
         task
     };
+    assert_eq!(pending.reply_timeout, Some(crate::delegation::NO_DEADLINE));
     let mut other = auto.clone();
     other.request_id = "controle-335-suivi".into();
+    // Le retrait du mandat doit conserver la durée demandée à l'admission.
+    other.reply_timeout = duration;
     let accepted2 = admit_auto_routing("conn-1", &other, None, None, None, None, &shared).unwrap();
     let mut tracked = {
         let mut st = shared.lock().unwrap();
@@ -32951,10 +32960,18 @@ fn mandate335_operator_requires_explicit_human_and_rechecks_project_and_revocati
         operator_grant::prevent_delivery(&mut st, &mut tracked, &code, now).unwrap();
         assert_eq!(tracked.state, "working");
         let req = st.store.get_request(&tracked.mission).unwrap().unwrap();
-        assert_eq!(
-            tracked.mission_deadline_at,
-            Some(req.created_at + tracked.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS))
-        );
+        let (budget, deadline) = match duration {
+            Some(seconds) => {
+                let seconds = i64::try_from(seconds).unwrap();
+                (seconds, req.created_at + seconds)
+            }
+            None => (
+                crate::delegation::NO_DEADLINE,
+                crate::delegation::NO_DEADLINE,
+            ),
+        };
+        assert_eq!(tracked.reply_timeout, Some(budget));
+        assert_eq!(tracked.mission_deadline_at, Some(deadline));
         assert_eq!(req.state, "open");
         assert!(rx.try_recv().is_err());
     }
