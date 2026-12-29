@@ -64,6 +64,7 @@ FACTS = (
     "journal_recovered",
     "strict_replay_confirmed",
     "own_child",
+    "confinement_confirmed",
     "selected_probe_permissions_only",
     "refused_without_task",
     "verified_launcher_update",

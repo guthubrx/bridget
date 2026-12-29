@@ -164,7 +164,7 @@ pub(super) fn refusal(code: &str) -> Option<Value> {
             None,
         ),
         "reply_timeout_out_of_range" => (
-            "Fixez une durée de mission comprise entre 60 et 86400 secondes, ou omettez reply_timeout pour garder 3600 secondes.",
+            "Omettez reply_timeout pour travailler sans durée imposée, dans la limite du parent. Pour fixer une durée, indiquez au moins 60 secondes en nombre entier représentable exactement.",
             "reply_timeout borne la durée de la mission, pas l'attente de la réponse de cet outil. Ce refus concerne cette demande. Lire detail.admission : si un refus durable sans tâche est enregistré, corriger la durée dans une nouvelle demande identifiée ; un rejeu identique conserve ce refus. Une demande en cours ou d'issue inconnue garde sa clé et son enveloppe. Les autres travaux autorisés suivent leur propre état. Aucun changement de droits ni décision humaine n'est nécessaire pour corriger ce paramètre dans le périmètre déjà autorisé.",
             Some("reply_timeout"),
         ),

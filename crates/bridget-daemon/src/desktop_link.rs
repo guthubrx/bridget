@@ -183,7 +183,7 @@ fn allowed_delegation(a: &Value) -> bool {
             || a["workspace"]["strategy"] == "worktree" && a["expected_base_commit"].is_string())
         && a["quota_fallback_authorized"] == false
         && a["resume_on_limit"].is_boolean()
-        && a["reply_timeout"] == 3600
+        && (a["reply_timeout"] == 3600 || a["reply_timeout"] == 0)
         && a.get("keep_alive_secs").is_none_or(|v| v == 1800)
         && a.get("roadmap_ref").is_none_or(|r| {
             fields(r, &["project_id", "item_id"])
@@ -231,7 +231,7 @@ fn allowed(name: &str, a: &Value) -> bool {
                 && a.get("intent")
                     .is_none_or(|v| v == "steer" && a["reply"] == false)
                 && a.get("reply_timeout")
-                    .is_none_or(|v| v == 3600 && a["reply"] == true)
+                    .is_none_or(|v| (v == 3600 || v == 0) && a["reply"] == true)
                 && a.get("in_reply_to").is_none_or(text_input)
                 && a.get("cross_project_reason").is_none_or(|v| {
                     a.get("intent").is_none()
@@ -262,7 +262,10 @@ fn allowed(name: &str, a: &Value) -> bool {
             fields(a, &["task_id"]) && reference(&a["task_id"])
         }
         "bridget_task_continue" => {
-            fields(a, &["task_id", "request_id", "task"])
+            fields(
+                a,
+                &["task_id", "request_id", "task", "desktop_default_request"],
+            ) && a.get("desktop_default_request").is_none_or(reference)
                 && reference(&a["task_id"])
                 && reference(&a["request_id"])
                 && text_input(&a["task"])
@@ -529,7 +532,11 @@ fn commands(
 ) -> Result<(), Failure> {
     route_calls(
         std::io::stdin().lock(),
-        |Call { id, action, args }| {
+        |Call {
+             id,
+             action,
+             mut args,
+         }| {
             if matches!(action.as_str(), "consumed" | "deferred") {
                 let item = args["id"].as_str().ok_or("Réception sans référence.")?;
                 tx.send(Event::Delivery {
@@ -551,7 +558,21 @@ fn commands(
             } else if action == "desktop_release_idle" {
                 release_idle(agent, instance, socket, &args)
             } else if allowed(&action, &args) {
-                if action == "bridget_send" && args.get("desktop_thread").is_some() {
+                // Le zéro n'est jamais un délai de réponse sur le réseau.
+                // Une mission, elle, est validée par le maître avant conversion.
+                if action == "bridget_send" && args["reply_timeout"] == 0 {
+                    args["reply_timeout"] = json!(crate::delegation::NO_DEADLINE);
+                }
+                if action == "bridget_task_continue"
+                    && args.get("desktop_default_request").is_some()
+                {
+                    crate::mcp::execute_desktop_continue(
+                        agent,
+                        instance,
+                        args.as_object().ok_or("Format invalide.")?,
+                        socket,
+                    )
+                } else if action == "bridget_send" && args.get("desktop_thread").is_some() {
                     crate::mcp::execute_desktop_send(
                         agent,
                         instance,

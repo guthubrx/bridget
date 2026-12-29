@@ -306,15 +306,16 @@ test('un message en attente laisse intact l’extrait préparé pour le suivant'
   assert.doesNotMatch(e.calls.at(-1)[1].task,/Contexte du prochain/)
 })
 
-test('362 - le nom seul dans les anciens réglages ne vaut pas confirmation du coût',async t=>{
+test('le modèle enregistré avant la mise à jour reste valable',async t=>{
   const {s,a,f}=setup(t),e=engine(s)
   const choice={engine:'claude',model:'claude-opus-5-6',effort:'high',access:'edit'}
   e.actions.bridge.catalogue=async()=>[{...choice,efforts:['high'],machine:'serveur'}]
   s.changeTarget(f.id,a.id,choice,null)
-  await assert.rejects(e.send(f,'Premier'),/quota.*sélecteur/i)
-  assert.equal(e.calls.length,0)
+  await e.send(f,'Premier')
+  assert.equal(e.calls.length,1)
+  assert.equal(e.calls[0][1].pin.model,choice.model)
+  assert.equal(e.calls[0][1].reply_timeout,0)
   assert.deepEqual(s.getThread(f.id).options,choice)
-  assert.equal(s.all("SELECT key FROM jobs").length,0)
 })
 
 test('le modèle et les droits choisis valent pour toute la conversation et pour ses branches',async t=>{

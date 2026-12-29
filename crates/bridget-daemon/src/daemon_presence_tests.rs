@@ -15075,6 +15075,43 @@ fn held159_hold_non_busy_avec_retenus() {
 }
 
 #[test]
+fn duree363_bureau_en_file_garde_la_decision_apres_deconnexion() {
+    for human in [false, true] {
+        let (shared, config, mut reader) = held159_fixture("h363", Some(true), true, true, 32);
+        let mut message = idempotent_message("travail en attente");
+        let key = uuid::Uuid::new_v4().to_string();
+        message.id = key.clone();
+        message.reply = true;
+        message.reply_timeout = Some(crate::delegation::NO_DEADLINE as u64);
+        if human {
+            let mut st = shared.lock().unwrap();
+            let instance = st.conn_instances["held159-client"].clone();
+            let p = st.presences.get_mut(&instance).unwrap();
+            p.transport = "operator".into();
+            p.agent_type = "operator".into();
+            p.mode = Some(PresenceMode::Cli);
+            p.host = "essai".into();
+            assert!(sent_by_desktop_operator(&st, &message));
+        }
+        let now = unix_now_secs();
+        let response = held159_submit(&shared, message.clone(), &key, now);
+        let (_, bytes, _) =
+            held159_assert_delivery(&shared, &config, &mut reader, &key, "held", &response);
+        let mut delivered: BridgetMessage = serde_json::from_slice(&bytes).unwrap();
+        let mut st = shared.lock().unwrap();
+        st.router
+            .unregister_by_conn(&format!("owner-{}", message.from));
+        assert!(!sent_by_desktop_operator(&st, &delivered));
+        stamp_turn_deadline_for_delivery(&mut delivered, &st.registry, "claude");
+        assert_eq!(delivered.deadline_at == Some(i64::MAX as u64), human);
+        assert_eq!(
+            st.store.get_request(&key).unwrap().unwrap().deadline_at,
+            i64::MAX
+        );
+    }
+}
+
+#[test]
 fn held159_hold_busy() {
     let (shared, config, mut reader) = held159_fixture("h159-bu", Some(true), true, true, 32);
     let message = idempotent_message("busy159");
@@ -25149,6 +25186,7 @@ fn native153_reponse_tardive_fixture(
             1,
             || now,
             crate::delegation::RoundRecord {
+                desktop_default_request: None,
                 round: 2,
                 request_id: "late-continue".into(),
                 digest: "canon-r2".into(),

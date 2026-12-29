@@ -2102,6 +2102,13 @@ pub enum NativeDelegationRequest {
         repair: WorkspaceRepairRequestV1,
     },
     Continue {
+        /// Preuve privée du défaut historique du Bureau, liée au départ de ce fil.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present_optional"
+        )]
+        desktop_default_request: Option<String>,
         task_id: String,
         request_id: String,
         task: String,
@@ -2673,7 +2680,10 @@ pub enum GraphStepCondition {
 pub const MAX_GRAPH_BUDGET_ROUNDS: u32 = 128;
 pub const MAX_GRAPH_BUDGET_FRONTIER_ROUNDS: u32 = 64;
 pub const MIN_GRAPH_BUDGET_DURATION_SECS: u64 = 30;
-pub const MAX_GRAPH_BUDGET_DURATION_SECS: u64 = 86_400;
+/// Limite de représentation exacte commune aux clients JSON et au moteur.
+/// Elle ne fixe aucune échéance lorsque le champ est absent.
+pub const MAX_EXACT_DURATION_SECS: u64 = (1_u64 << 53) - 1;
+pub const MAX_GRAPH_BUDGET_DURATION_SECS: u64 = MAX_EXACT_DURATION_SECS;
 
 /// Budget dur optionnel appliqué globalement à un graphe Bridget (Spec 316).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3569,6 +3579,7 @@ pub enum WorkerCapability {
     CandidateProbeV1,
     CandidateProbeV2,
     CandidateProbePermissionReasonsV1,
+    CandidateProbeConfinementV1,
     WorkloadToolsV1,
     ReleaseLeaseV2,
     WorkspaceRepairV1,
@@ -4152,6 +4163,7 @@ pub enum CandidateProbeRefusal {
     DefinitionUnavailable,
     PermissionsChanged,
     PermissionPathProtected,
+    ProviderConfinementUnavailable,
     WorkspaceUnavailable,
     WorkspaceLimit,
     WorkspaceDirty,

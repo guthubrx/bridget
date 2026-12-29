@@ -17,6 +17,9 @@ pub(crate) const MAX_AUTO_ADMISSION_METADATA_V2_BYTES: usize = 512 * 1024;
 /// Alias conservé pour les appelants 163 : il ne doit jamais valider un reçu v2.
 #[cfg(test)]
 pub(crate) const MAX_AUTO_ADMISSION_METADATA_BYTES: usize = MAX_AUTO_ADMISSION_METADATA_V1_BYTES;
+/// Sentinelle du registre signé SQLite. La durée d'une conversation n'est
+/// jamais additionnée sans saturation, ni présentée comme une durée réelle.
+pub(crate) const NO_DEADLINE: i64 = i64::MAX;
 pub(crate) const MAX_TASK_ROUNDS: u32 = 8;
 #[cfg(test)]
 pub(crate) const MAX_ACTIVE_ADMISSIONS: usize = 128;
@@ -958,6 +961,8 @@ fn purge_orphan_auto_admitted_in(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RoundRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_default_request: Option<String>,
     pub round: u32,
     pub request_id: String,
     pub digest: String,
@@ -1249,6 +1254,10 @@ pub(crate) struct Task {
     pub mission: String,
     #[serde(default)]
     pub mission_deadline_at: Option<i64>,
+    /// Date absolue reçue du parent. Elle reste opposable au prochain tour
+    /// et ne recommence jamais au départ effectif de l'enfant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_deadline_at: Option<i64>,
     /// Horodatage de la pré-alerte douce avant échéance de mission (au plus une fois par ronde).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_timeout_warned_at: Option<i64>,
@@ -1261,7 +1270,7 @@ pub(crate) struct Task {
     pub cleanup_done: bool,
     #[serde(default)]
     pub failure_sent: bool,
-    /// Délai de réponse choisi à la délégation (secondes) ; absent = 3600.
+    /// Durée figée à l'admission. Absence historique = 3600 s. NO_DEADLINE = libre.
     #[serde(default)]
     pub reply_timeout: Option<i64>,
     /// Preuve durable que la remise du résultat ou de l'avis d'échec a été accusée.
@@ -1493,7 +1502,7 @@ impl Task {
         serde_json::json!({
             "task_id":self.task_id,"owner":self.owner,"child":self.child,"state":self.state,
             "age_secs":now.saturating_sub(self.created_at),
-            "deadline_in_secs":self.mission_deadline_at.map(|deadline| deadline.saturating_sub(now)),
+            "deadline_in_secs":self.mission_deadline_at.filter(|&d| d != NO_DEADLINE).map(|deadline| deadline.saturating_sub(now)),
             "parent_task_id":self.parent_task_id,
         })
     }

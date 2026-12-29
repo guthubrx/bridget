@@ -3307,3 +3307,47 @@ fn spec603_t3_codex_full_access_granular_mcp_only_normalizes_to_never_without_wi
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn inc551a7f3c_reconfirming_the_same_workspace_cannot_enable_unconfined_writes() {
+    let (_root, env, mapping, protected) = remote162_fixture("confinement363");
+    let mut parent = codex_fact(
+        "/origin162/project",
+        json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":[],
+            "excludeTmpdirEnvVar":false,"excludeSlashTmp":false}),
+        "on-request",
+    );
+    parent.runtime_mode = "approval-required".into();
+    parent.provider_policy["approvals_reviewer"] = json!("auto_review");
+    let mut target = codex_definition();
+    target.protocol = "acp".into();
+    let project = |fact: &ProviderPermissions, target: &AgentDefinition, mode| {
+        project_remote_permissions(
+            fact,
+            target,
+            &mapping,
+            &mapping.remote_root,
+            &env,
+            Some(mode),
+            &protected,
+        )
+    };
+    for revision in [1, 2] {
+        parent.revision = revision;
+        assert_eq!(
+            project(&parent, &target, SpawnPosture::Development).unwrap_err(),
+            "provider_confinement_unavailable"
+        );
+    }
+    let (read, posture) = project(&parent, &target, SpawnPosture::Discovery).unwrap();
+    assert_eq!(posture, SpawnPosture::Discovery);
+    assert_eq!(read["permission_mode"], "plan");
+    let (native, posture) =
+        project(&parent, &codex_definition(), SpawnPosture::Development).unwrap();
+    assert_eq!(posture, SpawnPosture::Development);
+    assert_eq!(
+        native["sandbox_policy"],
+        parent.provider_policy["sandbox_policy"]
+    );
+    fs::remove_dir_all(_root).unwrap();
+}

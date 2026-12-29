@@ -94,3 +94,16 @@ it('deux consignes séparent les opérations déjà publiées du travail qui sui
   assert.deepEqual(rows.map(m=>!!m.meta.continues),[true,true,false])
   assert.equal(s.history.story({id:f.id,turn}).blocks.at(-1).n,3)
 })
+
+describe('durée du tour',()=>{
+  it('écarte le cumul de plusieurs échanges et conserve un temps de travail cohérent',async()=>{
+    const {turnDuration}=await import('../renderer/timings.mjs')
+    const started=Date.UTC(2026,11,28,21,43),ended=Date.UTC(2026,11,28,22,45)
+    const details={duration:2*3600+37*60+9}
+    assert.deepEqual(turnDuration({started,ended,details}),{reported:false,milliseconds:62*60000})
+    assert.deepEqual(turnDuration({started,ended,details:{duration:3600}}),{reported:true,milliseconds:3600000})
+    assert.deepEqual(turnDuration({started,ended:null,details},started+12*3600000),
+      {reported:false,milliseconds:12*3600000})
+    assert.deepEqual(turnDuration({started,ended,details:{duration:-1}}),{reported:false,milliseconds:62*60000})
+  })
+})

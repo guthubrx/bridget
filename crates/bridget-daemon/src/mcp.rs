@@ -1142,6 +1142,11 @@ fn execute_tool_at_with_identity(
     arguments: &serde_json::Map<String, Value>,
     socket: &Path,
 ) -> Result<Value, ToolError> {
+    if name == "bridget_task_continue" && arguments.contains_key("desktop_default_request") {
+        return Err(ToolError::InvalidParams(
+            "Cette preuve de reprise est réservée au Bureau.".into(),
+        ));
+    }
     let first = execute_tool_at_with_identity_once(identity, name, arguments, socket, None);
     if name != "bridget_task_wait"
         || !matches!(
@@ -1856,6 +1861,20 @@ fn execute_send(
 }
 
 #[cfg(feature = "desktop-link")]
+pub(crate) fn execute_desktop_continue(
+    agent: &str,
+    instance_id: &str,
+    arguments: &serde_json::Map<String, Value>,
+    socket: &Path,
+) -> Result<Value, ToolError> {
+    let identity = crate::mcp_identity::ResolvedIdentity {
+        name: agent.to_owned(),
+        instance_id: instance_id.to_owned(),
+        delegated_origin: None,
+    };
+    execute_tool_at_with_identity_once(&identity, "bridget_task_continue", arguments, socket, None)
+}
+
 pub(crate) fn execute_desktop_send(
     agent: &str,
     instance_id: &str,
@@ -2117,6 +2136,24 @@ fn execute_send_with_context(
                 });
             }
             other => return unexpected_response(other),
+        }
+        // Une ancienne version ne sait pas conserver la durée libre dans la file.
+        // Négocier sur cette connexion avant le premier envoi, y compris après reconnexion.
+        if message.reply_timeout == Some(crate::delegation::NO_DEADLINE as u64) {
+            match connection
+                .exchange(&WrapperToDaemon::DaemonIdentityRequest)
+                .map_err(|e| e.before_send("vérification de la durée du message"))?
+            {
+                DaemonToWrapper::DaemonIdentityReport { features, .. } => {
+                    if !features.iter().any(|f| f == "desktop_duration_v1") {
+                        return Err(ToolError::Technical {
+                            code: "desktop_duration_upgrade_required",
+                            message: "desktop_duration_upgrade_required : mettez à jour le service avant cet envoi sans limite. Aucun message transmis.".into(),
+                        });
+                    }
+                }
+                other => return unexpected_response(other),
+            }
         }
         Ok(connection)
     };

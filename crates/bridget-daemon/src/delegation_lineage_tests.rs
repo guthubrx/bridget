@@ -102,6 +102,7 @@ pub(crate) fn task(
         child_instance: child_instance.map(Into::into),
         mission: format!("mission-{task_id}"),
         mission_deadline_at: None,
+        parent_deadline_at: None,
         pre_timeout_warned_at: None,
         created_at,
         state: state.into(),
@@ -2306,6 +2307,7 @@ fn native153_fondations_projection_ignore_sept_champs_et_garde_immuable() {
         changed.idle_deadline_at = Some(100);
         changed.round_body = Some("instruction".into());
         changed.rounds.push(RoundRecord {
+            desktop_default_request: None,
             round: 2,
             request_id: "r2".into(),
             digest: "digest".into(),
@@ -2358,6 +2360,7 @@ fn native153_ronde_begin_round_ecriture_complete_et_signal_committe() {
     previous.cancel_stopped = vec!["ancien-arrêt".into()];
     previous.unacked_rounds = vec![1];
     previous.rounds = vec![RoundRecord {
+        desktop_default_request: None,
         round: 2,
         request_id: "req-r2".into(),
         digest: "digest-r2".into(),
@@ -2372,6 +2375,7 @@ fn native153_ronde_begin_round_ecriture_complete_et_signal_committe() {
     let _ = store.take_changes();
     while rx.try_recv().is_ok() {}
     let record = RoundRecord {
+        desktop_default_request: None,
         round: 3,
         request_id: "req-r3".into(),
         digest: "digest-r3".into(),
@@ -2527,6 +2531,7 @@ fn native153_ronde_begin_round_refus_frontiere_garde_cas_et_horloge_fraiche() {
                 now
             },
             RoundRecord {
+                desktop_default_request: None,
                 round: expected_round + 1,
                 request_id: format!("continue-{case}"),
                 digest: "digest".into(),
@@ -2590,6 +2595,7 @@ fn native153_ronde_begin_round_ack_acquis_non_reporté_et_rollback_sans_signal()
                 1,
                 || 100,
                 RoundRecord {
+                    desktop_default_request: None,
                     round: 2,
                     request_id: "req-r2".into(),
                     digest: "digest".into()
@@ -2618,6 +2624,7 @@ fn native153_ronde_begin_round_ack_acquis_non_reporté_et_rollback_sans_signal()
             1,
             || 100,
             RoundRecord {
+                desktop_default_request: None,
                 round: 2,
                 request_id: "req-r2".into(),
                 digest: "digest".into(),
@@ -3466,5 +3473,127 @@ fn spec168_lineage_v4_projette_seulement_decision_figee_et_v3_reste_null() {
         Err(bridget_transport::protocol::HumanLineageError::UnsupportedVersion)
     ));
     drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn duree363_reprise_du_bureau_atomique_preserve_la_demande_et_la_date_parente() {
+    let dir = temp_dir("363-reprise");
+    let path = dir.join("store.sqlite");
+    let store = open_store(&path);
+    let origin = uuid::Uuid::new_v4().to_string();
+    let mut old = task(
+        "reprise",
+        "titulaire",
+        "instance",
+        "instance",
+        "enfant",
+        Some("ic"),
+        "result_available",
+        1,
+    );
+    old.root_owner_agent_id = old.owner.clone();
+    old.guarded = true;
+    old.result = Some("déjà remis".into());
+    old.result_sent = true;
+    old.idle_deadline_at = Some(200);
+    old.reply_timeout = Some(3600);
+    old.parent_deadline_at = Some(80_000);
+    old.mission_deadline_at = Some(3601);
+    old.request = delegate_request(&origin, "premier message");
+    let NativeDelegationRequest::Delegate {
+        reply_timeout,
+        keep_alive_secs,
+        quota_fallback_authorized,
+        resume_on_limit,
+        ..
+    } = &mut old.request
+    else {
+        panic!()
+    };
+    *reply_timeout = Some(3600);
+    *keep_alive_secs = Some(1800);
+    *quota_fallback_authorized = Some(false);
+    *resume_on_limit = Some(true);
+    let parent = bridget_transport::protocol::ProviderPermissions {
+        version: 1,
+        source: "operator_grant".into(),
+        run_id: "décision".into(),
+        provider_session_id: old.owner.clone(),
+        provider_instance_id: old.owner_instance.clone(),
+        revision: 1,
+        driver: "operator".into(),
+        cwd: old.cwd.clone(),
+        runtime_mode: "approval-required".into(),
+        interaction_mode: "plan".into(),
+        provider_policy: json!({"kind":"project","write":false,"network":false}),
+    };
+    old.permission_snapshot = Some(crate::native_permissions::snapshot(
+        &old.owner,
+        &old.owner_instance,
+        parent,
+        json!({}),
+        std::path::Path::new(&old.cwd),
+    ));
+    assert!(old.matches_desktop_default(&origin));
+    for field in ["owner", "provider", "child", "timeout", "missing"] {
+        let mut bad = old.clone();
+        match field {
+            "owner" => bad.owner = "autre".into(),
+            "provider" => {
+                bad.permission_snapshot.as_mut().unwrap().parent.source = "native_wrapper".into()
+            }
+            "child" => bad.parent_task_id = Some("parent".into()),
+            "timeout" => bad.reply_timeout = Some(7200),
+            _ => bad.permission_snapshot = None,
+        }
+        assert!(!bad.matches_desktop_default(&origin), "{field}");
+    }
+    store.insert(&old, &origin, b"canon").unwrap();
+    let open = |key: Option<String>, now| {
+        store.begin_round(
+            &old.task_id,
+            1,
+            || now,
+            RoundRecord {
+                round: 2,
+                request_id: "suite".into(),
+                digest: "preuve".into(),
+                desktop_default_request: key,
+            },
+            "nouvelle-mission",
+            "seconde consigne",
+        )
+    };
+    let before = meta(&store);
+    assert_eq!(
+        open(Some(uuid::Uuid::new_v4().to_string()), 100).unwrap_err(),
+        "desktop_duration_origin_unconfirmed"
+    );
+    assert_eq!(
+        open(Some(origin.clone()), 200).unwrap_err(),
+        "keep_alive_ended"
+    );
+    assert_eq!(meta(&store).seq, before.seq);
+    assert_eq!(meta(&store).generation, before.generation);
+    assert_eq!(
+        store.get(&old.task_id).unwrap().unwrap().reply_timeout,
+        Some(3600)
+    );
+    let next = open(Some(origin.clone()), 100).unwrap();
+    assert_eq!(next.reply_timeout, Some(i64::MAX));
+    assert_eq!(next.parent_deadline_at, old.parent_deadline_at);
+    assert_eq!(next.mission_deadline_at, None);
+    assert_eq!(next.request, old.request);
+    assert_eq!(next.round_no(), 2);
+    assert!(open(Some(origin.clone()), 100).is_err());
+    drop(store);
+    let read = open_store(&path).get(&old.task_id).unwrap().unwrap();
+    assert_eq!(read.rounds.len(), 1);
+    assert!(read.matches_desktop_default(&origin));
+    assert_eq!(
+        read.rounds[0].desktop_default_request.as_deref(),
+        Some(origin.as_str())
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

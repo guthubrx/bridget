@@ -1,0 +1,20 @@
+# Analyse avant réalisation, 29 décembre 2026
+
+Les scripts setup-plan.sh, setup-tasks.sh et check-prerequisites.sh sont absents de la copie Iris. Application des protocoles par lecture, contrôle local des chemins, identifiants, prérequis, correspondance des parcours et essais. Premier contrôle de neuf parcours et 28 tâches, second de dix et 30 après US10. Aucune case ouverte dans la liste des exigences.
+
+- Suppression du projet de huit heures dans tous les parcours. Protection des dates parentes à vérifier également après départ différé. T001 à T005.
+- Ancien délai ambigu. Ne pas déduire une intention de la seule valeur 3600. T005.
+- Capacité rapide par connexion, distincte de l'effort. T029 et T030 complètent T006, T013 et T014.
+- Déploiement après qualification. T028 vérifie la simulation, la preuve du parc réel appartient à la livraison.
+- Aucun conflit bloquant de cadrage détecté. Le plafond de mémoire et la tenue des volumes restent des risques à éprouver, sans élargir les droits.
+
+## Contrôles de développement avant la première livraison
+
+- T004. Le contrôle direct vérifie la capacité sur la liaison utilisée et conserve le délai décidé après déconnexion. Les témoins distinguent la notification après une seconde de la fin normale à deux secondes, puis comparent la date volontaire et le travail libre à 25 heures simulées. L'essai local contrôle l'absence de minuterie de dix minutes et l'arrêt volontaire. L'épreuve réelle de douze heures reste suivie en T027.
+- T006. Le test de réveil sur deux comptes refuse le départ pendant l'épuisement du seul compte choisi. Au retour, le premier travail et sa reprise gardent le compte, le modèle, l'effort et Fast. Les contrôles hors connexion et les temps du tour complètent ce test sur données fictives.
+- T007. Sur cent demandes simulées, cent clés distinctes, douze libérations au repos et aucune annulation. Le test de commande d'arrêt sur serveur fictif vérifie qu'elle ne touche pas la demande suivante.
+- T030. Le parcours avec un reçu ouvert a révélé une coupure du libellé à 1 220 pixels. Le contrôle vérifie désormais la hauteur en plus de la largeur et exige le choix de vitesse à côté du modèle compatible.
+- T013, T025. Le test du refus temporaire avançait aussi l'horloge du fil principal. Le test contrôle maintenant que ses références d'horloge restent intactes. Sur ce Mac, même après isolation des horloges, les trois clics hors ligne ont encore atteint 74 ms pour 50 ms visés. Sur 36 intervalles par écran, le 95e centile sur page blanche et sur écran figé est respectivement de 85 et 84 ms avec le lanceur de fond, de 18 et 18 ms en lancement direct et de 18 et 19 ms en lancement interactif programmé. Ces témoins mesurent le rythme d'affichage, sans moteur de conversation. Ils ne valident pas la remise. Le parcours réel garde ses seuils.
+- Avec les horloges indépendantes et le lancement interactif, les trois réactions hors ligne ont pris au plus 12,7 ms pour 50 ms visés. Le 95e centile des dix ouvertures de test était de 43,5 ms. Ces mesures précèdent la correction de la colonne.
+- Colonne des agents. Sur le poste utilisé, la lecture de 662 agents dans 20 groupes a pris 232 ms au premier passage, puis environ 20 ms. Avec deux agents fictifs et une lecture suspendue, les messages changeaient avant la ligne active et le titre. Le contrôle vérifie désormais la sélection au départ de la lecture de liste, le dernier choix après deux clics et le maintien du fil et du brouillon après un refus. Le temps de lecture de la liste reste distinct du délai d'affichage.
+- Après correction de la colonne, le contrôle du Bureau compte 846 réussites et aucun essai écarté. Les parcours complets sur Mac et dans le navigateur ont réussi sur profils isolés. Dans le navigateur, les dix ouvertures ont pris 36,3 ms en médiane et 56,2 ms au 95e centile. Ces mesures ne démontrent pas un gain de vitesse moyen. Le contrôle distinct sur liste retardée démontre que le titre et la sélection n’attendent plus le retour de la liste.

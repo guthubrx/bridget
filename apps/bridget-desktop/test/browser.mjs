@@ -118,7 +118,8 @@ try{
   station=(await relay.open()).station
   browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:['--mute-audio']})
   await checkDeliveryDisplay(browser)
-  const ctx=await browser.newContext({locale:'fr-FR',ignoreHTTPSErrors:true,viewport:{width:1420,height:900}})
+  const screen={locale:'fr-FR',ignoreHTTPSErrors:true,viewport:{width:1420,height:900}}
+  const ctx=await browser.newContext(screen)
   page=await ctx.newPage()
   page.setDefaultTimeout(7500)
   page.on('pageerror',err=>failures.push(err.message))
@@ -250,7 +251,14 @@ try{
     }finally{window.fetch=original}
   }),{counts:{changes:2,draft:1},value:42,warning:true,locked:false})
   await checkReading(page)
-  await checkRateLimitRecovery(ctx,origin,output)
+  // L'horloge simulée s'applique à toutes les pages du même contexte, même
+  // après fermeture de la page qui a avancé le temps. Garder les mesures réelles.
+  const clock=await page.evaluateHandle(()=>[performance.now,requestAnimationFrame])
+  try{
+    await checkRateLimitRecovery(browser,{...screen,storageState:await ctx.storageState()},origin,output)
+    assert.ok(await clock.evaluate(([now,frame])=>now===performance.now&&frame===requestAnimationFrame),
+      'La simulation du délai a remplacé l’horloge de la page mesurée')
+  }finally{await clock.dispose()}
   await page.locator('.as-brand-logo img[src="vendor/bridget-logo.svg"]').evaluate(el=>el.decode())
   if(process.platform==='darwin'){
     await page.locator('[data-act=listen]').first().click()
@@ -899,11 +907,13 @@ async function checkReading(page){
   assert.deepEqual(checks,[true,true,true,true,true,true,true])
 }
 
-async function checkRateLimitRecovery(ctx,origin,output){
-  const page=await ctx.newPage()
-  await page.clock.install()
-  const requests=[]
+async function checkRateLimitRecovery(browser,options,origin,output){
+  const ctx=await browser.newContext(options)
   try{
+    const page=await ctx.newPage()
+    page.setDefaultTimeout(7500)
+    await page.clock.install()
+    const requests=[]
     await page.route('**/bureau/api',route=>{
       requests.push(route.request().postDataJSON().name)
       return requests.length===1?route.fulfill({status:429,json:{ok:false,error:'Limite atteinte.'}}):route.continue()
@@ -918,7 +928,7 @@ async function checkRateLimitRecovery(ctx,origin,output){
     assert.deepEqual(requests.slice(0,2),['stations','stations'])
     assert.ok(!requests.some(name=>name==='send'||name==='upload'))
     if(output)await evidence(page,output,'web-reprise-debit-retour')
-  }finally{await page.close()}
+  }finally{await ctx.close()}
 }
 
 // Couper après la lecture du fil, avant que le démarrage de la page se termine.

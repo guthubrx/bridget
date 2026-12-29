@@ -3047,6 +3047,103 @@ fn spec404_acp_usage_event_parses_camel_and_snake_case_and_emits_on_prompt_resul
     ));
 }
 
+fn run_real_unlimited_turn(seconds: u64) {
+    // La sonde coupe immédiatement si le transport ferme l'entrée ou annule le tour.
+    let script = r#"
+import json, select, sys
+for result in ({"protocolVersion":1}, {"sessionId":"fixture-session"}, {"stopReason":"end_turn"}):
+    request = json.loads(sys.stdin.readline())
+    if "stopReason" in result:
+        assert request["method"] == "session/prompt"
+        if select.select([sys.stdin], [], [], int(sys.argv[1]))[0]:
+            raise SystemExit("transport fermé ou demande inattendue")
+    print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result}),flush=True)
+"#;
+    let (observer, events) = mpsc::channel();
+    let mut transport = AcpTransport::spawn_with_clock_and_cancel_grace(
+        AcpOptions {
+            command: "python3".into(),
+            args: vec!["-I".into(), "-c".into(), script.into(), seconds.to_string()],
+            queue_capacity: 1,
+            permissions: "deny".into(),
+            notify_timeout_secs: 1,
+            provider_observation: None,
+        },
+        Arc::new(SystemTime::now),
+        CANCEL_GRACE,
+        CANCEL_POLL,
+        Some(observer),
+    )
+    .unwrap();
+    let mut input = message("duree363-horloge");
+    input.reply = false;
+    input.deadline_at = Some(i64::MAX as u64);
+    let start = Instant::now();
+    transport.deliver(&input).unwrap();
+    let mut sent = false;
+    let bound = Duration::from_secs(seconds + 30);
+    loop {
+        match events
+            .recv_timeout(bound.saturating_sub(start.elapsed()))
+            .unwrap()
+        {
+            AcpEvent::PromptDispatched { message_id } => {
+                assert_eq!(message_id, input.id);
+                assert!(!sent);
+                sent = true;
+                eprintln!(
+                    "Début du tour fictif de {seconds} s à {:?}",
+                    SystemTime::now()
+                );
+            }
+            AcpEvent::TurnFinished {
+                message,
+                stop_reason,
+                ..
+            } => {
+                assert!(sent);
+                assert_eq!(message.id, input.id);
+                assert_eq!(stop_reason, "end_turn");
+                assert!(start.elapsed() >= Duration::from_secs(seconds));
+                eprintln!("Tour terminé en {:?}", start.elapsed());
+                break;
+            }
+            AcpEvent::DeliveryRejected { reason, .. } => panic!("{reason}"),
+            AcpEvent::Error { detail } => panic!("{detail}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn duree363_tour_reel_depasse_la_notification() {
+    run_real_unlimited_turn(2);
+}
+
+#[test]
+#[ignore = "qualification en parallèle sur douze heures réelles, sans compte ni modèle"]
+fn duree363_douze_heures_reelles() {
+    run_real_unlimited_turn(12 * 3600);
+}
+
+#[test]
+fn duree363_tour_libre_et_date_explicite_apres_25h() {
+    let poll = Duration::from_millis(20);
+    let start = 1_798_500_000;
+    for hours in [1, 8, 10, 12, 24, 25] {
+        let elapsed = Duration::from_secs(hours * 3600);
+        let now = Duration::from_secs(start) + elapsed;
+        assert_eq!(
+            prompt_poll_wait(Some(i64::MAX as u64), None, now, elapsed, poll),
+            Some(poll)
+        );
+        assert_eq!(
+            prompt_poll_wait(Some(start + 90_000), None, now, elapsed, poll),
+            (hours < 25).then_some(poll)
+        );
+    }
+}
+
 #[test]
 fn spec434_prompt_poll_wait_never_double_subtracts_elapsed_from_deadline_at() {
     let poll_interval = Duration::from_millis(20);

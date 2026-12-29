@@ -451,6 +451,8 @@ fn guidance156_capture_send_with_information(
     supported: bool,
 ) -> Result<(String, Value), ToolError> {
     let information = arguments.get("intent").and_then(Value::as_str) == Some("information");
+    let unlimited =
+        arguments["reply_timeout"].as_u64() == Some(crate::delegation::NO_DEADLINE as u64);
     let socket = test_socket("g156");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -510,7 +512,26 @@ fn guidance156_capture_send_with_information(
                 },
             },
         );
-        if information && !supported {
+        if unlimited {
+            assert!(matches!(
+                read_command(&mut reader),
+                WrapperToDaemon::DaemonIdentityRequest
+            ));
+            write_command(
+                &mut writer,
+                DaemonToWrapper::DaemonIdentityReport {
+                    host: "fixture".into(),
+                    db_path: "fixture".into(),
+                    instance_id: "fixture".into(),
+                    features: if supported {
+                        vec!["desktop_duration_v1".into()]
+                    } else {
+                        vec![]
+                    },
+                },
+            );
+        }
+        if (information || unlimited) && !supported {
             assert!(
                 reader.read_line(&mut String::new()).unwrap() == 0,
                 "aucun Send après capacité absente"
@@ -678,6 +699,26 @@ fn guidance156_mcp_queue_egal_absent() {
         serde_json::from_str::<Value>(&queue_wire).unwrap()["message"]
             .get("intent")
             .is_none()
+    );
+}
+
+#[test]
+fn duree363_envoi_direct_negocie_sur_la_connexion_de_remise() {
+    let args = json!({"to":"89000000-0000-4000-8000-000000000157", "body":"travail sans échéance", "id":"guidance156", "issued_at":1_700_000_000, "reply":true, "reply_timeout":crate::delegation::NO_DEADLINE});
+    assert!(matches!(
+        guidance156_capture_send_with_information(args.clone(), false),
+        Err(ToolError::Technical {
+            code: "desktop_duration_upgrade_required",
+            ..
+        })
+    ));
+    let (wire, _) = guidance156_capture_send(args).unwrap();
+    let WrapperToDaemon::SendIdempotent { message, .. } = decode(&wire).unwrap() else {
+        panic!("envoi absent")
+    };
+    assert_eq!(
+        message.reply_timeout,
+        Some(crate::delegation::NO_DEADLINE as u64)
     );
 }
 

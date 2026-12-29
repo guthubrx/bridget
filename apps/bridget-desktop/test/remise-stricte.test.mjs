@@ -615,7 +615,7 @@ test('362 - le dépôt hors ligne conserve les choix effectifs du clic',async t=
   put(initial)
   const recipient=view().offlineRecipient
   const request={...q,thread:f.id,target:f.target,generation:view().generation,recipient}
-  for(const delta of [{access:'edit'},{machine:'poste-b'},{model:'autre'},{account:'second'},{localModel:'local'}]){
+  for(const delta of [{access:'edit'},{machine:'poste-b'},{model:'autre'},{account:'second'},{service:'priority'},{localModel:'local'}]){
     put({...initial,...delta})
     assert.notEqual(view().offlineRecipient,recipient)
     assert.equal((await api.queueOffline(request)).requiresReview,true)

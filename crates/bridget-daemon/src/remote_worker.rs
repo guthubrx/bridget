@@ -151,6 +151,7 @@ fn permission_diagnostic_code(error: &str) -> &str {
         | "permission_hook_wrapper_unavailable"
         | "permission_mapping_unavailable"
         | "permission_not_inherited"
+        | "provider_confinement_unavailable"
         | "permission_revision_changed"
         | "permission_session_start_sdk_dependency_unattested"
         | "permission_source_unavailable"
@@ -164,6 +165,7 @@ struct ProbePermissionDiagnostics<'a> {
     admission_id: &'a str,
     emitted: std::cell::Cell<usize>,
     protected_candidates: std::cell::RefCell<BTreeSet<String>>,
+    confinement_candidates: std::cell::RefCell<BTreeSet<String>>,
 }
 impl<'a> ProbePermissionDiagnostics<'a> {
     fn new(correlation_id: &'a str, admission_id: &'a str) -> Self {
@@ -172,6 +174,7 @@ impl<'a> ProbePermissionDiagnostics<'a> {
             admission_id,
             emitted: std::cell::Cell::new(0),
             protected_candidates: std::cell::RefCell::new(BTreeSet::new()),
+            confinement_candidates: std::cell::RefCell::new(BTreeSet::new()),
         }
     }
     fn refusal(
@@ -179,12 +182,18 @@ impl<'a> ProbePermissionDiagnostics<'a> {
         candidate_id: &str,
         reason: CandidateProbeRefusal,
         negotiated: bool,
+        confinement_negotiated: bool,
     ) -> CandidateProbeRefusal {
         if negotiated
             && reason == CandidateProbeRefusal::PermissionsChanged
             && self.protected_candidates.borrow().contains(candidate_id)
         {
             CandidateProbeRefusal::PermissionPathProtected
+        } else if confinement_negotiated
+            && reason == CandidateProbeRefusal::PermissionsChanged
+            && self.confinement_candidates.borrow().contains(candidate_id)
+        {
+            CandidateProbeRefusal::ProviderConfinementUnavailable
         } else {
             reason
         }
@@ -217,6 +226,13 @@ impl<'a> ProbePermissionDiagnostics<'a> {
         let code = permission_diagnostic_code(error);
         if code == "machine_path_protected" {
             self.protected_candidates
+                .borrow_mut()
+                .insert(candidate_id.to_owned());
+        }
+        if matches!(site, ProbePermissionSite::Projection)
+            && code == "provider_confinement_unavailable"
+        {
+            self.confinement_candidates
                 .borrow_mut()
                 .insert(candidate_id.to_owned());
         }
@@ -6078,6 +6094,7 @@ struct WorkerRuntime {
     provider_accounts_negotiated: bool,
     program_compatibility_negotiated: bool,
     permission_reasons_negotiated: bool,
+    confinement_negotiated: bool,
 }
 
 impl WorkerRuntime {
@@ -8595,6 +8612,7 @@ impl WorkerRuntime {
             provider_accounts_negotiated: false,
             program_compatibility_negotiated: false,
             permission_reasons_negotiated: false,
+            confinement_negotiated: false,
         };
         runtime
             .reconcile_all()
@@ -8752,6 +8770,7 @@ impl WorkerRuntime {
             command_roots: std::cell::RefCell::new(None),
             provider_accounts_negotiated: self.provider_accounts_negotiated,
             permission_reasons_negotiated: self.permission_reasons_negotiated,
+            confinement_negotiated: self.confinement_negotiated,
             host_resources: self.host_resources.clone(),
         }
     }
@@ -11378,6 +11397,7 @@ struct MasterWorkerFeatures {
     candidate_probe: bool,
     probe_v2: bool,
     permission_reasons: bool,
+    confinement: bool,
     workload_tools: bool,
     release_lease: bool,
     source_proof: bool,
@@ -11404,6 +11424,7 @@ impl MasterWorkerFeatures {
         match capability {
             WorkerCapability::CandidateProbeV1 => self.candidate_probe,
             WorkerCapability::CandidateProbeV2 => self.probe_v2,
+            WorkerCapability::CandidateProbeConfinementV1 => self.probe_v2 && self.confinement,
             WorkerCapability::CandidateProbePermissionReasonsV1 => {
                 self.probe_v2 && self.permission_reasons
             }
@@ -11435,6 +11456,7 @@ impl MasterWorkerFeatures {
             WorkerCapability::CandidateProbeV1,
             WorkerCapability::CandidateProbeV2,
             WorkerCapability::CandidateProbePermissionReasonsV1,
+            WorkerCapability::CandidateProbeConfinementV1,
             WorkerCapability::WorkloadToolsV1,
             WorkerCapability::ReleaseLeaseV2,
             WorkerCapability::ParentSourceProofV1,
@@ -11466,6 +11488,8 @@ impl MasterWorkerFeatures {
     }
     fn admits(&self, accepted: &[WorkerCapability]) -> bool {
         accepted.len() <= 32
+            && (!accepted.contains(&WorkerCapability::CandidateProbeConfinementV1)
+                || accepted.contains(&WorkerCapability::CandidateProbeV2))
             && (!accepted.contains(&WorkerCapability::CandidateProbePermissionReasonsV1)
                 || accepted.contains(&WorkerCapability::CandidateProbeV2))
             && (!accepted.contains(&WorkerCapability::WorkloadToolsV1)
@@ -11546,6 +11570,7 @@ fn probe_worker_capability(
                 candidate_probe: has("worker_candidate_probe_v1"),
                 probe_v2: has("worker_candidate_probe_v2"),
                 permission_reasons: has("worker_candidate_probe_permission_reasons_v1"),
+                confinement: has("worker_candidate_probe_confinement_v1"),
                 workload_tools: has("worker_workload_tools_v1"),
                 release_lease: has("worker_release_lease_v2"),
                 source_proof: has("worker_parent_source_proof_v1"),
@@ -11764,6 +11789,8 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
             negotiated.contains(&WorkerCapability::ProviderAccountsV1);
         runtime.permission_reasons_negotiated =
             negotiated.contains(&WorkerCapability::CandidateProbePermissionReasonsV1);
+        runtime.confinement_negotiated =
+            negotiated.contains(&WorkerCapability::CandidateProbeConfinementV1);
         runtime.program_compatibility_negotiated =
             negotiated.contains(&WorkerCapability::ProgramCompatibilityV1);
         if negotiated.contains(&WorkerCapability::ProviderCatalogueV1) {

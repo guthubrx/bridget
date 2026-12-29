@@ -2583,6 +2583,32 @@ fn codex_approval_is_headless_never(parent: &ProviderPermissions, policy: &Value
         })
 }
 
+// Même décision pour le pré-contrôle du catalogue et la traduction finale.
+// Aucun accès aux dossiers ni au réseau dans le pré-contrôle.
+fn cannot_confine_writes(sandbox: &Value, read: bool) -> bool {
+    !read && sandbox["type"] != "dangerFullAccess"
+}
+
+pub(crate) fn incompatible_workspace_write(
+    parent: &ProviderPermissions,
+    protocol: &str,
+    posture: Option<SpawnPosture>,
+) -> bool {
+    if !matches!(protocol, "acp" | "claude_stream_json")
+        || posture != Some(SpawnPosture::Development)
+    {
+        return false;
+    }
+    if parent.source == "operator_grant" {
+        return parent.provider_policy["write"] == true
+            && !bridget_transport::protocol::operator_has_full_access(parent);
+    }
+    let sandbox = &parent.provider_policy["sandbox_policy"];
+    parent.driver == "codex_app_server"
+        && sandbox["type"].is_string()
+        && cannot_confine_writes(sandbox, sandbox["type"] == "readOnly")
+}
+
 fn child_policy_reader_catalogue_scope171<'a>(
     parent: &'a ProviderPermissions,
     definition: &'a AgentDefinition,
@@ -2648,7 +2674,7 @@ fn child_policy_reader_catalogue_scope171<'a>(
                     return Err("permission_mapping_unavailable".into());
                 }
                 let read = readonly || inherited_readonly;
-                if !read && policy["sandbox_policy"]["type"] != "dangerFullAccess" {
+                if cannot_confine_writes(&policy["sandbox_policy"], read) {
                     return Err("provider_confinement_unavailable".into());
                 }
                 if !read && !codex_approval_is_headless_never(parent, &policy) {
@@ -2846,7 +2872,7 @@ fn child_policy_reader_catalogue_scope171<'a>(
                     return Err("permission_mapping_unavailable".into());
                 }
                 let read = readonly || inherited_readonly;
-                if !read && policy["sandbox_policy"]["type"] != "dangerFullAccess" {
+                if cannot_confine_writes(&policy["sandbox_policy"], read) {
                     return Err("provider_confinement_unavailable".into());
                 }
                 if !read && !codex_approval_is_headless_never(parent, &policy) {

@@ -1380,6 +1380,8 @@ struct DaemonState {
     >,
     /// Verrou anti-doublon des étapes de graphes en cours d'admission asynchrone.
     graph_launching_steps: HashSet<String>,
+    /// Date du graphe durant une admission seulement, par propriétaire et clé exacte.
+    graph_admission_deadlines: HashMap<(String, String), i64>,
     /// Connexions MCP filles : elles portent le principal canonique pour les
     /// gardes, sans devenir propriétaires de la présence du wrapper.
     desktop_inboxes: HashMap<String, String>,
@@ -6007,6 +6009,7 @@ impl DaemonState {
             conn_instances: HashMap::new(),
             graph_exec_identities: HashMap::new(),
             graph_launching_steps: HashSet::new(),
+            graph_admission_deadlines: HashMap::new(),
             desktop_inboxes: HashMap::new(),
             auxiliary_connections: HashSet::new(),
             identity_credentials: HashMap::new(),
@@ -7186,6 +7189,10 @@ fn defer_idempotent_delivery(
         [&delivery.delivery_id],|r|r.get(0),
     ).map_err(|e|format!("reçu de promotion illisible: {e}"))?;
     if promoted {
+        // La promotion en intervention conserve son délai de contrôle propre.
+        if message.deadline_at == Some(crate::delegation::NO_DEADLINE as u64) {
+            message.deadline_at = None;
+        }
         message.intent = Some(bridget_core::MessageIntent::SteerCurrent);
         if !message.references.iter().any(|r| r == "steer-or-queue") {
             message.references.push("steer-or-queue".into());
@@ -15439,6 +15446,16 @@ fn handle_idempotent_send_with_result_authority(
         delivery_generation: next_delivery_generation(),
         expires_at,
         message_bytes: match serde_json::to_value(&message).and_then(|mut envelope| {
+            // Le Bureau est attesté maintenant. Sa déconnexion après admission
+            // ne doit pas raccourcir un tour en file. Le canon reste inchangé.
+            if matches!(prepared.source, DispatchSource::Desktop(_))
+                && message.reply
+                && message.deadline_at.is_none()
+                && message.reply_timeout == Some(crate::delegation::NO_DEADLINE as u64)
+                && message.intent != Some(bridget_core::MessageIntent::SteerCurrent)
+            {
+                envelope["deadline_at"] = serde_json::Value::from(crate::delegation::NO_DEADLINE);
+            }
             if !prepared.project_warnings.is_empty() {
                 envelope["_project_warnings"] = serde_json::to_value(&prepared.project_warnings)?;
             }
@@ -17940,6 +17957,8 @@ fn handle_worker_message_with_peer(
             let capabilities = hello.capabilities.clone();
             (!capabilities.is_empty()
                 && capabilities.len() <= 32
+                && (!capabilities.contains(&WorkerCapability::CandidateProbeConfinementV1)
+                    || capabilities.contains(&WorkerCapability::CandidateProbeV2))
                 && (!capabilities.contains(&WorkerCapability::CandidateProbePermissionReasonsV1)
                     || capabilities.contains(&WorkerCapability::CandidateProbeV2))
                 && (!capabilities.contains(&WorkerCapability::OriginProjectContextV1)
@@ -17956,6 +17975,7 @@ fn handle_worker_message_with_peer(
                         WorkerCapability::CandidateProbeV1
                             | WorkerCapability::CandidateProbeV2
                             | WorkerCapability::CandidateProbePermissionReasonsV1
+                            | WorkerCapability::CandidateProbeConfinementV1
                             | WorkerCapability::WorkloadToolsV1
                             | WorkerCapability::ReleaseLeaseV2
                             | WorkerCapability::ParentSourceProofV1
@@ -18546,6 +18566,9 @@ fn handle_worker_message_with_peer(
                 || result.connection_epoch != worker.epoch
                 || result.worker != worker.identity
                 || result.validate_shape().is_err()
+                || (!worker.capabilities.contains(&WorkerCapability::CandidateProbeConfinementV1)
+                    && result.verdicts.iter().any(|verdict| matches!(verdict,
+                        CandidateProbeV2Verdict::Ineligible { reason: bridget_transport::protocol::CandidateProbeRefusal::ProviderConfinementUnavailable, .. })))
                 || (!worker.capabilities.contains(&WorkerCapability::CandidateProbePermissionReasonsV1)
                     && result.verdicts.iter().any(|verdict| matches!(verdict,
                         CandidateProbeV2Verdict::Ineligible { reason: bridget_transport::protocol::CandidateProbeRefusal::PermissionPathProtected, .. })))

@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::Path;
+// Lecture seule des tâches historiques admises avant les durées libres.
 const MISSION_REPLY_LIMIT_SECS: i64 = 3600;
 const WAIT_DEFAULT_SECS: u64 = 600;
 const WAIT_MAX_SECS: u64 = 3600;
@@ -47,7 +48,7 @@ pub(super) const CHILD_REQUEST_PARENT_WINDOW_SECS: i64 = 600;
 pub(super) const CHILD_REQUEST_HUMAN_WINDOW_SECS: i64 = 3600;
 /// Bornes du délai de réponse choisi par le parent (session 150).
 const MISSION_REPLY_MIN_SECS: u64 = 60;
-const MISSION_REPLY_MAX_SECS: u64 = 86_400;
+const MISSION_REPLY_MAX_SECS: u64 = bridget_transport::protocol::MAX_EXACT_DURATION_SECS;
 
 #[path = "native_routing_types.rs"]
 mod routing_types;
@@ -131,6 +132,21 @@ fn routing_coordinator(registry: &AgentRegistry, host: &str) -> String {
     }
 }
 
+fn incompatible_target(
+    registry: &AgentRegistry,
+    parent: &bridget_transport::protocol::ProviderPermissions,
+    request: &AutoDelegateV2,
+    candidate: &RoutingCandidate,
+) -> bool {
+    registry.get(&candidate.agent_type).is_ok_and(|definition| {
+        crate::native_permissions::incompatible_workspace_write(
+            parent,
+            &definition.protocol,
+            request.posture,
+        )
+    })
+}
+
 /// Pré-contrôle statique d'une délégation V2 contre le catalogue déclaré et `allowed_agent_types`
 /// (0 jeton, aucune sonde réseau ni blocage sur quota transitoire). Utilisé à l'admission d'un graphe
 /// afin de refuser immédiatement un modèle retiré/non déclaré ou une machine non autorisée sur
@@ -139,6 +155,15 @@ pub(super) fn preflight_auto_delegate_static(
     registry: &AgentRegistry,
     host: &str,
     request: &AutoDelegateV2,
+) -> Result<std::collections::BTreeSet<String>, (String, String)> {
+    preflight_auto_delegate_for_parent(registry, host, request, None)
+}
+
+pub(super) fn preflight_auto_delegate_for_parent(
+    registry: &AgentRegistry,
+    host: &str,
+    request: &AutoDelegateV2,
+    parent: Option<&bridget_transport::protocol::ProviderPermissions>,
 ) -> Result<std::collections::BTreeSet<String>, (String, String)> {
     let Some(policy) = registry.routing_policy().filter(|p| p.enabled) else {
         return Ok(Default::default());
@@ -149,6 +174,7 @@ pub(super) fn preflight_auto_delegate_static(
     }
     match routing_admission_plan(registry, &coordinator, request) {
         Ok(plan) => {
+            let mut incompatible = false;
             let permitted: std::collections::BTreeSet<_> = plan
                 .candidates
                 .iter()
@@ -160,8 +186,20 @@ pub(super) fn preflight_auto_delegate_static(
                                 provision.permits_agent_type(&candidate.agent_type)
                             })
                 })
+                .filter(|candidate| {
+                    let blocked = parent
+                        .is_some_and(|p| incompatible_target(registry, p, request, candidate));
+                    incompatible |= blocked;
+                    !blocked
+                })
                 .map(|candidate| candidate.machine_id.clone())
                 .collect();
+            if permitted.is_empty() && incompatible {
+                return Err((
+                    "provider_confinement_unavailable".into(),
+                    "Aucun moteur autorisé par cette sélection ne peut limiter les écritures au dossier du projet. Aucun lot lancé.".into(),
+                ));
+            }
             if permitted.is_empty() {
                 let machines: Vec<String> = plan
                     .candidates
@@ -1359,8 +1397,11 @@ fn project_probe_constraints(result: &mut Value, reasons: &[Value]) {
             Some(CandidateProbeRefusal::PermissionPathProtected) => (
                 "Faites vérifier cwd, le placement du projet et les répertoires hérités du parent : un chemin hérité ou projeté recouvre un espace privé protégé du worker, ou se trouve dedans. Vérifiez notamment additional_directories et les racines accessibles. Ce refus maintient cette protection ; réattester le même contexte ne suffit pas.",
                 "Si le contexte du parent est trop large, demandez à l'utilisateur une session dans un dossier de projet autorisé avec les seuls répertoires nécessaires, puis réattestez ce contexte. Ne déplacez pas l'espace privé, ne retirez pas sa protection et ne supprimez pas une restriction pour forcer l'admission."),
+            Some(CandidateProbeRefusal::ProviderConfinementUnavailable) => (
+                "Conservez les restrictions du parent. Ce moteur ne peut pas les appliquer au travail demandé. Confirmer les mêmes droits ou changer de poste ne résout pas cette incompatibilité.",
+                "Si le moteur est imposé, demandez à l’utilisateur de choisir entre attendre la prise en charge de ces restrictions ou autoriser un moteur compatible. Ne changez ni moteur ni droits et ne relancez aucune tâche sans décision."),
             Some(CandidateProbeRefusal::PermissionsChanged) => (
-                "Réattestez le parent, puis vérifiez si ses restrictions peuvent être conservées par le moteur demandé. Ce motif seul ne prouve pas qu'un droit a changé. Consultez detail.permission_projection.",
+                "Vérifiez le diagnostic du poste pour cette demande avant toute nouvelle attestation du parent. Ce motif seul ne prouve pas qu'un droit a changé. Consultez detail.permission_projection.",
                 "Si une restriction n'est pas traduisible, demandez à l'utilisateur la décision sur cette restriction ou sur le moteur ; ne retirez aucune protection pour essayer."),
             Some(CandidateProbeRefusal::WorkspaceUnavailable) => (
                 "Pour un workspace en mode worktree, vérifiez d'abord les prérequis Git sur le dépôt cible : .worktrees/ doit être ignoré par Git (git check-ignore -q -- .worktrees/x, par exemple via .gitignore), .worktrees ne doit pas être un fichier ni un lien symbolique, le commit de base attendu doit exister sur la cible et une branche demandée ne doit pas déjà exister. Si ces prérequis sont déjà satisfaits ou hors mode worktree, faites corréler bridget_probe_refusal côté maître avec bridget_worker_probe172 et bridget_worker_workspace_probe_refusal côté worker par admission_id et correlation_id, à l'heure du refus. Examinez le diagnostic Git associé, notamment bridget_workspace_git_timeout : il donne la commande, le budget et l'arrêt observé. La cause précise n'est pas transmise dans ce reçu ; ni le nombre de worktrees ni un fichier non suivi ne prouvent la cause.",
@@ -1453,7 +1494,7 @@ fn project_probe_constraints(result: &mut Value, reasons: &[Value]) {
             },
         };
         let underlying=if reason["kind"].as_str().is_some_and(|kind|kind.starts_with("tool_")) {reason["kind"].clone()}
-        else if reason["kind"]=="candidate" && matches!(reason["code"].as_str(),Some("program_upgrade_check_pending"|"program_protocol_incompatible"|"program_check_unavailable"|"permission_path_protected")) {reason["code"].clone()} else {json!("unobserved")};
+        else if reason["kind"]=="candidate" && matches!(reason["code"].as_str(),Some("program_upgrade_check_pending"|"program_protocol_incompatible"|"program_check_unavailable"|"permission_path_protected"|"provider_confinement_unavailable")) {reason["code"].clone()} else {json!("unobserved")};
         json!({"kind":reason["kind"],"code":reason["code"],
             "scope":"candidate_subset","underlying_cause":underlying,
             "next_action":next_action,"human_action":human_action})
@@ -1468,32 +1509,47 @@ fn project_probe_constraints(result: &mut Value, reasons: &[Value]) {
             );
         }
     }
+    let mut projections = Vec::new();
     if reasons
         .iter()
         .any(|r| r["kind"] == "candidate" && r["code"] == "permissions_changed")
     {
-        result["detail"]["permission_projection"] = json!({
+        projections.push(json!({
             "cause":"unobserved",
             "message":"Les droits du parent n’ont pas pu être confirmés ou traduits pour au moins un candidat. Le code permissions_changed ne prouve pas à lui seul qu’un droit a changé.",
             "recovery":"Ce motif concerne au moins un candidat de cette admission, pas un arrêt global. Conserver la machine, le moteur, la clé et l’enveloppe. Faire lire au responsable Bridget le diagnostic worker corrélé pour distinguer règle non traduisible, contexte manquant et divergence constatée. Ne pas réinstaller le programme, changer de compte ou retirer une restriction pour essayer. Les autres travaux autorisés suivent leur propre état. Après correction, un rejeu strict de la même clé et enveloppe exige state=not_recorded et la fin confirmée de tout appel concurrent. Si une tâche est connue, la suivre ; si l’admission est pending ou d’issue inconnue, préserver sa clé sans remplacement. Un refus durable suit son propre conseil de clôture avant une nouvelle clé.",
             "human_action":"Si la règle ne peut pas être conservée par le moteur demandé, demander à l’utilisateur la décision sur cette restriction ou sur le moteur ; aucun élargissement ni remplacement automatique."
-        });
+        }));
     }
     if reasons
         .iter()
         .any(|r| r["kind"] == "candidate" && r["code"] == "permission_path_protected")
     {
-        let protected = json!({
+        projections.push(json!({
             "cause":"machine_path_protected",
             "scope":"candidate_subset",
             "message":"Un répertoire hérité ou projeté recouvre un espace privé protégé du worker, ou se trouve dedans. Le contrôle de protection a refusé cette projection.",
             "recovery":"Vérifiez les répertoires hérités du parent et leurs recouvrements avec les espaces privés sur la cible. Demandez à l'utilisateur un contexte de projet plus précis si nécessaire, puis réattestez-le. Ne changez ni compte ni protection pour contourner ce refus. Ce motif ne concerne que les candidats cités ; les autres travaux autorisés suivent leur propre état. Consultez detail.admission avant toute suite. Un rejeu strict conserve sa clé et son enveloppe ; une enveloppe corrigée exige la clôture confirmée de l'ancienne demande sans tâche ni appel concurrent avant une nouvelle clé. Une issue inconnue ne permet aucun remplacement."
-        });
-        if !result["detail"]["permission_projection"].is_null() {
-            let unresolved = result["detail"]["permission_projection"].take();
-            result["detail"]["permission_projection"] = json!({"cause":"multiple","scope":"candidate_subset","checks":[unresolved,protected]});
-        } else {
-            result["detail"]["permission_projection"] = protected;
+        }));
+    }
+    if let Some(check) = checks
+        .iter()
+        .find(|c| c["underlying_cause"] == "provider_confinement_unavailable")
+    {
+        projections.push(json!({
+            "cause":check["underlying_cause"],
+            "scope":"candidate_subset",
+            "message":check["next_action"],
+            "recovery":"Conservez le reçu et la clé. Vérifiez les tâches déjà admises avant toute décision. Une nouvelle attestation identique ne suffit pas.",
+            "human_action":check["human_action"]
+        }));
+    }
+    match projections.len() {
+        0 => (),
+        1 => result["detail"]["permission_projection"] = projections.remove(0),
+        _ => {
+            result["detail"]["permission_projection"] =
+                json!({"cause":"multiple","scope":"candidate_subset","checks":projections})
         }
     }
     if reasons
@@ -2664,6 +2720,13 @@ fn observe_routing_candidates_for_project(
                 )
             })
             .collect::<HashSet<_>>();
+        // Restreindre le choix avant de comparer les connexions. Si tout est
+        // incompatible, garder les diagnostics détaillés de chaque poste.
+        let compatible =
+            |c: &RoutingCandidate| !incompatible_target(&registry, &parent, request, c);
+        if plan.candidates.iter().any(compatible) {
+            plan.candidates.retain(compatible);
+        }
         // Connexion laissée au choix de Bridget : une connexion dont le
         // catalogue frais rapporte une absence de session (sign_in_required /
         // auth="reported_absent") échoue au démarrage (ex. oauth_session_expired).
@@ -8960,14 +9023,37 @@ pub(super) fn may_resume(
         ))
 }
 
+/// Une durée relative débute à l'émission. Un départ retardé ne décale
+/// jamais la date absolue déjà acceptée pour la chaîne parente.
+fn deadline_from(task: &Task, admitted_at: i64) -> i64 {
+    admitted_at
+        .saturating_add(task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS))
+        .min(
+            task.parent_deadline_at
+                .unwrap_or(crate::delegation::NO_DEADLINE),
+        )
+}
+
 /// O(log N + P) via le journal des pauses ; la date métier brute reste intacte.
 fn effective_deadline(st: &DaemonState, task: &Task, now: i64) -> Result<Option<i64>, String> {
+    if task.mission_deadline_at == Some(crate::delegation::NO_DEADLINE)
+        || task
+            .parent_deadline_at
+            .is_some_and(|cap| task.mission_deadline_at.is_none_or(|d| d >= cap))
+    {
+        return Ok(task.parent_deadline_at.or(task.mission_deadline_at));
+    }
     task.mission_deadline_at
         .map(|deadline| {
             let from =
                 deadline.saturating_sub(task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS));
             crate::referent_control::frozen_overlap(st.store.connection(), task, from, now)
-                .map(|frozen| deadline.saturating_add(frozen))
+                .map(|frozen| {
+                    deadline.saturating_add(frozen).min(
+                        task.parent_deadline_at
+                            .unwrap_or(crate::delegation::NO_DEADLINE),
+                    )
+                })
                 .map_err(|error| error.to_string())
         })
         .transpose()
@@ -9011,11 +9097,9 @@ pub(super) fn stamp_mission_deadline_for_delivery(
         .get_request(&message.id)
         .map_err(|error| error.to_string())?
         .ok_or("request_unavailable")?;
-    task.mission_deadline_at.get_or_insert_with(|| {
-        tracked
-            .created_at
-            .saturating_add(task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS))
-    });
+    if task.mission_deadline_at.is_none() {
+        task.mission_deadline_at = Some(deadline_from(&task, tracked.created_at));
+    }
     message.deadline_at = Some(
         effective_deadline(st, &task, unix_timestamp())?
             .ok_or("mission_deadline_unavailable")?
@@ -9447,8 +9531,12 @@ pub(super) fn factual_summary(task: &Task, result_bytes: Option<usize>) -> Value
         .completed_at
         .or_else(|| task.terminal().then_some(task.updated_at))
         .map(|end| {
-            end.saturating_sub(task.started_at.unwrap_or(task.created_at))
-                .max(0)
+            let start = if task.round_no() > 1 {
+                task.mission_issued_at
+            } else {
+                task.started_at
+            };
+            end.saturating_sub(start.unwrap_or(task.created_at)).max(0)
         });
     let rounds_used = task.round_no();
     let mut warnings: Vec<String> = Vec::new();
@@ -9818,7 +9906,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
     let mut view = json!({"version":1,"task_id":task.task_id,"status":task.state,
         "child_agent_id":task.child,"message_id":task.mission,"session_resumed":task.session_resumed,
         "agent_type":agent_type,"model":model,"effort":effort,"cwd":task.cwd,"posture":task.effective_posture.or(*posture),
-        "mission_deadline_at":task.mission_deadline_at,
+        "mission_deadline_at":task.mission_deadline_at.filter(|&d| d != crate::delegation::NO_DEADLINE),
         "round":task.round_no(),"round_limit":crate::delegation::MAX_TASK_ROUNDS,"rounds_remaining":crate::delegation::MAX_TASK_ROUNDS.saturating_sub(task.round_no()),"idle_deadline_at":task.idle_deadline_at,"continuable":task.remote_placement.is_none() && task.continuable_at(unix_timestamp()),
         "result":if full {body} else {None},"error":task.projected_error(),
         "work_state":work_state,"summary":summary,
@@ -10044,8 +10132,9 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         view["error_message"] = hint["detail"]["message"].clone();
         view["error_recovery"] = hint["detail"]["recovery"].clone();
     }
+    let budget = task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS);
     view["mission_reply_timeout_secs"] =
-        json!(task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS));
+        json!((budget != crate::delegation::NO_DEADLINE).then_some(budget));
     permission_change::project_task(task, &mut view);
     workspace_preparation::project(task, &mut view);
     project_sender_and_prepare_refusals(task, &mut view);
@@ -10296,10 +10385,23 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
         let unobserved = task
             .projected_error()
             .is_some_and(is_unobserved_timeout_error);
-        view["mission_reply_timeout_secs"] = json!(duration);
+        view["mission_reply_timeout_secs"] =
+            json!((duration != crate::delegation::NO_DEADLINE).then_some(duration));
         view["error_message"] = json!(format!(
             "La durée maximale de cette mission ({duration} secondes) est dépassée. La tâche est terminée ; ses effets et ses fichiers sont conservés."
         ));
+        if task
+            .parent_deadline_at
+            .is_some_and(|d| d <= task.mission_deadline_at.unwrap_or(i64::MAX))
+        {
+            view["error_message"] = json!(
+                "La date de fin fixée par la mission parente est atteinte. Les effets et les fichiers sont conservés."
+            );
+        } else if duration == crate::delegation::NO_DEADLINE {
+            view["error_message"] = json!(
+                "Le tour a été interrompu sans durée maximale de mission. Vérifiez le dernier reçu et le journal avant toute reprise."
+            );
+        }
         if unobserved {
             view["error_message"] = json!(
                 "La durée de cette mission est dépassée sans aucune trame fournisseur observée pendant le tour. La consigne a été écrite localement ; sa réception par le fournisseur et le début du travail ne sont pas attestés."
@@ -10309,7 +10411,7 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             );
         }
         view["future_mission_duration"] = json!(
-            "Pour une future admission longue, fixer reply_timeout avant le premier appel, par exemple 14400 pour 4 h (maximum 86400, sous la limite du parent). Le défaut est 3600, y compris development. Ne pas modifier la clé ou l’enveloppe de cette tâche terminée ; suivre les contrôles d’arrêt et de dossier indiqués ci-dessous."
+            "Sans durée explicite, les nouvelles missions respectent seulement la date de fin du parent. Pour choisir une durée, fixer reply_timeout avant le premier appel, par exemple 14400 pour 4 h. Ne pas modifier la clé ou l’enveloppe de cette tâche terminée ; suivre les contrôles d’arrêt et de dossier indiqués ci-dessous."
         );
         if unobserved {
             view["future_mission_duration"] = json!(
@@ -14430,6 +14532,7 @@ fn remote_dispatch_decision(st: &DaemonState, task: &Task, proof: &Task) -> Resu
             None,
         )? && current.source == "native_wrapper"
             && current != snapshot.parent
+            && !super::native_graphs::initial_dispatch_in_live_graph(st, task, &current)
         {
             // Le tour d'un parent géré peut désigner une autre mission.
             // Le diagnostic ne renouvelle jamais la preuve d'une tâche admise.
@@ -15229,9 +15332,18 @@ fn start_remote_task_with(
             Some(request_id),
             task.admitted_parent()?.or(fresh_attested.as_ref()),
         )?;
+        // La preuve du poste reste celle de la mission. Seul le numéro de
+        // tour peut être actualisé pour la comparaison locale du parent vivant.
+        let mut expected = std::borrow::Cow::Borrowed(parent);
+        if let Some(live) = current.as_ref()
+            && live != parent
+            && super::native_graphs::initial_dispatch_in_live_graph(&st, &task, live)
+        {
+            expected.to_mut().run_id.clone_from(&live.run_id);
+        }
         permission_change::check_reattested_parent(
             "before_release_parent",
-            parent,
+            &expected,
             current.as_ref(),
             false,
         )?;
@@ -15871,7 +15983,7 @@ fn catalogue_projection177(
     permission: Option<&ParentPermission>,
     verdict_cwd: Option<&Path>,
 ) -> Value {
-    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_default_secs":MISSION_REPLY_LIMIT_SECS,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
+    let mut result = json!({"version":1,"providers":entries,"queue":{"held":caller_held_queue},"delegations_halted":halted,"features":{"resume_task_id":true,"desktop_duration_v1":true,"fallback":true,"fallback_max":3,"fallback_scope":"local_pre_launch_only","resume_on_limit":true,"resume_max_wait_secs":21600,"resume_max_rounds":2},"checks":{"binary":true,"quota":"observed","auth":false},"verdict_context":{"cwd":verdict_cwd,"fact_scope":"session"},"workspace_strategies":["shared","worktree"],"posture_tools":crate::native_permissions::posture_tools_projection(),"child_requests_default":"deny","child_request_parent_window_secs":CHILD_REQUEST_PARENT_WINDOW_SECS,"child_request_human_window_secs":CHILD_REQUEST_HUMAN_WINDOW_SECS,"cwd_root":fact.map(|f|Path::new(&f.cwd)).or_else(||permission.and_then(ParentPermission::root)),"cwd_scope":if fact.is_some(){Some("project")}else{permission.map(ParentPermission::scope)},"max_children":crate::instance_settings::mission_caps().0,"max_depth":8,"mission_reply_limit_secs":null,"mission_reply_default_secs":null,"mission_reply_min_secs":MISSION_REPLY_MIN_SECS,"mission_reply_max_secs":MISSION_REPLY_MAX_SECS,"wait_timeout_default_secs":WAIT_DEFAULT_SECS,"wait_timeout_max_secs":WAIT_MAX_SECS,"brief_max_bytes":crate::handoff::MAX_BODY_BYTES,"keep_alive_min_secs":60,"keep_alive_max_secs":7200,"max_rounds":8});
     if let Some(operator) = fact.filter(|f| f.source == "operator_grant") {
         result["operator_grant"] = json!(if bridget_transport::protocol::operator_has_full_access(
             operator
@@ -16403,8 +16515,12 @@ fn admit_delegate(
     {
         return Err("invalid_request".into());
     }
-    if reply_timeout
-        .is_some_and(|secs| !(MISSION_REPLY_MIN_SECS..=MISSION_REPLY_MAX_SECS).contains(&secs))
+    // La valeur zéro est réservée au Bureau attesté. L'omission exprime
+    // le défaut libre pour tout nouveau travail, sous la borne du parent.
+    let interactive = *reply_timeout == Some(0) && super::desktop_operator(st, &owner, &instance);
+    if !interactive
+        && reply_timeout
+            .is_some_and(|secs| !(MISSION_REPLY_MIN_SECS..=MISSION_REPLY_MAX_SECS).contains(&secs))
     {
         return Err("reply_timeout_out_of_range".into());
     }
@@ -17027,6 +17143,11 @@ fn admit_delegate(
         if executions.len() > 1 {
             return Err("parent_execution_ambiguous".into());
         }
+        let graph_end = st
+            .graph_admission_deadlines
+            .get(&(owner.clone(), request_id.clone()))
+            .copied();
+        let mut parent_deadline_at = graph_end;
         let (root_owner_agent_id, parent_task_id) = match st.delegation_store.for_child(&owner)? {
             Some(mut parent) => {
                 let command = current_command(st, &parent)?;
@@ -17047,22 +17168,24 @@ fn admit_delegate(
                 if link.delegation_id.as_deref() != Some(parent.task_id.as_str()) {
                     return Err("parent_task_unavailable".into());
                 }
-                // Un délai explicite d'enfant ne dépasse pas le temps restant du parent.
-                // Sans délai explicite, comportement 149 : aucun contrôle.
-                let observed = unix_timestamp();
-                if let (Some(secs), Some(deadline)) =
-                    (reply_timeout, effective_deadline(st, &parent, observed)?)
-                    && i64::try_from(*secs)
-                        .map_or(true, |secs| secs > deadline.saturating_sub(observed))
-                {
-                    return Err(format!(
-                        "reply_timeout_exceeds_parent:{secs}:{observed}:{deadline}"
-                    ));
-                }
+                let end = effective_deadline(st, &parent, unix_timestamp())?
+                    .filter(|&deadline| deadline != crate::delegation::NO_DEADLINE);
+                parent_deadline_at = end.into_iter().chain(graph_end).min();
                 st.delegation_store.parent_lineage(&parent)?
             }
             None => (owner.clone(), None),
         };
+        if let Some(deadline) = parent_deadline_at {
+            let observed = unix_timestamp();
+            let secs = reply_timeout.unwrap_or_default();
+            if deadline <= observed
+                || i64::try_from(secs).map_or(true, |secs| secs > deadline.saturating_sub(observed))
+            {
+                return Err(format!(
+                    "reply_timeout_exceeds_parent:{secs}:{observed}:{deadline}"
+                ));
+            }
+        }
         let auto_v2 = auto_receipt
             .filter(|receipt| receipt.metadata_version == 2)
             .map(recovered_routing_request)
@@ -17115,6 +17238,7 @@ fn admit_delegate(
             child_instance: None,
             mission: Uuid::new_v4().to_string(),
             mission_deadline_at: None,
+            parent_deadline_at,
             pre_timeout_warned_at: None,
             launch_issued_at: None,
             mission_issued_at: None,
@@ -17134,7 +17258,11 @@ fn admit_delegate(
             session_resumed: resumed.is_none().then_some(false),
             cleanup_done: false,
             failure_sent: false,
-            reply_timeout: reply_timeout.and_then(|secs| i64::try_from(secs).ok()),
+            reply_timeout: if interactive || reply_timeout.is_none() {
+                Some(crate::delegation::NO_DEADLINE)
+            } else {
+                reply_timeout.and_then(|secs| i64::try_from(secs).ok())
+            },
             delivery_acked: false,
             acknowledged_at: None,
             round: 1,
@@ -17718,6 +17846,7 @@ fn handle_locked_with_remote_proof(
             )
         }
         NativeDelegationRequest::Continue {
+            desktop_default_request,
             task_id,
             request_id,
             task,
@@ -17762,6 +17891,14 @@ fn handle_locked_with_remote_proof(
                     return Err("envelope_mismatch".into());
                 }
                 return current_task_view(st, &saved, true);
+            }
+            if let Some(origin) = desktop_default_request
+                && (!super::desktop_operator(st, &owner, &instance)
+                    || brief.is_some()
+                    || saved.owner_instance != instance
+                    || !saved.matches_desktop_default(origin))
+            {
+                return Err("desktop_duration_origin_unconfirmed".into());
             }
             // Seule une nouvelle ronde est une nouvelle sollicitation. Un rejeu
             // d'une ronde déjà admise conserve son reçu, même pendant le sommeil.
@@ -17879,6 +18016,7 @@ fn handle_locked_with_remote_proof(
                 saved.round_no(),
                 unix_timestamp,
                 crate::delegation::RoundRecord {
+                    desktop_default_request: desktop_default_request.clone(),
                     round: saved.round_no() + 1,
                     request_id: request_id.clone(),
                     digest,
@@ -19582,8 +19720,13 @@ fn qualify_quota(
     let NativeDelegationRequest::Delegate { agent_type, .. } = &task.request else {
         return Qualification::NoFact;
     };
+    // Une borne héritée ne permet pas de retrouver la date de départ par
+    // soustraction. Réutiliser la preuve d'émission de la ronde dans ce cas.
     let emission = task
         .mission_deadline_at
+        .filter(|&deadline| {
+            deadline != crate::delegation::NO_DEADLINE && Some(deadline) != task.parent_deadline_at
+        })
         .map(|deadline| {
             deadline.saturating_sub(task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS))
         })
@@ -22519,16 +22662,19 @@ fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
                         continue;
                     }
                 };
-                task.mission_deadline_at = Some(
-                    admitted_at
-                        .saturating_add(task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS)),
-                );
+                task.mission_deadline_at = Some(deadline_from(&task, admitted_at));
                 if let Err(error) = st.delegation_store.save(&task) {
                     error!("échéance native non persistée: {error}");
                     continue;
                 }
             }
-            let expired = if task.state == "working" {
+            let expired = if !task.terminal()
+                && task
+                    .parent_deadline_at
+                    .is_some_and(|cap| cap <= unix_timestamp())
+            {
+                true
+            } else if task.state == "working" {
                 match effective_deadline(&st, &task, unix_timestamp()) {
                     Ok(deadline) => deadline.is_some_and(|deadline| unix_timestamp() >= deadline),
                     Err(error) => {
@@ -22973,9 +23119,7 @@ fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
                                     continue;
                                 }
                             };
-                            task.mission_deadline_at = Some(admitted_at.saturating_add(
-                                task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS),
-                            ));
+                            task.mission_deadline_at = Some(deadline_from(&task, admitted_at));
                         }
                         task.state = "working".into();
                     }

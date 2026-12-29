@@ -249,7 +249,7 @@ export class Local {
       requireThat(messages.reduce((n,m)=>n+m.content.length,0)<150000,'Ce message et les pièces dépassent la limite locale. Réduisez le contexte.')
       check?.()
       const response=await request('chat',{...input,messages,stream:true,think:false},
-        AbortSignal.any([abort.signal,AbortSignal.timeout(600000)]))
+        abort.signal)
       let buffer='',answer='',ended=false,last=0
       function receive(row){
         if(!row.trim())return

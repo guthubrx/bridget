@@ -1531,6 +1531,7 @@ fn native153_e2e_trois_rondes() {
             f.request(
                 &mut parent,
                 NativeDelegationRequest::Continue {
+                    desktop_default_request: None,
                     task_id: id.clone(),
                     request_id: format!("three-rounds-153-r{round}"),
                     task: (*instruction).into(),

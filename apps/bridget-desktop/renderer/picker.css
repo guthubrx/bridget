@@ -89,3 +89,12 @@ html[data-mode=dark] .provider:is(.codex,.cursor,.ollama){filter:invert(1)}
 }
 #desktop .route .routeQuota.ovIssue{color:var(--warn)}
 #desktop .route>span:not(.routeQuota){overflow:hidden;text-overflow:ellipsis}
+.routebox:has(.speedChoice){display:flex;align-items:center;gap:4px;min-width:0}
+.routeSpeed:not(:empty){flex:none;margin-right:6px}
+.speedChoice{font:inherit;font-size:.75rem;color:var(--text);background:var(--panel);border:var(--line);border-radius:7px;min-height:30px;padding:3px 4px;max-width:9rem}
+.speedSlot:not(:empty){display:flex;align-items:center;justify-content:space-between;padding:6px 16px;border-top:var(--line)}
+.speedSlot:not(:empty)::before{content:"Vitesse de réponse";font-size:.8125rem}
+@container(max-width:760px){
+ #desktop .routebox:has(.speedChoice) .route{height:auto;min-height:32px;line-height:1.15;grid-template-rows:auto auto}
+ #desktop .routebox:has(.speedChoice) .route>span:not(.routeQuota){white-space:normal;text-wrap:balance;overflow-wrap:anywhere}
+}

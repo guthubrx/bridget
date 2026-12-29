@@ -62,7 +62,8 @@ function choiceMatches(choice,options){
   return !choice||(choice.route?choice.route===routeChoice(options):choice.model===modelChoice(options))
 }
 function changesModel(job,options){
-  return job?.kind==='mission'&&modelChoice(job.payload.options)!==modelChoice(options)
+  return job?.kind==='mission'&&(modelChoice(job.payload.options)!==modelChoice(options)||
+    (job.payload.options?.service||'')!==(options.service||''))
 }
 async function ledgerReceipt(bridge,p,ledger,owner,{id,to,body},allowed){
   if(!uuid(owner)||!id||!to||typeof body!=='string'||!Array.isArray(ledger?.messages))return null
@@ -196,6 +197,24 @@ function initialWorkspace(store,thread,task,target){
   const origin=store.one(`SELECT payload FROM jobs WHERE thread=? AND kind='mission' AND task=?
     AND json_extract(payload,'$.call')='bridget_auto_delegate' ORDER BY rowid DESC LIMIT 1`,thread,task)
   return origin?.payload.target===target?origin?.payload.args?.workspace?.strategy:undefined
+}
+
+// Seule la demande d'origine de l'ancien Bureau prouve le défaut d'une heure.
+// Les continuations ne portent pas les réglages de départ. Ne jamais les déduire
+// du temps affiché, de la dernière ronde ou de la valeur 3600 prise isolément.
+const legacyFields=new Set(['request_id','task','cwd','posture','workspace','quota_fallback_authorized',
+  'resume_on_limit','reply_timeout','expected_base_commit','keep_alive_secs','machine_id','engine',
+  'connection_id','model','effort','service_tier','pin','roadmap_ref','resume_task_id'])
+function legacyDefaultRequest(store,last){
+  const origins=store.all(`SELECT key,payload FROM jobs WHERE thread=? AND kind='mission' AND task=?
+    AND json_extract(payload,'$.call')='bridget_auto_delegate' LIMIT 2`,last.thread,last.task)
+  if(origins.length!==1)return null
+  const [{key,payload:p}]=origins,a=p.args
+  if(!uuid(key)||p.target!==last.payload.target||p.transferred||p.personalWake||
+    Object.hasOwn(p,'durationOrigin')||a?.request_id!==key||a.reply_timeout!==3600||
+    a.keep_alive_secs!==1800||a.quota_fallback_authorized!==false||typeof a.resume_on_limit!=='boolean'||
+    !Object.keys(a).every(field=>legacyFields.has(field)))return null
+  return key
 }
 
 // Le moteur refuse avant admission une reprise partagée d'un dossier isolé.
@@ -668,7 +687,7 @@ export class Actions {
         if(recipient.host&&recipient.host===recipient.projectHost&&['connected','busy'].includes(recipient.state))
           payload.route=recipient.host===localHost?'local':'remote'
         payload.call='bridget_send'
-        payload.args={to:agent.address,reply:true,reply_timeout:3600,id:key}
+        payload.args={to:agent.address,reply:true,reply_timeout:0,id:key}
         if(recipient.external&&desktop&&!q.scope&&(!held||held.business_project===desktop.business_project)){
           const {thread_id,group_id}=desktop
           payload.args.desktop_thread={thread_id,group_id}
@@ -753,6 +772,9 @@ export class Actions {
         if(alternative)payload.recap=attachment?'piece':'route'
         const next=alternative?null:route
         const continuing=next==='continue'?last.task:null
+        const oldDefault=continuing?legacyDefaultRequest(store,last):null
+        if(oldDefault)requireThat(rights?.desktopDuration===true,
+          'La reprise sans limite de cet ancien fil nécessite une mise à jour du service. Aucun message envoyé. Votre texte est conservé.')
         const resumeHost=next==='resume'?original:undefined
         if(next==='resume'&&continuation.release){
           prepareResume=()=>continuation.release(()=>{
@@ -790,14 +812,14 @@ export class Actions {
           // Pour un nouveau travail, respecter le choix manuel. En automatique
           // le dépôt de la pièce fixe uniquement la machine, jamais le modèle.
           if(!next&&opts.machine&&!plan.destination){
-            missionArgs({root:project.root,text,head,key,resumeHost,lifetime:agent.lifetime},routing,models,project.settings)
+            missionArgs({root:project.root,text,head,key,resumeHost,interactive:!wake&&!delegating,lifetime:agent.lifetime},routing,models,project.settings)
           }
           const host=next?original:plan.destination
           requireThat(host,'Aucun message envoyé. Aucun poste unique ne réunit le modèle choisi et la réception des pièces. Votre brouillon est conservé.')
           requireThat(!next||!opts.machine||opts.machine===host,'Le poste de la mission a changé. Vérifiez la machine avant de joindre la pièce.')
           if(!next&&!opts.machine)routing={...routing,machine:host,reason:routing.reason||'Recevoir les pièces jointes avec le modèle choisi.'}
           if(!continuing){
-            missionArgs({root:project.root,text,head,key,resumeHost,lifetime:agent.lifetime},routing,models,project.settings)
+            missionArgs({root:project.root,text,head,key,resumeHost,interactive:!wake&&!delegating,lifetime:agent.lifetime},routing,models,project.settings)
           }
           await deliver(host,items=>prepareTask(items).task)
         }
@@ -807,9 +829,11 @@ export class Actions {
         if(continuing) {
           payload.call='bridget_task_continue'
           payload.args={task_id:continuing,request_id:key,task}
+          if(oldDefault)payload.args.desktop_default_request=oldDefault
         }else{
           payload.call='bridget_auto_delegate'
-          payload.args=missionArgs({root:project.root,text:task,head,key,resumeHost,lifetime:delegating?'temporary':agent.lifetime},routing,models,project.settings)
+          payload.durationOrigin='default'
+          payload.args=missionArgs({root:project.root,text:task,head,key,resumeHost,interactive:!wake&&!delegating,lifetime:delegating?'temporary':agent.lifetime},routing,models,project.settings)
           if(wake){
             requireThat(payload.args.posture==='discovery','Ce rappel autorise uniquement la lecture.')
             // La liaison du Bureau interdit la transmission de demandes enfants par défaut.

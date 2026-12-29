@@ -263,13 +263,18 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await page.locator('.workMark').first().click()
   await page.waitForSelector('#right .missionReceipt')
   const modelFits=()=>page.locator('.route').evaluate(route=>{
-    const cut=x=>x.clientWidth&&x.scrollWidth>x.clientWidth+1
+    const cut=x=>x.clientWidth&&(x.scrollWidth>x.clientWidth+1||x.scrollHeight>x.clientHeight+1)
     return ![route,...route.querySelectorAll('span')].some(cut)
   })
   for(const width of [1220,1230,1310,1366,1420]){
     await page.setViewportSize({width,height:900})
     await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))))
     assert.ok(await modelFits(),'Le modèle reste lisible à '+width+' px avec le reçu ouvert.')
+    if(width===1220){
+      const speed=page.locator('.routeSpeed .speedChoice')
+      assert.equal(await speed.isVisible(),true)
+      await save('unifie-06-vitesse')
+    }
   }
   await save('unifie-06-travail')
   await page.click('.receiptsPage [data-act=missionConsumption]')

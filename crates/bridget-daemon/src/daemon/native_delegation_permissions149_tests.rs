@@ -775,9 +775,10 @@ fn native149_catalogue_avec_fait_ouvre_le_developpement_sans_grant_humain() {
             "workspace_strategies"
         ]
     );
-    assert_eq!(catalogue["mission_reply_limit_secs"], 3600);
+    assert!(catalogue["mission_reply_limit_secs"].is_null());
+    assert!(catalogue["mission_reply_default_secs"].is_null());
     assert_eq!(catalogue["mission_reply_min_secs"], 60);
-    assert_eq!(catalogue["mission_reply_max_secs"], 86_400);
+    assert_eq!(catalogue["mission_reply_max_secs"], MISSION_REPLY_MAX_SECS);
     assert_eq!(catalogue["brief_max_bytes"], 16_384);
     assert_eq!(catalogue["keep_alive_min_secs"], 60);
     assert_eq!(catalogue["keep_alive_max_secs"], 7200);
@@ -1145,6 +1146,7 @@ fn tache_enregistree(
         child_instance: None,
         mission: Uuid::new_v4().to_string(),
         mission_deadline_at: None,
+        parent_deadline_at: None,
         pre_timeout_warned_at: None,
         created_at: unix_timestamp(),
         state: "queued".into(),
@@ -1471,6 +1473,7 @@ fn native153_ronde_politique_complete_matrice() {
             let view = handle_locked(
                 &requester,
                 NativeDelegationRequest::Continue {
+                    desktop_default_request: None,
                     task_id: task.task_id.clone(),
                     request_id: "policy-round-2".into(),
                     task: "relecture".into(),
@@ -1615,6 +1618,7 @@ fn native153_ronde_sources_changees_et_attestation_courante() {
         let error = handle_locked(
             "conn-1",
             NativeDelegationRequest::Continue {
+                desktop_default_request: None,
                 task_id: task.task_id.clone(),
                 request_id: "recheck-round-2".into(),
                 task: "suite".into(),

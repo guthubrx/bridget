@@ -419,11 +419,9 @@ pub(super) fn prevent_delivery(
         {
             return fail_quota_task(st, task, "native_mission_invalid", now);
         }
-        task.mission_deadline_at.get_or_insert_with(|| {
-            tracked
-                .created_at
-                .saturating_add(task.reply_timeout.unwrap_or(MISSION_REPLY_LIMIT_SECS))
-        });
+        if task.mission_deadline_at.is_none() {
+            task.mission_deadline_at = Some(deadline_from(task, tracked.created_at));
+        }
         task.state = "working".into();
         return st.delegation_store.save(task);
     }

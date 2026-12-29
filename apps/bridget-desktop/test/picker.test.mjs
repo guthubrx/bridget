@@ -51,15 +51,14 @@ test('un clic explicite confirme le modèle pour le fil même sans machine impos
     const args=missionArgs(base,{...previous,...saved},all)
     assert.equal(args.pin?.model,model)
     const costly=all.map(m=>({...m,tier:'S'}))
-    assert.throws(()=>missionArgs(base,previous,costly),/quota.*sélecteur/i)
+    assert.equal(missionArgs(base,previous,costly).pin.model,model)
     assert.equal(missionArgs(base,{...previous,...saved},costly).pin.model,model)
     assert.ok(args.pin.strict&&args.pin.reason.length>=12&&args.pin.reason.length<=240)
     assert.equal(args.pin.machine_id,undefined)
     assert.equal(args.machine_id,undefined)
     assert.equal(args.workspace.strategy,'worktree')
     assert.equal(args.quota_fallback_authorized,false)
-    if(engine==='antigravity')assert.equal(missionArgs(base,previous,all).pin,undefined)
-    else assert.throws(()=>missionArgs(base,previous,all),/quota.*sélecteur/i)
+    assert.equal(missionArgs(base,previous,all).pin.model,model)
     assert.equal(choose(m,'high',previous).reason,'')
     assert.equal(choose(m,'high',selected).reason,selected.reason)
   }
@@ -67,4 +66,17 @@ test('un clic explicite confirme le modèle pour le fil même sans machine impos
   assert.match(msg,/sélecteur/)
   assert.doesNotMatch(msg,/secret|privé|pin|bridget_auto/)
   assert.doesNotMatch(bridgeProblem('autre refus','invalid_arguments'),/sélecteur/)
+})
+
+test('service363 Fast dépend du modèle, du compte, du poste et de l’effort exacts',async()=>{
+  const {fastTier}=await import('../renderer/subscriptions.mjs')
+  const choice={engine:'codex',model:'m',effort:'high',account:'a',machine:'mac'}
+  const source={...choice,efforts:['high'],services:['priority']}
+  assert.equal(fastTier([source],choice),'priority')
+  assert.equal(fastTier([{...source,services:['fast']}],choice),'fast')
+  assert.equal(fastTier([source],{}),'')
+  for(const delta of [{disabled:true},{ended:true},{exhausted:true},{stale:true},{services:['other']},
+    {engine:'autre'},{model:'n'},{account:'b'},{machine:'distant'},{efforts:['low']}]){
+    assert.equal(fastTier([{...source,...delta}],choice),'',JSON.stringify(delta))
+  }
 })

@@ -73,3 +73,12 @@ export function refreshBatch(read){
     schedule()
   }
 }
+
+// Un ancien moteur peut rapporter le cumul de plusieurs échanges.
+// Tolérer uniquement l'arrondi à la seconde du temps de ce tour.
+export function turnDuration({started,ended,details},now=Date.now()){
+  const observed=Math.max(0,(ended||now)-started)
+  const seconds=details?.duration
+  const reported=Boolean(ended)&&Number.isFinite(seconds)&&seconds>=0&&seconds*1000<=observed+1000
+  return {reported,milliseconds:reported?seconds*1000:observed}
+}
