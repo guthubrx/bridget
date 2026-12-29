@@ -823,6 +823,7 @@ export class Store {
         (SELECT json_object('role',m.role,'status',json_extract(m.meta,'$.status'),
           'ended',json_extract(m.meta,'$.ended'),'partial',json_extract(m.meta,'$.partial'),
           'inherited',json_extract(m.meta,'$.inherited'),'jobPhase',j.phase,'result',j.result IS NOT NULL,
+          'storedOnly',j.phase='delivered' AND json_extract(j.details,'$.receipt')='stored',
           'read',EXISTS(SELECT 1 FROM read_replies r WHERE r.message=m.id
             AND r.ended=coalesce(json_extract(m.meta,'$.ended'),0)),
           'beforeQueue',CASE WHEN json_extract(m.meta,'$.status') IN (${queued}) THEN
@@ -866,6 +867,7 @@ export class Store {
   }
   pendingJobs(){
     return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
+       phase='delivered' AND json_extract(details,'$.receipt')='stored' AS storedOnly,
        (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,
        (SELECT snoozed_until FROM threads t WHERE t.id=jobs.thread) AS snoozed_until,
        substr(json_extract(payload,'$.question'),1,160) AS question,

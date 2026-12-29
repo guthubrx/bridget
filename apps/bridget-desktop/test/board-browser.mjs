@@ -66,7 +66,7 @@ try{
   const one=async()=>{
     assert.equal(await localRow(pilot).count(),1)
     assert.equal(await localRow(lead).count(),1)
-    assert.equal(await localRow(lead).locator('.threadState.ok').getAttribute('aria-label'),'Réponse terminée')
+    assert.equal(await localRow(lead).locator('.threadState.ok').getAttribute('aria-label'),'Terminé')
   }
   await one()
   await toggle.click()

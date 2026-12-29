@@ -1,5 +1,6 @@
+import {storedOnly} from './message-state.mjs'
 import { $,all,state as s,api,agent,project,esc,icon,button,go,register,toast,formDialog,dialog,closeDialog,actForm,enabled,
-  note,row,waiting,errorHtml,empty,fail,stamp,statusNames,done,submit,fold,duration } from './ui.mjs'
+  note,row,waiting,errorHtml,empty,fail,stamp,done,submit,fold,duration } from './ui.mjs'
 import {openMission,drawMission} from './mission-thread.mjs'
 import { heading } from './integrations.mjs'
 import { effortName,engineName,modelLabel } from './picker.mjs'
@@ -164,8 +165,8 @@ function details(j){
   const {details:d,payload:b}=j
   const who=j.kind==='delegate'?'Sous-agent':b.name
   const direct=j.kind==='message'&&j.phase==='finished'
-  const state=direct?'Réponse reçue':d.notWritten?'Non transmis':verdicts[j.phase]||statusNames[j.phase]
-  const explanation=direct?'Ce reçu confirme une réponse au message. Seul le reçu d’une mission atteste sa fin.':explain[j.phase]
+  const state=storedOnly(j)?'Conservé sans réveil':direct?'Réponse reçue':d.notWritten?'Non transmis':verdicts[j.phase]||'État à vérifier'
+  const explanation=storedOnly(j)?'Ce message a été conservé sans réveiller l’agent. La lecture reste à confirmer.':direct?'Ce reçu confirme une réponse au message. Seul le reçu d’une mission atteste sa fin.':explain[j.phase]
   return '<div class="receiptState"><span class="status '+esc(j.phase)+'">'+esc(state)+'</span>'+
     (explanation?note(explanation):'')+(d.reason||d.error?errorHtml(d.reason||d.error):'')+'</div>'+
     '<div class="summaryBox"><h3>Demande</h3><p class="verbatim">'+esc(b.question||'Pièce jointe')+'</p></div>'+

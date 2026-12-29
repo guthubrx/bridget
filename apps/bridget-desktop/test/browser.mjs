@@ -1075,6 +1075,19 @@ async function checkReading(page){
     const append=()=>messages.push({id:90000+messages.length,role:'assistant',
       body:'Vérification du dossier '+messages.length,time:Date.now(),meta:{partial:true},files:[]})
     try{
+      // Même bulle, de l’admission à la réponse. Aucune action réseau.
+      const probe={key:'lecture',kind:'mission',payload:{},events:[],details:{}}
+      const question={id:89980,role:'user',body:'Vérifier le plan',job:probe.key,time:Date.now(),meta:{},files:[]}
+      state.f={...original,id:'lecture',hasNewer:true,messages:[question],jobs:[probe]}
+      const states=['accepted','working','decision','finished'].map(phase=>{
+        probe.phase=phase
+        if(phase==='finished'){
+          probe.result=89981
+          state.f.messages.push({...question,id:probe.result,role:'assistant',body:'Plan vérifié.'})
+        }
+        renderConversation({end:true})
+        return feed.querySelector('.jobLine strong,.answerActions .msgTime')?.textContent
+      })
       // La reprise concerne le départ, même si les interventions partagent son identifiant.
       const job={key:'reprise',kind:'mission',phase:'finished',result:89999,
         payload:{recap:'memory'},details:{},events:[]}
@@ -1110,14 +1123,14 @@ async function checkReading(page){
       const height=feed.scrollHeight
       block.counts.read=1
       renderConversation()
-      return [onlyStart,...positions,img.isConnected&&feed.scrollHeight===height]
+      return [states,onlyStart,...positions,img.isConnected&&feed.scrollHeight===height]
     }finally{
       getSelection().removeAllRanges()
       state.f=original
       renderConversation({end:true})
     }
   })
-  assert.deepEqual(checks,[true,true,true,true,true,true,true])
+  assert.deepEqual(checks,[['Envoi','En cours','Bloqué · Décision attendue','Terminé'],true,true,true,true,true,true,true])
 }
 
 async function checkRateLimitRecovery(browser,options,origin,output){
