@@ -1,3 +1,4 @@
+import {keyboardAction,shortcutHint} from './shortcuts.mjs'
 import {measureFrame} from './timings.mjs'
 import {scanSecrets,guardText} from './secret-text.mjs'
 import {preceding} from './passage.mjs'
@@ -134,7 +135,13 @@ function updateButtons(){
   send.hidden=!!work&&!$('#msg').value.trim()&&!editor.files.length
   const queued=(work||f.waiting?.length)&&(!f.handoff||work?.modelChange)&&!s.offline
   const review=needsPreview(f)
-  send.dataset.tip=review?'Vérifier le texte avec Silenio avant envoi.':queued?'Mettre en attente après la réponse en cours. Entrée.':'Envoyer le message et les pièces au destinataire choisi. Entrée.'
+  const keys=s.prefs?.shortcuts
+  const hint=shortcutHint('send',keys)
+  const instant=$('[data-act=sendNow]')
+  instant.hidden=send.hidden||!work||review
+  instant.disabled=!!disabled||!!work?.requested||!f.immediateSend||!(work?.mission||work?.local||work?.followed)
+  instant.dataset.tip=(work?.mission?'Arrêter la mission et envoyer maintenant.':'Interrompre la réponse et envoyer maintenant.')+shortcutHint('sendNow',keys)
+  send.dataset.tip=review?'Vérifier le texte avec Silenio avant envoi.':(queued?'Mettre en attente après la réponse en cours.':'Envoyer le message et les pièces au destinataire choisi.')+hint
   send.setAttribute('aria-label',review?'Vérifier le texte avec Silenio':queued?'Mettre le message en attente':'Envoyer le message et les pièces au destinataire choisi')
   const pending=work&&(work.requested||stopping.has(work.id))
   paintBlock($('.turnStop'),work?button('stopTurn',pending?'Clock3':'Square','',
@@ -145,6 +152,7 @@ function updateButtons(){
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
   for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
     const act=el.dataset.act
+    if(el===instant)continue
     if(act==='stopTurn')el.disabled=!!s.sending||!!pending
     else if(['toggleAutoSpeak','voiceMenu','voiceRouteMenu'].includes(act))el.disabled=!!s.offline||!!s.sending
     else el.disabled=!!s.sending||locked()&&!['transfer','follow'].includes(act)
@@ -364,11 +372,12 @@ function buildComposer(){
     return
   }
   host.innerHTML='<div class="draftConflict" role="status"></div><div class="sendProblem"></div><div class="connectionNote"></div><div class="childRequests" aria-live="polite"></div><div class="heldHost"></div><div class="handoff"></div><div class="composer"><div class="composerRefs"></div><div class="attachments"></div><div class="composerTokens"></div>'+
-    '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre brouillon reste dans ce fil. Vous pouvez aussi coller une image. Entrée pour envoyer, Maj + Entrée pour une nouvelle ligne."></textarea>'+
+    '<textarea id="msg" rows="2" enterkeyhint="send" placeholder="Écrire un message… ($ compétence, @ fichier)" aria-label="Écrire un message" maxlength="150000" data-tip="Votre brouillon reste dans ce fil. Vous pouvez aussi coller une image. Maj + Entrée pour une nouvelle ligne."></textarea>'+
     '<div class="line footbar">'+button('attach','Paperclip','','Joindre un fichier ou une photo de 32 Mio au maximum. Le poste du fil en conserve une copie.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
     '<span class="dictationSlot"></span><span class="voiceBar"></span><span class="silenioBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
-    '<span class="turnStop"></span>'+button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
+    '<span class="turnStop"></span>'+button('sendNow','Zap','','Envoyer maintenant','instantSend','','hidden','Envoyer maintenant')+
+    button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
   const field=$('#msg')
   field.value=f.draft.text
   const ed={id:f.id,attaching:0,files:f.draft.files.slice(),refs:(f.draft.refs||[]).slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
@@ -442,7 +451,7 @@ function buildComposer(){
   let recalled=null,original=''
   field.addEventListener('input',()=>{recalled=null})
   field.onkeydown=e=>{
-    if(ed.rich?.handleKeydown(e)||e.isComposing||field.readOnly)return
+    if(e.isComposing||e.keyCode===229||field.readOnly||ed.rich?.handleKeydown(e))return
     if(e.key==='Escape'&&recalled!=null){
       e.preventDefault();field.value=original;recalled=null;updateButtons();size();return
     }
@@ -460,9 +469,10 @@ function buildComposer(){
         return
       }
     }
-    if(e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&!e.altKey&&!e.ctrlKey){
+    const action=keyboardAction(e,s.prefs?.shortcuts)
+    if(action){
       e.preventDefault()
-      if(!e.repeat&&!$('#send').disabled)doAction('send')
+      if(!e.repeat&&!s.sending&&(action==='sendNow'||!$('#send').disabled))doAction(action)
     }
   }
   paintControls()
@@ -640,7 +650,26 @@ function showIssue(ed,issue){
     issue?errorHtml(issue.error):''
   resizeComposer(()=>paintBlock($('.sendProblem'),html))
 }
-async function send(pieceChoice=null){
+async function sendNow(){
+  if(!editor||s.sending||edConflict())return
+  const f=s.f
+  if(locked())throw Error('Envoi immédiat indisponible hors connexion. Le brouillon reste ici.')
+  if(!f?.immediateSend)throw Error('Mettez à jour le Bureau du poste pour envoyer immédiatement.')
+  if(!$('#msg').value.trim()&&!editor.files.length&&!editor.refs.length){
+    const first=f.waiting?.[0]
+    const button=$('.heldRow [data-act=heldNow]')
+    if(first&&!first.note&&first.target===f.target&&button?.dataset.id===first.id&&!button.disabled)return go('heldNow',first.id,button)
+    if(first)throw Error('Le premier message ne peut pas partir maintenant. Vérifiez la file.')
+    return
+  }
+  if($('#send').disabled)return
+  if(needsPreview(f))throw Error('Vérifiez le texte protégé avant l’envoi. Votre brouillon est conservé.')
+  const c=f.control
+  if(c&&(c.requested||!(c.mission||c.followed||c.local)))
+    throw Error('Interruption indisponible pour ce travail. Votre brouillon est conservé.')
+  return send(null,{control:c?.id??null,stopMission:!!c?.mission,recipient:f.offlineRecipient})
+}
+async function send(pieceChoice=null,immediate=null){
   const clicked=performance.now()
   editor?.speech?.stop()
   if(!editor||s.sending||$('#send').disabled)return
@@ -670,6 +699,8 @@ async function send(pieceChoice=null){
     if(s.f?.id!==ed.id)throw Error('La conversation a changé avant l’envoi.')
     const key=crypto.randomUUID(),field=$('#msg'),text=field.value
     guardText(text)
+    if(immediate&&(s.f.offlineRecipient!==immediate.recipient||(s.f.control?.id??null)!==immediate.control))
+      throw Error('Le travail ou la destination a changé. Vérifiez votre message.')
     const expectedChoice=s.f.choice
     if(needsPreview(s.f)){
       const q={key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version}
@@ -684,7 +715,7 @@ async function send(pieceChoice=null){
       return
     }
     const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope,
-      editorMs:performance.now()-clicked,reviewRoute:true,pieceChoice,...(ed.files.length?{reviewPieces:true}:{})})
+      editorMs:performance.now()-clicked,reviewRoute:true,pieceChoice,...(immediate?{immediate}:{}),...(ed.files.length?{reviewPieces:true}:{})})
     // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
     await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
     field.value=''
@@ -707,6 +738,8 @@ async function send(pieceChoice=null){
         if(!chosen)return giveBack()
         result=await post(chosen)
       }
+      if(result?.problem)toast(result.problem,true)
+      else if(result?.requested)toast('Arrêt demandé. Envoi dès l’arrêt effectif.')
       if(result?.pieceChoice){
         await giveBack()
         showIssue(ed,{choice:result.pieceChoice,version:ed.version,expectedChoice})
@@ -859,7 +892,7 @@ export function startComposer(){
   register({dictate,childRequest,stopTurn})
   window.addEventListener('resize',size)
   register({
-    save,send:()=>send(),sendWithPieces:()=>{
+    save,sendNow,send:()=>send(),sendWithPieces:()=>{
       const issue=editor?.issue
       if(!issue?.choice||issue.version!==editor.version||issue.expectedChoice!==s.f?.choice)
         throw Error('La conversation a changé. Vérifiez le brouillon avant d’envoyer.')

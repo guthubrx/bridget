@@ -223,6 +223,8 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .heldActions :is(.bt,.heldClock):is(:hover,:focus-visible){background:color-mix(in srgb,var(--text) 9%,transparent)}
 @media(pointer:coarse){.heldClock,.heldActions .bt.ico{height:36px;width:34px}}
 .turnStop{display:contents}
+#desktop .footbar .bt.instantSend{color:var(--text);width:34px;height:34px;flex:none}
+#desktop .footbar .bt.instantSend svg{width:18px;height:18px}
 @container(max-width:640px){
  #desktop .footbar #delegate span{display:none}
  #desktop .footbar .voicePick .voiceName{display:none}
@@ -232,7 +234,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .footbar .bt.stopTurn:not(.stopping) svg{width:15px;height:15px;fill:currentColor}
 .footbar .bt.stopTurn.stopping:disabled{background:var(--hover);color:var(--muted);opacity:1}
 .footbar #send[hidden]{display:none}
-@media(max-width:700px){.footbar .bt.stopTurn{width:36px;height:36px;margin-left:auto}.browser #desktop .turnStop:not(:empty)+#send{margin-left:0}}
+@media(max-width:700px){.footbar .bt.stopTurn{width:36px;height:36px;margin-left:auto}.browser #desktop .turnStop:not(:empty)~#send{margin-left:0}}
 .heldForm{flex:1;display:grid;gap:6px}
 .heldForm textarea{text-align:start;width:100%;resize:vertical;min-height:62px;border:1px solid var(--border);border-radius:8px;background:var(--canvas,var(--bg));color:var(--text);font:inherit;font-size:.84375rem;padding:8px}
 .asideHead{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:.75rem;padding-bottom:10px;border-bottom:1px solid var(--border)}

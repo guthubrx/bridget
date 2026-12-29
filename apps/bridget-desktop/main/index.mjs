@@ -1,3 +1,4 @@
+import {immediateGesture} from '../renderer/shortcuts.mjs'
 import {macKit,localDictation} from './voix-mac.mjs'
 import { BrowserHub } from './browser.mjs'
 import { app, clipboard, BrowserWindow, ipcMain, dialog, Menu, Notification, shell, WebContentsView, session } from 'electron'
@@ -167,7 +168,7 @@ function openDesktop(){
   const web=webPanel(win,emit)
   const shared=existsSync(configuration(dir))||existsSync(retirementDirectory(dir))
   const release=shared?null:exclusive(dir)
-  service=shared?connectWindow({dir,emit,pick,confirm}):desktopService({dir,binary,voiceKit:kit,emit,pick,confirm})
+  service=shared?connectWindow({dir,emit,pick,confirm}):desktopService({dir,binary,voiceKit:kit,emit,pick,confirm,authorizeImmediate:immediateGesture})
   if(!shared){
     const localBrowser=new BrowserHub({id:'local',roots:()=>service.store.all('SELECT root,name FROM projects')})
     service.commands.browser=q=>localBrowser.handle({...q,_expectedStation:'local'},'desktop')

@@ -6,6 +6,7 @@ import { fontSettings } from './typography.mjs'
 import { projectsPane } from './project-marks.mjs'
 import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
   input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique } from './ui.mjs'
+import {bindings,defaults as defaultKeys,shortcuts} from './shortcuts.mjs'
 import { reserveInfo } from './limits.mjs'
 import { allowance,connections,engineName,launchNote,provider } from './picker.mjs'
 import { accountName,displayMachine,subscriptionSummary } from './subscriptions.mjs'
@@ -58,6 +59,33 @@ function clearOffline(){
   s.tabs=s.tabs.filter(t=>!linked[t.type]||enabled(linked[t.type]))
   if(s.panel&&!s.tabs.includes(s.panel))go('closePanel').catch(fail)
   if(enabled('bridget'))checkConnection(s,api,s.p.id,e=>toast(e.message,true))
+}
+function keyboardSettings(host){
+  const actions=[['send','Envoyer','Pendant un travail, le message rejoint la file.'],
+    ['sendNow','Envoyer maintenant','Interrompt le travail en cours et envoie le message en premier, sans confirmation. Si la saisie est vide, utilise le premier message de la file.']]
+  host.innerHTML=head('Saisie des messages','Maj + Entrée insère toujours une nouvelle ligne.')+
+    actions.map(([id,label,help])=>'<label class="prefBlock"><span class="line wrap"><strong>'+label+
+      '</strong><select aria-label="'+label+'" name="'+id+'"></select></span>'+note(help)+'</label>').join('')+
+    '<div class="line"><button type="button" class="bt outlined">Rétablir les raccourcis par défaut</button></div>'
+  const reset=host.querySelector('button')
+  const controls=[...host.querySelectorAll('select')]
+  function paint(){
+    const keys=shortcuts(s.prefs.shortcuts)
+    for(const select of controls){
+      const other=keys[select.name==='send'?'sendNow':'send']
+      select.innerHTML=options(bindings.filter(([key])=>key==='off'||key!==other),keys[select.name])
+      select.disabled=false
+    }
+    reset.disabled=actions.every(([id])=>keys[id]===defaultKeys[id])
+  }
+  async function change(keys){
+    for(const select of controls)select.disabled=true
+    reset.disabled=true
+    try{await write({shortcuts:keys})}catch(error){fail(error)}finally{paint()}
+  }
+  for(const select of controls)select.onchange=()=>change({...shortcuts(s.prefs.shortcuts),[select.name]:select.value})
+  reset.onclick=()=>change(defaultKeys)
+  paint()
 }
 function general(host){
   switcher(host,'Confirmer l’arrêt d’une réponse','Demander confirmation quand vous cliquez sur le bouton Arrêter dans la zone de saisie.',s.prefs.confirmStop===true,v=>write({confirmStop:v}))
@@ -638,6 +666,7 @@ function settings(id='',node){
   const appearance=window.ThemeKit.creerSectionApparence(theme,{groupe:'Bureau',ordre:2,description:'Choisir les thèmes clair et sombre et la présentation des icônes.'})
   let sections=[
     section('general','Général','Bureau','gear',1,['liens','dossiers','ouverture','survol','liaisons','stop','arrêt','confirmation'],general),appearance,
+    section('shortcuts','Raccourcis','Bureau','key',2.4,['clavier','entrée','envoyer','maintenant','interrompre'],keyboardSettings),
     section('fonts','Polices','Bureau','book',2.5,['taille','lecture','caractères','texte','code','terminal','zoom','saisie'],fontSettings),
     ...(stations?[section('devices','Appareils','Bureau','key',5,
       ['accès','web','téléphone','appairage','postes','révocation','déconnexion'],devices),
