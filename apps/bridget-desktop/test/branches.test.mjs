@@ -1013,3 +1013,22 @@ test('362 - changer ensemble mandat et réglages ne crée pas une boucle de conf
   assert.equal(calls.filter(c=>c[0]==='bridget_auto_delegate').length,1)
   assert.equal(s.job(id).payload.options.access,'read')
 })
+
+test('deux bifurcations gardent le texte et la date sans transporter la remise du parent',t=>{
+  const {s,f,say}=setup(t)
+  const receipt=randomUUID()
+  say('user','Continue',10,{during:'next',receipt})
+  say('assistant','Terminé',20)
+  let current=s.thread(f.id)
+  for(let i=0;i<2;i++){
+    current=s.thread(s.fork({thread:current.id,message:current.messages.at(-1).id}).id)
+    const [m]=current.messages
+    assert.equal(m.body,'Continue')
+    assert.equal(m.time,10)
+    assert.equal(m.meta.copied,1)
+    assert.equal(m.meta.during,undefined)
+    assert.equal(m.meta.receipt,undefined)
+    assert.equal(s.waiting.list(current.id).length,0)
+  }
+  assert.equal(s.thread(f.id).messages[0].meta.receipt,receipt)
+})

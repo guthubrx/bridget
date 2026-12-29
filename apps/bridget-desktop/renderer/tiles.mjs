@@ -4,10 +4,11 @@ import { $,all,state as s,esc,icon,button,agent,time,done } from './ui.mjs'
 import { current,stations,readOnStation,observePosts } from './client.mjs'
 import { voicePanes } from './follow-voice.mjs'
 import { leaves,token,same,selection } from './board.mjs'
+import { updateRows } from './feed.mjs'
 import { echoes } from './echoes.mjs'
 import { readEnvelope,withoutRelay } from './envelope.mjs'
 import { prose,userProse } from './prose.mjs'
-import { readingPage,rememberReading,restoreReading } from './reading.mjs'
+import { readingPage,rememberReading,restoreReading,followEndOnResize } from './reading.mjs'
 
 const panels=new Map()
 export const here=()=>current?.id||''
@@ -37,8 +38,9 @@ function conversation(row,name){
   const alert=row.jobs?.find(j=>j.phase==='decision')
   const flag=row.archived?'Archivé':row.offline?'Hors ligne':alert?'Décision attendue':hasOpen?'Travail en cours':row.unread?.length?'Nouveaux messages':''
   const {order,silent,hidden}=echoes(row)
-  const html=order.map(m=>{
-    if(silent.has(m.id)||hidden.has(m.id))return ''
+  const lines=[]
+  for(const m of order){
+    if(silent.has(m.id)||hidden.has(m.id))continue
     const mine=m.role==='user'
     const notice=!mine&&m.role!=='assistant'
     const envelope=notice&&readEnvelope(m.body)
@@ -48,26 +50,35 @@ function conversation(row,name){
       notice?'<p class="tileNotice">'+esc(String(body||'').replace(/\s+/gu,' ').slice(0,150))+'</p>':
       '<div class="responseText gk-prose" data-gk-prose="true">'+prose(body,{hasFiles:Boolean(m.files?.length)})+'</div>'
     const attachments=(m.files||[]).map(file=>'<span class="tileAttachment">'+icon('Paperclip',14)+esc(file.name)+'</span>').join('')
-    if(!body&&!attachments&&!m.meta?.partial)return ''
-    return '<div class="tileLine'+(mine?' fromMe':'')+'" data-line="'+esc(m.id)+'"><small>'+esc(by)+(m.time?' · '+esc(time(m.time)):'')+
-      (m.meta?.partial?' · Réponse partielle':'')+'</small>'+copy+attachments+'</div>'
-  }).join('')
-  return '<header><b>'+esc(row.title)+'</b>'+(flag?'<span class="'+(alert?'tileQuestion':'')+'">'+flag+'</span>':'')+'</header>'+
-    '<div class="tileHistory">'+(html||'<p class="note">Aucun message dans ce fil.</p>')+'</div>'
+    if(!body&&!attachments&&!m.meta?.partial)continue
+    lines.push([m.id,'<div class="tileLine'+(mine?' fromMe':'')+'" data-line="'+esc(m.id)+'"><small>'+esc(by)+(m.time?' · '+esc(time(m.time)):'')+
+      (m.meta?.partial?' · Réponse partielle':'')+'</small>'+copy+attachments+'</div>'])
+  }
+  if(!lines.length)lines.push(['empty','<p class="note">Aucun message dans ce fil.</p>'])
+  const header='<b>'+esc(row.title)+'</b>'+(flag?'<span class="'+(alert?'tileQuestion':'')+'">'+flag+'</span>':'')
+  return {header,lines}
 }
-function install(host,html){
-  const template=document.createElement('template')
-  template.innerHTML=html
+function passive(content){
   // Ne jamais laisser une commande du texte d'un autre poste atteindre le
   // gestionnaire du fil actif. Le premier clic sélectionne la zone.
-  for(const node of template.content.querySelectorAll('.tileLine button,.tileLine [data-act]')){
+  for(const node of content.querySelectorAll('.tileLine button,.tileLine [data-act]')){
     if(node.classList.contains('gk-codeblock-btn')){node.remove();continue}
     const span=document.createElement('span')
     span.className=node.className
     span.append(...node.childNodes)
     node.replaceWith(span)
   }
-  host.replaceChildren(template.content)
+}
+function install(host,view,previous){
+  if(typeof view==='string'){host.innerHTML=view;return}
+  let history=$('.tileHistory',host)
+  if(!history){
+    host.innerHTML='<header></header><div class="tileHistory"></div>'
+    history=$('.tileHistory',host)
+    followEndOnResize(history)
+  }
+  if(previous?.header!==view.header)$('header',host).innerHTML=view.header
+  updateRows(history,view.lines,passive)
 }
 export function rememberTiles(){
   for(const entry of panels.values())rememberReading(entry.key,$('.tileHistory',entry.host),entry.earlier)
@@ -75,8 +86,11 @@ export function rememberTiles(){
 function paint(entry,html){
   const host=entry.host
   if(!host?.isConnected||entry.html===html)return
+  const previous=entry.html
+  if(html.lines&&previous?.header===html.header&&previous.lines.length===html.lines.length&&
+    html.lines.every(([id,text],i)=>previous.lines[i][0]===id&&previous.lines[i][1]===text))return
   rememberReading(entry.key,$('.tileHistory',host),entry.earlier)
-  install(host,html)
+  install(host,html,previous)
   entry.html=html
   restoreReading(entry.key,$('.tileHistory',host))
 }

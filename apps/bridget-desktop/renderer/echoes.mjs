@@ -35,7 +35,8 @@ function sameInstruction(own,text){
 export function echoes(f){
   const deferred=new Map(),byKey=new Map(),byTurn=new Map(),answers=new Map(),hidden=new Set(),silent=new Set()
   const sent=new Map(f.jobs.filter(j=>j.kind==='message').map(j=>[j.key,j]))
-  const instructions=new Map(f.messages.filter(m=>m.role==='user'&&m.meta?.during&&m.meta.receipt)
+  // Les anciennes bifurcations ont copié les reçus du parent, sans leur mission.
+  const instructions=new Map(f.messages.filter(m=>m.role==='user'&&!m.meta?.copied&&m.meta?.during&&m.meta.receipt)
     .map(m=>[m.meta.receipt,m]))
   for(const m of f.messages)if(m.role==='integration'){
     if(instructions.size){
@@ -116,7 +117,7 @@ function splitActivity(messages,jobs){
 function reading({messages,hasNewer,jobs},sent,byKey,deferred){
   const before=new Map(),last=[],moved=new Set(),readAt=new Map()
   for(const m of messages){
-    if(m.role!=='user')continue
+    if(m.role!=='user'||m.meta?.copied)continue
     const next=m.meta?.during==='next'&&m.meta.receipt
     const j=!m.meta?.during&&sent.get(m.job)
     if(!j&&!next)continue
