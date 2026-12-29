@@ -182,3 +182,20 @@ test('une nouvelle conversation avec résumé ne masque que sa propre tentative 
   delete jobs[2].payload.retryOf
   assert.equal(hidden(later),false)
 })
+
+test('une copie ancienne reste à sa place et ne consomme aucun reçu du fil courant',()=>{
+  const receipt=randomUUID()
+  const copy={id:1,role:'user',time:min(0),body:'Continue',meta:{during:'next',receipt,copied:1}}
+  const reply={id:2,role:'assistant',time:min(1),body:'Fini'}
+  const live={id:3,role:'user',time:min(2),body:'Suite',meta:{during:'next',receipt:randomUUID()}}
+  const f={jobs:[],messages:[copy,reply,live]}
+  const result=echoes(f)
+  assert.deepEqual([...result.waiting],[live.id])
+  assert.deepEqual(result.order,f.messages)
+  f.messages.push({id:4,role:'integration',time:min(3),
+    body:'💬 Instruction de l’utilisateur (id='+receipt+')\n<message>\nContinue\n</message>'})
+  const next=echoes(f)
+  assert.deepEqual(next.order.map(m=>m.id),[1,2,4,3])
+  assert.equal(next.readAt.size,0)
+  assert.equal(next.silent.size,0)
+})

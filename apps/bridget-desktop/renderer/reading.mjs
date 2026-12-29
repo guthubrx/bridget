@@ -42,3 +42,23 @@ export function restoreReading(key,host){
   const el=pos.id&&[...host.querySelectorAll(selector)].find(row=>messageId(row)===pos.id)
   host.scrollTop=el?host.scrollTop+visibleText(el).getBoundingClientRect().top-host.getBoundingClientRect().top-pos.dy:pos.y
 }
+
+// Le navigateur ancre normalement le haut du passage visible. Quand on lit
+// la dernière ligne, c'est elle qui doit rester visible après un changement
+// de largeur. Ne pas prendre le déplacement dû à la mise en page pour un geste.
+export function followEndOnResize(host){
+  let width,height,end=false
+  const remember=()=>{end=host.scrollHeight-host.clientHeight-host.scrollTop<=2}
+  host.addEventListener('scroll',()=>{
+    if(width===host.clientWidth&&height===host.clientHeight)remember()
+  },{passive:true})
+  new ResizeObserver(()=>{
+    if(!host.clientHeight)return
+    if(end&&host.clientWidth&&(width!==host.clientWidth||height!==host.clientHeight)){
+      host.scrollTop=host.scrollHeight
+    }
+    width=host.clientWidth
+    height=host.clientHeight
+    remember()
+  }).observe(host)
+}

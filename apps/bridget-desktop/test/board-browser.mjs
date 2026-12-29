@@ -136,13 +136,14 @@ try{
       return result
     }
     try{
-      const prior=kind==='thread'?go('agent',first.agent):go('send').catch(e=>e.message)
+      const issue=document.querySelector('.sendProblem')
+      const prior=kind==='thread'?go('agent',first.agent):go('send')
       await Promise.race([blocked.promise,new Promise((_,reject)=>setTimeout(()=>reject(Error('requête attendue')),3500))])
       const next=kind==='thread'?go('agent',last.agent):go('open',last.id)
       if(kind==='thread')await next
       release.resolve()
-      const [result]=await Promise.all([prior,next])
-      return {id:state.f.id,count,error:kind==='send'?result:null}
+      await Promise.all([prior,next])
+      return {id:state.f.id,count,error:kind==='send'?issue.querySelector('[role=alert] span')?.textContent:null}
     }finally{release.resolve();window.fetch=raw}
   },{kind,first:lead,last:check})
   await page.fill('#msg',txt(pilot))
@@ -238,6 +239,15 @@ try{
   const anchor=page.locator('h2').filter({hasText:'Étape 5'})
   await anchor.evaluate(el=>el.scrollIntoView({block:'start'}))
   const atTop=()=>anchor.evaluate(el=>el.getBoundingClientRect().top-el.closest('.feed,.tileHistory').getBoundingClientRect().top)
+  step='la dernière ligne reste visible sans entraîner le volet en cours de lecture'
+  const leftPane=await passive.elementHandle()
+  await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(0)))))
+  const original=page.viewportSize()
+  await page.setViewportSize({width:original.width+80,height:original.height-100})
+  await page.waitForFunction(()=>{const feed=document.querySelector('.feed');return feed.scrollHeight-feed.clientHeight-feed.scrollTop<=2})
+  assert.ok(await leftPane.evaluate(el=>el.isConnected&&el.scrollHeight-el.scrollTop-el.clientHeight>50))
+  await page.setViewportSize(original)
+  await anchor.evaluate(el=>el.scrollIntoView({block:'start'}))
   const y=await atTop()
   await anchor.click()
   await active(pilot)
@@ -303,10 +313,19 @@ try{
   assert.equal(await page.locator('#msg').count(),1)
   await page.waitForSelector('.tileRead .tileLine')
   assert.equal(await page.locator('.tileRead').filter({hasText:'Réponse de Pilote'}).count(),1)
+  // Un changement de titre modifie la signature de l’auteur distant, mais pas la question.
+  const oldLine=await page.locator('.tileRead').filter({hasText:'Réponse de Pilote'}).locator('.tileLine.fromMe').first().elementHandle()
+  const readingArea=await oldLine.evaluateHandle(el=>el.closest('.tileHistory'))
+  desk.store.message(pilot.id,'assistant','Nouvelle ligne.\n\n```js\nconst x = 1\n```')
   const note=pilot.id+':nouveau'
   desk.store.notify(note,pilot.id,'Nouveau message')
   await desk.call('editThread',{id:pilot.id,patch:{title:'Nouveau titre reçu',manual:true}})
   await page.waitForFunction(()=>[...document.querySelectorAll('.tileRead header')].some(el=>el.innerText.includes('Nouveau titre reçu')))
+  await page.locator('.tileRead .tileLine').filter({hasText:'Nouvelle ligne.'}).waitFor()
+  assert.ok(await readingArea.evaluate(el=>el.isConnected),'zone de lecture remplacée')
+  assert.match(await readingArea.evaluate(el=>el.querySelector('.tileLine:not(.fromMe) small').textContent),/Nouveau titre reçu/)
+  assert.ok(await oldLine.evaluate(el=>el.isConnected),'message inchangé remplacé')
+  assert.equal(await readingArea.evaluate(el=>el.querySelectorAll('button,[data-act]').length),0)
   assert.ok(desk.store.unread(pilot.id).includes(note))
   step='rappel'
   await page.click('[data-act=mosaic]')

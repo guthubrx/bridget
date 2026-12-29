@@ -27,8 +27,8 @@ export function fit(){
     termOpen:s.terminal&&!s.wide,termFull:s.terminal&&s.termFull&&!s.wide,thin:!shrunk&&rail.largeurPx<263,narrow:!shrunk&&rail.largeurPx<224}
   s.compact=shrunk
   for(const [name,on] of Object.entries(flags))root.classList.toggle(name,!!on)
-  root.style.setProperty('--pw',right+'px')
-  root.style.setProperty('--th',term+'px')
+  $('#right').style.setProperty('--pw',right+'px')
+  $('#terminal').style.setProperty('--th',term+'px')
   $('#btnToggleNavrail').setAttribute('aria-expanded',String(!shrunk))
   $('#btnToggleNavrail').dataset.tip=shrunk?'Déplier les projets et les agents.':'Replier les projets en gardant les initiales des agents.'
   for(const [id,n,lo,hi] of [['rightResize',right,290,maxPanel],['termResize',term,115,maxTerm],['sidebarResizer',shrunk?60:rail.largeurPx,60,360]]){

@@ -104,7 +104,7 @@
 /* Une saisie, plusieurs fils. Chaque zone répond à sa propre largeur. */
 .mosaic,.tileBody,.tileSplit,.tile,.tileRead,.tileHistory{min-width:0;min-height:0;overflow:hidden}
 .mosaic,.tile,.tileRead{display:flex;flex-direction:column;position:relative}
-.mosaic{container:mosaic / size;flex:1;background:var(--bg)}
+.mosaic{contain:size;flex:1;background:var(--bg)}
 .termFull .mosaic{display:none}
 .tileBody,.tile,.tileRead,.tileHistory{flex:1}
 .tileBody{display:flex}
@@ -152,18 +152,14 @@
 .tileZoomed .tileSplit{display:contents}
 .tileZoomed .tile:not(.focused),.tileZoomed .tileGrip{display:none}
 .tileZoomed .tileStrip{display:flex}
-@container mosaic (max-width:625px) or (max-height:400px){
-  .tileSplit{display:contents}
-  .tileGrip,.tile:not(.focused){display:none}
-  .tileStrip{display:flex}
-  .tileHead:has(.tileTab:only-child){display:none}
-  .tile.focused:after{box-shadow:none}
-}
-@container mosaic (min-width:626px) and (max-width:995px){
-  .splitx .splitx{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,calc(var(--cut) - 3px)) 6px minmax(0,1fr)}
-  .splitx .splitx>.tileGrip{cursor:row-resize}
-  .splitx .splitx>.tileGrip:after{height:2px;width:28px}
-}
+.tileCompact .tileSplit{display:contents}
+.tileCompact .tileGrip,.tileCompact .tile:not(.focused){display:none}
+.tileCompact .tileStrip{display:flex}
+.tileCompact .tileHead:has(.tileTab:only-child){display:none}
+.tileCompact .tile.focused:after{box-shadow:none}
+.tileMedium .splitx .splitx{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,calc(var(--cut) - 3px)) 6px minmax(0,1fr)}
+.tileMedium .splitx .splitx>.tileGrip{cursor:row-resize}
+.tileMedium .splitx .splitx>.tileGrip:after{height:2px;width:28px}
 [data-drop-zone]:before{pointer-events:none;position:absolute;content:"";inset:5px;border:2px solid var(--accent);border-radius:9px;background:color-mix(in srgb,var(--accent) 15%,transparent);z-index:30}
 [data-drop-zone=left]:before{right:50%}
 [data-drop-zone=right]:before{left:50%}

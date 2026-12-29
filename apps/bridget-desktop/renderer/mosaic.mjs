@@ -3,7 +3,7 @@ import { startDocuments,attachDocuments,docSelector,documentRef,keepEdits } from
 import { stations,changeStation,readOnStation,beginView,viewEpoch } from './client.mjs'
 import { activeRef,activate,leaves,neighbour,parseBoard,place,remove,openThread,resize,same,selection,serializeBoard,single,token } from './board.mjs'
 import { caption,here,opened,checkTile,mountTiles,rememberTiles,startTiles,tileEvent } from './tiles.mjs'
-import { readingPage,rememberReading,restoreReading } from './reading.mjs'
+import { readingPage,rememberReading,restoreReading,followEndOnResize } from './reading.mjs'
 
 let board,root,chat,zoom=false,drag,painted='',pendingSeen=''
 let previousPane
@@ -380,6 +380,12 @@ export function startMosaic(){
   root.className='mosaic'
   chat.before(root)
   root.append(chat)
+  // Seul le franchissement d'un seuil change la disposition. Une requête
+  // de taille sur toute la mosaïque recalculait les deux historiques.
+  new ResizeObserver(([{contentRect:{width,height}}])=>{
+    root.classList.toggle('tileCompact',width<=625||height<=400)
+    root.classList.toggle('tileMedium',width>=626&&width<=995)
+  }).observe(root)
   startTiles()
   startDocuments(root,()=>board,slot=>display(activate(board,slot.index,slot.tab)),split)
   dragging()
@@ -452,6 +458,7 @@ export function startMosaic(){
   $('.feed',chat).addEventListener('scroll',markVisible,{passive:true})
   window.addEventListener('focus',markVisible)
   document.addEventListener('visibilitychange',markVisible)
+  followEndOnResize($('.feed',chat))
   new ResizeObserver(markVisible).observe($('.feed',chat))
 }
 export { tileEvent }

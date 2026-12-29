@@ -167,7 +167,7 @@ export function fork(store,{thread,message,side=false,quote}) {
     const {params,filter}=store.contextScope(from,from.target,true)
     store.run(`INSERT INTO messages(thread,role,body,time,files,summary,meta)
       SELECT $next,m.role,m.body,m.time,m.files,m.summary,
-        json_set(json_remove(m.meta,'$.turn','$.steps','$.status','$.sourceId','$.origin'),
+        json_set(json_remove(m.meta,'$.turn','$.steps','$.status','$.sourceId','$.origin','$.during','$.receipt'),
           '$.copied',1,'$.excludedFromContext',CASE WHEN ${filter} THEN 0 ELSE 1 END)
       FROM messages m LEFT JOIN jobs j ON j.key=m.job
       WHERE m.thread=$thread AND (m.time,m.id)<=($time,$anchor) AND m.role IN ('user','assistant') ORDER BY m.time,m.id`,

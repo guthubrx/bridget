@@ -21,7 +21,7 @@ const contents=new WeakMap()
 export function resetRows(root){
   contents.delete(root)
 }
-export function updateRows(root,parts){
+export function updateRows(root,parts,prepare){
   const rows=contents.get(root)||new Map()
   const next=new Map()
   for(const [key,html] of parts){
@@ -36,6 +36,7 @@ export function updateRows(root,parts){
     }
     const template=document.createElement('template')
     template.innerHTML=html
+    prepare?.(template.content)
     const nodes=[...template.content.childNodes]
     // Un message envoyé peut porter ensuite une activité qui évolue seule.
     const mine=nodes[0]
