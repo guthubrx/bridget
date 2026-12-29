@@ -14430,6 +14430,7 @@ fn remote_dispatch_decision(st: &DaemonState, task: &Task, proof: &Task) -> Resu
             None,
         )? && current.source == "native_wrapper"
             && current != snapshot.parent
+            && !super::native_graphs::initial_dispatch_in_live_graph(st, task, &current)
         {
             // Le tour d'un parent géré peut désigner une autre mission.
             // Le diagnostic ne renouvelle jamais la preuve d'une tâche admise.
@@ -15229,9 +15230,18 @@ fn start_remote_task_with(
             Some(request_id),
             task.admitted_parent()?.or(fresh_attested.as_ref()),
         )?;
+        // La preuve du poste reste celle de la mission. Seul le numéro de
+        // tour peut être actualisé pour la comparaison locale du parent vivant.
+        let mut expected = std::borrow::Cow::Borrowed(parent);
+        if let Some(live) = current.as_ref()
+            && live != parent
+            && super::native_graphs::initial_dispatch_in_live_graph(&st, &task, live)
+        {
+            expected.to_mut().run_id.clone_from(&live.run_id);
+        }
         permission_change::check_reattested_parent(
             "before_release_parent",
-            parent,
+            &expected,
             current.as_ref(),
             false,
         )?;

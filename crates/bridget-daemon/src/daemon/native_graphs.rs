@@ -9741,6 +9741,118 @@ pub(crate) fn apply_verifier_verdict(
     }
 }
 
+// Une réservation initiale reste celle du plan actif. Aucune clé déduite
+// du seul préfixe, aucun transfert de droit entre missions ou entre rondes.
+pub(super) fn initial_dispatch_in_live_graph(
+    st: &DaemonState,
+    task: &crate::delegation::Task,
+    current: &ProviderPermissions,
+) -> bool {
+    let Some(snapshot) = task.permission_snapshot.as_ref() else {
+        return false;
+    };
+    let frozen = &snapshot.parent;
+    if !matches!(task.state.as_str(), "starting" | "mission_pending")
+        || task.round_no() != 1
+        || task.mission_issued_at.is_some()
+        || task.result.is_some()
+        || task.error.is_some()
+        || task.delivery_acked
+        || task.parent_task_id.is_some()
+        || task.root_owner_agent_id != task.owner
+        || task.origin_owner_instance != task.owner_instance
+        || task
+            .mission_deadline_at
+            .is_some_and(|end| end <= unix_timestamp())
+        || snapshot.version != 1
+        || snapshot.source != "native_wrapper"
+        || frozen.source != "native_wrapper"
+        || snapshot.owner_agent_id != task.owner
+        || snapshot.owner_instance_id != task.owner_instance
+        || frozen.provider_instance_id != task.owner_instance
+        || frozen.provider_session_id.is_empty()
+        || frozen.run_id.is_empty()
+        || current.run_id.is_empty()
+        || current.run_id == frozen.run_id
+        || st.managed_by_instance.contains_key(&task.owner_instance)
+        || !matches!(st.delegation_store.for_child(&task.owner), Ok(None))
+    {
+        return false;
+    }
+    let mut expected = frozen.clone();
+    expected.run_id.clone_from(&current.run_id);
+    if expected != *current {
+        return false;
+    }
+    let Some(route) = st.router.get_agent(&task.owner) else {
+        return false;
+    };
+    let conn = &route.connection_id;
+    if live_connection_identity(st, conn) != Some((task.owner.clone(), task.owner_instance.clone()))
+        || st.native_permission_refusals.contains_key(conn)
+        || st.auxiliary_connections.contains(conn)
+        || !matches!(st.native_permission_facts.get(conn), Some((fact, None)) if fact == current)
+    {
+        return false;
+    }
+    let store = &st.delegation_store;
+    if !matches!(store.revoked_agent(&task.owner), Ok(false))
+        || !matches!(store.revoked(&task.owner_instance), Ok(false))
+    {
+        return false;
+    }
+    let Ok(Some((graph_id, step_id))) = store.task_graph_link(&task.task_id) else {
+        return false;
+    };
+    let Ok(Some(graph)) = store.get_graph(&graph_id) else {
+        return false;
+    };
+    if graph.graph_id != graph_id
+        || graph.state != "running"
+        || graph.owner != task.owner
+        || graph.owner_instance != task.owner_instance
+        || graph.parent_thread.is_some()
+        || graph.attested_permissions.as_ref() != Some(frozen)
+        || graph
+            .budget
+            .as_ref()
+            .and_then(|b| b.max_duration_secs)
+            .is_some_and(|duration| {
+                unix_timestamp().saturating_sub(graph.created_at) >= duration as i64
+            })
+    {
+        return false;
+    }
+    let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
+        return false;
+    };
+    let Some(step) = graph
+        .steps
+        .iter()
+        .find(|step| step.step_id == step_id && step.state == "running")
+    else {
+        return false;
+    };
+    if let Some(map) = &step.map_state {
+        return map.items.iter().enumerate().any(|(index, item)| {
+            item.index == index
+                && item.state == "running"
+                && item.task_id.as_deref() == Some(&task.task_id)
+                && item.expected_round == task.round_no()
+                && map_item_request_id(
+                    &graph.request_id,
+                    &step_id,
+                    index,
+                    &map_item_new_mode(item.key_generation),
+                ) == *request_id
+        });
+    }
+    step.convergence.is_none()
+        && !step.git_join_only
+        && step.task_id.as_deref() == Some(&task.task_id)
+        && step.delegation.request_id == *request_id
+}
+
 struct GraphExecIdentityGuard {
     state: Arc<Mutex<DaemonState>>,
     conn_id: String,
@@ -9750,7 +9862,7 @@ struct GraphExecIdentityGuard {
 impl GraphExecIdentityGuard {
     // Un graphe peut survivre au tour interactif qui l’a créé. Pour une nouvelle
     // mission seulement, reprendre la preuve courante si seul le tour a changé.
-    // Les continuations et les contrôles avant remise restent stricts.
+    // Les continuations conservent leur propre contrôle. La première remise exige le lien durable.
     fn new_launch_permissions(&self, graph: &NativeGraphRecord) -> Option<ProviderPermissions> {
         let frozen = graph.attested_permissions.as_ref()?;
         if self.installed
