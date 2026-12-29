@@ -258,6 +258,27 @@ class RulesTests(unittest.TestCase):
             for hint in ("fil du Bureau", "adresse Bridget", "bridget_who", "sans renvoi"):
                 self.assertIn(hint, result["guidance"])
 
+    def test_return_to_closed_peer_requires_the_exact_late_receipt_and_refusal(self):
+        facts = ("peer_task_closed", "question_acked_after_close", "refused_without_delivery", "owner_notified")
+        def check(proof, state="stopped", **opts):
+            return evaluate("unknown_recipient", "bridget_send", recipient_state=state, facts=proof, **opts)
+        result = check(facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("tour suivant", result["guidance"])
+        self.assertIn("propriétaire", result["guidance"])
+        self.assertIn("sans renvoi", result["guidance"])
+        for i in range(len(facts)):
+            self.assertEqual(check(facts[:i]+facts[i+1:])["verdict"], "send")
+        for options in ({"blocking": True}, {"unexpected": True}, {"state": "busy"}, {"state": "connected"}):
+            self.assertEqual(check(facts, **options)["verdict"], "send")
+        self.assertIn("contradictoires", check(facts, state="busy")["guidance"])
+        self.assertEqual(check(facts[1:], state=None)["verdict"], "send")
+        self.assertEqual(check(facts+("own_child",))["verdict"], "send")
+        self.assertEqual(evaluate("unknown_recipient", "bridget_thread", facts=facts)["verdict"], "send")
+        review = catalog.dismissal_review(catalog.load(), "agent:unknown_recipient", "unknown_recipient (bridget_send)")
+        self.assertIn(list(facts), review["evidence_options"])
+        self.assertIn(["own_child", "steer", "round_closed", "result_readable"], review["evidence_options"])
+
     def test_stopped_recipient_does_not_get_a_timed_retry(self):
         for opts in ({}, {"blocking": True}, {"unexpected": True}):
             result = evaluate("unknown_recipient", "bridget_send", recipient_state="stopped", **opts)
