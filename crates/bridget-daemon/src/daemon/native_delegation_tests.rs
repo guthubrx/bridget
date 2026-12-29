@@ -16174,6 +16174,114 @@ fn spec172_continuation_provider_session_renewal_keeps_the_same_policy() {
 }
 
 #[test]
+fn inc20261229_3d9be097_continue_wrapper_racine_nouveau_tour_meme_session() {
+    let (mut st, config, mut task, _) = remote162_capture_fixture_guarded(true);
+    st.registry = AgentRegistry::from_json(
+        &json!({
+            "agents":{},
+            "machines":{"cartae":{"enabled":true,"worker_id":"worker-cartae",
+                "provisioning_revision":1,"credential_fingerprint":"c".repeat(64),
+                "allowed_agent_types":["native-test"],
+                "mappings":{"project":{"source_host":"mac","source_root":task.cwd,
+                    "remote_root":"/tmp","expected_git_identity":"git:fixture162","mapping_revision":1}}
+            }}
+        })
+        .to_string(),
+        "inc20261229-3d9be097-registry.json",
+    )
+    .unwrap();
+    let mut frozen = continuation172_parent();
+    frozen.source = "native_wrapper".into();
+    frozen.provider_instance_id = task.owner_instance.clone();
+    frozen.run_id = "run-tour-1".into();
+    frozen.revision = 1;
+    frozen.cwd = task.cwd.clone();
+
+    let mut turn2 = frozen.clone();
+    turn2.run_id = "run-tour-2".into();
+
+    // 1. Wrapper racine interactif (non géré) : seul run_id avance dans la même session -> autorisé.
+    assert!(continuation_parent_matches_for_owner(
+        &st,
+        &task.owner,
+        &task.owner_instance,
+        Some(&frozen),
+        Some(&turn2),
+    ));
+
+    // 2. Toute autre mutation (révision, session, instance, politique, dossier, source, run vide) reste refusée.
+    for (field, value) in [
+        ("revision", json!(2)),
+        ("provider_session_id", json!("autre-session")),
+        ("provider_instance_id", json!("autre-instance")),
+        ("cwd", json!("/autre")),
+        ("source", json!("provider_turn")),
+        ("run_id", json!("")),
+        (
+            "provider_policy",
+            json!({"kind":"codex","approval_policy":"on-request","approvals_reviewer":"user","sandbox_policy":{"type":"readOnly"}}),
+        ),
+    ] {
+        let mut changed = serde_json::to_value(&turn2).unwrap();
+        changed[field] = value;
+        let changed: bridget_transport::protocol::ProviderPermissions =
+            serde_json::from_value(changed).unwrap();
+        assert!(
+            !continuation_parent_matches_for_owner(
+                &st,
+                &task.owner,
+                &task.owner_instance,
+                Some(&frozen),
+                Some(&changed),
+            ),
+            "mutation de {field} doit rester refusée"
+        );
+    }
+
+    // 3. Sous-agent managé : jamais autorisé même si seul run_id change.
+    st.managed_by_instance
+        .insert(task.owner_instance.clone(), "mission-parente".into());
+    assert!(!continuation_parent_matches_for_owner(
+        &st,
+        &task.owner,
+        &task.owner_instance,
+        Some(&frozen),
+        Some(&turn2),
+    ));
+    st.managed_by_instance.remove(&task.owner_instance);
+
+    // 4. remote_dispatch_decision : ronde 1 en attente conserve parent_turn_changed,
+    //    mais continuation (state=result_available ou round>=2) accepte le nouveau tour racine.
+    let snap = crate::native_permissions::snapshot(
+        &task.owner,
+        &task.owner_instance,
+        frozen.clone(),
+        json!({"kind":"claude"}),
+        Path::new(&task.cwd),
+    );
+    task.permission_snapshot = Some(snap);
+    st.delegation_store.save(&task).unwrap();
+    st.native_permission_facts
+        .insert("conn-1".into(), (turn2.clone(), None));
+
+    task.state = "queued".into();
+    task.round = 1;
+    assert_eq!(
+        remote_dispatch_decision(&st, &task, &task).unwrap_err(),
+        "parent_turn_changed"
+    );
+
+    task.state = "result_available".into();
+    assert!(remote_dispatch_decision(&st, &task, &task).is_ok());
+
+    task.state = "working".into();
+    task.round = 2;
+    assert!(remote_dispatch_decision(&st, &task, &task).is_ok());
+    drop(st);
+    cleanup(&config);
+}
+
+#[test]
 fn desktop362_idle_release_is_bound_to_the_exact_finished_round() {
     let (mut st, config, mut task, _) = remote162_capture_fixture_guarded(true);
     let deadline = unix_timestamp() + 120;

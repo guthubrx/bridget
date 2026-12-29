@@ -318,7 +318,10 @@ pub(super) fn repair(
             .into());
         }
         let fact = parent_fact(&st, &owner, &instance, Some(&request.request_id), attested)?;
-        if !continuation_parent_matches(
+        if !continuation_parent_matches_for_owner(
+            &st,
+            &owner,
+            &instance,
             task.permission_snapshot.as_ref().map(|v| &v.parent),
             fact.as_ref(),
         ) {
