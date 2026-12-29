@@ -1,4 +1,4 @@
-import {interruptionQuestion} from '../renderer/turn-states.mjs'
+import {shortcuts} from '../renderer/shortcuts.mjs'
 import {submissionEnvelope} from '../renderer/envelope.mjs'
 import {sharedSpeech} from './voix-mac.mjs'
 import { layouts } from './layouts.mjs'
@@ -70,6 +70,7 @@ function safeSettings(value={}) {
   if(['transfer','also'].includes(value.voiceFollowDefault))o.voiceFollowDefault=value.voiceFollowDefault
   if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
   if(value.retentionDays!==undefined)o.retentionDays=normalizeRetentionDays(value.retentionDays)
+  if(value.shortcuts!==undefined)o.shortcuts=shortcuts(value.shortcuts)
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
   if(value.savedModels)o.savedModels=value.savedModels.filter(v=>typeof v==='string').slice(0,40)
@@ -104,7 +105,7 @@ export function permission(job,id,choice,shown) {
   return {...h,kind:'permission',choice}
 }
 
-export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,stationLabel,tracer=null,cacheRoot,isTransferActive=null,isClosing,checkpoint}) {
+export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeImmediate=confirm,env,cli,stationLabel,tracer=null,cacheRoot,isTransferActive=null,isClosing,checkpoint}) {
   const s=new Store(join(dir,'desktop.db'))
   const workspace=new Workspace(s,join(dir,'pieces'))
   const archive=new Archive({store:s,workspace,binary})
@@ -165,7 +166,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     if(!row.archived&&row.custody==='active'){
       try{offlineRecipient=actions.deliveryChoice(id)}catch{ /* pas de remise automatique */ }
     }
-    return {...row,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs:row.jobs.map(publicJob),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
+    return {...row,immediateSend:true,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs:row.jobs.map(publicJob),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){
@@ -470,7 +471,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
     startConversation:({project:id,label})=>syncProfile(s.startConversation({project:project(id).id,label})),
     fork:({thread:id,message,side,quote})=>syncProfile(s.fork({thread:id,message,side:side===true,quote})),
     held:async q=>{
-      if(q.operation==='interrupt'&&!await confirm(...interruptionQuestion(q.expected)))return null
+      if(q.operation==='interrupt'&&!await authorizeImmediate('held',q))return null
       return actions.held(q,{fromClient:true})
     },
     queueOffline:q=>submit(q,'queueOffline',()=>actions.queueOffline(q)),
@@ -561,7 +562,10 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       return syncProfile(s.goBack(id))
     },
     context:({id,...opts})=>recentContext(s,id,opts),
-    send:q=>submit(q,'send',deposit=>actions.submit({...q,deposit,held:null,options:runtimeFields(q.options)})),
+    send:q=>submit(q,'send',async deposit=>{
+      if(q.immediate)requireThat(await authorizeImmediate('send',q),'Envoi immédiat non demandé depuis ce poste.')
+      return actions.submit({...q,deposit,held:null,options:runtimeFields(q.options)})
+    }),
     receipt:({key,submission})=>{
       if(submission===undefined)return publicJob(s.job(key))
       const active=preparations.get(key)
@@ -628,6 +632,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,env,cli,st
       // Une fenêtre antérieure peut ignorer ce réglage. Seul un choix
       // explicite peut raccourcir la protection des résultats techniques.
       const saved=s.setPref('prefs',safeSettings({...prefs,
+        shortcuts:prefs.shortcuts===undefined?previous.shortcuts:prefs.shortcuts,
         confirmStop:typeof prefs.confirmStop==='boolean'?prefs.confirmStop:previous.confirmStop,
         retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays}))
       disconnect()

@@ -48,7 +48,7 @@ try{
   const recipient={address,root:p.root,name:agent.name,state:'connected',host:localHost,projectHost:localHost}
   const bridge=station.service.bridge
   bridge.directory=async()=>[{...recipient}]
-  bridge.session=async()=>({address:randomUUID()})
+  bridge.session=async()=>({address:randomUUID(),checkProject:async action=>assert.equal(action,'piece')})
   bridge.cursor=async()=>null
   bridge.call=async(_p,name,args)=>{
     if(name!=='bridget_send')return {}
@@ -133,7 +133,7 @@ try{
   await page.fill('#msg','Vérifie aussi le plan')
   assert.equal(await page.isVisible('#send'),true)
   assert.equal(await page.isVisible('.stopTurn'),true)
-  await page.click('#send')
+  await page.press('#msg','Enter')
   await page.waitForSelector('[data-act=heldNow]')
   assert.equal(directed.length,0)
   const id=await page.getAttribute('.heldRow','data-held')
@@ -148,7 +148,8 @@ try{
     socket.terminate=()=>{}
     return socket
   },reserve)
-  await page.click('[data-act=heldNow]')
+  assert.equal(await page.inputValue('#msg'),'')
+  await page.press('#msg','Meta+Enter')
   await page.waitForFunction(()=>document.querySelector('.heldRow')&&!document.querySelector('[data-act=heldNow]'))
   actions.stop=stop
   assert.deepEqual(interruptions.map(x=>[x.type,x.runId]),[['run.interrupt','a4']])
@@ -210,6 +211,13 @@ try{
   await askStop.click()
   await page.waitForFunction(async()=>(await import('./ui.mjs')).state.prefs.confirmStop===true)
   assert.equal(store.pref('prefs').confirmStop,true)
+  await page.evaluate(async()=>(await import('./ui.mjs')).state.settings.fermer())
+  await page.evaluate(async()=>(await import('./ui.mjs')).go('settings','shortcuts'))
+  const shortcut=page.locator('select[name=sendNow]')
+  assert.equal(await shortcut.inputValue(),'cmd')
+  await shortcut.selectOption('ctrl')
+  await page.waitForFunction(async()=>(await import('./ui.mjs')).state.prefs.shortcuts?.sendNow==='ctrl')
+  assert.equal(store.pref('prefs').shortcuts.sendNow,'ctrl')
   const next=store.newThread(writer.id),second=randomUUID(),other=new AbortController()
   store.begin({key:second,thread:next.id,kind:'local',payload:{target:writer.id,options:{}},text:'Autre version',version:next.version})
   store.claim(second)

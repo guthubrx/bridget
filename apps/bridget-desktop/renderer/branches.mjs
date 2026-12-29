@@ -98,7 +98,7 @@ function taken(){
 
 const heldNote=(row,control)=>row.state==='unknown'?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note||'Remise à vérifier.')+'</small>':
   row.note?'<small class="heldNote warn">'+icon('CircleAlert',13)+esc(row.note)+'</small>':
-  control?.requested&&row.state==='held'?'<small class="heldNote">Arrêt demandé. En attente de confirmation.</small>':
+  control?.requested&&row.state==='held'?'<small class="heldNote">Arrêt demandé. Envoi dès l’arrêt effectif.</small>':
   control?.mission&&row.state==='held'?'<small class="heldNote">'+(row.next_choice?.after===control.id?
     'Le nouveau modèle prendra la suite après cette réponse.':'En file après la réponse en cours.')+'</small>':
   control&&!control.followed&&!control.local&&row.state==='held'&&!row.next_choice?.after?
@@ -300,7 +300,7 @@ export function startBranches(){
         if(s.f?.id!==f.id||s.f?.generation!==f.generation)return
         const r=await held(id,f.control?'interrupt':'now',{expected})
         if(r===null)return
-        if(r?.requested)return toast('Arrêt demandé. Le message attend la confirmation de l’interruption.')
+        if(r?.requested)return toast('Arrêt demandé. Envoi dès l’arrêt effectif.')
         if(r?.alreadyReceived)return
         if(r?.paused)return toast('Copie refusée. Le texte reste en pause, sans renvoi automatique.')
         if(r?.waitingForReceipt)return toast('Le Bureau attend la confirmation du message précédent. Votre message reste en file, inutile de le renvoyer.')

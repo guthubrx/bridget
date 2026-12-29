@@ -31,6 +31,7 @@ async function journalPosition(bridge,project,address){
 }
 const changedRecipient='Vérifiez le destinataire, son mandat et les réglages avant de confirmer l’envoi. Le message est conservé.'
 const changedChoice='Le modèle ou les réglages ont changé. Vérifiez votre choix avant d’envoyer.'
+const immediateNote='Envoi immédiat à vérifier. Aucun départ automatique.'
 const stoppingNote='Arrêt à confirmer. Le message reste en pause.'
 const editingNote='Modification en pause. Reprenez le crayon pour terminer ou annuler.'
 const clean=text=>String(text||'').trim()
@@ -562,17 +563,43 @@ export class Actions {
     if(alternative)requireThat(kind==='mission'&&!held&&!currentJob&&!store.waiting.list(f.id).length&&
       q.version===f.version&&(q.reviewRoute===true||files.length&&q.reviewPieces===true)&&!opts.machine,staleChoice)
     const nextChoice=changesModel(currentJob,opts)?queuedChoice(opts,currentJob.key,f.handoff):null
+    const immediate=q.immediate
+    if(immediate){
+      const active=this.control(store.thread(f.id))
+      requireThat(!held&&!delegating&&!beforeStop&&q.version===f.version&&
+        immediate.control===(active?.id??null)&&!active?.requested&&
+        immediate.recipient===this.deliveryChoice(f.id),'Le fil ou le modèle a changé. Aucun arrêt demandé.')
+      requireThat(!this.releasing.has(f.id)&&store.waiting.list(f.id).every(w=>w.state==='held'),
+        'Une remise reste à vérifier. Aucun arrêt demandé.')
+      requireThat(active?((active.mission&&immediate.stopMission===true||active.local||active.followed)&&
+        !q.scope&&(f.handoff==null||nextChoice)):!this.occupied(f.id,true)&&!followed?.id,
+        'Impossible d’interrompre ce travail. Votre brouillon est conservé.')
+    }
     if(!held&&!delegating&&(f.handoff==null||nextChoice)&&(followed?.id||kind!=='message'&&this.occupied(f.id)||!q.scope&&store.waiting.list(f.id).length)){
       // L'agent travaille : le même agent recevra ce message à sa prochaine pause.
       const row=this.storeSubmission(()=>store.transaction(()=>{
         requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
           deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
+        // Une coupure avant l’ordre d’arrêt ne doit jamais convertir le geste en envoi ordinaire.
+        if(immediate)store.waiting.mark(key,'held',immediateNote)
         if(nextChoice&&f.handoff!=null)store.run("UPDATE threads SET handoff='null' WHERE id=?",f.id)
         store.draft(f.id,q.version,{text:'',files:[]})
         return added
       }))
       this.emit({type:'text',thread:f.id})
+      if(immediate){
+        const expected={...immediate,thread:f.id,target:f.target,text}
+        try{
+          const answer=immediate.control?
+            await this.interruptHeld(store.waiting.one(key),expected,immediateNote):
+            await this.held({operation:'now',id:key,expected},{fromClient:true})
+          return {waiting:key,thread:f.id,...answer}
+        }catch(error){
+          // Le brouillon a été transféré dans la file. Ne jamais en créer une deuxième copie.
+          return this.pauseImmediate(row,error)
+        }
+      }
       this.release(f.id)
       return {waiting:row.id,thread:f.id}
     }
@@ -1139,7 +1166,16 @@ export class Actions {
       row.files,row.refs,row.deposit,row.next_choice,row.business_project,this.store.waiting.recipient(row.thread,row.target),f.target,agent.address,agent.mandate,project.identity,project.root,
       project.business_project,options,f.handoff,this.protection(row.thread)])).digest('hex')
   }
-  async interruptHeld(row,expected){
+  pauseImmediate(row,error){
+    const {store}=this
+    if(store.db.isOpen){
+      store.run("UPDATE waiting SET note=? WHERE id=? AND state='held' AND note IN ('',?)",
+        error.message||immediateNote,row.id,immediateNote)
+      this.emit({type:'text',thread:row.thread})
+    }
+    return {waiting:row.id,thread:row.thread,problem:error.message||immediateNote}
+  }
+  async interruptHeld(row,expected,initialNote=''){
     guardText(row.text)
     const {store}=this,thread=row.thread,f=store.thread(thread)
     const control=this.control(f),waiting=store.waiting
@@ -1147,7 +1183,7 @@ export class Actions {
     requireThat(expected?.thread===thread&&expected.text===row.text&&expected.target===row.target&&
       f.target===row.target&&control?.id&&expected.control===control.id&&!control.requested,
       'La réponse ou le message a changé. Vérifiez le fil.')
-    requireThat(!row.note&&waiting.list(thread).every(w=>w.state==='held'),
+    requireThat((row.note||'')===initialNote&&waiting.list(thread).every(w=>w.state==='held'),
       'Une remise reste à vérifier. Aucun arrêt demandé.')
     const unavailable='Ce moteur ne peut pas interrompre cette réponse seule. Message en pause. Vérifiez le fil avant de poursuivre.'
     const local=control.local&&!row.wait_turn&&!row.next_choice?.retryOf
@@ -1163,11 +1199,19 @@ export class Actions {
     const note=stoppingNote
     requireThat(row.recipient===waiting.recipient(thread,row.target),changedRecipient)
     const stamp=this.priorityStamp(row)
-    await this.#prepare({key:row.id,thread,target:row.target,text:row.text,held:row},false,false,true)
+    // Dès le geste, bloquer la libération ordinaire, même si la réponse finit pendant le contrôle.
+    if(!initialNote)waiting.mark(row.id,'held',immediateNote)
+    try{
+      await this.#prepare({key:row.id,thread,target:row.target,text:row.text,held:row},false,false,true)
+    }catch(error){
+      if(store.db.isOpen)store.run("UPDATE waiting SET note=? WHERE id=? AND state='held' AND note=?",
+        error.message||immediateNote,row.id,immediateNote)
+      throw error
+    }
     // Pendant les lectures, la réponse a pu finir ou un second clic la réserver.
     const checked=waiting.one(row.id),latest=this.control(store.thread(thread))
     waiting.editable(checked)
-    requireThat(!checked.note&&latest?.id===control.id&&!latest.requested&&
+    requireThat(checked.note===immediateNote&&latest?.id===control.id&&!latest.requested&&
       checked.recipient===row.recipient&&this.priorityStamp(checked)===stamp&&
       waiting.list(thread).every(w=>w.state==='held'),'La réponse ou le message a changé. Aucun arrêt demandé.')
     const reserve=()=>{
@@ -1186,9 +1230,10 @@ export class Actions {
         waiting.editable(current)
         this.requireAgentAccess(thread)
         const rows=waiting.list(thread)
-        requireThat(active?.mission&&active.id===control.id&&!active.requested&&!current.note&&
+        requireThat(active?.mission&&active.id===control.id&&!active.requested&&current.note===immediateNote&&
           rows.every(w=>w.state==='held')&&this.priorityStamp(current)===stamp&&
           expected.recipient===this.deliveryChoice(thread),'La mission, le message ou le choix a changé. Aucun arrêt demandé.')
+        waiting.mark(row.id,'held')
         if(rows[0].id!==row.id)waiting.move(row.id,rows[0].id)
         return {id:row.id,stamp}
       })
@@ -1745,7 +1790,13 @@ export class Actions {
         const note=error.notWritten
           ?{problem:true,text:'Interruption avant transmission. Vérifiez la liaison puis réessayez cette action.'}
           :interventionReceipt(operation,payload,null,j)
-        if(error.notWritten)this.store.setPref('action:'+lock,null)
+        this.store.transaction(()=>{
+          if(error.notWritten)this.store.setPref('action:'+lock,null)
+          // Une interruption refusée ne vaut pas accord pour envoyer plus tard.
+          if(operation==='cancel'&&order.priority)
+            this.store.run("UPDATE waiting SET note=? WHERE id=? AND thread=? AND state='held' AND note=''",
+              note.text,order.priority.id,j.thread)
+        })
         this.store.recordIntervention(key,note)
         this.emit({type:'text',thread:j.thread})
         throw Error(note.text+' '+error.message)

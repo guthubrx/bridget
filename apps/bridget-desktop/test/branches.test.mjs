@@ -792,7 +792,7 @@ for(const reason of ['image illisible','modèle indisponible'])test('362 - Maint
   await assert.rejects(service.commands.held({operation:'interrupt',id:row.id,expected}),new RegExp(reason))
   assert.equal(controller.signal.aborted,false)
   assert.equal(s.job(key).phase,'working')
-  assert.deepEqual(s.waiting.one(row.id),row)
+  assert.deepEqual(s.waiting.one(row.id),{...row,note:reason})
 })
 
 for(const state of ['en cours','annulée sans preuve','arrêt confirmé'])test('Maintenant après réouverture sur disque, réponse '+state,async t=>{
@@ -1110,5 +1110,62 @@ for(const incident of ['autre reçu','texte modifié','message retiré']){
     assert.ok(s.waiting.one(older.waiting))
     assert.ok(s.waiting.list(f.id)[0].note)
     assert.equal(e.calls.filter(([name])=>name==='bridget_auto_delegate').length,1)
+  })
+}
+
+test('Envoi immédiat depuis la saisie avec changement de modèle, un seul arrêt et une seule remise',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail initial')
+  const later=await e.send(f,'En file')
+  const next=changeModel(s,f,e)
+  const key=randomUUID(),cancels=[]
+  const call=e.actions.bridge.call
+  e.actions.bridge.call=async(p,name,args)=>{
+    if(name!=='bridget_task_cancel')return call(p,name,args)
+    cancels.push(args.task_id)
+    return {task_id:args.task_id,status:'cancelling'}
+  }
+  const q={key,thread:f.id,target:f.target,version:s.getThread(f.id).version,text:'Maintenant',
+    immediate:{control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}}
+  await assert.rejects(e.actions.send({...q,immediate:{...q.immediate,control:randomUUID()}}),/changé/)
+  assert.equal(s.waiting.list(f.id).length,1)
+  assert.equal((await e.actions.send(q)).requested,true)
+  assert.deepEqual(cancels,[s.job(first.key).task])
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),[key,later.waiting])
+  assert.equal(s.job(key),undefined)
+  e.state.status='cancelled'
+  await e.actions.inspect(first.key)
+  e.state.status='running'
+  await e.actions.release(f.id)
+  await until(()=>!!s.job(key))
+  assert.equal(s.job(key).payload.args.model,next.model)
+  assert.equal(e.calls.filter(([,a])=>a.request_id===key).length,1)
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),[later.waiting])
+})
+
+for(const via of ['saisie','file']){
+  test('Un arrêt refusé conserve le texte sans le renvoyer en fin de travail, '+via,async t=>{
+    const {s,f}=setup(t),e=engine(s)
+    const first=await e.send(f,'Travail initial')
+    const call=e.actions.bridge.call
+    e.actions.bridge.call=async(p,name,args)=>{
+      if(name==='bridget_task_cancel')throw Object.assign(Error('Liaison fermée'),{notWritten:true})
+      return call(p,name,args)
+    }
+    const text='Question urgente',immediate={control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}
+    const key=via==='saisie'?randomUUID():(await e.send(f,text)).waiting
+    if(via==='saisie'){
+      const result=await e.actions.send({key,thread:f.id,target:f.target,version:s.getThread(f.id).version,text,immediate})
+      assert.match(result.problem,/Liaison fermée/)
+    }else{
+      const expected={...immediate,thread:f.id,target:f.target,text}
+      await assert.rejects(e.actions.held({operation:'interrupt',id:key,expected},{fromClient:true}),/Liaison fermée/)
+    }
+    assert.ok(s.waiting.one(key).note)
+    e.state.status='result_available'
+    await e.actions.inspect(first.key)
+    await e.actions.release(f.id)
+    assert.equal(s.job(key),undefined)
+    assert.equal(s.waiting.one(key).text,text)
   })
 }
