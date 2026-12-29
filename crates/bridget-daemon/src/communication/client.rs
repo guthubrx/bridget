@@ -1238,6 +1238,9 @@ fn note_transport_failure(stage: &'static str, error: &io::Error) {
     );
 }
 
+pub(crate) const LOCAL_CONNECT_REFUSED: &str =
+    "Connexion locale refusée par le système (ConnectionRefused,";
+
 pub(crate) struct DaemonConnection {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
@@ -1299,7 +1302,11 @@ impl DaemonConnection {
             note_transport_failure("connect", &error);
             ClientError::Technical {
                 code: "daemon_unreachable",
-                message: format!("daemon Bridget injoignable : {error}"),
+                message: if error.kind() == io::ErrorKind::ConnectionRefused {
+                    format!("{LOCAL_CONNECT_REFUSED} {error}).")
+                } else {
+                    format!("daemon Bridget injoignable : {error}")
+                },
             }
         })?;
         let reader_stream = stream.try_clone().map_err(|error| ClientError::Technical {

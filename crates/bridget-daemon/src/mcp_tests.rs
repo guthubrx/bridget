@@ -9260,3 +9260,43 @@ fn inc3a33298d_wake_guides_the_owner_before_dispatch_without_replaying_writes() 
         }
     }
 }
+
+#[test]
+fn inc22f09c47_local_refusal_is_distinct_from_an_uncertain_receipt() {
+    use crate::communication::client::{ClientError, DaemonConnection};
+    let socket = crate::mcp_identity::mock_socket("refus22");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    drop(listener);
+    let Err(err) = DaemonConnection::connect_until(
+        &socket,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    ) else {
+        panic!("aucun serveur actif")
+    };
+    let args = json!({"id":"msg-1","issued_at":42,"body":"contenu privé"});
+    let out = crate::delegation_mcp::pre_dispatch_failure(
+        err,
+        "raccordement préalable au plafond MCP",
+        &args,
+    );
+    let ClientError::Technical {
+        code: "daemon_unreachable",
+        message,
+    } = out
+    else {
+        panic!("refus attendu")
+    };
+    for term in [
+        "bridget_status",
+        "ConnectionRefused",
+        "n'a pas été transmise",
+        "id, issued_at",
+        "ne renvoyez rien",
+        "relais",
+    ] {
+        assert!(message.contains(term), "{term}");
+    }
+    assert!(!message.contains("contenu privé"));
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_dir(socket.parent().unwrap());
+}
