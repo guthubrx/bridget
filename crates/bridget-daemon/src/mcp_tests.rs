@@ -9198,3 +9198,65 @@ fn incd50f675f_reprise_sur_refus_structure_seulement_et_bornee() {
     assert_eq!(count, 1 + READONLY_HOT_RELOAD_BACKOFFS.len());
     assert_eq!(result, refused);
 }
+
+#[test]
+fn inc3a33298d_wake_guides_the_owner_before_dispatch_without_replaying_writes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (cause, detail) in [
+        (
+            "primary_absent",
+            "binding_registration_refused : primary_absent : absent",
+        ),
+        (
+            "primary_not_live",
+            "binding_registration_refused : primary_not_live : inactif",
+        ),
+    ] {
+        for action in ["list", "schedule", "update", "cancel"] {
+            let attempts = AtomicUsize::new(0);
+            let mut session = Session {
+                initialize_seen: true,
+                initialized: true,
+            };
+            let request = json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"bridget_wake","arguments":{"action":action}}
+            });
+            let response = dispatch_with_executor(
+                &request,
+                &mut session,
+                &|| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(crate::mcp_identity::IdentityError::T3SessionUnavailableAt(
+                        detail,
+                    ))
+                },
+                &|_, _, _| panic!("aucun réveil avant rattachement"),
+            )
+            .unwrap();
+            let result = &response["result"];
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["code"], "t3_session_unavailable");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            for expected in [
+                cause,
+                "bridget_status",
+                "bridget_wake action=list",
+                "schedule_id",
+                "avant transmission",
+            ] {
+                assert!(text.contains(expected), "{expected} absent pour {action}");
+            }
+            assert!(!text.contains("bridget_task_status"));
+            let count = attempts.load(Ordering::SeqCst);
+            assert_eq!(
+                count,
+                if action == "list" {
+                    1 + READONLY_HOT_RELOAD_BACKOFFS.len()
+                } else {
+                    1
+                }
+            );
+        }
+    }
+}

@@ -150,11 +150,13 @@ def lookup(rules, code, action):
         action = action.replace(" ", "_")
     # Le registre remplace les espaces autour des deux-points par des soulignés.
     # Une cause seule ou assortie d'un autre diagnostic ne prouve pas cette étape.
-    if re.fullmatch(
-        r"(?:t3_session_unavailable_?:_?)?binding_registration_refused_?:_?credential_mismatch",
+    binding = re.fullmatch(
+        r"(?:t3_session_unavailable_?:_?)?binding_registration_refused_?:_?"
+        r"(credential_mismatch|primary_absent|primary_not_live)",
         code,
-    ):
-        code = "binding_registration_refused:credential_mismatch"
+    )
+    if binding:
+        code = "binding_registration_refused:" + binding.group(1)
     # Le reçu durable précise l'étape et le champ. La façade expose le code court.
     # Les deux formes exigent les mêmes preuves, sans élargir aux autres étapes.
     if code == "routing_connection_changed:selected_probe:permissions":
