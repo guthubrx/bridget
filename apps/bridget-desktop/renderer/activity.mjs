@@ -1,4 +1,5 @@
-import { $,state as s,api,agent,project,enabled,defaults,esc,avatar,icon,button,select,note,stamp,statusNames,
+import {messageLabel} from './message-state.mjs'
+import { $,state as s,api,agent,project,enabled,defaults,esc,avatar,icon,button,select,note,stamp,
   empty,errorHtml,waiting,formDialog,go,register } from './ui.mjs'
 import { stations,current } from './client.mjs'
 import { provider,modelLabel,rememberQuota } from './picker.mjs'
@@ -42,7 +43,7 @@ function jobRow(j,attention=false){
     j.phase==='paused'?'Le travail est conservé. Vérifiez le motif de la pause avant d’intervenir.':
     ''
   return '<article class="ovJob"><div class="ovTop"><div class="ovFlex">'+avatar(owner)+'<span class="ovQuiet">'+line(source)+
-    '</span></div>'+badge(statusNames[j.phase],j.phase)+'</div><h3>'+esc(summary)+'</h3>'+
+    '</span></div>'+badge(messageLabel(j),j.phase)+'</div><h3>'+esc(summary)+'</h3>'+
     (j.summary&&j.question?note(j.question):'')+(info?note(info):'')+
     '<div class="ovButtons">'+button('jobSource',attention?'ListChecks':'ReceiptText',actions[j.phase]||'Voir le reçu',
       'Ouvrir la conversation et son reçu sur le poste qui conserve la demande. Aucune réponse ne sera envoyée.',
@@ -65,7 +66,7 @@ function missionRow(m,linked,solo){
   const job=linked.get(m.link?.job)
   const state=job&&['decision','unknown','paused'].includes(job.phase)?job:null
   const type=stage(m)
-  const tag=state?badge(statusNames[state.phase],state.phase):badge(missionStatus(m),
+  const tag=state?badge(messageLabel(state),state.phase):badge(missionStatus(m),
     ({pause:'paused',working:'working',ended:'finished',error:'failed'})[type])
   const action=state?button('jobSource','ListChecks',state.phase==='decision'?'Examiner':'Vérifier',
     'Lire la demande et les effets avant toute intervention.','outlined small',state.key):''

@@ -1,3 +1,4 @@
+import {messageLabel} from './message-state.mjs'
 import {inlineNames} from './inline-name.mjs'
 import {vaultButtons} from './vault-ui.mjs'
 import { agentBody,rowData,previewAgents } from './agent-peek.mjs'
@@ -7,7 +8,7 @@ import { follows } from './follow-voice.mjs'
 import { peerTree,changeStation,beginView,viewEpoch } from './client.mjs'
 import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, saveForView, doAction,
-  popup,dismiss, askDialog,dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, statusNames, theme, fail, done } from './ui.mjs'
+  popup,dismiss, askDialog,dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, theme, fail, done } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote } from './client.mjs'
 import { moving,canTransfer,transferText } from './transfer.mjs'
@@ -86,7 +87,7 @@ const labelOptions=(exclude=null)=>{
     .map(l=>[l.id,labelPath(s.labels,l.id)])]
 }
 function status(j){
-  return '<span class="status '+esc(j.phase)+'">'+esc(statusNames[j.phase])+'</span>'
+  return '<span class="status '+esc(j.phase)+'">'+esc(messageLabel(j))+'</span>'
 }
 const peers=new Map()
 let selectedStation='',selectedProject='',listening=false

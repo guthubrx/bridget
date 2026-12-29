@@ -1,3 +1,4 @@
+import {messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
@@ -129,13 +130,6 @@ function maybePrepareBrief(){
   if(preparedBriefs.size>200)preparedBriefs.clear()
   preparedBriefs.add(key)
   api.prepareBrief({id:last.id}).catch(()=>{})
-}
-const pendingText={
-  prepared:'Enregistré sur le poste du fil, en attente d’envoi.',emitted:'Envoi en cours. Aucun reçu pour l’instant.',
-  unknown:'Issue inconnue. Vérifiez le reçu sans renvoyer la demande.',delivered:'Message remis. La réponse n’est pas encore arrivée.',
-  accepted:'Demande admise. Le travail n’est pas encore terminé.',working:'Travail en cours',decision:'Une décision est attendue.',
-  paused:'Travail suspendu. Vérifiez le compte ou la machine dans le reçu.',failed:'Travail interrompu.',refused:'La demande a été refusée.',
-  cancelled:'Travail annulé.',finished:'Fin confirmée sans texte de réponse.'
 }
 const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload.name||''
 
@@ -292,7 +286,8 @@ function assistant(m,j,receipt=j){
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
-    (receipt?button('receipt','ListChecks','Reçu','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
+    (receipt?.phase==='finished'&&!m.meta.partial?'<span class="msgTime">Terminé</span>':'')+
+    (receipt?button('receipt','ListChecks','Détails','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
     '<span class="gap"></span>'+assistantSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     messageGestures(m)+
     messageTime(m.time)+
@@ -308,13 +303,14 @@ function active(j){
   const canInspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
   const canCancel=!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending&&s.f?.control?.id!==j.key
   const show=j.kind==='delegate'?'Sous-agent · ':''
-  const problem=['failed','refused','unknown','paused','decision'].includes(j.phase)
+  const problem=messageLabel(j)==='Bloqué'
   return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+
-    icon(problem?'CircleAlert':done(j)?'CircleCheck':'Clock3',15)+'<strong>'+esc(show+(j.details.notWritten?'Message non transmis.':quota?(j.details.replaced?'Changement de compte en cours…':'Quota épuisé, l’agent attend la recharge.'):pendingText[j.phase]))+'</strong></div>'+
+    icon(problem?'CircleAlert':j.phase==='cancelled'?'CircleStop':done(j)?'CircleCheck':j.phase==='working'?'CircleDashed':'Clock3',15)+
+    '<strong>'+esc(show+messageCaption(j))+'</strong></div>'+
     (reason?'<p class="reason">'+esc(reason)+'</p>':'')+
     publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||'')+'</div>'+
     (j.details.pending||[]).map(p=>'<div class="need">'+icon('MessageCircleQuestion',15)+esc(p.summary||'Autorisation demandée')+'</div>').join('')+
-    '<div class="line wrap jobActions">'+button('receipt',intervention?'MessageCircleQuestion':'ListChecks',intervention?'Examiner la demande':'Reçu',
+    '<div class="line wrap jobActions">'+button('receipt',intervention?'MessageCircleQuestion':'ListChecks',intervention?'Examiner la demande':'Détails',
       'Ouvrir les éléments vérifiés et les décisions disponibles pour ce travail.','small '+(intervention?'ask':'outlined'),j.key)+
     (canInspect?button('inspect','RefreshCw','Vérifier','Relire le reçu sans renvoyer de message.','small',j.key):'')+
     (j.child&&!done(j)?button('guide','MessageSquareText','Préciser au sous-agent','Adresser une précision à ce sous-agent uniquement.','small',j.key):'')+
@@ -325,13 +321,10 @@ function active(j){
 const hour=ts=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
 let echo=echoes({messages:[],jobs:[]})
 function sentState(j){
-  const stored=j.phase==='delivered'&&j.details.receipt==='stored'
-  const text={emitted:'Envoi…',prepared:'Envoi…',accepted:'Enregistré par Bridget, remise en attente',
-    delivered:stored?'Conservé sans réveiller l’agent':'Remis à l’agent'}[j.phase]
-  if(!text)return active(j)
-  if(echo.byKey.has(j.key)||j.phase==='accepted'&&String(j.details.mode||'').startsWith('queued'))return ''
-  const symbol=stored?'Archive':j.phase==='delivered'?'CheckCheck':'Clock3'
-  return '<div class="sentState" role="status">'+icon(symbol,13)+'<span>'+text+'</span></div>'
+  if(!['prepared','emitted','accepted','delivered'].includes(j.phase)||j.details.notWritten)return active(j)
+  if(echo.byKey.has(j.key)||['prepared','emitted','accepted'].includes(j.phase)&&String(j.details.mode||'').startsWith('queued'))return ''
+  const symbol=storedOnly(j)?'Archive':j.phase==='delivered'?'CheckCheck':'Clock3'
+  return '<div class="sentState" role="status">'+icon(symbol,13)+'<span>'+esc(messageCaption(j))+'</span></div>'
 }
 // Dire en clair à qui s'adresse une réponse, avec le nom connu dans ce fil.
 function readerName(id){
@@ -374,7 +367,7 @@ function display(m){
   const steps=prior?.length?publishedSteps(wholeNotes(prior),{key:j.key+'-before-'+m.id,openStates,voice:phraseControls}):''
   const showJob=j&&!j.result&&(split?split.last===m.id:!m.meta?.during)
   const queueTitle=echo.waiting.values().next().value===m.id
-    ?'<div class="day">'+icon('Clock3',14)+'En attente du prochain tour</div>':''
+    ?'<div class="day">'+icon('Clock3',14)+'Envoi · En file</div>':''
   return steps+queueTitle+'<div class="mine" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
@@ -390,14 +383,13 @@ function outgoing(f){
   if(sending?.thread!==f.id)return ''
   const {key,text,refs}=sending
   if(f.messages.some(m=>m.job===key)||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
-  return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">Préparation de l’envoi…</div></div>'
+  return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">Envoi</div></div>'
 }
 function localMessages(f){
   return outboxRows(f.id).filter(r=>!f.messages.some(m=>m.job===r.key)&&!f.waiting?.some(w=>w.id===r.key))
     .map(r=>['local-'+r.key,'<div class="mine localMessage"><div class="mineText">'+esc(r.text)+'</div>'+
-      '<div class="outboxActions"><span class="localReceipt" role="status" aria-label="'+
-      (r.review?'Vérifiez le destinataire avant de l’envoyer.':r.attempted?'Remise à vérifier':'Message sur cet appareil, en attente de connexion')+'">'+
-      icon(r.attempted||r.review?'CircleAlert':'Clock3',15)+(r.review?'Vérifiez le destinataire':'')+'</span>'+
+      '<div class="outboxActions"><span class="localReceipt" role="status">'+
+      icon(r.attempted||r.review?'CircleAlert':'Clock3',15)+localCaption(r)+'</span>'+
       (r.attempted?'':(r.review?button('outboxCopy','Copy','','Copier le texte pour le reprendre dans la saisie.','small',r.key):
         button('outboxEdit','Pencil','','Modifier avant l’envoi.','small',r.key))+
         button('outboxRemove','X','','Retirer avant l’envoi.','small',r.key))+'</div></div>'])
