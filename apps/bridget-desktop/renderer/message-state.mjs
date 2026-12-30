@@ -35,7 +35,7 @@ export function heldCaption(row,control){
   if(control&&row.next_choice?.after===control.id)return 'Envoi · Nouveau modèle après la réponse'
   if(control&&!control.mission&&!control.local&&!control.followed&&!row.next_choice?.after)
     return 'Envoi · Après la réponse, interruption indisponible'
-  return control?'Envoi · Après la réponse':'Envoi · En file'
+  return control?'':'Envoi · En file'
 }
 export const localCaption=r=>r.queueFull?'Bloqué · File pleine, en attente d’une place':
   r.review?'Bloqué · Vérifiez le destinataire':

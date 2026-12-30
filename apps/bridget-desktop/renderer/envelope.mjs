@@ -87,7 +87,7 @@ export function submissionEnvelope(name,q){
   if(name==='queueOffline')return JSON.stringify([name,q.key,q.thread,q.target,q.generation,q.recipient,q.text,q.businessProject??null])
   return JSON.stringify([name,q.key,q.thread,q.target,q.generation,q.version,q.expectedChoice,
     q.text,q.delegate===true,q.options,q.scope,q.pieceChoice,q.reviewRoute,q.reviewPieces,q.model,q.ticket,
-    ...(q.immediate?[q.immediate]:[]),...(q.delegate===true?[q.reference,q.context]:[])],
+    ...(q.immediate?[q.immediate]:[]),...(q.supplement?[{supplement:q.supplement}]:[]),...(q.delegate===true?[q.reference,q.context]:[])],
     (_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)
       ?Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])):value)
 }

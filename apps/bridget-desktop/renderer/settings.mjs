@@ -62,8 +62,8 @@ function clearOffline(){
   if(enabled('bridget'))checkConnection(s,api,s.p.id,e=>toast(e.message,true))
 }
 function keyboardSettings(host){
-  const actions=[['send','Envoyer','Pendant un travail, le message rejoint la file.'],
-    ['sendNow','Envoyer maintenant','Interrompt le travail en cours et envoie le message en premier, sans confirmation. Si la saisie est vide, utilise le premier message de la file.']]
+  const actions=[['send','Envoyer','Complète la consigne en cours si possible. Sinon, le message attend son tour.'],
+    ['sendNow','Envoyer maintenant','Interrompt le travail en cours et envoie le message en premier, sans confirmation. Si la saisie est vide, ce raccourci agit uniquement si un seul message attend.']]
   host.innerHTML=head('Saisie des messages','Maj + Entrée insère toujours une nouvelle ligne.')+
     actions.map(([id,label,help])=>'<label class="prefBlock"><span class="line wrap"><strong>'+label+
       '</strong><select aria-label="'+label+'" name="'+id+'"></select></span>'+note(help)+'</label>').join('')+

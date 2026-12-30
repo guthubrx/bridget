@@ -37,7 +37,9 @@ Dans **Paramètres > Projets**, choisissez un projet ou l’un de ses dossiers, 
 
 - Dans la mosaïque, cliquez dans la zone voulue. Les autres zones conservent leur mise en forme et leur position de lecture. Seule la zone active permet d’agir.
 - Le carré blanc dans le bouton rouge demande l’arrêt de la réponse identifiée sur ce poste. Confirmez le destinataire. Le bouton reste indisponible après la demande. Vérifiez le résultat dans le fil. Le brouillon et les messages en attente sont conservés.
-- Si vous écrivez pendant le travail, la flèche prépare la suite. **Envoyer maintenant** demande à l’agent de prendre en compte le texte déjà en attente. Certains moteurs ne le reçoivent qu’au tour suivant. Un message accompagné de fichiers attend la fin de la réponse. Si le Bureau ne peut pas confirmer la remise, vérifiez le reçu avant de poursuivre.
+- Pendant le travail, **Entrée** ou la flèche d’envoi complète la consigne quand le destinataire le permet. Si des messages attendent déjà, le nouveau garde sa place dans la file. Les pièces jointes attendent aussi.
+- **⌘ + Entrée** demande l’arrêt et donne la priorité au texte saisi. Le chevron à droite d’un message en attente fait de même pour ce message. Avec plusieurs messages et une saisie vide, choisissez directement son chevron. Le départ attend la confirmation de l’arrêt.
+- Ouvrez la miniature ou l’icône du PDF pour examiner une pièce en attente. Le menu **…** de la réponse donne accès aux détails et à la vérification du reçu.
 
 ## Joindre une capture ou un fichier
 

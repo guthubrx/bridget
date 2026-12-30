@@ -99,17 +99,25 @@ function taken(){
 }
 
 function heldNote(row,control){
+  const caption=heldCaption(row,control)
+  if(!caption)return ''
   const blocked=row.state==='unknown'||row.note
   return '<small class="heldNote'+(blocked?' warn':'')+'">'+
-    (blocked?icon('CircleAlert',13):icon('Clock3',13))+esc(heldCaption(row,control))+'</small>'
+    (blocked?icon('CircleAlert',13):icon('Clock3',13))+esc(caption)+'</small>'
+}
+function heldPiece(f){
+  if(!f.id||f.missing)return '<span class="heldNote warn">'+icon('CircleAlert',14)+esc(f.name)+' indisponible</span>'
+  const image=f.mime?.startsWith('image/')
+  const pdf=f.mime==='application/pdf'||/\.pdf$/i.test(f.name)
+  const name=esc(f.name),id=esc(f.id)
+  const attrs=image?' data-held-image="'+id+'" data-img-file="'+id+'" data-img-name="'+name+'"':' data-tip="'+name+'"'
+  const drawing=image?'<span class="thumbFallback">'+icon('Image',16)+'</span>':
+    pdf?icon('File',23)+'<span class="pdfMark">PDF</span>':icon('Paperclip',17)
+  return '<button type="button" class="bt ico heldPiece'+(pdf?' heldPdf':'')+'" data-act="heldPiece" data-id="'+id+'" aria-label="Ouvrir '+name+'"'+attrs+'>'+drawing+'</button>'
 }
 function heldText(row){
   const text=row.text?'<p dir="auto">'+esc(row.text)+'</p>':''
-  if(!row.files.length)return text
-  const files=row.files.map(f=>f.id&&!f.missing&&f.mime?.startsWith('image/')?
-    '<span class="heldImage" tabindex="0" role="img" aria-label="'+esc(f.name)+'" data-held-image="'+esc(f.id)+'">'+esc(f.name)+'</span>':
-    esc(f.name)).join(', ')
-  return text?text+'<small class="heldNote">'+icon('Paperclip',13)+'<span>'+files+'</span></small>':'<div class="heldFiles" dir="auto">'+files+'</div>'
+  return row.files.length?'<div class="heldContent"><div class="heldFiles">'+row.files.map(heldPiece).join('')+'</div>'+text+'</div>':text
 }
 export function queuePages(page,action){
   if(!page||page.total<=page.size)return ''
@@ -121,12 +129,15 @@ export function queuePages(page,action){
     button(action,'ChevronRight','','Messages suivants.','small',offset+size,offset+size<total?'':'disabled')+
     '</div>'
 }
-function missionNow(f,row){
+function sendHeldButton(f,row){
   const c=f.control
-  return c?.mission&&!c.requested&&row.state==='held'&&!row.note&&row.target===f.target&&
-    !row.wait_turn&&!row.next_choice?.wake&&!row.next_choice?.retryOf&&
-    (c.modelChange?row.next_choice?.after===c.id:!row.next_choice?.after)&&f.waiting.every(w=>w.state==='held')?
-    button('heldNow','Zap','Maintenant','Arrêter la mission et envoyer ce message en premier avec le modèle choisi.','small missionNow',row.id,'data-stop-mission="'+esc(c.id)+'"'):''
+  if(row.state!=='held'||c?.requested)return ''
+  if(c&&(row.note||row.target!==f.target||f.waiting.some(w=>w.state!=='held')))return ''
+  const mission=c?.mission&&!row.wait_turn&&!row.next_choice?.wake&&!row.next_choice?.retryOf&&
+    (c.modelChange?row.next_choice?.after===c.id:!row.next_choice?.after)
+  if(c&&!mission&&!(c.followed&&row.wait_turn||c.local&&!row.wait_turn))return ''
+  return button('heldNow','ChevronUp','',c?'Interrompre et envoyer ce message.':'Envoyer maintenant','small',row.id,
+    mission?'data-stop-mission="'+esc(c.id)+'"':'')
 }
 export function heldList(f){
   const rows=f?.waiting||[]
@@ -134,13 +145,11 @@ export function heldList(f){
   const page=f.waitingPage
   const nav=queuePages(page,'heldPage')
   return nav+'<section class="heldBox" aria-label="Messages en attente">'+
-    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r,f.control)+missionNow(f,r)+'</div>'+
+    rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r,f.control)+'</div>'+
       '<div class="heldActions">'+
-      (r.state==='held'?(i||page?.offset?button('heldFirst','ArrowUp','','Faire passer ce message en premier.','small',r.id):'')+
-        (!f.control||(f.control.followed&&r.wait_turn||f.control.local&&!r.wait_turn)&&!r.note&&!f.control.requested?
-          button('heldNow','Zap','',f.control?'Interrompre la réponse et envoyer maintenant':'Envoyer maintenant','small',r.id):'')+
+      (r.state==='held'?(i||page?.offset?button('heldFirst','ArrowUpToLine','','Faire passer ce message en premier.','small',r.id):'')+
         button('heldEdit','Pencil','','Modifier le message','small',r.id):'')+
-      button('heldRemove','X','','Retirer le message','small',r.id)+'</div></div>').join('')+'</section>'
+      button('heldRemove','X','','Retirer le message','small',r.id)+sendHeldButton(f,r)+'</div></div>').join('')+'</section>'
 }
 async function held(id,operation,more={}){
   const result=await api.held({id,operation,generation:s.f?.generation,...more}).finally(()=>go('reload'))

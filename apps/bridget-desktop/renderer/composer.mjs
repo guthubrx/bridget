@@ -127,6 +127,9 @@ async function stopTurn(id,el){
     if(s.f?.id===f.id)await go('reload')
   }
 }
+function supplementFor(f){
+  return !s.offline&&!f.handoff&&!editor.files.length&&!f.waiting?.length&&!f.control?.requested&&f.control?.supplement||null
+}
 function updateButtons(){
   if(!editor)return
   const {f}=s
@@ -139,12 +142,12 @@ function updateButtons(){
   const review=needsPreview(f)
   const keys=s.prefs?.shortcuts
   const hint=shortcutHint('send',keys)
-  const instant=$('[data-act=sendNow]')
-  instant.hidden=send.hidden||!work||review
-  instant.disabled=!!disabled||!!work?.requested||!f.immediateSend||!(work?.mission||work?.local||work?.followed)
-  instant.dataset.tip=(work?.mission?'Arrêter la mission et envoyer maintenant.':'Interrompre la réponse et envoyer maintenant.')+shortcutHint('sendNow',keys)
-  send.dataset.tip=review?'Vérifier le texte avec Silenio avant envoi.':(queued?'Mettre en attente après la réponse en cours.':'Envoyer le message et les pièces au destinataire choisi.')+hint
-  send.setAttribute('aria-label',review?'Vérifier le texte avec Silenio':queued?'Mettre le message en attente':'Envoyer le message et les pièces au destinataire choisi')
+  const supplement=supplementFor(f)
+  const label=review?'Vérifier le texte avec Silenio avant envoi':supplement?'Compléter la consigne en cours':
+    queued?'Mettre le message en attente':'Envoyer le message et les pièces au destinataire choisi'
+  const now=work&&!review&&!work.requested&&f.immediateSend&&(work.mission||work.local||work.followed)&&shortcutHint('sendNow',keys)
+  send.dataset.tip=label+'.'+hint+(now?' Interrompre et envoyer.'+now:'')
+  send.setAttribute('aria-label',label)
   const pending=work&&(work.requested||stopping.has(work.id))
   paintBlock($('.turnStop'),work?button('stopTurn',pending?'Clock3':'Square','',
     pending?'Arrêt demandé. La fin de la réponse reste à confirmer.':
@@ -154,7 +157,6 @@ function updateButtons(){
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
   for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
     const act=el.dataset.act
-    if(el===instant)continue
     if(act==='stopTurn')el.disabled=!!s.sending||!!pending
     else if(['toggleAutoSpeak','voiceMenu','voiceRouteMenu'].includes(act))el.disabled=!!s.offline||!!s.sending
     else el.disabled=!!s.sending||locked()&&!['transfer','follow'].includes(act)
@@ -169,6 +171,7 @@ function paintHeld(force=false){
   const html=heldList(s.f)
   if(force||editor.held!==html)host.innerHTML=html
   editor.held=html
+  hydrateImageThumbs(host)
 }
 // Ne pas enlever le bouton sous le pointeur entre l’appui et le clic.
 // Comparer au rendu demandé, les vignettes se chargent ensuite dans le bloc.
@@ -378,7 +381,7 @@ function buildComposer(){
     '<div class="line footbar">'+button('attach','Paperclip','',remote()?'Joindre une image de 32 Mio ou un autre fichier de 50 Mio au maximum. Le poste du fil en conserve une copie.':'Joindre une image de 32 Mio ou un fichier de 50 Mio au maximum. Jusqu’à 2 Gio en transfert direct entre postes compatibles.')+
     button('delegate','Workflow','Déléguer','Donner un travail distinct à un sous-agent via Bridget. Le brouillon du fil n’est pas inclus.').replace('<button','<button id="delegate"')+
     '<span class="dictationSlot"></span><span class="voiceBar"></span><span class="silenioBar"></span><span id="draftLamp" aria-live="polite"></span><div class="routebox"></div>'+
-    '<span class="turnStop"></span>'+button('sendNow','Zap','','Envoyer maintenant','instantSend','','hidden','Envoyer maintenant')+
+    '<span class="turnStop"></span>'+
     button('send','ArrowUp','','Envoyer le message et les pièces au destinataire choisi. Entrée.','send').replace('<button','<button id="send"')+'</div></div>'
   const field=$('#msg')
   field.value=f.draft.text
@@ -654,6 +657,8 @@ async function sendNow(){
   if(locked())throw Error('Envoi immédiat indisponible hors connexion. Le brouillon reste ici.')
   if(!f?.immediateSend)throw Error('Mettez à jour le Bureau du poste pour envoyer immédiatement.')
   if(!$('#msg').value.trim()&&!editor.files.length&&!editor.refs.length){
+    if((f.waitingPage?.total??f.waiting?.length)>1)
+      throw Error('Plusieurs messages attendent. Utilisez le chevron du message à envoyer.')
     const first=f.waiting?.[0]
     const button=$('.heldRow [data-act=heldNow]')
     if(first&&(!f.waitingPage||first.id===f.waitingPage.first)&&!first.note&&first.target===f.target&&button?.dataset.id===first.id&&!button.disabled)return go('heldNow',first.id,button)
@@ -673,6 +678,7 @@ async function send(pieceChoice=null,immediate=null){
   if(!editor||s.sending||$('#send').disabled)return
   guardText($('#msg').value)
   const ed=editor,f=s.f
+  const supplement=!immediate&&!pieceChoice&&supplementFor(f)
   if(s.offline&&needsPreview(f))throw Error('Reconnectez ce poste pour vérifier le texte avec Silenio. Le brouillon reste ici.')
   // Les changements de fil attendent la fin de l’enregistrement, jamais la réponse de l’agent.
   let settled
@@ -725,7 +731,7 @@ async function send(pieceChoice=null,immediate=null){
       return
     }
     const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope,
-      editorMs:performance.now()-clicked,reviewRoute:true,pieceChoice,...(inlineDraft?{inlineDraft:true}:{}),...(immediate?{immediate}:{}),...(ed.files.length?{reviewPieces:true}:{})})
+      editorMs:performance.now()-clicked,reviewRoute:true,pieceChoice,...(inlineDraft?{inlineDraft:true}:{}),...(immediate?{immediate}:{}),...(supplement&&!scope?{supplement}:{}),...(ed.files.length?{reviewPieces:true}:{})})
     // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
     await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
     field.value=''
@@ -756,6 +762,8 @@ async function send(pieceChoice=null,immediate=null){
       }
       if(result?.problem)toast(result.problem,true)
       else if(result?.requested)toast('Arrêt demandé. Envoi dès l’arrêt effectif.')
+      else if(result?.paused)toast('Cette précision reste en pause. Vérifiez le message en attente.',true)
+      else if(result?.sent===false)toast('Remise à vérifier. Aucun renvoi automatique.',true)
       else if(result?.queueWarning)toast('Seuil de la file dépassé. Message enregistré en attente.')
       if(result?.pieceChoice){
         await giveBack(false)

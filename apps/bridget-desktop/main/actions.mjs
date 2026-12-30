@@ -615,13 +615,24 @@ export class Actions {
         'Impossible d’interrompre ce travail. Votre brouillon est conservé.')
     }
     if(immediate)checkImmediate()
+    // La touche Entrée propose une précision à la seule réponse affichée.
+    // Les anciens clients et les envois hors ligne gardent leur contrat.
+    const supplement=q.supplement
+    const checkSupplement=()=>{
+      const active=this.control(store.thread(f.id))
+      requireThat(!immediate&&!held&&!delegating&&!beforeStop&&!q.scope&&f.handoff==null&&
+        q.version===store.getThread(f.id).version&&active?.supplement===supplement,
+        'La réponse ou le brouillon a changé. Relisez le fil avant d’envoyer.')
+      return active.id
+    }
+    if(supplement)checkSupplement()
     const enqueue=async pendingTask=>{
       // La lecture peut rendre la main à une autre fenêtre. Revalider le
       // destinataire, les options et la saisie avant de les engager ensemble.
       const pending=this.queueCheck(project,f.id)
       const route=pending?this.deliveryChoice(f.id):null
       const check=pending?await pending:null
-      let decision
+      let decision,guide
       const row=this.storeSubmission(()=>store.transaction(()=>{
         if(pendingTask)requireThat(permitted()&&!this.occupied(f.id,true)&&
           lastTask(store,read(),agent,opts,payload.reference)?.task===pendingTask,staleChoice)
@@ -636,6 +647,8 @@ export class Actions {
             throw Error('Limite de '+n+' message'+(n>1?'s':'')+' en attente atteinte. Attendez une remise ou modifiez le seuil. Votre brouillon est conservé.')
           }
         }
+        if(supplement&&!pendingTask&&!files.length&&!nextChoice&&!store.waiting.has(f.id))
+          guide=checkSupplement()
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
           deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask}:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
         // Une coupure avant l’ordre d’arrêt ne doit jamais convertir le geste en envoi ordinaire.
@@ -656,6 +669,22 @@ export class Actions {
         }catch(error){
           // Le brouillon a été transféré dans la file. Ne jamais en créer une deuxième copie.
           return this.pauseImmediate(row,error)
+        }
+      }
+      if(guide){
+        // Le brouillon appartient désormais à la file. Ne jamais le recréer
+        // après une coupure, ni renvoyer une précision dont la remise est incertaine.
+        try{
+          const answer=await this.pushHeld(store.waiting.one(key),{thread:f.id,target:f.target,text,control:guide})
+          return {key,thread:f.id,...answer,...decision}
+        }catch(error){
+          const left=store.waiting.find(f.id,key)
+          return {waiting:key,thread:f.id,problem:left?.note||error.message}
+        }finally{
+          if(store.db.isOpen){
+            this.emit({type:'text',thread:f.id})
+            this.release(f.id)
+          }
         }
       }
       if(pendingTask)this.waitForSession(row)
@@ -1133,7 +1162,7 @@ export class Actions {
   control(f){
     if(f.archived||f.custody!=='active')return null
     const {store}=this
-    const [job,other]=store.all(`SELECT key,kind,phase,task,child,payload FROM jobs
+    const [job,other]=store.all(`SELECT key,kind,phase,task,child,payload,json_extract(details,'$.round') AS round FROM jobs
       WHERE thread=? AND kind IN ('mission','local') AND phase IN ('working','decision','accepted','emitted')
       AND json_extract(payload,'$.target')=? LIMIT 2`,f.id,f.target)
     if(other)return null
@@ -1144,12 +1173,15 @@ export class Actions {
       const mission=job.kind==='mission'&&job.phase==='working'&&uuid(job.task)
       if(changesModel(job,runtime(store,f).options))return {id:job.key,requested,now:false,modelChange:true,mission}
       if(local&&!job.payload.protectedReply)return {id:job.key,requested,now:true,local:true}
-      return {id:job.key,requested,mission,now:!local&&job.phase==='working'&&!!job.child}
+      // L'adresse peut changer pendant une reprise de la même conversation.
+      const supplement=mission&&!requested&&uuid(job.child)?JSON.stringify([job.key,job.task,job.round,job.child]):null
+      return {id:job.key,requested,mission,now:!local&&job.phase==='working'&&!!job.child,supplement}
     }
     if(!f.origin||!enabled(store,store.must('projects',f.project),'bridget'))return null
     const live=followedTurn(this.archive,f)
     if(!live?.id)return null
-    return {id:live.id,followed:true,now:true,requested:store.pref('stop:'+f.id)?.id===live.id}
+    const requested=store.pref('stop:'+f.id)?.id===live.id
+    return {id:live.id,followed:true,now:true,requested,supplement:requested?null:live.id}
   }
   async stop(thread,id,reserve){
     const f=this.store.thread(thread)

@@ -1620,3 +1620,61 @@ test('un changement de titulaire ne donne aucun droit de départ au courrier en 
   assert.equal(calls.length,0)
   assert.equal(s.waiting.list(f.id).length,1)
 })
+
+test('la saisie complète le travail courant une seule fois sans arrêter ni changer de mission',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const job=await e.send(f,'Commence')
+  const supplement=e.actions.control(s.thread(f.id)).supplement
+  assert.ok(supplement)
+  for(const later of [false,true]){
+    const text=later?'Ajoute une conclusion':'Vérifie aussi le plan'
+    const key=randomUUID()
+    e.state.reply=a=>({status:'accepted',id:a.id,delivery_mode:later?'queued_next_turn':'steer'})
+    const result=await e.actions.send({key,thread:f.id,target:f.target,version:s.getThread(f.id).version,text,supplement})
+    assert.equal(result.sent,true)
+    assert.equal(result.later,later)
+    assert.equal(s.waiting.has(f.id),false)
+    const message=s.thread(f.id).messages.at(-1)
+    assert.equal(message.meta.during,later?'next':'now')
+    assert.equal(message.meta.receipt,key)
+    assert.equal(message.job,job.key)
+    assert.equal(message.body,text)
+    assert.equal(e.calls.at(-1)[1].to,e.state.child)
+    assert.equal(e.calls.at(-1)[1].intent,'steer')
+  }
+  assert.deepEqual(e.calls.slice(1).map(c=>c[0]),['bridget_send','bridget_send'])
+  assert.equal(s.job(job.key).phase,'working')
+})
+
+test('la saisie conserve les pièces et la file existante dans l’ordre sans interrompre',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  await e.send(f,'Travail en cours')
+  const send=(text,supplement)=>e.actions.send({key:randomUUID(),thread:f.id,target:f.target,version:s.getThread(f.id).version,text,supplement})
+  const {supplement}=e.actions.control(s.thread(f.id))
+  const files=[{id:randomUUID(),name:'Relevé.pdf'}]
+  s.draft(f.id,s.getThread(f.id).version,{text:'Voir le relevé',files})
+  await send('Voir le relevé',supplement)
+  await send('Puis la façade',supplement)
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.text),['Voir le relevé','Puis la façade'])
+  assert.deepEqual(s.waiting.first(f.id).files,files)
+  assert.equal(e.calls.length,1)
+})
+
+test('une précision ne change pas de destinataire et une remise incertaine ne repart pas',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const job=await e.send(f,'Travail en cours')
+  const send=supplement=>e.actions.send({key:randomUUID(),thread:f.id,target:f.target,version:s.getThread(f.id).version,text:'Ajoute le plan',supplement})
+  const current=()=>e.actions.control(s.thread(f.id)).supplement
+  const old=current()
+  s.run('UPDATE jobs SET child=? WHERE key=?',randomUUID(),job.key)
+  await assert.rejects(send(old),/changé/)
+  assert.equal(e.calls.length,1)
+  assert.equal(s.waiting.has(f.id),false)
+  e.state.reply=()=>{throw Error('coupure')}
+  const result=await send(current())
+  assert.ok(result.problem)
+  assert.equal(s.waiting.first(f.id).state,'unknown')
+  assert.equal(s.getThread(f.id).draft.text,'')
+  await e.actions.release(f.id)
+  assert.equal(e.calls.length,2)
+})
