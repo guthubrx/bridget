@@ -3,7 +3,7 @@ import { all,state as s,register,go,toast,fail,agent } from './ui.mjs'
 import { stations,documentAction } from './client.mjs'
 import { here,opened,checkTile,destination,caption } from './tiles.mjs'
 import { same,token,leaves,selection,lookup } from './board.mjs'
-import { citedDocument,safeRelative,visualPath,reportTarget,isVisual } from './code-text.mjs'
+import { citedDocument,safeRelative,visualPath,reportTarget,isVisual,formatted } from './code-text.mjs'
 import { createBrowser } from './browser-tile.mjs'
 import { createReader } from './code-reader.mjs'
 import { createPreview,watchFiles } from './code-preview.mjs'
@@ -81,8 +81,14 @@ export function documentRef(el){
   }
   const report=docEntry(el)?.ref
   if(report?.kind==='report'){
-    const path=reportTarget(report.path,el.dataset.id)
+    const relative=!report.path.startsWith('/')
+    const path=reportTarget(relative?'/'+report.path:report.path,el.dataset.id)
     if(!path)throw Error('Ce lien ne désigne pas un fichier du bilan.')
+    if(relative){
+      if(/^(?:file:|\/)/i.test(el.dataset.id))throw Error('Ouvrez ce lien absolu depuis le message d’origine.')
+      const local=path.slice(1)
+      return {...report,kind:isVisual(local)?'visual':formatted(local)?'report':'file',path:local,line:1}
+    }
     return {...report,kind:isVisual(path)?'visual':'report',parent:report.path,path}
   }
   const doc=citedDocument(el.dataset.id,s.p,s.projects,s.f.id)
@@ -104,7 +110,8 @@ export function startDocuments(root,layout,display,open){
     const reuse=(preview(ref)||ref.event)?cells.findIndex(cell=>preview(selection(cell))):-1
     await open(ref,slot?.index??(reuse>=0?reuse:b.focus),slot||reuse>=0||cells.length>=4?'center':'right')
     if(reload===true&&slot)await items.get(token(ref))?.reload?.()
-    if(ref.event&&el.dataset.publication)items.get(token(ref))?.activate?.()
+    if(ref.event&&el.dataset.publication||ref.kind==='visual'&&ref.thread&&s.p.linkedFiles&&/\.html?$/i.test(ref.path))
+      items.get(token(ref))?.activate?.()
     if(el.dataset.act==='link')return items.get(token(ref))?.visit(el.dataset.id)
     if(ref.kind==='browser'&&el.dataset.id)items.get(token(ref))?.suggest?.(el.dataset.id)
     if(ref.line)items.get(token(ref))?.reveal?.(ref.line)

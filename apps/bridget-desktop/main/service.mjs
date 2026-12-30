@@ -391,9 +391,10 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
         await Promise.race([initialProbe,new Promise(r=>setTimeout(r,300).unref())])
       }
       const tree=s.tree()
-      const reports=await workspace.publishedReports()
+      const {reports,linkedFiles}=await workspace.publishedReports()
       const projects=tree.projects.map(row=>{
         const rule=reports.get(row.id),project=withoutIdentity(row)
+        if(linkedFiles)return {...project,linkedFiles:true}
         return rule?{...project,reportFolders:[rule.alias,rule.root]}:project
       })
       return {...tree,uploadRoomV1:true,marks:readMarks(s),projects,silenio:silenio.snapshot()}

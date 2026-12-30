@@ -1,4 +1,4 @@
-import { safeRelative,isVisual,isTextCopy,isMarkdown,isReportText } from './code-text.mjs'
+import { safeRelative,isVisual,isTextCopy,isMarkdown,isReportText,formatted } from './code-text.mjs'
 
 // Une référence ne contient que les clés pour rouvrir une vue. Aucun texte ni
 // donnée de saisie n'entre dans une disposition, même à la restauration.
@@ -22,7 +22,7 @@ const ref=r=>{
   const kind=r.kind
   if(kind==='visual'||kind==='report'){
     check(typeof r.path==='string'&&safeRelative(r.path.replace(/^\//,'')))
-    check(kind==='visual'?isVisual(r.path):r.path.startsWith('/')&&isReportText(r.path))
+    check(kind==='visual'?isVisual(r.path):formatted(r.path)||r.path.startsWith('/')&&isReportText(r.path))
     if(r.thread!==undefined||kind==='report'||r.parent!==undefined)
       check(typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
     if(r.parent!==undefined)check(typeof r.parent==='string'&&r.parent.startsWith('/')&&isMarkdown(r.parent)&&

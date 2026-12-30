@@ -2,6 +2,8 @@ import { $,state as s,api,storage,menuAction,popup,register,toast,go,fail,hideHi
 import {browser,remote,current} from './client.mjs'
 import {families,linkType,preferred,rememberLink,documentLimit} from './link-choice.mjs'
 import {fileFor,chooseCopy,hasCopy} from './linked-file.mjs'
+import {formatted,isOffice} from './code-text.mjs'
+import {externalReport} from './report-view.mjs'
 
 const selector='[data-act=sourcePath],[data-act=link],[data-act=showBrowser][data-url],[data-act=file][draggable=true],[data-act=showFile]'
 // Réserver l'onglet pendant le clic. Aucun chemin privé dans l'URL.
@@ -53,7 +55,9 @@ async function system({type,url,ref}){
     const data=await fileFor(ref)
     if(type==='image'?!data.src:type==='pdf'?!data.pdf:typeof data.text!=='string')throw Error('Ce document est illisible. Vérifiez le format du fichier.')
     if(type==='html'&&new TextEncoder().encode(data.text).length>documentLimit(type))throw Error('Cette page dépasse 12 Mio.')
-    const content={type,name:data.name,text:data.text,src:data.src,pdf:data.pdf}
+    const content=ref.kind==='report'&&formatted(ref.path)?
+      {type:'html',name:data.name,text:await externalReport(ref.path,data.text)}:
+      {type,name:data.name,text:data.text,src:data.src,pdf:data.pdf}
     if(viewer)return await viewer.show(content)
     return api.openDocument(content)
   }catch(error){
@@ -141,7 +145,7 @@ export function startLinks(reference,show){
         row('system','ExternalLink','Ouvrir dans le navigateur système',browser?'Ouvrir dans un nouvel onglet.':'Utiliser le navigateur par défaut du Mac.')+
         row('pane','PanelRight','Ouvrir dans le volet de droite','Garder la conversation visible.')+'<hr>'+
         row('copy','Copy','Copier le lien','Copier l’adresse complète.')+
-        (outside?row('choose','FolderOpen','Choisir une copie sur cet appareil','Lire localement un fichier du même nom jusqu’au prochain rechargement.'):
+        (outside?(item.ref?.kind==='report'||isOffice(item.ref?.path)?'':row('choose','FolderOpen','Choisir une copie sur cet appareil','Lire localement un fichier du même nom jusqu’au prochain rechargement.')):
           item.ref&&!remote()?row('finder','Folder','Afficher dans le Finder','Sélectionner le fichier du projet sur ce Mac.'):''),
         'linkMenu',event.clientX||event.clientY?{x:event.clientX,y:event.clientY}:{x:r.left,y:r.bottom})
       pending={...item,menu,thread:s.f?.id,project:s.p?.id,post:current?.id}

@@ -15,7 +15,7 @@ export async function fileFor(r){
   if(data?.src&&!/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(data.src))throw Error('Image non reconnue.')
   if(!data||data.path!==r.path)throw Error('Le poste ne confirme pas ce fichier.')
   if(r.kind==='visual'&&data.text!==undefined&&!/\.html?$/i.test(r.path))throw Error('Image non reconnue.')
-  if((data.pdf||/\.pdf$/i.test(r.path))&&(!/\.pdf$/i.test(r.path)||!data.pdf?.startsWith('JVBERi0')))throw Error('PDF non reconnu.')
+  if((data.pdf||linkType(r.path)==='pdf')&&(linkType(r.path)!=='pdf'||!data.pdf?.startsWith('JVBERi0')))throw Error('PDF non reconnu.')
   return data
 }
 export function chooseCopy(r){

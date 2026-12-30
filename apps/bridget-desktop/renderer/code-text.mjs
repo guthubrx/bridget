@@ -1,13 +1,17 @@
 // Les chemins envoyés par un agent ne sont que des références proposées.
-// Le service répète le contrôle sous la racine du projet au moment de lire.
+// Le service vérifie le projet ou la citation sur le poste au moment de lire.
 export function safeRelative(path){
   return typeof path==='string'&&path.length<=4096&&!/[\p{Cc}\p{Cf}\\]/u.test(path)&&
     path.split('/').every(part=>part&&!part.startsWith('.'))
 }
-export const isVisual=path=>/\.(?:png|jpe?g|webp|gif|pdf|html?)$/i.test(path)
+export const isOffice=path=>/\.(?:docx?|xlsx?|pptx?|odt|ods|odp|rtf)$/i.test(path)
+export const isVisual=path=>isOffice(path)||/\.(?:png|jpe?g|webp|gif|pdf|html?)$/i.test(path)
 export const isMarkdown=path=>/\.(?:md|markdown)$/i.test(path)
+export const isDiagram=path=>/\.(?:mmd|mermaid)$/i.test(path)
+export const isTable=path=>/\.(?:tsv|csv)$/i.test(path)
+export const formatted=path=>isMarkdown(path)||isDiagram(path)||isTable(path)||/\.svg$/i.test(path)
 export const markdownLinks=()=>/!?\[([^\]\n]{1,250})\]\((?:<([^<>\r\n]{1,2048})>|([^)\s]{1,2048}))\)/g
-export const isReportText=path=>isMarkdown(path)||/\.(?:txt|csv|tsv|json|log|patch|diff|rs)$/i.test(path)
+export const isReportText=path=>formatted(path)||/\.(?:txt|json|log|patch|diff|rs|xml|ya?ml|toml|ini|css|scss|js|mjs|jsx|tsx?|py|go|java|cpp|c|h|sql|sh|vue|svelte|rb|php|tex|rst)$/i.test(path)
 // Un seul niveau de pièces liées au bilan. Le poste vérifie à nouveau
 // la citation et la racine de publication à chaque ouverture.
 export function reportTarget(parent,value){
@@ -56,6 +60,17 @@ export function isTextCopy(path){
 export function citedDocument(value,current,projects,thread){
   const pos=parsePath(value)
   if(!pos||!current?.root)return null
+  // Les liens de lecture restent sur le poste du fil, même lorsque le
+  // dossier personnel ou un second dépôt recouvre une partie du chemin.
+  if(current.linkedFiles&&pos.line===1){
+    const {path}=pos
+    const absolute=path.startsWith('/')
+    if(safeRelative(absolute?path.slice(1):path)){
+      if(isVisual(path))return {id:current.id,kind:'visual',path}
+      if(formatted(path)||(absolute&&!underRoot(pos,current.root)&&isReportText(path)))
+        return {id:current.id,kind:'report',thread,path}
+    }
+  }
   // Même poste, racine exacte la plus précise. Jamais de recherche par nom.
   let owner=current
   if(pos.path.startsWith('/')){

@@ -441,3 +441,10 @@ body:not(.browser) #diffusion header{padding-left:88px}
 .actorRow:has(>.inlineName) :is(.agentLines,.agentTools){visibility:hidden}
 #desktop .actorRow>.inlineName{position:absolute;inset-inline:30px 5px;top:50%;transform:translateY(-50%);width:calc(100% - 35px);min-width:0;height:30px;padding:3px 6px;font:inherit;z-index:2;background:var(--surface);color:var(--text);border:1px solid var(--accent);border-radius:6px;outline-offset:0;outline-width:1px}
 #desktop #popup [data-act="deleteConversation"]{color:var(--err)}
+
+.diagramMeasure{position:fixed;left:-2000px;top:0;width:900px;height:640px;visibility:hidden;pointer-events:none}
+.reportBody .reportVector{display:block;width:100%;height:auto;margin:12px auto}
+.renderArea .reportData{max-width:none;overflow-wrap:normal;padding:0}
+.reportData table{min-width:100%;font-size:.875rem;border-collapse:collapse}
+.reportData th{position:sticky;top:0;background:var(--panel);z-index:1}
+.reportData :is(td,th){white-space:pre;padding:7px 12px;border-bottom:1px solid var(--border);text-align:left}
