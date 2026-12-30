@@ -392,6 +392,7 @@ try{
     }finally{window.fetch=original}
   }),{counts:{changes:2,draft:1},value:42,warning:true,locked:false})
   await checkReading(page)
+  await checkOperations(page)
   // L'horloge simulée s'applique à toutes les pages du même contexte, même
   // après fermeture de la page qui a avancé le temps. Garder les mesures réelles.
   const clock=await page.evaluateHandle(()=>[performance.now,requestAnimationFrame])
@@ -1072,6 +1073,77 @@ async function checkSidebar(page,from,to){
     }finally{window.fetch=original}
   },{from,to})
   assert.deepEqual(check,{before:true,refused:true,waiting:true,atRefresh:true,after:true})
+}
+
+// Le journal s'allonge pendant que la personne lit une ancienne opération.
+async function checkOperations(page){
+  const result=await page.evaluate(async()=>{
+    const {state}=await import('./ui.mjs')
+    const {renderConversation}=await import('./conversation.mjs')
+    const original=state.f,request=window.fetch
+    const details={steps:62,more:true,lines:['Exécution : compte technique','Alertes : journal incomplet'],machine:'monordinateur'}
+    const job={key:'journal-test',kind:'mission',payload:{name:'Alice'},events:[],details,phase:'working',started:Date.now()}
+    const question={id:90101,role:'user',body:'Vérifier',job:job.key,time:job.started,meta:{},files:[]}
+    const box=()=>document.querySelector('.feed [data-record="journal-test"]')
+    const list=()=>box().querySelector('.stepList')
+    const read=()=>list().querySelector('[data-event="52"]')
+    const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+    const offsets=[]
+    window.fetch=(url,options)=>{
+      if(url==='./api'&&options.body?.includes('journal-test')){
+        const {name,params}=JSON.parse(options.body)
+        if(name==='steps'){
+          const {offset}=params
+          offsets.push(offset)
+          const count=Math.min(50,details.steps-offset)
+          const rows=Array.from({length:count},(_,i)=>({id:offset+i+1,kind:'tool',label:'Lecture '+(offset+i+1)}))
+          return Promise.resolve(Response.json({ok:true,value:{rows,next:offset+count<details.steps?offset+count:null}}))
+        }
+        if(name==='stepDetail')return Promise.resolve(Response.json({ok:true,value:{text:'Mesure '+params.event}}))
+      }
+      return request(url,options)
+    }
+    try{
+      state.f={...original,id:job.key,hasNewer:true,messages:[question],jobs:[job]}
+      renderConversation()
+      const text=box().closest('.liveActivity').innerText
+      const clear=text.includes('Alice sur le Mac')&&text.includes('journal incomplet')&&!text.includes('compte technique')&&!text.includes('Sous-agent')
+      box().open=true
+      await frame()
+      list().scrollTop=list().scrollHeight
+      await frame()
+      read().open=true
+      await frame()
+      list().scrollTop=640
+      await frame()
+      const position=list().scrollTop
+      details.steps++
+      renderConversation()
+      await frame()
+      const kept=box().open&&read().open&&read().innerText.includes('Mesure 52')&&list().scrollTop===position&&position>0
+      list().scrollTop=list().scrollHeight
+      details.steps++
+      renderConversation()
+      await frame()
+      const following=list().scrollHeight-list().clientHeight-list().scrollTop<2
+      job.phase='finished'
+      job.result=90102
+      job.ended=Date.now()
+      state.f.messages.push({...question,id:job.result,role:'assistant',body:'Vérifié.'})
+      renderConversation()
+      await frame()
+      const visible=box().open&&list().clientHeight>0&&read().open&&!list().querySelector('[data-page]')
+      box().open=false
+      details.steps--
+      renderConversation()
+      return {clear,kept,following,visible,closed:!box().open,offsets,rows:list().querySelectorAll('.archivedStep').length}
+    }finally{
+      window.fetch=request
+      state.f=original
+      renderConversation({end:true})
+    }
+  })
+  assert.deepEqual(result,{clear:true,kept:true,following:true,visible:true,closed:true,offsets:[0,50,62,63],rows:63})
 }
 
 // Simuler des arrivées dans la vue, sans écrire dans l'historique du poste.

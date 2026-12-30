@@ -70,6 +70,9 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .transcript summary,.elapsed{display:flex;align-items:center;list-style:none;gap:6px;cursor:pointer;font-weight:545}
 .elapsed{cursor:default}
 .activity>summary{min-height:23px}
+.activity>summary:has(.workAgent),.elapsed:has(.workAgent),.liveHead{flex-wrap:wrap}
+.transcript .workAgent{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.workAgent::after{content:" ·";color:var(--muted)}
 .transcript summary:hover{color:var(--text)}
 .transcript summary span{flex:none}
 .transcript details[open]>summary>svg:first-child{transform:rotate(90deg)}
@@ -82,6 +85,13 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .activityBody>*+*{margin-top:10px}
 .progressNote time{float:right;padding:0 0 4px 8px}
 .activityBody .ops{color:var(--muted);padding:3px 0}
+.liveActivity>.ops{margin:0}
+.stepList,.storyDetail{max-height:min(392px,48dvh);overflow-y:auto;scrollbar-color:auto}
+:is(.stepList,.storyDetail)::-webkit-scrollbar{width:8px}
+:is(.stepList,.storyDetail)::-webkit-scrollbar-thumb{background:var(--scroll-thumb,var(--border-strong));border-radius:8px}
+:is(.stepList,.storyDetail)::-webkit-scrollbar-thumb:hover{background:var(--scroll-thumb-hover,var(--accent))}
+.stepList>.archivedStep{margin:2px 0}
+.stepList>.archivedStep>summary{padding-right:5px}
 .ops .publicStep{font-size:.75rem;margin:6px 0 4px 14px;min-width:0}
 .ops .publicStep span{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ops pre{font-size:.75rem;max-height:300px}

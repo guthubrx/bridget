@@ -9,7 +9,8 @@ import { mountResults,publications,startResults } from './results.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,messageTime,duration,
   done,note,toast,enabled,formDialog,area,clamp,fail } from './ui.mjs'
-import { otherMessage,priorActivity,sourceNotice,wiredSteps,ensureVisibleInFeed } from './history.mjs'
+import { otherMessage,priorActivity,sourceNotice,rememberSteps,wiredSteps,ensureVisibleInFeed } from './history.mjs'
+import { displayMachine } from './subscriptions.mjs'
 import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
 import { prose,userProse } from './prose.mjs'
@@ -134,7 +135,7 @@ function maybePrepareBrief(){
   preparedBriefs.add(key)
   api.prepareBrief({id:last.id}).catch(()=>{})
 }
-const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload.name||''
+const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload?.name||''
 
 const pendingImages=new Map()
 export async function loadImageSrc(projectId,fileId){
@@ -208,27 +209,34 @@ function publicActivity(j){
   const {reported:reportedDuration,milliseconds}=turnDuration(j)
   const dt=duration(milliseconds)
   const times='<time>'+(j.ended?'':'Demande à ')+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
-  const publicLines=(j.details.lines||[]).map(line=>'<p>'+esc(line)+'</p>').join('')
+  const lines=j.details.lines||[]
+  const diagnostics=/^(?:Exécution|Dépôt|Commits|Clôture)\s*:/u
+  const publicLines=lines.filter(line=>diagnostics.test(line)).map(line=>'<p>'+esc(line)+'</p>').join('')
+  const notices=lines.filter(line=>!diagnostics.test(line)).map(note).join('')
   const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
-  if(!events.length&&!reported&&!publicLines&&!j.ended)return ''
+  if(!events.length&&!reported&&!lines.length&&!j.details.steps&&!j.ended)return ''
   const segments=publishedSteps(events,{key:j.key,live:!j.ended&&j.phase==='working',openStates,voice:phraseControls})
-  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Depuis la demande · '+dt
+  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Depuis '+dt
   const full=j.details.steps&&(j.details.more||j.details.steps>(j.events||[]).length)
-  const details=full?'<details class="ops" data-record="'+esc(j.key)+'"><summary data-tip="Ouvrir les opérations conservées par Bridget, par pages de cinquante.">'+
+  const details=full?'<details class="activity ops" data-record="'+esc(j.key)+'" data-total="'+Number(j.details.steps)+'"><summary data-tip="Faire défiler les opérations enregistrées. Rien ne sera relancé.">'+
     icon('ChevronRight',14)+'Détail des opérations · '+j.details.steps+'</summary><div class="activityBody"></div></details>':''
-  const body=(reported?note(reported):'')+publicLines+segments+details+
+  const technical=publicLines||reported?disclosure('tech-'+j.key,'<span>Détails techniques</span>',
+    '<div class="activityBody">'+(publicLines||note(reported))+'</div>','activity liveAll','Compte, modèle et conditions d’exécution de cette demande.'):''
+  const body=segments+details+technical+
     (j.details.journalPartial?note('Bridget a signalé un extrait incomplet. Seules les opérations reçues figurent ici.'):'')+
     (j.details.journalUnavailable?note('Le journal de cet agent n’est pas accessible. Les éléments déjà reçus sont conservés.'):'')
   const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur le poste du fil.':'Durée entre l’envoi et le dernier état observé sur le poste du fil.')+
     ' Déplier pour lire les messages d’avancement et les outils publiés pour cette demande.'
-  const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="Depuis la demande · "':''
-  const summary='<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
+  const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="Depuis "':''
+  const machine=j.details.machine
+  const station=machine==='monordinateur'?'le Mac':machine&&displayMachine(machine)
+  const name=botName(j)
+  const who=name&&station?name+' sur '+station:name||station
+  const summary=(who?'<span class="workAgent">'+esc(who)+'</span>':'')+'<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
   if(!j.ended){
-    const extra=(reported?note(reported):'')+publicLines+details
-    return '<div class="liveActivity">'+segments+'<div class="liveHead">'+summary+'</div>'+
-      (extra?disclosure(j.key,'<span>Agent et machine</span>','<div class="activityBody">'+extra+'</div>','activity liveAll',help):'')+'</div>'
+    return '<div class="liveActivity"><div class="liveHead">'+summary+'</div>'+notices+body+'</div>'
   }
-  return body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>'
+  return notices+(body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>')
 }
 function files(list=[]){
   if(!list.length)return ''
@@ -313,7 +321,7 @@ function active(j){
     '<div class="line wrap jobActions">'+button('receipt',intervention?'MessageCircleQuestion':'ListChecks',intervention?'Examiner la demande':'Détails',
       'Ouvrir les éléments vérifiés et les décisions disponibles pour ce travail.','small '+(intervention?'ask':'outlined'),j.key)+
     (canInspect?button('inspect','RefreshCw','Vérifier','Relire le reçu sans renvoyer de message.','small',j.key):'')+
-    (j.child&&!done(j)?button('guide','MessageSquareText','Préciser au sous-agent','Adresser une précision à ce sous-agent uniquement.','small',j.key):'')+
+    (j.child&&!done(j)?button('guide','MessageSquareText','Préciser la consigne','Adresser une précision à l’agent chargé de cette mission.','small',j.key):'')+
     (quota&&canCancel&&!j.details.replaced&&j.kind==='mission'?button('switchAccount','Shuffle','Changer de compte','Refaire cette demande tout de suite sur un autre compte. Le nouvel agent reçoit un résumé de la conversation. Le travail déjà écrit reste dans son dossier.','small outlined',j.key):'')+
     (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
     (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+'</div></article>'
@@ -411,6 +419,7 @@ export function renderConversation({end=false,earlier=false}={}){
   const host=$('.feed'),f=s.f
   if(!f)return
   const near=atBottom(host),previous=host.scrollTop,old=host.scrollHeight
+  const reading=rememberSteps(host)
   // Si les premières étapes quittent la fenêtre d'historique, suivre le
   // passage lu même quand sa position dans le document change.
   const top=host.getBoundingClientRect().top
@@ -442,7 +451,7 @@ export function renderConversation({end=false,earlier=false}={}){
     ()=>s.f?.id===f.id&&target()?.address===a.address&&s.p?.id===a.project&&enabled('bridget',s.p))
   mountResults(host,f,speakMessage)
   markWork()
-  wiredSteps(host,f,{openStates,voice:phraseControls,afterStory:part=>{hydrateImageThumbs(part,f.project);keepOpen(part)}})
+  wiredSteps(host,f,{reading,openStates,voice:phraseControls,afterStory:part=>{hydrateImageThumbs(part,f.project);keepOpen(part)}})
   hydrateImageThumbs(host,f.project)
   wireInteractiveProse(host,f.project)
   mountMinimap($('.chat'),host)
@@ -464,6 +473,7 @@ function keepOpen(host){
     d.addEventListener('toggle',()=>{
       if(!d.isConnected)return
       if(d.open){
+        if(openStates.has(d.dataset.collapse))return
         openStates.add(d.dataset.collapse)
         ensureVisibleInFeed(d)
       }else openStates.delete(d.dataset.collapse)
@@ -1090,8 +1100,8 @@ export function startConversation(){
       }finally{if(b)b.disabled=false}
     },
     cancelWork:key=>intervene(key,'cancel'),switchAccount:key=>intervene(key,'switch'),
-    guide:key=>formDialog('Préciser la consigne du sous-agent',area('text','Précision à transmettre (64 Kio maximum)','','required')+
-      note('Seul le sous-agent de cette mission recevra le message. Votre brouillon principal reste indépendant.'),
+    guide:key=>formDialog('Préciser la consigne',area('text','Précision à transmettre (64 Kio maximum)','','required')+
+      note('Seul l’agent chargé de cette mission recevra le message. Votre brouillon principal reste indépendant.'),
       'Transmettre',v=>intervene(key,'guide',{text:v.text})),
     intervene:({key,operation,args})=>intervene(key,operation,args)
   })

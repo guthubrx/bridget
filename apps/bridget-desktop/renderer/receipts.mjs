@@ -197,7 +197,7 @@ function details(j){
     (j.phase==='unknown'&&j.kind!=='delegate'?
       note('Pour un autre travail, ouvrez un fil vide. Cette demande reste suivie ici.')+
       button('new','SquarePen','Ouvrir un autre fil','Ouvrir un fil vide avec le même agent. Aucun message ne sera transmis.','small outlined',b.target):'')+
-    (!done(j)&&j.task?'<div class="line wrap">'+(j.child?button('guide','MessageCircle','Préciser au sous-agent','Donner une précision au sous-agent chargé de cette mission.','small outlined',j.key):'')+
+    (!done(j)&&j.task?'<div class="line wrap">'+(j.child?button('guide','MessageCircle','Préciser la consigne','Adresser une précision à l’agent chargé de cette mission.','small outlined',j.key):'')+
     button('cancelWork','Square','Arrêter','Demander un arrêt explicite puis attendre son reçu.','small danger',j.key)+'</div>':'')
 }
 function formatTimingMs(ms){
@@ -469,7 +469,7 @@ export function startReceipts(){
     async finishConfirmation(){closeDialog();await go('reload');if(s.panel?.type==='directory')await go('renderPanel')},
     async copyReceipt(key){
       const j=await api.receipt({key})
-      const refs=[['Demande',j.key],['Mission',j.task],['Message',j.remoteId],['Sous-agent',j.child],['Code',j.details.code]]
+      const refs=[['Demande',j.key],['Mission',j.task],['Message',j.remoteId],[j.kind==='delegate'?'Sous-agent':'Agent',j.child],['Code',j.details.code]]
       await api.copy({text:refs.filter(([,v])=>v).map(([label,v])=>label+' '+v).join('\n')})
       toast('Références copiées.')
     },

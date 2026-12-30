@@ -29,6 +29,11 @@ export function ensureVisibleInFeed(el){
   if(!feed)return
   requestAnimationFrame(()=>{
     if(!el.isConnected||!feed.isConnected)return
+    const list=el.parentElement.closest('.stepList,.storyDetail')
+    if(list&&el.open){
+      const bounds=list.getBoundingClientRect(),row=el.getBoundingClientRect()
+      if(row.bottom>bounds.bottom)list.scrollTop+=Math.max(0,Math.min(row.bottom-bounds.bottom,row.top-bounds.top))
+    }
     const fr=feed.getBoundingClientRect(),er=el.getBoundingClientRect()
     const margin=18
     if(er.bottom>fr.bottom-margin){
@@ -244,56 +249,136 @@ async function showStep(details,id,event,offset=0){
     ensureVisibleInFeed(details)
   }catch(error){host.innerHTML=errorHtml(error)}
 }
-async function loadSteps(box,id,turn,offset=0,range={}){
-  const host=$('.activityBody,.storyDetail',box)
-  host.innerHTML=waiting('Lecture des étapes')
-  ensureVisibleInFeed(box)
-  try{
-    const {rows,next}=await api.steps({id,turn,offset,...range})
-    if(!box.isConnected)return
-    host.innerHTML=rows.map((r,i)=>{
-      const label=kinds[r.kind]||'Opération'
-      const state=abnormalStatus.has(r.status)&&overview[r.status]?' · '+overview[r.status]:''
-      return '<details class="archivedStep" data-index="'+i+'"><summary data-tip="Afficher le détail conservé. Cette lecture ne relance rien.">'+
-        icon('ChevronRight',13)+stepIcon(r.kind,13)+'<b>'+esc(label+state)+'</b><span>'+esc(r.label)+'</span><time>'+timeLabel(r.time)+'</time></summary><div class="stepText"></div></details>'
-    }).join('')+pages(offset,next,50)
-    for(const entry of all('.archivedStep',host))entry.ontoggle=()=>{
-      if(entry.open){
-        if(!$('.stepText',entry).childElementCount)showStep(entry,id,rows[Number(entry.dataset.index)].id)
-        else ensureVisibleInFeed(entry)
+// Le fil peut remplacer toute la réponse courante, y compris au dernier
+// événement. Conserver le lecteur de ce tour avec ses sorties déjà ouvertes.
+const readers=new WeakMap()
+const stepBoxes=host=>all('[data-record],.storyOps',host)
+const stepKey=box=>box.dataset.record||box.dataset.collapse
+export function rememberSteps(host){
+  const boxes=new Map()
+  for(const box of stepBoxes(host)){
+    const list=$('.activityBody,.storyDetail',box)
+    if(!box.open&&!readers.get(list)?.offset)continue
+    boxes.set(stepKey(box),{list,open:box.open,top:list.scrollTop,end:remaining(list)<3,live:!!box.closest('.liveActivity')})
+  }
+  return {root:$('.transcript',host),boxes}
+}
+function restoreSteps(host,reading,openStates){
+  if(!reading?.boxes.size||reading.root!==$('.transcript',host))return
+  for(const box of stepBoxes(host)){
+    const old=reading.boxes.get(stepKey(box))
+    const list=$('.activityBody,.storyDetail',box)
+    if(!old||list===old.list)continue
+    if(old.live&&old.open){
+      const parent=box.parentElement.closest('details.activity')
+      if(parent){
+        openStates?.add(parent.dataset.collapse)
+        parent.open=true
       }
     }
-    paginate(host,page=>loadSteps(box,id,turn,page,range))
-    ensureVisibleInFeed(box)
-  }catch(error){host.innerHTML=errorHtml(error)}
-}
-const timeLabel=ts=>ts?new Date(ts).toLocaleTimeString('fr-FR'):''
-const wiredGroups=new WeakSet()
-function wireGroups(host,id,turn){
-  for(const box of storyGroups(host)){
-    if(wiredGroups.has(box))continue
-    wiredGroups.add(box)
-    const load=()=>{if(!$('.storyDetail',box).childElementCount)loadSteps(box,id,turn,0,{first:Number(box.dataset.from),last:Number(box.dataset.to)})}
-    box.addEventListener('toggle',()=>{if(box.open)load()})
-    if(box.open)load()
+    box.open=old.open
+    if(readers.has(old.list)){
+      list.replaceWith(old.list)
+      if(old.open)old.list.scrollTop=old.top
+    }else if(old.open)list.scrollTop=old.end?list.scrollHeight:old.top
   }
 }
-export function wiredSteps(host,f,{openStates,afterStory,voice}={}){
+function stepRow(r){
+  const label=kinds[r.kind]||'Opération'
+  const state=abnormalStatus.has(r.status)&&overview[r.status]?' · '+overview[r.status]:''
+  return '<details class="archivedStep" data-event="'+esc(r.id)+'"><summary data-tip="Afficher le détail conservé. Cette lecture ne relance rien.">'+
+    icon('ChevronRight',13)+stepIcon(r.kind,13)+'<b>'+esc(label+state)+'</b><span>'+esc(r.label)+'</span><time>'+timeLabel(r.time)+'</time></summary><div class="stepText"></div></details>'
+}
+function wireList(box,id,turn){
+  const host=$('.activityBody,.storyDetail',box)
+  const total=Number(box.dataset.total)
+  let reader=readers.get(host)
+  if(!reader){
+    reader={offset:0,more:true}
+    readers.set(host,reader)
+    host.classList.add('stepList')
+    host.onscroll=()=>{
+      if(reader.more&&remaining(host)<100)loadSteps(host,id,turn,reader)
+    }
+    host.addEventListener('toggle',({target:entry})=>{
+      if(!entry.matches('.archivedStep[open]'))return
+      if(!$('.stepText',entry).childElementCount)showStep(entry,id,Number(entry.dataset.event))
+      else ensureVisibleInFeed(entry)
+    },true)
+  }
+  // La conclusion peut enlever les dernières notes reprises dans la réponse.
+  if(total<reader.offset){
+    for(const entry of all('.archivedStep',host).slice(total))entry.remove()
+    reader.offset=total
+    reader.more=false
+  }
+  const changed=reader.last!==box.dataset.to
+  reader.last=box.dataset.to
+  reader.total=total
+  const refresh=()=>{
+    if(!box.open)return
+    if(!reader.offset||(!reader.more&&(changed||total>reader.offset)))loadSteps(host,id,turn,reader)
+  }
+  let visible=box.open
+  box.ontoggle=()=>{
+    if(box.open&&!visible){refresh();ensureVisibleInFeed(box)}
+    visible=box.open
+  }
+  refresh()
+}
+const remaining=host=>host.scrollHeight-host.clientHeight-host.scrollTop
+async function loadSteps(host,id,turn,reader){
+  const box=host.parentElement
+  if(reader.loading||!box.open)return
+  reader.loading=true
+  const {offset,last,total}=reader
+  const range=last==null?{}:{first:Number(box.dataset.from),last:Number(last)}
+  const follow=offset>0&&!reader.more&&remaining(host)<3
+  if(!offset)host.innerHTML=waiting('Lecture des étapes')
+  $('.stepRetry',host)?.remove()
+  try{
+    const data=await api.steps({id,turn,offset,...range})
+    if(!host.isConnected)return
+    if(!offset)host.replaceChildren()
+    const atEnd=follow&&remaining(host)<3
+    const rows=Number.isFinite(reader.total)?data.rows.slice(0,Math.max(0,reader.total-offset)):data.rows
+    host.insertAdjacentHTML('beforeend',rows.map(stepRow).join(''))
+    reader.offset=offset+rows.length
+    reader.more=data.next!=null&&rows.length===data.rows.length
+    if(atEnd)host.scrollTop=host.scrollHeight
+    if(!offset&&host.parentElement.open)ensureVisibleInFeed(host.parentElement)
+  }catch(error){
+    if(!offset)host.replaceChildren()
+    host.insertAdjacentHTML('beforeend','<div class="stepRetry">'+errorHtml(error)+'<button type="button" class="bt small outlined">Réessayer la lecture</button></div>')
+    $('.stepRetry button',host).onclick=()=>loadSteps(host,id,turn,reader)
+    return
+  }finally{reader.loading=false}
+  // Une mise à jour peut avoir précédé la fin de la lecture réseau.
+  if(!reader.more&&(last!==reader.last||total<reader.total&&reader.offset<reader.total))loadSteps(host,id,turn,reader)
+}
+const timeLabel=ts=>ts?new Date(ts).toLocaleTimeString('fr-FR'):''
+function wireGroups(host,id,turn){
+  for(const box of storyGroups(host))wireList(box,id,turn)
+}
+export function wiredSteps(host,f,{reading,openStates,afterStory,voice}={}){
+  const groups=[]
   for(const live of all('[data-live-story]',host)){
     const m=f.messages.find(v=>v.id===Number(live.dataset.liveStory))
     if(!m)continue
     updateRows($('.story',live),storyParts(m.meta.story||[],{key:'t'+m.id,live:!m.meta.continues&&working(m.meta.status),openStates,voice}))
     const timer=$('[data-since]',live)
     if(timer)timer.textContent=timer.dataset.sincePrefix+duration(Math.max(0,Date.now()-Number(timer.dataset.since)))
-    if(m.meta.turn)wireGroups(live,f.id,m.meta.turn)
+    if(m.meta.turn)groups.push([live,m.meta.turn])
   }
+  restoreSteps(host,reading,openStates)
+  for(const [live,turn] of groups)wireGroups(live,f.id,turn)
   for(const box of all('[data-journal],[data-record]',host)){
     const row=f.messages.find(m=>m.id===Number(box.dataset.journal))
     const turn=box.dataset.record||row?.meta?.turn
+    if(box.dataset.record){wireList(box,f.id,turn);continue}
     const load=()=>{
       const body=$('.activityBody',box)
       if(!turn||body.childElementCount)return
-      if(box.dataset.record)return loadSteps(box,f.id,turn)
       loadStory(body,f.id,turn,{key:'t'+row.id,openStates,wire:part=>{wireGroups(part,f.id,turn);afterStory?.(part);ensureVisibleInFeed(box)}})
     }
     box.ontoggle=()=>{
