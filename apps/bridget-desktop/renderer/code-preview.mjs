@@ -222,7 +222,7 @@ export function watchFiles(root,reference){
     box.className='filePeek'
     box.setAttribute('role','tooltip')
     const label=document.createElement('strong')
-    label.textContent=el.dataset.heldImage?el.textContent:el.dataset.id.split('/').pop()
+    label.textContent=el.dataset.heldImage?el.dataset.imgName:el.dataset.id.split('/').pop()
     const content=document.createElement('div')
     content.textContent='Ouverture…'
     box.append(label,content)

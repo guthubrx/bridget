@@ -108,6 +108,11 @@ function rememberImage(key,blob){
   previewBytes+=blob.size
   return src
 }
+export async function pdfBytes(id,file){
+  const {blob}=await original(id,file)
+  if(await blob.slice(0,5).text()!=='%PDF-')throw Error('PDF non reconnu.')
+  return new Uint8Array(await blob.arrayBuffer())
+}
 export async function picture(id,file){
   const key=pictureKey(id,file)
   const cached=previews.get(key)

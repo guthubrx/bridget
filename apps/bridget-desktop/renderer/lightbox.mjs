@@ -2,10 +2,13 @@
 // images montrées depuis la question, même celles d'un travail replié.
 import { $,state as s,api,esc,icon,hideHint,dismiss,webVisibility } from './ui.mjs'
 
+import {pdfView} from './pdf-view.mjs'
+
 let view=null
 export function closeLightbox(){
   if(!view)return
   const {host,origin}=view
+  view.closePdf?.()
   view=null
   host.close()
   host.remove()
@@ -24,13 +27,13 @@ async function paint(load){
   stage.innerHTML=src?'<img src="'+esc(src)+'" alt="'+esc(item.name)+'" draggable="false">':'<p role="alert">Cette image n’est plus disponible.</p>'
   if(count>1)for(const step of [1,-1])load(current.items[(current.index+step+count)%count].id).catch(()=>{})
 }
-export async function openLightbox({file,name='Image',load,thread=s.f?.id}){
+export async function openLightbox({file,name='Image',load,pdf=false,thread=s.f?.id}){
   closeLightbox()
   dismiss()
   hideHint()
   const host=document.createElement('dialog')
   host.className='lightbox'
-  host.setAttribute('aria-label','Image agrandie')
+  host.setAttribute('aria-label',pdf?'Aperçu du PDF':'Image agrandie')
   host.innerHTML='<div class="lbBar"><span class="lbName" aria-live="polite"></span><button type="button" class="bt ico lbClose" aria-label="Fermer">'+icon('X',18)+'</button></div>'+
     '<button type="button" class="bt ico lbNav prev" aria-label="Image précédente" hidden>'+icon('ChevronLeft',22)+'</button><div class="lbStage"></div>'+
     '<button type="button" class="bt ico lbNav next" aria-label="Image suivante" hidden>'+icon('ChevronRight',22)+'</button>'
@@ -43,6 +46,25 @@ export async function openLightbox({file,name='Image',load,thread=s.f?.id}){
   $('.next',host).onclick=()=>move(1)
   $('.lbClose',host).onclick=closeLightbox
   host.addEventListener('cancel',e=>{e.preventDefault();closeLightbox()})
+  if(pdf){
+    const stage=$('.lbStage',host)
+    stage.classList.add('lbPdf')
+    $('.lbName',host).textContent=name
+    $('.lbClose',host).focus({preventScroll:true})
+    stage.innerHTML='<p role="status">Ouverture…</p>'
+    stage.onclick=e=>{if(e.target===stage)closeLightbox()}
+    try{
+      const bytes=await load(file)
+      if(view!==mine)return
+      const reader=document.createElement('div')
+      reader.className='lbReader'
+      stage.replaceChildren(reader)
+      mine.closePdf=pdfView(reader,{bytes})
+    }catch(error){
+      if(view===mine)stage.querySelector('p').textContent=error.message||'Ce PDF n’est plus disponible.'
+    }
+    return
+  }
   host.addEventListener('keydown',e=>{
     if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();e.stopPropagation();move(e.key==='ArrowLeft'?-1:1)}
   })

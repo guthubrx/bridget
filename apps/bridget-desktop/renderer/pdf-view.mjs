@@ -18,7 +18,8 @@ export function pdfView(node,data){
   }
   const prev=action('Page précédente','‹',()=>page--),next=action('Page suivante','›',()=>page++)
   const less=action('Réduire','−',()=>zoom/=1.25),more=action('Agrandir','+',()=>zoom*=1.25)
-  bar.append(title,prev,counter,next,less,more)
+  if(data.name)bar.append(title)
+  bar.append(prev,counter,next,less,more)
   node.replaceChildren(bar,area)
   const buttons=[prev,next,less,more]
   const busy=()=>buttons.forEach(b=>b.disabled=true)
@@ -44,7 +45,7 @@ export function pdfView(node,data){
   Promise.all([import('./vendor/pdf.mjs'),import('./vendor/pdf.worker.mjs')]).then(async([pdf])=>{
     if(closed)return
     // Le module du lecteur est préchargé localement, sans worker réseau.
-    task=pdf.getDocument({data:Uint8Array.from(atob(data.pdf),c=>c.charCodeAt(0)),isEvalSupported:false,useWorkerFetch:false,disableFontFace:true,useWasm:false,maxImageSize:16000000})
+    task=pdf.getDocument({data:data.bytes??Uint8Array.from(atob(data.pdf),c=>c.charCodeAt(0)),isEvalSupported:false,useWorkerFetch:false,disableFontFace:true,useWasm:false,maxImageSize:16000000})
     doc=await task.promise
     if(!closed)await draw()
   }).catch(problem)

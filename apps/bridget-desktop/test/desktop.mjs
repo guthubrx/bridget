@@ -579,7 +579,8 @@ async function permissionScenario(thread,calls){
   await click('finishConfirmation')
   await page.waitForSelector('#modal',{state:'detached'})
   assert.equal((await thread()).jobs.find(j=>j.payload.question==='Mesure des pentes').phase,'decision')
-  await click('guide',undefined,'.jobActions ')
+  await click('workMenu',undefined,'.jobActions ')
+  await click('guide',undefined,'#popup ')
   await page.waitForSelector('#modal textarea')
   // Un collage trop long doit rester intégralement modifiable, sans transmission.
   await page.focus('#modal textarea')
