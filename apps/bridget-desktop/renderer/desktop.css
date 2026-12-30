@@ -206,7 +206,7 @@ button.hit:hover,.hit.on{background:var(--hover)}
 .offlineStatus{display:flex;align-items:center;gap:6px;min-height:32px;color:var(--text);font-size:.8125rem}
 .offline .composer{box-shadow:none}
 .offline #send:not(:disabled){background:var(--surface-raised,var(--surface));color:var(--text);border:var(--line)}
-.offline :is([data-act=archive],[data-act=new],[data-act=workMenu],[data-act=guide],[data-act=cancelWork],[data-act=inspect],[data-act=quote],[data-act=receipt]){pointer-events:none;opacity:.5}
+.offline :is([data-act=archive],[data-act=new],[data-act=guide],[data-act=cancelWork],[data-act=inspect],[data-act=quote],[data-act=receipt]){pointer-events:none;opacity:.5}
 
 .destinationPath{overflow-wrap:anywhere;white-space:pre-wrap;color:var(--muted);font-size:.8125rem;line-height:1.55}
 #location>.destinationPath{margin-top:-10px}
