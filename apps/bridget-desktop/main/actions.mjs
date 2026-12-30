@@ -920,7 +920,7 @@ export class Actions {
           if(!continuing){
             missionArgs({root:project.root,text,head,key,resumeHost,interactive:!wake&&!delegating,lifetime:agent.lifetime},routing,models,project.settings)
           }
-          if(beforeStop)checkPieceSize(this.workspace,parts,host,items=>prepareTask(items).task)
+          if(beforeStop)checkTransport(minimumBody(this.workspace,parts,host,items=>prepareTask(items).task),true)
           else await deliver(host,items=>prepareTask(items).task)
         }
         const {task,coverage}=prepareTask(parts)

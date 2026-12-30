@@ -6,7 +6,7 @@ import { mkdtempSync,rmSync,writeFileSync,truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { Bridge } from '../main/bridge.mjs'
+import { Bridge,localHost } from '../main/bridge.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
 import { branchContext,missionDialogue,missionProof } from '../main/branches.mjs'
@@ -1261,11 +1261,26 @@ for(const incident of ['autre reçu','texte modifié','message retiré']){
   })
 }
 
-test('Envoi immédiat depuis la saisie avec changement de modèle, un seul arrêt et une seule remise',async t=>{
+for(const capture of [false,true])test('Envoi immédiat depuis la saisie avec changement de modèle, un seul arrêt et une seule remise '+(capture?'avec capture':'sans capture'),async t=>{
   const {s,f}=setup(t),e=engine(s)
   const first=await e.send(f,'Travail initial')
   const later=await e.send(f,'En file')
   const next=changeModel(s,f,e)
+  let copies=0
+  if(capture){
+    const files=[{id:randomUUID(),name:'Capture.png',mime:'image/png',size:30}]
+    s.draft(f.id,s.getThread(f.id).version,{text:'Maintenant',files})
+    e.actions.bridge.catalogue=async()=>[{...next,machine:localHost}]
+    e.actions.workspace.content=async(_project,entries)=>{
+      assert.deepEqual(entries,files)
+      return [{source:entries[0]}]
+    }
+    e.actions.workspace.deliverParts=async(parts,host)=>{
+      assert.equal(host,localHost)
+      copies++
+      parts[0].reference={nom:files[0].name,chemin:'/copie/test.png',octets:30}
+    }
+  }
   const key=randomUUID(),cancels=[]
   const call=e.actions.bridge.call
   e.actions.bridge.call=async(p,name,args)=>{
@@ -1277,7 +1292,9 @@ test('Envoi immédiat depuis la saisie avec changement de modèle, un seul arrê
     immediate:{control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}}
   await assert.rejects(e.actions.send({...q,immediate:{...q.immediate,control:randomUUID()}}),/changé/)
   assert.equal(s.waiting.list(f.id).length,1)
-  assert.equal((await e.actions.send(q)).requested,true)
+  const result=await e.actions.send(q)
+  assert.equal(result.requested,true,result.problem)
+  assert.equal(copies,0)
   assert.deepEqual(cancels,[s.job(first.key).task])
   assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),[key,later.waiting])
   assert.equal(s.job(key),undefined)
@@ -1286,6 +1303,8 @@ test('Envoi immédiat depuis la saisie avec changement de modèle, un seul arrê
   e.state.status='running'
   await e.actions.release(f.id)
   await until(()=>!!s.job(key))
+  assert.equal(copies,capture?1:0)
+  if(capture)assert.match(s.job(key).payload.args.task,/Capture.png/)
   assert.equal(s.job(key).payload.args.model,next.model)
   assert.equal(e.calls.filter(([,a])=>a.request_id===key).length,1)
   assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),[later.waiting])
