@@ -4056,9 +4056,10 @@ fn truncate_compact_description(raw: &str, max_chars: usize) -> String {
 fn compact_tool_description(name: &str, raw: &str) -> String {
     match name {
         "bridget_send" => {
-            "Boîte permanente : request réveille, queue dépose. Session : queue|steer|interrupt|information. urgent={kind:blocker|decision,reason}."
+            "Boîte: request réveille, queue dépose. urgent={kind:blocker|decision,reason}."
                 .to_owned()
         }
+        "bridget_who" => "Profil par name. Utiliser mailboxes[].address même au repos.".to_owned(),
         "bridget_cancel" => {
             "Avant création, annuler (kind=admission, id=request_id)."
                 .to_owned()
