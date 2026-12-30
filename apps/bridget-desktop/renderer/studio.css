@@ -459,3 +459,7 @@ body:not(.browser) #diffusion header{padding-left:88px}
 .reportData table{min-width:100%;font-size:.875rem;border-collapse:collapse}
 .reportData th{position:sticky;top:0;background:var(--panel);z-index:1}
 .reportData :is(td,th){white-space:pre;padding:7px 12px;border-bottom:1px solid var(--border);text-align:left}
+
+/* Laisser le navigateur différer la mise en page des longues réponses
+   hors écran et conserver leur hauteur dès la première lecture. */
+.feed .transcript>article[data-message],.tileHistory>.tileLine{content-visibility:auto;contain-intrinsic-block-size:auto 240px}

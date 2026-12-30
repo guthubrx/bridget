@@ -1,5 +1,5 @@
 import {refreshBatch,measureFrame} from './timings.mjs'
-import { visibleThread } from './tiles.mjs'
+import { visibleThread,rememberThread } from './tiles.mjs'
 import { adoptThread } from './client.mjs'
 import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
@@ -110,6 +110,7 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   if(changed)invalidateThreadReports(f.id)
   if(before.openedMark===f.unread_mark&&before.openedMark)f.openedMark=before.openedMark
   s.f=f
+  rememberThread(f)
   availability(f.offline)
   if(resetDraft)mountComposer()
   else reconcileDraft(f)
@@ -144,7 +145,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   reconnected=null
   await saveForView(ticket)
   if(ticket!==viewEpoch)return
-  const visible=id&&layout&&!link&&!passage&&!restoring&&!receipt&&!fromAgent&&visibleThread(id)
+  const visible=id&&(layout||fromAgent||fromHistory)&&id!==s.f?.id&&!link&&!passage&&!restoring&&!receipt&&visibleThread(id)
   const f=visible?adoptThread(visible):id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
   if(ticket!==viewEpoch)return
   if(restoring&&f?.missing&&f.id===id){
@@ -182,6 +183,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   if(s.p?.id!==next?.id)changeProject()
   if(s.f?.id!==f?.id){
     leaveThread()
+    $('.feed').replaceChildren()
     stopVoice()
   }
   closeDialog()
@@ -190,6 +192,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   clearEditor()
   s.p=next||null
   s.f=f
+  if(!visible&&!passage&&!link)rememberThread(f)
   // Une restauration ou un rafraîchissement ne consomme pas le rappel manuel.
   if(f&&!restoring&&f.unread_mark)f.openedMark=f.unread_mark
   syncPanes(layout,restoring,priorId)
