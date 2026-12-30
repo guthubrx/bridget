@@ -130,6 +130,7 @@ function schedule(entry,delay=160){
   if(entry.running||entry.timer||document.hidden)return
   entry.timer=setTimeout(()=>{entry.timer=null;read(entry)},delay)
 }
+const recipient=row=>row.archived||row.offline||row.custody!=='active'?null:{id:row.id,target:row.target,version:row.version,generation:row.generation,choice:row.choice}
 async function read(entry){
   if(entry.running||entry.host?.isConnected!==true||document.hidden)return
   const {r,key,seq,epoch,lastChunk}=entry
@@ -152,7 +153,7 @@ async function read(entry){
     entry.readAt=performance.now()
     paint(entry,conversation(row,entry.label,key))
     entry.earlier=row.hasNewer
-    entry.dest=row.archived||row.offline||row.custody!=='active'?null:{id:row.id,target:row.target,version:row.version,generation:row.generation,choice:row.choice}
+    entry.dest=recipient(row)
     entry.ok=true
     showPaneDraft(entry.host,row,entry.label,r.post===here())
   }catch{
@@ -169,14 +170,26 @@ async function read(entry){
     if(panels.get(key)===entry&&entry.seq!==seq)schedule(entry)
   }
 }
-// Réutiliser uniquement la page que l'utilisateur voit. La relecture
-// continue en arrière-plan, les écritures gardent leurs versions attendues.
+// Une page récente peut revenir de la colonne, d'un onglet masqué ou
+// d'une zone voisine. Sa durée de vie part de la dernière lecture confirmée.
+const recent=new Map()
+export function rememberThread(row){
+  if(!row)return
+  const key=token({post:here(),id:row.id})
+  recent.delete(key)
+  if(row.offline||row.archived||row.hasNewer||row.messages.length>60||row.waitingPage?.offset)return
+  recent.set(key,{row,readAt:performance.now()})
+  if(recent.size>5)recent.delete(recent.keys().next().value)
+}
 export function visibleThread(id){
-  const post=here(),entry=panels.get(token({post,id})),row=entry?.row
-  if(!entry?.ok||!entry.host?.isConnected||!row||row.id!==id||post&&row.hostStation!==post||
+  const post=here(),key=token({post,id}),panel=panels.get(key)
+  if(panel&&(!panel.ok||!panel.host?.isConnected))return null
+  const entry=panel||recent.get(key),row=entry?.row
+  if(!row||row.id!==id||post&&row.hostStation!==post||
     s.offline||row.offline||row.archived||row.custody!=='active'||performance.now()-entry.readAt>30000||
     !s.projects.some(p=>p.id===row.project)||!agent(row.agent)||!agent(row.target)||
-    (agent(row.agent).generation??0)!==row.generation)return null
+    (agent(row.agent).generation??0)!==row.generation||agent(row.agent).custody!=='active'||
+    !panel&&(readingPage(key).around||row.hasNewer||row.messages.length>60||row.waitingPage?.offset))return null
   return row
 }
 export function destination(r){
@@ -187,6 +200,8 @@ export function checkTile(key){const entry=panels.get(key);if(entry)schedule(ent
 export function tileEvent(e){
   const post=e.station??(stations?.id||here())
   if(!['pane-change','peer-stream-down','remote-change','changed','service-ready','job','incoming','chunk','text','stream-disconnected'].includes(e.type))return
+  if(e.thread)recent.delete(token({post,id:e.thread}))
+  else if(post===here()||e.type==='stream-disconnected')recent.clear()
   for(const item of panels.values()){
     if(item.r.post!==post||e.thread&&e.thread!==item.r.id)continue
     if(e.type==='chunk'&&typeof e.text==='string'){
@@ -224,12 +239,24 @@ export function mountTiles(root,board,previous){
     const key=token(r)
     const host=all('.tileRead',root).find(n=>n.dataset.ref===key)
     const item=panels.get(key)||{r,key,seq:0,epoch:0}
+    // Une zone inchangée conserve ses messages, sa position et sa requête
+    // en cours, même lorsque la grille ou le document actif change.
+    if(item.host===host)continue
+    if(item.host){
+      const draft=item.host.parentElement&&$('.paneDraft',item.host.parentElement)
+      item.host.setAttribute('aria-label',host.getAttribute('aria-label'))
+      host.replaceWith(item.host)
+      if(draft)item.host.after(draft)
+      if(!item.ok&&!item.running)schedule(item,0)
+      continue
+    }
     item.root=root
     item.host=host
     if(!item.html&&previous?.key===key){
       item.earlier=previous.row.hasNewer
       item.html=conversation(previous.row,nameFor(previous.row,r),key)
       item.row=previous.row
+      item.dest=recipient(previous.row)
       item.readAt=performance.now()
       item.ok=true
       item.label=nameFor(previous.row,r)
@@ -240,7 +267,7 @@ export function mountTiles(root,board,previous){
       restoreReading(key,$('.tileHistory',host))
     }
     panels.set(key,item)
-    schedule(item,0)
+    if(!item.ok||!recent.has(key))schedule(item,0)
   }
 }
 export function startTiles(){

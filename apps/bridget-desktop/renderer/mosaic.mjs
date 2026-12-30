@@ -104,6 +104,29 @@ export function markVisible(){
     doAction('header')
   }).catch(fail).finally(()=>{if(pendingSeen===key)pendingSeen=''})
 }
+// Changer d'onglet ne déplace ni les lecteurs ni les autres fils de la grille.
+let geometry=''
+const shape=node=>node.tabs?'t':node.axis+node.ratio+'('+shape(node.first)+shape(node.second)+')'
+function updateGrid(html){
+  const template=document.createElement('template')
+  template.innerHTML=html
+  const grid=template.content
+  $('.tileStrip',root).replaceWith($('.tileStrip',grid))
+  for(const cell of all('.tile',grid)){
+    const host=$('[data-cell="'+cell.dataset.cell+'"]',root)
+    host.className=cell.className
+    $('.tileHead',host).replaceWith($('.tileHead',cell))
+    const reader=$('.tileRead',host),next=$('.tileRead',cell)
+    if(reader&&reader.dataset.ref!==next?.dataset.ref){
+      $('.paneDraft',host)?.remove()
+      reader.remove()
+    }
+    if(next&&!reader?.isConnected)host.append(next)
+    const doc=$('.tileDocument',host),wanted=$('.tileDocument',cell)
+    if(doc&&!wanted)doc.remove()
+    if(wanted&&!doc)host.append(wanted)
+  }
+}
 function paint(){
   const split=many(board),signature=split?serializeBoard(board)+'/'+zoom:'simple'
   const previous=previousPane
@@ -120,20 +143,26 @@ function paint(){
   const html=split?'<nav class="tileStrip" aria-label="Zones ouvertes">'+list.map((leaf,i)=>tabs(leaf,i,true)).join('')+'</nav>'+
     '<div class="tileBody">'+tree(board.root,list)+'</div>':''
   // La saisie riche et le lecteur appartiennent toujours au même élément.
-  const old=Array.from(root.children)
-  root.insertAdjacentHTML('beforeend',html)
+  const layout=split?shape(board.root):''
+  const reuse=split&&geometry===layout
+  geometry=layout
+  const old=reuse?[]:Array.from(root.children)
+  if(reuse)updateGrid(html)
+  else root.insertAdjacentHTML('beforeend',html)
   const next=split?root.lastElementChild:null
   const writer=list.findIndex(leaf=>same(selection(leaf),opened()))
   const host=split&&writer>=0?$('[data-cell="'+writer+'"]',next):root
   chat.classList.toggle('dockedAway',split&&writer<0)
-  if(host.moveBefore&&chat.isConnected)host.moveBefore(chat,null)
-  else host.append(chat)
+  if(chat.parentElement!==host){
+    if(host.moveBefore&&chat.isConnected)host.moveBefore(chat,null)
+    else host.append(chat)
+  }
   if(next)attachDocuments(next,board)
   for(const previous of old)if(previous!==chat)previous.remove()
   if(!next)attachDocuments(root,null)
   if(focused&&msg.isConnected&&(!split||writer===board.focus)){msg.focus({preventScroll:true});msg.setSelectionRange(start,end)}
   $('.feed',chat).scrollTop=scroll
-  for(const handle of all('.tileGrip',root))resizer(handle)
+  if(!reuse)for(const handle of all('.tileGrip',root))resizer(handle)
   mountTiles(root,board,previous)
   painted=signature
 }
@@ -156,6 +185,7 @@ function resizer(grip){
     parent.style.setProperty('--cut',value+'%')
     grip.setAttribute('aria-valuenow',value)
     board=updated
+    geometry=shape(board.root)
     painted=serializeBoard(updated)+'/'+zoom
   }
   const store=()=>{try{remember(board)}catch(e){fail(e)}}

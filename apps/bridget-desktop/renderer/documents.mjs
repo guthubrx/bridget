@@ -45,6 +45,8 @@ export function attachDocuments(root,b){
     }
     const entry=items.get(key)
     mounted.add(entry)
+    if(entry.node.parentElement===host)continue
+    host.replaceChildren()
     if(host.moveBefore&&entry.node.isConnected)host.moveBefore(entry.node,null)
     else{
       if(entry.node.isConnected)entry.suspend?.()

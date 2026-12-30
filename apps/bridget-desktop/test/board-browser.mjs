@@ -292,6 +292,7 @@ try{
   await choose(check,'bottom')
   await page.fill('#msg',txt(check))
   await page.waitForSelector('.tileRead .tileLine')
+  const neighbour=await page.locator('.tileRead').filter({hasText:lead.name}).locator('.tileHistory').elementHandle()
   step='dictée sur la saisie active puis annulation par changement de fil'
   await page.evaluate(async()=>{
     const {registerDictation}=await import('./composer-tools.mjs')
@@ -306,6 +307,7 @@ try{
   assert.ok(await page.evaluate(()=>{window.recorded.resolve('ignoré');return window.recorded.signal.aborted}))
   assert.equal(await input(),txt(pilot))
   await page.evaluate(()=>window.detachSpeech())
+  assert.ok(await neighbour.evaluate(node=>node.isConnected),'Le troisième fil doit rester en place pendant la bascule')
   step='le refus de mémoriser le poste ne remplace pas la disposition actuelle'
   const layout=()=>page.evaluate(()=>Object.entries(sessionStorage).filter(([k])=>k.includes('bridget.disposition')))
   const previousLayout=await layout()

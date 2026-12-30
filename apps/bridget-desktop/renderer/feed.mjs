@@ -8,10 +8,17 @@ const views=new WeakMap()
 export function updateFeed(host,thread,parts){
   let view=views.get(host)
   if(!view||view.thread!==thread||view.root.parentNode!==host){
-    const root=document.createElement('div')
+    const recent=view?.recent||new Map()
+    const saved=recent.get(thread)
+    recent.delete(thread)
+    if(view&&view.thread!==thread&&view.root.childElementCount<=100){
+      recent.set(view.thread,view.root)
+      if(recent.size>3)recent.delete(recent.keys().next().value)
+    }
+    const root=saved||document.createElement('div')
     root.className='transcript'
     host.replaceChildren(root)
-    view={thread,root}
+    view={thread,root,recent}
     views.set(host,view)
   }
   updateRows(view.root,parts)
