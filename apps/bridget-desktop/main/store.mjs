@@ -3,6 +3,7 @@ import {checkDraft,checkInstructions,checkHandoff} from '../renderer/text-size.m
 import { installPersonalWakes } from './personal-wake.mjs'
 import { identifyMail } from './personal-inbox.mjs'
 import { installProfileAddresses } from './profile-addresses.mjs'
+import {readingScopes} from '../renderer/sidebar-state.mjs'
 import {waitingStates} from '../renderer/turn-states.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { DatabaseSync } from 'node:sqlite'
@@ -217,6 +218,7 @@ export class Store {
       this.db.exec("ALTER TABLE agents ADD COLUMN relation TEXT NOT NULL DEFAULT ''")
     if(!hasCol('threads','forkedFrom'))
       this.db.exec("ALTER TABLE threads ADD COLUMN forkedFrom TEXT NOT NULL DEFAULT 'null'")
+    if(!hasCol('threads','unread_mark'))this.db.exec('ALTER TABLE threads ADD COLUMN unread_mark TEXT')
     if(!hasCol('threads','snoozed_until'))
       this.db.exec('ALTER TABLE threads ADD COLUMN snoozed_until INTEGER NOT NULL DEFAULT 0')
     this.db.exec('CREATE INDEX IF NOT EXISTS by_snoozed ON threads(archived,snoozed_until)')
@@ -838,6 +840,7 @@ export class Store {
           WHERE m.thread=f.id ORDER BY m.time DESC,m.id DESC LIMIT 1) lastActivity,
         CASE WHEN f.target=a.id THEN json_patch('{}',json_object('model',json_extract(f.options,'$.model'),
           'engine',json_extract(f.options,'$.engine'),'effort',json_extract(f.options,'$.effort'))) END lastChoice,
+        EXISTS(SELECT 1 FROM threads t WHERE t.agent=a.id AND t.unread_mark IS NOT NULL) AS markedUnread,
         EXISTS(SELECT 1 FROM threads t WHERE t.agent=a.id AND archived=1) AS hasArchived,
         EXISTS(SELECT 1 FROM threads d WHERE d.agent=a.id AND archived=0 AND
           (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a JOIN projects p ON p.id=a.project LEFT JOIN custody c ON c.agent=a.id
@@ -971,7 +974,7 @@ export class Store {
     return {version:version+1}
   }
   list({project,agent,archived=false,query='',offset=0,favorites=false,drafts=false}={}) {
-    let sql=`SELECT t.id,t.agent,t.project,t.target,t.title,t.updated,t.favorite,t.archived,a.name FROM threads t JOIN agents a ON t.agent=a.id WHERE 1=1`
+    let sql=`SELECT t.id,t.agent,t.project,t.target,t.title,t.updated,t.favorite,t.archived,t.unread_mark IS NOT NULL AS markedUnread,a.name FROM threads t JOIN agents a ON t.agent=a.id WHERE 1=1`
     const args=[]
     if(drafts===true){
       sql=`SELECT t.id,t.agent,t.project,t.target,t.title,t.version,json_remove(t.options,'$.reason') AS options
@@ -1228,8 +1231,32 @@ export class Store {
           AND r.ended=coalesce(json_extract(m.meta,'$.ended'),0))`,message,thread)
     return row||undefined
   }
-  markSeen(thread,alerts=[],reply){
+  markBranch(scope,read){
+    requireThat(typeof read==='boolean'&&typeof scope==='string','Choisissez un élément de la colonne.')
+    return this.transaction(()=>{
+      const members=readingScopes(this.tree()).get(scope)
+      requireThat(members?.size,'Ce classement ne contient aucun agent.')
+      const agents=json([...members])
+      const rows=this.all(`SELECT t.id,(SELECT m.id FROM messages m WHERE m.thread=t.id
+        ORDER BY m.time DESC,m.id DESC LIMIT 1) last FROM threads t
+        WHERE t.agent IN (SELECT value FROM json_each(?))`,agents)
+      // Le rappel manuel ne recrée ni notification ni résultat de mission.
+      this.run('UPDATE threads SET unread_mark=? WHERE agent IN (SELECT value FROM json_each(?))',
+        read?null:randomUUID(),agents)
+      if(read){
+        this.run(`UPDATE alerts SET seen=1 WHERE seen=0 AND thread IN
+          (SELECT id FROM threads WHERE agent IN (SELECT value FROM json_each(?)))`,agents)
+        for(const row of rows){
+          const reply=row.last&&this.unseenReply(row.id,row.last)
+          if(reply)this.run('INSERT OR REPLACE INTO read_replies(message,ended) VALUES(?,?)',reply.id,reply.ended)
+        }
+      }
+      return {count:rows.length}
+    })
+  }
+  markSeen(thread,alerts=[],reply,mark){
     requireThat(Array.isArray(alerts)&&alerts.length<=80&&alerts.every(id=>typeof id==='string'&&id.length<=512),'Liste de lecture incorrecte.')
+    if(typeof mark==='string')this.run('UPDATE threads SET unread_mark=NULL WHERE id=? AND unread_mark=?',thread,mark)
     if(reply&&Number.isSafeInteger(reply.id)&&Number.isSafeInteger(reply.ended)
       &&this.unseenReply(thread,reply.id)?.ended===reply.ended)
       this.run('INSERT OR REPLACE INTO read_replies(message,ended) VALUES(?,?)',reply.id,reply.ended)

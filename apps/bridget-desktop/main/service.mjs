@@ -689,7 +689,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       s.attachIncoming(id,message,thread)
       actions.restoreThreadPending(thread).catch(()=>{})
     },
-    seen:({id,alerts,reply})=>s.markSeen(id,alerts,reply),
+    seen:({id,alerts,reply,mark,scope,read})=>scope===undefined?s.markSeen(id,alerts,reply,mark):s.markBranch(scope,read),
     alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
     catalogue:({id,force})=>bridge.catalogue(project(id),force),
     directory:async({id,all,thread,terminalQuery})=>{
