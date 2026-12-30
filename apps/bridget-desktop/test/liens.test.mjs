@@ -51,3 +51,26 @@ test('une page autonome de 12 Mio s’ouvre aussi dans le navigateur du poste',(
   assert.throws(()=>documentBytes({type:'text',text}))
   assert.doesNotMatch(prose('![Avant](file:///exemple/02.png)'),/!<button/)
 })
+
+test('un lien de lecture garde le projet du fil quel que soit le dossier',async()=>{
+  const {citedDocument}=await import('../renderer/code-text.mjs')
+  const current={id:'projet',root:'/sources',linkedFiles:true}
+  const link=path=>citedDocument(path,current,[{id:'maison',root:'/maison'}],'fil')
+  for(const ext of ['doc','docx','xls','xlsx','ppt','pptx','odt','odp','ods','rtf','pdf']){
+    const path='/maison/dossier/visite.'+ext
+    assert.deepEqual(link(path),{id:'projet',kind:'visual',path})
+    assert.match(prose('[Visite]('+path+')'),/data-act="sourcePath"/)
+    assert.equal(linkType(path),'pdf')
+  }
+  for(const path of ['/maison/dossier/notes.md','/sources/notes.md','mesures.csv','schéma.mmd','vue.mermaid','/volume/plan.svg'])
+    assert.deepEqual(link(path),{id:'projet',kind:'report',path,thread:'fil'})
+  assert.equal(link('/sources/src/calcul.js:4').line,4)
+  assert.equal(link('/maison/../secret.md'),null)
+})
+
+test('le tableau respecte les guillemets, les cellules vides et les sauts de ligne',async()=>{
+  const {tableRows}=await import('../renderer/report-view.mjs')
+  assert.deepEqual(tableRows('Nom;Lieu;Note\r\n"café";"Rue, Paris";"a\nb"\r\n'),[['Nom','Lieu','Note'],['café','Rue, Paris','a\nb']])
+  assert.deepEqual(tableRows('A\tB\n"d""e"\t',true),[['A','B'],['d"e','']])
+  assert.equal(tableRows('"incomplet'),null)
+})

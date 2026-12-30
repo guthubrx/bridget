@@ -46,6 +46,7 @@ if(parent!==window){
         root.innerHTML=svg
         for(const node of root.querySelectorAll('script,foreignObject'))node.remove()
         for(const node of root.querySelectorAll('a'))node.replaceWith(...node.childNodes)
+        if(message.data.exportImage)port.postMessage({image:root.querySelector('svg').outerHTML})
         port.postMessage('ready')
       }catch{
         root.textContent='Diagramme indisponible. Vérifiez la syntaxe et la taille de la source.'

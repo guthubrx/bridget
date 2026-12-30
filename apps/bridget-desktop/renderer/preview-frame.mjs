@@ -1,4 +1,4 @@
-export function playFrame(area,source,status,chart,dark){
+export function playFrame(area,source,status,chart,dark,onImage){
   let channel,timeout
   function close(){
     clearTimeout(timeout)
@@ -23,11 +23,16 @@ export function playFrame(area,source,status,chart,dark){
       if(!sent){
         if(e.data!=='document-ready')return
         sent=true
-        port1.postMessage({source,dark})
+        port1.postMessage({source,dark,exportImage:!!onImage})
+        return
+      }
+      if(chart&&onImage&&typeof e.data?.image==='string'){
+        onImage(e.data.image)
         return
       }
       clearTimeout(timeout)
       status.textContent=e.data==='ready'?'':'Vérifiez la syntaxe du diagramme dans la source.'
+      if(e.data!=='ready')onImage?.(null)
       port1.close()
     }
     frame.contentWindow.postMessage('start-preview','*',[port2])
@@ -37,6 +42,7 @@ export function playFrame(area,source,status,chart,dark){
   timeout=setTimeout(()=>{
     close()
     status.textContent='Aperçu indisponible. La source reste accessible.'
+    onImage?.(null)
   },10000)
   return close
 }

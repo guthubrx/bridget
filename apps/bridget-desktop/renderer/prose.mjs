@@ -90,7 +90,7 @@ export function stripT3ContextMarkers(text, { hasFiles = false } = {}) {
 }
 
 function pathLink(label,path) {
-  if(/\.(?:zip|tar|gz|7z|dmg|app|mp[34]|mov|docx?|xlsx?)$/i.test(path))
+  if(/\.(?:zip|tar|gz|7z|dmg|app|mp[34]|mov)$/i.test(path))
     return '<span class="gk-chip-file" data-tip="'+esc(path)+'">'+FILE_SVG+esc(label)+' · fichier local</span>'
   const caption=label===path&&path.includes('/')?'<span class="sourceCaption"><bdi dir="ltr">'+esc(label)+'</bdi></span>':esc(label)
   return '<button type="button" class="gk-chip-file sourcePath" draggable="true" data-act="sourcePath" data-id="'+esc(path)+

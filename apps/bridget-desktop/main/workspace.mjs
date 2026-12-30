@@ -12,7 +12,8 @@ import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
 import { PieceUploads,checkFilename,checkContent,isImage } from './piece-uploads.mjs'
 import { documentLimit,linkType } from '../renderer/link-choice.mjs'
-import { isVisual,safeRelative,isReportText,isMarkdown,reportTarget,markdownLinks } from '../renderer/code-text.mjs'
+import { isVisual,isOffice,safeRelative,isReportText,isMarkdown,reportTarget,markdownLinks } from '../renderer/code-text.mjs'
+import {officePreview} from './office-preview.mjs'
 import { storedLimit,imageLimit,downloadSize,checkFileCount,pieceLimit,fileCount } from '../renderer/piece-limits.mjs'
 import { digest,unpack } from './history.mjs'
 import { PieceDelivery } from './piece-delivery.mjs'
@@ -22,6 +23,17 @@ const pty=()=>createRequire(import.meta.url)('node-pty')
 const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif'}
 const outside=path=>path==='..'||path.startsWith('..'+sep)||isAbsolute(path)
 const fileLimit=12*1024*1024
+// Le choix du propriétaire du poste ne donne ni accès aux dossiers
+// cachés et fichiers de connexion, ni droit d'écriture ou de parcours.
+function readableLink(path){
+  return isAbsolute(path)&&safeRelative(path.slice(1))&&
+    !/^\/(?:dev|proc|sys|run|etc|private\/etc|private\/var\/db|var\/run)(?:\/|$)/i.test(path)&&
+    !/(?:^|\/)(?:Library\/(?:Keychains|Application Support)|credentials?|passwords?|secrets?|tokens?|id_rsa|id_ed25519)(?:[./_-]|$)/i.test(path)
+}
+async function previewBytes(name,bytes){
+  if(isOffice(name))return officePreview(name,bytes,bounded)
+  return describe(name,bytes)
+}
 const decoder=new TextDecoder('utf-8',{fatal:true})
 function asText(data){
   if(data.includes(0))return null
@@ -164,17 +176,18 @@ export class Workspace {
     const rules=await bounded(join(dirname(this.dir),'published-reports.json'),65536)
       .then(data=>JSON.parse(data.toString('utf8'))).catch(()=>null)
     const directory=value=>typeof value==='string'&&isAbsolute(value)&&value!==sep&&resolve(value)===value
-    return new Map(Object.entries(rules||{}).filter(([,rule])=>directory(rule?.root)&&directory(rule?.alias)))
+    const reports=new Map(Object.entries(rules||{}).filter(([,rule])=>directory(rule?.root)&&directory(rule?.alias)))
+    return {reports,linkedFiles:rules?.linkedFiles===true}
   }
   async report(p,path,thread,notPublished,parent){
     // Publication locale en lecture seule. La racine réelle est fixée sur
     // le poste et indépendante de l'alias cité et des réglages du fil.
-    const unavailable=notPublished||'Ce document est hors du projet. Choisissez une copie depuis le menu du lien.'
+    const unavailable=notPublished||'Ce document est hors du projet. Rouvrez le lien depuis le fil qui le cite.'
     requireThat(uuid(thread)&&this.store.one('SELECT 1 FROM threads WHERE id=? AND project=?',thread,p.id),unavailable)
-    const rule=(await this.publishedReports()).get(p.id)
-    requireThat(rule,unavailable)
-    const base=[rule.alias,rule.root].find(root=>path.startsWith(root+sep))
-    requireThat(base&&safeRelative(path.slice(base.length+1)),unavailable)
+    const {reports,linkedFiles}=await this.publishedReports()
+    const rule=reports.get(p.id)
+    const base=rule&&[rule.alias,rule.root].find(root=>path.startsWith(root+sep))
+    requireThat(linkedFiles?readableLink(path):base&&safeRelative(path.slice(base.length+1)),unavailable)
     // Un nom deviné, un extrait de commande ou le texte de la demande ne
     // suffisent pas. Retrouver la citation exacte dans une réponse du fil.
     if(parent!==undefined){
@@ -184,12 +197,13 @@ export class Workspace {
       requireThat(links.some(([,,angled,plain])=>reportTarget(parent,angled||plain)===path),
         'Ce lien ne figure plus dans le bilan. Rouvrez le bilan depuis le message.')
     }else requireThat(this.citedReport(thread,path),unavailable)
-    const full=join(rule.root,path.slice(base.length+1))
-    const missing='Ce rapport est introuvable sur le poste du fil. Vérifiez le lien auprès de l’expéditeur.'
-    requireThat(await realpath(full).catch(()=>null)===full,missing)
+    const missing='Le poste du fil ne trouve plus ce fichier. Vérifiez que le volume est connecté et que le fichier existe encore.'
+    const full=linkedFiles?await realpath(path).catch(()=>null):join(rule.root,path.slice(base.length+1))
+    requireThat(full&&(!linkedFiles||readableLink(full)&&(isVisual(full)||isReportText(full))),missing)
+    requireThat(await realpath(linkedFiles?path:full).catch(()=>null)===full,missing)
     const bytes=await bounded(full,documentLimit(linkType(path)))
-    requireThat(await realpath(full).catch(()=>null)===full,missing)
-    const data=describe(basename(full),bytes)
+    requireThat(await realpath(linkedFiles?path:full).catch(()=>null)===full,missing)
+    const data=await previewBytes(basename(path),bytes)
     requireThat(data.src?isImage(bytes):data.pdf||data.text!==undefined&&(linkType(path)==='html'||isReportText(path)),'Le format du document ne correspond pas au lien.')
     return {path,...data}
   }
@@ -223,7 +237,7 @@ export class Workspace {
       throw error
     }
     const name=basename(full)
-    return {path,...describe(name,await bounded(full,documentLimit(linkType(path))))}
+    return {path,...await previewBytes(name,await bounded(full,documentLimit(linkType(path))))}
   }
   async checkSelection(paths){
     let total=0
