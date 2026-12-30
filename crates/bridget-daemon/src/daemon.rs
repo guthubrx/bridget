@@ -11863,7 +11863,7 @@ fn ended_mission_child_refusal(st: &DaemonState, target: &str) -> Option<String>
         })
         .unwrap_or_default();
     Some(format!(
-        "agent introuvable: {target}. Contactez le propriétaire « {owner_name} » ({}) pour vérifier \
+        "agent introuvable: {target}. Cherchez le nom du profil dans bridget_who avec name. Pour joindre une boîte permanente, utilisez son adresse avec intent=request pour demander une réponse ou queue pour un avis sans réveil. Sans boîte, contactez le propriétaire « {owner_name} » ({}) pour vérifier \
          la mission {} avec bridget_task_status (état {}{ended}). {ENDED_MISSION_RECIPIENT_MARK}. \
          L’adresse de l’agent reste la même à la reprise de sa conversation. Rien n’a été envoyé \
          ni mis en file. Si la session est conservée et l’arrêt confirmé, le propriétaire peut \
@@ -14562,7 +14562,7 @@ fn prepare_dispatch(
     // La remise interne exacte et la coordination par le parent attesté ne
     // confondent pas les emplacements d’une même mission avec deux projets.
     // La coordination ordinaire ne gagne ni autorité de mission ni exception au sommeil.
-    let project_warnings = if native_task_exchange
+    let mut project_warnings = if native_task_exchange
         || desktop_thread
         || desktop_reply
         || native_delegation::admitted_task_communication248(
@@ -14651,6 +14651,9 @@ fn prepare_dispatch(
                 && target == message.to
                 && let Some(route) = desktop_address::route(st, conn_id, message)?
             {
+                if route.same_project {
+                    project_warnings.retain(|w| w.code != "project_unknown");
+                }
                 mailbox = Some(route);
                 String::new()
             } else {
@@ -14664,6 +14667,10 @@ fn prepare_dispatch(
         }
         RouterAction::Reject(error) => return Err(("routing", error.to_string())),
     };
+    if message.references.as_slice() == [crate::communication::PROFILE_REQUEST] && mailbox.is_none()
+    {
+        return Err(("intent_not_permitted","Utilisez l’adresse permanente proposée par bridget_who avec name pour une demande au repos. Aucun message envoyé.".into()));
+    }
     Ok(PreparedDispatch {
         mailbox,
         project_warnings,
@@ -14979,6 +14986,25 @@ fn handle_idempotent_send_with_result_authority(
     // L'identifiant métier est l'autorité publique ; l'ancien champ `id` de
     // Bridget est donc normalisé avant toute comparaison ou garde mutable.
     message.id = message_id.clone();
+    let mut issuer_scope = issuer_scope;
+    if authority.is_none()
+        && !human_from_bare_client
+        && live_connection_identity(st, conn_id).is_some_and(|(id, _)| id == message.from)
+    {
+        let db = st.store.connection();
+        let prior =
+            crate::agent_profile::personal::reserved(db, &message.to).and_then(|reserved| {
+                if !reserved {
+                    return Ok(None);
+                }
+                desktop_address::previous_scope(db, &message.from, &message.to, &message_id)
+            });
+        match prior {
+            Ok(Some(scope))=>issuer_scope=scope,
+            Ok(None)=>{},
+            Err(_)=>return DaemonToWrapper::Nack{id:message_id,reason:"Impossible de vérifier le dépôt précédent. Conservez la clé et vérifiez le reçu du destinataire. Aucun nouveau dépôt.".into()}
+        }
+    }
     let key = match IdempotencyKey::new(issuer_scope, OperationKind::Send, message_id) {
         Ok(key) => key,
         Err(_error) => {
@@ -15531,7 +15557,16 @@ fn handle_idempotent_send_with_result_authority(
         .get(&recipient_instance_id)
         .filter(|until| **until > unix_timestamp())
         .map(|until| format!("{}{until}", crate::mcp::RECIPIENT_USAGE_LIMIT_PREFIX))
-        .or(steer_delivery_mode);
+        .or(steer_delivery_mode)
+        .or_else(|| {
+            prepared.mailbox.as_ref().map(|m| {
+                if m.return_address.is_some() {
+                    "desktop_request".into()
+                } else {
+                    "desktop_notice".into()
+                }
+            })
+        });
     // O(log N): messages mobiles retenus avant le porteur, même pour T3.
     let mobile_hold = scoped_mobile_human && message.intent.is_none()
         && st.presences.get(&recipient_instance_id).is_some_and(|p| p.turn_attest
@@ -15589,6 +15624,13 @@ fn handle_idempotent_send_with_result_authority(
                 && message.intent != Some(bridget_core::MessageIntent::SteerCurrent)
             {
                 envelope["deadline_at"] = serde_json::Value::from(crate::delegation::NO_DEADLINE);
+            }
+            if let Some(address) = prepared
+                .mailbox
+                .as_ref()
+                .and_then(|m| m.return_address.as_ref())
+            {
+                envelope["_desktop_return_address"] = serde_json::Value::String(address.clone());
             }
             if !prepared.project_warnings.is_empty() {
                 envelope["_project_warnings"] = serde_json::to_value(&prepared.project_warnings)?;

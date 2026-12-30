@@ -3881,7 +3881,26 @@ pub(super) fn on_directory_scoped(
     } else {
         Vec::new()
     };
+    let mailboxes = match project
+        .as_ref()
+        .and_then(crate::agent_profile::personal::project_scope)
+    {
+        Some(scope) => {
+            match crate::agent_profile::personal::contacts(st.store.connection(), &scope) {
+                Ok(contacts) => contacts,
+                Err(_) => {
+                    return Some(DaemonToWrapper::Nack {
+                        id: "directory".into(),
+                        reason: "Annuaire permanent indisponible. Vérifiez le registre du projet."
+                            .into(),
+                    });
+                }
+            }
+        }
+        None => Vec::new(),
+    };
     Some(DaemonToWrapper::CommunicationDirectory {
+        mailboxes,
         agents,
         project,
         project_warnings,

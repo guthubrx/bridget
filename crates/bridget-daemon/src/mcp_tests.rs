@@ -586,7 +586,7 @@ fn guidance156_mcp_schema_intent() {
         .unwrap();
     assert_eq!(
         send["inputSchema"]["properties"]["intent"]["enum"],
-        json!(["queue", "steer", "interrupt", "information"])
+        json!(["queue", "steer", "interrupt", "information", "request"])
     );
     assert_eq!(
         send["inputSchema"]["properties"]["intent"]["default"],
@@ -7183,6 +7183,7 @@ fn spec138_who_inherits_project_and_defaults_to_local_directory() {
         write_command(
             &mut writer,
             DaemonToWrapper::CommunicationDirectory {
+                mailboxes: vec![],
                 agents: Vec::new(),
                 project: None,
                 project_warnings: Vec::new(),

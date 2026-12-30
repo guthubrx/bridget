@@ -291,6 +291,9 @@ pub(super) fn handle_with_clock(
                 };
 
                 Some(bridget_transport::protocol::PersonalPacket {
+                    return_address: serde_json::from_slice::<serde_json::Value>(&row.message_bytes)
+                        .ok()
+                        .and_then(|v| v["_desktop_return_address"].as_str().map(str::to_owned)),
                     delivery: row.delivery_id,
                     sender: m.from,
                     reference: m.id,
@@ -336,6 +339,24 @@ pub(super) fn handle_with_clock(
         | DesktopAddressOperation::Collect { .. }
         | DesktopAddressOperation::Confirm { .. } => {
             return refuse(UNVERIFIED);
+        }
+        DesktopAddressOperation::PublishContact {
+            address,
+            revision,
+            display_name,
+        } => {
+            if claims_user_authority(&display_name) {
+                return refuse("Choisissez un nom de profil distinct de l’utilisateur.");
+            }
+            store.publish_contact(
+                binding,
+                PersonalAddress {
+                    address,
+                    revision,
+                    archived: false,
+                },
+                &display_name,
+            )
         }
         DesktopAddressOperation::Reserve => store.reserve_personal_address(binding),
         DesktopAddressOperation::Read => store.personal_address(binding),
@@ -407,9 +428,79 @@ fn pending(
         .collect()
 }
 
+// Une adresse de retour vient du reçu de la mission authentifiée, jamais
+// du corps de la lettre. Un profil étranger ne peut pas lancer ce travail.
+fn sender_mailbox(st: &DaemonState, conn: &str, operator: &str, scope: &str) -> Option<String> {
+    use bridget_transport::protocol::{DesktopLimitTarget, NativeDelegationRequest};
+    let (sender, instance) = live_connection_identity(st, conn)?;
+    let task = st.delegation_store.for_child(&sender).ok()??;
+    if task.owner != operator
+        || task.child_instance.as_deref() != Some(&instance)
+        || task.terminal()
+    {
+        return None;
+    }
+    let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
+        return None;
+    };
+    let receipt = st
+        .delegation_store
+        .auto_admission_receipt(operator, request_id)
+        .ok()??;
+    if receipt.task_id.as_deref() != Some(&task.task_id) {
+        return None;
+    }
+    let NativeDelegationRequest::AutoDelegateV2(auto) =
+        serde_json::from_slice(&receipt.canonical).ok()?
+    else {
+        return None;
+    };
+    let DesktopLimitTarget::Profile {
+        profile,
+        address,
+        generation,
+        revision,
+        work: Some(_),
+    } = auto.desktop_work?
+    else {
+        return None;
+    };
+    let source = PersonalInbox {
+        binding: ProfileBinding {
+            operator,
+            project: scope,
+            profile: &profile,
+            generation,
+        },
+        address: &address,
+        revision,
+    };
+    source
+        .current(st.store.connection())
+        .ok()?
+        .then_some(address)
+}
+
+// La portée d'une connexion change à la reprise. Retrouver un dépôt déjà
+// effectué, uniquement pour le même expéditeur authentifié et la même boîte.
+// Le canon sera comparé par reserve avant toute réponse, comme au premier tour.
+pub(super) fn previous_scope(
+    db: &rusqlite::Connection,
+    sender: &str,
+    target: &str,
+    key: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    db.query_row("SELECT issuer_scope FROM send_deliveries WHERE recipient_agent=?1 AND idempotency_key=?2
+        AND recipient_instance_id LIKE 'desktop-inbox:%' AND json_extract(CAST(message_bytes AS TEXT),'$.from')=?3
+        ORDER BY queue_rank LIMIT 1", rusqlite::params![target,key,sender], |r|r.get(0)).optional()
+}
+
 // Seule l'absence de route de session permet de chercher une boîte. Aucun
 // identifiant technique du titulaire ne devient destinataire du message.
 pub(super) struct MailRoute {
+    pub(super) same_project: bool,
+    pub(super) return_address: Option<String>,
     pub(super) instance: String,
     pub(super) notify: Option<String>,
 }
@@ -459,12 +550,13 @@ pub(super) fn route(
     if sender != message.from || sender == message.to || Uuid::parse_str(&sender).is_err() {
         return Err(unavailable());
     }
+    let request = message.references.as_slice() == [crate::communication::PROFILE_REQUEST];
     if message.reply
         || message.in_reply_to.is_some()
         || message.desktop_thread.is_some()
         || message.thread_notice.is_some()
         || message.delegated_origin.is_some()
-        || !message.references.is_empty()
+        || (!message.references.is_empty() && !request)
         || !matches!(
             message.intent,
             None | Some(bridget_core::MessageIntent::QueueOnly)
@@ -481,6 +573,21 @@ pub(super) fn route(
                 .into(),
         ));
     }
+    let return_address = if request {
+        let denied = || {
+            ("intent_not_permitted","Une demande de réponse exige deux profils permanents distincts du même Bureau et du même projet. Consultez bridget_who par nom. Aucun réveil demandé.".to_string())
+        };
+        if scope!=project || message.cross_project_reason.is_some() || !st.store.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_contacts WHERE address=?1 AND generation=?2 AND revision=?3)",
+            rusqlite::params![message.to,generation,revision],|r|r.get::<_,bool>(0)).map_err(|_|unavailable())? {return Err(denied())}
+        let source = sender_mailbox(st, conn, &operator, &project).ok_or_else(denied)?;
+        if source == message.to {
+            return Err(denied());
+        }
+        Some(source)
+    } else {
+        None
+    };
     let notify = st
         .router
         .get_agent(&operator)
@@ -516,7 +623,12 @@ pub(super) fn route(
             "Vérifiez le reçu du message précédent pour ce profil. Une ancienne remise reste en attente ou sans confirmation. Aucun nouveau dépôt. Conservez cette demande et sa clé jusqu’à résolution. Les autres profils restent accessibles.".into(),
         ));
     }
-    Ok(Some(MailRoute { instance, notify }))
+    Ok(Some(MailRoute {
+        same_project: scope == project,
+        instance,
+        notify,
+        return_address,
+    }))
 }
 
 // Le maître reste seul responsable du calendrier et des budgets. Le Bureau
@@ -853,4 +965,24 @@ pub(super) fn holds_wake(
             .settle_wake_occurrence(id, &w.id, phase, s.next_at, None)?;
     }
     Ok(true)
+}
+
+#[test]
+fn desktop362_personal_replay_across_instances_is_limited_to_the_sender_and_mailbox() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE send_deliveries(queue_rank INTEGER PRIMARY KEY,issuer_scope TEXT,recipient_agent TEXT,idempotency_key TEXT,recipient_instance_id TEXT,message_bytes BLOB);
+        INSERT INTO send_deliveries VALUES(1,'first','target','key','desktop-inbox:target:0:1',CAST(json_object('from','sender') AS BLOB));").unwrap();
+    assert_eq!(
+        previous_scope(&db, "sender", "target", "key")
+            .unwrap()
+            .as_deref(),
+        Some("first")
+    );
+    for (from, to, key) in [
+        ("other", "target", "key"),
+        ("sender", "other", "key"),
+        ("sender", "target", "new"),
+    ] {
+        assert!(previous_scope(&db, from, to, key).unwrap().is_none());
+    }
 }

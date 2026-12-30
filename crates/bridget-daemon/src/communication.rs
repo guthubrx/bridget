@@ -312,6 +312,7 @@ fn canonical_thread_notice(bytes: &mut Vec<u8>, message: &bridget_core::BridgetM
     canonical_field(bytes, &notice.generation.to_be_bytes());
 }
 
+pub(crate) const PROFILE_REQUEST: &str = "desktop-request-v1";
 #[cfg(test)]
 #[path = "communication_tests.rs"]
 mod tests;
