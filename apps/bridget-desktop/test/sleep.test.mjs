@@ -950,3 +950,45 @@ for(const incident of ['compatible','local disponible','indisponible','non assoc
     assert.equal(args.resume_task_id,undefined)
     assert.equal(args.request_id,b.s.job(refused.key).details.replacementKey)
   })
+
+async function pendingSession(t){
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.sim.extra={round:8,continuation:{status:'closed',code:'keep_alive_ended'},factual_summary:{stop_confirmed:false}}
+  const key=randomUUID()
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Recontacte ton collègue',files:[]})
+  const request={key,thread:b.f.id,target:b.f.target,text:'Recontacte ton collègue',version:b.s.getThread(b.f.id).version}
+  const receipt=await b.actions.submit(request)
+  assert.equal(receipt.waiting,key)
+  assert.equal(b.s.getThread(b.f.id).draft.text,'')
+  assert.equal(b.s.waiting.first(b.f.id).text,request.text)
+  assert.equal(b.started().length,1)
+  return {...b,key,first,request}
+}
+test('une ronde close encore occupée reçoit une seule suite après arrêt confirmé',async t=>{
+  const b=await pendingSession(t)
+  await until(()=>b.calls.filter(([name])=>name==='bridget_task_status').length>5)
+  assert.equal(b.started().length,1)
+  assert.ok(!b.calls.some(([name])=>['desktop_release_idle','bridget_task_cancel'].includes(name)))
+  b.sim.extra.factual_summary.stop_confirmed=true
+  await until(()=>b.started().length===2)
+  assert.equal(b.started()[1][1].resume_task_id,b.first.task)
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+  assert.equal(b.started()[1][1].request_id,b.key)
+})
+test('un retrait de la file pendant la fermeture interdit le départ',async t=>{
+  const b=await pendingSession(t)
+  b.s.waiting.remove(b.key)
+  b.sim.extra.factual_summary.stop_confirmed=true
+  await b.actions.release(b.f.id)
+  assert.equal(b.started().length,1)
+})
+test('une reprise de la file refuse une identité différente même après arrêt',async t=>{
+  const b=await pendingSession(t)
+  b.sim.extra.child_agent_id=randomUUID()
+  b.sim.extra.factual_summary.stop_confirmed=true
+  b.actions.resumeWaiting()
+  await until(()=>b.s.waiting.first(b.f.id)?.note)
+  assert.equal(b.started().length,1)
+  assert.equal(b.s.waiting.first(b.f.id).text,b.request.text)
+})

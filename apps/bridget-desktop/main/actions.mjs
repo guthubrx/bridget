@@ -278,6 +278,7 @@ export function offlineDigest({key,thread,target},stamp){
 
 export class Actions {
   constructor({store,bridge,workspace,archive,local,silenio,tracer,emit,stationLabel='Ce poste'}) {
+    this.sessionTimers=new Map()
     this.stationLabel=stationLabel
     this.archive=archive
     this.tracer=tracer||null
@@ -592,7 +593,7 @@ export class Actions {
         'Impossible d’interrompre ce travail. Votre brouillon est conservé.')
     }
     if(immediate)checkImmediate()
-    if(!held&&!delegating&&(f.handoff==null||nextChoice)&&(followed?.id||kind!=='message'&&this.occupied(f.id)||!q.scope&&store.waiting.has(f.id))){
+    const enqueue=async pendingTask=>{
       // La lecture peut rendre la main à une autre fenêtre. Revalider le
       // destinataire, les options et la saisie avant de les engager ensemble.
       const pending=this.queueCheck(project,f.id)
@@ -600,6 +601,8 @@ export class Actions {
       const check=pending?await pending:null
       let decision
       const row=this.storeSubmission(()=>store.transaction(()=>{
+        if(pendingTask)requireThat(permitted()&&!this.occupied(f.id,true)&&
+          lastTask(store,read(),agent,opts,payload.reference)?.task===pendingTask,staleChoice)
         requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
         if(check){
           requireThat(!store.getThread(f.id).archived&&this.deliveryChoice(f.id)===route,staleChoice)
@@ -612,7 +615,7 @@ export class Actions {
           }
         }
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
-          deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
+          deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask}:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
         // Une coupure avant l’ordre d’arrêt ne doit jamais convertir le geste en envoi ordinaire.
         if(immediate)store.waiting.mark(key,'held',immediateNote)
         if(nextChoice&&f.handoff!=null)store.run("UPDATE threads SET handoff='null' WHERE id=?",f.id)
@@ -633,9 +636,11 @@ export class Actions {
           return this.pauseImmediate(row,error)
         }
       }
-      this.release(f.id)
+      if(pendingTask)this.waitForSession(row)
+      else this.release(f.id)
       return {waiting:row.id,thread:f.id,...decision}
     }
+    if(!held&&!delegating&&(f.handoff==null||nextChoice)&&(followed?.id||kind!=='message'&&this.occupied(f.id)||!q.scope&&store.waiting.has(f.id)))return enqueue()
     if(!delegating){
       requireThat(held||q.version===f.version,'Le brouillon a changé. Vérifiez le message.')
       requireThat(!store.one("SELECT 1 FROM jobs WHERE thread=? AND kind<>'delegate' AND phase='unknown' LIMIT 1",f.id),
@@ -834,7 +839,19 @@ export class Actions {
         // Éviter de toucher à une session encore ouverte si sa machine ne peut
         // de toute façon pas recevoir le fichier. Confirmer le choix au second clic.
         const unavailable=attachment&&original&&original!==localHost&&paired?.(original)!==true
-        const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true):null
+        const pendingTask=held?.next_choice?.pendingTask
+        if(pendingTask)requireThat(last?.task===pendingTask&&!unavailable&&rights?.resumable===true,staleChoice)
+        const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true,Boolean(pendingTask)):null
+        if(continuation?.route==='waiting'){
+          requireThat(!immediate&&!alternative&&!q.scope&&!beforeStop&&!q.priority&&!wake&&!retry&&!f.handoff,
+            'La session précédente reste active. Aucun départ. Vérifiez son activité avant de reprendre.')
+          if(!held)return enqueue(last.task)
+          requireThat(held.id===key&&permitted()&&lastTask(store,read(),agent,opts,payload.reference)?.task===last.task,staleChoice)
+          store.waiting.mark(key,'held')
+          this.waitForSession(held)
+          return {waiting:key,thread:f.id}
+        }
+        if(pendingTask)requireThat(continuation?.route==='resume',staleChoice)
         const route=continuation?.route
         const [models,head]=route==='continue'?[[],null]:await reads
         const plan=deliveryPlan(opts,models,head,{original,paired,attachment,resume:route==='resume',
@@ -987,14 +1004,14 @@ export class Actions {
   }
   // « continue » : l'agent est encore éveillé. « resume » : il dort, Bridget
   // rouvre sa conversation. Sinon, un nouvel agent reçoit un résumé.
-  async continuation(project,last,resumable){
+  async continuation(project,last,resumable,pending=false){
     if(!resumable)return last.phase==='finished'&&last.details.available?{route:'continue'}:null
     const read=async()=>{
       const note='Impossible de confirmer l’état de la session précédente. Aucun nouveau départ. Le message reste dans le brouillon ou la file.'
       let value
       try{value=await this.bridge.call(project,'bridget_task_status',{task_id:last.task})}
       catch{throw Error(note)}
-      requireThat(value?.task_id===last.task,note)
+      requireThat(value?.task_id===last.task&&(!pending||last.child&&value.child_agent_id===last.child),note)
       return value
     }
     const live=await read()
@@ -1005,9 +1022,14 @@ export class Actions {
         await new Promise(done=>setTimeout(done,this.pause??500))
         value=await read()
       }
-      requireThat(stopped(value),'L’agent finit de s’endormir. Votre texte est conservé. Vérifiez la session avant de reprendre.')
+      requireThat(stopped(value),'Bridget n’a pas confirmé l’arrêt de la session précédente. Aucun message envoyé. Vérifiez son activité avant de reprendre le texte conservé.')
     }
     if(!live.idle_deadline_at){
+      // La dernière ronde est close, mais un échange avec un pair peut encore
+      // occuper la session. Ne pas interrompre le travail ni recréer l’agent.
+      if(live.status==='result_available'&&live.continuable===false&&live.factual_summary?.stop_confirmed===false&&
+        live.continuation?.code==='keep_alive_ended'&&live.continuation.status==='closed'&&
+        last.phase==='finished'&&last.child&&live.child_agent_id===last.child)return {route:'waiting'}
       await waitForStop(live)
       return {route:'resume'}
     }
@@ -1101,6 +1123,14 @@ export class Actions {
     if(!uuid(id))return stopFollowed(this,thread,id,undefined,reserve)
     await this.intervene(id,'cancel')
     return {requested:true}
+  }
+  waitForSession({thread,id}){
+    // Le redémarrage du Bureau reprend la file durable via resumeWaiting.
+    clearTimeout(this.sessionTimers.get(thread))
+    this.sessionTimers.set(thread,setTimeout(()=>{
+      this.sessionTimers.delete(thread)
+      if(this.store.db.isOpen&&this.store.waiting.first(thread)?.id===id)this.release(thread)
+    },this.pause??5000).unref())
   }
   // Au démarrage, un travail peut s'être terminé pendant la fermeture.
   resumeWaiting(followedOnly=false){
