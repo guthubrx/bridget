@@ -134,15 +134,32 @@ impl Store {
         &self.conn
     }
 
+    fn checkpoint_wal_non_blocking(conn: &Connection) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(&format!(
+            "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES};"
+        ))?;
+        let (busy, log_frames, checkpointed): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        // Si aucun lecteur ne bloque le checkpoint passif et que tout le WAL a été
+        // recopié, tenter une troncature à timeout 0 ms (strictement non bloquante).
+        if busy == 0 && log_frames > 0 && checkpointed >= log_frames {
+            let previous_ms: u64 = conn
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .unwrap_or(200);
+            let _ = conn.busy_timeout(std::time::Duration::ZERO);
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(previous_ms));
+        }
+        conn.execute_batch("PRAGMA incremental_vacuum(256); PRAGMA optimize(0x10002);")
+    }
+
     /// Entretien SQLite non bloquant : borne la taille du journal WAL (64 Mio),
-    /// tente un checkpoint passif sans attendre les lecteurs concurrents, puis optimise.
+    /// tente un checkpoint passif sans attendre les lecteurs concurrents, tronque
+    /// uniquement quand aucun lecteur ne bloque, puis optimise.
     pub fn maintain_storage(&self) {
-        if let Err(error) = self.conn.execute_batch(&format!(
-            "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}; \
-             PRAGMA wal_checkpoint(PASSIVE); \
-             PRAGMA incremental_vacuum(256); \
-             PRAGMA optimize;"
-        )) {
+        if let Err(error) = Self::checkpoint_wal_non_blocking(&self.conn) {
             log::warn!("entretien: maintenance SQLite ignorée : {error}");
         }
     }
@@ -157,12 +174,7 @@ impl Store {
             return;
         };
         let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
-        if let Err(error) = conn.execute_batch(&format!(
-            "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}; \
-             PRAGMA wal_checkpoint(PASSIVE); \
-             PRAGMA incremental_vacuum(256); \
-             PRAGMA optimize(0x10002);"
-        )) {
+        if let Err(error) = Self::checkpoint_wal_non_blocking(&conn) {
             log::warn!("entretien: maintenance SQLite hors verrou ignorée : {error}");
         }
     }
@@ -690,8 +702,12 @@ mod observation_tests {
         store.save_observation_snapshot(b"[{}]").unwrap();
         store.maintain_storage();
         assert_eq!(store.observation_snapshot().unwrap(), b"[{}]");
-        // Verifier aussi maintain_storage_on_path hors verrou alors qu'un lecteur tient un snapshot :
-        // ne doit jamais bloquer 5 s comme un checkpoint TRUNCATE.
+        // Verifier aussi maintain_storage_on_path hors verrou alors qu'un lecteur tient un snapshot
+        // avec des frames WAL non checkpointees : ne doit jamais bloquer (timeout 0 ms sur TRUNCATE).
+        let _ = store
+            .connection()
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;");
+        store.save_observation_snapshot(b"[{\"wal\":1}]").unwrap();
         let reader = Store::open_read_only(&path).unwrap();
         reader
             .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM ledger;")
@@ -699,8 +715,8 @@ mod observation_tests {
         let started = std::time::Instant::now();
         Store::maintain_storage_on_path(&path);
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "maintain_storage_on_path a bloque {:?} malgre checkpoint PASSIVE",
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "maintain_storage_on_path a bloque {:?} malgre checkpoint non bloquant",
             started.elapsed()
         );
         let _ = reader.execute_batch("END;");

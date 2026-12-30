@@ -1265,6 +1265,7 @@ def is_release_build_command(cargo_args):
 class CargoWrapperOptions:
     def __init__(self):
         self.local = False
+        self.fast = False
         self.host = None
         self.build_target = None
         self.ssh_host = None
@@ -1284,6 +1285,9 @@ def parse_cargo_wrapper_options(raw_args):
             return opts, raw_args[index:]
         if arg == "--local":
             opts.local = True
+            index += 1
+        elif arg == "--fast":
+            opts.fast = True
             index += 1
         elif arg == "--host" and index + 1 < len(raw_args):
             opts.host = raw_args[index + 1]
@@ -2361,10 +2365,10 @@ def execute_remote_build(
                 pass
 
 
-def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None):
+def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None, fast=False):
     try:
         with calculation_slot():
-            return _run_reserved_cargo(repo, cargo_args, discrete, lease_id)
+            return _run_reserved_cargo(repo, cargo_args, discrete, lease_id, fast=fast)
     except OSError as error:
         log(f"Compilation locale impossible : {error}")
         return 2
@@ -2372,13 +2376,16 @@ def run_local_cargo(repo, cargo_args, discrete=False, lease_id=None):
         _release_lease_safely(lease_id)
 
 
-def _run_reserved_cargo(repo, cargo_args, discrete, lease_id):
+def _run_reserved_cargo(repo, cargo_args, discrete, lease_id, fast=False):
     """Exécute Cargo localement avec entretien avant/après, mode discret éventuel et bail éventuel."""
     local_host = local_build_host()
     shared_mac = sys.platform == "darwin" and local_host == "macbook-m1"
-    if discrete is None or shared_mac:
+    if discrete is None or shared_mac or fast:
         role = local_build_role(local_host)
-        discrete = bool(discrete) or role not in ("ouverte", "open")
+        if fast and not shared_mac:
+            discrete = False
+        else:
+            discrete = bool(discrete) or role not in ("ouverte", "open")
     try:
         build_root = configure_build_target(repo, cargo_args)
         root_identity = (build_root.stat().st_dev, build_root.stat().st_ino) if build_root else None
@@ -2494,7 +2501,8 @@ def run_cargo_action(repo, raw_arguments, parser):
             log(f"Refus de compilation locale : {compat_err}")
             return 2
         # Résoudre la politique dans le créneau local avant tout entretien.
-        return run_local_cargo(repo, cargo_args, discrete=None)
+        fast = opts.fast or os.environ.get("BRIDGET_BUILD_FAST") == "1"
+        return run_local_cargo(repo, cargo_args, discrete=None, fast=fast)
 
     # Cas 2 : décision via le daemon maître (ou repli sûr / --host sans daemon)
     owner_sha = canonical_owner_id(repo) or hashlib.sha256(owner_id(repo).encode()).hexdigest()

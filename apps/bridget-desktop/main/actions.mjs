@@ -569,7 +569,7 @@ export class Actions {
     const files=held?held.files:delegating?[]:f.draft.files
     const refs=held?held.refs:delegating?[]:store.references(f.id,f.draft.refs)
     requireThat(text||files.length,'Écrivez un message ou ajoutez une pièce.')
-    requireThat(held||delegating||!f.draft.text||text===clean(f.draft.text),'Votre brouillon a changé. Vérifiez le message.')
+    requireThat(held||delegating||q.inlineDraft===true||!f.draft.text||text===clean(f.draft.text),'Votre brouillon a changé. Vérifiez le message.')
     const followed=kind==='message'&&!held&&!q.scope&&enabled(store,project,'bridget')&&followedTurn(this.archive,f)
     const currentJob=!held&&kind==='mission'&&store.one(`SELECT key,kind,payload FROM jobs
       WHERE thread=? AND kind='mission' AND json_extract(payload,'$.target')=?
