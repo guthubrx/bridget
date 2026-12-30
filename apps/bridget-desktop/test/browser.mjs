@@ -1099,6 +1099,47 @@ async function checkReading(page){
         if(!status?.parentElement.querySelector('time.msgTime')||feed.querySelector('article .jobLine'))return 'statut déplacé'
         return status.querySelector('strong')?.textContent
       })
+      // Le rappel ne déplace ni le texte lu ni le bas du fil.
+      const following={...question,id:89982,body:'Autre demande',job:null}
+      const answer={...question,id:89981,role:'assistant',body:'Réponse détaillée.\n\n'.repeat(65)}
+      const long={...question,body:'Demande sur plusieurs lignes. '.repeat(22)}
+      state.f.messages=[long,answer,following,{...answer,id:89983,job:null}]
+      probe.phase='working'
+      delete probe.result
+      renderConversation({end:true})
+      const scroll=(id,dy)=>{
+        const el=feed.querySelector('.mine[data-message="'+id+'"]')
+        feed.scrollTop+=el.getBoundingClientRect().top-feed.getBoundingClientRect().top+dy
+        feed.dispatchEvent(new Event('scroll'))
+      }
+      const pinned=()=>feed.querySelector('.questionPin.pinned')
+      scroll(long.id,520)
+      const reminder=pinned(),toggle=reminder.querySelector('button')
+      const preview=reminder.querySelector('.questionText')
+      // Les commandes de travail disparaissent à la fin. Mesurer la ligne
+      // affichée, car le navigateur compense cette différence de hauteur.
+      const position=()=>feed.querySelector('article .responseText').getBoundingClientRect().top
+      const y=position()
+      const collapsed=preview.clientHeight
+      const compact=Math.abs(collapsed-2*parseFloat(getComputedStyle(preview).lineHeight))<2&&
+        reminder.querySelector('.jobLine').textContent==='En cours'&&!!reminder.querySelector('time')
+      toggle.click()
+      const expanded=preview.clientHeight>collapsed&&Math.abs(position()-y)<1
+      probe.phase='finished'
+      probe.result=answer.id
+      renderConversation()
+      const refreshed=pinned()?.querySelector('.jobLine')?.textContent==='Terminé'&&
+        toggle.getAttribute('aria-expanded')==='true'&&Math.abs(position()-y)<1
+      toggle.click()
+      const folded=preview.clientHeight===collapsed&&Math.abs(position()-y)<1
+      scroll(following.id,140)
+      const replaced=pinned()?.querySelector('.questionText').textContent===following.body&&toggle.hidden
+      scroll(long.id,520)
+      const previous=pinned()?.querySelector('.questionText').textContent===long.body.trim()
+      scroll(long.id,-10)
+      const restored=!pinned()
+      if(![compact,expanded,refreshed,folded,replaced,previous,restored].every(Boolean))
+        throw Error(JSON.stringify({compact,expanded,refreshed,folded,replaced,previous,restored}))
       // La reprise concerne le départ, même si les interventions partagent son identifiant.
       const job={key:'reprise',kind:'mission',phase:'finished',result:89999,
         payload:{recap:'memory'},details:{},events:[]}

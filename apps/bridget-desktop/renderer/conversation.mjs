@@ -13,6 +13,7 @@ import { otherMessage,priorActivity,sourceNotice,wiredSteps,ensureVisibleInFeed 
 import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
 import { prose,userProse } from './prose.mjs'
+import { pinQuestion } from './question-pin.mjs'
 import { mountMinimap } from './minimap.mjs'
 import { publishedSteps } from './story.mjs'
 import { openLightbox } from './lightbox.mjs'
@@ -451,6 +452,7 @@ export function renderConversation({end=false,earlier=false}={}){
   const next=earlier?host.scrollHeight-old+previous:end||near?Math.max(0,host.scrollHeight-host.clientHeight):
     anchor?.isConnected?host.scrollTop+anchor.getBoundingClientRect().top-offset:previous
   if(Math.abs(host.scrollTop-next)>.5)host.scrollTop=next
+  pinQuestion(host)
   maybePrepareBrief()
   refreshAside().catch(()=>{})
 }
