@@ -345,6 +345,9 @@ fn address_request(args: &Value) -> Option<bridget_transport::protocol::DesktopA
     | DesktopAddressOperation::ConfirmWake {
         address, revision, ..
     }
+    | DesktopAddressOperation::PublishContact {
+        address, revision, ..
+    }
     | DesktopAddressOperation::Archive { address, revision }
     | DesktopAddressOperation::Restore { address, revision }
     | DesktopAddressOperation::Collect { address, revision }

@@ -165,6 +165,7 @@ fn mcp_binaire_huit_register_coexistants_neuvieme_busy_sans_neuvieme_socket() {
                 writer,
                 "{}",
                 encode(&DaemonToWrapper::CommunicationDirectory {
+                    mailboxes: vec![],
                     agents: vec![],
                     project: None,
                     project_warnings: vec![],

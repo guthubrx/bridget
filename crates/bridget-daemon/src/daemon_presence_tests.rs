@@ -28432,6 +28432,16 @@ fn desktop362_personal_address_needs_current_operator_and_verified_project() {
     assert!(
         matches!(desktop_address::handle("bureau-aux",&state,read),DaemonToWrapper::DesktopAddressResult{address:a,..} if a==address)
     );
+    let mut publish = req.clone();
+    publish.operation = DesktopAddressOperation::PublishContact {
+        address: address.clone(),
+        revision: 1,
+        display_name: "Jack".into(),
+    };
+    assert!(matches!(
+        desktop_address::handle("bureau-aux", &state, publish),
+        DaemonToWrapper::DesktopAddressResult { .. }
+    ));
     let mut list = req.clone();
     list.operation = DesktopAddressOperation::Pending { after: None };
     assert!(matches!(
@@ -28452,6 +28462,11 @@ fn desktop362_personal_address_needs_current_operator_and_verified_project() {
             .unwrap();
         assert_eq!(route.notify.as_deref(), Some("conn-1"));
         assert_ne!(route.instance, instance);
+        assert!(route.return_address.is_none());
+        note.references
+            .push(crate::communication::PROFILE_REQUEST.into());
+        assert!(desktop_address::route(&st, "bureau-aux", &note).is_err());
+        note.references.clear();
         note.reply = true;
         assert!(desktop_address::route(&st, "bureau-aux", &note).is_err());
         note.reply = false;

@@ -288,7 +288,7 @@ function assistant(m,j,receipt=j){
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
-    (receipt?.phase==='finished'&&!m.meta.partial?'<span class="msgTime">Terminé</span>':'')+
+    (receipt?.phase==='finished'&&!m.meta.partial&&!s.f.messages.some(row=>row.role==='user'&&row.job===receipt.key&&!row.meta?.during)?'<span class="msgTime">Terminé</span>':'')+
     (receipt?button('receipt','ListChecks','Détails','Consulter le déroulement, la machine et la preuve de fin de cette demande.','small',receipt.key):'')+
     '<span class="gap"></span>'+assistantSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier le texte affiché.','small',m.id)+
     messageGestures(m)+
@@ -304,11 +304,7 @@ function active(j){
   const intervention=j.phase==='decision'
   const canInspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
   const canCancel=!done(j)&&(j.kind==='local'||j.task)&&!j.details.actionPending&&s.f?.control?.id!==j.key
-  const show=j.kind==='delegate'?'Sous-agent · ':''
-  const problem=messageLabel(j)==='Bloqué'
-  return '<article class="job" data-job="'+esc(j.key)+'"><div class="line wrap jobLine '+(problem?'issue':'')+'">'+
-    icon(problem?'CircleAlert':j.phase==='cancelled'?'CircleStop':done(j)?'CircleCheck':j.phase==='working'?'CircleDashed':'Clock3',15)+
-    '<strong>'+esc(show+messageCaption(j))+'</strong></div>'+
+  return '<article class="job" data-job="'+esc(j.key)+'">'+
     (reason?'<p class="reason">'+esc(reason)+'</p>':'')+
     (j.phase==='working'&&j.details.durationWarning?'<p class="note" role="status">Le seuil de '+esc(secondsLabel(j.details.durationWarning))+' est atteint. Le travail continue.</p>':'')+
     publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||'')+'</div>'+
@@ -323,11 +319,19 @@ function active(j){
 }
 const hour=ts=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
 let echo=echoes({messages:[],jobs:[]})
-function sentState(j){
-  if(!['prepared','emitted','accepted','delivered'].includes(j.phase)||j.details.notWritten)return active(j)
-  if(echo.byKey.has(j.key)||['prepared','emitted','accepted'].includes(j.phase)&&String(j.details.mode||'').startsWith('queued'))return ''
-  const symbol=storedOnly(j)?'Archive':j.phase==='delivered'?'CheckCheck':'Clock3'
-  return '<div class="sentState" role="status">'+icon(symbol,13)+'<span>'+esc(messageCaption(j))+'</span></div>'
+// Le statut suit la demande. Les motifs et les actions restent sous la bulle.
+function bubbleStatus(j){
+  if(!j)return ''
+  const problem=messageLabel(j)==='Bloqué'
+  const symbol=problem?'CircleAlert':j.phase==='cancelled'?'CircleStop':storedOnly(j)?'Archive':
+    done(j)?'CircleCheck':j.phase==='working'?'CircleDashed':j.phase==='delivered'?'CheckCheck':'Clock3'
+  const label=(j.kind==='delegate'?'Sous-agent · ':'')+messageCaption(j)
+  return '<span class="jobLine'+(problem?' issue':j.phase==='finished'?' complete':'')+'" role="status">'+
+    icon(symbol,13)+'<strong>'+esc(label)+'</strong></span>'
+}
+function jobDetails(j){
+  if(j.kind==='message'&&['prepared','emitted','accepted','delivered'].includes(j.phase)&&!j.details.notWritten)return ''
+  return active(j)
 }
 // Dire en clair à qui s'adresse une réponse, avec le nom connu dans ce fil.
 function readerName(id){
@@ -368,17 +372,18 @@ function display(m){
   const split=echo.activity.get(m.job)
   const prior=split?.before.get(m.id)
   const steps=prior?.length?publishedSteps(wholeNotes(prior),{key:j.key+'-before-'+m.id,openStates,voice:phraseControls}):''
-  const showJob=j&&!j.result&&(split?split.last===m.id:!m.meta?.during)
+  const showJob=j&&(split?split.last===m.id:!m.meta?.during)
+  const status=showJob?bubbleStatus(j):''
   const queueTitle=echo.waiting.values().next().value===m.id
     ?'<div class="day">'+icon('Clock3',14)+'Envoi · En file</div>':''
   return steps+queueTitle+'<div class="mine" data-message="'+m.id+'">'+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
     (m.meta?.confirmedCopy&&!m.meta.copied?'<div class="sentState">'+icon('Check',13)+'<span>Reçu par le poste de l’agent. Copie retirée de la file.</span></div>':'')+
-    userTime(m)+'<div class="mineActions">'+
+    (status?'<div class="bubbleMeta">'+status+userTime(m)+'</div>':userTime(m))+'<div class="mineActions">'+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (m.meta?.during?'':wakeNote(j))+priorActivity(m,openStates)+
-    (showJob?j.kind==='message'?sentState(j):active(j):'')
+    (showJob&&!j.result?jobDetails(j):'')
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
 let sending=null

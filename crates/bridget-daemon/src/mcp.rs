@@ -1949,7 +1949,7 @@ fn execute_send_with_context(
         Some(Value::String(value))
             if matches!(
                 value.as_str(),
-                "queue" | "steer" | "interrupt" | "information"
+                "queue" | "steer" | "interrupt" | "information" | "request"
             ) =>
         {
             Some(value.as_str())
@@ -1957,7 +1957,7 @@ fn execute_send_with_context(
         _ => {
             return Err(ToolError::Technical {
                 code: "invalid_intent",
-                message: "intent attendu : queue, steer, interrupt ou information".into(),
+                message: "intent attendu : queue, request, steer, interrupt ou information".into(),
             });
         }
     };
@@ -2017,6 +2017,16 @@ fn execute_send_with_context(
         return Err(ToolError::Technical { code: "information_requires_uncorrelated_message",
             message: "information conserve un avis sans réveil : reply=false, sans in_reply_to ni reply_timeout. Pour une demande ou un résultat, gardez l'envoi normal.".into() });
     }
+    if requested_intent == Some("request")
+        && (reply
+            || in_reply_to.is_some()
+            || urgent.is_some()
+            || cross_project_reason.is_some()
+            || desktop_thread.is_some()
+            || identity.delegated_origin.is_some())
+    {
+        return Err(ToolError::InvalidParams("Pour une demande au profil, utilisez son adresse permanente avec intent=request, sans reply, urgence, ni référence de réponse.".into()));
+    }
     let supplied_id = arguments.get("id");
     let supplied_issued_at = arguments.get("issued_at");
     if supplied_id.is_some() != supplied_issued_at.is_some() {
@@ -2046,6 +2056,11 @@ fn execute_send_with_context(
     };
     let mut message = BridgetMessage::new(principal, to, body);
     message.id = id.clone();
+    if requested_intent == Some("request") {
+        message
+            .references
+            .push(crate::communication::PROFILE_REQUEST.into());
+    }
     if let Some((kind, _)) = urgent {
         message.references.push(kind.reference().to_string());
     }
@@ -2209,6 +2224,39 @@ fn execute_send_with_context(
             project_warnings,
             ..
         }) => {
+            // Le dépôt est asynchrone. Relire le reçu sans jamais réémettre le texte.
+            let mut issue = issue;
+            if matches!(&issue,IdempotencyIssue::OutcomeUnknown{delivery_mode:Some(mode),..} if matches!(mode.as_str(),"desktop_request"|"desktop_notice"))
+            {
+                for ms in [50, 120, 240] {
+                    let pause = std::time::Duration::from_millis(ms);
+                    if std::time::Instant::now() + pause >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(pause);
+                    match connection.exchange(&WrapperToDaemon::Lookup {
+                        operation_kind: "send".into(),
+                        idempotency_key: id.clone(),
+                    }) {
+                        Ok(DaemonToWrapper::IdempotencyResult {
+                            issue:
+                                confirmed @ IdempotencyIssue::Accepted {
+                                    delivery_mode: Some(_),
+                                    ..
+                                },
+                            ..
+                        }) => {
+                            issue = confirmed;
+                            break;
+                        }
+                        Ok(DaemonToWrapper::IdempotencyResult {
+                            issue: IdempotencyIssue::OutcomeUnknown { .. },
+                            ..
+                        }) => {}
+                        _ => break,
+                    }
+                }
+            }
             let mut result = send_issue_result(&id, issued_at, issue);
             if !project_warnings.is_empty() {
                 if project_warnings.iter().any(|w| w.code == "project_unknown") {
@@ -2728,7 +2776,14 @@ fn execute_who(
 ) -> Result<Value, ToolError> {
     reject_unknown_arguments(
         arguments,
-        &["domain", "scope", "limit", "cursor", "include_stopped"],
+        &[
+            "domain",
+            "scope",
+            "limit",
+            "cursor",
+            "include_stopped",
+            "name",
+        ],
     )?;
     let options = match directory::Options::parse(arguments) {
         Ok(options) => options,
@@ -2781,6 +2836,7 @@ fn execute_who(
     )? {
         DaemonToWrapper::CommunicationDirectory {
             agents,
+            mailboxes,
             project,
             project_warnings,
         } => directory::page(
@@ -2788,7 +2844,7 @@ fn execute_who(
             &options,
             domain.as_deref(),
             scope,
-            json!({"project":project,"project_warnings":project_warnings,"scope":scope}),
+            json!({"project":project,"project_warnings":project_warnings,"scope":scope,"mailboxes":mailboxes}),
         ),
         other => unexpected_response(other),
     }
@@ -3454,6 +3510,26 @@ fn parse_urgent(
     Ok(Some((kind, reason.to_string())))
 }
 
+fn describe_personal_delivery(result: &mut Value, mode: Option<&str>, received: bool) {
+    if !matches!(mode, Some("desktop_notice" | "desktop_request")) {
+        return;
+    }
+    result["delivery_mode"] = json!(mode);
+    result["effect"] = json!(if received {
+        "desktop_received"
+    } else {
+        "desktop_pending"
+    });
+    result["reason"] = json!(match (received, mode) {
+        (true, Some("desktop_request")) =>
+            "Le Bureau confirme la mise en file de la demande. La réponse reste à venir. Ne renvoyez rien.",
+        (true, _) =>
+            "Le Bureau a reçu le message. Il sera présenté au prochain tour, sans réveil. La lecture par l’agent reste à confirmer.",
+        (false, _) =>
+            "Le maître conserve le message en attente du reçu du Bureau. Ne le doublez pas. Relisez le reçu avec bridget_ledger action=read, id et target.",
+    });
+}
+
 pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssue) -> Value {
     match issue {
         IdempotencyIssue::Accepted {
@@ -3492,6 +3568,7 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                 result["delivery_mode"] = json!(QUEUED_PEER_BUSY_MODE);
                 result["reason"] = json!(QUEUED_PEER_BUSY_REASON);
             }
+            describe_personal_delivery(&mut result, delivery_mode.as_deref(), true);
             note_recipient_usage_limit(&mut result, delivery_mode.as_deref());
             result
         }
@@ -3562,6 +3639,7 @@ pub(crate) fn send_issue_result(id: &str, issued_at: i64, issue: IdempotencyIssu
                     result["reason"] =
                         json!(format!("{QUEUED_PEER_BUSY_REASON} ; {REJEU_A_L_IDENTIQUE}"));
                 }
+                describe_personal_delivery(&mut result, delivery_mode.as_deref(), false);
                 note_recipient_usage_limit(&mut result, delivery_mode.as_deref());
                 result
             }
@@ -3978,9 +4056,10 @@ fn truncate_compact_description(raw: &str, max_chars: usize) -> String {
 fn compact_tool_description(name: &str, raw: &str) -> String {
     match name {
         "bridget_send" => {
-            "Envoyer (intent=queue|steer|interrupt|information). urgent={kind:blocker|decision,reason}."
+            "Boîte: request réveille, queue dépose. urgent={kind:blocker|decision,reason}."
                 .to_owned()
         }
+        "bridget_who" => "Profil par name. Utiliser mailboxes[].address même au repos.".to_owned(),
         "bridget_cancel" => {
             "Avant création, annuler (kind=admission, id=request_id)."
                 .to_owned()
@@ -4789,14 +4868,14 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_send",
-            "description": "Envoyer une action/demande directe, ou conserver un avis avec intent=information sans prompt ni réveil. steer refuse reply=true. Entre agents ordinaires, steer et interrupt exigent le lien parent-enfant reconnu ; un rôle pair ne donne pas ce droit (not_parent). Pour demander une réponse à un pair, utiliser queue avec reply=true ; la remise peut attendre la fin de son tour. reply=false seul peut encore lancer un tour. Pour un bulletin de maintenance général : information ou fil silencieux ; ne pas réveiller toutes les présences connectées. Pour la coordination répétée, utiliser bridget_thread : preuves longues et comptes rendus kind=history avec notify:[], action/blocage/décision courts (≤2048 octets), supersedes_seq pour remplacer explicitement. Ne pas doubler le fil partagé par des rafales de messages directs récapitulatifs. reply=false signifie sans réponse attendue, pas sans action. Aucun ancien message libre n'est filtré automatiquement.",
+            "description": "Pour un profil permanent, chercher name dans bridget_who et utiliser mailboxes[].address avec intent=request pour obtenir une réponse, queue pour déposer sans réveil. Envoyer une action/demande directe, ou conserver un avis avec intent=information sans prompt ni réveil. steer refuse reply=true. Entre agents ordinaires, steer et interrupt exigent le lien parent-enfant reconnu ; un rôle pair ne donne pas ce droit (not_parent). Pour demander une réponse à un pair, utiliser queue avec reply=true ; la remise peut attendre la fin de son tour. reply=false seul peut encore lancer un tour. Pour un bulletin de maintenance général : information ou fil silencieux ; ne pas réveiller toutes les présences connectées. Pour la coordination répétée, utiliser bridget_thread : preuves longues et comptes rendus kind=history avec notify:[], action/blocage/décision courts (≤2048 octets), supersedes_seq pour remplacer explicitement. Ne pas doubler le fil partagé par des rafales de messages directs récapitulatifs. reply=false signifie sans réponse attendue, pas sans action. Aucun ancien message libre n'est filtré automatiquement.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "to": { "type": "string", "minLength": 1 },
                     "body": { "type": "string", "minLength": 1, "description": "Corps original sans le préfixe ajouté par urgent. Pour vérifier un reçu sans renvoyer, utilisez bridget_ledger action=read avec id et target." },
                     "cross_project_reason": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Motif volontaire d'un échange hors projet ; 1–512 octets UTF-8 sans contrôles. Ne pas déduire le motif depuis body. Le warning est rendu hors corps." },
-                    "intent": { "type": "string", "enum": ["queue", "steer", "interrupt", "information"], "default": "queue", "description": "information : conserver au journal sans réveiller le modèle, sans reply ni in_reply_to. queue : remise normale, peut lancer un tour au repos. steer : guider le tour courant (Codex ; Claude à la fin de l'outil en cours) avec reply absent ou false ; sur ACP, ou Claude sans tour actif, bascule automatiquement en file pour le tour suivant dans la même session (delivery_mode=queued_next_turn, sans annuler la mission ni perdre le worktree), sauf si strict_steer=true. interrupt : interrompre et lancer un tour, selon droits ; refusé sur une mission native active (mission_active) : utiliser steer. Pour un agent ordinaire, ces deux guidages exigent un lien de parent vers son enfant dans le même projet ; les pairs sont refusés avec not_parent. Ne pas annuler une mission (bridget_task_cancel) au seul motif que le guidage en plein tour est indisponible. Les contrôles humains et boucles autorisées gardent leurs droits propres. Un résultat attendu garde son parcours normal." },
+                    "intent": { "type": "string", "enum": ["queue", "steer", "interrupt", "information","request"], "default": "queue", "description": "request : demander une réponse à la boîte permanente du même projet, sans reply. information : conserver au journal sans réveiller le modèle, sans reply ni in_reply_to. queue : remise normale, peut lancer un tour au repos. steer : guider le tour courant (Codex ; Claude à la fin de l'outil en cours) avec reply absent ou false ; sur ACP, ou Claude sans tour actif, bascule automatiquement en file pour le tour suivant dans la même session (delivery_mode=queued_next_turn, sans annuler la mission ni perdre le worktree), sauf si strict_steer=true. interrupt : interrompre et lancer un tour, selon droits ; refusé sur une mission native active (mission_active) : utiliser steer. Pour un agent ordinaire, ces deux guidages exigent un lien de parent vers son enfant dans le même projet ; les pairs sont refusés avec not_parent. Ne pas annuler une mission (bridget_task_cancel) au seul motif que le guidage en plein tour est indisponible. Les contrôles humains et boucles autorisées gardent leurs droits propres. Un résultat attendu garde son parcours normal." },
                     "urgent": { "type": "object", "additionalProperties": false, "required": ["kind", "reason"], "properties": { "kind": { "type": "string", "enum": ["blocker", "decision"] }, "reason": { "type": "string", "minLength": 12, "maxLength": 240 } }, "description": "Seulement si vous êtes bloqué ou si une décision ne peut pas attendre : le message entre dans le tour en cours du destinataire, sans couper son travail. reason : ce qui est bloqué ou à trancher, en une phrase. Trois par heure au plus vers un même agent ; au-delà, le message devient ordinaire et le reçu le dit. Un message ordinaire arrive à sa prochaine pause. Incompatible avec reply=true." },
                     "strict_steer": { "type": "boolean", "default": false, "description": "Réservé à intent=steer. Par défaut (false), si le moteur cible ne peut pas être guidé maintenant (ACP, ou Claude sans tour actif), Bridget met la consigne en file pour le tour suivant dans la même session et renvoie delivery_mode=queued_next_turn. Passer true pour exiger un refus steer_unavailable au lieu de la mise en file." },
                     "reply": { "type": "boolean", "default": false, "description": "Demander une réponse suivie. reply=true est incompatible avec steer. Pour une demande à un pair, utiliser queue avec reply=true." },
@@ -4844,11 +4923,11 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_who",
-            "description": format!("Annuaire par pages de 24 Kio au plus. limit accepte un entier de {} à {}, {} par défaut. Une valeur invalide renvoie who_limit_invalid. Les présences arrêtées sont masquées sauf include_stopped=true. Recopier next_cursor avec les mêmes filtres ; annuaire vivant, sans snapshot. scope=global affiche volontairement les autres projets sans autoriser un envoi extérieur. Projet inconnu : aucun candidat local.",
+            "description": format!("Recherche par name, même au repos. mailboxes contient les adresses permanentes du projet. Envoyer avec intent=request pour une réponse, queue sans réveil. Annuaire par pages de 24 Kio au plus. limit accepte un entier de {} à {}, {} par défaut. Une valeur invalide renvoie who_limit_invalid. Les présences arrêtées sont masquées sauf include_stopped=true. Recopier next_cursor avec les mêmes filtres ; annuaire vivant, sans snapshot. scope=global affiche volontairement les autres projets sans autoriser un envoi extérieur. Projet inconnu : aucun candidat local.",
                 directory::MIN_LIMIT, directory::MAX_LIMIT, directory::DEFAULT_LIMIT),
             "inputSchema": {
                 "type": "object",
-                "properties": { "domain": { "type": "string", "maxLength":256 }, "scope": {"enum":["same_project","global"],"default":"same_project"}, "limit":{"type":"integer","minimum":directory::MIN_LIMIT,"maximum":directory::MAX_LIMIT,"default":directory::DEFAULT_LIMIT,"description":"Entier de 1 à 100. La limite de 24 Kio peut réduire le nombre de lignes renvoyées."}, "cursor":{"type":"string","minLength":1,"maxLength":1024,"description":"next_cursor reçu, mêmes scope/domain/include_stopped ; limit peut changer."}, "include_stopped":{"type":"boolean","default":false} },
+                "properties": { "name":{"type":"string","minLength":1,"maxLength":180}, "domain": { "type": "string", "maxLength":256 }, "scope": {"enum":["same_project","global"],"default":"same_project"}, "limit":{"type":"integer","minimum":directory::MIN_LIMIT,"maximum":directory::MAX_LIMIT,"default":directory::DEFAULT_LIMIT,"description":"Entier de 1 à 100. La limite de 24 Kio peut réduire le nombre de lignes renvoyées."}, "cursor":{"type":"string","minLength":1,"maxLength":1024,"description":"next_cursor reçu, mêmes scope/domain/include_stopped ; limit peut changer."}, "include_stopped":{"type":"boolean","default":false} },
                 "additionalProperties": false
             }
         }),

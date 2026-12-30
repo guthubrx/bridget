@@ -586,7 +586,7 @@ fn guidance156_mcp_schema_intent() {
         .unwrap();
     assert_eq!(
         send["inputSchema"]["properties"]["intent"]["enum"],
-        json!(["queue", "steer", "interrupt", "information"])
+        json!(["queue", "steer", "interrupt", "information", "request"])
     );
     assert_eq!(
         send["inputSchema"]["properties"]["intent"]["default"],
@@ -7183,6 +7183,7 @@ fn spec138_who_inherits_project_and_defaults_to_local_directory() {
         write_command(
             &mut writer,
             DaemonToWrapper::CommunicationDirectory {
+                mailboxes: vec![],
                 agents: Vec::new(),
                 project: None,
                 project_warnings: Vec::new(),
@@ -7193,7 +7194,7 @@ fn spec138_who_inherits_project_and_defaults_to_local_directory() {
         execute_tool_at("codex-1", "bridget_who", &serde_json::Map::new(), &socket).unwrap();
     assert_eq!(
         result,
-        json!({ "agents": [], "project":null, "project_warnings":[], "scope":"same_project", "total_matching":0, "live":true, "has_more":false, "next_cursor":null })
+        json!({ "agents": [], "mailboxes":[], "project":null, "project_warnings":[], "scope":"same_project", "total_matching":0, "live":true, "has_more":false, "next_cursor":null })
     );
     server.join().unwrap();
     std::fs::remove_file(socket).unwrap();

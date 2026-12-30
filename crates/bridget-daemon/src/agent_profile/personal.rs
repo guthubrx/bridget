@@ -27,8 +27,25 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
             CHECK(address<>profile_id AND address<>operator_id AND profile_id<>operator_id)
         );
         CREATE INDEX IF NOT EXISTS desktop_profiles_by_owner
-          ON desktop_profile_addresses(operator_id,project_id,archived,profile_id);",
+          ON desktop_profile_addresses(operator_id,project_id,archived,profile_id);
+        CREATE TABLE IF NOT EXISTS desktop_contacts (
+            address TEXT PRIMARY KEY NOT NULL REFERENCES desktop_profile_addresses(address),
+            generation INTEGER NOT NULL, revision INTEGER NOT NULL, display_name TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS desktop_addresses_project ON desktop_profile_addresses(project_id,archived);",
     )
+}
+
+// Le nom appartient au profil local. Il ne devient ni une route de session
+// ni une identité de sécurité. Une ancienne révision ne peut plus apparaître.
+pub(crate) fn contacts(
+    db: &Connection,
+    scope: &str,
+) -> rusqlite::Result<Vec<bridget_transport::protocol::ProfileContact>> {
+    db.prepare_cached("SELECT c.display_name,a.address FROM desktop_profile_addresses a
+        JOIN desktop_contacts c ON c.address=a.address AND c.generation=a.generation AND c.revision=a.revision
+        WHERE a.project_id=?1 AND a.archived=0 ORDER BY a.address")?
+        .query_map([scope], |r| Ok(bridget_transport::protocol::ProfileContact{display_name:r.get(0)?,address:r.get(1)?}))?.collect()
 }
 
 // La réservation demeure même après archivage. Une session s'inscrit toujours
@@ -204,6 +221,33 @@ impl AgentProfileStore {
         })
     }
 
+    pub(crate) fn publish_contact(
+        &mut self,
+        b: ProfileBinding<'_>,
+        expected: PersonalAddress,
+        name: &str,
+    ) -> Result<PersonalAddress, Error> {
+        if name.trim().is_empty()
+            || name.chars().count() > 180
+            || name.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid("nom de profil invalide"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(Error::Sqlite)?;
+        if expected.archived || b.lookup(&tx)?.as_ref() != Some(&expected) {
+            return Err(Error::RevisionConflict);
+        }
+        tx.execute("INSERT INTO desktop_contacts(address,generation,revision,display_name)
+            VALUES (?1,?2,?3,?4) ON CONFLICT(address) DO UPDATE SET
+            generation=excluded.generation,revision=excluded.revision,display_name=excluded.display_name",
+            params![expected.address,b.generation,expected.revision,name.trim()]).map_err(Error::Sqlite)?;
+        tx.commit().map_err(Error::Sqlite)?;
+        Ok(expected)
+    }
+
     pub fn personal_address(&self, binding: ProfileBinding<'_>) -> Result<PersonalAddress, Error> {
         binding.lookup(&self.conn)?.ok_or(Error::NotFound)
     }
@@ -267,6 +311,24 @@ mod tests {
         let initial = store.reserve_personal_address(b).unwrap();
         assert_ne!(initial.address, operator);
         assert_ne!(initial.address, profile);
+        store.publish_contact(b, initial.clone(), "Jack").unwrap();
+        assert_eq!(
+            contacts(&store.conn, "projet").unwrap()[0].display_name,
+            "Jack"
+        );
+        assert!(contacts(&store.conn, "autre").unwrap().is_empty());
+        assert!(
+            store
+                .publish_contact(
+                    ProfileBinding {
+                        operator: &id(),
+                        ..b
+                    },
+                    initial.clone(),
+                    "Autre"
+                )
+                .is_err()
+        );
         let fork = store
             .reserve_personal_address(ProfileBinding {
                 profile: &id(),
@@ -280,6 +342,8 @@ mod tests {
         let archived = store.set_personal_archive(b, &initial, true).unwrap();
         assert!(archived.archived);
         assert_eq!(archived.revision, 2);
+        assert!(contacts(&store.conn, "projet").unwrap().is_empty());
+        assert!(store.publish_contact(b, initial.clone(), "Ancien").is_err());
         drop(store);
         let mut store = AgentProfileStore::open(&path).unwrap();
         assert_eq!(store.reserve_personal_address(b).unwrap(), archived);
@@ -289,6 +353,12 @@ mod tests {
         assert_eq!(restored.address, initial.address);
         assert_eq!(restored.revision, 3);
         assert!(!restored.archived);
+        assert!(contacts(&store.conn, "projet").unwrap().is_empty());
+        store.publish_contact(b, restored, "Jack renommé").unwrap();
+        assert_eq!(
+            contacts(&store.conn, "projet").unwrap()[0].address,
+            initial.address
+        );
         drop(store);
         std::fs::remove_file(path).unwrap();
     }

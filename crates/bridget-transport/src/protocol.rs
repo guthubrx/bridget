@@ -194,7 +194,16 @@ pub const HUMAN_INBOX_CONTRACT_VERSION: u16 = 1;
 /// Une lettre du profil. Aucune commande ni autorité du relais.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProfileContact {
+    pub display_name: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersonalPacket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_address: Option<String>,
     pub delivery: String,
     pub sender: String,
     pub reference: String,
@@ -248,6 +257,11 @@ pub struct DesktopAddressRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopAddressOperation {
+    PublishContact {
+        address: String,
+        revision: i64,
+        display_name: String,
+    },
     ScheduleWake {
         address: String,
         revision: i64,
@@ -7960,6 +7974,8 @@ pub enum DaemonToWrapper {
         project_warnings: Vec<ProjectWarning>,
     },
     CommunicationDirectory {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mailboxes: Vec<ProfileContact>,
         agents: Vec<ScopedAgentInfo>,
         project: Option<CommunicationProject>,
         project_warnings: Vec<ProjectWarning>,

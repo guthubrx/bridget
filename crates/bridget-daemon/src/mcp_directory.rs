@@ -20,6 +20,7 @@ pub(super) enum InvalidOption {
 pub(super) struct Options {
     limit: usize,
     stopped: bool,
+    name: Option<String>,
     cursor: Option<String>,
 }
 fn invalid(s: &str) -> ToolError {
@@ -55,7 +56,23 @@ impl Options {
                 "domain doit rester borné à 256 octets sans contrôle",
             ));
         }
+        let name = match a.get("name") {
+            Some(Value::String(s))
+                if !s.trim().is_empty()
+                    && s.chars().count() <= 180
+                    && !s.chars().any(char::is_control) =>
+            {
+                Some(s.trim().to_lowercase())
+            }
+            Some(_) => {
+                return Err(InvalidOption::Other(
+                    "Indiquez un nom de profil de 1 à 180 caractères.",
+                ));
+            }
+            None => None,
+        };
         Ok(Self {
+            name,
             limit,
             stopped,
             cursor,
@@ -88,7 +105,7 @@ pub(super) fn page(
 ) -> Result<Value, ToolError> {
     let query = format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&(scope, domain, o.stopped)).unwrap())
+        Sha256::digest(serde_json::to_vec(&(scope, domain, o.stopped, &o.name)).unwrap())
     );
     let after = match &o.cursor {
         None => None,
@@ -105,7 +122,7 @@ pub(super) fn page(
                 || c.after.chars().any(char::is_control)
             {
                 return Err(invalid(
-                    "who_cursor_invalid : conserver scope, domain et include_stopped de la page précédente",
+                    "who_cursor_invalid : conserver name, scope, domain et include_stopped de la page précédente",
                 ));
             }
             Some(c.after)
@@ -115,26 +132,58 @@ pub(super) fn page(
         (o.stopped || a.agent.state != "stopped")
             && domain.is_none_or(|d| a.agent.domain.as_deref() == Some(d))
     });
-    agents.sort_by(|a, b| a.agent.agent_id.cmp(&b.agent.agent_id));
-    base["total_matching"] = json!(agents.len());
+    let matches = |name: &str| {
+        o.name
+            .as_ref()
+            .is_none_or(|n| name.to_lowercase().contains(n))
+    };
+    let mut entries = Vec::new();
+    if let Some(Value::Array(mailboxes)) = base.as_object_mut().and_then(|b| b.remove("mailboxes"))
+        && domain.is_none()
+    {
+        for mailbox in mailboxes {
+            if matches(mailbox["display_name"].as_str().unwrap_or_default()) {
+                // Préfixes distincts pour paginer les deux listes avec un seul curseur.
+                entries.push((
+                    format!("0:{}", mailbox["address"].as_str().unwrap_or_default()),
+                    true,
+                    mailbox,
+                ));
+            }
+        }
+    }
+    for a in agents
+        .into_iter()
+        .filter(|a| matches(&a.agent.display_name))
+    {
+        entries.push((
+            format!("1:{}", a.agent.agent_id),
+            false,
+            serde_json::to_value(a).map_err(|_| invalid("who_entry_unavailable"))?,
+        ));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    base["total_matching"] = json!(entries.len());
     base["live"] = json!(true);
     let mut selected = Vec::new();
+    let mut contacts = Vec::new();
     let mut last = None;
     let mut more = false;
-    for a in agents {
-        if after
-            .as_deref()
-            .is_some_and(|id| a.agent.agent_id.as_str() <= id)
-        {
+    for (id, mail, entry) in entries {
+        if after.as_ref().is_some_and(|prev| &id <= prev) {
             continue;
         }
-        if selected.len() >= o.limit {
+        if selected.len() + contacts.len() >= o.limit {
             more = true;
             break;
         }
-        let id = a.agent.agent_id.clone();
-        selected.push(serde_json::to_value(a).map_err(|_| invalid("who_entry_unavailable"))?);
+        if mail {
+            contacts.push(entry)
+        } else {
+            selected.push(entry)
+        }
         base["agents"] = json!(selected);
+        base["mailboxes"] = json!(contacts);
         // Réserver dès maintenant le plus grand en-tête de continuation.
         base["has_more"] = json!(true);
         base["next_cursor"] = json!(encode(&id, &query));
@@ -143,8 +192,12 @@ pub(super) fn page(
             .len()
             > MAX_PAGE
         {
-            selected.pop();
-            if selected.is_empty() {
+            if mail {
+                contacts.pop();
+            } else {
+                selected.pop();
+            }
+            if selected.is_empty() && contacts.is_empty() {
                 return Err(invalid(
                     "who_entry_too_large : une présence dépasse le budget de 24 Kio. Transmettre ce refus au responsable Bridget ; aucun élément n’a été tronqué.",
                 ));
@@ -154,6 +207,7 @@ pub(super) fn page(
         }
         last = Some(id);
     }
+    base["mailboxes"] = json!(contacts);
     base["agents"] = json!(selected);
     base["has_more"] = json!(more);
     base["next_cursor"] = if more {
@@ -192,6 +246,28 @@ mod tests {
     }
     fn base() -> Value {
         json!({"scope":"global","project":null,"project_warnings":[]})
+    }
+    #[test]
+    fn spec211_who_permanent_profiles_keep_distinct_addresses() {
+        let mut args = json!({"name":"jAcK","limit":1});
+        let p = |args: &Value| {
+            let o = Options::parse(args.as_object().unwrap()).unwrap();
+            page(
+                agents(1, "connected", 2),
+                &o,
+                None,
+                CommunicationDirectoryScope::Global,
+                json!({"mailboxes":[
+                {"display_name":"Jack","address":"b"},{"display_name":"Jack","address":"a"},{"display_name":"Joe","address":"c"}]}),
+            )
+        };
+        let first = p(&args).unwrap();
+        assert_eq!(first["total_matching"], 2);
+        assert_eq!(first["mailboxes"][0]["address"], "a");
+        args["cursor"] = first["next_cursor"].clone();
+        assert_eq!(p(&args).unwrap()["mailboxes"][0]["address"], "b");
+        args["name"] = json!("Joe");
+        assert!(p(&args).is_err());
     }
     #[test]
     fn spec211_who_filters_history_and_pages_without_loss() {

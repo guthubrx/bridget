@@ -8070,6 +8070,7 @@ fn scoped_directory_or_exit(
     });
     let DaemonToWrapper::CommunicationDirectory {
         mut agents,
+        mailboxes,
         project_warnings,
         ..
     } = result
@@ -8077,6 +8078,16 @@ fn scoped_directory_or_exit(
         unreachable!("réponse validée par le client")
     };
     emit_project_warnings(&project_warnings);
+    if command == "who"
+        && parsed.domain.is_none()
+        && !crate::cli_table::active()
+        && !mailboxes.is_empty()
+    {
+        println!("Boîtes permanentes du projet, joignables même au repos");
+        for contact in mailboxes {
+            println!("  {}  {}", contact.display_name, contact.address);
+        }
+    }
     if let Some(domain) = &parsed.domain {
         agents.retain(|agent| agent.agent.domain.as_deref() == Some(domain.as_str()));
     }

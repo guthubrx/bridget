@@ -85,8 +85,12 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .ops .publicStep{font-size:.75rem;margin:6px 0 4px 14px;min-width:0}
 .ops .publicStep span{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ops pre{font-size:.75rem;max-height:300px}
-.jobLine{font-size:.8125rem;color:var(--muted)}
-.jobLine.issue{color:var(--warn)}
+.bubbleMeta{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:3px 10px;margin-top:4px}
+.transcript .bubbleMeta time{margin-left:0}
+.bubbleMeta .jobLine{display:inline-flex;align-items:center;gap:4px;min-width:0;font-size:.71875rem;line-height:1.5;color:var(--muted)}
+.bubbleMeta .jobLine svg{flex:none}
+.bubbleMeta .complete svg{color:var(--success,#369a63)}
+.bubbleMeta .jobLine.issue{color:var(--warn)}
 .jobLine strong{font-weight:535}
 .job .reason{font-size:.8125rem;margin:6px 0}
 .job .need{display:flex;align-items:center;font-size:.8125rem;gap:8px;margin-top:8px}

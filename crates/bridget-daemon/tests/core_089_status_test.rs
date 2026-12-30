@@ -238,6 +238,7 @@ fn who_agents_et_status_refusent_un_inventaire_non_atteste_sans_sortie_trompeuse
                 .unwrap(),
                 encode(&if scoped {
                     DaemonToWrapper::CommunicationDirectory {
+                        mailboxes: vec![],
                         agents: vec![],
                         project: None,
                         project_warnings: vec![],

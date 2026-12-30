@@ -251,7 +251,7 @@ test('un clone fermé avant le reçu retrouve sa réservation sans recréer l’
   b=connect()
   await b.syncAddresses(p)
   assert.equal(s.pref('personalAddress:'+clone.agent).receipt.address,address)
-  assert.equal(calls.filter(([id])=>id===f.agent).length,1)
+  assert.equal(calls.filter(([id,action])=>id===f.agent&&action==='reserve').length,1)
   const packet={...remote.get(clone.agent),sender:randomUUID(),delivery:randomUUID(),reference:'avis',body:'Document prêt'}
   assert.deepEqual(b.receivePersonal(p,packet),{thread:clone.id,inserted:true})
   s.close()
@@ -432,6 +432,7 @@ test('un Bureau antérieur ne rattache que ses profils durables attestés, une s
   const calls=[]
   bridge.call=async(_p,name,{profile,generation,operation},guard)=>{
     guard()
+    if(operation.action==='publish_contact')return {profile,generation,revision:1,archived:false,address:operation.address}
     assert.equal(operation.action,'reserve')
     calls.push(profile)
     return {profile,generation,revision:1,archived:false,address:randomUUID()}
