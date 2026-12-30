@@ -119,3 +119,12 @@ test('les citations absolues utilisent le projet enregistré du poste, sans obte
   assert.equal(at('/projets/deux/.cache/secret.txt'),null)
   assert.equal(at('file://autre/projets/deux/a.js'),null)
 })
+
+test('le volet d’un rapport conserve le fil qui le cite après rechargement',()=>{
+  const t={post:'atelier',id:'suivi'}
+  const r={...t,id:'parent',kind:'visual',path:'docs/image.png',thread:t.id}
+  const board=parseBoard(serializeBoard(place(single(t),r,0,'right')))
+  assert.ok(lookup(board,r))
+  assert.ok(!lookup(board,{...r,thread:'autre'}))
+  assert.ok(!lookup(board,{...r,thread:undefined}))
+})

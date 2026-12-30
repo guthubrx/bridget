@@ -36,7 +36,11 @@ const pathParts=value=>value.split(':').map(Number)
 function tabs(leaf,i,compact=false){
   return leaf.tabs.map((r,t)=>{
     if(compact&&t!==leaf.index)return ''
-    const {label,post,title}=caption(r)
+    const {label:name,post,title}=caption(r)
+    // Deux vues d’un comparatif ont souvent le même nom de fichier.
+    const homonym=r.kind==='visual'&&leaf.tabs.some(other=>other.kind==='visual'&&
+      other.path!==r.path&&other.path.split('/').pop()===name)
+    const label=homonym?r.path.split('/').slice(-2).join('/'):name
     const active=leaf.index===t
     const id=tabId(i,t)
     const hint=[post,title,label].filter(Boolean).join(' · ')

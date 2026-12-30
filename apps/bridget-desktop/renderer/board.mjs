@@ -5,7 +5,7 @@ import { safeRelative,isVisual,isTextCopy } from './code-text.mjs'
 export function token(r){
   if(!r.kind)return JSON.stringify([r.post,r.id])
   const keys=[r.post,r.id,r.kind,r.path,r.message,r.block,r.event]
-  if(r.thread&&['textCopy','file'].includes(r.kind))keys.push(r.thread)
+  if(r.thread&&['textCopy','file','visual'].includes(r.kind))keys.push(r.thread)
   return JSON.stringify(keys)
 }
 export const same=(a,b)=>a&&b&&token(a)===token(b)

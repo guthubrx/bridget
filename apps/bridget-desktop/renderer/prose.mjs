@@ -128,7 +128,7 @@ export function renderInline(text, { hasFiles = false } = {}) {
     stash(applicationLink(url,label)||'<button type="button" class="urlLink" data-act="link" data-id="' + esc(url) +
       '" data-tip="Ouvrir cette adresse selon le réglage de liens. ' + esc(url) + '">' +
       renderInlineInner(label, slots) + '</button>'))
-  work = work.replace(/\[([^\]\n]{1,250})\]\((?:<([^<>\r\n]{1,2048})>|([^)\s]{1,2048}))\)/g, (original,label,angled,plain) => {
+  work = work.replace(/!?\[([^\]\n]{1,250})\]\((?:<([^<>\r\n]{1,2048})>|([^)\s]{1,2048}))\)/g, (original,label,angled,plain) => {
     const path=angled||plain
     if(/^(?:file:\/\/)?\/(?!\/)/.test(path)||isFile(path))return stash(pathLink(label,path))
     return original

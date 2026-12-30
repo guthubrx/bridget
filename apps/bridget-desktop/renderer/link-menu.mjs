@@ -1,6 +1,6 @@
 import { $,state as s,api,storage,menuAction,popup,register,toast,go,fail,hideHint } from './ui.mjs'
 import {browser,remote,current} from './client.mjs'
-import {families,linkType,preferred,rememberLink} from './link-choice.mjs'
+import {families,linkType,preferred,rememberLink,documentLimit} from './link-choice.mjs'
 import {fileFor,chooseCopy,hasCopy} from './linked-file.mjs'
 
 const selector='[data-act=sourcePath],[data-act=link],[data-act=showBrowser][data-url],[data-act=file][draggable=true],[data-act=showFile]'
@@ -52,7 +52,7 @@ async function system({type,url,ref}){
   try{
     const data=await fileFor(ref)
     if(type==='image'?!data.src:type==='pdf'?!data.pdf:typeof data.text!=='string')throw Error('Ce document est illisible. Vérifiez le format du fichier.')
-    if(type==='html'&&new TextEncoder().encode(data.text).length>2097152)throw Error('Cette page dépasse 2 Mio.')
+    if(type==='html'&&new TextEncoder().encode(data.text).length>documentLimit(type))throw Error('Cette page dépasse 12 Mio.')
     const content={type,name:data.name,text:data.text,src:data.src,pdf:data.pdf}
     if(viewer)return await viewer.show(content)
     return api.openDocument(content)
