@@ -7,6 +7,7 @@ let running=false
 const retryAt=new Map()
 
 export function openOutbox(owner,station){
+  switching.clear()
   prefix=null
   if(owner&&station&&navigator.locks){
     try{
@@ -45,7 +46,21 @@ export function outboxPage(f,requested){
     rows[0]?.attempted||rows[0]?.review||rows[0]?.queueFull?0:last
   return {rows:rows.slice(offset,offset+size),offset,size,total}
 }
-export const outboxDraft=thread=>prefix?read(scope(thread)).draft:null
+// Une première frappe peut précéder la fin de la sauvegarde du volet voisin.
+// La garder en mémoire dans cette fenêtre, sans la mettre en file d'envoi.
+const switching=new Map()
+const replaced=new WeakMap()
+export const outboxDraft=thread=>switching.get(thread)??(prefix?read(scope(thread)).draft:null)
+export function holdPaneDraft(f,text){
+  guardText(text)
+  checkDraft(text)
+  const prior=outboxDraft(f.id)
+  const held=prior?{...prior,text}:localDraft(f,text)
+  // Ne retirer du disque que la copie de départ, jamais une édition
+  // intervenue dans une autre fenêtre pendant le changement de volet.
+  if(prior)replaced.set(held,replaced.get(prior)??prior)
+  switching.set(f.id,held)
+}
 function localDraft(f,text){
   return {text,version:f.version,generation:f.generation,target:f.target,recipient:f.offlineRecipient,
     plain:!f.draft?.files?.length&&!f.draft?.refs?.length}
@@ -76,11 +91,14 @@ export function keepOutboxDraft(f,text){
   const key=scope(f.id),state=read(key)
   state.draft=localDraft(f,text)
   write(key,state)
+  switching.delete(f.id)
 }
 export function clearOutboxDraft(thread,expected){
+  const held=switching.get(thread)
+  if(held&&(!expected||expected===held))switching.delete(thread)
   if(!prefix)return
   const key=scope(thread),state=read(key)
-  if(expected&&JSON.stringify(state.draft)!==JSON.stringify(expected))return
+  if(expected&&JSON.stringify(state.draft)!==JSON.stringify(replaced.get(expected)??expected))return
   state.draft=null
   write(key,state)
 }
