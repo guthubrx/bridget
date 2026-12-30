@@ -7,7 +7,9 @@ import { randomUUID } from 'node:crypto'
 import { personalThread, syncProfiles } from './profile-addresses.mjs'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { hostname } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { writeFile, rm } from 'node:fs/promises'
 import { environment, program, readService, run } from './system.mjs'
 import { requireThat, uuid } from './store.mjs'
 import { custody } from './custody.mjs'
@@ -897,6 +899,39 @@ export class Bridge {
       AND (project<>? OR NOT json_valid(payload) OR json_extract(payload,'$.target') IS NOT ?) LIMIT 1`,
       job.child,profile.project,profile.id)
     return conflict?null:job.child
+  }
+  async specialistRead(p,request){
+    const file=join(tmpdir(),'bridget-specialist-'+randomUUID()+'.json')
+    await writeFile(file,JSON.stringify({version:1,...request}),{mode:0o600,flag:'wx'})
+    try{return await this.read(p,['specialists','request','--file',file,'--json'])}
+    finally{await rm(file,{force:true})}
+  }
+  async maintainerTransfer(p,profile){
+    const address=this.addressOf(profile)
+    requireThat(address,'Cet agent n’a pas encore travaillé avec Bridget.')
+    const holders=[]
+    let cursor=null
+    do{
+      const page=await this.specialistRead(p,{action:'search',role_id:'mainteneur-bridget',limit:100,cursor})
+      requireThat(page?.status==='ok','Le catalogue des mainteneurs est indisponible.')
+      holders.push(...list(page.data?.items).filter(row=>row.specialist?.enabled&&row.specialist?.grant&&row.specialist.grant.revoked_at==null))
+      cursor=page.data?.next_cursor||null
+    }while(cursor)
+    requireThat(holders.length===1,'Le catalogue ne contient pas un unique mainteneur actif. Vérifiez les mandats dans Bridget.')
+    const holder=holders[0]
+    requireThat(holder.roles?.length===1,'Le mainteneur a aussi un autre mandat. Un transfert global modifierait ce mandat.')
+    requireThat(holder.specialist.agent_id!==address,'Cet agent est déjà le mainteneur de Bridget.')
+    const target=await this.specialistRead(p,{action:'get',specialist_agent_id:address}).catch(error=>{
+      if(error.refusal==='specialist_not_found'||error.code==='specialist_not_found')return null
+      throw error
+    })
+    requireThat(!target||target.status==='ok'||target.code==='specialist_not_found','Impossible de vérifier le mandat du nouvel agent.')
+    requireThat(!target?.data?.roles?.some(role=>role.role_id!=='mainteneur-bridget')&&
+      !(target?.data?.specialist?.enabled&&target.data.specialist.grant&&target.data.specialist.grant.revoked_at==null),
+      'Cet agent dispose déjà d’un autre mandat actif. Choisissez un agent sans mandat incompatible.')
+    const generation=custody(this.store,profile.id).generation
+    return {from:holder.specialist.agent_id,fromName:holder.display_name||'Mainteneur actuel',to:address,generation,
+      toName:profile.name,revision:holder.specialist.revision,targetRevision:target?.data?.specialist?.revision??0}
   }
   // Rôles donnés par l'utilisateur, tous projets confondus. null : ce service ne connaît pas encore ce rôle.
   async advisors(p){

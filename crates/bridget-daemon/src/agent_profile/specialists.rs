@@ -213,7 +213,14 @@ fn scoped_candidates(
             Some(p) => scope.permits(p) && record.scope.permits(p),
             None => true,
         };
-        if permitted {
+        // La maintenance est un mandat humain. Une simple déclaration de rôle
+        // ne constitue pas un titulaire et ne doit pas bloquer sa désignation.
+        let authorized = role != "mainteneur-bridget"
+            || record
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.revoked_at.is_none());
+        if permitted && authorized {
             out.push((record, official, revision));
         }
     }
@@ -459,9 +466,13 @@ impl AgentProfileStore {
         p: &SpecialistPrincipal,
         now: i64,
     ) -> Result<Value, SpecialistError> {
-        self.specialist_apply_checked(q, p, now, |_, _, _| {
-            Err(SpecialistError("role_scope_denied"))
-        })
+        self.specialist_apply_checked(
+            q,
+            p,
+            now,
+            |_, _, _| Err(SpecialistError("role_scope_denied")),
+            |_| Ok(()),
+        )
     }
 
     pub(crate) fn specialist_apply_checked(
@@ -470,6 +481,7 @@ impl AgentProfileStore {
         p: &SpecialistPrincipal,
         now: i64,
         check_profile: impl FnOnce(&str, &str, &str) -> Result<(), SpecialistError>,
+        check_transfer: impl FnOnce(&str) -> Result<(), SpecialistError>,
     ) -> Result<Value, SpecialistError> {
         q.validate().map_err(SpecialistError)?;
         if q.requires_human() && !p.human() {
@@ -514,9 +526,46 @@ impl AgentProfileStore {
         {
             check_profile(substitute_agent_id, project_id, &binding.profile_id)?;
         }
+        if let SpecialistRequest::TransferMaintainer {
+            specialist_agent_id,
+            ..
+        } = q
+        {
+            check_transfer(specialist_agent_id)?;
+        }
+        // Eviter qu'un autre parcours de déclaration ou activation contourne
+        // l'unicité du mandat de maintenance. Les anciens conflits peuvent être
+        // réduits sans bloquer les autres opérations.
+        let checks_maintainer = matches!(
+            q,
+            SpecialistRequest::DeclareRoles { .. }
+                | SpecialistRequest::Activate { .. }
+                | SpecialistRequest::ConfigureMandate { .. }
+                | SpecialistRequest::AttachProfile { .. }
+                | SpecialistRequest::Import { .. }
+                | SpecialistRequest::Convert { .. }
+                | SpecialistRequest::TransferMaintainer { .. }
+        );
+        let count = |db: &Connection| -> Result<usize, SpecialistError> {
+            Ok(scoped_candidates(db, "mainteneur-bridget", None)?
+                .iter()
+                .filter(|(r, _, _)| r.enabled)
+                .count())
+        };
         // Un seul écrivain sous la garde DaemonState ; savepoint annule aussi les sous-opérations.
         self.conn.execute_batch("SAVEPOINT specialist_command")?;
-        let result = self.apply_specialist_inner(q, p, now);
+        let result = (|| {
+            let before = if checks_maintainer {
+                count(&self.conn)?
+            } else {
+                0
+            };
+            let result = self.apply_specialist_inner(q, p, now)?;
+            if checks_maintainer && count(&self.conn)? > before.max(1) {
+                return Err(SpecialistError("maintainer_already_assigned"));
+            }
+            Ok(result)
+        })();
         match result {
             Ok(value) => {
                 let saved = (|| -> Result<(), SpecialistError> {
@@ -784,6 +833,17 @@ impl AgentProfileStore {
                     .as_deref()
                     .ok_or(SpecialistError("identity_unavailable"))?;
                 let mut r = self.ensure_specialist(agent, now)?;
+                if !p.human()
+                    && (roles
+                        .iter()
+                        .any(|role| role.role_id == "mainteneur-bridget")
+                        || self
+                            .roles_for(agent)?
+                            .iter()
+                            .any(|role| role["role_id"] == "mainteneur-bridget"))
+                {
+                    return Err(SpecialistError("human_principal_required"));
+                }
                 if r.revision != *expected_revision {
                     return Err(SpecialistError("profile_version_conflict"));
                 }
@@ -981,6 +1041,22 @@ impl AgentProfileStore {
             SetRoleSubstitute { .. } | ClearRoleSubstitute { .. } => {
                 substitution::change(&self.conn, q, p, now).and_then(ok)
             }
+            TransferMaintainer {
+                from_agent_id,
+                specialist_agent_id,
+                expected_revision,
+                expected_target_revision,
+                ..
+            } => self
+                .transfer_maintainer(
+                    p,
+                    now,
+                    from_agent_id,
+                    specialist_agent_id,
+                    *expected_revision,
+                    *expected_target_revision,
+                )
+                .and_then(ok),
             DesignateRole {
                 specialist_agent_id,
                 role_id,
@@ -1273,6 +1349,97 @@ impl AgentProfileStore {
             | RequestTeam { .. } => Err(SpecialistError("native_admission_required")),
         }
     }
+    fn transfer_maintainer(
+        &mut self,
+        principal: &SpecialistPrincipal,
+        now: i64,
+        from: &str,
+        to: &str,
+        expected_revision: u64,
+        expected_target_revision: u64,
+    ) -> Result<Value, SpecialistError> {
+        const ROLE: &str = "mainteneur-bridget";
+        if !principal.human() || !principal.permits("*") {
+            return Err(SpecialistError("specialists_admin_scope_required"));
+        }
+        if from == to || !valid_uuid(to) || !valid_uuid(from) {
+            return Err(SpecialistError("invalid_request"));
+        }
+        let holders: Vec<_> = scoped_candidates(&self.conn, ROLE, None)?
+            .into_iter()
+            .filter(|(record, _, _)| record.enabled)
+            .collect();
+        if holders.len() != 1 || holders[0].0.agent_id != from {
+            return Err(SpecialistError("role_changed"));
+        }
+        let (mut source, official, _) = holders.into_iter().next().unwrap();
+        if source.revision != expected_revision {
+            return Err(SpecialistError("profile_version_conflict"));
+        }
+        let source_roles = self.roles_for(from)?;
+        let target_roles = self.roles_for(to)?;
+        // Le mandat est un droit par spécialiste. Ne pas écraser un autre mandat.
+        if source_roles.len() != 1 || target_roles.iter().any(|role| role["role_id"] != ROLE) {
+            return Err(SpecialistError("maintainer_mandate_conflict"));
+        }
+        if source
+            .grant
+            .as_ref()
+            .is_none_or(|grant| grant.revoked_at.is_some())
+        {
+            return Err(SpecialistError("mandate_revoked"));
+        }
+        let mut target = self.ensure_specialist(to, now)?;
+        if target.revision != expected_target_revision {
+            return Err(SpecialistError("profile_version_conflict"));
+        }
+        if target.enabled
+            && target
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.revoked_at.is_none())
+        {
+            return Err(SpecialistError("maintainer_mandate_conflict"));
+        }
+        target.profile_id = source.profile_id.clone();
+        target.profile_revision = source.profile_revision;
+        target.scope = source.scope.clone();
+        target.mandate = source.mandate.clone();
+        target.budget = source.budget.clone();
+        target.durable = source.durable;
+        target.capture_history = source.capture_history;
+        target.auto_start = false;
+        target.enabled = true;
+        target.revision += 1;
+        target.updated_at = now;
+        target.grant = Some(new_grant(&target, principal, None, now)?);
+        self.save_specialist(&target)?;
+        let role = &source_roles[0];
+        self.conn.execute(
+            "INSERT INTO specialist_roles(agent_id,role_id,label,scope_json,official,designation_ref) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(agent_id,role_id) DO UPDATE SET label=excluded.label,scope_json=excluded.scope_json,official=excluded.official,designation_ref=excluded.designation_ref",
+            params![to, ROLE, role["label"].as_str(), serde_json::to_string(&role["scope"])?, official, principal.human_approval_ref],
+        )?;
+        source.enabled = false;
+        source.auto_start = false;
+        source.revision += 1;
+        source.updated_at = now;
+        if let Some(grant) = &mut source.grant {
+            grant.revoked_at = Some(now);
+            grant.revision = source.revision;
+        }
+        self.save_specialist(&source)?;
+        self.conn.execute("UPDATE specialist_roles SET official=0,designation_ref=NULL WHERE agent_id=?1 AND role_id=?2", params![from, ROLE])?;
+        // Une ancienne suppléance désigne le titulaire précédent. Elle cesse
+        // au transfert, tout en conservant sa révision de contrôle.
+        self.conn.execute("UPDATE specialist_substitutions SET revision=revision+1, starts_at=?2, ends_at=?2, assignment_json=NULL WHERE role_id=?1 AND assignment_json IS NOT NULL", params![ROLE, now])?;
+        Ok(
+            json!({"role_id":ROLE,"from_agent_id":from,"specialist_agent_id":to,
+            "from_revision":source.revision,"target_revision":target.revision,"transferred_at":now,
+            "approval_ref":principal.human_approval_ref}),
+        )
+    }
+
     pub fn roles_for(&self, id: &str) -> Result<Vec<Value>, SpecialistError> {
         let mut s=self.conn.prepare("SELECT role_id,label,scope_json,official,designation_ref FROM specialist_roles WHERE agent_id=?1 ORDER BY role_id")?;
         let rows = s.query_map([id], |r| {
@@ -1352,6 +1519,131 @@ mod tests {
             provenance: None,
         }
     }
+    #[test]
+    fn transfer_maintainer_is_atomic_revision_checked_and_replayable() {
+        let root = std::env::temp_dir().join(format!("bridget-maintainer-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = AgentProfileStore::open(&root.join("specialists.db")).unwrap();
+        let from = Uuid::new_v4().to_string();
+        let to = Uuid::new_v4().to_string();
+        let profile_id = Uuid::new_v4().to_string();
+        let human = SpecialistPrincipal {
+            agent_id: None,
+            human_approval_ref: Some("human:approval".into()),
+            allowed_projects: vec!["*".into()],
+        };
+        let agent = SpecialistPrincipal {
+            agent_id: Some(to.clone()),
+            human_approval_ref: None,
+            allowed_projects: vec!["bridget".into()],
+        };
+        let proposal = SpecialistRequest::ProposeProfile {
+            version: 1,
+            request_id: "proposal".into(),
+            definition: definition(&profile_id),
+        };
+        store.specialist_apply(&proposal, &human, 1).unwrap();
+        let approval = SpecialistRequest::ApproveRevision {
+            version: 1,
+            request_id: "approve".into(),
+            profile_id: profile_id.clone(),
+            revision: 1,
+        };
+        store.specialist_apply(&approval, &human, 2).unwrap();
+        let activation = SpecialistRequest::Activate {
+            version: 1,
+            request_id: "activate".into(),
+            specialist_agent_id: from.clone(),
+            profile_id,
+            profile_revision: 1,
+            expected_revision: 0,
+            scope: SpecialistScope {
+                projects: vec!["bridget".into()],
+                transversal: true,
+            },
+            durable: false,
+            auto_start: false,
+            mandate: Some("Entretien".into()),
+            budget: None,
+            launch_policy: None,
+        };
+        store.specialist_apply(&activation, &human, 3).unwrap();
+        let transfer = |key: &str, revision| SpecialistRequest::TransferMaintainer {
+            version: 1,
+            request_id: key.into(),
+            from_agent_id: from.clone(),
+            specialist_agent_id: to.clone(),
+            expected_revision: revision,
+            expected_target_revision: 0,
+        };
+        assert_eq!(
+            store
+                .specialist_apply(&transfer("agent", 1), &agent, 4)
+                .unwrap_err()
+                .0,
+            "human_principal_required"
+        );
+        assert_eq!(
+            store
+                .specialist_apply(&transfer("stale", 0), &human, 4)
+                .unwrap_err()
+                .0,
+            "profile_version_conflict"
+        );
+        assert!(store.get_specialist(&from).unwrap().unwrap().enabled);
+        assert!(store.get_specialist(&to).unwrap().is_none());
+        // Une erreur en fin de transaction ne doit laisser ni nouvelle fiche
+        // ni concession, même si les premières écritures ont réussi.
+        store.conn.execute_batch(&format!("CREATE TRIGGER reject_source_transfer BEFORE UPDATE ON specialists WHEN OLD.agent_id='{}' BEGIN SELECT RAISE(ABORT,'fixture'); END;", from)).unwrap();
+        let failed_command = transfer("failure", 1);
+        assert_eq!(
+            store
+                .specialist_apply(&failed_command, &human, 5)
+                .unwrap_err()
+                .0,
+            "storage_unavailable"
+        );
+        assert!(store.get_specialist(&from).unwrap().unwrap().enabled);
+        assert!(store.get_specialist(&to).unwrap().is_none());
+        store
+            .conn
+            .execute_batch("DROP TRIGGER reject_source_transfer")
+            .unwrap();
+        let designation = SpecialistRequest::DesignateRole {
+            version: 1,
+            request_id: "designation".into(),
+            specialist_agent_id: from.clone(),
+            role_id: "mainteneur-bridget".into(),
+            official: true,
+        };
+        store.specialist_apply(&designation, &human, 5).unwrap();
+        let command = transfer("transfer", 1);
+        let result = store.specialist_apply(&command, &human, 5).unwrap();
+        assert_eq!(store.specialist_apply(&command, &human, 6).unwrap(), result);
+        let old = store.get_specialist(&from).unwrap().unwrap();
+        let new = store.get_specialist(&to).unwrap().unwrap();
+        assert!(!old.enabled && new.enabled);
+        assert_eq!(old.grant.unwrap().revoked_at, Some(5));
+        assert!(new.grant.unwrap().revoked_at.is_none());
+        assert_eq!(old.scope, new.scope);
+        assert_eq!(old.mandate, new.mandate);
+        assert_eq!(store.roles_for(&from).unwrap()[0]["official"], false);
+        assert_eq!(store.roles_for(&to).unwrap()[0]["official"], true);
+        assert_eq!(
+            store.roles_for(&to).unwrap()[0]["role_id"],
+            "mainteneur-bridget"
+        );
+        assert_eq!(
+            store
+                .specialist_apply(&transfer("second", 1), &human, 7)
+                .unwrap_err()
+                .0,
+            "role_changed"
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn spec222_specialist_human_name_tracks_profile_in_list_search_and_detail() {
         let root = std::env::temp_dir().join(format!("bridget222-names-{}", Uuid::new_v4()));

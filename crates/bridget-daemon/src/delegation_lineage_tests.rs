@@ -146,6 +146,94 @@ fn open_store(path: &std::path::Path) -> DelegationStore {
 }
 
 #[test]
+fn stable_agent_reader_selects_latest_mission_without_rewriting_history() {
+    let directory = temp_dir("stable-agent-reader");
+    let path = directory.join("state.db");
+    let store = open_store(&path);
+    // Simule la base qui sera produite par la prochaine version. L'index
+    // historique reste strict tant que l'ancien lecteur est encore un rollback.
+    store
+        .test_connection()
+        .execute_batch("DROP INDEX native_delegations_child; CREATE INDEX native_delegations_child ON native_delegations(json_extract(payload,'$.child'))")
+        .unwrap();
+    let mut previous = task(
+        "old",
+        "parent",
+        "owner-inst",
+        "owner-inst",
+        "stable",
+        Some("old-instance"),
+        "result_available",
+        10,
+    );
+    previous.cleanup_done = true;
+    store.insert(&previous, "old-request", b"old").unwrap();
+    let mut present = task(
+        "new",
+        "parent",
+        "owner-inst",
+        "owner-inst",
+        "stable",
+        Some("new-instance"),
+        "working",
+        10,
+    );
+    present.session_resume = Some(crate::delegation::SessionResume {
+        root_task_id: "old".into(),
+        child_id: "stable".into(),
+    });
+    store.insert(&present, "new-request", b"new").unwrap();
+    assert_eq!(store.for_child("stable").unwrap().unwrap().task_id, "new");
+    assert_eq!(
+        store.get("old").unwrap().unwrap().child_instance.as_deref(),
+        Some("old-instance")
+    );
+    let collision = task(
+        "collision",
+        "parent",
+        "owner-inst",
+        "owner-inst",
+        "stable",
+        Some("collision-instance"),
+        "queued",
+        11,
+    );
+    assert!(
+        store
+            .insert(&collision, "collision-request", b"collision")
+            .is_err()
+    );
+    let mut closed = present;
+    closed.state = "result_available".into();
+    closed.cleanup_done = true;
+    store.save(&closed).unwrap();
+    assert_eq!(store.for_child("stable").unwrap().unwrap().task_id, "new");
+    drop(store);
+    // Le lecteur précédent doit accepter la base du nouveau producteur lors
+    // d'un retour, sans recréer un index unique global ni perdre un reçu.
+    let store = open_store(&path);
+    assert_eq!(store.for_child("stable").unwrap().unwrap().task_id, "new");
+    assert!(store.get("old").unwrap().is_some());
+    let foreign = task(
+        "foreign",
+        "other",
+        "other-inst",
+        "other-inst",
+        "stable",
+        Some("other-instance"),
+        "queued",
+        12,
+    );
+    assert!(
+        store
+            .insert(&foreign, "foreign-request", b"foreign")
+            .is_err()
+    );
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn spec258_recu_compose_survit_reouverture_et_refuse_canon_modifie() {
     let directory = temp_dir("compose258");
     let path = directory.join("state.db");

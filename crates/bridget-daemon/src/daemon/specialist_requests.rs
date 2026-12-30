@@ -116,6 +116,9 @@ pub(super) fn failure(code: &str) -> Value {
         "human_approval_unavailable",
         "human_approval_denied",
         "role_changed",
+        "maintainer_mandate_conflict",
+        "maintainer_already_assigned",
+        "maintainer_target_superseded",
         "temporary_outside_lock_required",
         "approval_document_too_large",
         "conversation_source_unavailable",
@@ -253,6 +256,21 @@ pub(super) fn failure(code: &str) -> Value {
             code,
             "Plus de 32 personnes sont désignées. Aucun envoi effectué.",
             "Vérifiez le périmètre du groupe avant toute demande.",
+        ),
+        "maintainer_target_superseded" => (
+            code,
+            "Cet identifiant désigne une ancienne reprise de l'agent. Actualisez le répertoire et ouvrez la fiche de sa dernière session.",
+            "Sélectionnez l'agent actuel avant de confirmer le transfert.",
+        ),
+        "maintainer_already_assigned" => (
+            code,
+            "Un mainteneur est déjà actif. Transférez son rôle depuis la fiche du nouvel agent dans Bridget Desktop.",
+            "Confirmez une seule fois le transfert du rôle au nouvel agent.",
+        ),
+        "maintainer_mandate_conflict" => (
+            code,
+            "Ce transfert modifierait aussi un autre mandat actif. Choisissez un agent sans mandat incompatible.",
+            "Vérifiez les mandats des deux agents avant de confirmer le transfert.",
         ),
         "role_not_found" => (
             code,
@@ -541,6 +559,33 @@ pub(super) fn handle_agent(
     value["caller_projects"] = json!(principal.allowed_projects);
     Ok(value)
 }
+fn verify_maintainer_target(
+    st: &DaemonState,
+    target: &str,
+) -> Result<(), crate::agent_profile::specialists::SpecialistError> {
+    use crate::agent_profile::specialists::SpecialistError;
+    if profiles(st)
+        .map_err(|_| SpecialistError("storage_unavailable"))?
+        .profile_for_agent_id(target)
+        .map_err(|_| SpecialistError("storage_unavailable"))?
+        .is_none()
+    {
+        return Err(SpecialistError("specialist_not_found"));
+    }
+    if let Some(task) = st
+        .delegation_store
+        .for_child(target)
+        .map_err(|_| SpecialistError("storage_unavailable"))?
+        && st
+            .delegation_store
+            .latest_conversation_task(task.conversation())
+            .map_err(|_| SpecialistError("storage_unavailable"))?
+            .is_some_and(|current| current.child != target)
+    {
+        return Err(SpecialistError("maintainer_target_superseded"));
+    }
+    Ok(())
+}
 fn profiles(st: &DaemonState) -> Result<AgentProfileStore, String> {
     AgentProfileStore::open(&st.db_path).map_err(|_| "storage_unavailable".into())
 }
@@ -647,6 +692,19 @@ fn apply(
                 json!({"version":1,"status":"ok","receipt":native_receipt_view(st,&r)?,"answer":answer.map(|v|json!({"state":v.0,"reply_summary":v.2})),"data":r,"state_source":"native_stores","reassignment":"disabled"}),
             )
         }
+        SpecialistRequest::TransferMaintainer { .. } => profiles(st)?
+            .specialist_apply_checked(
+                request,
+                p,
+                unix_timestamp(),
+                |_, _, _| {
+                    Err(crate::agent_profile::specialists::SpecialistError(
+                        "role_scope_denied",
+                    ))
+                },
+                |target| verify_maintainer_target(st, target),
+            )
+            .map_err(|e| e.0.into()),
         SpecialistRequest::CaptureHistory { .. } => Err("history_outside_lock_required".into()),
         SpecialistRequest::RequestTeam {
             request_id,
@@ -700,6 +758,7 @@ fn apply(
                     p,
                     unix_timestamp(),
                     |target, project, profile| verify_desktop_role(st, target, project, profile),
+                    |_| Ok(()),
                 )
                 .map_err(|e| e.0.to_owned())?;
             add_presence(st, &mut view);

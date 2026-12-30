@@ -24,7 +24,7 @@ const list=v=>Array.isArray(v)?v:[]
 let confirming=null
 async function nativeConfirmation(request,description){
   if(confirming)throw Error('Une confirmation est déjà ouverte.')
-  const d=dialog(request.kind==='access'?(request.choice==='off'?'Retirer l’accès':'Autoriser l’accès complet'):request.kind==='advisor'?'Confirmer le rôle de conseiller':'Confirmer la réponse','<div class="stack"><div class="copyable verbatim">'+esc(description)+'</div><div class="prompt">'+
+  const d=dialog(request.kind==='access'?(request.choice==='off'?'Retirer l’accès':'Autoriser l’accès complet'):request.kind==='advisor'?'Confirmer le rôle de conseiller':request.kind==='maintainer'?'Transférer le rôle de mainteneur':'Confirmer la réponse','<div class="stack"><div class="copyable verbatim">'+esc(description)+'</div><div class="prompt">'+
     waiting('Vérification de la demande')+'</div></div>','wide',()=>{
       if(confirming?.id&&!confirming.sent)api.confirm({id:confirming.id,key:'Escape'}).catch(fail)
       confirming=null
@@ -36,6 +36,11 @@ async function nativeConfirmation(request,description){
     const reply=await api.decision(request)
     if(!d.isConnected)return api.confirm({id:reply.id,key:'Escape'})
     prompt.id=reply.id
+    if(request.kind==='maintainer'){
+      const early=await api.decisionResult({id:prompt.id})
+      if(early){confirmed({type:'confirmed',id:prompt.id,...early});return}
+      if(!d.isConnected||prompt.resolved)return
+    }
     info.innerHTML='<div class="line wrap">'+icon('Keyboard')+'Appuyez sur <kbd>Entrée</kbd> pour confirmer ou <kbd>Échap</kbd> pour annuler.</div>'+
       '<div class="line end formEnd"><button type="button" class="bt outlined" data-key="Escape">Annuler</button><button type="button" class="bt primary" data-key="Enter">Confirmer</button></div>'
     d.tabIndex=-1
@@ -76,6 +81,10 @@ function confirmed(e){
   if(e.exitCode===125){
     closeDialog()
     return toast('Décision annulée avant envoi.')
+  }
+  if(prompt.request.kind==='maintainer'&&e.exitCode===0){
+    closeDialog()
+    return toast('Rôle de mainteneur transféré.')
   }
   if(prompt.request.kind==='advisor'&&e.exitCode===0){
     closeDialog()
@@ -280,6 +289,14 @@ async function chooseRole(value){
       'Il ne pourra nommer personne ni élargir des droits. Vous pouvez retirer ce rôle à tout moment par un clic droit.']
   return nativeConfirmation({kind:'advisor',project:a.project,agent:id,choice},text.join('\n\n'))
 }
+async function transferMaintainer(id){
+  const a=s.agents.find(row=>row.id===id)
+  if(!a)throw Error('Cet agent n’est plus dans la colonne.')
+  const shown=await api.maintainer({id})
+  return nativeConfirmation({kind:'maintainer',project:a.project,agent:id,choice:'transfer',shown,generation:shown.generation},
+    'Retirer les droits de maintenance à « '+shown.fromName+' » et les attribuer à « '+a.name+' ».\n\n'+
+    'Le périmètre et le mandat de maintenance sont conservés. Confirmez-vous ce transfert ?')
+}
 function contact(p,address){
   return address&&s.agents.find(a=>a.project===p.id&&a.address===address)
 }
@@ -432,7 +449,7 @@ async function openDirect(key){
 export function startReceipts(){
   document.addEventListener('native',event=>confirmed(event.detail))
   register({
-    launchAccess,advisor:id=>chooseRole(id),advisorAll:id=>chooseRole(id),advisorEnd:id=>chooseRole(id+':revoke'),
+    launchAccess,transferMaintainer,advisor:id=>chooseRole(id),advisorAll:id=>chooseRole(id),advisorEnd:id=>chooseRole(id+':revoke'),
     readProjectQuestions:({container,project})=>questions(container,{project}),
     'paint-receipts':receipts,'paint-directory':directory,'paint-subagent':subagent,
     childThread,openChildThread:openMission,drawMission:ctx=>drawMission(ctx,verdicts),openDirect,
