@@ -208,35 +208,40 @@ function publicActivity(j){
   const events=wholeNotes(echo.activity.get(j.key)?.tail??j.events)
   const {reported:reportedDuration,milliseconds}=turnDuration(j)
   const dt=duration(milliseconds)
-  const times='<time>'+(j.ended?'':'Demande à ')+time(j.started)+(j.ended?' à '+time(j.ended):'')+'</time>'
+  const times=j.ended?'<time>'+time(j.started)+' à '+time(j.ended)+'</time>':''
   const lines=j.details.lines||[]
   const diagnostics=/^(?:Exécution|Dépôt|Commits|Clôture)\s*:/u
   const publicLines=lines.filter(line=>diagnostics.test(line)).map(line=>'<p>'+esc(line)+'</p>').join('')
   const notices=lines.filter(line=>!diagnostics.test(line)).map(note).join('')
   const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
   if(!events.length&&!reported&&!lines.length&&!j.details.steps&&!j.ended)return ''
-  const segments=publishedSteps(events,{key:j.key,live:!j.ended&&j.phase==='working',openStates,voice:phraseControls})
-  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:'Depuis '+dt
-  const full=j.details.steps&&(j.details.more||j.details.steps>(j.events||[]).length)
-  const details=full?'<details class="activity ops" data-record="'+esc(j.key)+'" data-total="'+Number(j.details.steps)+'"><summary data-tip="Faire défiler les opérations enregistrées. Rien ne sera relancé.">'+
-    icon('ChevronRight',14)+'Détail des opérations · '+j.details.steps+'</summary><div class="activityBody"></div></details>':''
+  const live=!j.ended&&j.phase==='working'
+  const count=Number(j.details.steps)
+  // Les phrases restent lisibles et écoutables. Les outils ne sont listés
+  // qu'une fois, même quand tous les événements tiennent dans le fil.
+  const progress=count>0?events.filter(e=>e.type==='note'):events
+  const segments=publishedSteps(progress,{key:j.key,live,openStates,voice:phraseControls})
+  const prefix='Depuis la demande · '
+  const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:prefix+dt
+  const details=count>0?'<details class="activity ops" data-record="'+esc(j.key)+'" data-total="'+count+'"'+(live?' open':'')+'><summary data-tip="Faire défiler les opérations enregistrées. Rien ne sera relancé.">'+
+    icon('ChevronRight',14)+'Opérations · '+count+'</summary><div class="activityBody"></div></details>':''
   const technical=publicLines||reported?disclosure('tech-'+j.key,'<span>Détails techniques</span>',
     '<div class="activityBody">'+(publicLines||note(reported))+'</div>','activity liveAll','Compte, modèle et conditions d’exécution de cette demande.'):''
-  const body=segments+details+technical+
+  const body=details+technical+
     (j.details.journalPartial?note('Bridget a signalé un extrait incomplet. Seules les opérations reçues figurent ici.'):'')+
     (j.details.journalUnavailable?note('Le journal de cet agent n’est pas accessible. Les éléments déjà reçus sont conservés.'):'')
   const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur le poste du fil.':'Durée entre l’envoi et le dernier état observé sur le poste du fil.')+
     ' Déplier pour lire les messages d’avancement et les outils publiés pour cette demande.'
-  const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="Depuis "':''
+  const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="'+prefix+'"':''
   const machine=j.details.machine
   const station=machine==='monordinateur'?'le Mac':machine&&displayMachine(machine)
   const name=botName(j)
   const who=name&&station?name+' sur '+station:name||station
   const summary=(who?'<span class="workAgent">'+esc(who)+'</span>':'')+'<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
   if(!j.ended){
-    return '<div class="liveActivity"><div class="liveHead">'+summary+'</div>'+notices+body+'</div>'
+    return '<div class="liveActivity">'+notices+segments+'<div class="liveHead">'+summary+'</div>'+body+'</div>'
   }
-  return notices+(body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>')
+  return notices+(segments||body?disclosure(j.key,summary,'<div class="activityBody">'+segments+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>')
 }
 function files(list=[]){
   if(!list.length)return ''
