@@ -48,7 +48,7 @@ function migrationSummary({simulation,authorized,history:h,source,destination}){
     note('Gardez le fil d’origine. Les rôles, la mémoire privée, les rappels externes et les contacts restent à vérifier. Aucune responsabilité transférée.')+'</div>'
 }
 
-const finished=m=>m.role==='assistant'&&!m.meta?.partial&&!activeTurn(m.meta?.status)
+const finished=m=>m.role==='assistant'&&!m.agentMail&&!m.meta?.partial&&!activeTurn(m.meta?.status)
 export function messageGestures(m){
   if(s.f?.archived||s.offline)return ''
   return button('replyTo','Reply','','Répondre à ce message. L’agent saura exactement lequel vous visez.','small',m.id)+
@@ -123,7 +123,9 @@ export function mailSender(row){
   return '<div class="mailSender"><img src="'+logoPath+'" alt="Bridget" width="20" height="20">'+
     (mail.copy?'Copie du message de ':'')+'<bdi>'+esc(label)+'</bdi></div>'
 }
-export const requestBody=(row,text)=>row.agentMail?text.slice(text.indexOf('\n')+1):text
+// Le préambule de transport existe uniquement sur les demandes mises en file.
+// Une information adressée au profil commence directement par le message.
+export const requestBody=(row,text)=>row.agentMail&&row.role!=='assistant'?text.slice(text.indexOf('\n')+1):text
 function heldText(row){
   const text=mailSender(row)+(row.text?'<p dir="auto">'+esc(requestBody(row,row.text))+'</p>':'')
   return row.files.length?'<div class="heldContent"><div class="heldFiles">'+row.files.map(heldPiece).join('')+'</div>'+text+'</div>':text
@@ -200,10 +202,10 @@ function asideBody(f){
   const start=f.messages.findIndex(m=>m.id===f.forkedFrom?.last)
   const own=f.messages.slice(start+1)
   const active=working(f),problem=f.jobs.findLast(j=>['failed','refused','unknown'].includes(j.phase))
-  const refs=f.draft.refs||[],later=(f.waiting||[]).map(r=>'<div class="mine isWaiting"><div class="mineText">'+userProse(r.text,r.files)+'</div><small>'+esc(r.note||'En attente')+'</small></div>').join('')
+  const refs=f.draft.refs||[],later=(f.waiting||[]).map(r=>'<div class="mine isWaiting">'+mailSender(r)+'<div class="mineText">'+userProse(requestBody(r,r.text),r.files)+'</div><small>'+esc(r.note||'En attente')+'</small></div>').join('')
   return '<div class="asideFeed">'+(own.length?'':'<div class="asideIntro">'+(refs.some(r=>r.quote)?refChips(refs.filter(r=>r.quote)):'')+
       note('Posez votre question. L’agent connaît la conversation et peut lire les fichiers, sans les modifier.')+'</div>')+
-    own.map(m=>m.role==='user'?'<div class="mine">'+refChips(m.meta?.refs?.filter(r=>r.quote))+'<div class="mineText">'+userProse(m.body,m.files)+'</div></div>':
+    own.map(m=>m.role==='user'||m.agentMail?'<div class="mine">'+mailSender(m)+refChips(m.meta?.refs?.filter(r=>r.quote))+'<div class="mineText">'+userProse(requestBody(m,m.body),m.files)+'</div></div>':
       m.role==='assistant'?'<div class="answer"><div class="responseText gk-prose" data-gk-prose="true">'+prose(m.body)+'</div></div>':'').join('')+
     (active?'<div class="asideWork" role="status">'+(active.phase==='decision'?icon('MessageCircleQuestion',14)+'Une décision est attendue. ':'<i class="spinning">'+icon('LoaderCircle',14)+'</i>L’agent prépare sa réponse. ')+
       (active.phase==='decision'?button('open','ArrowRight','Ouvrir','Ouvrir cette question comme une conversation.','small outlined',f.id):'')+'</div>':
