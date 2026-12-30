@@ -11,7 +11,6 @@ import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,ti
   done,note,toast,enabled,formDialog,area,clamp,fail } from './ui.mjs'
 import { otherMessage,priorActivity,sourceNotice,rememberSteps,wiredSteps,ensureVisibleInFeed } from './history.mjs'
 import { displayMachine } from './subscriptions.mjs'
-import { engineName } from './picker.mjs'
 import { markWork } from './mission.mjs'
 import { prose,userProse } from './prose.mjs'
 import { pinQuestion } from './question-pin.mjs'
@@ -203,6 +202,36 @@ function disclosure(key,summary,body,cls='',tip=''){
   return '<details class="'+cls+'" data-collapse="'+esc(key)+'" '+(openStates.has(key)?'open':'')+'><summary data-tip="'+esc(tip)+'">'+
     icon('ChevronRight',14)+summary+'</summary>'+body+'</details>'
 }
+// Les phrases coupent le journal en groupes. Les bornes sont les numéros
+// publiés par Bridget, y compris si plusieurs événements ont la même heure.
+function recordedSteps(j,events,{key=j.key,live=false,header='',overview=false}={}){
+  const count=Number(j.details.steps)
+  const say=(part,active=false)=>publishedSteps(part,{key:key+'-'+(part[0]?.seq??'now'),live:active,openStates,voice:phraseControls})
+  if(!count)return say(events,live)+header
+  const list=(total,open,first,last)=>{
+    const range=first==null?'':' data-from="'+first+'" data-to="'+last+'"'
+    return '<details class="activity ops" data-record="'+esc(j.key)+'" data-total="'+total+'"'+range+(open?' open':'')+'><summary data-tip="Faire défiler les opérations enregistrées. Rien ne sera relancé.">'+
+      icon('ChevronRight',14)+'Opérations · '+total+'</summary><div class="activityBody"></div></details>'
+  }
+  // Certains anciens reçus ne portent que des notes et un compteur.
+  if(!events.some(e=>e.type!=='note'&&Number.isSafeInteger(e.seq)))
+    return say(events,live)+header+(overview?list(count,live):'')
+  let html=''
+  for(let i=0;i<events.length;){
+    const first=events[i++]
+    if(first.type==='note'||!Number.isSafeInteger(first.seq)){
+      html+=say([first])
+      continue
+    }
+    const start=i-1
+    while(i<events.length&&events[i].type!=='note'&&Number.isSafeInteger(events[i].seq))i++
+    const last=i===events.length
+    if(last)html+=say([],live)+header
+    html+=list(i-start,last&&live,first.seq,events[i-1].seq)
+    if(last)return html
+  }
+  return html+say([],live)+header
+}
 function publicActivity(j){
   if(!j)return ''
   const events=wholeNotes(echo.activity.get(j.key)?.tail??j.events)
@@ -211,25 +240,11 @@ function publicActivity(j){
   const times=j.ended?'<time>'+time(j.started)+' à '+time(j.ended)+'</time>':''
   const lines=j.details.lines||[]
   const diagnostics=/^(?:Exécution|Dépôt|Commits|Clôture)\s*:/u
-  const publicLines=lines.filter(line=>diagnostics.test(line)).map(line=>'<p>'+esc(line)+'</p>').join('')
   const notices=lines.filter(line=>!diagnostics.test(line)).map(note).join('')
-  const reported=[j.details.engine&&engineName(j.details.engine),j.details.model,j.details.machine].filter(Boolean).join(' · ')
-  if(!events.length&&!reported&&!lines.length&&!j.details.steps&&!j.ended)return ''
+  if(!events.length&&!j.details.machine&&!j.details.engine&&!j.details.model&&!lines.length&&!j.details.steps&&!j.ended)return ''
   const live=!j.ended&&j.phase==='working'
-  const count=Number(j.details.steps)
-  // Les phrases restent lisibles et écoutables. Les outils ne sont listés
-  // qu'une fois, même quand tous les événements tiennent dans le fil.
-  const progress=count>0?events.filter(e=>e.type==='note'):events
-  const segments=publishedSteps(progress,{key:j.key,live,openStates,voice:phraseControls})
   const prefix='Depuis la demande · '
   const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:prefix+dt
-  const details=count>0?'<details class="activity ops" data-record="'+esc(j.key)+'" data-total="'+count+'"'+(live?' open':'')+'><summary data-tip="Faire défiler les opérations enregistrées. Rien ne sera relancé.">'+
-    icon('ChevronRight',14)+'Opérations · '+count+'</summary><div class="activityBody"></div></details>':''
-  const technical=publicLines||reported?disclosure('tech-'+j.key,'<span>Détails techniques</span>',
-    '<div class="activityBody">'+(publicLines||note(reported))+'</div>','activity liveAll','Compte, modèle et conditions d’exécution de cette demande.'):''
-  const body=details+technical+
-    (j.details.journalPartial?note('Bridget a signalé un extrait incomplet. Seules les opérations reçues figurent ici.'):'')+
-    (j.details.journalUnavailable?note('Le journal de cet agent n’est pas accessible. Les éléments déjà reçus sont conservés.'):'')
   const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur le poste du fil.':'Durée entre l’envoi et le dernier état observé sur le poste du fil.')+
     ' Déplier pour lire les messages d’avancement et les outils publiés pour cette demande.'
   const clock=!j.ended?' data-since="'+Number(j.started)+'" data-since-prefix="'+prefix+'"':''
@@ -238,10 +253,10 @@ function publicActivity(j){
   const name=botName(j)
   const who=name&&station?name+' sur '+station:name||station
   const summary=(who?'<span class="workAgent">'+esc(who)+'</span>':'')+'<span'+clock+'>'+esc(elapsed)+'</span><i></i>'+times
-  if(!j.ended){
-    return '<div class="liveActivity">'+notices+segments+'<div class="liveHead">'+summary+'</div>'+body+'</div>'
-  }
-  return notices+(segments||body?disclosure(j.key,summary,'<div class="activityBody">'+segments+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>')
+  const header=j.ended?'':'<div class="liveHead">'+summary+'</div>'
+  const body=recordedSteps(j,events,{live,header,overview:!echo.activity.has(j.key)})
+  if(!j.ended)return '<div class="liveActivity">'+notices+body+'</div>'
+  return notices+(body?disclosure(j.key,summary,'<div class="activityBody">'+body+'</div>','activity',help):'<div class="elapsed" data-tip="'+help+'">'+summary+'</div>')
 }
 function files(list=[]){
   if(!list.length)return ''
@@ -385,7 +400,7 @@ function display(m){
   if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
   const split=echo.activity.get(m.job)
   const prior=split?.before.get(m.id)
-  const steps=prior?.length?publishedSteps(wholeNotes(prior),{key:j.key+'-before-'+m.id,openStates,voice:phraseControls}):''
+  const steps=prior?.length?recordedSteps(j,wholeNotes(prior),{key:j.key+'-before-'+m.id}):''
   const showJob=j&&(split?split.last===m.id:!m.meta?.during)
   const status=showJob?bubbleStatus(j):''
   const queueTitle=echo.waiting.values().next().value===m.id

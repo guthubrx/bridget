@@ -901,6 +901,49 @@ test('un extrait borné se poursuit depuis la dernière entrée, y compris au de
   b.read=async()=>({agent:address,entries:[],next_seq:704,complete:false,notices:['excerpt_limit: entrée trop grande']})
   await actions.activity(s.job(key))
   assert.equal(s.job(key).details.journalPartial,true)
+  assert.equal(s.job(key).details.journalGap,false)
+  assert.equal(s.job(key).details.journalPending,true)
+  b.read=async()=>({agent:address,entries:[{seq:704,event:'command',message_id:key,payload:{text:'Dernière commande'}}],next_seq:705,complete:true})
+  await actions.activity(s.job(key))
+  assert.equal(s.job(key).details.journalPartial,false)
+  assert.equal(s.job(key).details.steps,4)
+  b.read=async()=>({agent:address,entries:[],next_seq:706,complete:false,notices:['journal_gap:705-705']})
+  await actions.activity(s.job(key))
+  assert.equal(s.job(key).details.journalGap,true)
+})
+
+test('la fin du journal peut couper le début du travail, et la fin d’une sortie reste locale à son opération',async t=>{
+  const s=new Store(':memory:'),p=s.project('/projet'),address=randomUUID()
+  t.after(()=>s.close())
+  const a=s.agent(p.id,{name:'Pilote',kind:'contact',address}),f=s.newThread(a.id)
+  s.editProject(p.id,{settings:{bridget:true}})
+  const key=randomUUID(),reads=[]
+  const b=new Bridge({store:s,emit:()=>{}})
+  const entries=Array.from({length:132},(_,i)=>({seq:i+1,message_id:key,
+    event:i%50===0?'text':'command',payload:i%50===0?{text:'Phrase '+i}:{text:'Opération '+i,output_tail:'Fin du résultat'}}))
+  b.read=async(_,args)=>{
+    reads.push(args.slice(2))
+    const page=reads.length
+    return {agent:address,entries:page===1?entries.slice(-5):page===2?entries.slice(1):entries,
+      next_seq:133,complete:page!==2,notices:page===2?['journal_gap:1-1']:[]}
+  }
+  const actions=new Actions({store:s,bridge:b,emit:()=>{}})
+  s.begin({key,thread:f.id,kind:'message',payload:{target:a.id,address},text:'Comparer',version:0})
+  s.claim(key)
+  s.progress(key,'accepted',{remoteId:key})
+  await actions.activity(s.job(key))
+  assert.deepEqual(reads,[['--tail','200'],['--from-seq','1'],['--from-seq','1']])
+  const j=s.thread(f.id).jobs.find(row=>row.key===key)
+  assert.equal(j.details.journalPartial,false)
+  assert.equal(j.details.journalGap,false)
+  assert.equal(j.events.length,132)
+  assert.equal(j.events[0].text,'Phrase 0')
+  assert.equal(j.events[1].output,undefined)
+  assert.deepEqual(j.events.map(e=>e.seq),entries.map(e=>e.seq))
+  const op=s.history.steps({id:f.id,turn:key,first:2,last:2}).rows[0]
+  const step=s.history.detail({id:f.id,event:op.id})
+  assert.equal(step.output,'Fin du résultat')
+  assert.match(step.notice,/partie du résultat/)
 })
 
 test('un dossier accordé seul ne vaut pas autorisation du moteur et le brouillon reste disponible',async t=>{

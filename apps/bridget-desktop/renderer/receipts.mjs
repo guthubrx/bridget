@@ -183,6 +183,9 @@ function details(j){
     recoveryDetails(b.coverage)+
     (b.reference?row('Référence Kairn',b.reference.project_id+' / '+b.reference.item_id):'')+
     row('Durée mesurée par Bridget',d.duration!=null?duration(d.duration*1000):'')+
+    row('Tour de travail',d.round?String(d.round):'')+
+    row('Journal des opérations',d.journalUnavailable?'Lecture indisponible. Les opérations déjà reçues sont conservées.':
+      d.journalGap?'Il manque des entrées dans le journal conservé.':d.journalPending?'Lecture interrompue après la dernière opération affichée.':'')+
     row('Moteur',d.engine?engineName(d.engine):'')+row('Modèle',d.model&&modelLabel(d.model))+row('Effort',effortName(d.effort))+row('Machine',d.machine&&displayMachine(d.machine))+
     row('Abonnement demandé',j.kind==='local'||j.kind==='message'?'':b.options?.account?accountName({label:b.options.account}):'Automatique')+
     row('Changement signalé',quotaChange(d.switched))+

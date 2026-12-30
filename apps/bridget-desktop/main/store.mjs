@@ -1041,6 +1041,14 @@ export class Store {
     }
     const keys=[...new Set(messages.map(m=>m.job).filter(Boolean))]
     const jobs=keys.length?this.all('SELECT * FROM jobs WHERE thread=? AND key IN ('+keys.map(()=>'?').join(',')+') ORDER BY started',id,...keys):[]
+    // La fenêtre rapide ne conserve que les 120 derniers événements.
+    // Réintégrer les phrases et les positions antérieures, sans charger
+    // aucune sortie de commande ni modifier les données conservées.
+    for(const j of jobs){
+      const saved=j.events.filter(e=>Number.isSafeInteger(e.seq))
+      if(saved.length&&j.details.steps>saved.length)
+        j.events=this.history.beforeEvents(id,j.key,saved[0].seq).concat(j.events)
+    }
     const first=messages[0],last=messages.at(-1)
     const lease=custody(this,f.agent)
     const turn=around&&messages.find(m=>m.id===around)?.meta?.turn
@@ -1167,14 +1175,20 @@ export class Store {
     let events=j.events
     if(page){
       details.next=Math.max(details.next||0,page.next)
-      details.journalPartial=Boolean(details.journalPartial||page.partial||page.events.some(e=>e.partial))
+      // Un résultat abrégé concerne cette commande seule. L'ancien indicateur
+      // mélangeait les deux cas, on le conserve pour les copies historiques.
+      if(details.journalPartial&&details.journalGap==null)details.journalUnverified=true
+      details.journalGap=Boolean(details.journalGap||page.partial&&!page.stalled)
+      details.journalPending=Boolean(page.stalled)
+      details.journalPartial=Boolean(details.journalUnverified||details.journalGap||details.journalPending)
       const body=j.result?this.must('messages',j.result).body.trim():null
       const seen=new Set(events.map(e=>e.seq))
       const additions=[]
       for(const e of page.events){
         if(!Number.isSafeInteger(e.seq)||e.type==='note'&&e.text.trim()===body)continue
         this.history.saveStep(j.thread,j.key,{ref:String(e.seq),position:e.seq,time:e.time||j.started,kind:e.type,
-          status:e.failed?'failed':'completed',label:e.text,detail:{text:e.text,input:e.input,output:e.output}})
+          status:e.failed?'failed':'completed',label:e.text,detail:{text:e.text,input:e.input,output:e.output,
+            notice:e.partial?'Bridget a conservé une partie du résultat de cette opération.':undefined}})
         if(seen.has(e.seq))continue
         seen.add(e.seq)
         const text=e.text.slice(0,e.type==='note'?6000:800),output=e.output?.slice(0,2500)

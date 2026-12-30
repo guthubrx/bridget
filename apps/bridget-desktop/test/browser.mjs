@@ -1081,7 +1081,7 @@ async function checkOperations(page){
     const {state}=await import('./ui.mjs')
     const {renderConversation}=await import('./conversation.mjs')
     const original=state.f,request=window.fetch
-    const details={steps:49,lines:['Exécution : compte technique','Alertes : journal incomplet'],machine:'monordinateur'}
+    const details={steps:49,journalPartial:true,lines:['Exécution : compte technique','Alertes : autorisation requise'],machine:'monordinateur'}
     const events=Array.from({length:49},(_,i)=>({type:'note',text:'Note '+i+' ',seq:i+1}))
     const job={key:'journal-test',kind:'mission',payload:{name:'Alice'},events,details,phase:'working',started:Date.now()}
     const question={id:90101,role:'user',body:'Vérifier',job:job.key,time:job.started,meta:{},files:[]}
@@ -1096,9 +1096,10 @@ async function checkOperations(page){
         if(name==='steps'){
           const {offset}=params
           offsets.push(offset)
-          const count=Math.min(50,details.steps-offset)
-          const rows=Array.from({length:count},(_,i)=>({id:offset+i+1,kind:'tool',label:'Lecture '+(offset+i+1)}))
-          return Promise.resolve(Response.json({ok:true,value:{rows,next:offset+count<details.steps?offset+count:null}}))
+          const first=params.first??1,total=(params.last??details.steps)-first+1
+          const count=Math.min(50,total-offset)
+          const rows=Array.from({length:count},(_,i)=>({id:first+offset+i,kind:'tool',label:'Lecture '+(first+offset+i)}))
+          return Promise.resolve(Response.json({ok:true,value:{rows,next:offset+count<total?offset+count:null}}))
         }
         if(name==='stepDetail')return Promise.resolve(Response.json({ok:true,value:{text:'Mesure '+params.event}}))
       }
@@ -1110,10 +1111,11 @@ async function checkOperations(page){
       await frame()
       const live=box().closest('.liveActivity')
       const text=live.innerText
-      const clear=text.includes('Alice sur le Mac')&&text.includes('journal incomplet')&&!text.includes('compte technique')&&!text.includes('Sous-agent')
-      const labels=['Réflexion en cours','Alice sur le Mac','Depuis la demande ·','Opérations · 49','Détails techniques']
+      const clean=el=>!/Détails techniques|extrait incomplet|compte technique|Sous-agent/.test(el.textContent)
+      const clear=text.includes('Alice sur le Mac')&&text.includes('autorisation requise')&&clean(live)
+      const labels=['Réflexion en cours','Alice sur le Mac','Depuis la demande ·','Opérations · 49']
       const agreed=labels.every((label,i)=>text.includes(label)&&(!i||text.indexOf(label)>text.indexOf(labels[i-1])))&&
-        !text.includes('Demande à')&&box().open&&!live.querySelector('.liveAll').open&&list().childElementCount===49
+        !text.includes('Demande à')&&box().open&&!live.querySelector('.liveAll')&&list().childElementCount===49
       details.steps=62
       details.more=true
       job.events=[{type:'tool',text:'Lecture'}]
@@ -1141,18 +1143,52 @@ async function checkOperations(page){
       state.f.messages.push({...question,id:job.result,role:'assistant',body:'Vérifié.'})
       renderConversation()
       await frame()
-      const visible=box().open&&list().clientHeight>0&&read().open&&!list().querySelector('[data-page]')
+      const visible=box().open&&list().clientHeight>0&&read().open&&!list().querySelector('[data-page]')&&clean(box().closest('.answer'))
       box().open=false
       details.steps--
       renderConversation()
-      return {agreed,clear,kept,following,visible,closed:!box().open,offsets,rows:list().querySelectorAll('.archivedStep').length}
+      const report={agreed,clear,kept,following,visible,closed:!box().open,offsets:[...offsets],rows:list().querySelectorAll('.archivedStep').length}
+      // Même heure et numéros non consécutifs entre les passages.
+      const time=Date.now()
+      job.phase='working'
+      delete job.result
+      delete job.ended
+      state.f.messages=[question]
+      job.events=['Je commence.',null,null,'Je poursuis.',null].map((text,i)=>({
+        time,seq:i+11,type:text?'note':'tool',text:text||'Lecture'
+      }))
+      details.steps=5
+      renderConversation()
+      await frame()
+      const groups=()=>Array.from(document.querySelectorAll('.feed [data-record="journal-test"]'))
+      const order=()=>Array.from(document.querySelectorAll('.feed .storySay,.feed [data-record="journal-test"]'),el=>el.dataset.from||el.textContent.trim().split('Je ').at(-1))
+      const firstOrder=order()
+      const [early,late]=groups()
+      const open=!early.open&&late.open
+      early.open=true
+      await frame()
+      const ids=()=>groups().map(group=>Array.from(group.querySelectorAll('.archivedStep'),el=>el.dataset.event))
+      const initial=ids()
+      job.events.push({time,seq:16,type:'note',text:'Je conclus.'})
+      details.steps++
+      renderConversation()
+      await frame()
+      job.phase='finished'
+      job.result=90102
+      job.ended=Date.now()
+      state.f.messages.push({...question,id:job.result,role:'assistant',body:'Vérifié.'})
+      renderConversation()
+      await frame()
+      return {...report,firstOrder,open,initial,finalOrder:order(),last:ids()}
     }finally{
       window.fetch=request
       state.f=original
       renderConversation({end:true})
     }
   })
-  assert.deepEqual(result,{agreed:true,clear:true,kept:true,following:true,visible:true,closed:true,offsets:[0,49,62,63],rows:63})
+  const firstOrder=['commence.','12','poursuis.','15'],initial=[['12','13'],['15']]
+  assert.deepEqual(result,{agreed:true,clear:true,kept:true,following:true,visible:true,closed:true,offsets:[0,49,62,63],rows:63,
+    firstOrder,open:true,initial,finalOrder:[...firstOrder,'conclus.'],last:initial})
 }
 
 // Simuler des arrivées dans la vue, sans écrire dans l'historique du poste.

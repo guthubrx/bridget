@@ -253,7 +253,7 @@ async function showStep(details,id,event,offset=0){
 // événement. Conserver le lecteur de ce tour avec ses sorties déjà ouvertes.
 const readers=new WeakMap()
 const stepBoxes=host=>all('[data-record],.storyOps',host)
-const stepKey=box=>box.dataset.record||box.dataset.collapse
+const stepKey=box=>box.dataset.record?box.dataset.record+':'+(box.dataset.from??'all'):box.dataset.collapse
 export function rememberSteps(host){
   const boxes=new Map()
   for(const box of stepBoxes(host)){

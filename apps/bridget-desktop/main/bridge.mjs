@@ -1248,11 +1248,16 @@ export class Bridge {
     const next=result.next_seq??((result.through_seq??result.last_seq??0)+1)
     requireThat(Number.isSafeInteger(next)&&next>0,'Impossible de déterminer la suite du journal.')
     const notices=list(result.notices)
-    const limited=notices.length>0&&notices.every(n=>String(n).startsWith('excerpt_limit:'))
+    // Sans curseur, la fin du journal peut commencer en plein travail.
+    // Relire alors depuis le début et garder le filtre strict sur le reçu.
+    const skipped=(result.first_seq||result.entries[0]?.seq)>1
+    if(!from&&(skipped||notices.length)&&!result.entries.some(e=>e.event==='turn_start'&&e.message_id===ref))
+      return this.journal(p,address,ref,1)
+    const limited=notices.some(n=>String(n).startsWith('excerpt_limit:'))
     const more=limited&&result.entries.length>0&&next>(from||0)
-    const skipped=!from&&(result.first_seq||result.entries[0]?.seq)>1
+    const gap=notices.some(n=>!String(n).startsWith('excerpt_limit:'))
     return {events:publicEvents(result.entries,ref),next:Math.max(from||1,next),more,
-      partial:skipped||(!more&&(result.complete===false||notices.length>0))}
+      partial:gap||(!more&&(result.complete===false||limited)),stalled:limited&&!more&&!gap}
   }
   resumeInboxes(projects){
     const seen=new Set(),now=Date.now()
