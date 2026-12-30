@@ -8,7 +8,7 @@ import { browser,current as post,picture,pdfBytes,limitedUntil,sentRequests,take
 import { mountResults,publications,startResults } from './results.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,messageTime,duration,
-  done,note,toast,enabled,formDialog,area,clamp,fail,popup,menuAction } from './ui.mjs'
+  done,note,toast,enabled,formDialog,area,clamp,fail } from './ui.mjs'
 import { otherMessage,priorActivity,sourceNotice,rememberSteps,wiredSteps,ensureVisibleInFeed } from './history.mjs'
 import { displayMachine } from './subscriptions.mjs'
 import { markWork } from './mission.mjs'
@@ -361,7 +361,7 @@ function active(j){
     (quota&&canCancel&&!j.details.replaced&&j.kind==='mission'?button('switchAccount','Shuffle','Changer de compte','Refaire cette demande tout de suite sur un autre compte. Le nouvel agent reçoit un résumé de la conversation. Le travail déjà écrit reste dans son dossier.','small outlined',j.key):'')+
     (canCancel?button('cancelWork','Square','Arrêter','Demander l’arrêt de cette réponse. Les messages et les reçus restent conservés.','small',j.key):'')+
     (['failed','refused','cancelled'].includes(j.phase)&&!s.f.archived?button('recover','Undo2','Récupérer le texte','Recopier la demande dans le brouillon. Aucune nouvelle émission.','small',j.key):'')+
-    button('workMenu','Ellipsis','','Actions de la réponse','small',j.key,'aria-haspopup="true"')+'</div></article>'
+    '</div></article>'
 }
 const hour=ts=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
 let echo=echoes({messages:[],jobs:[]})
@@ -1177,16 +1177,6 @@ export function startConversation(){
       if(file.mime==='application/pdf'||/\.pdf$/i.test(file.name))
         return openLightbox({file:id,name:file.name,pdf:true,load:key=>pdfBytes(f.project,key)})
       return go('panel',{type:'piece',id,label:file.name})
-    },
-    workMenu(key,el){
-      const j=job(key)
-      if(!j)return
-      const inspect=j.kind!=='local'&&!done(j)&&enabled('bridget')
-      // Seul le sous-agent ou le travail qui demande une décision a sa propre adresse.
-      const guide=j.child&&!done(j)&&(j.kind==='delegate'||j.phase==='decision')
-      popup(el,menuAction('receipt','ListChecks','Détails','Consulter le reçu de cette réponse.',key)+
-        (inspect?menuAction('inspect','RefreshCw','Vérifier','Relire le reçu sans renvoyer de message.',key):'')+
-        (guide?menuAction('guide','MessageSquareText','Préciser la consigne','Écrire à cet agent uniquement.',key):''))
     },
     receipt:key=>go('panel',{type:'receipts',id:key,label:'Reçu'}),
     async job(key){
