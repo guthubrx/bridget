@@ -1,4 +1,5 @@
 import {playFrame} from './preview-frame.mjs'
+import {documentLimit} from './link-choice.mjs'
 import {fileFor,chooseCopy} from './linked-file.mjs'
 import {pdfView} from './pdf-view.mjs'
 import { $,all,esc,theme,button,api,toast } from './ui.mjs'
@@ -119,7 +120,7 @@ export function createPreview(entry){
       }
       if(typeof text!=='string')throw Error('Format indisponible pour cet aperçu.')
       if(chart&&text.length>32000)throw Error('Diagramme trop long pour un aperçu.')
-      if(!chart&&new TextEncoder().encode(text).length>2097152)throw Error('Cette page dépasse la limite de 2 Mio. Ouvrez le fichier original.')
+      if(!chart&&new TextEncoder().encode(text).length>documentLimit('html'))throw Error('Cette page dépasse 12 Mio.')
       source=text
       if(!node.isConnected){suspended=true;return}
       show(chart||requested)

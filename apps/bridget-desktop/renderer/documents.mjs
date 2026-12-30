@@ -81,7 +81,7 @@ export function documentRef(el){
   }
   const doc=citedDocument(el.dataset.id,s.p,s.projects,s.f.id)
   if(!doc)throw Error('Chemin non reconnu. Vérifiez le lien dans le message.')
-  return {post:base.post,...doc,...(doc.kind==='visual'&&doc.path.startsWith('/')?{thread:base.thread}:{})}
+  return {post:base.post,...doc,...(doc.kind==='visual'?{thread:base.thread}:{})}
 }
 export const docSelector='[data-act=showBrowser],[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true]'
 function docEntry(el){return [...items.values()].find(d=>d.node.contains(el))}

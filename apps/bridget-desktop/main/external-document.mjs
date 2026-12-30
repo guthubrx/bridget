@@ -11,7 +11,7 @@ const invalid='Ce fichier ne peut pas être ouvert dans le navigateur.'
 export function documentBytes({type,text,src,pdf}){
   let bytes,name
   if(type==='html'||type==='text'){
-    requireThat(typeof text==='string'&&Buffer.byteLength(text)<=4194304,invalid)
+    requireThat(typeof text==='string'&&Buffer.byteLength(text)<=documentLimit(type),invalid)
     name=type==='html'?'document.html':'document.txt'
     // Le contenu HTML ne reçoit ni les droits de la page parente ni un chemin choisi par le message.
     bytes=Buffer.from(type==='html'?'<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; frame-src \'self\' about:; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; base-uri \'none\'; form-action \'none\'"><style>body{margin:0}iframe{display:block;width:100%;height:100vh;border:0}</style><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="'+esc(text)+'"></iframe>':text)
@@ -26,7 +26,9 @@ export function documentBytes({type,text,src,pdf}){
     requireThat(bytes.subarray(0,5).toString()==='%PDF-',invalid)
     name='document.pdf'
   }
-  requireThat(bytes.length<=documentLimit(type),invalid)
+  // La page inclut ici le cadre de protection et son échappement.
+  // La limite porte sur le fichier d’origine, contrôlé ci-dessus.
+  if(type!=='html')requireThat(bytes.length<=documentLimit(type),invalid)
   return {bytes,name}
 }
 export async function externalDocument(app,payload){

@@ -45,9 +45,9 @@ Les messages reçus d’un autre agent portent le logo de Bridget et son nom lor
 
 ## Ouvrir un document
 
-Le clic droit propose le volet de droite, le navigateur système ou la copie du lien. Maintenez Maj au moment de choisir pour enregistrer votre préférence par type de document. Dans le navigateur, les images et PDF de 12 Mio au maximum s’ouvrent dans un onglet temporaire. Pour conserver le chemin du fichier, utilisez « Copier le lien » dans le fil.
+Le clic droit propose le volet de droite, le navigateur système ou la copie du lien. Maintenez Maj au moment de choisir pour enregistrer votre préférence par type de document. Dans le navigateur, les images, les PDF et les pages HTML autonomes de 12 Mio au maximum s’ouvrent dans un onglet temporaire. Pour conserver le chemin du fichier, utilisez « Copier le lien » dans le fil.
 
-Un chemin extérieur au projet désigne par défaut une copie publiée ou choisie sur cet appareil. Sur le poste du fil, le propriétaire peut aussi publier des rapports dans le fichier privé `published-reports.json` du profil du Bureau. Chaque clé est l’identifiant du projet. Elle associe `alias`, le chemin absolu indiqué dans les liens, à `root`, le chemin absolu réel du dossier de rapports. Seuls les visuels, PDF et pages HTML cités dans une réponse ou une note du même fil sont consultables, en lecture seule. Les sous-dossiers cachés et liens symboliques internes sont exclus. Retirer la clé ferme cet accès aux prochaines lectures. Les copies déjà publiées restent prioritaires.
+Un chemin extérieur au projet désigne par défaut une copie publiée ou choisie sur cet appareil. Sur le poste du fil, le propriétaire peut aussi publier des rapports dans le fichier privé `published-reports.json` du profil du Bureau. Chaque clé est l’identifiant du projet. Elle associe `alias`, le chemin absolu indiqué dans les liens, à `root`, le chemin absolu réel du dossier de rapports. Seuls les visuels, PDF et pages HTML cités dans une réponse ou une note du même fil sont consultables, en lecture seule. Le fil conserve cet accès quand un autre projet englobe l’alias. Les sous-dossiers cachés et liens symboliques internes sont exclus. Retirer la clé ferme cet accès aux prochaines lectures. Les copies déjà publiées restent prioritaires.
 
 ## Joindre une capture ou un fichier
 

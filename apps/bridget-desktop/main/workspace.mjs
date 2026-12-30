@@ -12,7 +12,7 @@ import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
 import { PieceUploads,checkFilename,checkContent,isImage } from './piece-uploads.mjs'
 import { documentLimit,linkType } from '../renderer/link-choice.mjs'
-import { safeRelative } from '../renderer/code-text.mjs'
+import { isVisual,safeRelative } from '../renderer/code-text.mjs'
 import { storedLimit,imageLimit,downloadSize,checkFileCount,pieceLimit,fileCount } from '../renderer/piece-limits.mjs'
 import { digest,unpack } from './history.mjs'
 import { PieceDelivery } from './piece-delivery.mjs'
@@ -142,7 +142,8 @@ export class Workspace {
   async readCode(p,path,variant){return readCode(this.store,p,path,variant)}
   async writeCode(p,q,permitted){return this.fileWrites.write(this.store,p,q,permitted)}
   citedReport(thread,path){
-    const cited=text=>typeof text==='string'&&[path,'file://'+path,encodeURI(path)].some(value=>
+    const forms=[path,encodeURI(path)].flatMap(value=>[value,'file://'+value])
+    const cited=text=>typeof text==='string'&&forms.some(value=>
       text.includes('`'+value+'`')||text.includes(']('+value+')')||text.includes('](<'+value+'>)'))
     const db=this.store.db
     for(const {body} of db.prepare("SELECT body FROM messages WHERE thread=? AND role='assistant' ORDER BY time DESC").iterate(thread)){
@@ -159,10 +160,10 @@ export class Workspace {
     }
     return false
   }
-  async report(p,path,thread){
+  async report(p,path,thread,notPublished){
     // Publication locale en lecture seule. La racine réelle est fixée sur
     // le poste et indépendante de l'alias cité et des réglages du fil.
-    const unavailable='Ce document est hors du projet. Choisissez une copie depuis le menu du lien.'
+    const unavailable=notPublished||'Ce document est hors du projet. Choisissez une copie depuis le menu du lien.'
     requireThat(uuid(thread)&&this.store.one('SELECT 1 FROM threads WHERE id=? AND project=?',thread,p.id),unavailable)
     const rules=await bounded(join(dirname(this.dir),'published-reports.json'),65536)
       .then(data=>JSON.parse(data.toString('utf8'))).catch(()=>null)
@@ -193,10 +194,24 @@ export class Workspace {
       requireThat(this.file(p,row.file).size<=documentLimit(linkType(path)),'Cette copie est trop volumineuse pour le navigateur.')
       return {path,...await this.piece(p,row.file)}
     }
-    const full=await this.inside(p,path).catch(error=>{
-      if(error.code==='ENOENT')throw Error('Fichier introuvable dans le projet. Vérifiez le lien auprès de l’expéditeur.')
+    let full
+    try{full=await this.inside(p,path)}
+    catch(error){
+      // La racine d’un autre projet peut recouvrir l’alias publié. Seul
+      // le fil d’origine permet alors de lire le rapport cité, sans suivre
+      // le lien du projet parent ni ouvrir son dossier en écriture.
+      const missing='Fichier introuvable dans le projet. Vérifiez le lien auprès de l’expéditeur.'
+      if(uuid(thread)&&safeRelative(path)&&isVisual(path)){
+        const origin=this.store.one('SELECT project AS id FROM threads WHERE id=?',thread)
+        if(origin){
+          const report=await this.report(origin,join(p.root,path),thread,
+            error.code==='ENOENT'?missing:'Ce rapport n’est pas publié pour ce fil. Demandez à l’expéditeur de le joindre.')
+          return {...report,path}
+        }
+      }
+      if(error.code==='ENOENT')throw Error(missing)
       throw error
-    })
+    }
     const name=basename(full)
     return {path,...describe(name,await bounded(full,documentLimit(linkType(path))))}
   }

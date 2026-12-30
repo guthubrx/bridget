@@ -3,7 +3,7 @@ import {linkType,documentLimit} from './link-choice.mjs'
 
 // Une copie choisie ici reste sur cet appareil jusqu'au rechargement du Bureau.
 const selected=new Map()
-const key=r=>JSON.stringify([r.post,r.id,r.path,r.kind==='textCopy'?r.thread:null])
+const key=r=>JSON.stringify([r.post,r.id,r.path,r.thread??null])
 export const hasCopy=r=>selected.has(key(r))
 export async function fileFor(r){
   const copy=selected.get(key(r))

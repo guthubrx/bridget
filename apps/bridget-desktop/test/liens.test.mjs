@@ -41,3 +41,13 @@ test('le Finder ne révèle que les fichiers du projet, sans suivre les liens',a
   assert.equal(await revealPath(root,'plan.pdf'),join(root,'plan.pdf'))
   for(const path of ['../test.pdf',join(root,'plan.pdf'),'alias.pdf','.git/config'])await assert.rejects(revealPath(root,path))
 })
+
+test('une page autonome de 12 Mio s’ouvre aussi dans le navigateur du poste',()=>{
+  const text='<h1>Rapport</h1>'+' '.repeat(12*1024*1024-16)
+  const {bytes}=documentBytes({type:'html',text})
+  assert.ok(bytes.includes('sandbox="allow-scripts"'))
+  assert.ok(bytes.includes('&lt;h1&gt;Rapport&lt;/h1&gt;'))
+  assert.throws(()=>documentBytes({type:'html',text:text+'x'}))
+  assert.throws(()=>documentBytes({type:'text',text}))
+  assert.doesNotMatch(prose('![Avant](file:///exemple/02.png)'),/!<button/)
+})
