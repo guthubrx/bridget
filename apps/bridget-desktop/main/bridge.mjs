@@ -665,27 +665,36 @@ export class Bridge {
   }
   async catalogue(p,force=false) {
     this.assert(p)
-    const saved=this.cache.get(p.id)
-    if(!force && saved && Date.now()<saved.until)return saved.data
+    // Le catalogue des modèles et les quotas sont globaux à la flotte : partager
+    // le cache entre tous les projets évite de lancer N sondes en parallèle.
+    const cacheKey='__fleet__'
+    const saved=this.cache.get(cacheKey)
+    if(!force && saved && Date.now()<saved.until){
+      const rows=await saved.data
+      this.assert(p)
+      return rows
+    }
+    const readUsage=()=>this.read(p,['usage','--cached','--json'])
+      .catch(err=>/option inconnue|--cached/i.test(String(err?.message||''))?this.read(p,['usage','--json']):null)
+      .catch(()=>null)
     const data=Promise.all([this.read(p,['delegate','--catalogue','--observed','--json']),
-      this.read(p,['usage','--json']).catch(()=>null)]).then(([models,usage])=>{
-        this.assert(p)
-        return catalogue(models,usage)
-      })
+      readUsage()]).then(([models,usage])=>catalogue(models,usage))
     const started=Date.now()
     const entry={data,until:started+45000}
-    this.cache.set(p.id,entry)
+    this.cache.set(cacheKey,entry)
     try {
       const rows=await data
+      const minUntil=started+15000
       for(const row of rows){
-        if(row.services?.length&&row.serviceUntil*1000>started)entry.until=Math.min(entry.until,row.serviceUntil*1000)
-        if(!row.stale&&row.validUntil)entry.until=Math.min(entry.until,row.validUntil*1000)
-        if(row.renewal?.cancelled&&row.renewal.at*1000>started)entry.until=Math.min(entry.until,row.renewal.at*1000)
+        if(row.services?.length&&row.serviceUntil*1000>started)entry.until=Math.min(entry.until,Math.max(minUntil,row.serviceUntil*1000))
+        if(!row.stale&&row.validUntil)entry.until=Math.min(entry.until,Math.max(minUntil,row.validUntil*1000))
+        if(row.renewal?.cancelled&&row.renewal.at*1000>started)entry.until=Math.min(entry.until,Math.max(minUntil,row.renewal.at*1000))
       }
+      this.assert(p)
       return rows
     }
     catch(e){
-      if(this.cache.get(p.id)===entry)this.cache.delete(p.id)
+      if(this.cache.get(cacheKey)===entry)this.cache.delete(cacheKey)
       throw e
     }
   }
@@ -1318,7 +1327,7 @@ export class Bridge {
     }
   }
   disconnect(p) {
-    this.cache.delete(p.id)
+    this.cache.clear()
     const link=this.links.get(p.identity)
     if(link?.project.id===p.id)link.close()
   }

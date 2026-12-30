@@ -623,9 +623,10 @@ export class Actions {
       if(immediate){
         const expected={...immediate,thread:f.id,target:f.target,text}
         try{
-          const answer=immediate.control?
+          const stillActive=immediate.control&&this.control(store.thread(f.id))?.id===immediate.control
+          const answer=stillActive?
             await this.interruptHeld(store.waiting.one(key),expected,immediateNote):
-            await this.held({operation:'now',id:key,expected},{fromClient:true})
+            await this.held({operation:'now',id:key,expected:{...expected,control:null}},{fromClient:true})
           return {waiting:key,thread:f.id,...answer}
         }catch(error){
           // Le brouillon a été transféré dans la file. Ne jamais en créer une deuxième copie.
@@ -1268,6 +1269,18 @@ export class Actions {
     // Pendant les lectures, la réponse a pu finir ou un second clic la réserver.
     const checked=waiting.one(row.id),latest=this.control(store.thread(thread))
     waiting.editable(checked)
+    // Si le tour précédent vient de se terminer proprement et que le fil est
+    // libre sur le même destinataire, envoyer le message au lieu de le laisser bloqué.
+    const priorDone=checked.wait_turn?
+      (()=>{const live=followedTurn(this.archive,store.getThread(thread),checked.wait_turn);return !live?.run&&live?.previous==='completed'})():
+      store.job(control.id)?.phase==='finished'
+    if(!latest&&priorDone&&checked.note===immediateNote&&checked.recipient===row.recipient&&
+      expected.recipient===this.deliveryChoice(thread)&&
+      this.priorityStamp(checked)===stamp&&!waiting.busy(thread)&&!this.occupied(thread,true)){
+      const sent=await this.pushHeld(checked,{thread,target:row.target,text:row.text,recipient:expected.recipient,control:null})
+      this.release(thread)
+      return sent
+    }
     requireThat(checked.note===immediateNote&&latest?.id===control.id&&!latest.requested&&
       checked.recipient===row.recipient&&this.priorityStamp(checked)===stamp&&
       !waiting.busy(thread),'La réponse ou le message a changé. Aucun arrêt demandé.')

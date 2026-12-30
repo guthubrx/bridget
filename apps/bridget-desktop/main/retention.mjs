@@ -16,7 +16,7 @@ import { requireThat } from './store.mjs'
 export const ALLOWED_RETENTION_DAYS=[1,7,30]
 export const DEFAULT_RETENTION_DAYS=7
 const DAY_MS=86400*1000
-const MIN_OUTPUT_BYTES=4096
+const MIN_OUTPUT_BYTES=1024
 const RECENT_PAGE=250
 const MAX_WRITE_BYTES=256*1024
 const closedSteps=new Set(['completed','failed','cancelled','interrupted','rolled_back'])
@@ -277,7 +277,7 @@ export async function runRetention(store,options={}){
   }finally{running.delete(store)}
 }
 
-function* maintain(store,{retentionDays,cacheRoot,vacuumPages=256,manual=false,resetCursor=false}){
+function* maintain(store,{retentionDays,cacheRoot,vacuumPages=1024,manual=false,resetCursor=false}){
   const now=Date.now()
   const cutoff=now-retentionDays*DAY_MS
   const prev=store.pref('retention:cursorState',null)
@@ -291,7 +291,7 @@ function* maintain(store,{retentionDays,cacheRoot,vacuumPages=256,manual=false,r
   const legacy=resume&&prev.format!==2&&scanId>0
   let revisit=legacy?1:resume&&prev.revisit>0?prev.revisit:Infinity
   const continuing=resume&&prev.ceiling>scanId
-  const limit=manual?20000:8000
+  const limit=manual?60000:8000
   let expiredSteps=0,freedOutputBytes=0,scannedSteps=0,stubHash,stubCompressed
   function* scan(cursor,end,stopOnRecent,defer){
     let pageSizeRead=0,allRecent=true
@@ -306,7 +306,7 @@ function* maintain(store,{retentionDays,cacheRoot,vacuumPages=256,manual=false,r
           JOIN threads f ON f.id=s.thread
           LEFT JOIN custody c ON c.agent=f.agent
           WHERE s.id>? AND s.id<=? ORDER BY s.id LIMIT ?`,cursor,end,
-          Math.min(8,limit-scannedSteps,RECENT_PAGE-pageSizeRead))
+          Math.min(32,limit-scannedSteps,RECENT_PAGE-pageSizeRead))
         let volume=0
         for(const row of rows){
           const recent=row.time>=cutoff
@@ -420,7 +420,7 @@ function* maintain(store,{retentionDays,cacheRoot,vacuumPages=256,manual=false,r
     while(vacuumedPages<budget){
       const before=free()
       if(!before)break
-      try{store.db.exec('PRAGMA incremental_vacuum('+Math.min(8,budget-vacuumedPages)+')')}
+      try{store.db.exec('PRAGMA incremental_vacuum('+Math.min(32,budget-vacuumedPages)+')')}
       catch{break}
       const count=before-free()
       if(count<=0)break

@@ -172,13 +172,13 @@ pub(super) fn maintain_stores(st: &mut DaemonState, now: i64) {
     if let Err(error) = st.idempotency.purge_queue_edits(now) {
         warn!("entretien: purge des reçus d'édition : {error}");
     }
-    st.store.maintain_storage();
 }
 
 /// Session 116 : un passage d'entretien. Chaque étape est indépendante : un
 /// échec est journalisé. Un retrait retenu refusé suspend les purges dépendantes.
-/// State couvre SQL et les notices historiques ; les remises normales restent
-/// différées hors State. Les fichiers sont traités hors verrou.
+/// Le checkpoint WAL, les écritures réseau d'avis orphelins et le nettoyage
+/// fichiers s'exécutent hors verrou global `DaemonState` afin d'éviter tout gel
+/// de la boucle d'acceptation.
 const STARTING_EXECUTION_EXPIRY_SECS: i64 = 6 * 3600;
 
 pub(super) fn run_maintenance(state: &Arc<Mutex<DaemonState>>, root: &std::path::Path) {
@@ -186,13 +186,32 @@ pub(super) fn run_maintenance(state: &Arc<Mutex<DaemonState>>, root: &std::path:
         return;
     };
     let now = unix_now_secs();
-    let connected: HashSet<String> = {
+    let (connected, db_path, orphan_notices) = {
         let mut st = state.lock().recover_poison();
         maintain_stores(&mut st, now);
-        // Réemploi des notices durables ; ce chemin historique prend le writer sous State.
-        st.flush_pending_orphan_emitter_notices();
-        st.conn_instances.values().cloned().collect()
+        let orphan_notices = st.collect_pending_orphan_emitter_notices();
+        let db_path = st.db_path.clone();
+        let connected = st
+            .conn_instances
+            .values()
+            .cloned()
+            .collect::<HashSet<String>>();
+        (connected, db_path, orphan_notices)
     };
+    if !orphan_notices.is_empty() {
+        let mut attempted = Vec::with_capacity(orphan_notices.len());
+        let mut delivered = Vec::new();
+        for (delivery_id, sender, body, writer) in orphan_notices {
+            attempted.push(delivery_id.clone());
+            match deliver_to_agent(&writer, &sender, &body) {
+                Ok(_) => delivered.push(delivery_id),
+                Err(error) => warn!("signal orphelin non délivré à {sender}: {error}"),
+            }
+        }
+        let mut st = state.lock().recover_poison();
+        st.finish_orphan_emitter_notices(&attempted, &delivered, now);
+    }
+    crate::store::Store::maintain_storage_on_path(&db_path);
     let identite = crate::mcp_identity::purge_stale_identity_files(
         root,
         &connected,

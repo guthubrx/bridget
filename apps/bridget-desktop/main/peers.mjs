@@ -9,6 +9,7 @@ import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { gunzipSync } from 'node:zlib'
 import { requireThat } from './validation.mjs'
 import { bytes, readRequest, json, replyFailure, whileListening } from './network.mjs'
 
@@ -91,9 +92,11 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
     const pool=(maxSockets,maxFreeSockets=1)=>new Agent({keepAlive:true,maxSockets,maxFreeSockets,keepAliveMsecs:30000,maxCachedSessions:0,
       ...identity,ca:[peer.cert],checkServerIdentity:peer.checkIdentity})
     // Les consultations longues ne doivent pas bloquer le fil et ses reçus.
-    // Même plafond total de six lectures par pair. Les écritures restent séparées.
-    peer.readAgent=pool(4)
+    // Plafond de quatre lectures génériques (toutes gardées chaudes), deux pour le fil,
+    // et pool persistant dédié aux écritures (même pinning mTLS + contrôle allowed()).
+    peer.readAgent=pool(4,4)
     peer.threadAgent=pool(2,2)
+    peer.writeAgent=pool(2,2)
   }
   const peerStreams=new Set()
   const peerWatchers=new Map()
@@ -130,11 +133,14 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
       requireThat(!config.presentationOnly&&op==='admin','Opération non autorisée.')
       value=await admin(from,body)
     }
-    json(res,200,{ok:true,value})
+    json(res,200,{ok:true,value},req)
   }
   const server=createServer({...identity,ca:[...peers.values()].filter(peer=>!peer.browserOnly).map(peer=>peer.cert),requestCert:true,
-    rejectUnauthorized:true,requestTimeout:30000,headersTimeout:12000,handshakeTimeout:8000},
+    rejectUnauthorized:true,requestTimeout:70000,headersTimeout:66000,handshakeTimeout:8000},
     whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))
+  // Aligner le délai keep-alive serveur au-dessus des pools clients (30 s) pour éviter
+  // tout ECONNRESET sur une écriture envoyée sur un socket persistant.
+  server.keepAliveTimeout=65000
   // Le poste peut ouvrir sa session avant que l’adresse privée soit disponible.
   // Seule l’écoute reprend. Une commande interrompue n’est jamais mise en file.
   let timer,closing=false,pending
@@ -151,7 +157,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
     pending=listen().catch(()=>{if(!closing)timer=setTimeout(retry,30000)})
   }
   if(!config.dispatchOnly)await listen()
-  async function invoke(to,op,body,device,readOnly=false,allowed){
+  async function invoke(to,op,body,device,readOnly=false,allowed,fresh=false){
     const peer=peers.get(to)
     requireThat(peer,'Poste non associé.')
     requireThat(!config.receiverOnly&&(!config.dispatchOnly||op==='admin'&&body?.action==='vaultDeliver'),'Envoi non autorisé.')
@@ -159,8 +165,9 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
       'Ce poste ne présente que des applications.')
     const data=JSON.stringify({version,from:id,to,op,device,body})
     requireThat(Buffer.byteLength(data)<=max,'Appel trop volumineux. Réduisez la taille de l’envoi.')
-    const selected=readOnly||op==='view'&&body?.name==='browser'?{host:peer.host,port:peer.port,servername:dns(to),agent:op==='view'&&['thread','receipt'].includes(body?.name)?peer.threadAgent:peer.readAgent}:
-      {...identity,ca:[peer.cert],host:peer.host,port:peer.port,servername:dns(to),agent:false,checkServerIdentity:peer.checkIdentity}
+    const selected=fresh?{...identity,ca:[peer.cert],host:peer.host,port:peer.port,servername:dns(to),agent:false,checkServerIdentity:peer.checkIdentity}:
+      readOnly||op==='view'&&body?.name==='browser'?{host:peer.host,port:peer.port,servername:dns(to),agent:op==='view'&&['thread','receipt'].includes(body?.name)?peer.threadAgent:peer.readAgent}:
+      {host:peer.host,port:peer.port,servername:dns(to),agent:peer.writeAgent}
     const started=performance.now()
     return new Promise((resolve,reject)=>{
       let reused=false
@@ -169,9 +176,14 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
         reject(err)
       }
       const req=request({...selected,path:'/bureau/1',method:'POST',
-        headers:{'content-type':'application/json','content-length':Buffer.byteLength(data)}},async res=>{
+        headers:{'content-type':'application/json','accept-encoding':'gzip','content-length':Buffer.byteLength(data)}},async res=>{
         let result
-        try{result=JSON.parse((await bytes(res,32*1024*1024)).toString())}
+        try{
+          const raw=await bytes(res,32*1024*1024)
+          const enc=String(res.headers['content-encoding']||'').trim().toLowerCase()
+          const text=(enc==='gzip'?gunzipSync(raw,{maxOutputLength:32*1024*1024}):raw).toString('utf8')
+          result=JSON.parse(text)
+        }
         catch{doneError(Error(offline));return}
         if(result?.ok&&res.statusCode===200){
           tracer?.recordPeer?.({to,op,name:body?.name||body?.action||'',durationMs:performance.now()-started,reused,error:null})
@@ -221,7 +233,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
         if(!read&&[offline,unverified].includes(error.message))
           throw Error(error.message+' Vérifiez le résultat sur le poste du fil avant de répéter cette action.')
         if(!read||!error.temporary)throw error
-        return invoke(to,'view',q,device,false)
+        return invoke(to,'view',q,device,false,undefined,true)
       }
     }
     if(!summary)return request()
@@ -364,6 +376,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
       for(const peer of peers.values()){
         peer.readAgent.destroy()
         peer.threadAgent.destroy()
+        peer.writeAgent.destroy()
       }
       await pending
       if(server.listening){

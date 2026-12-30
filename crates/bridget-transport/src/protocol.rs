@@ -6743,6 +6743,9 @@ pub enum WrapperToDaemon {
     UsageQuotaCacheMerge {
         payload_json: String,
     },
+    /// Lecture rapide du cache `usage-quotas.json` maintenu par le maitre via le
+    /// socket federe `bridget.sock` (0 jeton LLM, sans alias SSH ni sonde synchrone).
+    UsageQuotaCacheFetch,
     /// Relais ephemere en memoire (0 ecriture disque) permettant a un worker desktop
     /// connecte de transmettre un code OAuth strictement filtre vers une session de
     /// connexion ouverte sur la console distante.
