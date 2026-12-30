@@ -4876,6 +4876,9 @@ fn reponse_vers_agent_de_mission_terminee_est_un_refus_definitif() {
         crate::daemon::ENDED_MISSION_RECIPIENT_MARK
     );
     assert!(reply_refusal_is_final(&reason));
+    assert!(reply_refusal_is_final(
+        "il n'existe plus et ne recevra plus de message"
+    ));
     assert!(!reply_refusal_is_final(
         "agent introuvable: x : aucune route active à cet instant."
     ));

@@ -6745,19 +6745,34 @@ fn revision4_conseiller_et_mission_annules_ensemble() {
     let mut source = resume339_source(&mut st);
     resume339_close(&mut st, &mut source);
     resume339_session(&st, &source);
+    // Seule une conversation antérieure aux adresses fixes nécessite encore
+    // un transfert. Simuler sa dernière génération avec une adresse distincte.
+    let mut latest = source.clone();
+    latest.task_id = Uuid::new_v4().to_string();
+    latest.child = Uuid::new_v4().to_string();
+    latest.child_instance = Some(Uuid::new_v4().to_string());
+    latest.mission = Uuid::new_v4().to_string();
+    latest.session_resume = Some(session_resume::link(&source));
+    latest.request = resume339_request(&source, "ancienne-reprise");
+    st.delegation_store
+        .insert(&latest, "ancienne-reprise", b"legacy")
+        .unwrap();
+    resume339_session(&st, &latest);
     let conn = st.store.connection();
     set(conn, &source.child, Some(&Role::All), 1).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER refus BEFORE INSERT ON advisors BEGIN SELECT RAISE(ABORT,'fixture'); END;",
     )
     .unwrap();
-    let result = handle_locked("conn-1", resume339_request(&source, "conseiller4"), &mut st);
-    assert!(result.is_err());
-    assert_eq!(st.delegation_store.tasks().unwrap().len(), 1);
+    let result = handle_locked("conn-1", resume339_request(&latest, "conseiller4"), &mut st);
+    let error = result.unwrap_err();
+    assert!(error.contains("fixture"), "{error}");
+    assert_eq!(st.delegation_store.tasks().unwrap().len(), 2);
     assert_eq!(
         role_of(st.store.connection(), &source.child).unwrap(),
         Some(Role::All)
     );
+    assert_eq!(role_of(st.store.connection(), &latest.child).unwrap(), None);
 }
 
 #[test]

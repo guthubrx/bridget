@@ -27385,7 +27385,7 @@ fn avis_pour_enfant_admis_pas_encore_connecte_est_conserve() {
 }
 
 /// Incident 11/12/2026 : envoi vers l'agent d'une mission terminée. Le refus
-/// dit que l'agent n'existe plus et nomme le propriétaire, et la clé est figée.
+/// distingue l'adresse de la mission et nomme le propriétaire. La clé reste figée.
 #[test]
 fn envoi_vers_enfant_de_mission_terminee_nomme_le_proprietaire() {
     let label = "envoi-enfant-termine";
@@ -27406,6 +27406,15 @@ fn envoi_vers_enfant_de_mission_terminee_nomme_le_proprietaire() {
     st.delegation_store
         .insert(&task, label, &serde_json::to_vec(&task.request).unwrap())
         .unwrap();
+    task.state = "cancelled".into();
+    st.delegation_store.save(&task).unwrap();
+    let refusal = ended_mission_child_refusal(&st, child).unwrap();
+    assert!(refusal.contains("cancelled"), "{refusal}");
+    assert!(refusal.contains("resume_task_id"), "{refusal}");
+    assert!(refusal.contains(ENDED_MISSION_RECIPIENT_MARK), "{refusal}");
+    assert!(!refusal.contains("bridget_task_continue"), "{refusal}");
+    task.state = "result_available".into();
+    st.delegation_store.save(&task).unwrap();
     let shared = Arc::new(Mutex::new(st));
     negotiate_idempotent_client(
         &shared,
@@ -27433,7 +27442,9 @@ fn envoi_vers_enfant_de_mission_terminee_nomme_le_proprietaire() {
             ..
         } => {
             assert_eq!(category, "routing");
-            assert!(reason.contains("il n'existe plus"), "{reason}");
+            assert!(reason.contains(ENDED_MISSION_RECIPIENT_MARK), "{reason}");
+            assert!(reason.contains("bridget_who"), "{reason}");
+            assert!(!reason.contains("n'existe plus"), "{reason}");
             assert!(reason.contains(owner), "{reason}");
             assert!(reason.contains(&task.task_id), "{reason}");
             assert!(reason.contains("terminée depuis 10 min"), "{reason}");

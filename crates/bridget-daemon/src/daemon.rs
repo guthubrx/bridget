@@ -11839,13 +11839,9 @@ fn handle_delivery_ack(
     }
 }
 
-/// Marque stable du refus « agent de mission terminée » : le pont T3 cesse de
-/// retenter une réponse vers cet agent (boucle de renvois toutes les 5 s, 13/12/2026).
-pub(crate) const ENDED_MISSION_RECIPIENT_MARK: &str =
-    "il n'existe plus et ne recevra plus de message";
+/// Refus définitif de cet envoi. Une reprise ne doit pas rejouer le message.
+pub(crate) const ENDED_MISSION_RECIPIENT_MARK: &str = "Cette mission ne reçoit plus de messages";
 
-/// Refus explicite pour l'agent d'une mission native terminée : il ne reviendra
-/// pas. Le propriétaire de la mission garde le résultat et peut ouvrir une ronde.
 fn ended_mission_child_refusal(st: &DaemonState, target: &str) -> Option<String> {
     let task = st.delegation_store.for_child(target).ok().flatten()?;
     if !task.terminal() {
@@ -11867,12 +11863,14 @@ fn ended_mission_child_refusal(st: &DaemonState, target: &str) -> Option<String>
         })
         .unwrap_or_default();
     Some(format!(
-        "agent introuvable: {target} était l'agent de la mission {} (état {}{ended}) ; \
-         il n'existe plus et ne recevra plus de message. Rien n'a été envoyé. Adressez-vous \
-         au propriétaire de la mission, « {owner_name} » ({}) : il peut relire le résultat \
-         (bridget_task_status) ou ouvrir une nouvelle ronde (bridget_task_continue). \
-         Ce refus concerne ce seul destinataire ; vos autres envois continuent.",
-        task.task_id, task.state, task.owner
+        "agent introuvable: {target}. Contactez le propriétaire « {owner_name} » ({}) pour vérifier \
+         la mission {} avec bridget_task_status (état {}{ended}). {ENDED_MISSION_RECIPIENT_MARK}. \
+         L’adresse de l’agent reste la même à la reprise de sa conversation. Rien n’a été envoyé \
+         ni mis en file. Si la session est conservée et l’arrêt confirmé, le propriétaire peut \
+         demander la reprise avec resume_task_id. Vérifiez le retour de cette adresse dans \
+         bridget_who avant tout nouvel envoi encore utile. Ce refus concerne ce seul destinataire. \
+         Les autres envois suivent leur propre état.",
+        task.owner, task.task_id, task.state
     ))
 }
 
@@ -14647,8 +14645,7 @@ fn prepare_dispatch(
         {
             String::new()
         }
-        // Enfant d'une mission terminée : l'agent n'existe plus. Le dire, et
-        // nommer le propriétaire à contacter (inc. 11/12/2026, 68d04c43).
+        // Une mission terminée ne reçoit plus les envois destinés à sa génération.
         RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(target)) => {
             if !native_task_exchange
                 && target == message.to
