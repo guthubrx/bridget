@@ -18682,7 +18682,7 @@ fn lot506_t3_communication_project_and_thread_binding_recover_after_worker_resta
     let conn = "t3-mac-506";
     let t3_host = "monordinateur";
     let root = "/Users/moi/Nextcloud/10.Scripts/73.parix";
-    let (primary, _primary_peer) = UnixStream::pair().unwrap();
+    let (primary, primary_peer) = UnixStream::pair().unwrap();
     st.connections
         .insert(conn.into(), Arc::new(Mutex::new(BufWriter::new(primary))));
     assert!(matches!(
@@ -18860,6 +18860,325 @@ fn lot506_t3_communication_project_and_thread_binding_recover_after_worker_resta
         t3_host
     );
     drop(st);
+    primary_peer
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut t3_reader = std::io::BufReader::new(primary_peer);
+    let mut pushed_line = String::new();
+    t3_reader.read_line(&mut pushed_line).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<DaemonToWrapper>(&pushed_line).unwrap(),
+        DaemonToWrapper::ProjectContextResult {
+            project: Some(p),
+            project_warnings,
+        } if p.host == t3_host && p.root == format!("{root}/.git") && project_warnings.is_empty()
+    ));
+    drop(shared);
+    cleanup(&config);
+}
+
+#[test]
+fn lot520_desktop_project_retry_pushes_project_context_result_to_client() {
+    use bridget_transport::protocol::*;
+    use std::io::BufRead;
+    use std::os::unix::net::UnixStream;
+
+    let (mut st, config, _task, _result) = remote162_capture_fixture();
+    st.host = "master-host".into();
+    let agent = "52000000-0000-4000-8000-000000000001".to_string();
+    let instance = "52000000-0000-4000-8000-000000000002".to_string();
+    let conn = "desktop-mac-520";
+    let desktop_host = "monordinateur";
+    let root = "/Users/moi/Nextcloud/10.Scripts/73.parix";
+    let (primary, primary_peer) = UnixStream::pair().unwrap();
+    st.connections
+        .insert(conn.into(), Arc::new(Mutex::new(BufWriter::new(primary))));
+    assert!(matches!(
+        handle_register_with_channel(
+            conn,
+            2,
+            "operator".into(),
+            agent.clone(),
+            Some(desktop_host.into()),
+            Some("operator".into()),
+            ChannelReport::Known("ssh-unix".into()),
+            Some(PresenceMode::Cli),
+            None,
+            None,
+            Some(instance.clone()),
+            None,
+            false,
+            Some(false),
+            &mut st,
+            false,
+        ),
+        DaemonToWrapper::Registered { .. }
+    ));
+    let machine = json!({
+        "enabled": true,
+        "worker_id": "worker-monordinateur",
+        "provisioning_revision": 1,
+        "credential_fingerprint": "b".repeat(64),
+        "mappings": {}
+    });
+    st.registry = AgentRegistry::from_json(
+        &json!({"machines": {desktop_host: machine}}).to_string(),
+        "/tmp/registry520.json",
+    )
+    .unwrap();
+    let shared = Arc::new(Mutex::new(st));
+
+    // 1) Worker monordinateur indisponible au raccordement de bridget-desktop-link :
+    //    la reponse initiale renvoie project: None et arme native_project_retries.
+    assert!(matches!(
+        announce_communication_project(
+            &shared,
+            conn,
+            root,
+            CommunicationProjectSource::Git,
+            desktop_host,
+            None,
+        ),
+        DaemonToWrapper::ProjectContextResult { project: None, .. }
+    ));
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .native_project_retries
+            .contains_key(conn)
+    );
+
+    // 2) Le worker revient et envoie un Heartbeat : la reprise verifie le projet
+    //    et pousse ProjectContextResult { project: Some(...) } sur la socket du client.
+    let (writer, peer) = UnixStream::pair().unwrap();
+    {
+        let mut st = shared.lock().unwrap();
+        st.connections.insert(
+            "worker520".into(),
+            Arc::new(Mutex::new(BufWriter::new(writer))),
+        );
+        st.remote_workers.insert(
+            desktop_host.into(),
+            super::super::RemoteWorkerConnection {
+                identity: WorkerIdentity {
+                    machine_id: desktop_host.into(),
+                    worker_id: "worker-monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "worker520".into(),
+                epoch: "epoch520".into(),
+                capabilities: vec![WorkerCapability::OriginProofV1],
+                catalogues: HashMap::new(),
+                catalogue_refresh_id: "epoch520".into(),
+                catalogue_refresh_at: None,
+                last_contact: Instant::now(),
+                last_contact_at: unix_timestamp(),
+                contact: WorkerContactState::Connected,
+            },
+        );
+    }
+    let other = shared.clone();
+    let worker = std::thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let DaemonToWrapper::OriginProofRequest { request } = serde_json::from_str(&line).unwrap()
+        else {
+            panic!("expected OriginProofRequest for desktop project retry")
+        };
+        assert!(matches!(
+            &request.request,
+            OriginProofOperation::CommunicationProject {
+                source: CommunicationProjectSource::Git,
+                root: r,
+                ..
+            } if r == root
+        ));
+        let mut state = other.lock().unwrap();
+        super::super::origin_proof::receive(
+            &mut state,
+            "worker520",
+            OriginProofResponse {
+                version: 1,
+                correlation_id: request.correlation_id,
+                connection_epoch: request.connection_epoch,
+                worker: request.worker,
+                response: OriginProofResult::CommunicationProject {
+                    project: Some(CommunicationProject {
+                        host: desktop_host.into(),
+                        root: format!("{root}/.git"),
+                    }),
+                },
+            },
+        );
+    });
+    assert!(handle_worker_message(&shared, "worker520", WrapperToDaemon::Heartbeat).is_none());
+
+    primary_peer
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut client_reader = std::io::BufReader::new(primary_peer);
+    let mut pushed = String::new();
+    client_reader.read_line(&mut pushed).unwrap();
+    let pushed_frame: DaemonToWrapper = serde_json::from_str(&pushed).unwrap();
+    match pushed_frame {
+        DaemonToWrapper::ProjectContextResult {
+            project: Some(p),
+            project_warnings,
+        } => {
+            assert_eq!(p.host, desktop_host);
+            assert_eq!(p.root, format!("{root}/.git"));
+            assert!(project_warnings.is_empty());
+            let scope = crate::agent_profile::personal::project_scope(&p).unwrap();
+            assert_eq!(scope.len(), 64);
+        }
+        other => {
+            panic!("expected pushed ProjectContextResult {{ project: Some(_) }}, got {other:?}")
+        }
+    }
+    worker.join().unwrap();
+    assert!(
+        !shared
+            .lock()
+            .unwrap()
+            .native_project_retries
+            .contains_key(conn)
+    );
+    drop(shared);
+    cleanup(&config);
+}
+
+#[test]
+fn lot521_desktop_project_retry_does_not_push_when_still_pending() {
+    use bridget_transport::protocol::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let (mut st, config, _task, _result) = remote162_capture_fixture();
+    st.host = "master-host".into();
+    let agent = "52100000-0000-4000-8000-000000000001".to_string();
+    let instance = "52100000-0000-4000-8000-000000000002".to_string();
+    let conn = "desktop-mac-521";
+    let desktop_host = "monordinateur";
+    let root = "/Users/moi/Nextcloud/10.Scripts/73.parix";
+    let (primary, mut primary_peer) = UnixStream::pair().unwrap();
+    st.connections
+        .insert(conn.into(), Arc::new(Mutex::new(BufWriter::new(primary))));
+    assert!(matches!(
+        handle_register_with_channel(
+            conn,
+            2,
+            "operator".into(),
+            agent.clone(),
+            Some(desktop_host.into()),
+            Some("operator".into()),
+            ChannelReport::Known("ssh-unix".into()),
+            Some(PresenceMode::Cli),
+            None,
+            None,
+            Some(instance.clone()),
+            None,
+            false,
+            Some(false),
+            &mut st,
+            false,
+        ),
+        DaemonToWrapper::Registered { .. }
+    ));
+    let machine = json!({
+        "enabled": true,
+        "worker_id": "worker-monordinateur",
+        "provisioning_revision": 1,
+        "credential_fingerprint": "c".repeat(64),
+        "mappings": {}
+    });
+    st.registry = AgentRegistry::from_json(
+        &json!({"machines": {desktop_host: machine}}).to_string(),
+        "/tmp/registry521.json",
+    )
+    .unwrap();
+    let shared = Arc::new(Mutex::new(st));
+
+    // Annonce initiale alors que le worker est absent -> retry arme, aucun push.
+    assert!(matches!(
+        announce_communication_project(
+            &shared,
+            conn,
+            root,
+            CommunicationProjectSource::Git,
+            desktop_host,
+            None,
+        ),
+        DaemonToWrapper::ProjectContextResult { project: None, .. }
+    ));
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .native_project_retries
+            .contains_key(conn)
+    );
+
+    // Worker present mais sonde rejetee par indisponibilite (socket worker fermee) :
+    // native_project_retries reste arme et aucun ProjectContextResult n'est pousse.
+    let (writer, peer) = UnixStream::pair().unwrap();
+    drop(peer);
+    {
+        let mut st = shared.lock().unwrap();
+        st.connections.insert(
+            "worker521".into(),
+            Arc::new(Mutex::new(BufWriter::new(writer))),
+        );
+        st.remote_workers.insert(
+            desktop_host.into(),
+            super::super::RemoteWorkerConnection {
+                identity: WorkerIdentity {
+                    machine_id: desktop_host.into(),
+                    worker_id: "worker-monordinateur".into(),
+                    provisioning_revision: 1,
+                },
+                conn_id: "worker521".into(),
+                epoch: "epoch521".into(),
+                capabilities: vec![WorkerCapability::OriginProofV1],
+                catalogues: HashMap::new(),
+                catalogue_refresh_id: "epoch521".into(),
+                catalogue_refresh_at: None,
+                last_contact: Instant::now(),
+                last_contact_at: unix_timestamp(),
+                contact: WorkerContactState::Connected,
+            },
+        );
+    }
+    assert!(handle_worker_message(&shared, "worker521", WrapperToDaemon::Heartbeat).is_none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shared
+        .lock()
+        .unwrap()
+        .project_retry_workers
+        .contains(desktop_host)
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .native_project_retries
+            .contains_key(conn)
+    );
+    primary_peer
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let err = primary_peer.read(&mut buf).unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
     drop(shared);
     cleanup(&config);
 }

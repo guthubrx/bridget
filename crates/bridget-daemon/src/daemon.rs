@@ -12672,7 +12672,7 @@ fn retry_native_projects(state: &Arc<Mutex<DaemonState>>, machine: &str) {
         .spawn(move || {
             let _guard = guard;
             for (conn, fact) in pending {
-                let _ = announce_communication_project_inner(
+                let result = announce_communication_project_inner(
                     &state,
                     &conn,
                     &fact.root,
@@ -12683,13 +12683,36 @@ fn retry_native_projects(state: &Arc<Mutex<DaemonState>>, machine: &str) {
                 );
                 // Une capacité encore indisponible est commune au lot. Garder
                 // les faits et attendre le prochain heartbeat, sans marteler.
-                if state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .native_project_retries
-                    .get(&conn)
-                    == Some(&fact)
-                {
+                // Si la reprise aboutit, renvoyer ProjectContextResult sur la
+                // connexion afin que Bridget Desktop (limitScope) et T3
+                // reçoivent la preuve sans reconnexion manuelle.
+                let mut controls = Vec::new();
+                let still_pending = {
+                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let pending_same = st.native_project_retries.get(&conn) == Some(&fact);
+                    if !st.native_project_retries.contains_key(&conn)
+                        && (fact.source
+                            != bridget_transport::protocol::CommunicationProjectSource::T3
+                            || st.t3_project_connections.contains(&conn))
+                        && let DaemonToWrapper::ProjectContextResult {
+                            project: Some(ref resolved),
+                            ..
+                        } = result
+                        && live_connection_identity(&st, &conn).as_ref() == Some(&fact.owner)
+                        && st
+                            .communication_projects
+                            .get(&conn)
+                            .and_then(|(current, _, _)| current.as_ref())
+                            == Some(resolved)
+                    {
+                        defer_control(&st, &conn, result, &mut controls);
+                    }
+                    pending_same
+                };
+                if !controls.is_empty() {
+                    let _ = execute_controls(controls);
+                }
+                if still_pending {
                     break;
                 }
             }
