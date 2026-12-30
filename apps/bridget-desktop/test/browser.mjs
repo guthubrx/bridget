@@ -1226,6 +1226,15 @@ async function checkBubbles(page){
         throw Error('Le message ne tient pas sur trois lignes')
       control.click()
       if(feed.querySelector('.compactMessage'))throw Error('Message toujours réduit')
+      const notice={...question,id:89974,role:'assistant',job:null,meta:{personal:true},
+        agentMail:{name:'Lise',copy:false},body:'Première ligne.\n'+text}
+      state.f.messages=[notice,{...question,id:89975,role:'assistant',body:'Merci.',meta:{partial:true}}]
+      renderConversation()
+      const mail=feed.querySelector('.mine[data-message="89974"]')
+      if(!mail||mail.querySelector('.mailSender')?.textContent!=='Lise'||!mail.querySelector('.mailSender img')||
+        mail.querySelector('.mineText').innerText.trim()!==notice.body.trim()||!mail.querySelector('time')||
+        mail.querySelector('.jobLine,[data-act=fork]')||!feed.querySelector('article[data-message="89975"]'))
+        throw Error('Une information reçue doit rester distincte de la réponse du destinataire')
     }finally{
       state.f=original
       await go('hideSending')

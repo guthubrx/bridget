@@ -109,7 +109,7 @@ function maybePrepareBrief(){
   let last=null
   for(let i=f.messages.length-1;i>=0;i--){
     const m=f.messages[i]
-    if(m.role==='assistant'&&!m.meta?.partial){last=m;break}
+    if(m.role==='assistant'&&!m.agentMail&&!m.meta?.partial){last=m;break}
   }
   const prev=seenLastAssistant.get(f.id)
   if(!last){
@@ -331,7 +331,7 @@ function assistant(m,j,receipt=j){
   const text=brief?m.summary:m.body
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
-  return '<article data-message="'+m.id+'">'+(mailSender(m)||header)+
+  return '<article data-message="'+m.id+'">'+header+
     '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+publications(m)+'<div class="responseText gk-prose" data-gk-prose="true">'+ (m.meta.protectedReply?'<div class="protectedText">'+esc(text)+'</div>':prose(text,{hasFiles:Boolean(m.files?.length)}))+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
@@ -408,13 +408,16 @@ function display(m){
   // La réponse synchronisée porte aussi le récit. Le reçu et l'ancre du double
   // masqué restent joignables depuis elle.
   if(echo.hidden.has(m.id))return ''
-  const reader=m.role==='assistant'?relayTarget(m.body):null
+  // Les informations reçues sont conservées sans lancer de mission.
+  // Dans le fil, elles occupent la même bulle que les demandes reçues.
+  const answer=m.role==='assistant'&&!m.agentMail
+  const reader=answer?relayTarget(m.body):null
   if(reader!=null){
     const own=echo.answers.get(m.id),mine=echo.byTurn.has(m.meta?.turn)||j?.kind==='message'
     return (own?'<span data-message="'+own.result+'"></span>':'')+assistant({...m,body:withoutRelay(m.body),...(mine?{}:{reader:readerName(reader)})},j,own)
   }
-  if(m.role==='assistant')return assistant(m,j)
-  if(m.role!=='user')return otherMessage(m,files(m.files)+selectionControls(m),openStates)
+  if(answer)return assistant(m,j)
+  if(m.role!=='user'&&!m.agentMail)return otherMessage(m,files(m.files)+selectionControls(m),openStates)
   const split=echo.activity.get(m.job)
   const prior=split?.before.get(m.id)
   const steps=prior?.length?recordedSteps(j,wholeNotes(prior),{key:j.key+'-before-'+m.id}):''
@@ -430,7 +433,7 @@ function display(m){
     refChips(m.meta?.refs)+(body?'<div class="mineText" id="bubble-'+m.id+'">'+body+'</div>':'')+files(m.files)+selectionControls(m)+
     (m.meta?.confirmedCopy&&!m.meta.copied?'<div class="sentState">'+icon('Check',13)+'<span>Reçu par le poste de l’agent. Copie retirée de la file.</span></div>':'')+
     '<div class="bubbleMeta">'+toggle+status+userTime(m)+'</div><div class="mineActions">'+
-    userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
+    userSilenioBadge(m)+linkButton(m)+button('copy','Copy','',m.agentMail?'Copier le message reçu.':'Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (m.meta?.during?'':wakeNote(j))+priorActivity(m,openStates)+
     (showJob&&!j.result?jobDetails(j):'')
 }
@@ -968,6 +971,7 @@ function phraseControls(b){
 function textOf(id){
   const m=message(id)
   if(!m)throw Error('Message absent de la page actuelle.')
+  if(m.agentMail)return requestBody(m,m.body)
   return activeVersion(m)?m.summary:withoutRelay(m.body)
 }
 export async function speakMessage(id,{full=false,auto=false,from=null,selection='',phrase=null}={}){
