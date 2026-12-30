@@ -1107,15 +1107,20 @@ async function checkOperations(page){
     }
     try{
       state.f={...original,id:job.key,hasNewer:true,messages:[question],jobs:[job]}
+      job.started=Date.now()-1217000
       renderConversation()
-      await frame()
       const live=box().closest('.liveActivity')
-      const text=live.innerText
+      const summary=box().querySelector('summary.liveStatus')
+      const clock=summary.querySelector('time')
+      const initialTime=clock.textContent
+      await frame()
+      const dot=summary.querySelector('i').getBoundingClientRect()
       const clean=el=>!/Détails techniques|extrait incomplet|compte technique|Sous-agent/.test(el.textContent)
-      const clear=text.includes('Alice sur le Mac')&&text.includes('autorisation requise')&&clean(live)
-      const labels=['Réflexion en cours','Alice sur le Mac','Depuis la demande ·','Opérations · 49']
-      const agreed=labels.every((label,i)=>text.includes(label)&&(!i||text.indexOf(label)>text.indexOf(labels[i-1])))&&
-        !text.includes('Demande à')&&box().open&&!live.querySelector('.liveAll')&&list().childElementCount===49
+      const clear=live.innerText.includes('autorisation requise')&&clean(live)
+      const agreed=summary.querySelector('span').textContent==='Réflexion en cours (Mac - 49 opérations)'&&
+        initialTime==='20 min 17s'&&dot.width===dot.height&&dot.width>0&&clock.getBoundingClientRect().right>summary.getBoundingClientRect().right-30&&
+        !/Alice|Depuis la demande|Opérations ·/.test(live.textContent)&&live.querySelectorAll('.storyNow').length===1&&
+        !live.querySelector('.liveHead')&&box().open&&list().childElementCount===49
       details.steps=62
       details.more=true
       job.events=[{type:'tool',text:'Lecture'}]
@@ -1164,7 +1169,7 @@ async function checkOperations(page){
       const order=()=>Array.from(document.querySelectorAll('.feed .storySay,.feed [data-record="journal-test"]'),el=>el.dataset.from||el.textContent.trim().split('Je ').at(-1))
       const firstOrder=order()
       const [early,late]=groups()
-      const open=!early.open&&late.open
+      const open=!early.open&&late.open&&late.querySelector('summary span').textContent==='Réflexion en cours (Mac - 1 opération)'
       early.open=true
       await frame()
       const ids=()=>groups().map(group=>Array.from(group.querySelectorAll('.archivedStep'),el=>el.dataset.event))
@@ -1173,13 +1178,14 @@ async function checkOperations(page){
       details.steps++
       renderConversation()
       await frame()
+      const idle=document.querySelector('.feed .liveStatus span').textContent
       job.phase='finished'
       job.result=90102
       job.ended=Date.now()
       state.f.messages.push({...question,id:job.result,role:'assistant',body:'Vérifié.'})
       renderConversation()
       await frame()
-      return {...report,firstOrder,open,initial,finalOrder:order(),last:ids()}
+      return {...report,firstOrder,open,initial,idle,finalOrder:order(),last:ids()}
     }finally{
       window.fetch=request
       state.f=original
@@ -1188,7 +1194,7 @@ async function checkOperations(page){
   })
   const firstOrder=['commence.','12','poursuis.','15'],initial=[['12','13'],['15']]
   assert.deepEqual(result,{agreed:true,clear:true,kept:true,following:true,visible:true,closed:true,offsets:[0,49,62,63],rows:63,
-    firstOrder,open:true,initial,finalOrder:[...firstOrder,'conclus.'],last:initial})
+    firstOrder,open:true,initial,idle:'Réflexion en cours (Mac)',finalOrder:[...firstOrder,'conclus.'],last:initial})
 }
 
 // Simuler des arrivées dans la vue, sans écrire dans l'historique du poste.
