@@ -5,10 +5,11 @@ import {pdfView} from './pdf-view.mjs'
 import { $,all,esc,theme,button,api,toast } from './ui.mjs'
 import { picture,readOnStation } from './client.mjs'
 import { prose,highlightCode } from './prose.mjs'
+import { isMarkdown,reportTarget } from './code-text.mjs'
 
 const action=(id,symbol,label,tip)=>button('codeAction',symbol,label,tip,'small',id)
 async function sourceFor(r){
-  if(r.kind==='visual'||r.kind==='textCopy')return fileFor(r)
+  if(['visual','textCopy','report'].includes(r.kind))return fileFor(r)
   const q={id:r.id,message:r.message}
   if(r.event){
     const row=await readOnStation(r.post,'publication',{...q,event:r.event})
@@ -103,6 +104,22 @@ export function createPreview(entry){
     close()
     return sourceFor(r).then(data=>{
       if(closed||attempt!==generation)return
+      if(r.kind==='report'){
+        if(typeof data.text!=='string')throw Error('Ce rapport est illisible.')
+        source=data.text
+        node.innerHTML='<header class="codeHeader"><div><strong>'+esc(data.name)+'</strong><small>Lecture seule</small></div>'+
+          action('copy','Copy','','Copier le texte.')+'</header><div class="renderArea"></div>'
+        const area=$('.renderArea',node)
+        if(isMarkdown(r.path)){
+          area.innerHTML='<article class="gk-prose reportBody" data-gk-prose="true">'+prose(source)+'</article>'
+          for(const el of all('[data-act]',area)){
+            if(el.dataset.act==='link'||el.dataset.act==='sourcePath'&&reportTarget(r.path,el.dataset.id))continue
+            if(el.dataset.render)el.remove()
+            else el.replaceWith(el.textContent+' ('+(el.dataset.url||el.dataset.id)+')')
+          }
+        }else area.appendChild(document.createElement('pre')).textContent=source
+        return
+      }
       if(r.kind==='textCopy'){
         source=data.text
         node.innerHTML='<header class="codeHeader"><div><strong>'+esc(data.name)+'</strong><small>Copie locale · Lecture seule</small></div>'+
@@ -242,7 +259,7 @@ export function watchFiles(root,reference){
     try{
       const ref=reference(el)
       const held=ref.kind==='heldImage'
-      if(!held&&!['file','visual','textCopy'].includes(ref.kind))return clear()
+      if(!held&&!['file','visual','textCopy','report'].includes(ref.kind))return clear()
       const data=held?{name:ref.name,src:await picture(ref.id,ref.file)}:await fileFor(ref)
       if(card!==box)return
       if(!el.isConnected)return clear()

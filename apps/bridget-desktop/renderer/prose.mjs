@@ -1,5 +1,5 @@
 import { esc } from './escape.mjs'
-import { isFile } from './code-text.mjs'
+import { isFile,markdownLinks } from './code-text.mjs'
 
 const CUBE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>'
 const CODE_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>'
@@ -128,7 +128,7 @@ export function renderInline(text, { hasFiles = false } = {}) {
     stash(applicationLink(url,label)||'<button type="button" class="urlLink" data-act="link" data-id="' + esc(url) +
       '" data-tip="Ouvrir cette adresse selon le réglage de liens. ' + esc(url) + '">' +
       renderInlineInner(label, slots) + '</button>'))
-  work = work.replace(/!?\[([^\]\n]{1,250})\]\((?:<([^<>\r\n]{1,2048})>|([^)\s]{1,2048}))\)/g, (original,label,angled,plain) => {
+  work = work.replace(markdownLinks(), (original,label,angled,plain) => {
     const path=angled||plain
     if(/^(?:file:\/\/)?\/(?!\/)/.test(path)||isFile(path))return stash(pathLink(label,path))
     return original

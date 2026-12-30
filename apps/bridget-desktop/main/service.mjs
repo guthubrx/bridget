@@ -391,7 +391,12 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
         await Promise.race([initialProbe,new Promise(r=>setTimeout(r,300).unref())])
       }
       const tree=s.tree()
-      return {...tree,uploadRoomV1:true,marks:readMarks(s),projects:tree.projects.map(withoutIdentity),silenio:silenio.snapshot()}
+      const reports=await workspace.publishedReports()
+      const projects=tree.projects.map(row=>{
+        const rule=reports.get(row.id),project=withoutIdentity(row)
+        return rule?{...project,reportFolders:[rule.alias,rule.root]}:project
+      })
+      return {...tree,uploadRoomV1:true,marks:readMarks(s),projects,silenio:silenio.snapshot()}
     },
     project:async()=>{
       const files=await pick('directory')
@@ -619,7 +624,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       return files
     },
     attach:({id,path})=>workspace.attach(project(id),path,true),
-    preview:({id,path,thread})=>workspace.preview(project(id),path,thread),
+    preview:({id,path,thread,parent})=>workspace.preview(project(id),path,thread,parent),
     readCode:async({id,path,thread,variant})=>{
       const data=await workspace.readCode(project(id),path,variant)
       const row=uuid(thread)&&s.getThread(thread)

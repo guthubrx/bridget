@@ -38,7 +38,7 @@ function tabs(leaf,i,compact=false){
     if(compact&&t!==leaf.index)return ''
     const {label:name,post,title}=caption(r)
     // Deux vues d’un comparatif ont souvent le même nom de fichier.
-    const homonym=r.kind==='visual'&&leaf.tabs.some(other=>other.kind==='visual'&&
+    const homonym=['visual','report'].includes(r.kind)&&leaf.tabs.some(other=>other.kind===r.kind&&
       other.path!==r.path&&other.path.split('/').pop()===name)
     const label=homonym?r.path.split('/').slice(-2).join('/'):name
     const active=leaf.index===t

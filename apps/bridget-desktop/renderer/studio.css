@@ -222,6 +222,8 @@
 .codeReader :is([data-id=save],[data-id=edit],[data-id=activate],[data-excerpt]){background:var(--tint)}
 .codeReader [draggable=true]{cursor:grab}
 .codeReader .codeList,.codeWork,.renderArea{overflow:auto;overscroll-behavior:contain}
+.renderArea .reportBody{max-width:76ch;padding:18px 22px 40px;margin:auto;overflow-wrap:anywhere}
+.reportBody td button.sourcePath{min-width:min-content;line-height:1.18;overflow-wrap:normal;word-break:normal}
 .codeReader .codeList{padding:12px 0;position:relative;line-height:1.55}
 .codeReader .codeRow{display:flex;width:max-content;min-width:100%;border-left:3px solid transparent}
 .codeReader .codeRow>code,.codeChanges,.codeRow>button,.codeWork textarea,.renderArea pre{

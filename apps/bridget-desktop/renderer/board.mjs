@@ -1,11 +1,12 @@
-import { safeRelative,isVisual,isTextCopy } from './code-text.mjs'
+import { safeRelative,isVisual,isTextCopy,isMarkdown,isReportText } from './code-text.mjs'
 
 // Une référence ne contient que les clés pour rouvrir une vue. Aucun texte ni
 // donnée de saisie n'entre dans une disposition, même à la restauration.
 export function token(r){
   if(!r.kind)return JSON.stringify([r.post,r.id])
   const keys=[r.post,r.id,r.kind,r.path,r.message,r.block,r.event]
-  if(r.thread&&['textCopy','file','visual'].includes(r.kind))keys.push(r.thread)
+  if(r.thread&&['textCopy','file','visual','report'].includes(r.kind))keys.push(r.thread)
+  if(r.parent)keys.push(r.parent)
   return JSON.stringify(keys)
 }
 export const same=(a,b)=>a&&b&&token(a)===token(b)
@@ -19,10 +20,14 @@ const ref=r=>{
   const item={post:r.post,id:r.id}
   if(r.kind===undefined)return item
   const kind=r.kind
-  if(kind==='visual'){
-    check(typeof r.path==='string'&&isVisual(r.path)&&safeRelative(r.path.replace(/^\//,'')))
-    if(r.thread!==undefined)check(typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
-    return {...item,kind,path:r.path,...(r.thread?{thread:r.thread}:{})}
+  if(kind==='visual'||kind==='report'){
+    check(typeof r.path==='string'&&safeRelative(r.path.replace(/^\//,'')))
+    check(kind==='visual'?isVisual(r.path):r.path.startsWith('/')&&isReportText(r.path))
+    if(r.thread!==undefined||kind==='report'||r.parent!==undefined)
+      check(typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
+    if(r.parent!==undefined)check(typeof r.parent==='string'&&r.parent.startsWith('/')&&isMarkdown(r.parent)&&
+      safeRelative(r.parent.slice(1))&&r.path.startsWith('/')&&!isMarkdown(r.path))
+    return {...item,kind,path:r.path,...(r.thread?{thread:r.thread}:{}),...(r.parent?{parent:r.parent}:{})}
   }
   if(kind==='textCopy'){
     check(isTextCopy(r.path)&&typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
