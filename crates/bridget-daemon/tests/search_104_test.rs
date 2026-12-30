@@ -600,7 +600,9 @@ fn spec104_s06_confidentialite_participant_et_compteurs() {
         )
     };
     assert_eq!(read_code(&r("p2", AGENT_C)), "not_found_or_forbidden");
-    assert_eq!(read_code(&r("inconnu", AGENT_C)), "not_found_or_forbidden");
+    let missing = serde_json::to_value(r("inconnu", AGENT_C)).unwrap();
+    assert_eq!(missing, serde_json::to_value(r("p2", AGENT_C)).unwrap());
+    assert!(missing.to_string().contains("refus initial"));
 }
 
 // ---------------------------------------------------------------------------

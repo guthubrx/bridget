@@ -65,7 +65,7 @@ impl std::fmt::Display for RouterError {
         match self {
             Self::AgentNotFound(agent_id) => write!(
                 formatter,
-                "agent introuvable: {agent_id} — aucune route active à cet instant. Une présence historique peut rester visible dans l'annuaire. Vérifiez un état connecté ou occupé et le retour de son lien ; ce refus ne prouve pas la disparition de l'agent."
+                "agent introuvable: {agent_id}. Vérifiez l’UUID et le projet avec bridget_who par name. Il n’y a aucune route active à cet instant. Une présence historique (unobserved) ne suffit pas. Pour un profil permanent, vérifiez mailboxes[].address avec son propriétaire avant tout dépôt. Conservez le refus sans renvoi automatique. Les autres travaux autorisés peuvent continuer."
             ),
             Self::AgentAmbiguous(agent_id, connections) => {
                 write!(
@@ -227,6 +227,9 @@ mod tests {
         assert!(text.starts_with(&format!("agent introuvable: {A}")));
         assert!(text.contains("aucune route active"));
         assert!(text.contains("présence historique"));
+        assert!(text.contains("unobserved"));
+        assert!(text.contains("mailboxes[].address"));
+        assert!(text.contains("sans renvoi automatique"));
     }
 
     #[test]

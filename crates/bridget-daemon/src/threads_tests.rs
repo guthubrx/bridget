@@ -339,6 +339,22 @@ fn spec147_members_refusals_and_project_guard_cover_whole_audience() {
 }
 
 #[test]
+fn unknown_member_create_guides_without_creating_a_thread() {
+    let f = UuidFixture::new();
+    let (result, change) = f.run(
+        UUID_A,
+        ThreadAction::Create {
+            title: "Dossier".into(),
+            members: vec!["14700000-ffff-4fff-8fff-000000000099".into()],
+            operation_id: UUID_OP.into(),
+        },
+    );
+    assert!(change.is_none());
+    assert_eq!(result["code"], "unknown_member");
+    assert!(result["detail"].as_str().unwrap().contains("unobserved"));
+}
+
+#[test]
 fn spec147_uuid_create_replays_across_case_without_second_commit() {
     for upper_first in [false, true] {
         let f = UuidFixture::new();

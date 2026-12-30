@@ -28472,6 +28472,24 @@ fn desktop362_personal_address_needs_current_operator_and_verified_project() {
         note.reply = false;
         note.intent = Some(bridget_core::MessageIntent::InterruptAndStart);
         assert!(desktop_address::route(&st, "bureau-aux", &note).is_err());
+        note.intent = Some(bridget_core::MessageIntent::StoreOnly);
+        let Err((code, detail)) = desktop_address::route(&st, "bureau-aux", &note) else {
+            panic!("aucune conversion implicite de l’avis en courrier")
+        };
+        assert_eq!(code, "intent_not_permitted");
+        for hint in [
+            "mailboxes[].address",
+            "information",
+            "notify=[]",
+            "sans renvoi",
+        ] {
+            assert!(detail.contains(hint));
+        }
+        note.intent = Some(bridget_core::MessageIntent::QueueOnly);
+        assert!(matches!(
+            desktop_address::route(&st, "bureau-aux", &note),
+            Ok(Some(_))
+        ));
         note.intent = None;
         note.from = uuid::Uuid::new_v4().to_string();
         assert!(desktop_address::route(&st, "bureau-aux", &note).is_err());

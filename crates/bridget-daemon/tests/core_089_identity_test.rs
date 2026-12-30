@@ -207,6 +207,12 @@ fn noms_humains_et_crash_ne_changent_ni_scope_ni_canon_ni_instance_du_wrapper() 
     let stable_profile = profiles.profile_detail(ACP_AGENT).unwrap();
     assert_eq!(stable_profile.instructions, "  instructions verbatim  ");
     assert_eq!(stable_profile.summary.instructions_revision, 7);
+    for flag in ["--help", "-h"] {
+        let help = rename_cli(flag, instance);
+        assert!(help.status.success(), "{}", output_text(&help));
+        assert!(String::from_utf8_lossy(&help.stdout).contains("usage: bridget rename"));
+        assert_eq!(profiles.profile_detail(ACP_AGENT).unwrap(), stable_profile);
+    }
     let replay = rename_cli("Destinataire renommé", instance);
     assert!(replay.status.success(), "{}", output_text(&replay));
     assert_eq!(
@@ -251,6 +257,7 @@ fn noms_humains_et_crash_ne_changent_ni_scope_ni_canon_ni_instance_du_wrapper() 
     for (name, caller_instance) in [
         ("Usurpation", "foreign-instance"),
         ("Auteur renommé", instance),
+        ("--json", instance),
         ("", instance),
     ] {
         let rejected = rename_cli(name, caller_instance);

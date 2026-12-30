@@ -701,6 +701,16 @@ pub(crate) fn handle_with_change(
     (result(outcome.unwrap_or_else(|refused| refused)), changed)
 }
 
+fn unknown_member(ids: &str) -> Value {
+    error(
+        "unknown_member",
+        format!(
+            "Vérifiez les UUID dans bridget_who avec le propriétaire du profil. Membres sans route ni présence connue de l’annuaire courant ({ids}). Une présence historique unobserved ne suffit pas. Une boîte permanente sert au courrier direct. Conservez la clé et vérifiez la session avant de corriger les membres. Aucun fil créé ou modifié par cette demande. Les autres travaux autorisés peuvent continuer."
+        ),
+        false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create(
     store: &Store,
@@ -745,23 +755,13 @@ fn create(
     {
         return tx_result(replay, changed);
     }
-    let unknown: Vec<&String> = set
+    let unknown: Vec<&str> = set
         .iter()
-        .filter(|member| member.as_str() != actor && !directory.known_agent(member))
+        .map(String::as_str)
+        .filter(|&member| member != actor && !directory.known_agent(member))
         .collect();
     if !unknown.is_empty() {
-        return Err(error(
-            "unknown_member",
-            format!(
-                "Membres inconnus de l'annuaire : {}",
-                unknown
-                    .iter()
-                    .map(|m| m.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            false,
-        ));
+        return Err(unknown_member(&unknown.join(", ")));
     }
     let warnings = directory.communication_scope(actor, &set, reason)?;
     let thread_id = uuid::Uuid::new_v4().hyphenated().to_string();
@@ -856,11 +856,7 @@ fn add_members(
         .filter(|member| !existing.contains(member))
     {
         if !directory.known_agent(member) {
-            return Err(error(
-                "unknown_member",
-                "Membre candidat inconnu de l'annuaire.",
-                false,
-            ));
+            return Err(unknown_member(member));
         }
     }
     let warnings = directory.communication_scope(actor, &union, reason)?;

@@ -963,7 +963,7 @@ pub mod search {
         let not_found = || {
             refuse(
                 "not_found_or_forbidden",
-                "message indisponible pour cette identité",
+                "Vérifiez id et target avec une identité participante. Message indisponible pour cette identité. Si l’envoi a été refusé avant dépôt, conservez le refus initial et sa clé. Ce refus ne crée aucun message à lire. Ce refus concerne uniquement cette lecture. Ne renvoyez rien sur ce seul constat. Les autres travaux autorisés peuvent continuer.",
             )
         };
         let tx = conn.unchecked_transaction()?;

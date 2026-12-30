@@ -41,6 +41,25 @@ def evaluate(code, action, **opts):
 
 
 class RulesTests(unittest.TestCase):
+    def test_historical_directory_and_mailbox_need_exact_evidence(self):
+        for code, action, facts, hint in [
+            ("unknown_recipient", "bridget_send", ("historical_only", "refused_without_delivery", "owner_notified"), "mailboxes"),
+            ("intent_not_permitted", "bridget_send", ("mailbox_verified", "information_refused", "refused_without_delivery", "corrected_send_confirmed"), "notify=[]"),
+            ("unknown_member", "bridget_thread", ("historical_only", "member_not_registered", "owner_notified"), "unobserved"),
+            ("not_found_or_forbidden", "bridget_ledger", ("read_refused_send", "refused_without_delivery", "proof_complete"), "refus initial"),
+        ]:
+            with self.subTest(code=code):
+                result = evaluate(code, action, facts=facts)
+                self.assertEqual(result["verdict"], "expected")
+                self.assertIn(hint, result["next_action"])
+                self.assertEqual(evaluate(code, action)["verdict"], "send")
+                for i in range(len(facts)):
+                    self.assertEqual(evaluate(code, action, facts=facts[:i]+facts[i+1:])["verdict"], "send")
+                for opts in ({"blocking": True}, {"unexpected": True}):
+                    self.assertEqual(evaluate(code, action, facts=facts, **opts)["verdict"], "send")
+                if "historical_only" in facts:
+                    self.assertEqual(evaluate(code, action, facts=facts, recipient_state="busy")["verdict"], "send")
+
     def test_inc22f09c47_refus_local_ne_prouve_pas_le_sort_du_message(self):
         for code in ("daemon_unreachable", "ConnectionRefused", "Connection refused (os error 61)",
                      "Connection refused (os error 111)"):
