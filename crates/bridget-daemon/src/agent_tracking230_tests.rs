@@ -73,6 +73,36 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn tracking230_renommer_un_agent_endormi_sans_reveil_ni_nouvelle_observation() {
+    let f = Fixture::new();
+    f.set(true, Some(false));
+    let conn = f.store.connection();
+    let before = retained(conn).unwrap().remove(AGENT).unwrap();
+    assert_eq!(before.agent.display_name, "Témoin sommeil");
+    let mut profiles =
+        crate::agent_profile::AgentProfileStore::open(&f.path.join("state.db")).unwrap();
+    assert_eq!(
+        retained(conn).unwrap()[AGENT].agent.display_name,
+        "Témoin sommeil"
+    );
+    profiles.ensure_agent_ids([AGENT]).unwrap();
+    profiles
+        .rename_display_name(AGENT, "Ancien pilote", |_| true)
+        .unwrap();
+    let read = Store::open_read_only(&f.path.join("state.db")).unwrap();
+    let after = retained(&read).unwrap().remove(AGENT).unwrap();
+    assert_eq!(after.agent.display_name, "Ancien pilote");
+    assert_eq!(after.agent.state, "unobserved");
+    assert!(after.agent.connection_id.is_empty());
+    assert!(after.tracking.as_ref().unwrap().dormant);
+    assert_eq!(
+        after.tracking.unwrap().revision,
+        before.tracking.unwrap().revision
+    );
+    assert_eq!(read.total_changes(), 0);
+}
+
+#[test]
 fn tracking230_persiste_rejoue_et_refuse_enveloppe_differente() {
     let f = Fixture::new();
     let id = uuid::Uuid::new_v4().to_string();
