@@ -297,6 +297,22 @@ class RulesTests(unittest.TestCase):
         self.assertIn(list(facts), review["evidence_options"])
         self.assertIn(["own_child", "steer", "round_closed", "result_readable"], review["evidence_options"])
 
+    def test_cancelled_peer_requires_confirmed_order_and_no_delivery(self):
+        facts = ("peer_task_closed", "peer_cancelled_before_send", "refused_without_delivery", "owner_notified")
+
+        def check(proof, state="stopped", **opts):
+            return evaluate("unknown_recipient", "bridget_send", recipient_state=state, facts=proof, **opts)
+
+        result = check(facts)
+        self.assertEqual(result["verdict"], "expected")
+        self.assertIn("resume_task_id", result["next_action"])
+        self.assertIn("bridget_who", result["next_action"])
+        for i in range(len(facts)):
+            self.assertEqual(check(facts[:i]+facts[i+1:])["verdict"], "send")
+        for options in ({"blocking": True}, {"unexpected": True}, {"state": "busy"}, {"state": "connected"}):
+            self.assertEqual(check(facts, **options)["verdict"], "send")
+        self.assertEqual(check(facts+("own_child",))["verdict"], "send")
+
     def test_stopped_recipient_does_not_get_a_timed_retry(self):
         for opts in ({}, {"blocking": True}, {"unexpected": True}):
             result = evaluate("unknown_recipient", "bridget_send", recipient_state="stopped", **opts)

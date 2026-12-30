@@ -4619,6 +4619,8 @@ fn reply_refusal_is_final(reason: &str) -> bool {
     .iter()
     .any(|code| reason.starts_with(code))
         || reason.contains(crate::daemon::ENDED_MISSION_RECIPIENT_MARK)
+        // Reçus conservés avant la prise en charge des adresses fixes.
+        || reason.contains("il n'existe plus et ne recevra plus de message")
 }
 
 /// L'en-tête « ↪ Réponse à … » dit au lecteur du fil à qui l'agent s'adresse.

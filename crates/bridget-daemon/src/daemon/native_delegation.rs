@@ -20944,6 +20944,13 @@ pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, S
     let mut children: HashSet<String> = st.delegation_store.newer_children()?.into_iter().collect();
     let now = unix_timestamp();
     let mut tasks = st.delegation_store.tasks()?;
+    // Les UUID de tâche ne sont pas chronologiques. Une mission déjà nettoyée
+    // ne doit ni bloquer la reprise ni arrêter le nouveau titulaire de son adresse.
+    let live_children: HashSet<_> = tasks
+        .iter()
+        .filter(|task| !task.terminal() || !task.cleanup_done)
+        .map(|task| task.child.clone())
+        .collect();
     tasks.sort_by_key(|task| task.state == "queued");
     for mut task in tasks {
         if task.remote_placement.is_some() {
@@ -21061,12 +21068,15 @@ pub(super) fn prepare_restart(st: &mut DaemonState) -> Result<HashSet<String>, S
                 Err(error) => return Err(error),
             }
         }
-        children.insert(task.child.clone());
         if matches!(task.state.as_str(), "cancelled" | "cancelling") {
             // La réconciliation des groupes est achevée avant cette fonction.
             // Cette instance native ne peut donc plus reprendre sa mission.
             close_lost_execution(st, &task, "native_cancelled_restart")?;
         }
+        if task.terminal() && task.cleanup_done && live_children.contains(&task.child) {
+            continue;
+        }
+        children.insert(task.child.clone());
         // Les résultats déjà capturés et l'attente des descendants restent
         // durables. Aucun nouveau fournisseur ne doit porter la même mission.
         if st

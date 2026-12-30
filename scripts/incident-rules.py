@@ -65,6 +65,7 @@ FACTS = (
     "strict_replay_confirmed",
     "own_child",
     "peer_task_closed",
+    "peer_cancelled_before_send",
     "question_acked_after_close",
     "owner_notified",
     "confinement_confirmed",
@@ -196,8 +197,9 @@ def alternative_rules(rules, code, action):
     # Le refus général recouvre plusieurs causes. Garder l'identité de la
     # demande initiale et exiger une preuve distincte pour chaque branche.
     if (code, action) == ("unknown_recipient", "bridget_send"):
-        peer = rules.get(("unknown_recipient:closed_peer", action))
-        return [peer] if peer and peer["requires"] else []
+        return [rules[key, action] for key in
+                ("unknown_recipient:closed_peer", "unknown_recipient:cancelled_peer")
+                if (key, action) in rules and rules[key, action]["requires"]]
     if (code, action) != ("routing_candidate_unavailable", "bridget_auto_delegate"):
         return []
     return [rules[key, action] for key in
