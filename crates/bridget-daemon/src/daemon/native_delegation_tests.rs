@@ -34361,6 +34361,24 @@ fn resume339_auto_retrouve_le_compte_et_le_modele_du_recu() {
     assert_eq!(admit(&wrong).unwrap_err(), "resume_route_unavailable");
     let next = admit(&request).unwrap();
     assert_ne!(next["task_id"], source);
+    assert_eq!(
+        next["child_agent_id"], first["child_agent_id"],
+        "une reprise conserve l'adresse de l'agent"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.delegation_store
+            .for_child(first["child_agent_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .task_id,
+        next["task_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        st.delegation_store.get(source).unwrap().unwrap().child,
+        first["child_agent_id"].as_str().unwrap()
+    );
+    drop(st);
     assert!(next["session_resumed"].is_null());
     let receipt = routing168_receipt(&state, &request);
     let metadata: Value = serde_json::from_slice(&receipt.metadata).unwrap();
@@ -34369,6 +34387,67 @@ fn resume339_auto_retrouve_le_compte_et_le_modele_du_recu() {
     assert_eq!(admit(&request).unwrap(), next);
     drop(state);
     cleanup(&config);
+}
+
+#[test]
+fn stable_resume_keeps_the_granted_identity_of_an_older_generation() {
+    use crate::agent_profile::specialists::SpecialistPrincipal;
+    use bridget_transport::specialists::SpecialistRequest;
+    let (state, config, _rx, _reader, request, root) = routing168_fixture(3);
+    let first = admit_auto_routing("conn-1", &request, None, None, None, None, &state).unwrap();
+    let st = state.lock().unwrap();
+    let mut source = st
+        .delegation_store
+        .get(first["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    source.state = "result_available".into();
+    source.child_instance = Some(Uuid::new_v4().to_string());
+    source.cleanup_done = true;
+    source.guard_released = true;
+    st.delegation_store.save(&source).unwrap();
+    let mut newer = source.clone();
+    newer.task_id = Uuid::new_v4().to_string();
+    newer.child = Uuid::new_v4().to_string();
+    newer.child_instance = Some(Uuid::new_v4().to_string());
+    newer.mission = Uuid::new_v4().to_string();
+    newer.session_resume = Some(session_resume::link(&source));
+    if let NativeDelegationRequest::Delegate { request_id, .. } = &mut newer.request {
+        *request_id = "legacy-resume".into();
+    }
+    st.delegation_store
+        .insert(&newer, "legacy-resume", b"legacy")
+        .unwrap();
+    let mut profiles = crate::agent_profile::AgentProfileStore::open(&st.db_path).unwrap();
+    let human = SpecialistPrincipal {
+        agent_id: None,
+        human_approval_ref: Some("human:legacy".into()),
+        allowed_projects: vec!["*".into()],
+    };
+    let profile = Uuid::new_v4().to_string();
+    for value in [
+        json!({"version":1,"action":"propose_profile","request_id":"profile","definition":{"profile_id":profile,"name":"Mainteneur","kind":"profile","roles":["mainteneur-bridget"],"instructions":"Maintenir Bridget"}}),
+        json!({"version":1,"action":"approve_revision","request_id":"approve","profile_id":profile,"revision":1}),
+        json!({"version":1,"action":"activate","request_id":"grant","specialist_agent_id":source.child,"profile_id":profile,"profile_revision":1,"expected_revision":0,"scope":{"projects":["bridget"],"transversal":true},"durable":false,"auto_start":false}),
+    ] {
+        let command: SpecialistRequest = serde_json::from_value(value).unwrap();
+        profiles.specialist_apply(&command, &human, 10).unwrap();
+    }
+    assert_eq!(
+        session_resume::stable_agent(&st, &newer).unwrap(),
+        source.child
+    );
+    let revoke: SpecialistRequest = serde_json::from_value(json!({"version":1,"action":"revoke","request_id":"revoke","specialist_agent_id":source.child,"expected_revision":1})).unwrap();
+    profiles.specialist_apply(&revoke, &human, 11).unwrap();
+    assert_eq!(
+        session_resume::stable_agent(&st, &newer).unwrap(),
+        newer.child
+    );
+    drop(profiles);
+    drop(st);
+    drop(state);
+    cleanup(&config);
+    drop(root);
 }
 
 const CONSEILLER: &str = "89000000-0000-4000-8000-0000000c0001";

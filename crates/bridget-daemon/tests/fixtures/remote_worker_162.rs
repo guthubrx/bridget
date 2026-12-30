@@ -2644,6 +2644,10 @@ fn real_master_case(case: &str) {
             .fixture
             .status_until(&mut parent, next, "result_available");
         assert_eq!(status["session_resumed"], true);
+        assert_eq!(
+            status["child_agent_id"], source,
+            "la reprise distante conserve l’adresse de l’agent"
+        );
         assert_eq!(status["cwd"], json!(execution_cwd));
         wait_closed339(&f.fixture, next);
         let turns = f

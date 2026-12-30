@@ -1,5 +1,5 @@
 //! Admission d'une nouvelle tâche dans une conversation close.
-//! Aucune permission ni identité d'enfant n'est héritée.
+//! L'adresse d'agent reste stable ; chaque mission et instance garde sa propre autorité.
 use super::*;
 use crate::delegation::SessionResume;
 use bridget_transport::protocol::{
@@ -151,6 +151,115 @@ fn source(
         }
     }
     Ok(old)
+}
+
+/// Choisir l'adresse conservée de cette conversation. Pour une ancienne
+/// conversation qui a déjà changé d'adresse, un mandat actif porté par une
+/// génération attestée désigne l'agent que l'utilisateur a habilité.
+pub(super) fn stable_agent(st: &DaemonState, source: &Task) -> Result<String, String> {
+    let latest = st
+        .delegation_store
+        .latest_conversation_task(source.conversation())?
+        .ok_or(UNAVAILABLE)?;
+    if latest.owner != source.owner {
+        return Err(UNAVAILABLE.into());
+    }
+    let previous_session_child = session_child(&latest);
+    // Une réservation ancienne refusée avant le démarrage n'a jamais donné
+    // une nouvelle adresse utilisable à l'utilisateur.
+    let latest = if previous_session_child != latest.child {
+        st.delegation_store
+            .for_child(previous_session_child)?
+            .filter(|task| {
+                task.owner == source.owner && task.conversation() == source.conversation()
+            })
+            .ok_or(UNAVAILABLE)?
+    } else if latest.child_instance.is_none() {
+        source.clone()
+    } else {
+        latest
+    };
+    let store = crate::agent_profile::AgentProfileStore::open(&st.db_path)
+        .map_err(|_| "storage_unavailable")?;
+    let mut holders = Vec::new();
+    for agent in store
+        .active_grant_agents()
+        .map_err(|_| "storage_unavailable")?
+    {
+        if let Some(previous) = st.delegation_store.for_child(&agent)?
+            && previous.owner == source.owner
+            && previous.conversation() == source.conversation()
+        {
+            holders.push(previous);
+        }
+    }
+    // Une ancienne conversation peut avoir plusieurs concessions distinctes.
+    // Ne jamais les fusionner ni adopter l'adresse d'un autre agent.
+    let candidate = match holders.len() {
+        0 => latest,
+        1 => holders.pop().unwrap(),
+        _ => return Err("resume_identity_conflict".into()),
+    };
+    let child = &candidate.child;
+    if !candidate.terminal()
+        || !candidate.cleanup_done
+        || candidate.idle_deadline_at.is_some()
+        || candidate.guarded && !candidate.guard_released
+        || uuid::Uuid::parse_str(child).is_err()
+        || st.router.get_agent(child).is_some()
+        || st
+            .managed_spawns
+            .values()
+            .any(|spawn| &spawn.lease.name == child)
+        || st
+            .presences
+            .values()
+            .any(|p| &p.name == child && matches!(p.state.as_str(), "connected" | "busy"))
+        || st
+            .delegation_store
+            .child_closure_pending(&candidate.task_id)?
+    {
+        return Err(ACTIVE.into());
+    }
+    if st
+        .fleet
+        .desired_entry(child)
+        .map_err(|_| ACTIVE)?
+        .is_some_and(|entry| entry.lifecycle_state != DesiredLifecycleState::Stopped)
+    {
+        return Err(ACTIVE.into());
+    }
+    Ok(child.clone())
+}
+
+/// Une ancienne entrée arrêtée ne peut être relancée que si elle atteste la
+/// même conversation. Chaque lancement reçoit sa propre commande et instance.
+pub(super) fn needs_stable_relaunch(st: &DaemonState, task: &Task) -> Result<bool, String> {
+    if task.session_resume.is_none() || st.fleet.knows_command(&task.task_id) {
+        return Ok(false);
+    }
+    let Some(entry) = st.fleet.desired_entry(&task.child).map_err(|_| ACTIVE)? else {
+        return Ok(false);
+    };
+    if entry.lifecycle_state != DesiredLifecycleState::Stopped {
+        return Err(ACTIVE.into());
+    }
+    let prior_id = entry
+        .agent_link
+        .as_ref()
+        .and_then(|link| link.delegation_id.as_deref())
+        .unwrap_or(&entry.command_id);
+    let prior = st.delegation_store.get(prior_id)?.ok_or(UNAVAILABLE)?;
+    if prior.child != task.child
+        || prior.owner != task.owner
+        || prior.conversation() != task.conversation()
+        || !prior.terminal()
+        || !prior.cleanup_done
+        || (prior.guarded && !prior.guard_released)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(true)
 }
 
 /// Relire le choix d'origine, y compris si l'appelant omet tous les axes.

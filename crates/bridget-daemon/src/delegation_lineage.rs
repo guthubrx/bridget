@@ -326,7 +326,15 @@ impl DelegationStore {
                 params![task.task_id, payload],
             )?;
         }
-        tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS native_delegations_child ON native_delegations(json_extract(payload,'$.child'));
+        // La version de retour sait lire plusieurs missions successives. Le
+        // nom de l'ancien index reste réservé pour qu'elle n'essaie pas de
+        // reconstruire une unicité historique devenue incompatible.
+        let legacy_unique: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='native_delegations_child' AND type='index' AND sql LIKE 'CREATE UNIQUE INDEX%')", [], |row| row.get(0))?;
+        if legacy_unique {
+            tx.execute_batch("DROP INDEX native_delegations_child")?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS native_delegations_child ON native_delegations(json_extract(payload,'$.child'));
             CREATE UNIQUE INDEX IF NOT EXISTS native_delegations_child_live ON native_delegations(json_extract(payload,'$.child'))
                 WHERE coalesce(json_extract(payload,'$.cleanup_done'),0)=0 OR json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available');
             CREATE INDEX IF NOT EXISTS native_delegations_conversation_history ON native_delegations(json_extract(payload,'$.session_resume.root_task_id'));

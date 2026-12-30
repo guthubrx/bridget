@@ -6454,7 +6454,7 @@ fn resume339_refus_avant_creation_et_rejeu() {
         id
     );
     let mut task = st.delegation_store.get(id).unwrap().unwrap();
-    assert_ne!(task.child, source.child);
+    assert_eq!(task.child, source.child);
     assert_eq!(task.round_no(), 1);
     assert!(
         st.delegation_store
@@ -6492,10 +6492,10 @@ fn resume339_un_conseiller_garde_son_role_au_reveil() {
     let mut second = wake(&mut st, "reveil-1");
     assert_eq!(role(&st, &second.child), Some(Role::All));
     assert_eq!(
-        role(&st, &source.child),
-        None,
-        "le rôle suit, sans se copier"
+        second.child, source.child,
+        "le conseiller conserve son identité"
     );
+    assert_eq!(role(&st, &source.child), Some(Role::All));
     // Un réveil échoué, recommencé depuis la même source, garde aussi le rôle.
     second.state = "failed".into();
     second.error = Some("resume_session_missing".into());
@@ -6504,7 +6504,8 @@ fn resume339_un_conseiller_garde_son_role_au_reveil() {
     st.delegation_store.save(&second).unwrap();
     let third = wake(&mut st, "reveil-2");
     assert_eq!(role(&st, &third.child), Some(Role::All));
-    assert_eq!(role(&st, &second.child), None);
+    assert_eq!(third.child, second.child);
+    assert_eq!(role(&st, &second.child), Some(Role::All));
     assert_eq!(role(&st, "autre-agent"), Some(Role::All));
     // Un rôle retiré ne revient pas au réveil suivant.
     set(st.store.connection(), &third.child, None, 2).unwrap();
