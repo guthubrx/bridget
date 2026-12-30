@@ -76,13 +76,30 @@ pub(crate) fn dormant_ids(
 
 /// La fiche de secours ne constitue jamais une observation d'un processus.
 pub(crate) fn retained(conn: &Connection) -> rusqlite::Result<BTreeMap<String, ScopedAgentInfo>> {
-    let mut query = conn.prepare("SELECT agent_id,snapshot FROM agent_tracking")?;
+    // Une fiche endormie garde les données de sa dernière observation, mais
+    // son nom peut changer sans réveil. Un ancien magasin peut ne pas avoir
+    // encore de profils. Dans ce cas seulement, garder le nom observé.
+    let mut query = conn.prepare(if conn.table_exists(None, "agent_profiles")? {
+        "SELECT t.agent_id,t.snapshot,p.display_name FROM agent_tracking t
+         LEFT JOIN agent_profiles p ON p.agent_id=t.agent_id"
+    } else {
+        "SELECT agent_id,snapshot,NULL FROM agent_tracking"
+    })?;
     query
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
         .map(|r| {
-            let (id, snapshot) = r?;
+            let (id, snapshot, name) = r?;
             let mut agent: ScopedAgentInfo = serde_json::from_str(&snapshot)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            if let Some(name) = name {
+                agent.agent.display_name = name;
+            }
             agent.agent.state = "unobserved".into();
             agent.agent.connection_id.clear();
             agent.agent.execution = None;
