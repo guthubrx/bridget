@@ -562,7 +562,10 @@ pub(super) fn route(
             None | Some(bridget_core::MessageIntent::QueueOnly)
         )
     {
-        return Err(("intent_not_permitted","Utilisez la session active pour une réponse suivie, une interruption ou une commande. La boîte du profil reçoit les messages ordinaires sans lancer de travail. Cette demande n’a pas été déposée.".into()));
+        return Err((
+            "intent_not_permitted",
+            "Vérifiez la cible dans bridget_who par name. Sur mailboxes[].address, queue dépose un message simple sans réveil, request demande une réponse dans le même projet. La boîte refuse information, réservé au journal d’un agent. Pour un avis passif, gardez information sur une session connue ou utilisez un fil existant avec notify=[]. Aucun dépôt pour cette demande. Gardez ce refus sans renvoi automatique. Les autres travaux autorisés peuvent continuer.".into(),
+        ));
     }
     let source = connection_communication_project(st, conn).ok_or_else(unavailable)?;
     let scope = project_scope(&source).ok_or_else(unavailable)?;

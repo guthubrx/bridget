@@ -82,6 +82,11 @@ FACTS = (
     "thread_cursor_matches_last_ack",
     "commit_missing_locally",
     "source_head_unresolved",
+    "historical_only",
+    "mailbox_verified",
+    "information_refused",
+    "read_refused_send",
+    "member_not_registered",
 )
 PRIVATE = re.compile(
     r"(?i)(?:https?://|/Users/|/home/|[\w.+-]+@[\w.-]+\.|bearer\s|sk-|gh[pousr]_|glpat-|rdm_|private key|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{32})"
@@ -198,8 +203,12 @@ def alternative_rules(rules, code, action):
     # demande initiale et exiger une preuve distincte pour chaque branche.
     if (code, action) == ("unknown_recipient", "bridget_send"):
         return [rules[key, action] for key in
-                ("unknown_recipient:closed_peer", "unknown_recipient:cancelled_peer")
+                ("unknown_recipient:closed_peer", "unknown_recipient:cancelled_peer",
+                 "unknown_recipient:historical")
                 if (key, action) in rules and rules[key, action]["requires"]]
+    if (code, action) == ("intent_not_permitted", "bridget_send"):
+        key = ("intent_not_permitted:mailbox", action)
+        return [rules[key]] if key in rules and rules[key]["requires"] else []
     if (code, action) != ("routing_candidate_unavailable", "bridget_auto_delegate"):
         return []
     return [rules[key, action] for key in

@@ -373,6 +373,10 @@ fn run_with_args(args: Vec<String>) {
         return;
     }
 
+    if cmd == "rename" && args.len() == 3 && matches!(args[2].as_str(), "--help" | "-h") {
+        println!("{RENAME_USAGE}");
+        return;
+    }
     if cmd == "send" && args.len() == 3 && matches!(args[2].as_str(), "--help" | "-h" | "help") {
         print_send_help();
         return;
@@ -1231,7 +1235,7 @@ fn print_usage() {
            queue cancel|reorder|promote --target <N> --message <ID> --request <clé> [--before <ID>]\n  \
            cancel <ID>            Annule une demande suivie [--reason <T>]\n  \
            requests [--all]       Mes demandes (défaut) ou toutes les ouvertes\n  \
-           rename <N>             Renomme l'agent courant\n  \
+           rename [--] <N>        Renomme l'agent courant\n  \
            control <OP>           Référent : status [--history] | pause | resume | budget | posture | delegations [list|cancel] | halt-delegations [--reason <T>] [--cancel-active] | resume-delegations\n  \
            inbox <OP>             Référent : list [--all] | resolve <ID> <CHOIX>\n  \
            questions <OP>         Questions humaines : list [AGENT] | show UUID | answer UUID (--help)\n  \
@@ -5223,23 +5227,54 @@ fn parse_attach_args(args: &[String]) -> Result<(String, AttachWindow), String> 
     Ok((agent.clone(), window))
 }
 
-fn cmd_rename(args: &[String]) {
-    if args.len() != 1 || args[0].trim().is_empty() {
-        eprintln!("usage: bridget rename <nouveau-nom>");
-        crate::cli_table::exit(2);
-    }
+const RENAME_USAGE: &str = "usage: bridget rename [--] <nouveau-nom>\nRenomme l’agent courant. Pour un nom commençant par un tiret, utilisez bridget rename -- <nom>.";
 
-    if args[0].chars().any(char::is_control)
-        || args[0].chars().count() > crate::agent_profile::MAX_DISPLAY_NAME_CHARS
-    {
-        exit_argument_error("nom affiché invalide (80 caractères maximum, sans contrôle)");
+fn parse_rename(args: &[String]) -> Result<&str, &'static str> {
+    let name = match args {
+        [separator, value] if separator == "--" => value,
+        [value] if !value.trim_start().starts_with('-') => value,
+        _ => return Err(RENAME_USAGE),
+    };
+    if name.trim().is_empty() {
+        return Err(RENAME_USAGE);
     }
+    if name.chars().any(char::is_control)
+        || name.chars().count() > crate::agent_profile::MAX_DISPLAY_NAME_CHARS
+    {
+        return Err("nom affiché invalide (80 caractères maximum, sans contrôle)");
+    }
+    Ok(name)
+}
+
+#[cfg(test)]
+#[test]
+fn rename_help_never_selects_a_name() {
+    for value in [
+        "--help", "-h", "--", "--json", "-x", " --help", "  ", "Joe\n",
+    ] {
+        assert!(parse_rename(&[value.into()]).is_err());
+    }
+    assert!(parse_rename(&[]).is_err());
+    assert!(parse_rename(&["--help".into(), "Jack".into()]).is_err());
+    assert!(parse_rename(&["--".into(), "x".repeat(81)]).is_err());
+    assert_eq!(parse_rename(&["--".into(), "--help".into()]), Ok("--help"));
+    assert_eq!(parse_rename(&["★ Pilote DSS".into()]), Ok("★ Pilote DSS"));
+}
+
+fn cmd_rename(args: &[String]) {
+    let name = match parse_rename(args) {
+        Ok(name) => name,
+        Err(reason) => {
+            eprintln!("{reason}");
+            crate::cli_table::exit(2);
+        }
+    };
     let identity = resolve_command_identity("rename");
     match crate::communication::client::rename_display_name(
         &identity.name,
         &identity.instance_id,
         &socket_path(),
-        &args[0],
+        name,
     ) {
         Ok(DaemonToWrapper::DisplayNameResult {
             outcome:

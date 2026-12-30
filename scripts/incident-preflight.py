@@ -285,6 +285,12 @@ def evaluate_incident(
             "La clôture du pair et son état déclaré sont contradictoires. Vérifiez la mission, "
             "sa ronde et son adresse dans bridget_who avant toute action. Gardez les reçus sans renvoi."
         )
+    if "historical_only" in facts and rec_state not in ("", "unobserved"):
+        allow_filter = False
+        advice["guidance"] = (
+            "La présence historique et l’état indiqué sont contradictoires. Vérifiez le même UUID "
+            "dans bridget_who à la date du refus. Conservez les reçus sans renvoi."
+        )
     strict_replay = advice.pop("strict_replay", False)
     if advice.pop("confirmed", False) and allow_filter:
         if strict_replay:
