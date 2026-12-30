@@ -219,6 +219,31 @@ pub(crate) fn push_usage_quota_cache(
     }
 }
 
+/// Lit le cache `usage-quotas.json` maintenu par le maitre via le socket federe
+/// `bridget.sock` en une requete courte (`ConnectionRole::Client`), sans alias SSH.
+pub(crate) fn fetch_usage_quota_cache(socket: &Path) -> Result<String, ClientError> {
+    let mut connection = DaemonConnection::connect_until(
+        socket,
+        std::time::Instant::now() + std::time::Duration::from_secs(4),
+    )?;
+    match connection.exchange(&WrapperToDaemon::RoleHandshake {
+        role: ConnectionRole::Client,
+    })? {
+        DaemonToWrapper::RoleAccepted {
+            role: ConnectionRole::Client,
+        } => {}
+        other => return unexpected_response(other),
+    }
+    match connection.exchange(&WrapperToDaemon::UsageQuotaCacheFetch)? {
+        DaemonToWrapper::Ack { id, .. } => Ok(id),
+        DaemonToWrapper::Nack { reason, .. } => Err(ClientError::Technical {
+            code: "usage_quota_fetch_rejected",
+            message: reason,
+        }),
+        other => unexpected_response(other),
+    }
+}
+
 /// Échange court sur le socket fédéré `bridget.sock` pour le relais presse-papiers OAuth
 /// en mémoire (`arm`, `clear`, `poll`, `submit`, `take`).
 pub(crate) fn oauth_clipboard_relay(

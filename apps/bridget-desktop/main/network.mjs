@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { chmodSync } from 'node:fs'
+import { gzipSync } from 'node:zlib'
 import { requireThat,uuid } from './validation.mjs'
 
 // Le navigateur agit par le même service que la fenêtre du Mac : il a les mêmes
@@ -107,10 +108,29 @@ export async function readRequest(req,max=1024*1024){
   try{return JSON.parse(body.toString('utf8'))}
   catch{throw new Problem(400,'La demande n’est pas lisible.')}
 }
-export function json(res,status,body){
+function acceptsGzip(header){
+  if(typeof header!=='string')return false
+  for(const part of header.split(',')){
+    const [enc,...params]=part.trim().toLowerCase().split(';').map(s=>s.trim())
+    if(enc!=='gzip')continue
+    const qParam=params.find(p=>p.startsWith('q='))
+    if(!qParam||Number(qParam.slice(2))>0)return true
+  }
+  return false
+}
+export function json(res,status,body,req=null){
   const text=JSON.stringify(body)
-  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Length':Buffer.byteLength(text)})
-  res.end(text)
+  const raw=Buffer.from(text,'utf8')
+  if(raw.length>=2048&&acceptsGzip(req?.headers?.['accept-encoding'])){
+    const gz=gzipSync(raw,{level:1})
+    if(gz.length<raw.length){
+      res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Encoding':'gzip','Vary':'Accept-Encoding','Content-Length':gz.length})
+      res.end(gz)
+      return
+    }
+  }
+  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Length':raw.length})
+  res.end(raw)
 }
 function errorText(error){
   if(error.code==='ERR_SQLITE_ERROR'||error.syscall||error.name==='TypeError'||error.name==='SyntaxError')

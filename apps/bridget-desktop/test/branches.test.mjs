@@ -1468,3 +1468,47 @@ test('363 - une discussion a sa propre adresse et refuse la session, un autre re
   assert.throws(()=>missionDialogue(s,missionProof(s,s.job(q.job))),/fil de cette mission/)
   assert.equal(s.one('SELECT count(*) n FROM mission_dialogues').n,1)
 })
+
+test('Palier 1 - envoi immédiat part normalement si la mission précédente finit proprement pendant les contrôles',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Mission initiale')
+  const text='Message immédiat après fin propre',key=randomUUID()
+  s.draft(f.id,s.getThread(f.id).version,{text,files:[]})
+  const version=s.getThread(f.id).version
+  const origCatalogue=e.actions.bridge.catalogue.bind(e.actions.bridge)
+  let finishedDuringCheck=false
+  e.actions.bridge.catalogue=async(p,force)=>{
+    if(!finishedDuringCheck){
+      finishedDuringCheck=true
+      s.progress(first.key,'finished')
+    }
+    return origCatalogue(p,force)
+  }
+  const result=await e.actions.send({key,thread:f.id,target:f.target,version,text,immediate:{
+    control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}})
+  assert.equal(result.problem,undefined)
+  assert.equal(s.waiting.list(f.id).length,0)
+  assert.ok(s.job(key),'le message immédiat doit avoir été émis sans rester bloqué')
+})
+
+test('Palier 1 - envoi immédiat reste bloqué si la mission précédente échoue pendant les contrôles',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Mission en échec')
+  const text='Message immédiat après échec',key=randomUUID()
+  s.draft(f.id,s.getThread(f.id).version,{text,files:[]})
+  const version=s.getThread(f.id).version
+  const origCatalogue=e.actions.bridge.catalogue.bind(e.actions.bridge)
+  let failedDuringCheck=false
+  e.actions.bridge.catalogue=async(p,force)=>{
+    if(!failedDuringCheck){
+      failedDuringCheck=true
+      s.progress(first.key,'failed')
+    }
+    return origCatalogue(p,force)
+  }
+  const result=await e.actions.send({key,thread:f.id,target:f.target,version,text,immediate:{
+    control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}})
+  assert.match(result.problem||'',/changé/)
+  assert.equal(s.waiting.list(f.id).length,1)
+  assert.equal(s.job(key),undefined)
+})

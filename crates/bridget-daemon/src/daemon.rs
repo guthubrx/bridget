@@ -1291,6 +1291,7 @@ struct DaemonState {
     >,
     communication_project_last_diag: HashMap<String, String>,
     native_project_retries: HashMap<String, NativeProjectRetry>,
+    in_flight_orphan_notices: HashSet<String>,
     pending_t3_thread_bindings: HashMap<String, (u64, String)>,
     project_retry_workers: HashSet<String>,
     project_announcement_sequence: u64,
@@ -5979,6 +5980,7 @@ impl DaemonState {
             communication_projects: HashMap::new(),
             communication_project_last_diag: HashMap::new(),
             native_project_retries: HashMap::new(),
+            in_flight_orphan_notices: HashSet::new(),
             pending_t3_thread_bindings: HashMap::new(),
             project_retry_workers: HashSet::new(),
             project_announcement_sequence: 0,
@@ -6382,8 +6384,54 @@ impl DaemonState {
     /// Limite déclarée : `notified_at` atteste l'**émission** (`writeln!`+`flush`
     /// Ok sur la socket), pas la **réception** par le wrapper. Si le wrapper
     /// meurt juste après, le signal est perdu et la base dit qu'il a été
-    /// délivré — passage direct de rien à « notifié », sans état « en vol ».
-    /// Dimensionnement accepté ; pas corrigé dans ce lot.
+    fn collect_pending_orphan_emitter_notices(
+        &mut self,
+    ) -> Vec<(String, String, String, Arc<Mutex<BufWriter<UnixStream>>>)> {
+        let pending = match self.idempotency.pending_orphan_emitter_notices() {
+            Ok(pending) => pending,
+            Err(error) => {
+                error!("lecture des notices orphelines: {error}");
+                return Vec::new();
+            }
+        };
+        let mut ready = Vec::new();
+        for (delivery_id, sender, body) in pending {
+            if self.in_flight_orphan_notices.contains(&delivery_id) {
+                continue;
+            }
+            if let Some(agent) = self.router.get_agent(&sender)
+                && let Some(writer) = self.connections.get(&agent.connection_id)
+            {
+                self.in_flight_orphan_notices.insert(delivery_id.clone());
+                ready.push((delivery_id, sender, body, Arc::clone(writer)));
+            } else {
+                warn!("émetteur {sender} hors ligne pour signal orphelin {delivery_id}");
+            }
+        }
+        ready
+    }
+
+    fn finish_orphan_emitter_notices(
+        &mut self,
+        attempted: &[String],
+        delivered: &[String],
+        now: i64,
+    ) {
+        for delivery_id in delivered {
+            if let Err(error) = self
+                .idempotency
+                .mark_orphan_emitter_notified(delivery_id, now)
+            {
+                error!("mark notice orphelin {delivery_id}: {error}");
+            }
+        }
+        for delivery_id in attempted {
+            self.in_flight_orphan_notices.remove(delivery_id);
+        }
+    }
+
+    /// Tente de livrer les avis d'émetteur orphelins non encore notifiés
+    /// (excluant ceux déjà en cours d'envoi hors verrou).
     fn flush_pending_orphan_emitter_notices(&mut self) {
         let pending = match self.idempotency.pending_orphan_emitter_notices() {
             Ok(pending) => pending,
@@ -6394,6 +6442,9 @@ impl DaemonState {
         };
         let now = unix_now_secs();
         for (delivery_id, sender, body) in pending {
+            if self.in_flight_orphan_notices.contains(&delivery_id) {
+                continue;
+            }
             if let Some(agent) = self.router.get_agent(&sender)
                 && let Some(writer) = self.connections.get(&agent.connection_id)
             {
@@ -19566,6 +19617,9 @@ fn handle_wrapper_message_with_peer(
         }
         WrapperToDaemon::UsageQuotaCacheMerge { payload_json } => {
             wrapper_dispatch::on_usage_quota_cache_merge(payload_json, conn_id, state)
+        }
+        WrapperToDaemon::UsageQuotaCacheFetch => {
+            wrapper_dispatch::on_usage_quota_cache_fetch(conn_id, state)
         }
         WrapperToDaemon::OAuthClipboardRelay {
             action,

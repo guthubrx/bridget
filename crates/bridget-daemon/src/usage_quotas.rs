@@ -899,6 +899,7 @@ pub(crate) fn spawn_worker_local_usage_reporter(machine_id: String, registry_pat
                     Some(&registry_path),
                     true,
                     Some(&machine_id),
+                    false,
                 );
                 std::thread::sleep(Duration::from_secs(USAGE_CACHE_TTL_SECS));
             }
@@ -4553,12 +4554,27 @@ fn shell_single_quote(s: &str) -> String {
 fn fetch_remote_cache_if_useful(
     local_machine: &str,
     machines: &[String],
+    allow_ssh_fallback: bool,
 ) -> Option<UsageCacheFile> {
-    let master = crate::accounts_connect::resolve_federation_master()?;
-    if master.is_local
-        || master.host == local_machine
-        || !machines.iter().any(|m| m == &master.host)
+    let master = crate::accounts_connect::resolve_federation_master();
+    if master
+        .as_ref()
+        .is_some_and(|m| m.is_local || m.host == local_machine)
     {
+        return None;
+    }
+    // 1) Voie rapide native via `bridget.sock` (~15 ms, zero SSH).
+    if let Ok(ns) = crate::environment::Namespace::from_environment()
+        && let Ok(payload) = crate::communication::client::fetch_usage_quota_cache(&ns.socket)
+        && let Ok(parsed) = serde_json::from_str::<UsageCacheFile>(&payload)
+    {
+        return Some(parsed);
+    }
+    if !allow_ssh_fallback {
+        return None;
+    }
+    let master = master?;
+    if !machines.iter().any(|m| m == &master.host) {
         return None;
     }
     let remote_cache = if master.core_dir.is_absolute() {
@@ -6189,6 +6205,21 @@ pub(crate) fn collect_usage(
     collect_usage_targeted(provider_filter_raw, None, force_refresh, registry_override)
 }
 
+pub(crate) fn collect_usage_cached(
+    provider_filter_raw: Option<&str>,
+    registry_override: Option<&Path>,
+) -> Result<UsageReport, String> {
+    collect_usage_targeted_inner(
+        provider_filter_raw,
+        None,
+        false,
+        registry_override,
+        false,
+        None,
+        true,
+    )
+}
+
 pub(crate) fn collect_usage_targeted(
     provider_filter_raw: Option<&str>,
     target_subscription_id: Option<&str>,
@@ -6202,6 +6233,7 @@ pub(crate) fn collect_usage_targeted(
         registry_override,
         false,
         None,
+        false,
     )
 }
 
@@ -6212,6 +6244,7 @@ fn collect_usage_targeted_inner(
     registry_override: Option<&Path>,
     local_only: bool,
     local_machine_override: Option<&str>,
+    cache_only: bool,
 ) -> Result<UsageReport, String> {
     let filter = match provider_filter_raw {
         Some(raw) => normalize_provider_alias(raw)?,
@@ -6228,14 +6261,20 @@ fn collect_usage_targeted_inner(
             remembered_accounts: BTreeMap::new(),
         });
 
-    let (detected_local_machine, machines, targets) =
+    let (detected_local_machine, mut machines, targets) = if cache_only {
+        // Mode --cached : zéro SSH sortant. On n'interroge que le nom local ; les
+        // machines et groupes distants proviennent du cache maître récupéré via bridget.sock.
+        let local = crate::accounts_connect::local_machine_name();
+        (local.clone(), vec![local], Vec::new())
+    } else {
         load_fleet_connections_with_machines(registry_override).unwrap_or_else(|_| {
             (
                 crate::accounts_connect::local_machine_name(),
                 Vec::new(),
                 Vec::new(),
             )
-        });
+        })
+    };
     let local_machine = local_machine_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -6243,7 +6282,8 @@ fn collect_usage_targeted_inner(
         .unwrap_or(detected_local_machine);
 
     if !local_only
-        && let Some(remote_cache) = fetch_remote_cache_if_useful(&local_machine, &machines)
+        && let Some(remote_cache) =
+            fetch_remote_cache_if_useful(&local_machine, &machines, !cache_only)
     {
         for (k, entry) in remote_cache.entries {
             if entry.engine == "codex" && entry.source != "codex_rpc_probe" {
@@ -6267,8 +6307,19 @@ fn collect_usage_targeted_inner(
             }
         }
     }
+    if cache_only {
+        for entry in cache.entries.values() {
+            if !entry.machine_id.is_empty() && !machines.iter().any(|m| m == &entry.machine_id) {
+                machines.push(entry.machine_id.clone());
+            }
+        }
+    }
 
-    let live_daemon = collect_live_daemon_rate_limits(now);
+    let live_daemon = if cache_only {
+        Vec::new()
+    } else {
+        collect_live_daemon_rate_limits(now)
+    };
 
     #[derive(Clone)]
     struct Group {
@@ -6332,6 +6383,52 @@ fn collect_usage_targeted_inner(
             entry.agent_types.push(target.agent_type.clone());
         }
     }
+    if cache_only && groups.is_empty() {
+        for cached in cache.entries.values() {
+            let effective_engine = cached.engine.as_str();
+            if let Some(f) = filter
+                && effective_engine != f
+            {
+                continue;
+            }
+            let prof = cached
+                .profile_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let gid = format!(
+                "{}:{}:{}",
+                effective_engine,
+                cached.machine_id,
+                prof.unwrap_or("default")
+            );
+            let is_effective_local = cached.machine_id == local_machine;
+            let entry = groups.entry(gid.clone()).or_insert_with(|| Group {
+                id: gid,
+                engine: effective_engine.to_string(),
+                machine_id: cached.machine_id.clone(),
+                profile_dir: prof.map(str::to_string),
+                command: String::new(),
+                is_local: is_effective_local,
+                account_label: cached
+                    .account_email
+                    .clone()
+                    .or_else(|| cached.connection_id.clone())
+                    .unwrap_or_else(|| effective_engine.to_string()),
+                connection_ids: Vec::new(),
+                agent_types: Vec::new(),
+            });
+            if let Some(ref cid) = cached.connection_id
+                && !cid.is_empty()
+                && !entry.connection_ids.contains(cid)
+            {
+                entry.connection_ids.push(cid.clone());
+            }
+            if !cached.agent_type.is_empty() && !entry.agent_types.contains(&cached.agent_type) {
+                entry.agent_types.push(cached.agent_type.clone());
+            }
+        }
+    }
 
     // Sondes gratuites en parallèle (0 jeton LLM) :
     // Codex (account/rateLimits/read + account/read), Antigravity (agy -p /usage + google_accounts.json),
@@ -6344,6 +6441,9 @@ fn collect_usage_targeted_inner(
     let mut glm_jobs: Vec<(String, Option<String>, bool, String)> = Vec::new();
 
     for group in groups.values() {
+        if cache_only {
+            continue;
+        }
         let ckey = cache_entry_key(
             &group.engine,
             &group.machine_id,
@@ -6547,6 +6647,9 @@ fn collect_usage_targeted_inner(
     // (1 seule requête HTTPS /api/oauth/usage par email Claude unique pour éviter tout HTTP 429).
     let mut claude_oauth_jobs: BTreeMap<String, (Option<String>, bool, String)> = BTreeMap::new();
     for group in groups.values().filter(|g| g.engine == "claude") {
+        if cache_only {
+            continue;
+        }
         let ckey = cache_entry_key(
             &group.engine,
             &group.machine_id,
@@ -7343,10 +7446,14 @@ fn collect_usage_targeted_inner(
         }
     }
 
-    if cache_dirty && let Some(path) = cpath.as_deref() {
+    if !cache_only
+        && cache_dirty
+        && let Some(path) = cpath.as_deref()
+    {
         let _ = save_cache_merging_disk(path, &mut cache);
     }
-    if !crate::accounts_connect::is_local_federation_master(&local_machine)
+    if !cache_only
+        && !crate::accounts_connect::is_local_federation_master(&local_machine)
         && (cache_dirty || local_only)
     {
         push_local_cache_to_master_if_useful(&local_machine, &machines, &cache, local_only);
@@ -7377,7 +7484,8 @@ fn collect_usage_targeted_inner(
 
     let mut subscriptions = deduplicate_shared_accounts(raw_subscriptions, &local_machine);
 
-    if update_remembered_accounts(&mut cache, &subscriptions, now)
+    if !cache_only
+        && update_remembered_accounts(&mut cache, &subscriptions, now)
         && let Some(path) = cpath.as_deref()
     {
         let _ = save_cache_merging_disk(path, &mut cache);
@@ -7392,8 +7500,13 @@ fn collect_usage_targeted_inner(
     merge_anonymous_slot_siblings(&mut subscriptions);
 
     // Enregistrer et annoter l'historique léger (tendance sur 1h) à 0 jeton.
+    // En mode --cached, lecture seule sans écriture SQLite/JSONL ni fsync.
     if let Ok(hpath) = history_path() {
-        let pts = update_history(&hpath, &subscriptions, now);
+        let pts = if cache_only {
+            load_history(&hpath, now)
+        } else {
+            update_history(&hpath, &subscriptions, now)
+        };
         for s in &mut subscriptions {
             for w in &mut s.windows {
                 if let Some(rem) = w.remaining_percent {
@@ -8334,6 +8447,7 @@ tr:last-child td {{ border-bottom: none; }}
 pub(crate) fn run_cli(args: &[String]) {
     let mut provider: Option<String> = None;
     let mut refresh = false;
+    let mut cached = false;
     let mut as_json = false;
     let mut as_html = false;
     let mut merge_stdin = false;
@@ -8342,11 +8456,12 @@ pub(crate) fn run_cli(args: &[String]) {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "bridget usage [fournisseur] [--refresh] [--json] [--html]\n  fournisseur : claude/anthropic | codex/openai | antigravity/agy/google | cursor | all\n  --refresh   : relance les sondes gratuites (Codex + Antigravity, 0 jeton LLM) sans attendre le TTL de 5 min\n  --json      : sortie JSON structurée\n  --html      : sortie HTML autonome avec jauges de quotas restants"
+                    "bridget usage [fournisseur] [--refresh|--cached] [--json] [--html]\n  fournisseur : claude/anthropic | codex/openai | antigravity/agy/google | cursor | all\n  --refresh   : relance les sondes gratuites (Codex + Antigravity, 0 jeton LLM) sans attendre le TTL de 5 min\n  --cached    : lecture instantanee du cache maitre/local sans sonde synchrone ni SSH\n  --json      : sortie JSON structurée\n  --html      : sortie HTML autonome avec jauges de quotas restants"
                 );
                 return;
             }
             "--refresh" => refresh = true,
+            "--cached" => cached = true,
             "--json" => as_json = true,
             "--html" => as_html = true,
             "--merge-stdin" => merge_stdin = true,
@@ -8406,7 +8521,12 @@ pub(crate) fn run_cli(args: &[String]) {
         }
     }
 
-    match collect_usage(provider.as_deref(), refresh, None) {
+    let report_res = if cached && !refresh {
+        collect_usage_cached(provider.as_deref(), None)
+    } else {
+        collect_usage(provider.as_deref(), refresh, None)
+    };
+    match report_res {
         Ok(report) => {
             if as_json {
                 println!(

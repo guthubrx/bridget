@@ -135,15 +135,35 @@ impl Store {
     }
 
     /// Entretien SQLite non bloquant : borne la taille du journal WAL (64 Mio),
-    /// tente un checkpoint tronquant si aucun lecteur ne bloque, puis optimise.
+    /// tente un checkpoint passif sans attendre les lecteurs concurrents, puis optimise.
     pub fn maintain_storage(&self) {
         if let Err(error) = self.conn.execute_batch(&format!(
             "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}; \
-             PRAGMA wal_checkpoint(TRUNCATE); \
+             PRAGMA wal_checkpoint(PASSIVE); \
              PRAGMA incremental_vacuum(256); \
              PRAGMA optimize;"
         )) {
             log::warn!("entretien: maintenance SQLite ignorée : {error}");
+        }
+    }
+
+    /// Entretien SQLite hors verrou global `DaemonState` sur une connexion dédiée
+    /// à délai court (`200 ms`) afin d'éviter tout gel de la boucle d'acceptation.
+    pub fn maintain_storage_on_path(path: &Path) {
+        let Ok(conn) = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return;
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+        if let Err(error) = conn.execute_batch(&format!(
+            "PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES}; \
+             PRAGMA wal_checkpoint(PASSIVE); \
+             PRAGMA incremental_vacuum(256); \
+             PRAGMA optimize(0x10002);"
+        )) {
+            log::warn!("entretien: maintenance SQLite hors verrou ignorée : {error}");
         }
     }
 
@@ -670,6 +690,21 @@ mod observation_tests {
         store.save_observation_snapshot(b"[{}]").unwrap();
         store.maintain_storage();
         assert_eq!(store.observation_snapshot().unwrap(), b"[{}]");
+        // Verifier aussi maintain_storage_on_path hors verrou alors qu'un lecteur tient un snapshot :
+        // ne doit jamais bloquer 5 s comme un checkpoint TRUNCATE.
+        let reader = Store::open_read_only(&path).unwrap();
+        reader
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM ledger;")
+            .unwrap();
+        let started = std::time::Instant::now();
+        Store::maintain_storage_on_path(&path);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "maintain_storage_on_path a bloque {:?} malgre checkpoint PASSIVE",
+            started.elapsed()
+        );
+        let _ = reader.execute_batch("END;");
+        drop(reader);
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }

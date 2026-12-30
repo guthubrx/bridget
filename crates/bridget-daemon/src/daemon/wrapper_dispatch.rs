@@ -3576,6 +3576,93 @@ pub(super) fn on_usage_quota_cache_merge(
     }
 }
 
+pub(super) fn on_usage_quota_cache_fetch(
+    conn_id: &str,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Option<DaemonToWrapper> {
+    const MAX_FETCH_BYTES: u64 = 2 * 1024 * 1024;
+    let cache_path = {
+        let st = state.lock().recover_poison();
+        if st.connection_roles.get(conn_id) != Some(&ConnectionRole::Client) {
+            return Some(DaemonToWrapper::Nack {
+                id: "usage-fetch".into(),
+                reason: "client_role_required".into(),
+            });
+        }
+        if st.peer_uids.get(conn_id).copied() != Some(bridget_transport::fsutil::effective_uid()) {
+            return Some(DaemonToWrapper::Nack {
+                id: "usage-fetch".into(),
+                reason: "peer_uid_mismatch".into(),
+            });
+        }
+        st.db_path
+            .parent()
+            .map(|dir| dir.join("usage-quotas.json"))
+            .or_else(|| crate::usage_quotas::cache_path().ok())
+    };
+    let Some(path) = cache_path else {
+        return Some(DaemonToWrapper::Nack {
+            id: "usage-fetch".into(),
+            reason: "usage_cache_path_unavailable".into(),
+        });
+    };
+    let payload = {
+        use std::io::Read as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&path) {
+            Ok(file) => {
+                let Ok(meta) = file.metadata() else {
+                    return Some(DaemonToWrapper::Nack {
+                        id: "usage-fetch".into(),
+                        reason: "usage_cache_unreadable".into(),
+                    });
+                };
+                if !meta.is_file() {
+                    return Some(DaemonToWrapper::Nack {
+                        id: "usage-fetch".into(),
+                        reason: "usage_cache_invalid_type".into(),
+                    });
+                }
+                let mut buf = Vec::new();
+                if file
+                    .take(MAX_FETCH_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_err()
+                {
+                    return Some(DaemonToWrapper::Nack {
+                        id: "usage-fetch".into(),
+                        reason: "usage_cache_read_failed".into(),
+                    });
+                }
+                if (buf.len() as u64) > MAX_FETCH_BYTES {
+                    return Some(DaemonToWrapper::Nack {
+                        id: "usage-fetch".into(),
+                        reason: "usage_cache_too_large".into(),
+                    });
+                }
+                String::from_utf8(buf).unwrap_or_else(|_| "{}".into())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+            Err(_) => {
+                return Some(DaemonToWrapper::Nack {
+                    id: "usage-fetch".into(),
+                    reason: "usage_cache_unreadable".into(),
+                });
+            }
+        }
+    };
+    Some(DaemonToWrapper::Ack {
+        id: payload,
+        project_warnings: Vec::new(),
+    })
+}
+
 #[derive(Default)]
 struct OAuthClipboardRelayState {
     active_watch: Option<OAuthClipboardWatchEntry>,
@@ -4048,6 +4135,7 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::ChildRequestClosed { .. }
                 | WrapperToDaemon::UserInput { .. }
                 | WrapperToDaemon::UsageQuotaCacheMerge { .. }
+                | WrapperToDaemon::UsageQuotaCacheFetch
                 | WrapperToDaemon::OAuthClipboardRelay { .. }
                 | WrapperToDaemon::NativeDelegation { .. }
                 | WrapperToDaemon::NativeDelegationT3 { .. }
@@ -4201,6 +4289,7 @@ pub(super) fn client_refusal(
         Some(ConnectionRole::Client) => match &msg {
                 WrapperToDaemon::UserInput { .. }
                 | WrapperToDaemon::UsageQuotaCacheMerge { .. }
+                | WrapperToDaemon::UsageQuotaCacheFetch
                 | WrapperToDaemon::OAuthClipboardRelay { .. } => None,
                 WrapperToDaemon::AgentTracking { .. } | WrapperToDaemon::Specialists { .. } | WrapperToDaemon::MobileAdministration { .. } | WrapperToDaemon::MobileOperation { .. } => Some(ClientRefusal::MessageOutsideClientRole),
                 WrapperToDaemon::WorkerHello { .. }
@@ -5470,6 +5559,78 @@ mod rejected_request_context_tests {
             text.contains("action=read, id=mcp-1-abc-1, target=destinataire"),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn palier1_usage_quota_cache_fetch_verifie_role_uid_et_fichier() {
+        let root = std::env::temp_dir().join(format!("bridget-ucache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = super::super::DaemonConfig {
+            socket_path: root.join("s"),
+            db_path: root.join("b.db"),
+            log_path: root.join("log"),
+            ..super::super::DaemonConfig::default()
+        };
+        let (tx, _) = std::sync::mpsc::channel();
+        let state = Arc::new(Mutex::new(DaemonState::new(&config, tx).unwrap()));
+
+        // 1. Non-client role rejected
+        {
+            let mut st = state.lock().recover_poison();
+            st.connection_roles
+                .insert("c-wrap".into(), ConnectionRole::Wrapper);
+            st.peer_uids
+                .insert("c-wrap".into(), bridget_transport::fsutil::effective_uid());
+        }
+        assert!(matches!(
+            on_usage_quota_cache_fetch("c-wrap", &state),
+            Some(DaemonToWrapper::Nack { ref reason, .. }) if reason == "client_role_required"
+        ));
+
+        // 2. Client role with wrong UID rejected
+        {
+            let mut st = state.lock().recover_poison();
+            st.connection_roles
+                .insert("c-uid".into(), ConnectionRole::Client);
+            st.peer_uids.insert(
+                "c-uid".into(),
+                bridget_transport::fsutil::effective_uid().wrapping_add(1),
+            );
+        }
+        assert!(matches!(
+            on_usage_quota_cache_fetch("c-uid", &state),
+            Some(DaemonToWrapper::Nack { ref reason, .. }) if reason == "peer_uid_mismatch"
+        ));
+
+        // 3. Valid client receives written cache JSON
+        {
+            let mut st = state.lock().recover_poison();
+            st.connection_roles
+                .insert("c-ok".into(), ConnectionRole::Client);
+            st.peer_uids
+                .insert("c-ok".into(), bridget_transport::fsutil::effective_uid());
+        }
+        let cache_file = root.join("usage-quotas.json");
+        std::fs::write(&cache_file, r#"{"entries":{}}"#).unwrap();
+        assert!(matches!(
+            on_usage_quota_cache_fetch("c-ok", &state),
+            Some(DaemonToWrapper::Ack { ref id, .. }) if id == r#"{"entries":{}}"#
+        ));
+
+        // 4. Symlink refused via O_NOFOLLOW
+        #[cfg(unix)]
+        {
+            let target = root.join("other.json");
+            std::fs::write(&target, "{}").unwrap();
+            std::fs::remove_file(&cache_file).unwrap();
+            std::os::unix::fs::symlink(&target, &cache_file).unwrap();
+            assert!(matches!(
+                on_usage_quota_cache_fetch("c-ok", &state),
+                Some(DaemonToWrapper::Nack { ref reason, .. }) if reason == "usage_cache_unreadable"
+            ));
+        }
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

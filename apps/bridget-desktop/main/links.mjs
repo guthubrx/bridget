@@ -227,7 +227,7 @@ export class Links {
       const same=iris&&iris.repo===repo&&iris.branch===branch&&iris.source===head
       if(branch&&repo){
         if(same)ref(iris.url,'Iris')
-        if(!links.length){
+        if(!links.length&&branch!=='main'&&branch!=='master'){
           this.project(id,'iris')
           const rows=await this.openPulls(repo).catch(()=>[])
           for(const row of list(rows).slice(0,60)){
@@ -240,7 +240,7 @@ export class Links {
     }
     if(this.publications.size>=100)this.publications.delete(this.publications.keys().next().value)
     const task=read().catch(e=>{if(this.publications.get(key)?.task===task)this.publications.delete(key);throw e})
-    this.publications.set(key,{task,until:Date.now()+60000})
+    this.publications.set(key,{task,until:Date.now()+180000})
     return task
   }
   async iris(id){
