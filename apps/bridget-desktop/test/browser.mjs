@@ -1081,8 +1081,9 @@ async function checkOperations(page){
     const {state}=await import('./ui.mjs')
     const {renderConversation}=await import('./conversation.mjs')
     const original=state.f,request=window.fetch
-    const details={steps:62,more:true,lines:['Exécution : compte technique','Alertes : journal incomplet'],machine:'monordinateur'}
-    const job={key:'journal-test',kind:'mission',payload:{name:'Alice'},events:[],details,phase:'working',started:Date.now()}
+    const details={steps:49,lines:['Exécution : compte technique','Alertes : journal incomplet'],machine:'monordinateur'}
+    const events=Array.from({length:49},(_,i)=>({type:'note',text:'Note '+i+' ',seq:i+1}))
+    const job={key:'journal-test',kind:'mission',payload:{name:'Alice'},events,details,phase:'working',started:Date.now()}
     const question={id:90101,role:'user',body:'Vérifier',job:job.key,time:job.started,meta:{},files:[]}
     const box=()=>document.querySelector('.feed [data-record="journal-test"]')
     const list=()=>box().querySelector('.stepList')
@@ -1106,9 +1107,17 @@ async function checkOperations(page){
     try{
       state.f={...original,id:job.key,hasNewer:true,messages:[question],jobs:[job]}
       renderConversation()
-      const text=box().closest('.liveActivity').innerText
+      await frame()
+      const live=box().closest('.liveActivity')
+      const text=live.innerText
       const clear=text.includes('Alice sur le Mac')&&text.includes('journal incomplet')&&!text.includes('compte technique')&&!text.includes('Sous-agent')
-      box().open=true
+      const labels=['Réflexion en cours','Alice sur le Mac','Depuis la demande ·','Opérations · 49','Détails techniques']
+      const agreed=labels.every((label,i)=>text.includes(label)&&(!i||text.indexOf(label)>text.indexOf(labels[i-1])))&&
+        !text.includes('Demande à')&&box().open&&!live.querySelector('.liveAll').open&&list().childElementCount===49
+      details.steps=62
+      details.more=true
+      job.events=[{type:'tool',text:'Lecture'}]
+      renderConversation()
       await frame()
       list().scrollTop=list().scrollHeight
       await frame()
@@ -1136,14 +1145,14 @@ async function checkOperations(page){
       box().open=false
       details.steps--
       renderConversation()
-      return {clear,kept,following,visible,closed:!box().open,offsets,rows:list().querySelectorAll('.archivedStep').length}
+      return {agreed,clear,kept,following,visible,closed:!box().open,offsets,rows:list().querySelectorAll('.archivedStep').length}
     }finally{
       window.fetch=request
       state.f=original
       renderConversation({end:true})
     }
   })
-  assert.deepEqual(result,{clear:true,kept:true,following:true,visible:true,closed:true,offsets:[0,50,62,63],rows:63})
+  assert.deepEqual(result,{agreed:true,clear:true,kept:true,following:true,visible:true,closed:true,offsets:[0,49,62,63],rows:63})
 }
 
 // Simuler des arrivées dans la vue, sans écrire dans l'historique du poste.

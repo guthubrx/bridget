@@ -258,7 +258,7 @@ export function rememberSteps(host){
   const boxes=new Map()
   for(const box of stepBoxes(host)){
     const list=$('.activityBody,.storyDetail',box)
-    if(!box.open&&!readers.get(list)?.offset)continue
+    if(!box.open&&!box.dataset.record&&!readers.get(list)?.offset)continue
     boxes.set(stepKey(box),{list,open:box.open,top:list.scrollTop,end:remaining(list)<3,live:!!box.closest('.liveActivity')})
   }
   return {root:$('.transcript',host),boxes}
@@ -346,7 +346,7 @@ async function loadSteps(host,id,turn,reader){
     reader.offset=offset+rows.length
     reader.more=data.next!=null&&rows.length===data.rows.length
     if(atEnd)host.scrollTop=host.scrollHeight
-    if(!offset&&host.parentElement.open)ensureVisibleInFeed(host.parentElement)
+    if(!offset&&host.parentElement.open)ensureVisibleInFeed(host.parentElement.closest('.liveActivity')||host.parentElement)
   }catch(error){
     if(!offset)host.replaceChildren()
     host.insertAdjacentHTML('beforeend','<div class="stepRetry">'+errorHtml(error)+'<button type="button" class="bt small outlined">Réessayer la lecture</button></div>')

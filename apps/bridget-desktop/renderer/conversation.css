@@ -85,8 +85,15 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .activityBody>*+*{margin-top:10px}
 .progressNote time{float:right;padding:0 0 4px 8px}
 .activityBody .ops{color:var(--muted);padding:3px 0}
-.liveActivity>.ops{margin:0}
+.liveActivity>.ops{margin:7px 0 0}
 .stepList,.storyDetail{max-height:min(392px,48dvh);overflow-y:auto;scrollbar-color:auto}
+/* En fin de fil, garder la ligne de l'agent sous la demande épinglée.
+   Réserver aussi la place des actions, même si la saisie grandit. */
+.chat>.feed{container-type:size}
+.liveActivity>.ops>.stepList{max-height:clamp(104px,100cqh - 360px,392px)}
+@container(max-width:550px){
+  .liveActivity>.ops>.stepList{max-height:clamp(78px,100cqh - 405px,392px)}
+}
 :is(.stepList,.storyDetail)::-webkit-scrollbar{width:8px}
 :is(.stepList,.storyDetail)::-webkit-scrollbar-thumb{background:var(--scroll-thumb,var(--border-strong));border-radius:8px}
 :is(.stepList,.storyDetail)::-webkit-scrollbar-thumb:hover{background:var(--scroll-thumb-hover,var(--accent))}
