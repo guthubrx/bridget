@@ -1,6 +1,7 @@
 import {checkFileCount} from '../renderer/piece-limits.mjs'
 import {checkDraft,checkInstructions,checkHandoff} from '../renderer/text-size.mjs'
 import { installPersonalWakes } from './personal-wake.mjs'
+import { identifyMail } from './personal-inbox.mjs'
 import { installProfileAddresses } from './profile-addresses.mjs'
 import {waitingStates} from '../renderer/turn-states.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
@@ -1057,7 +1058,9 @@ export class Store {
     // Une réponse importée peut se terminer sans notification locale.
     // Ne jamais acquitter un message qui ne figure pas sur la page renvoyée.
     const unseenReply=!before&&last&&this.unseenReply(id,last.id)
-    return {...f,messages,jobs,...(unseenReply?{unseenReply}:{}),voiceManaged:this.voiceFollow.managed(id),...(waitingOffset===null?{waiting:this.waiting.list(id)}:this.waiting.page(id,waitingOffset)),silenioActiveHandle:Boolean(silenioThread?.handle),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
+    const queue=waitingOffset===null?{waiting:this.waiting.list(id)}:this.waiting.page(id,waitingOffset)
+    identifyMail(this,f,messages,queue.waiting)
+    return {...f,messages,jobs,...(unseenReply?{unseenReply}:{}),voiceManaged:this.voiceFollow.managed(id),...queue,silenioActiveHandle:Boolean(silenioThread?.handle),...(around?{passage:point?.message===around?point.focus:null}:{}),generation:lease.generation,custody:lease.state,origin:this.one('SELECT source,originRoot,fetched FROM origins WHERE thread=?',id),
       hasOlder:Boolean(first&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)<(?,?) LIMIT 1',id,first.time,first.id)),
       hasNewer:Boolean(around&&last&&this.one('SELECT 1 FROM messages WHERE thread=? AND (time,id)>(?,?) LIMIT 1',id,last.time,last.id))}
   }

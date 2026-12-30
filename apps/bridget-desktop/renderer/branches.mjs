@@ -1,5 +1,6 @@
 import {characters,quoteLimit} from './text-size.mjs'
 import {heldCaption} from './message-state.mjs'
+import {logoPath} from './mark.mjs'
 // Gestes sur les messages : répondre, citer, bifurquer, lire d'ici, question
 // annexe et messages en attente. Aucun de ces gestes ne lance un travail seul.
 import { $,state as s,api,agent,esc,icon,button,register,go,toast,stamp,note,fail,done,askDialog,dialog } from './ui.mjs'
@@ -115,8 +116,16 @@ function heldPiece(f){
     pdf?icon('File',23)+'<span class="pdfMark">PDF</span>':icon('Paperclip',17)
   return '<button type="button" class="bt ico heldPiece'+(pdf?' heldPdf':'')+'" data-act="heldPiece" data-id="'+id+'" aria-label="Ouvrir '+name+'"'+attrs+'>'+drawing+'</button>'
 }
+export function mailSender(row){
+  const mail=row.agentMail
+  if(!mail)return ''
+  const label=mail.name||'Agent Bridget'
+  return '<div class="mailSender"><img src="'+logoPath+'" alt="Bridget" width="20" height="20">'+
+    (mail.copy?'Copie du message de ':'')+'<bdi>'+esc(label)+'</bdi></div>'
+}
+export const requestBody=(row,text)=>row.agentMail?text.slice(text.indexOf('\n')+1):text
 function heldText(row){
-  const text=row.text?'<p dir="auto">'+esc(row.text)+'</p>':''
+  const text=mailSender(row)+(row.text?'<p dir="auto">'+esc(requestBody(row,row.text))+'</p>':'')
   return row.files.length?'<div class="heldContent"><div class="heldFiles">'+row.files.map(heldPiece).join('')+'</div>'+text+'</div>':text
 }
 export function queuePages(page,action){
@@ -131,7 +140,7 @@ export function queuePages(page,action){
 }
 function sendHeldButton(f,row){
   const c=f.control
-  if(row.state!=='held'||c?.requested)return ''
+  if(row.state!=='held'||row.next_choice?.mail||c?.requested)return ''
   if(c&&(row.note||row.target!==f.target||f.waiting.some(w=>w.state!=='held')))return ''
   const mission=c?.mission&&!row.wait_turn&&!row.next_choice?.wake&&!row.next_choice?.retryOf&&
     (c.modelChange?row.next_choice?.after===c.id:!row.next_choice?.after)
@@ -147,7 +156,7 @@ export function heldList(f){
   return nav+'<section class="heldBox" aria-label="Messages en attente">'+
     rows.map((r,i)=>'<div class="heldRow" data-held="'+esc(r.id)+'"><div class="heldText">'+refChips(r.refs)+heldText(r)+heldNote(r,f.control)+'</div>'+
       '<div class="heldActions">'+
-      (r.state==='held'?(i||page?.offset?button('heldFirst','ArrowUpToLine','','Faire passer ce message en premier.','small',r.id):'')+
+      (r.state==='held'&&!r.next_choice?.mail?(i||page?.offset?button('heldFirst','ArrowUpToLine','','Faire passer ce message en premier.','small',r.id):'')+
         button('heldEdit','Pencil','','Modifier le message','small',r.id):'')+
       button('heldRemove','X','','Retirer le message','small',r.id)+sendHeldButton(f,r)+'</div></div>').join('')+'</section>'
 }
@@ -331,7 +340,7 @@ export function startBranches(){
     async heldRemove(id){
       const row=s.f?.waiting?.find(r=>r.id===id),field=$('#msg')
       await held(id,'remove')
-      if(row?.text&&field&&field===$('#msg')&&!field.value.trim())await go('insert',row.text)
+      if(row?.text&&!row.next_choice?.mail&&field&&field===$('#msg')&&!field.value.trim())await go('insert',row.text)
     }
   })
 }

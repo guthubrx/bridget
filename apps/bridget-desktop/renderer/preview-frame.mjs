@@ -32,7 +32,7 @@ export function playFrame(area,source,status,chart,dark){
     }
     frame.contentWindow.postMessage('start-preview','*',[port2])
   },{once:true})
-  frame.src=chart?'./vendor/diagram.html':'./render.html'
+  frame.src=new URL(chart?'./vendor/diagram.html':'./render.html',import.meta.url).href
   area.append(frame)
   timeout=setTimeout(()=>{
     close()

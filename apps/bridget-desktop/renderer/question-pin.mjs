@@ -47,6 +47,9 @@ function createPin(feed,root){
   function show(source){
     if(source.dataset.message!==current?.dataset.message)expand(false)
     current=source
+    text.parentElement.querySelector('.mailSender')?.remove()
+    const sender=source.querySelector('.mailSender')
+    if(sender)text.before(sender.cloneNode(true))
     // Reprendre uniquement le contenu lisible. Ne pas dupliquer les images,
     // les liens interactifs ou les identifiants des commandes du message.
     text.textContent=source.querySelector('.mineText')?.innerText||

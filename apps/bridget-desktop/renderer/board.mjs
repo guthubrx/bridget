@@ -21,7 +21,8 @@ const ref=r=>{
   const kind=r.kind
   if(kind==='visual'){
     check(typeof r.path==='string'&&isVisual(r.path)&&safeRelative(r.path.replace(/^\//,'')))
-    return {...item,kind,path:r.path}
+    if(r.thread!==undefined)check(typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))
+    return {...item,kind,path:r.path,...(r.thread?{thread:r.thread}:{})}
   }
   if(kind==='textCopy'){
     check(isTextCopy(r.path)&&typeof r.thread==='string'&&r.thread.length>0&&r.thread.length<=200&&!/\p{Cc}/u.test(r.thread))

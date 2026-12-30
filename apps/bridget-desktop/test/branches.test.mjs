@@ -1584,6 +1584,32 @@ test('la recherche conserve l’adresse du profil renommé et le courrier silenc
   assert.doesNotMatch(calls.at(-1)[1].task,/Où est le plan/)
 })
 
+test('courrier du projet : reçu, reprise exacte et texte ressemblant restent distincts',async t=>{
+  const {s,f,p,a,actions,bridge,receipt,packet}=await mailbox(t)
+  const source=s.agent(p.id,{name:'Lise',kind:'contact',address:packet.sender})
+  const text='Demande d’un agent du projet\n'+packet.body
+  const copy=()=>s.message(f.id,'user',text,{meta:{target:a.id,during:'now',receipt:randomUUID()}})
+  copy()
+  assert.equal(s.thread(f.id).messages.at(-1).agentMail,undefined)
+  const mail={...packet,...receipt,return_address:randomUUID()}
+  bridge.call=async(_project,_name,{operation})=>operation.action==='collect'?{...receipt,packet:mail}:{...receipt,confirmed:packet.delivery}
+  await bridge.collectPersonal(p,a.id)
+  assert.deepEqual(s.thread(f.id).waiting[0].agentMail,{name:'Lise',copy:false})
+  await actions.release(f.id)
+  assert.deepEqual(s.thread(f.id).messages.at(-1).agentMail,{name:'Lise',copy:false})
+  copy()
+  const saved=s.thread(f.id).messages.at(-1)
+  assert.deepEqual(saved.agentMail,{name:'Lise',copy:true})
+  assert.equal(saved.meta.personal,undefined)
+  assert.equal(saved.body,text)
+  s.message(f.id,'user',text+'!',{meta:{target:a.id,during:'now'}})
+  assert.equal(s.thread(f.id).messages.at(-1).agentMail,undefined)
+  s.agent(p.id,{id:source.id,name:'Rose'})
+  assert.equal(s.thread(f.id).messages.at(-2).agentMail.name,'Rose')
+  bridge.receivePersonal(p,{...packet,...receipt,delivery:randomUUID(),sender:randomUUID()})
+  assert.deepEqual(s.thread(f.id).messages.at(-1).agentMail,{name:'',copy:false})
+})
+
 test('demande au repos, un seul départ vers le profil vérifié après perte du reçu, brouillon intact',async t=>{
   const {s,f,p,a,actions,bridge,receipt,packet,calls,events}=await mailbox(t)
   s.draft(f.id,f.version,{text:'Mon brouillon',files:[]})

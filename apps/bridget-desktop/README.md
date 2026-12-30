@@ -41,6 +41,14 @@ Dans **Paramètres > Projets**, choisissez un projet ou l’un de ses dossiers, 
 - **⌘ + Entrée** demande l’arrêt et donne la priorité au texte saisi. Le chevron à droite d’un message en attente fait de même pour ce message. Avec plusieurs messages et une saisie vide, choisissez directement son chevron. Le départ attend la confirmation de l’arrêt.
 - Ouvrez la miniature ou l’icône du PDF pour examiner une pièce en attente. Le menu **…** de la réponse donne accès aux détails et à la vérification du reçu.
 
+Les messages reçus d’un autre agent portent le logo de Bridget et son nom lorsqu’il est connu. Une copie reprise dans une précision reste signalée comme copie. Le chevron sous une longue bulle la réduit à trois lignes. Un second clic restitue tout le texte.
+
+## Ouvrir un document
+
+Le clic droit propose le volet de droite, le navigateur système ou la copie du lien. Maintenez Maj au moment de choisir pour enregistrer votre préférence par type de document. Dans le navigateur, les images et PDF de 12 Mio au maximum s’ouvrent dans un onglet temporaire. Pour conserver le chemin du fichier, utilisez « Copier le lien » dans le fil.
+
+Un chemin extérieur au projet désigne par défaut une copie publiée ou choisie sur cet appareil. Sur le poste du fil, le propriétaire peut aussi publier des rapports dans le fichier privé `published-reports.json` du profil du Bureau. Chaque clé est l’identifiant du projet. Elle associe `alias`, le chemin absolu indiqué dans les liens, à `root`, le chemin absolu réel du dossier de rapports. Seuls les visuels, PDF et pages HTML cités dans une réponse ou une note du même fil sont consultables, en lecture seule. Les sous-dossiers cachés et liens symboliques internes sont exclus. Retirer la clé ferme cet accès aux prochaines lectures. Les copies déjà publiées restent prioritaires.
+
 ## Joindre une capture ou un fichier
 
 Utilisez le trombone ou déposez les fichiers dans la saisie. Le Bureau accepte jusqu’à douze pièces de 32 Mio chacune. Pour un agent du réseau, seuls le texte, les consignes et les références doivent tenir dans les 64 Kio du message. Les petits extraits peuvent y figurer directement.

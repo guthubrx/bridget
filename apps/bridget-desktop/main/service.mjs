@@ -619,7 +619,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       return files
     },
     attach:({id,path})=>workspace.attach(project(id),path,true),
-    preview:({id,path})=>workspace.preview(project(id),path),
+    preview:({id,path,thread})=>workspace.preview(project(id),path,thread),
     readCode:async({id,path,thread,variant})=>{
       const data=await workspace.readCode(project(id),path,variant)
       const row=uuid(thread)&&s.getThread(thread)

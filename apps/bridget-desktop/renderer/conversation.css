@@ -108,6 +108,13 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .bubbleMeta .jobLine svg{flex:none}
 .bubbleMeta .complete svg{color:var(--success,#369a63)}
 .bubbleMeta .jobLine.issue{color:var(--warn)}
+.mailSender{display:flex;align-items:center;gap:6px;color:var(--text-2);font-weight:550;font-size:.8125rem;line-height:1.55;margin-bottom:4px;overflow-wrap:anywhere}
+.mailSender img{flex:none}
+.mine.compactMessage>.mineText{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.bubbleMeta .foldMessage{margin-right:auto;width:24px;height:20px;min-height:0;color:var(--muted)}
+.bubbleMeta .foldMessage[hidden]{display:none}
+.bubbleMeta .foldMessage svg{width:16px;height:16px;stroke-width:1.6}
+.compactMessage .foldMessage svg{transform:rotate(180deg)}
 .jobLine strong{font-weight:535}
 
 /* Même colonne que la demande, sans modifier la hauteur du fil. */

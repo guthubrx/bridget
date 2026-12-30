@@ -4,28 +4,60 @@ import {families,linkType,preferred,rememberLink} from './link-choice.mjs'
 import {fileFor,chooseCopy,hasCopy} from './linked-file.mjs'
 
 const selector='[data-act=sourcePath],[data-act=link],[data-act=showBrowser][data-url],[data-act=file][draggable=true],[data-act=showFile]'
+// Réserver l'onglet pendant le clic. Aucun chemin privé dans l'URL.
+// En cas de refus du poste, rendre la main au fil avec la cause.
 function tab(){
-  const id=crypto.randomUUID()
-  const channel=new BroadcastChannel('document-'+id)
-  const ready=new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>{channel.close();reject(Error('Autorisez les nouveaux onglets pour Bridget.'))},12000)
-    channel.onmessage=e=>{if(e.data==='ready'){clearTimeout(timer);resolve()}}
-  })
-  window.open('./document-tab.html#'+id,'_blank','noopener,noreferrer')
-  return async data=>{await ready;channel.postMessage(data);channel.close()}
+  const target=window.open('about:blank','_blank')
+  if(!target)throw Error('Autorisez les nouveaux onglets pour Bridget.')
+  target.opener=null
+  const doc=target.document
+  doc.title='Ouverture…'
+  doc.body.textContent=doc.title
+  return {
+    close(){if(!target.closed&&target.document===doc)target.close()},
+    async show(data){
+      if(target.closed||target.document!==doc)throw Error('Rouvrez le lien depuis le fil.')
+      doc.title=data.name
+      if(data.type==='html'){
+        // Le lecteur isolé vérifie que le message vient de sa propre fenêtre.
+        // Lancer le module du Bureau dans ce nouvel onglet. Le rapport reste
+        // du texte jusqu'à sa remise au cadre sans accès à la fenêtre parente.
+        const area=doc.createElement('main'),status=doc.createElement('p')
+        status.setAttribute('role','status')
+        area.hidden=true
+        area.textContent=data.text
+        doc.body.style.margin='0'
+        doc.body.replaceChildren(area,status)
+        await new Promise((resolve,reject)=>{
+          const script=doc.createElement('script')
+          script.type='module'
+          script.src=new URL('./document-tab.mjs',import.meta.url).href
+          script.onload=resolve
+          script.onerror=()=>reject(Error('Le lecteur HTML est indisponible. Rouvrez le lien.'))
+          doc.head.append(script)
+        })
+        return
+      }
+      const bytes=data.src||data.pdf?Uint8Array.from(atob(data.pdf||data.src.split(',')[1]),c=>c.charCodeAt(0)):data.text
+      const type=data.pdf?'application/pdf':data.src?data.src.slice(5,data.src.indexOf(';')):'text/plain;charset=utf-8'
+      const url=URL.createObjectURL(new Blob([bytes],{type}))
+      target.location.replace(url)
+      setTimeout(()=>URL.revokeObjectURL(url),3600000)
+    }
+  }
 }
 async function system({type,url,ref}){
   if(type==='web')return api.external({url})
-  const send=browser?tab():null
+  const viewer=browser?tab():null
   try{
     const data=await fileFor(ref)
-    if(!data.pdf&&!data.src&&typeof data.text!=='string')throw Error('Document illisible.')
+    if(type==='image'?!data.src:type==='pdf'?!data.pdf:typeof data.text!=='string')throw Error('Ce document est illisible. Vérifiez le format du fichier.')
     if(type==='html'&&new TextEncoder().encode(data.text).length>2097152)throw Error('Cette page dépasse 2 Mio.')
     const content={type,name:data.name,text:data.text,src:data.src,pdf:data.pdf}
-    if(send)return send(content)
+    if(viewer)return await viewer.show(content)
     return api.openDocument(content)
   }catch(error){
-    if(send)await send({error:error.message})
+    viewer?.close()
     throw error
   }
 }
