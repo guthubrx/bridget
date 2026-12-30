@@ -18,7 +18,7 @@ const busy=new Set(['prepared','emitted','accepted','working','decision','paused
 // Refus décidés avant toute création de mission : aucun agent n'a démarré.
 const sureRefusals=new Set(['delegation_grant_required','development_grant_required','permission_not_inherited',
   'cwd_outside_parent_grant','cwd_outside_parent_project','cwd_unavailable','routing_candidate_unavailable','provider_quota_exhausted',
-  'child_requests_reviewer_unsupported','project_preparation_git_remote_missing','delegations_halted','referent_paused','effort_unavailable','model_unavailable','resume_task_active'])
+  'child_requests_reviewer_unsupported','project_preparation_git_remote_missing','delegations_halted','referent_paused','effort_unavailable','model_unavailable','resume_task_active','resume_identity_conflict'])
 const capacityRefusals=new Set(['task_limit','resource_saturated','worker_unavailable'])
 const LAST_WORDS_MS=3000
 // Un repère de lecture obtenu après le départ peut sauter le début du travail.

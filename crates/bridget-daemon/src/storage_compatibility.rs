@@ -23,8 +23,8 @@ const MODEL_OPTIONS: &str = "delegation.model_options.v1";
 const PROVIDER_ACCOUNTS: &str = "launch.provider_account.v1";
 const WORKER_CAPACITY: &str = "worker.store.capacity.v2";
 const SPECIALIST_REQUESTS: &str = "specialists.requests.v1";
-// Le lecteur sait sélectionner la mission et l'instance d'une adresse
-// conservée. Ce format ne sera écrit qu'après activation de ce lecteur.
+// Les missions successives peuvent désormais partager une adresse. Seuls
+// les lecteurs qui connaissent cette sélection peuvent servir de retour.
 const STABLE_AGENT_HISTORY: &str = "delegation.stable_agent_history.v1";
 // Les prepared222 ne peuvent être remis que par leur autorité épinglée.
 // Un ancien drain qui ignore cette garde ne constitue pas un lecteur compatible.
@@ -46,6 +46,7 @@ const FORMATS: &[&str] = &[
     // Jusqu'à 1024 lignes de modèles, au lieu de 512, tous comptes réunis.
     "registry.model_catalog_1024.v1",
     SPECIALIST_REQUESTS,
+    STABLE_AGENT_HISTORY,
     WORKER_CAPACITY,
     WORKTREE,
     COMMIT_VIEW,
@@ -123,12 +124,7 @@ fn report(nonce: &str) -> Result<Report, String> {
         version: 1,
         nonce: nonce.into(),
         image_sha256: format!("{:x}", hash.finalize()),
-        reads: FORMATS
-            .iter()
-            .copied()
-            .chain([STABLE_AGENT_HISTORY])
-            .map(str::to_owned)
-            .collect(),
+        reads: FORMATS.iter().map(|f| (*f).into()).collect(),
         writes: FORMATS.iter().map(|f| (*f).into()).collect(),
     })
 }
@@ -184,6 +180,33 @@ mod tests {
         serde_json::json!({"version":1,"nonce":"a".repeat(32),"image_sha256":"b".repeat(64),
             "reads":FORMATS,"writes":FORMATS})
     }
+    #[test]
+    fn stable_history_rejects_rollback_before_the_compatible_reader() {
+        let mut old = fixture();
+        old["reads"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|value| value != STABLE_AGENT_HISTORY);
+        old["writes"] = old["reads"].clone();
+        assert!(!validate(
+            &serde_json::to_vec(&old).unwrap(),
+            &"a".repeat(32),
+            &"b".repeat(64)
+        ));
+        old["reads"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(STABLE_AGENT_HISTORY));
+        assert!(
+            validate(
+                &serde_json::to_vec(&old).unwrap(),
+                &"a".repeat(32),
+                &"b".repeat(64)
+            ),
+            "le lecteur de la première livraison peut revenir sans écrire le nouveau format"
+        );
+    }
+
     #[test]
     fn spec244_retour_exige_les_deux_files_durables() {
         for format in ["wrapper.delivery_spool.v1", "wrapper.reply_outbox.v1"] {

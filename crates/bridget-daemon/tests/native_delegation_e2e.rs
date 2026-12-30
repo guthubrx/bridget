@@ -2593,7 +2593,7 @@ fn wait_closed339(f: &Fixture, id: &str) {
 }
 
 #[test]
-fn resume339_e2e_claude_nouvel_enfant_meme_conversation() {
+fn resume339_e2e_claude_meme_agent_meme_conversation() {
     let mut f = Fixture::new_with_provider(15, true, None, false);
     let mut parent = support::register_agent_as(&support::socket(&f.root), PARENT, INSTANCE);
     f.human_grant();
@@ -2619,7 +2619,11 @@ fn resume339_e2e_claude_nouvel_enfant_meme_conversation() {
     assert_eq!(status["session_resumed"], true);
     assert_eq!(status["round"], 1);
     assert_eq!(status["result"], "fixture-153-result-2");
-    assert_ne!(source["child"], status["child_agent_id"]);
+    assert_eq!(source["child"], status["child_agent_id"]);
+    assert_ne!(
+        source["child_instance"],
+        native_task152(&f, new_id)["child_instance"]
+    );
     assert_eq!(native_task152(&f, id), source);
     let events = f.evidence();
     let starts = events

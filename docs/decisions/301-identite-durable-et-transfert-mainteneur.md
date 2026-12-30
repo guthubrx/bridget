@@ -1,6 +1,6 @@
 # Identité durable et transfert du mainteneur
 
-Statut proposé, 30 décembre 2026. Décision de François de conserver une adresse fixe pour chaque agent créé et de transférer le rôle de mainteneur par un clic droit et une confirmation unique.
+Décision validée le 30 décembre 2026. Décision de François de conserver une adresse fixe pour chaque agent créé et de transférer le rôle de mainteneur par un clic droit et une confirmation unique.
 
 ## Constat
 

@@ -197,6 +197,22 @@ pub fn submit_spawn(
     )
 }
 
+/// Le daemon a attesté la reprise du même agent arrêté, avec une commande
+/// distincte et une définition fraîchement contrôlée.
+pub(crate) fn submit_native_relaunch(
+    supervisor: &FleetSupervisor,
+    registry: &AgentRegistry,
+    source: &SourceEnvironment,
+    order: &SpawnOrder,
+    now: i64,
+    recovering: bool,
+    hosts: &SpawnHosts,
+) -> Result<SpawnDecision, FleetError> {
+    submit_spawn_with_policy(
+        supervisor, registry, source, order, now, recovering, hosts, true, false,
+    )
+}
+
 /// Le moteur projet a été retiré. Une référence historique n'est ni effacée
 /// ni interprétée comme une autorisation de lancement sur l'hôte.
 fn reject_removed_project(

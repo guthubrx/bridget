@@ -6746,6 +6746,7 @@ fn auto_terminal_refusal_code(code: &str) -> Option<&str> {
             | "neutral_context_options_invalid"
             | "neutral_context_requires_claude"
             | "resume_task_unavailable"
+            | "resume_identity_conflict"
             | "resume_task_active"
             | "resume_workspace_missing"
             | "resume_session_missing"
@@ -8795,6 +8796,12 @@ fn failure(code: &str) -> Value {
         let recovery = "Corrigez le champ indiqué dans brief. Chaque référence kind=file exige label, host et un path absolu ; un dossier est accepté et aucune source n'est ouverte par cette validation. Ce refus intervient avant tout nouvel enregistrement ; il ne tranche pas une ancienne issue inconnue. Conservez la tâche existante et vérifiez ses rondes avec bridget_task_status. Après confirmation du refus et de l'absence de ronde admise pour cette request_id, une enveloppe corrigée utilise une nouvelle request_id de continuation sur la même tâche. Un rejeu strict conserve sa clé et tous ses paramètres. Les autres travaux autorisés suivent leur propre état.";
         return json!({"status":"refused","code":"brief_invalid","message":message,
             "detail":{"message":message,"recovery":recovery,"scope":"this_request"}});
+    }
+    if code == "resume_identity_conflict" {
+        let message =
+            "Plusieurs anciennes adresses de cette conversation ont encore un mandat actif.";
+        let recovery = "Ouvrez le catalogue des spécialistes et vérifiez le titulaire attendu. Demandez à l'administrateur de transférer ou retirer les mandats concernés avant de reprendre cette conversation. Aucun droit n'a été fusionné ; les autres travaux autorisés suivent leur propre état.";
+        return json!({"status":"refused","code":code,"message":message,"detail":{"message":message,"recovery":recovery,"scope":"this_request"}});
     }
     if code == "workspace_preflight_technical" || code.starts_with("workspace_preflight_technical:")
     {
@@ -15340,13 +15347,15 @@ fn start_remote_task_with(
             }
             candidate.lease
         } else {
-            let submission = if recovery.is_some()
-                && st
-                    .fleet
-                    .desired_entry(&task.child)
-                    .map_err(|e| e.to_string())?
-                    .is_some_and(|entry| entry.lifecycle_state == DesiredLifecycleState::Stopped)
-            {
+            let submission = if session_resume::needs_stable_relaunch(&st, &task)?
+                || recovery.is_some()
+                    && st
+                        .fleet
+                        .desired_entry(&task.child)
+                        .map_err(|e| e.to_string())?
+                        .is_some_and(|entry| {
+                            entry.lifecycle_state == DesiredLifecycleState::Stopped
+                        }) {
                 st.fleet.request_relaunch(&order, now)
             } else {
                 st.fleet.request_spawn(&order, now)
@@ -17442,6 +17451,10 @@ fn admit_delegate(
             }
             _ => crate::delegation::NO_DEADLINE,
         };
+        let child = match &resumed {
+            Some(source) => session_resume::stable_agent(st, source)?,
+            None => Uuid::new_v4().to_string(),
+        };
         let record = Task {
             service_tier,
             roadmap_ref,
@@ -17474,7 +17487,7 @@ fn admit_delegate(
             effective_posture,
             definition: scoped.resolved_definition(agent_type)?,
             cwd: frozen_cwd.to_string_lossy().into_owned(),
-            child: Uuid::new_v4().to_string(),
+            child,
             child_instance: None,
             mission: Uuid::new_v4().to_string(),
             mission_deadline_at: None,
@@ -18953,7 +18966,12 @@ fn spawn_task(st: &mut DaemonState, task: &mut Task) -> Result<(), String> {
         searched_on: st.host.clone(),
         requested_from: st.host.clone(),
     };
-    match crate::lifecycle::submit_spawn(
+    let launch = if session_resume::needs_stable_relaunch(st, task)? {
+        crate::lifecycle::submit_native_relaunch
+    } else {
+        crate::lifecycle::submit_spawn
+    };
+    match launch(
         &st.fleet,
         &registry,
         &st.source_env,
