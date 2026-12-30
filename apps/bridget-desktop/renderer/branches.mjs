@@ -308,6 +308,7 @@ export function startBranches(){
         if(r?.requested)return toast('Arrêt demandé. Envoi dès l’arrêt effectif.')
         if(r?.alreadyReceived)return
         if(r?.paused)return toast('Copie refusée. Le texte reste en pause, sans renvoi automatique.')
+        if(r?.waitingForSession)return toast('Message en file. Il partira automatiquement dès que la session précédente sera terminée. Inutile de le renvoyer.')
         if(r?.waitingForReceipt)return toast('Le Bureau attend la confirmation du message précédent. Votre message reste en file, inutile de le renvoyer.')
         toast(r?.later?'Le moteur a gardé ce message pour le tour suivant.':r?.sent?'Transmission demandée. La lecture reste à confirmer.':'Remise à vérifier. Rien n’est renvoyé.',r?.sent===false)
       }finally{if(el?.isConnected)el.disabled=false}

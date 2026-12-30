@@ -29,6 +29,7 @@ export function messageCaption(j){
 
 export function heldCaption(row,control){
   if(row.state==='unknown'||row.note)return 'Bloqué · '+(row.note||'Remise à vérifier')
+  if(row.next_choice?.pendingTask)return row.state==='sending'?'Vérification de la session':'En file · Envoi automatique à la fin de la session précédente'
   if(row.state==='sending')return 'Envoi'
   if(control?.requested)return 'Envoi · Arrêt demandé'
   if(control&&row.next_choice?.after===control.id)return 'Envoi · Nouveau modèle après la réponse'

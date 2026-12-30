@@ -992,3 +992,16 @@ test('une reprise de la file refuse une identité différente même après arrê
   assert.equal(b.started().length,1)
   assert.equal(b.s.waiting.first(b.f.id).text,b.request.text)
 })
+test('Envoyer maintenant confirme la file si la session précédente travaille encore',async t=>{
+  const b=await pendingSession(t)
+  b.actions.pause=10000
+  const expected={thread:b.f.id,target:b.f.target,text:b.request.text,control:null,recipient:b.actions.deliveryChoice(b.f.id)}
+  const result=await b.actions.held({id:b.key,operation:'now',expected},{fromClient:true})
+  assert.deepEqual(result,{waitingForSession:true})
+  assert.equal(b.s.waiting.first(b.f.id).state,'held')
+  assert.equal(b.started().length,1)
+  b.sim.extra.factual_summary.stop_confirmed=true
+  await b.actions.release(b.f.id)
+  assert.equal(b.started().length,2)
+  assert.equal(b.started()[1][1].request_id,b.key)
+})
