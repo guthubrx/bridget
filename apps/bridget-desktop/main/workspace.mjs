@@ -12,7 +12,7 @@ import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
 import { PieceUploads,checkFilename,checkContent,isImage } from './piece-uploads.mjs'
 import { documentLimit,linkType } from '../renderer/link-choice.mjs'
-import { isVisual,safeRelative } from '../renderer/code-text.mjs'
+import { isVisual,safeRelative,isReportText,isMarkdown,reportTarget,markdownLinks } from '../renderer/code-text.mjs'
 import { storedLimit,imageLimit,downloadSize,checkFileCount,pieceLimit,fileCount } from '../renderer/piece-limits.mjs'
 import { digest,unpack } from './history.mjs'
 import { PieceDelivery } from './piece-delivery.mjs'
@@ -160,34 +160,44 @@ export class Workspace {
     }
     return false
   }
-  async report(p,path,thread,notPublished){
+  async publishedReports(){
+    const rules=await bounded(join(dirname(this.dir),'published-reports.json'),65536)
+      .then(data=>JSON.parse(data.toString('utf8'))).catch(()=>null)
+    const directory=value=>typeof value==='string'&&isAbsolute(value)&&value!==sep&&resolve(value)===value
+    return new Map(Object.entries(rules||{}).filter(([,rule])=>directory(rule?.root)&&directory(rule?.alias)))
+  }
+  async report(p,path,thread,notPublished,parent){
     // Publication locale en lecture seule. La racine réelle est fixée sur
     // le poste et indépendante de l'alias cité et des réglages du fil.
     const unavailable=notPublished||'Ce document est hors du projet. Choisissez une copie depuis le menu du lien.'
     requireThat(uuid(thread)&&this.store.one('SELECT 1 FROM threads WHERE id=? AND project=?',thread,p.id),unavailable)
-    const rules=await bounded(join(dirname(this.dir),'published-reports.json'),65536)
-      .then(data=>JSON.parse(data.toString('utf8'))).catch(()=>null)
-    const rule=rules?.[p.id]
-    const directory=value=>typeof value==='string'&&isAbsolute(value)&&value!==sep&&resolve(value)===value
-    requireThat(directory(rule?.root)&&directory(rule?.alias),unavailable)
+    const rule=(await this.publishedReports()).get(p.id)
+    requireThat(rule,unavailable)
     const base=[rule.alias,rule.root].find(root=>path.startsWith(root+sep))
     requireThat(base&&safeRelative(path.slice(base.length+1)),unavailable)
     // Un nom deviné, un extrait de commande ou le texte de la demande ne
     // suffisent pas. Retrouver la citation exacte dans une réponse du fil.
-    requireThat(this.citedReport(thread,path),unavailable)
+    if(parent!==undefined){
+      requireThat(typeof parent==='string'&&parent.length<=4096&&isMarkdown(parent),unavailable)
+      const {text}=await this.report(p,parent,thread)
+      const links=text.matchAll(markdownLinks())
+      requireThat(links.some(([,,angled,plain])=>reportTarget(parent,angled||plain)===path),
+        'Ce lien ne figure plus dans le bilan. Rouvrez le bilan depuis le message.')
+    }else requireThat(this.citedReport(thread,path),unavailable)
     const full=join(rule.root,path.slice(base.length+1))
     const missing='Ce rapport est introuvable sur le poste du fil. Vérifiez le lien auprès de l’expéditeur.'
     requireThat(await realpath(full).catch(()=>null)===full,missing)
     const bytes=await bounded(full,documentLimit(linkType(path)))
     requireThat(await realpath(full).catch(()=>null)===full,missing)
     const data=describe(basename(full),bytes)
-    requireThat(data.src?isImage(bytes):data.pdf||data.text!==undefined&&linkType(path)==='html','Le format du document ne correspond pas au lien.')
+    requireThat(data.src?isImage(bytes):data.pdf||data.text!==undefined&&(linkType(path)==='html'||isReportText(path)),'Le format du document ne correspond pas au lien.')
     return {path,...data}
   }
-  async preview(p,path,thread){
+  async preview(p,path,thread,parent){
     // Priorité à la copie publiée, même si le document a changé depuis.
     if(typeof path==='string'&&isAbsolute(path)){
-      requireThat(path.length<=4096&&/\.(?:png|jpe?g|gif|webp|pdf|html?)$/i.test(path),'Visuel non reconnu.')
+      requireThat(path.length<=4096&&(isVisual(path)||isReportText(path)),'Visuel non reconnu.')
+      if(parent!==undefined||isReportText(path))return this.report(p,path,thread,undefined,parent)
       const source='citation:'+createHash('sha256').update(path).digest('hex')
       const row=this.store.one('SELECT file FROM file_sources WHERE project=? AND source=?',p.id,source)
       if(!row)return this.report(p,path,thread)

@@ -3,7 +3,7 @@ import { all,state as s,register,go,toast,fail,agent } from './ui.mjs'
 import { stations,documentAction } from './client.mjs'
 import { here,opened,checkTile,destination,caption } from './tiles.mjs'
 import { same,token,leaves,selection,lookup } from './board.mjs'
-import { citedDocument,safeRelative,visualPath } from './code-text.mjs'
+import { citedDocument,safeRelative,visualPath,reportTarget,isVisual } from './code-text.mjs'
 import { createBrowser } from './browser-tile.mjs'
 import { createReader } from './code-reader.mjs'
 import { createPreview,watchFiles } from './code-preview.mjs'
@@ -79,6 +79,12 @@ export function documentRef(el){
     if(!safeRelative(el.dataset.id))throw Error('Ce chemin n’est pas accessible dans le projet.')
     return visualPath(el.dataset.id,s.p.root)?{post:base.post,id:base.id,kind:'visual',path:el.dataset.id}:{...base,kind:'file',path:el.dataset.id,line:1}
   }
+  const report=docEntry(el)?.ref
+  if(report?.kind==='report'){
+    const path=reportTarget(report.path,el.dataset.id)
+    if(!path)throw Error('Ce lien ne désigne pas un fichier du bilan.')
+    return {...report,kind:isVisual(path)?'visual':'report',parent:report.path,path}
+  }
   const doc=citedDocument(el.dataset.id,s.p,s.projects,s.f.id)
   if(!doc)throw Error('Chemin non reconnu. Vérifiez le lien dans le message.')
   return {post:base.post,...doc,...(doc.kind==='visual'?{thread:base.thread}:{})}
@@ -94,7 +100,7 @@ export function startDocuments(root,layout,display,open){
     if(layout()!==b)return
     const slot=lookup(b,ref)
     const cells=leaves(b)
-    const preview=r=>['visual','textCopy','html'].includes(r.kind)||r.kind==='file'&&!r.thread
+    const preview=r=>['visual','textCopy','report','html'].includes(r.kind)||r.kind==='file'&&!r.thread
     const reuse=(preview(ref)||ref.event)?cells.findIndex(cell=>preview(selection(cell))):-1
     await open(ref,slot?.index??(reuse>=0?reuse:b.focus),slot||reuse>=0||cells.length>=4?'center':'right')
     if(reload===true&&slot)await items.get(token(ref))?.reload?.()

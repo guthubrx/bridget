@@ -5,6 +5,18 @@ export function safeRelative(path){
     path.split('/').every(part=>part&&!part.startsWith('.'))
 }
 export const isVisual=path=>/\.(?:png|jpe?g|webp|gif|pdf|html?)$/i.test(path)
+export const isMarkdown=path=>/\.(?:md|markdown)$/i.test(path)
+export const markdownLinks=()=>/!?\[([^\]\n]{1,250})\]\((?:<([^<>\r\n]{1,2048})>|([^)\s]{1,2048}))\)/g
+export const isReportText=path=>isMarkdown(path)||/\.(?:txt|csv|tsv|json|log|patch|diff|rs)$/i.test(path)
+// Un seul niveau de pièces liées au bilan. Le poste vérifie à nouveau
+// la citation et la racine de publication à chaque ouverture.
+export function reportTarget(parent,value){
+  const pos=parsePath(value)
+  if(!pos||pos.line!==1||!isMarkdown(parent))return null
+  const path=pos.path.startsWith('/')?pos.path:parent.slice(0,parent.lastIndexOf('/')+1)+pos.path
+  if(!path.startsWith('/')||!safeRelative(path.slice(1))||isMarkdown(path))return null
+  return isVisual(path)||isReportText(path)?path:null
+}
 const lineSuffix=/(?::(\d{1,8})(?::\d+)?|#L(\d{1,8})(?:-L?\d+)?)$/i
 function parsePath(value){
   if(typeof value!=='string'||value.length>4096)return null
@@ -47,6 +59,8 @@ export function citedDocument(value,current,projects,thread){
   // Même poste, racine exacte la plus précise. Jamais de recherche par nom.
   let owner=current
   if(pos.path.startsWith('/')){
+    if(isReportText(pos.path)&&pos.line===1&&current.reportFolders?.some(root=>underRoot(pos,root)))
+      return {id:current.id,kind:'report',thread,path:pos.path}
     owner=null
     for(const project of [current,...projects]){
       const root=project.root

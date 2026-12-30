@@ -128,3 +128,22 @@ test('le volet d’un rapport conserve le fil qui le cite après rechargement',(
   assert.ok(!lookup(board,{...r,thread:'autre'}))
   assert.ok(!lookup(board,{...r,thread:undefined}))
 })
+
+test('un bilan garde son fil et ses pièces en lecture seule sous un projet parent',async()=>{
+  const {citedDocument,reportTarget}=await import('../renderer/code-text.mjs')
+  const current={id:'projet',root:'/sources',reportFolders:['/maison/rapports']}
+  const at=value=>citedDocument(value,current,[{id:'maison',root:'/maison'}],'fil')
+  const path='/maison/rapports/jour/Bilan.md'
+  const r={...at(path),post:'atelier'}
+  assert.deepEqual(r,{id:'projet',kind:'report',thread:'fil',path,post:'atelier'})
+  assert.equal(at('/maison/rapports-bis/Bilan.md').kind,'file')
+  assert.equal(at('/sources/README.md').kind,'file')
+  const img={...r,kind:'visual',parent:path,path:reportTarget(path,'./vue%201.png')}
+  assert.equal(img.path,'/maison/rapports/jour/vue 1.png')
+  const board=place(place(single({post:'atelier',id:'fil'}),r,0,'right'),img,1,'center')
+  assert.deepEqual(parseBoard(serializeBoard(board)),board)
+  for(const value of ['../ailleurs.txt','%2e%2e/secret.log','https://site/image.png','file://site/a.pdf','autre.md','.secret.txt','/etc/passwd'])
+    assert.equal(reportTarget(path,value),null,value)
+  assert.throws(()=>single({...img,parent:'/ailleurs/../bilan.md'}))
+  assert.throws(()=>single({...r,thread:undefined}))
+})

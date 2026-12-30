@@ -3,7 +3,7 @@ import {linkType,documentLimit} from './link-choice.mjs'
 
 // Une copie choisie ici reste sur cet appareil jusqu'au rechargement du Bureau.
 const selected=new Map()
-const key=r=>JSON.stringify([r.post,r.id,r.path,r.thread??null])
+const key=r=>JSON.stringify([r.post,r.id,r.path,r.thread??null,r.parent??null])
 export const hasCopy=r=>selected.has(key(r))
 export async function fileFor(r){
   const copy=selected.get(key(r))
@@ -11,7 +11,7 @@ export async function fileFor(r){
     if(!copy)throw Error('Le message contient seulement le chemin du fichier. Pour le lire ici, choisissez une copie sur cet appareil.')
     return copy
   }
-  const data=copy||await readOnStation(r.post,'preview',{id:r.id,path:r.path,...(r.thread?{thread:r.thread}:{})})
+  const data=copy||await readOnStation(r.post,'preview',{id:r.id,path:r.path,...(r.thread?{thread:r.thread}:{}),...(r.parent?{parent:r.parent}:{})})
   if(data?.src&&!/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(data.src))throw Error('Image non reconnue.')
   if(!data||data.path!==r.path)throw Error('Le poste ne confirme pas ce fichier.')
   if(r.kind==='visual'&&data.text!==undefined&&!/\.html?$/i.test(r.path))throw Error('Image non reconnue.')
