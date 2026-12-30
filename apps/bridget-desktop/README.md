@@ -35,7 +35,7 @@ Dans **Paramètres > Projets**, choisissez un projet ou l’un de ses dossiers, 
 
 ## Intervenir pendant une réponse
 
-- Dans la mosaïque, cliquez dans la zone voulue. Les autres zones conservent leur mise en forme et leur position de lecture. Seule la zone active permet d’agir.
+- En mosaïque, chaque conversation visible conserve sa boîte de message, ses pièces et ses attentes. Cliquez dans la boîte du destinataire pour écrire. Les autres fils continuent de montrer les réponses et le travail en cours sans déplacer votre lecture. Le passage à un autre poste vérifie la connexion et conserve les brouillons avant de changer de poste.
 - Le carré blanc dans le bouton rouge demande l’arrêt de la réponse identifiée sur ce poste. Confirmez le destinataire. Le bouton reste indisponible après la demande. Vérifiez le résultat dans le fil. Le brouillon et les messages en attente sont conservés.
 - Pendant le travail, **Entrée** ou la flèche d’envoi complète la consigne quand le destinataire le permet. Si des messages attendent déjà, le nouveau garde sa place dans la file. Les pièces jointes attendent aussi.
 - **⌘ + Entrée** demande l’arrêt et donne la priorité au texte saisi. Le chevron à droite d’un message en attente fait de même pour ce message. Avec plusieurs messages et une saisie vide, choisissez directement son chevron. Le départ attend la confirmation de l’arrêt.

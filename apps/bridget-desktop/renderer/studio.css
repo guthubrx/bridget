@@ -131,6 +131,14 @@
 .tileTab .ico.bt svg{width:13px}
 .tileTab span,.tileTab small,.tileRead header b,.tileChoice span>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tileRead{position:relative;cursor:pointer}
+.paneBox:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--tint)}
+.paneBox textarea{height:54px}
+.paneBox .footbar{min-height:33px}
+.paneBox .send.bt:enabled{color:var(--ink);background:var(--hover);border:1px solid var(--border-strong)}
+.paneBox .send.bt:enabled:hover{color:var(--accent);border-color:currentColor}
+.paneQueue,.panePieces{max-height:min(96px,12vh);overflow:auto}
+.panePending,.panePieces{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:.8125rem;padding:4px}
+.panePending span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tileRead:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
 .tileRead header{padding:10px 15px;border-bottom:1px solid var(--border);font-size:.8125rem;gap:10px;justify-content:space-between}
 .tileRead header span{flex:none;font-size:.6875rem;color:var(--accent)}
@@ -140,6 +148,9 @@
 .tileLine.fromMe{margin-left:auto;max-width:81%;width:fit-content;padding:11px 15px;border-radius:14px 14px 4px 14px;background:var(--surface-raised,var(--surface));border:var(--line)}
 .tileLine small,.tileRead small,.tileChoice small{font-size:.75rem;line-height:1.4;color:var(--muted)}
 .tileLine .gk-prose{margin-top:7px}
+.tileProgress.transcript{margin:0 0 20px;width:100%;padding:0;overflow-wrap:anywhere;cursor:text;user-select:text}
+.tileHistory .partial{margin:10px 0 20px}
+.tileProgress .story+.liveStatus{margin-top:7px}
 .tileLine :is(.gk-chip-file,.urlLink){cursor:pointer}
 .tileLine .tileNotice{margin:0;color:var(--muted);font-size:.8125rem}
 .tileAttachment{gap:6px;font-size:.75rem}

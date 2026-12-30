@@ -208,7 +208,7 @@ function liveDuration(ms){
   return (seconds>=3600?Math.floor(seconds/3600)+' h ':'')+
     (seconds>=60?minutes+' min ':'')+seconds%60+'s'
 }
-function liveStatus(j,count=0){
+export function liveStatus(j,count=0){
   const machine=j.details.machine
   const station=machine==='monordinateur'?'Mac':machine&&displayMachine(machine)
   const info=[station,count&&count+(count===1?' opération':' opérations')].filter(Boolean).join(' - ')
@@ -354,7 +354,7 @@ function active(j){
   return '<article class="job" data-job="'+esc(j.key)+'">'+
     (reason?'<p class="reason">'+esc(reason)+'</p>':'')+
     (j.phase==='working'&&j.details.durationWarning?'<p class="note" role="status">Le seuil de '+esc(secondsLabel(j.details.durationWarning))+' est atteint. Le travail continue.</p>':'')+
-    publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||'')+'</div>'+
+    publicActivity(j)+'<div class="partial">'+esc(s.streams.get(j.key)||j.partialText||'')+'</div>'+
     (j.details.pending||[]).map(p=>'<div class="need">'+icon('MessageCircleQuestion',15)+esc(p.summary||'Autorisation demandée')+'</div>').join('')+
     '<div class="line wrap jobActions">'+
     (intervention?button('receipt','MessageCircleQuestion','Examiner la demande','Ouvrir les décisions demandées.','small ask',j.key):'')+
@@ -366,7 +366,7 @@ function active(j){
 const hour=ts=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
 let echo=echoes({messages:[],jobs:[]})
 // Le statut suit la demande. Les motifs et les actions restent sous la bulle.
-function bubbleStatus(j){
+export function bubbleStatus(j){
   if(!j)return ''
   const problem=messageLabel(j)==='Bloqué'
   const symbol=problem?'CircleAlert':j.phase==='cancelled'?'CircleStop':storedOnly(j)?'Archive':
@@ -1075,7 +1075,7 @@ export function startConversation(){
   startSelection(speakMessage)
   // Ne pas reconstruire le fil ni replier un outil pour actualiser la durée.
   setInterval(()=>{
-    if(!document.hidden)for(const el of all('.feed [data-since]')){
+    if(!document.hidden)for(const el of all('.feed [data-since],.tileHistory [data-since]')){
       const prefix=el.dataset.sincePrefix||'Depuis '
       const elapsed=Math.max(0,Date.now()-Number(el.dataset.since))
       el.textContent=el.hasAttribute('data-compact')?liveDuration(elapsed):prefix+duration(elapsed)

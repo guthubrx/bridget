@@ -128,10 +128,18 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
   const local=new Local(workspace,{cli,env,sharedVoice:sharedSpeech(voiceKit),audioCacheDir:join(dir,'audio-cache'),isSilenioProtected,isSilenioLocalMasked})
   const links=new Links(s)
   let stopping=false,prompt=null,preparing=null,draining=null
+  // Les postes voisins reçoivent uniquement un signal de changement.
+  // Renvoyer le texte provisoire avec la lecture autorisée du fil concerné.
+  const partials=new Map()
   const safeEmit=msg=>{
     if(stopping)return
-    if(msg.type==='chunk'&&msg.key)tracer?.markJobChunk?.(msg.key)
-    else if(msg.type==='job'&&msg.key)tracer?.markJobPhase?.(msg.key,msg.phase)
+    if(msg.type==='chunk'&&msg.key){
+      tracer?.markJobChunk?.(msg.key)
+      if(msg.thread&&typeof msg.text==='string')partials.set(msg.key,{thread:msg.thread,text:msg.text})
+    }else if(msg.type==='job'&&msg.key){
+      tracer?.markJobPhase?.(msg.key,msg.phase)
+      if(msg.phase!=='working')partials.delete(msg.key)
+    }
     emit(msg)
   }
   const bridge=new Bridge({store:s,binary,cli,env,emit:msg=>{
@@ -170,7 +178,12 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     if(!row.archived&&row.custody==='active'){
       try{offlineRecipient=actions.deliveryChoice(id)}catch{ /* pas de remise automatique */ }
     }
-    return {...row,immediateSend:true,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs:row.jobs.map(publicJob),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
+    const jobs=row.jobs.map(publicJob)
+    for(const job of jobs){
+      const partial=partials.get(job.key)
+      if(partial?.thread===id&&job.phase==='working'&&job.kind==='local')job.partialText=partial.text
+    }
+    return {...row,immediateSend:true,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs,asleep:asleep(row),unread:before||around?[]:s.unread(id)}
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){
