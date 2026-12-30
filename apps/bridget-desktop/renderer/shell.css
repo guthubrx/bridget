@@ -185,7 +185,7 @@ details:not([open])>:not(summary){display:none!important}
 .day{display:flex;align-items:center;gap:12px;color:var(--muted);margin:0 0 17px}
 .day:before,.day:after{content:'';flex:1;height:1px;background:var(--border)}
 .day .bt{font-size:.71875rem;font-weight:480;height:25px}.day svg{width:14px}
-.mine{margin:0 0 22px auto;max-width:81%;width:fit-content;padding:11px 15px;border-radius:14px 14px 4px 14px;background:var(--surface-raised,var(--surface));border:var(--line);color:var(--text-strong,var(--text))}
+.mine,.questionPreview{margin:0 0 22px auto;max-width:81%;width:fit-content;padding:11px 15px;border-radius:14px 14px 4px 14px;background:var(--surface-raised,var(--surface));border:var(--line);color:var(--text-strong,var(--text))}
 .mineText{white-space:normal;line-height:1.6}
 .mineText :not(pre)>code{font-family:var(--mono);font-size:.87em;padding:.12em .38em;border-radius:5px;background:var(--code-bg,var(--sub));border:1px solid var(--code-border,var(--border));color:var(--text-strong,var(--text))}
 .by{display:flex;align-items:center;gap:8px;margin:12px 0 6px;font-size:.8125rem;color:var(--muted)}.by .ava{width:22px;height:22px;font-size:.625rem;border-radius:6px}

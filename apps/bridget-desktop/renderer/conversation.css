@@ -92,6 +92,17 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .bubbleMeta .complete svg{color:var(--success,#369a63)}
 .bubbleMeta .jobLine.issue{color:var(--warn)}
 .jobLine strong{font-weight:535}
+
+/* Même colonne que la demande, sans modifier la hauteur du fil. */
+.questionPin{position:sticky;top:0;height:0;z-index:4;overflow-anchor:none;visibility:hidden}
+.questionPin.pinned{visibility:visible}
+.questionDock{padding:8px 0;background:var(--canvas,var(--bg));position:relative}
+.questionDock::after{content:"";position:absolute;inset:100% 0 auto;height:12px;background:linear-gradient(var(--canvas,var(--bg)),transparent);pointer-events:none}
+.questionPreview{margin-bottom:0;padding-block:8px}
+.questionText{white-space:pre-wrap;line-height:1.6;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.questionDock.expanded .questionText{display:block;max-height:min(32vh,16rem);overflow:auto}
+.questionPreview .bt{margin-right:auto;font-size:.75rem;height:22px;padding:0 3px;color:var(--accent);font-weight:550}
+.questionPreview .bt[hidden]{display:none}
 .job .reason{font-size:.8125rem;margin:6px 0}
 .job .need{display:flex;align-items:center;font-size:.8125rem;gap:8px;margin-top:8px}
 .jobActions{margin:10px 0}
@@ -102,7 +113,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
  .answer{padding-left:0}
  .answerActions{gap:2px}
  .transcript,.responseText{font-size:.875rem}
- .mine{max-width:92%}
+ .mine,.questionPreview{max-width:92%}
  .by{margin-bottom:11px}
  #desktop .route{padding:0 3px}
  #desktop .footbar .routebox{max-width:calc(100% - 112px)}
