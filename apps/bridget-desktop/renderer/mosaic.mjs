@@ -2,7 +2,7 @@ import { $,all,state as s,api,agent,icon,esc,button,dialog,register,go,doAction,
 import { startDocuments,attachDocuments,docSelector,documentRef,keepEdits } from './documents.mjs'
 import { stations,changeStation,readOnStation,beginView,viewEpoch } from './client.mjs'
 import { activeRef,activate,leaves,neighbour,parseBoard,place,remove,openThread,resize,same,selection,serializeBoard,single,token } from './board.mjs'
-import { caption,here,opened,checkTile,mountTiles,rememberTiles,startTiles,tileEvent } from './tiles.mjs'
+import { anticipate,caption,here,opened,checkTile,mountTiles,rememberTiles,startTiles,tileEvent } from './tiles.mjs'
 import { readingPage,rememberReading,restoreReading,followEndOnResize } from './reading.mjs'
 import { startPaneDraft } from './pane-draft.mjs'
 
@@ -70,7 +70,7 @@ function tree(node,cells,path=''){
 }
 export function leavingPane(){
   const item=opened(),feed=$('.feed',chat)
-  previousPane=item?{key:token(item),row:s.f}:null
+  previousPane=item?{key:token(item),row:s.f,body:$('.transcript',feed)}:null
   if(item)rememberReading(token(item),feed,s.f.hasNewer)
 }
 export function panePage(id){
@@ -423,6 +423,20 @@ export function startMosaic(){
     root.classList.toggle('tileMedium',width>=626&&width<=995)
   }).observe(root)
   startTiles()
+  // Anticiper seulement le bouton sur lequel le pointeur s'arrête.
+  let timer
+  document.addEventListener('pointerover',event=>{
+    clearTimeout(timer)
+    const el=event.target.closest('[data-act=agent],[data-act=tileFocus]')
+    if(!el||event.pointerType!=='mouse')return
+    timer=setTimeout(()=>{
+      if(!el.isConnected||!el.matches(':hover'))return
+      if(el.dataset.act==='agent')return anticipate(agent(el.dataset.id)?.latest)
+      const [index,tab]=pathParts(el.dataset.id)
+      const ref=board&&leaves(board)[index]?.tabs[tab]
+      if(ref&&!ref.kind&&ref.post===here())anticipate(ref.id)
+    },65)
+  })
   startPaneDraft(root,(index,ready)=>display(activate(board,index),ready))
   startDocuments(root,()=>board,slot=>display(activate(board,slot.index,slot.tab)),split)
   dragging()

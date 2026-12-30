@@ -4,7 +4,7 @@ import { $,all,state as s,esc,icon,button,agent,time,done } from './ui.mjs'
 import { current,stations,readOnStation,observePosts } from './client.mjs'
 import { voicePanes } from './follow-voice.mjs'
 import { leaves,token,same,selection } from './board.mjs'
-import { updateRows } from './feed.mjs'
+import { updateRows,carryText,keepReadingText } from './feed.mjs'
 import { echoes } from './echoes.mjs'
 import { readEnvelope,withoutRelay } from './envelope.mjs'
 import { prose,userProse } from './prose.mjs'
@@ -173,6 +173,27 @@ async function read(entry){
 // Une page récente peut revenir de la colonne, d'un onglet masqué ou
 // d'une zone voisine. Sa durée de vie part de la dernière lecture confirmée.
 const recent=new Map()
+// Une seule anticipation à la fois, sans accusé de lecture ni référence
+// d'écriture. La lecture normale reprend si le poste a signalé un changement.
+let pending
+export function anticipate(id){
+  if(!id||s.offline||s.stopping||document.hidden||id===s.f?.id||visibleThread(id))return
+  const post=here(),key=token({post,id})
+  if(readingPage(key).around||pending?.running||pending?.key===key&&performance.now()-pending.at<1500)return
+  const item=pending={key,at:performance.now(),running:true}
+  item.promise=readOnStation(post,'thread',{id,waitingOffset:0}).then(row=>{
+    if(row?.id===id&&!row.offline&&(!post||post===row.hostStation))return row
+  }).catch(()=>null).finally(()=>{item.running=false})
+}
+export function anticipated(id){
+  const item=pending
+  if(!item||item.key!==token({post:here(),id})||performance.now()-item.at>2000||readingPage(item.key).around)return
+  return item.promise.then(row=>{
+    if(pending!==item||s.offline)return
+    pending=null
+    if(row&&!row.archived&&row.custody==='active'&&agent(row.agent)?.generation===row.generation)return row
+  })
+}
 export function rememberThread(row){
   if(!row)return
   const key=token({post:here(),id:row.id})
@@ -200,6 +221,7 @@ export function checkTile(key){const entry=panels.get(key);if(entry)schedule(ent
 export function tileEvent(e){
   const post=e.station??(stations?.id||here())
   if(!['pane-change','peer-stream-down','remote-change','changed','service-ready','job','incoming','chunk','text','stream-disconnected'].includes(e.type))return
+  if(!e.thread||pending?.key===token({post,id:e.thread}))pending=null
   if(e.thread)recent.delete(token({post,id:e.thread}))
   else if(post===here()||e.type==='stream-disconnected')recent.clear()
   for(const item of panels.values()){
@@ -226,11 +248,20 @@ export function tileEvent(e){
     schedule(item)
   }
 }
+// Les éléments de lecture sont privés à ce poste et à ce fil. Ils sont
+// détachés pendant la saisie et réconciliés avant tout nouvel affichage.
+const histories=new Map()
 export function mountTiles(root,board,previous){
   const shown=board?leaves(board).map(selection).filter(r=>!r.kind&&!same(r,opened())):[]
   const wanted=new Set(shown.map(token))
   for(const [key,item] of panels)if(!wanted.has(key)){
     clearTimeout(item.timer)
+    const history=$('.tileHistory',item.host)
+    if(item.ok&&history&&history.childElementCount<=100&&opened()&&token(opened())===key){
+      histories.set(key,history)
+      if(histories.size>3)histories.delete(histories.keys().next().value)
+      keepReadingText(item.r.id,history)
+    }
     panels.delete(key)
   }
   observePosts(shown.map(r=>r.post))
@@ -262,7 +293,14 @@ export function mountTiles(root,board,previous){
       item.label=nameFor(previous.row,r)
     }
     if(item.html){
+      const history=histories.get(key)
+      if(history){
+        histories.delete(key)
+        host.innerHTML='<header></header>'
+        host.append(history)
+      }
       install(host,item.html)
+      carryText(previous.body,$('.tileHistory',host))
       if(item.ok)showPaneDraft(host,item.row,item.label,r.post===here())
       restoreReading(key,$('.tileHistory',host))
     }
