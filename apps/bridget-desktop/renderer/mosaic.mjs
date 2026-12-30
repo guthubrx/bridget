@@ -84,17 +84,18 @@ export function restorePosition(){
 }
 export function markVisible(){
   const f=s.f,host=$('.feed',chat)
-  if(!f||(!f.unread?.length&&!f.unseenReply)||f.hasNewer||s.stopping||s.settingsOpen||s.screen||s.offline||document.hidden||$('#modal')||
+  if(!f||(!f.unread?.length&&!f.unseenReply&&!f.openedMark)||f.hasNewer||s.stopping||s.settingsOpen||s.screen||s.offline||document.hidden||$('#modal')||
      !host?.clientHeight||host.scrollHeight-host.scrollTop-host.clientHeight>42||!same(opened(),board&&activeRef(board)))return
-  const alerts=f.unread?.slice()||[],reply=f.unseenReply
-  const key=JSON.stringify([here(),f.id,alerts,reply])
+  const alerts=f.unread?.slice()||[],reply=f.unseenReply,mark=f.openedMark
+  const key=JSON.stringify([here(),f.id,alerts,reply,mark])
   if(pendingSeen===key)return
   pendingSeen=key
-  api.seen({id:f.id,alerts,reply}).then(()=>{
+  api.seen({id:f.id,alerts,reply,mark}).then(()=>{
     if(s.f!==f)return
     const read=new Set(alerts)
     f.unread=(f.unread||[]).filter(id=>!read.has(id))
-    if(reply){
+    if(reply||mark){
+      delete f.openedMark
       delete f.unseenReply
       doAction('refresh',{keepRevision:true})
     }

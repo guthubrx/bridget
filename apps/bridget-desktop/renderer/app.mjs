@@ -106,6 +106,7 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
       return m.id!==next.id||m.role!==next.role||m.meta?.turn!==next.meta?.turn||m.meta?.steps!==next.meta?.steps
     }))
   if(changed)invalidateThreadReports(f.id)
+  if(before.openedMark===f.unread_mark&&before.openedMark)f.openedMark=before.openedMark
   s.f=f
   availability(f.offline)
   if(resetDraft)mountComposer()
@@ -186,6 +187,8 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   clearEditor()
   s.p=next||null
   s.f=f
+  // Une restauration ou un rafraîchissement ne consomme pas le rappel manuel.
+  if(f&&!restoring&&f.unread_mark)f.openedMark=f.unread_mark
   syncPanes(layout,restoring,priorId)
   availability(f?.offline||s.offline)
   s.termFull=false

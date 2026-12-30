@@ -56,3 +56,40 @@ export function threadActivity(agent,jobs=[],offline=false){
   if(m.role==='assistant'&&status==='completed'&&m.ended>0&&!m.read)return progress.finished
   return null
 }
+
+// Même périmètre pour la commande et pour les repères des dossiers repliés.
+// Les filtres de la colonne ne changent jamais le contenu d’un dossier.
+export function readingScopes(tree){
+  const scopes=new Map()
+  const byId=rows=>new Map(rows.map(row=>[row.id,row]))
+  const agents=byId(tree.agents),projects=byId(tree.projects),groups=byId(tree.groups),labels=byId(tree.labels)
+  const primary=primaryGroups(tree.labels,tree.agentLabels)
+  for(const a of agents.values()){
+    const add=(type,id)=>{
+      const key=type+':'+id
+      if(!scopes.has(key))scopes.set(key,new Set())
+      const scope=scopes.get(key)
+      if(scope.has(a.id))return false
+      scope.add(a.id)
+      return true
+    }
+    const p=projects.get(a.project)
+    if(!p)continue
+    add('project',p.id)
+    if(p.business_project)add('bp',p.business_project)
+    let root=a
+    for(let b=a;b&&b.project===p.id&&add('agent',b.id);b=agents.get(b.parent)){
+      root=b
+      if(b.quick_access)break
+      const parent=agents.get(b.parent)
+      if(!parent?.latest||Number(parent.snoozedUntil)>Date.now())break
+    }
+    let g=groups.get(root.groupId)
+    while(g&&g.project===p.id&&add('group',g.id))g=groups.get(g.parent)
+    if(root.root_order==null){
+      let l=labels.get(primary.get(root.id)?.label)
+      while(l&&add('label',l.id))l=labels.get(l.parent)
+    }
+  }
+  return scopes
+}

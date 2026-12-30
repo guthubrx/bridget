@@ -17,7 +17,7 @@ import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 import { silenioDetected } from './silenio-ui.mjs'
 import { updateRows,resetRows } from './feed.mjs'
-import { primaryGroups,threadActivity } from './sidebar-state.mjs'
+import { primaryGroups,threadActivity,readingScopes } from './sidebar-state.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
@@ -168,6 +168,9 @@ function scope(key,el){
   popup(el,choices.map(([id,n])=>item(projects?'filterProject':'filterStation',id===(projects?selectedProject:selectedStation)?'Check':projects?'Layers':'Monitor',n,'Filtrer la liste des agents.',id)).join('')+
     (!projects&&stations?'<hr>'+item('stations','Laptop','Ouvrir un poste…','Consulter ses conversations ou déconnecter cet appareil.'):''))
 }
+const unreadDot='<span class="unreadDot" role="img" aria-label="Non lu" data-tip="Conversation à lire"></span>'
+const unreadScopes=new Set()
+const readingDot=(type,id)=>unreadScopes.has(type+':'+id)?unreadDot:''
 function person(a,short=false,opts={}){
   const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false}=opts
   const unfiled=a.terminal&&!a.project
@@ -177,7 +180,7 @@ function person(a,short=false,opts={}){
   const multiDot=useBadge&&links.length>1?'<span class="multiCount" data-tip="Classé dans '+links.length+' dossiers">'+links.length+'</span>':''
   const role=advisorScope(a)
   const snoozed=isSnoozed(a)
-  const flags=multiDot+(role?'<span class="advisor" role="img" aria-label="'+esc(advisorTips[role])+'" data-tip="'+esc(advisorTips[role])+'">'+icon('ShieldCheck',13)+'</span>':'')+
+  const flags=readingDot('agent',a.id)+multiDot+(role?'<span class="advisor" role="img" aria-label="'+esc(advisorTips[role])+'" data-tip="'+esc(advisorTips[role])+'">'+icon('ShieldCheck',13)+'</span>':'')+
     (snoozed?'<span class="snoozeFlag" role="img" aria-label="En veille jusqu’à '+esc(formatSnoozeUntil(a.snoozedUntil))+'" data-tip="En veille jusqu’à '+esc(formatSnoozeUntil(a.snoozedUntil))+'. Aucune notification sauf question bloquante ou échec.">'+icon('Clock3',12)+'</span>':'')+
     (a.favorite?'<span class="pin" aria-label="Épinglé">'+icon('Pin',11)+'</span>':'')+
     (a.hasDraft?'<span class="hasdraft" data-tip="Cette conversation contient un brouillon.">'+icon('PencilLine',12)+'</span>':'')
@@ -267,7 +270,7 @@ function labelBranch(lbl,tree,depth=0){
   const tip=(open?'Replier ':'Déplier ')+labelPath(s.labels,lbl.id)+'. Glisser-déposer pour réordonner ou imbriquer.'
   return '<div class="folder team'+(depth===0?' rootLabel':'')+'"><div class="gRow"'+rightMenu('label',lbl.id)+dndAttrs+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="foldLabel" data-id="'+lbl.id+'" data-tip="'+esc(tip)+'">'+
-    '<i class="arrow"></i>'+emblem(s,stationNow,'label',lbl.id,'Folder')+'<span class="nm">'+esc(lbl.name)+'</span></button>'+
+    '<i class="arrow"></i>'+emblem(s,stationNow,'label',lbl.id,'Folder')+'<span class="nm">'+esc(lbl.name)+'</span>'+readingDot('label',lbl.id)+'</button>'+
     (hasActive&&!open?'<span class="folderWork" aria-hidden="true"></span>':'')+
     (total>0?'<span class="folderCount">'+total+'</span>':'')+
     (!s.offline?button('newLabel','Plus','','Créer un sous-dossier dans '+lbl.name+'.','ctx plusSmall',lbl.id):'')+
@@ -288,7 +291,7 @@ function branch(p,g=null){
   return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="'+(g?'foldGroup':'foldProject')+'" data-id="'+node.id+'" data-tip="'+esc(tip)+'">'+
     '<i class="arrow"></i>'+(emblem(s,stationNow,type,node.id,g?'Folder':'Layers'))+
-    '<span class="nm">'+esc(node.name)+'</span></button>'+
+    '<span class="nm">'+esc(node.name)+'</span>'+readingDot(type,node.id)+'</button>'+
     (g?contextButton(type,node.id,node.name):button('context','Plus','','Ajouter un agent ou un groupe dans '+node.name+'. Choisir une action avant toute création.','plus',type+':'+p.id))+'</div>'+
     (open?'<div class="branch treeBranch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
 }
@@ -302,13 +305,13 @@ function businessProjectBranch(bp){
   if(onlyPinned&&!total)return ''
   return '<div class="folder project bpFolder"><div class="gRow"'+rightMenu('bp',bp.id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires.">'+
-    '<i class="arrow"></i><span class="entity-ico">'+emblem(s,stationNow,'bp',bp.id,'Layers')+'</span><span class="nm">'+esc(bp.name)+'</span></button>'+
+    '<i class="arrow"></i><span class="entity-ico">'+emblem(s,stationNow,'bp',bp.id,'Layers')+'</span><span class="nm">'+esc(bp.name)+'</span>'+readingDot('bp',bp.id)+'</button>'+
     contextButton('bp',bp.id,bp.name)+(total>0?'<span class="folderCount">'+total+'</span>':'')+'</div>'+
     (open?'<div class="treeBranch">'+inner+'</div>':'')+'</div>'
 }
 function hit(f,quiet=false){
   return '<button class="hit '+(s.f?.id===f.id?'on':'')+'" data-act="open" data-id="'+f.id+'"'+rightMenu('thread',f.id)+' data-tip="Ouvrir cette conversation. Clic droit pour la classer.">'+
-    icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
+    (f.markedUnread?unreadDot:'')+icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
     esc(quiet?f.name:[f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
 }
 // Une recherche ne crée aucune fiche. Seul un geste explicite classe
@@ -424,6 +427,11 @@ function refreshCards(){
 }
 export function navigation(){
   if(nav()?.querySelector('.inlineName:not([readonly])'))return
+  const unread=new Set(s.agents.filter(a=>a.markedUnread||threadActivity(a,s.jobs)?.[0]==='CircleCheck').map(a=>a.id))
+  unreadScopes.clear()
+  if(unread.size)for(const [key,members] of readingScopes(s)){
+    for(const id of members)if(unread.has(id)){unreadScopes.add(key);break}
+  }
   if(s.panel?.type==='profile'){
     const a=agent(s.panel.id),title=$('.profile .profileProject')
     if(a&&title){
@@ -710,13 +718,24 @@ async function loadAdvisors(){
   s.advisors=roles
   if(before!==JSON.stringify(roles)&&!$('#find')?.value)navigation()
 }
+async function markReading(scope,read){
+  const result=await api.seen({scope,read})
+  if(!Number.isInteger(result?.count))throw Error('Actualisez le Bureau de ce poste pour modifier la lecture.')
+  await go('refresh')
+  if(!result.count)toast('Aucune conversation dans cette branche.')
+}
+
 // Menu contextuel et fiche partagent les mêmes commandes.
 async function context(value,el,event){
   const parts=value.split(':')
   const type=parts[0],id=parts[1],ctxLabel=parts[2]||''
   const pos=event?.type==='contextmenu'?{x:event.clientX,y:event.clientY}:null
-  const head=title=>'<span class="menuTitle">'+esc(title)+'</span>'
   const p=project(id),a=agent(id),g=group(id),l=label(id)
+  const key=type+':'+id
+  const reading=!s.offline&&!(type==='agent'&&selectedIds.size>=2&&selectedIds.has(id))&&['agent','group','project','bp','label'].includes(type)&&!(type==='agent'&&(!a||moving(a)))?
+    item('markRead','CheckCheck','Marquer comme lu','Marquer toutes les conversations de cette branche, archives comprises.',key)+
+    item('markUnread','Mail','Marquer comme non lu','Garder un rappel sur chaque conversation de cette branche, archives comprises.',key)+'<hr>':''
+  const head=title=>'<span class="menuTitle">'+esc(title)+'</span>'+reading
   let html
   if(type==='agent'&&a&&!s.offline&&selectedIds.size>=2&&selectedIds.has(id)){
     const n=selectedIds.size
@@ -788,6 +807,7 @@ async function context(value,el,event){
       '<hr>'+item('history','History','Autres conversations','Afficher les conversations de cet agent, archives comprises.',f.agent)+
       item('new','MessageSquarePlus','Nouveau fil','Nouvel échange avec cet agent, sans créer de sous-agent.',f.agent)
   }
+  if(type==='bp'&&businessProject(id))html=head(businessProject(id).name)
   if(['agent','group','project','bp','label'].includes(type))html=(html||'')+item('projectMarks','Shapes','Paramètres du projet','Changer la marque, le groupe ou les liaisons dans Projets.',value)
   if(silenioDetected()&&['agent','group','project','bp','label','thread'].includes(type)&&!s.offline){
     html=(html||'')+item('silenioScope','ShieldCheck','Protection Silenio…','Régler ou hériter la protection Silenio pour cet élément.',type+':'+id)
@@ -1371,6 +1391,7 @@ export function startNavigation(){
         (browser?'<form action="./logout" method="post"><button type="submit" class="bt outlined">Déconnecter cet appareil</button></form>':''))
       $('[data-act="station"]',d)?.focus()
     },
+    markRead:key=>markReading(key,true),markUnread:key=>markReading(key,false),
     copyProfileAddress,profileReminder,loadAdvisors,context,project:pickProject,newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
     directory:id=>editScope(id,'directory'),projectSettings:id=>editScope(id,'project'),
     async profile(id){
