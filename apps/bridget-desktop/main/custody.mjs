@@ -54,6 +54,7 @@ export function guardCommand(store,{name,params:q},execute){
   if(name==='agent')agent=q.data?.id
   else if(['profileMailbox','profileWakeInfo','profileWake'].includes(name))agent=q.profile
   else if(name==='newThread')agent=q.agent
+  else if(name==='decision'&&q.kind==='maintainer')agent=q.agent
   else if(byId.has(name))agent=store.getThread(q.id).agent
   else if(byThread.has(name))agent=store.getThread(q.thread).agent
   else if(name==='held'){

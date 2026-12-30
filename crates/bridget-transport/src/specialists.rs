@@ -292,6 +292,14 @@ pub enum SpecialistRequest {
         project_id: String,
         expected_revision: u64,
     },
+    TransferMaintainer {
+        version: u16,
+        request_id: String,
+        from_agent_id: String,
+        specialist_agent_id: String,
+        expected_revision: u64,
+        expected_target_revision: u64,
+    },
     DesignateRole {
         version: u16,
         request_id: String,
@@ -431,6 +439,7 @@ impl SpecialistRequest {
                 | Self::ConfigureMandate { .. }
                 | Self::Revoke { .. }
                 | Self::DesignateRole { .. }
+                | Self::TransferMaintainer { .. }
                 | Self::SetRoleSubstitute { .. }
                 | Self::ClearRoleSubstitute { .. }
                 | Self::Import { .. }

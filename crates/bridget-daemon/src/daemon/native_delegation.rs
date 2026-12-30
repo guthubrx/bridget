@@ -24124,6 +24124,10 @@ fn complete_commit_view_conservation(state: &Arc<Mutex<DaemonState>>, snapshot: 
     st.delegation_store.save(&current).is_ok()
 }
 
+fn cancellation_pending(task: &Task) -> bool {
+    !task.terminal() || !task.cleanup_done || task.guarded && !task.guard_released
+}
+
 fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
     let (root_id, members, targets) = {
         let st = state.lock().recover_poison();
@@ -24147,6 +24151,9 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
                 .and_then(|id| depths.get(id))
                 .map_or(0, |depth| depth + 1);
             depths.insert(entry.task_id.clone(), depth);
+            if !cancellation_pending(entry) {
+                continue;
+            }
             names.insert(entry.child.clone(), depth);
             if let Some(instance) = &entry.child_instance {
                 queue.push_back((instance.clone(), depth));
@@ -24214,7 +24221,11 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
             .map(|(name, _)| {
                 let remote = tasks
                     .iter()
-                    .find(|task| task.child == name && task.remote_placement.is_some())
+                    .find(|task| {
+                        task.child == name
+                            && task.remote_placement.is_some()
+                            && cancellation_pending(task)
+                    })
                     .cloned();
                 let kind = if remote.is_some() || stopped.contains(name.as_str()) {
                     StopKind::Immediate(StopOutcome::Stopped)
@@ -24237,9 +24248,11 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
                         && entry.idle_deadline_at.is_none()
                         && !records.contains_key(name.as_str())
                         && !present_names.values().any(|current| *current == name)
-                        && !tasks
-                            .iter()
-                            .any(|other| other.child == name && other.task_id != entry.task_id);
+                        && !tasks.iter().any(|other| {
+                            other.child == name
+                                && other.task_id != entry.task_id
+                                && cancellation_pending(other)
+                        });
                     !stopped_here
                 });
                 (name, kind, remote)
@@ -24257,6 +24270,19 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
             }
             return;
         }
+        // Figer les cibles avant de libérer les gardes : une génération
+        // historique déjà soldée ne devient pas une cible par son adresse.
+        let targets = tasks
+            .iter()
+            .filter(|entry| cancellation_pending(entry))
+            .map(|entry| {
+                (
+                    entry.task_id.clone(),
+                    entry.child.clone(),
+                    entry.child_instance.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
         // Tous les membres sont classés. La fin de garde est durable avant
         // les arrêts, même pour les tâches actives ou le résultat non remis.
         for entry in &mut tasks {
@@ -24275,14 +24301,7 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
                 return;
             }
         }
-        (
-            root.task_id,
-            members,
-            tasks
-                .into_iter()
-                .map(|entry| (entry.task_id, entry.child, entry.child_instance))
-                .collect::<Vec<_>>(),
-        )
+        (root.task_id, members, targets)
     };
     let mut success = true;
     for (name, kind, remote) in members {
@@ -24937,11 +24956,39 @@ pub(super) fn purge_retained(
                 })
             }
     };
+    let protected_grants: HashSet<String> =
+        match crate::agent_profile::AgentProfileStore::open(&st.db_path).and_then(|store| {
+            store.active_grant_agents().map_err(|_| {
+                crate::agent_profile::AgentProfileError::Invalid("mandats actifs illisibles")
+            })
+        }) {
+            Ok(agents) => agents.into_iter().collect(),
+            Err(error) => {
+                warn!("rétention native: contrôle des mandats actifs indisponible : {error}");
+                return 0;
+            }
+        };
     let purged = st.delegation_store.purge_with_sessions(now, bound, max_trees,resumable, |tree| {
         if tree.iter().any(|task| may_run(&task.child)) {
             return false;
         }
-        let children: Vec<&str> = tree.iter().map(|task| task.child.as_str()).collect();
+        let tree_ids: HashSet<_> = tree.iter().map(|task| task.task_id.as_str()).collect();
+        let mut children = HashSet::new();
+        for task in tree {
+            match st.delegation_store.for_child(&task.child) {
+                Ok(Some(current)) if !tree_ids.contains(current.task_id.as_str()) => {
+                    if desired.equipiers.get(&task.child).is_some_and(|entry| {
+                        entry.agent_link.as_ref().and_then(|link| link.delegation_id.as_deref())
+                            .unwrap_or(&entry.command_id) == task.task_id
+                    }) { return false; }
+                    continue;
+                }
+                Ok(Some(_)) if protected_grants.contains(&task.child) => return false,
+                Ok(Some(_)) => { children.insert(task.child.as_str()); }
+                _ => return false,
+            }
+        }
+        let children: Vec<_> = children.into_iter().collect();
         match st.fleet.decommission_all(&children) {
             Ok(_) => true,
             Err(error) => {
@@ -25061,7 +25108,14 @@ pub(super) fn maintain_retention(st: &mut DaemonState, now: i64) {
                 }
             }
         }
-        crate::native_session::collect(&root.join("sessions"), now, &live);
+        if let Ok(store) = crate::agent_profile::AgentProfileStore::open(&st.db_path)
+            && let Ok(grants) = store.active_grant_agents()
+        {
+            live.extend(grants.iter().map(String::as_str));
+            crate::native_session::collect(&root.join("sessions"), now, &live);
+        } else {
+            warn!("entretien: mandats illisibles, références de session conservées");
+        }
     }
     let max_trees = crate::disk_hygiene::MAX_ENTRIES_PER_PASS;
     let mut trees = purge_retained(st, now, None, max_trees);
@@ -26381,11 +26435,24 @@ pub(super) fn prune_stopped_fleet_children(st: &DaemonState, now: i64) -> usize 
             protected.insert(saga.name.as_str());
         }
     }
+    let protected_grants: HashSet<String> =
+        match crate::agent_profile::AgentProfileStore::open(&st.db_path).and_then(|store| {
+            store.active_grant_agents().map_err(|_| {
+                crate::agent_profile::AgentProfileError::Invalid("mandats actifs illisibles")
+            })
+        }) {
+            Ok(agents) => agents.into_iter().collect(),
+            Err(error) => {
+                warn!("entretien: contrôle des mandats actifs indisponible : {error}");
+                return 0;
+            }
+        };
     match st.fleet.prune_desired_where(|name, entry| {
         if entry.lifecycle_state != DesiredLifecycleState::Stopped
             || uuid::Uuid::parse_str(name).is_err()
             || st.router.get_agent(name).is_some()
             || protected.contains(name)
+            || protected_grants.contains(name)
         {
             return false;
         }

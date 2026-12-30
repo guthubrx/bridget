@@ -50,7 +50,7 @@ function scoped(name,params){
   if(!critical.has(name)||params.generation!=null)return params
   const owner=name==='agent'?params.data?.id:name==='newThread'?params.agent:name==='transform'||name==='silenioRestoreMessage'?messages.get(params.id):
     name==='silenioSaveScope'?(typeof params.scope==='string'&&params.scope.startsWith('agent:')?params.scope.slice(6):typeof params.scope==='string'&&params.scope.startsWith('thread:')?threads.get(params.scope.slice(7)):null):
-    name==='intervene'||name==='decision'?jobs.get(params.key):threads.get(params.thread||params.id)
+    name==='decision'&&params.kind==='maintainer'?params.agent:name==='intervene'||name==='decision'?jobs.get(params.key):threads.get(params.thread||params.id)
   return generations.has(owner)?{...params,generation:generations.get(owner)}:params
 }
 const localOnly=new Set(['stations','browserControl','devices','deviceCode','devicePolicy','deviceRevoke','ready','copy','version','closeReady','listen',

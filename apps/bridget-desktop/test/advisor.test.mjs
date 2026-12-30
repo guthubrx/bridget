@@ -30,6 +30,31 @@ test('le rôle de conseiller suit la session actuelle de chaque agent',async t=>
   answer=null
   assert.equal(await bridge.advisors(p),null,'un service plus ancien ne propose pas ce rôle')
 })
+test('le transfert du mainteneur présente les deux titulaires et les révisions sans écriture',async t=>{
+  const s=new Store(':memory:')
+  t.after(()=>s.close())
+  const p=s.project('/projet')
+  s.editProject(p.id,{settings:{bridget:true}})
+  const contact=s.agent(p.id,{name:'Nouveau mainteneur',kind:'contact',address:randomUUID()})
+  const bridge=new Bridge({store:s,emit:()=>{}})
+  const from=randomUUID(),role={role_id:'mainteneur-bridget'}
+  const holder={display_name:'Ancien mainteneur',specialist:{agent_id:from,enabled:true,revision:4,grant:{revoked_at:null}},roles:[role]}
+  const disabled={...holder,specialist:{agent_id:randomUUID(),enabled:false,revision:2,grant:{revoked_at:1}}}
+  let target=null,holders=[disabled,holder]
+  bridge.specialistRead=async(_p,request)=>{
+    if(request.action==='search')return {status:'ok',data:{items:holders,next_cursor:null}}
+    assert.deepEqual(request,{action:'get',specialist_agent_id:contact.address})
+    if(!target)throw Object.assign(Error('Spécialiste absent'),{code:'specialist_not_found'})
+    return {status:'ok',data:target}
+  }
+  assert.deepEqual(await bridge.maintainerTransfer(p,s.must('agents',contact.id)),{
+    from,fromName:'Ancien mainteneur',to:contact.address,toName:'Nouveau mainteneur',generation:0,revision:4,targetRevision:0})
+  target={specialist:{enabled:true,revision:2,grant:{revoked_at:null}},roles:[{role_id:'autre'}]}
+  await assert.rejects(bridge.maintainerTransfer(p,s.must('agents',contact.id)),/autre mandat actif/)
+  target=null
+  holders=[holder,{...holder,specialist:{...holder.specialist,agent_id:randomUUID()}}]
+  await assert.rejects(bridge.maintainerTransfer(p,s.must('agents',contact.id)),/unique mainteneur/)
+})
 test('un refus de nomination garde l’explication de Bridget',()=>{
   const refusal=JSON.stringify({version:1,status:'refused',code:'advisor_project_unknown',message:'Ouvrez-le dans son projet.'})
   // Le pseudo-terminal coupe les longues lignes et ajoute des retours chariot.

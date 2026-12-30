@@ -250,6 +250,14 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       const link=await bridge.session(p)
       bridge.assert(p)
       request={kind,choice,address:link.address,root:p.root}
+    }else if(kind==='maintainer'){
+      requireThat(!key&&!id&&choice==='transfer','Transfert de mainteneur inconnu.')
+      const profile=s.must('agents',agent)
+      requireThat(profile.project===p.id,'Cet agent appartient à un autre projet.')
+      const fresh=await bridge.maintainerTransfer(p,profile)
+      requireThat(shown?.from===fresh.from&&shown?.to===fresh.to&&shown?.revision===fresh.revision&&shown?.targetRevision===fresh.targetRevision&&shown?.generation===fresh.generation,
+        'Le titulaire ou les droits ont changé. Rouvrez le menu pour vérifier le transfert.')
+      request={kind,choice,agent,...fresh,command:randomUUID()}
     }else if(kind==='advisor'){
       requireThat(!key&&!id&&['project','all','revoke'].includes(choice),'Rôle de conseiller inconnu.')
       const profile=s.must('agents',agent)
@@ -266,7 +274,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       request={kind:'answer',id,revision,answers,command:randomUUID()}
     }
     if(checkThread)actions.requireAgentAccess(job.thread)
-    const saved=kind==='rights'?'rights:'+p.identity:kind==='advisor'?'advisor:'+agent:'decision:'+id
+    const saved=kind==='rights'?'rights:'+p.identity:kind==='advisor'?'advisor:'+agent:kind==='maintainer'?'maintainer:'+request.command:'decision:'+id
     const previous=s.pref(saved,null)
     // Donner ou retirer un rôle deux fois a le même effet : rien à vérifier avant.
     requireThat(!previous||kind==='advisor'||previous.stage==='dismissed'||(kind==='rights'&&previous.stage==='submitted'),
@@ -287,9 +295,11 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
         }
         safeEmit(data)
       })
-      prompt={...terminal,request,projectId:p.id,key}
-      expire()
-      return {id:prompt.id}
+      if(!results.has(terminal.id)){
+        prompt={...terminal,request,projectId:p.id,key}
+        expire()
+      }
+      return {id:terminal.id}
     }catch(error){s.setPref(saved,previous);throw error}
   }
   // Un reçu demandé pendant la préparation rejoint le même dépôt. Les
@@ -682,6 +692,10 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
         answerTime:answer?.time,dialogue:missionProof(s,j)}
     },
     rights:({id})=>bridge.rights(project(id)),
+    maintainer:async({id})=>{
+      const profile=s.must('agents',id)
+      return bridge.maintainerTransfer(project(profile.project),profile)
+    },
     advisors:async()=>{
       const p=s.tree().projects.find(row=>enabled(s,row,'bridget')&&uuid(row.identity))
       return p?bridge.advisors(p):null
@@ -735,6 +749,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
           bridge.assert(latest)
           requireThat(active.request.choice!=='edit'||!latest.settings.readOnly,'Le projet est désormais limité à la lecture.')
         }
+        if(active.request.kind==='maintainer')requireThat(bridge.addressOf(s.must('agents',active.request.agent))===active.request.to&&custody(s,active.request.agent).generation===active.request.generation,
+          'Cet agent vient de changer de session. Rouvrez le transfert.')
         if(active.request.kind==='advisor')requireThat(bridge.addressOf(s.must('agents',active.request.agent))===active.request.address,
           'Cet agent vient de changer de session. Recommencez.')
         if(active.key&&(active.request.kind!=='permission'||active.request.choice!=='decline')){

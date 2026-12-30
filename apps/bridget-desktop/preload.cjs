@@ -5,7 +5,7 @@ const methods = [
  'findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','fork','held','archiveList','archiveImport','syncControl','syncStatus','savePiece',
  'tree','project','editProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess','businessProject','assignBusinessProject','agent','newThread','missionDialogue','migrationPreview','limitInfo','profileMailbox','profileWakeInfo','profileWake','startConversation','thread','list','editThread','removeThread','draft','changeTarget','back',
  'send','receipt','inspect','intervene','context','openFiles','attach','preview','readCode','writeCode','appendExcerpt','browser','layouts','codeReceipt','piece','pieceData','folder','folders','diff','terminal','input',
- 'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','advisors','types','spawn','connect','questions',
+ 'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','advisors','maintainer','types','spawn','connect','questions',
  'decision','decisionResult','confirm','models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','items','link','knowledge','searchKnowledge','suggest','source','iris',
  'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','previewProtected','sendProtected','silenioForget','silenioRestoreMessage',
  'diagnostics','storageMaintenance',

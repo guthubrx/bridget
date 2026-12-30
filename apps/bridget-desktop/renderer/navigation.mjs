@@ -758,7 +758,7 @@ async function context(value,el,event){
       item('archiveAndFreeze','Archive','Archiver','Mettre l’agent en sommeil après ses travaux si tous ses fils sont archivés, sauf s’il est titulaire ou suppléant.',a.latest):'')+
     '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans son dossier','Garder cet agent en tête de son dossier.',id)+
     item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
-    (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))+advisorItems(a)
+    (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))+advisorItems(a)+(!s.offline&&enabled('bridget',project(a.project))&&a.kind!=='local'?item('transferMaintainer','ShieldCheck','Transférer le rôle de mainteneur','Donner le mandat de maintenance Bridget à cet agent après confirmation.',id):'')
   if(type==='label'&&l&&!s.offline)html=head(l.name)+
     item('newLabel','FolderPlus','Créer un sous-dossier','Ajouter un dossier fils dans '+l.name+'.',id)+
     item('editLabel','Pencil','Renommer ou déplacer','Changer le nom ou le dossier parent.',id)+

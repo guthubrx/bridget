@@ -23,6 +23,9 @@ const MODEL_OPTIONS: &str = "delegation.model_options.v1";
 const PROVIDER_ACCOUNTS: &str = "launch.provider_account.v1";
 const WORKER_CAPACITY: &str = "worker.store.capacity.v2";
 const SPECIALIST_REQUESTS: &str = "specialists.requests.v1";
+// Le lecteur sait sélectionner la mission et l'instance d'une adresse
+// conservée. Ce format ne sera écrit qu'après activation de ce lecteur.
+const STABLE_AGENT_HISTORY: &str = "delegation.stable_agent_history.v1";
 // Les prepared222 ne peuvent être remis que par leur autorité épinglée.
 // Un ancien drain qui ignore cette garde ne constitue pas un lecteur compatible.
 const FORMATS: &[&str] = &[
@@ -120,7 +123,12 @@ fn report(nonce: &str) -> Result<Report, String> {
         version: 1,
         nonce: nonce.into(),
         image_sha256: format!("{:x}", hash.finalize()),
-        reads: FORMATS.iter().map(|f| (*f).into()).collect(),
+        reads: FORMATS
+            .iter()
+            .copied()
+            .chain([STABLE_AGENT_HISTORY])
+            .map(str::to_owned)
+            .collect(),
         writes: FORMATS.iter().map(|f| (*f).into()).collect(),
     })
 }

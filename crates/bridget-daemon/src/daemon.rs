@@ -7004,7 +7004,7 @@ fn reserve_managed_recoveries(
         if native
             && !state
                 .delegation_store
-                .for_child(&candidate.lease.name)?
+                .for_spawn_lease(&candidate.lease)?
                 .is_some_and(current)
         {
             let _ = state.fleet.fail(
@@ -7015,7 +7015,7 @@ fn reserve_managed_recoveries(
             continue;
         }
         if candidate.lease.deadline_at <= now {
-            if let Some(mut task) = state.delegation_store.for_child(&candidate.lease.name)? {
+            if let Some(mut task) = state.delegation_store.for_spawn_lease(&candidate.lease)? {
                 native_delegation::fail_restart(state, &mut task, "spawn_timeout")?;
             }
             let _ =
@@ -7041,7 +7041,7 @@ fn reserve_managed_recoveries(
                     detail: Some(detail.clone()),
                 });
                 let _ = state.fleet.fail(&lease, "recovery_failed", detail);
-                if let Some(mut task) = state.delegation_store.for_child(&lease.name)? {
+                if let Some(mut task) = state.delegation_store.for_spawn_lease(&lease)? {
                     native_delegation::fail_restart(state, &mut task, "unreachable")?;
                 }
             }
@@ -7188,7 +7188,7 @@ fn reserve_managed_recoveries(
 
     let mut verified = Vec::with_capacity(prepared.len());
     for mut recovery in prepared {
-        if let Some(mut task) = state.delegation_store.for_child(&recovery.lease.name)? {
+        if let Some(mut task) = state.delegation_store.for_spawn_lease(&recovery.lease)? {
             // Refaire les contrôles juste avant le lancement. L'environnement
             // natif porte le bail de ce chemin, jamais celui de la génération perdue.
             // Cette reprise conserve la définition/option déjà admise.

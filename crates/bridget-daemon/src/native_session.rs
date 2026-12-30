@@ -12,8 +12,16 @@ pub(crate) const MISSING: &str = "resume_session_missing";
 const MARKER: &str = "native_session";
 const REJECTED: &str = "resume_rejected";
 
-pub(crate) fn record_rejection(root: &Path, child: &str) -> Result<(), &'static str> {
-    write_private_file_atomic(&directory(root, child)?.join(REJECTED), b"1").map_err(|_| MISSING)
+pub(crate) fn record_rejection(
+    root: &Path,
+    child: &str,
+    mission: &str,
+) -> Result<(), &'static str> {
+    uuid::Uuid::parse_str(mission).map_err(|_| MISSING)?;
+    // Le reçu de la mission conserve son refus. Le marqueur protège surtout
+    // sa relance, sans interdire une autre mission de l'agent stable.
+    write_private_file_atomic(&directory(root, child)?.join(REJECTED), mission.as_bytes())
+        .map_err(|_| MISSING)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +83,7 @@ pub(crate) fn start(
     root: &Path,
     child: &str,
     protocol: &str,
+    mission: &str,
     launch: Option<&Launch>,
     spawn: impl FnOnce(Option<&str>) -> Result<Session, Error>,
 ) -> Result<(Session, Option<bool>), Error> {
@@ -105,7 +114,17 @@ pub(crate) fn start(
             return Err("spawn_timeout".into());
         }
         match fs::symlink_metadata(dir.join(REJECTED)) {
-            Ok(_) => return Err(MISSING.into()),
+            Ok(_) => {
+                let recorded =
+                    bridget_transport::fsutil::read_bounded_regular(&dir.join(REJECTED), 64)
+                        .map_err(|_| MISSING)?;
+                let rejected_mission = recorded.trim();
+                // Le marqueur historique « 1 » reste bloquant sans preuve de
+                // génération. Un UUID confirme exactement quelle mission a échoué.
+                if uuid::Uuid::parse_str(rejected_mission).is_err() || rejected_mission == mission {
+                    return Err(MISSING.into());
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -221,10 +240,17 @@ mod tests {
             "timeout",
             "thread/resume: erreur Codex (code -32600)",
         ] {
-            let result = start(&root, &child(), "codex_app_server", Some(&launch), |id| {
-                assert_eq!(id, Some("fil"));
-                Err(bridget_transport::TransportError::DeliveryFailed(cause.into()).into())
-            });
+            let result = start(
+                &root,
+                &child(),
+                "codex_app_server",
+                &child(),
+                Some(&launch),
+                |id| {
+                    assert_eq!(id, Some("fil"));
+                    Err(bridget_transport::TransportError::DeliveryFailed(cause.into()).into())
+                },
+            );
             let err = result.err().unwrap();
             assert!(
                 matches!(err.downcast_ref(), Some(bridget_transport::TransportError::DeliveryFailed(reason)) if reason == cause)
@@ -243,9 +269,14 @@ mod tests {
             deadline_at: 0,
         };
         assert!(launch.remaining().is_zero());
-        let result = start(&root, &child, "claude_stream_json", Some(&launch), |_| {
-            panic!("bail expiré")
-        });
+        let result = start(
+            &root,
+            &child,
+            "claude_stream_json",
+            &uuid::Uuid::new_v4().to_string(),
+            Some(&launch),
+            |_| panic!("bail expiré"),
+        );
         assert_eq!(result.err().unwrap().to_string(), "spawn_timeout");
         fs::remove_dir_all(root).unwrap();
     }
@@ -282,10 +313,17 @@ mod tests {
         let root = std::env::temp_dir().join(child());
         fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink(&root, root.join("sessions")).unwrap();
-        let err = start(&root.join("sessions"), &child(), "acp", None, |id| {
-            assert_eq!(id, None);
-            Err("démarrage effectué".into())
-        })
+        let err = start(
+            &root.join("sessions"),
+            &child(),
+            "acp",
+            &child(),
+            None,
+            |id| {
+                assert_eq!(id, None);
+                Err("démarrage effectué".into())
+            },
+        )
         .err()
         .unwrap();
         assert_eq!(err.to_string(), "démarrage effectué");
@@ -296,7 +334,8 @@ mod tests {
     fn revision339_refus_persistant_bloque_la_relance() {
         let root = std::env::temp_dir().join(child());
         let new = child();
-        record_rejection(&root, &new).unwrap();
+        let refused = child();
+        record_rejection(&root, &new, &refused).unwrap();
         let launch = Launch {
             source_child: child(),
             deadline_at: i64::MAX,
@@ -305,9 +344,50 @@ mod tests {
         create_private_dir(&source).unwrap();
         write_private_file_atomic(&source.join("codex_provider_thread"), b"session").unwrap();
         assert_eq!(
-            start(&root, &new, "codex_app_server", Some(&launch), |_| panic!(
-                "rejet déjà consigné"
-            ))
+            start(
+                &root,
+                &new,
+                "codex_app_server",
+                &refused,
+                Some(&launch),
+                |_| panic!("rejet déjà consigné")
+            )
+            .err()
+            .unwrap()
+            .to_string(),
+            MISSING
+        );
+        let next = child();
+        let new_attempt = start(
+            &root,
+            &new,
+            "codex_app_server",
+            &next,
+            Some(&launch),
+            |id| {
+                assert_eq!(id, Some("session"));
+                Err("nouvelle mission admise".into())
+            },
+        );
+        assert_eq!(
+            new_attempt.err().unwrap().to_string(),
+            "nouvelle mission admise"
+        );
+        assert_eq!(
+            bridget_transport::fsutil::read_bounded_regular(&root.join(&new).join(REJECTED), 64)
+                .unwrap(),
+            refused
+        );
+        write_private_file_atomic(&root.join(&new).join(REJECTED), b"1").unwrap();
+        assert_eq!(
+            start(
+                &root,
+                &new,
+                "codex_app_server",
+                &next,
+                Some(&launch),
+                |_| panic!("rejet historique sans mission")
+            )
             .err()
             .unwrap()
             .to_string(),

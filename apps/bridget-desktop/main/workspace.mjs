@@ -418,6 +418,13 @@ export async function humanTerminal(p,decision,emit) {
     requireThat(['read','edit','revoke'].includes(decision.choice)&&!(decision.choice==='edit'&&p.settings.readOnly),'Ce niveau de délégation est interdit dans ce projet.')
     args=['delegate-grant',decision.address,'--cwd',p.root,'--posture',decision.choice==='edit'?'development':'discovery']
     args.push(decision.choice==='revoke'?'--revoke':'--operator')
+  }else if(decision.kind==='maintainer'){
+    requireThat(uuid(decision.from)&&uuid(decision.to)&&uuid(decision.command)&&Number.isSafeInteger(decision.revision)&&Number.isSafeInteger(decision.targetRevision),
+      'Les références du transfert ne sont plus valides.')
+    const command={version:1,action:'transfer_maintainer',request_id:decision.command,from_agent_id:decision.from,
+      specialist_agent_id:decision.to,expected_revision:decision.revision,expected_target_revision:decision.targetRevision}
+    await writeFile(file,JSON.stringify(command),{mode:0o600,flag:'wx'})
+    args=['specialists','request','--file',file,'--json']
   }else if(decision.kind==='advisor'){
     requireThat(uuid(decision.address)&&['project','all','revoke'].includes(decision.choice),'Agent ou portée du rôle inconnu.')
     args=decision.choice==='revoke'?['advisor','revoke',decision.address]:['advisor','grant',decision.address,'--scope',decision.choice]
@@ -433,17 +440,17 @@ export async function humanTerminal(p,decision,emit) {
   }
   const prompt='printf "%s\\n" "Entrée pour confirmer, Échap pour annuler."\nread -rsk1 touche\n[[ "$touche" == $\'\\n\' || "$touche" == $\'\\r\' ]] || exit 125\nexec "$@"'
   try {
-    const shell=confirmationShell(['-f','-c',prompt,'bridget-decision',program('bridget'),...args],
+    const shell=confirmationShell(['-f','-c',decision.kind==='maintainer'?'exec "$@"':prompt,'bridget-decision',program('bridget'),...args],
       {cwd:p?.root||homedir(),cols:100,rows:18,env:environment()})
-    let output=''
+    let output='',cancelled=false
     shell.onData(data=>{output=(output+data).slice(-16000);emit({type:'confirmation',id,data})})
     const end=Promise.withResolvers()
     shell.onExit(async({exitCode,signal})=>{
       try{
         await rm(file,{force:true}).catch(()=>emit({type:'issue',message:'Le fichier temporaire de réponse est encore présent.'}))
-        emit({type:'confirmed',id,exitCode:signal?null:exitCode,...(exitCode?{message:refusalText(output)}:{})})
+        emit({type:'confirmed',id,exitCode:cancelled&&exitCode===1?125:signal?null:exitCode,...(exitCode?{message:refusalText(output)}:{})})
       }finally{end.resolve()}
     })
-    return {id,exited:end.promise,answer:key=>shell.write(key==='Enter'?'\r':'\x1b')}
+    return {id,exited:end.promise,answer:key=>{cancelled=decision.kind==='maintainer'&&key!=='Enter';shell.write(decision.kind==='maintainer'?(key==='Enter'?'oui\r':'non\r'):(key==='Enter'?'\r':'\x1b'))}}
   }catch(error){await rm(file,{force:true});throw error}
 }

@@ -327,6 +327,9 @@ impl DelegationStore {
             )?;
         }
         tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS native_delegations_child ON native_delegations(json_extract(payload,'$.child'));
+            CREATE UNIQUE INDEX IF NOT EXISTS native_delegations_child_live ON native_delegations(json_extract(payload,'$.child'))
+                WHERE coalesce(json_extract(payload,'$.cleanup_done'),0)=0 OR json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available');
+            CREATE INDEX IF NOT EXISTS native_delegations_conversation_history ON native_delegations(json_extract(payload,'$.session_resume.root_task_id'));
             CREATE INDEX IF NOT EXISTS native_delegations_root_page ON native_delegations(json_extract(payload,'$.root_owner_agent_id'),json_extract(payload,'$.created_at'),task_id);
             CREATE INDEX IF NOT EXISTS native_delegations_parent ON native_delegations(json_extract(payload,'$.parent_task_id'));")?;
         tx.commit()
@@ -371,7 +374,10 @@ impl DelegationStore {
         let payload: Option<String> = self
             .conn
             .query_row(
-                "SELECT payload FROM native_delegations WHERE json_extract(payload,'$.child')=?1",
+                "SELECT payload FROM native_delegations WHERE json_extract(payload,'$.child')=?1
+                 ORDER BY CASE WHEN coalesce(json_extract(payload,'$.cleanup_done'),0)=0
+                     OR json_extract(payload,'$.state') NOT IN ('failed','cancelled','result_available') THEN 0 ELSE 1 END,
+                     rowid DESC LIMIT 1",
                 [child],
                 |r| r.get(0),
             )
@@ -380,6 +386,46 @@ impl DelegationStore {
         payload
             .map(|p| crate::delegation::parse_task(&p))
             .transpose()
+    }
+
+    /// Dernière mission admise de la même conversation. Les anciens UUID
+    /// d'exécution restent consultables, mais ne sont pas des cibles actuelles.
+    pub(crate) fn latest_conversation_task(&self, root: &str) -> Result<Option<Task>, String> {
+        let payload: Option<String> = self.conn.query_row(
+            "SELECT payload FROM native_delegations WHERE task_id=?1 OR json_extract(payload,'$.session_resume.root_task_id')=?1 ORDER BY rowid DESC LIMIT 1",
+            [root], |r| r.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        payload
+            .map(|value| crate::delegation::parse_task(&value))
+            .transpose()
+    }
+
+    /// Récupérer une mission de lancement par sa preuve de filiation. Une
+    /// adresse d'agent peut avoir plusieurs missions successives.
+    pub(crate) fn for_spawn_lease(
+        &self,
+        lease: &crate::fleet::SpawnLease,
+    ) -> Result<Option<Task>, String> {
+        if let Some(task_id) = lease
+            .ownership
+            .as_ref()
+            .and_then(|owner| owner.delegation_id.as_deref())
+        {
+            return Ok(self.get(task_id)?.filter(|task| task.child == lease.name));
+        }
+        // Les anciens baux natifs utilisaient directement l'ID de mission
+        // comme clé de lancement, avant que la filiation soit conservée.
+        if let Some(task) = self
+            .get(&lease.command_id)?
+            .filter(|task| task.child == lease.name)
+        {
+            return Ok(Some(task));
+        }
+        // Baux historiques sans référence de mission : seule la génération
+        // déjà attestée peut être utilisée.
+        Ok(self
+            .for_child(&lease.name)?
+            .filter(|task| task.child_instance.as_deref() == Some(lease.instance_id.as_str())))
     }
 
     pub fn has_active_owner(&self, owner: &str) -> Result<bool, String> {
@@ -670,6 +716,16 @@ impl DelegationStore {
         let mut task = stamp(task.clone(), None);
         if task.root_owner_agent_id.is_empty() {
             task.root_owner_agent_id = task.owner.clone();
+        }
+        // La même adresse ne peut être reprise que par la conversation et le
+        // propriétaire déjà attestés, après la fermeture complète du bail.
+        if let Some(previous) = self.for_child(&task.child)? {
+            let same_conversation = task.session_resume.as_ref().is_some_and(|resume| {
+                previous.conversation() == resume.root_task_id && previous.owner == task.owner
+            });
+            if !same_conversation || !previous.terminal() || !previous.cleanup_done {
+                return Err("resume_task_active".into());
+            }
         }
         let payload = serde_json::to_string(&task).map_err(|e| e.to_string())?;
         tx.execute(
