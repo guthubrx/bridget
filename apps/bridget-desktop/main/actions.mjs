@@ -1764,9 +1764,15 @@ export class Actions {
     // une seule entrée ne doit provoquer ni boucle ni relance de mission.
     let from=job.details.next||job.payload.cursor
     for(let i=0;i<128&&this.store.db.isOpen;i++){
-      const page=await this.bridge.journal(project,address,ref,from).catch(()=>null)
+      const read=start=>this.bridge.journal(project,address,ref,start).catch(()=>null)
+      let page=await read(from)
+      // Une seule seconde lecture au même endroit, jamais un nouvel envoi.
+      if(page?.partial&&this.store.db.isOpen)page=await read(from||1)||page
       const more=page?.more&&i<127&&page.next>(from||0)
-      if(page?.more&&!more)page.partial=true
+      if(page?.more&&!more&&!page.partial){
+        page.partial=true
+        page.stalled=true
+      }
       if(this.store.recordJournal(job,page))this.emit({type:'text',thread:job.thread})
       if(!more)return
       from=page.next

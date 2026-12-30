@@ -116,6 +116,16 @@ export class History {
         (excluded.position,excluded.time,excluded.kind,excluded.status,excluded.label,excluded.detail)`,
       thread,turn,ref,position,time,kind,status,label.slice(0,200),hash)
   }
+  beforeEvents(thread,turn,before){
+    const rows=this.s.all(`SELECT position AS seq,time,kind AS type,detail FROM steps
+      WHERE thread=? AND turn=? AND position<? ORDER BY position,id`,thread,turn,before)
+    return rows.map(({seq,time,type,detail})=>{
+      if(type!=='note')return {seq,time,type}
+      const out=this.s.one('SELECT bytes FROM outputs WHERE hash=?',detail)
+      const note=out&&unpack(out.bytes)
+      return {seq,time,type,text:note?.text||note?.notice||''}
+    })
+  }
   // Les deux derniers textes d'une mission, de part et d'autre de sa dernière opération.
   closing(thread,turn){
     const rows=this.s.all('SELECT position,kind,detail FROM steps WHERE thread=? AND turn=? ORDER BY position DESC,id DESC LIMIT 400',thread,turn)
