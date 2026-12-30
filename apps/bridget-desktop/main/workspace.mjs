@@ -10,9 +10,11 @@ import { spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { requireThat, uuid } from './store.mjs'
 import { run, environment, program } from './system.mjs'
-import { PieceUploads,checkFilename,checkContent } from './piece-uploads.mjs'
+import { PieceUploads,checkFilename,checkContent,isImage } from './piece-uploads.mjs'
+import { documentLimit,linkType } from '../renderer/link-choice.mjs'
+import { safeRelative } from '../renderer/code-text.mjs'
 import { storedLimit,imageLimit,downloadSize,checkFileCount,pieceLimit,fileCount } from '../renderer/piece-limits.mjs'
-import { digest } from './history.mjs'
+import { digest,unpack } from './history.mjs'
 import { PieceDelivery } from './piece-delivery.mjs'
 export {storedLimit}
 
@@ -139,18 +141,64 @@ export class Workspace {
   fileWrites=new FileWrites()
   async readCode(p,path,variant){return readCode(this.store,p,path,variant)}
   async writeCode(p,q,permitted){return this.fileWrites.write(this.store,p,q,permitted)}
-  async preview(p,path){
-    // Hors projet, le chemin cité sert seulement de clé. Ne jamais le lire sur disque.
+  citedReport(thread,path){
+    const cited=text=>typeof text==='string'&&[path,'file://'+path,encodeURI(path)].some(value=>
+      text.includes('`'+value+'`')||text.includes(']('+value+')')||text.includes('](<'+value+'>)'))
+    const db=this.store.db
+    for(const {body} of db.prepare("SELECT body FROM messages WHERE thread=? AND role='assistant' ORDER BY time DESC").iterate(thread)){
+      if(cited(body))return true
+    }
+    for(const {text} of db.prepare(`SELECT json_extract(e.value,'$.text') AS text FROM jobs j,json_each(j.events) e
+        WHERE j.thread=? AND json_extract(e.value,'$.type')='note'`).iterate(thread)){
+      if(cited(text))return true
+    }
+    // Les premières notes d'un long échange ont quitté la fenêtre des événements.
+    for(const {bytes} of db.prepare(`SELECT o.bytes FROM steps s JOIN outputs o ON o.hash=s.detail
+        WHERE s.thread=? AND s.kind='note'`).iterate(thread)){
+      try{if(cited(unpack(bytes,1024*1024).text))return true}catch{ /* note illisible */ }
+    }
+    return false
+  }
+  async report(p,path,thread){
+    // Publication locale en lecture seule. La racine réelle est fixée sur
+    // le poste et indépendante de l'alias cité et des réglages du fil.
+    const unavailable='Ce document est hors du projet. Choisissez une copie depuis le menu du lien.'
+    requireThat(uuid(thread)&&this.store.one('SELECT 1 FROM threads WHERE id=? AND project=?',thread,p.id),unavailable)
+    const rules=await bounded(join(dirname(this.dir),'published-reports.json'),65536)
+      .then(data=>JSON.parse(data.toString('utf8'))).catch(()=>null)
+    const rule=rules?.[p.id]
+    const directory=value=>typeof value==='string'&&isAbsolute(value)&&value!==sep&&resolve(value)===value
+    requireThat(directory(rule?.root)&&directory(rule?.alias),unavailable)
+    const base=[rule.alias,rule.root].find(root=>path.startsWith(root+sep))
+    requireThat(base&&safeRelative(path.slice(base.length+1)),unavailable)
+    // Un nom deviné, un extrait de commande ou le texte de la demande ne
+    // suffisent pas. Retrouver la citation exacte dans une réponse du fil.
+    requireThat(this.citedReport(thread,path),unavailable)
+    const full=join(rule.root,path.slice(base.length+1))
+    const missing='Ce rapport est introuvable sur le poste du fil. Vérifiez le lien auprès de l’expéditeur.'
+    requireThat(await realpath(full).catch(()=>null)===full,missing)
+    const bytes=await bounded(full,documentLimit(linkType(path)))
+    requireThat(await realpath(full).catch(()=>null)===full,missing)
+    const data=describe(basename(full),bytes)
+    requireThat(data.src?isImage(bytes):data.pdf||data.text!==undefined&&linkType(path)==='html','Le format du document ne correspond pas au lien.')
+    return {path,...data}
+  }
+  async preview(p,path,thread){
+    // Priorité à la copie publiée, même si le document a changé depuis.
     if(typeof path==='string'&&isAbsolute(path)){
       requireThat(path.length<=4096&&/\.(?:png|jpe?g|gif|webp|pdf|html?)$/i.test(path),'Visuel non reconnu.')
       const source='citation:'+createHash('sha256').update(path).digest('hex')
       const row=this.store.one('SELECT file FROM file_sources WHERE project=? AND source=?',p.id,source)
-      requireThat(row&&this.file(p,row.file).size<=4*1024*1024,'Ce document est hors du projet. Sélectionnez une copie sur votre appareil.')
+      if(!row)return this.report(p,path,thread)
+      requireThat(this.file(p,row.file).size<=documentLimit(linkType(path)),'Cette copie est trop volumineuse pour le navigateur.')
       return {path,...await this.piece(p,row.file)}
     }
-    const full=await this.inside(p,path)
+    const full=await this.inside(p,path).catch(error=>{
+      if(error.code==='ENOENT')throw Error('Fichier introuvable dans le projet. Vérifiez le lien auprès de l’expéditeur.')
+      throw error
+    })
     const name=basename(full)
-    return {path,...describe(name,await bounded(full,4*1024*1024))}
+    return {path,...describe(name,await bounded(full,documentLimit(linkType(path))))}
   }
   async checkSelection(paths){
     let total=0

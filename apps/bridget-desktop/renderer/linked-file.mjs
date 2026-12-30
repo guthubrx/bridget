@@ -1,5 +1,5 @@
 import {readOnStation} from './client.mjs'
-import {linkType} from './link-choice.mjs'
+import {linkType,documentLimit} from './link-choice.mjs'
 
 // Une copie choisie ici reste sur cet appareil jusqu'au rechargement du Bureau.
 const selected=new Map()
@@ -11,7 +11,7 @@ export async function fileFor(r){
     if(!copy)throw Error('Le message contient seulement le chemin du fichier. Pour le lire ici, choisissez une copie sur cet appareil.')
     return copy
   }
-  const data=copy||await readOnStation(r.post,'preview',{id:r.id,path:r.path})
+  const data=copy||await readOnStation(r.post,'preview',{id:r.id,path:r.path,...(r.thread?{thread:r.thread}:{})})
   if(data?.src&&!/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(data.src))throw Error('Image non reconnue.')
   if(!data||data.path!==r.path)throw Error('Le poste ne confirme pas ce fichier.')
   if(r.kind==='visual'&&data.text!==undefined&&!/\.html?$/i.test(r.path))throw Error('Image non reconnue.')
@@ -30,9 +30,10 @@ export function chooseCopy(r){
         const file=input.files[0]
         if(!file)return resolve(false)
         if(file.name.normalize()!==name.normalize())throw Error('Choisissez le fichier « '+name+' ».')
-        if(file.size>4194304)throw Error('Choisissez une copie de 4 Mio au maximum.')
         const data={path:r.path,name}
         const type=linkType(name)
+        const limit=documentLimit(type)
+        if(file.size>limit)throw Error('Choisissez une copie de '+limit/1048576+' Mio au maximum.')
         if(r.kind==='textCopy'){
           try{data.text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())}
           catch{throw Error('Choisissez un fichier texte en UTF-8.')}

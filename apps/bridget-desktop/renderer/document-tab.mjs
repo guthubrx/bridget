@@ -1,7 +1,14 @@
 import {playFrame} from './preview-frame.mjs'
 const status=document.querySelector('[role=status]'),area=document.querySelector('main')
 const id=location.hash.slice(1)
-if(/^[a-f0-9-]{36}$/.test(id)){
+if(location.href==='about:blank'&&area?.hidden){
+  const source=area.textContent
+  area.replaceChildren()
+  area.hidden=false
+  const close=playFrame(area,source,status,false,false)
+  area.firstChild.style.cssText='display:block;width:100%;height:100vh;border:0;background:white'
+  window.addEventListener('pagehide',close,{once:true})
+}else if(/^[a-f0-9-]{36}$/.test(id)){
   history.replaceState(null,'',location.pathname)
   const channel=new BroadcastChannel('document-'+id)
   const timer=setTimeout(()=>{channel.close();status.textContent='Rouvrez le document depuis le fil.'},30000)

@@ -4,6 +4,7 @@ import {mkdtemp,writeFile,rm,realpath,lstat} from 'node:fs/promises'
 import {join,resolve,relative,isAbsolute,sep} from 'node:path'
 import {tmpdir} from 'node:os'
 import {esc} from '../renderer/escape.mjs'
+import {documentLimit} from '../renderer/link-choice.mjs'
 import {requireThat} from './validation.mjs'
 
 const invalid='Ce fichier ne peut pas être ouvert dans le navigateur.'
@@ -15,16 +16,17 @@ export function documentBytes({type,text,src,pdf}){
     // Le contenu HTML ne reçoit ni les droits de la page parente ni un chemin choisi par le message.
     bytes=Buffer.from(type==='html'?'<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; frame-src \'self\' about:; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; base-uri \'none\'; form-action \'none\'"><style>body{margin:0}iframe{display:block;width:100%;height:100vh;border:0}</style><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="'+esc(text)+'"></iframe>':text)
   }else if(type==='image'){
-    const match=typeof src==='string'&&src.length<=5600000&&/^data:image\/(jpeg|gif|webp|png);base64,([a-z0-9+/=]+)$/i.exec(src)
+    const match=typeof src==='string'&&src.length<=documentLimit(type)*4/3+32&&/^data:image\/(jpeg|gif|webp|png);base64,([a-z0-9+/=]+)$/i.exec(src)
     requireThat(match,invalid)
     name='image.'+match[1]
     bytes=Buffer.from(match[2],'base64')
   }else{
-    requireThat(type==='pdf'&&typeof pdf==='string'&&pdf.length<=5600000,invalid)
+    requireThat(type==='pdf'&&typeof pdf==='string'&&pdf.length<=documentLimit(type)*4/3,invalid)
     bytes=Buffer.from(pdf,'base64')
     requireThat(bytes.subarray(0,5).toString()==='%PDF-',invalid)
     name='document.pdf'
   }
+  requireThat(bytes.length<=documentLimit(type),invalid)
   return {bytes,name}
 }
 export async function externalDocument(app,payload){

@@ -1,4 +1,6 @@
 export const families={web:'Sites web',html:'Pages HTML',image:'Images',pdf:'PDF',text:'Fichiers texte'}
+// Les octets encodés et la réponse doivent tenir dans les 18 Mio du relais.
+export const documentLimit=type=>(type==='image'||type==='pdf'?12:4)*1024*1024
 export function linkType(value){
   if(/^https?:\/\//i.test(value))return 'web'
   if(/\.html?$/i.test(value))return 'html'

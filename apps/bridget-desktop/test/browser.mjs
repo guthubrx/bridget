@@ -392,6 +392,7 @@ try{
     }finally{window.fetch=original}
   }),{counts:{changes:2,draft:1},value:42,warning:true,locked:false})
   await checkReading(page)
+  await checkBubbles(page)
   await checkOperations(page)
   // L'horloge simulée s'applique à toutes les pages du même contexte, même
   // après fermeture de la page qui a avancé le temps. Garder les mesures réelles.
@@ -1195,6 +1196,41 @@ async function checkOperations(page){
   const firstOrder=['commence.','12','poursuis.','15'],initial=[['12','13'],['15']]
   assert.deepEqual(result,{agreed:true,clear:true,kept:true,following:true,visible:true,closed:true,offsets:[0,49,62,63],rows:63,
     firstOrder,open:true,initial,idle:'Réflexion en cours (Mac)',finalOrder:[...firstOrder,'conclus.'],last:initial})
+}
+
+async function checkBubbles(page){
+  await page.evaluate(async()=>{
+    const {state,go}=await import('./ui.mjs')
+    const {renderConversation}=await import('./conversation.mjs')
+    const original=state.f,feed=document.querySelector('.feed')
+    const text='Mesure aussi les fenêtres. '.repeat(24)
+    const question={id:89970,role:'user',body:text,job:'travail',time:Date.now(),meta:{},files:[]}
+    try{
+      state.f={...original,hasNewer:false,messages:[question],jobs:[],waiting:[]}
+      for(const field of ['receipt','submission']){
+        const key=crypto.randomUUID()
+        await go('showSending',{thread:state.f.id,key,text,refs:[],files:[]})
+        if(!feed.querySelector('.isSending'))throw Error('Texte identique confondu avec un reçu')
+        state.f.messages.push({...question,id:89970+state.f.messages.length,meta:{during:'now',receipt:crypto.randomUUID(),[field]:key}})
+        renderConversation()
+        if(feed.querySelector('.isSending')||feed.querySelectorAll('.mine').length!==state.f.messages.length)
+          throw Error('Bulle provisoire conservée après le reçu')
+      }
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+      const control=feed.querySelector('.mine .foldMessage')
+      if(control.hidden)throw Error('Repli inaccessible')
+      control.click()
+      renderConversation()
+      const compact=feed.querySelector('.compactMessage .mineText')
+      if(!compact||Math.abs(compact.clientHeight-3*parseFloat(getComputedStyle(compact).lineHeight))>1)
+        throw Error('Le message ne tient pas sur trois lignes')
+      control.click()
+      if(feed.querySelector('.compactMessage'))throw Error('Message toujours réduit')
+    }finally{
+      state.f=original
+      await go('hideSending')
+    }
+  })
 }
 
 // Simuler des arrivées dans la vue, sans écrire dans l'historique du poste.

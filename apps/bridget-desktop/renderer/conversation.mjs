@@ -19,7 +19,7 @@ import { publishedSteps } from './story.mjs'
 import { openLightbox } from './lightbox.mjs'
 import { readEnvelope,relayTarget,withoutRelay } from './envelope.mjs'
 import { echoes } from './echoes.mjs'
-import { forkMark,messageGestures,refChips,refreshAside,queuePages } from './branches.mjs'
+import { forkMark,messageGestures,refChips,refreshAside,queuePages,mailSender,requestBody } from './branches.mjs'
 import { startSelection } from './selection.mjs'
 import { newPhrases,wholeNotes } from './narration.mjs'
 import { outboxRows,outboxPage,changeOutbox } from './outbox.mjs'
@@ -331,7 +331,7 @@ function assistant(m,j,receipt=j){
   const text=brief?m.summary:m.body
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
-  return '<article data-message="'+m.id+'">'+header+
+  return '<article data-message="'+m.id+'">'+(mailSender(m)||header)+
     '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+publications(m)+'<div class="responseText gk-prose" data-gk-prose="true">'+ (m.meta.protectedReply?'<div class="protectedText">'+esc(text)+'</div>':prose(text,{hasFiles:Boolean(m.files?.length)}))+'</div>'+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
@@ -422,21 +422,52 @@ function display(m){
   const status=showJob?bubbleStatus(j):''
   const queueTitle=echo.waiting.values().next().value===m.id
     ?'<div class="day">'+icon('Clock3',14)+'Envoi · En file</div>':''
-  return steps+queueTitle+'<div class="mine" data-message="'+m.id+'">'+
+  const body=userProse(requestBody(m,m.body),m.files)
+  const toggle=body?button('foldMessage','ChevronUp','','Réduire le message','small foldMessage',m.id,
+    'hidden aria-expanded="true" aria-controls="bubble-'+m.id+'"'):''
+  return steps+queueTitle+'<div class="mine" data-message="'+m.id+'">'+mailSender(m)+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
-    refChips(m.meta?.refs)+(userProse(m.body,m.files)?'<div class="mineText">'+userProse(m.body,m.files)+'</div>':'')+files(m.files)+selectionControls(m)+
+    refChips(m.meta?.refs)+(body?'<div class="mineText" id="bubble-'+m.id+'">'+body+'</div>':'')+files(m.files)+selectionControls(m)+
     (m.meta?.confirmedCopy&&!m.meta.copied?'<div class="sentState">'+icon('Check',13)+'<span>Reçu par le poste de l’agent. Copie retirée de la file.</span></div>':'')+
-    (status?'<div class="bubbleMeta">'+status+userTime(m)+'</div>':userTime(m))+'<div class="mineActions">'+
+    '<div class="bubbleMeta">'+toggle+status+userTime(m)+'</div><div class="mineActions">'+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','','Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
     (m.meta?.during?'':wakeNote(j))+priorActivity(m,openStates)+
     (showJob&&!j.result?jobDetails(j):'')
+}
+// La largeur réelle décide si la bulle dépasse trois lignes, y compris au zoom.
+const folded=new Set(),measured=new WeakSet()
+let foldObserver,foldThread
+function sizeBubble(text){
+  const row=text.parentElement,control=row.querySelector('.foldMessage')
+  if(!control||!row.isConnected)return
+  const long=text.scrollHeight>3*parseFloat(getComputedStyle(text).lineHeight)+1
+  const compact=long&&folded.has(row.dataset.message)
+  row.classList.toggle('compactMessage',compact)
+  control.hidden=!long
+  control.setAttribute('aria-expanded',String(!compact))
+  control.dataset.tip=compact?'Déplier le message':'Réduire le message'
+  control.setAttribute('aria-label',control.dataset.tip)
+}
+function mountBubbles(host,thread){
+  if(foldThread!==thread){folded.clear();foldThread=thread}
+  foldObserver??=new ResizeObserver(entries=>{for(const entry of entries)sizeBubble(entry.target)})
+  for(const text of all('.mine[data-message]>.mineText',host)){
+    if(measured.has(text))continue
+    measured.add(text)
+    if(folded.has(text.parentElement.dataset.message))sizeBubble(text)
+    foldObserver.observe(text)
+  }
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
 let sending=null
 function outgoing(f){
   if(sending?.thread!==f.id)return ''
   const {key,text,refs}=sending
-  if(f.messages.some(m=>m.job===key)||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
+  // Une précision garde la mission d'origine. Le reçu ou la clé de dépôt
+  // identifie cet envoi, même si deux précisions ont le même texte.
+  const saved=f.messages.some(m=>m.job===key||m.role==='user'&&m.meta?.during&&
+    (m.meta.receipt===key||m.meta.submission===key))
+  if(saved||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
   return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">Envoi</div></div>'
 }
 let localSelection=null
@@ -491,6 +522,7 @@ export function renderConversation({end=false,earlier=false}={}){
   wiredSteps(host,f,{reading,openStates,voice:phraseControls,afterStory:part=>{hydrateImageThumbs(part,f.project);keepOpen(part)}})
   hydrateImageThumbs(host,f.project)
   wireInteractiveProse(host,f.project)
+  mountBubbles(host,f.id)
   mountMinimap($('.chat'),host)
   keepOpen(host)
   if(player)wirePlayer()
@@ -1046,6 +1078,16 @@ export function startConversation(){
     }
   },1000)
   register({
+    foldMessage(id,el){
+      const row=el.closest('.mine'),feed=row.closest('.feed')
+      const top=row.getBoundingClientRect().top-feed.getBoundingClientRect().top
+      if(folded.has(id))folded.delete(id)
+      else folded.add(id)
+      sizeBubble(row.querySelector('.mineText'))
+      // Si le début était déjà hors champ, ramener les trois lignes en vue.
+      if(top<0||row.getBoundingClientRect().bottom>feed.getBoundingClientRect().bottom)
+        row.scrollIntoView({block:'nearest'})
+    },
     showSending(message){
       if(s.f?.hasNewer)return
       sending=message

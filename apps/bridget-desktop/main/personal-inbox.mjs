@@ -81,6 +81,51 @@ export function assertPersonalRequest(bridge,p,row){
 
 const requestText=body=>'Demande d’un agent du projet\n'+body.trim()
 
+// Le nom est celui du contact ou du profil qui a porté l'adresse d'envoi
+// dans ce projet. Une adresse de réponse n'est pas une preuve d'identité.
+function senderName(s,project,from){
+  const contacts=s.all('SELECT DISTINCT name FROM agents WHERE project=? AND address=? LIMIT 2',project,from)
+  const names=contacts.length?contacts:s.all(`SELECT DISTINCT a.name FROM jobs j
+    JOIN agents a ON a.id=json_extract(j.payload,'$.target') AND a.project=j.project
+    WHERE j.project=? AND j.kind='mission' AND j.child=? LIMIT 2`,project,from)
+  return names.length===1&&!uuid(names[0].name)?names[0].name:''
+}
+
+// Décoration de la page lue seulement. Une ancienne précision ressaisie
+// à partir du courrier reste une précision, sans acquérir de droit de retour.
+export function identifyMail(s,f,messages,waiting){
+  const names=new Map()
+  function mark(row,payload,copy=false){
+    if(!uuid(payload?.from))return
+    if(!names.has(payload.from))names.set(payload.from,senderName(s,f.project,payload.from))
+    row.agentMail={name:names.get(payload.from),copy}
+  }
+  const receipt=id=>s.one('SELECT payload FROM incoming WHERE project=? AND id=? AND thread=?',
+    f.project,id,f.id)?.payload
+  for(const row of waiting){
+    if(!row.next_choice?.mail)continue
+    const p=receipt('personal:'+row.id)
+    if(p?.return_address&&p.profile===row.target&&row.text===requestText(p.text))mark(row,p)
+  }
+  let prior
+  for(const m of messages){
+    if(m.meta?.personal){
+      if(m.role==='assistant'&&m.meta.receipt?.startsWith('personal:')){
+        const p=receipt(m.meta.receipt)
+        if(p&&m.meta.sender===p.from&&m.body===p.text)mark(m,p)
+      }else if(m.role==='user'&&m.job){
+        const p=receipt('personal:'+m.job)
+        if(p?.return_address&&p.profile===m.meta.target&&m.body===requestText(p.text))mark(m,p)
+      }
+    }else if(m.role==='user'&&m.meta?.during&&m.body.startsWith(requestText(''))){
+      prior??=s.all(`SELECT payload,time FROM incoming WHERE project=? AND thread=? AND id LIKE 'personal:%'
+        AND json_extract(payload,'$.return_address') IS NOT NULL`,f.project,f.id)
+      const matches=prior.filter(({payload:p,time})=>time<=m.time&&p.profile===m.meta.target&&m.body===requestText(p.text))
+      if(matches.length===1)mark(m,matches[0].payload,true)
+    }
+  }
+}
+
 export function receivePersonal(bridge,p,packet,enqueue){
   const s=bridge.store
   requireThat(!s.db.isTransaction&&packet&&typeof packet==='object',refused)
