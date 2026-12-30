@@ -213,9 +213,12 @@ export function fork(store,{thread,message,side=false,quote}) {
   writable(store,owner.id)
   return store.transaction(()=>{
     const contact=owner.kind==='contact'
-    // Le nouveau profil garde les choix du modèle, sans accepter l’écriture
-    // du parent ni celle proposée par défaut par le projet.
-    const options=contact?{access:'read'}:{...owner.options,...from.options,access:'read'}
+    // Une bifurcation (clone) crée un agent autonome qui hérite des réglages du
+    // parent ou du projet, y compris le droit de modification. Seule la
+    // question annexe (side) démarre en lecture seule.
+    const options=side
+      ?(contact?{access:'read'}:{...owner.options,...from.options,access:'read'})
+      :(contact?{}:{...owner.options,...from.options})
     const agent=store.agent(owner.project,{name:freeName(store,owner.project,owner.name.slice(0,150)+(side?' · question annexe':' · bifurcation')),
       kind:contact?'auto':owner.kind,groupId:owner.groupId,options,lifetime:'persistent'})
     store.run('UPDATE agents SET parent=?,relation=? WHERE id=?',owner.id,side?'side':'fork',agent.id)

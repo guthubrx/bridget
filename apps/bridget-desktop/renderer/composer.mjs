@@ -389,7 +389,7 @@ function buildComposer(){
   $('#draftLamp').append(lamp.element)
   ed.controller=window.DraftKit.creerControleurSauvegardeAuto({delaiMs:240,
     enregistrer(v){
-      if(ed.saved>=v.count)return
+      if(ed.saved>=v.count||ed.sendingInline)return
       if(s.offline)throw Error('Hors ligne. Le texte reste dans cette fenêtre.')
       if(ed.conflict)throw Error('Choisissez le brouillon à conserver avant toute modification.')
       const savedLocally=ed.local
@@ -479,7 +479,7 @@ function buildComposer(){
 }
 export function reconcileDraft(f){
   const ed=editor
-  if(!f||!ed||ed.id!==f.id)return
+  if(!f||!ed||ed.id!==f.id||ed.sendingInline)return
   if(ed.localError){
     if(f.offline||s.offline)return
     if(f.version!==ed.version||f.generation!==ed.generation||f.target!==s.f?.target)return conflict(ed,f)
@@ -693,8 +693,20 @@ async function send(pieceChoice=null,immediate=null){
       await go('paintOutbox')
       return
     }
-    await save()
+    await finishChoice()
+    checkWritableDraft()
+    // Bloquer toute sauvegarde auto en attente (salePendantVol) avant d'attendre ed.writing.
+    ed.sendingInline=true
+    await ed.writing.catch(()=>{})
     if(s.f?.id!==ed.id)throw Error('La conversation a changé avant l’envoi.')
+    const sameFiles=JSON.stringify((s.f?.draft?.files||[]).map(x=>x.id))===JSON.stringify(ed.files.map(x=>x.id))
+    const sameRefs=JSON.stringify((s.f?.draft?.refs||[]).map(x=>[x.message,x.quote||'']))===JSON.stringify(ed.refs.map(x=>[x.message,x.quote||'']))
+    const inlineDraft=!needsPreview(s.f)&&!ed.local&&!ed.conflict&&!ed.error&&ed.attaching===0&&sameFiles&&sameRefs
+    if(!inlineDraft){
+      ed.sendingInline=false
+      await save()
+      if(s.f?.id!==ed.id)throw Error('La conversation a changé avant l’envoi.')
+    }
     const key=crypto.randomUUID(),field=$('#msg'),text=field.value
     guardText(text)
     if(immediate&&(s.f.offlineRecipient!==immediate.recipient||(s.f.control?.id??null)!==immediate.control))
@@ -713,14 +725,20 @@ async function send(pieceChoice=null,immediate=null){
       return
     }
     const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope,
-      editorMs:performance.now()-clicked,reviewRoute:true,pieceChoice,...(immediate?{immediate}:{}),...(ed.files.length?{reviewPieces:true}:{})})
+      editorMs:performance.now()-clicked,reviewRoute:true,pieceChoice,...(inlineDraft?{inlineDraft:true}:{}),...(immediate?{immediate}:{}),...(ed.files.length?{reviewPieces:true}:{})})
     // Montrer le message tout de suite. Il revient dans la saisie si l'envoi échoue.
     await go('showSending',{key,thread:f.id,text,files:ed.files.slice(),refs:ed.refs.slice()})
     field.value=''
     ed.rich?.refreshTokens()
     size()
-    const giveBack=async()=>{
-      if(s.f?.id===f.id&&field.isConnected&&!field.value){field.value=text;ed.rich?.refreshTokens();size()}
+    const giveBack=async(resave=true)=>{
+      ed.sendingInline=false
+      if(s.f?.id===f.id&&field.isConnected&&!field.value){
+        field.value=text
+        ed.rich?.refreshTokens()
+        size()
+        if(resave&&inlineDraft&&ed.saved!==ed.count)changed()
+      }
       await go('hideSending')
     }
     try{
@@ -740,7 +758,7 @@ async function send(pieceChoice=null,immediate=null){
       else if(result?.requested)toast('Arrêt demandé. Envoi dès l’arrêt effectif.')
       else if(result?.queueWarning)toast('Seuil de la file dépassé. Message enregistré en attente.')
       if(result?.pieceChoice){
-        await giveBack()
+        await giveBack(false)
         showIssue(ed,{choice:result.pieceChoice,version:ed.version,expectedChoice})
         return
       }
@@ -754,6 +772,9 @@ async function send(pieceChoice=null,immediate=null){
       await go('reload',{resetDraft:true})
     }
   }finally{
+    const wasInline=ed.sendingInline
+    ed.sendingInline=false
+    if(wasInline&&ed===editor&&s.f?.id===ed.id&&ed.saved!==ed.count&&$('#msg')?.value)changed()
     s.sending=false
     settled()
     updateButtons()

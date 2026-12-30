@@ -319,7 +319,7 @@ test('le modèle enregistré avant la mise à jour reste valable',async t=>{
   assert.deepEqual(s.getThread(f.id).options,choice)
 })
 
-test('le modèle reste commun aux branches, le droit de modifier reste dans la conversation',async t=>{
+test('le modèle et le droit de modifier restent dans la bifurcation, la question annexe reste en lecture',async t=>{
   const {s,p,a,f,say}=setup(t),e=engine(s)
   const choice={engine:'claude',model:'claude-opus-5-6',effort:'high',access:'edit',reason:manualModel}
   const seen=(await import('../main/bridge.mjs')).catalogue({options:['compte','autre'].map(connection_id=>({engine:'claude',model:choice.model,machine_id:'serveur',connection_id,supported_efforts:['high','max']}))},{})
@@ -342,7 +342,7 @@ test('le modèle reste commun aux branches, le droit de modifier reste dans la c
   assert.equal(start.pin?.model,choice.model,'le choix confirmé est transmis au moteur')
   assert.equal(start.posture,'development')
   const cut=say('assistant','Réponse',Date.now())
-  assert.deepEqual(s.must('agents',s.fork({thread:f.id,message:cut}).agent).options,{...choice,access:'read'})
+  assert.deepEqual(s.must('agents',s.fork({thread:f.id,message:cut}).agent).options,choice)
   assert.equal(s.must('agents',s.fork({thread:f.id,message:cut,side:true}).agent).options.access,'read')
   // Un autre modèle reçoit les échanges sans aucune case à cocher.
   const job=s.all("SELECT key FROM jobs WHERE phase<>'finished'")
@@ -353,7 +353,7 @@ test('le modèle reste commun aux branches, le droit de modifier reste dans la c
   assert.match(e.calls.at(-1)[1].task,/Premier[\s\S]*Troisième/)
 })
 
-for(const kind of ['auto','contact'])test('Un clone de '+kind+' démarre en lecture même si le projet autorise les modifications',async t=>{
+for(const kind of ['auto','contact'])test('Un clone de '+kind+' hérite des droits d’écriture du projet ou du parent',async t=>{
   const {s,p,a,f,say}=setup(t,{kind}),e=engine(s)
   s.editProject(p.id,{settings:{bridget:true,runtime:{access:'edit'}}})
   s.agent(p.id,{id:a.id,options:{access:'edit'},mandate:'Mandat du titulaire'})
@@ -361,17 +361,14 @@ for(const kind of ['auto','contact'])test('Un clone de '+kind+' démarre en lect
   const child=s.fork({thread:f.id,message:cut})
   assert.equal(e.calls.length,0)
   assert.equal(s.must('agents',f.agent).options.access,'edit')
-  const run=await e.send(child,'Examiner')
+  const run=await e.send(child,'Modifier')
   assert.equal(e.calls.length,1)
-  assert.equal(e.calls[0][1].posture,'discovery')
+  assert.equal(e.calls[0][1].posture,'development')
   assert.doesNotMatch(e.calls[0][1].task,/Mandat du titulaire/)
-  e.state.status='result_available'
-  await e.actions.inspect(run.key)
-  s.changeTarget(child.id,child.agent,{access:'edit'},null)
-  assert.equal(e.calls.length,2,'changer le réglage ne rejoue rien')
-  await e.send(child,'Modifier')
-  assert.equal(e.calls.at(-1)[0],'bridget_auto_delegate')
-  assert.equal(e.calls.at(-1)[1].posture,'development')
+  // Une question annexe (side) reste en lecture seule.
+  const side=s.fork({thread:f.id,message:cut,side:true})
+  assert.equal(s.must('agents',side.agent).options.access,'read')
+  assert.ok(run.key)
   assert.equal(s.must('agents',f.agent).options.access,'edit')
 })
 
@@ -1511,4 +1508,22 @@ test('Palier 1 - envoi immédiat reste bloqué si la mission précédente échou
   assert.match(result.problem||'',/changé/)
   assert.equal(s.waiting.list(f.id).length,1)
   assert.equal(s.job(key),undefined)
+})
+
+test('Palier 1 suite - inlineDraft envoie le texte saisi sans save() préalable si version inchangée, mais bloque si version décalée',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  s.draft(f.id,s.getThread(f.id).version,{text:'brouillon partiel',files:[]})
+  const staleVersion=s.getThread(f.id).version
+  // Simule une modification depuis un autre appareil -> doit refuser même avec inlineDraft
+  s.draft(f.id,staleVersion,{text:'modif autre appareil',files:[]})
+  await assert.rejects(
+    e.actions.send({key:randomUUID(),thread:f.id,target:f.target,version:staleVersion,text:'texte local',inlineDraft:true}),
+    /changé/
+  )
+  // Sur la bonne version, inlineDraft accepte le nouveau texte sans save() préalable
+  const currentVersion=s.getThread(f.id).version
+  const key=randomUUID()
+  await e.actions.send({key,thread:f.id,target:f.target,version:currentVersion,text:'texte final direct',inlineDraft:true})
+  assert.ok(s.job(key))
+  assert.equal(s.getThread(f.id).draft.text,'')
 })
