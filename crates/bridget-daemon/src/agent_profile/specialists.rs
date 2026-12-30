@@ -440,6 +440,17 @@ impl AgentProfileStore {
         self.specialist_candidates_optional_project(role, Some(project))
     }
 
+    /// Les concessions actives appartiennent aux adresses d'agent, pas aux missions.
+    pub(crate) fn active_grant_agents(&self) -> Result<Vec<String>, SpecialistError> {
+        let mut query = self.conn.prepare("SELECT agent_id FROM specialists
+            WHERE json_extract(record_json,'$.enabled')=1 AND json_type(record_json,'$.grant')='object'
+                AND json_extract(record_json,'$.grant.revoked_at') IS NULL ORDER BY agent_id")?;
+        let agents = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(agents)
+    }
+
     pub fn specialist_candidates_optional_project(
         &self,
         role: &str,

@@ -31556,6 +31556,34 @@ fn purge_fleet_retire_uniquement_les_sous_agents_natifs_decommissionnes_orphelin
 }
 
 #[test]
+fn cancellation_ignores_the_closed_generation_of_a_reused_agent() {
+    let (mut st, config, _rx, _reader) = fixture("cancel-generation");
+    let view = handle_locked("conn-1", request("cancel-generation"), &mut st).unwrap();
+    let mut previous = st
+        .delegation_store
+        .get(view["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let mut current = previous.clone();
+    current.task_id = Uuid::new_v4().to_string();
+    current.state = "working".into();
+    current.child_instance = Some(Uuid::new_v4().to_string());
+    previous.state = "result_available".into();
+    previous.cleanup_done = true;
+    previous.guarded = false;
+    assert_eq!(current.child, previous.child);
+    assert!(!cancellation_pending(&previous));
+    assert!(cancellation_pending(&current));
+    previous.guarded = true;
+    previous.guard_released = false;
+    assert!(
+        cancellation_pending(&previous),
+        "une garde encore ouverte doit rester une cible"
+    );
+    cleanup(&config);
+}
+
+#[test]
 fn spec359_prune_stopped_fleet_children_evicts_finished_and_stale_orphans_only() {
     use crate::desired_state::{DesiredEquipier, DesiredLifecycleState, DesiredStateStore};
 
@@ -31608,6 +31636,33 @@ fn spec359_prune_stopped_fleet_children_evicts_finished_and_stale_orphans_only()
     uncleaned_task.cleanup_done = false;
     st.delegation_store.save(&uncleaned_task).unwrap();
 
+    let grant_view = handle_locked("conn-1", request("task-grant-359"), &mut st).unwrap();
+    let mut grant_task = st
+        .delegation_store
+        .get(grant_view["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    grant_task.state = "result_available".into();
+    grant_task.cleanup_done = true;
+    grant_task.guarded = false;
+    st.delegation_store.save(&grant_task).unwrap();
+    let mut profiles = crate::agent_profile::AgentProfileStore::open(&st.db_path).unwrap();
+    let human = crate::agent_profile::specialists::SpecialistPrincipal {
+        agent_id: None,
+        human_approval_ref: Some("human:grant".into()),
+        allowed_projects: vec!["*".into()],
+    };
+    let profile = Uuid::new_v4().to_string();
+    for value in [
+        json!({"version":1,"action":"propose_profile","request_id":"profile","definition":{"profile_id":profile,"name":"Mainteneur","kind":"profile","roles":["mainteneur-bridget"],"instructions":"Maintenir Bridget"}}),
+        json!({"version":1,"action":"approve_revision","request_id":"approve","profile_id":profile,"revision":1}),
+        json!({"version":1,"action":"activate","request_id":"grant","specialist_agent_id":grant_task.child,"profile_id":profile,"profile_revision":1,"expected_revision":0,"scope":{"projects":["bridget"],"transversal":true},"durable":false,"auto_start":false}),
+    ] {
+        let command = serde_json::from_value(value).unwrap();
+        profiles.specialist_apply(&command, &human, 10).unwrap();
+    }
+    drop(profiles);
+
     let now = unix_timestamp();
     let stale_orphan = uuid::Uuid::new_v4().to_string();
     let fresh_orphan = uuid::Uuid::new_v4().to_string();
@@ -31634,6 +31689,7 @@ fn spec359_prune_stopped_fleet_children_evicts_finished_and_stale_orphans_only()
     for (name, created) in [
         (active_child.clone(), now - 90_000),
         (done_task.child.clone(), now),
+        (grant_task.child.clone(), now - 90_000),
         (guarded_task.child.clone(), now - 90_000),
         (uncleaned_task.child.clone(), now - 90_000),
         (
@@ -31680,6 +31736,10 @@ fn spec359_prune_stopped_fleet_children_evicts_finished_and_stale_orphans_only()
     assert!(
         st.fleet.desired_entry(&named_stopped).unwrap().is_some(),
         "named_stopped should be kept"
+    );
+    assert!(
+        st.fleet.desired_entry(&grant_task.child).unwrap().is_some(),
+        "le mandat actif protège l'adresse arrêtée"
     );
     assert_eq!(pruned, 2);
 

@@ -5802,6 +5802,7 @@ fn spawn_initial_managed_transport(
                 session_root,
                 effective_name.as_deref().ok_or("identity_unavailable")?,
                 &definition.protocol,
+                &bootstrap.mission_id,
                 bootstrap.resume.as_ref(),
                 spawn,
             )
@@ -7304,7 +7305,13 @@ fn launch_session_with_status(
             .as_ref()
             .is_some_and(NativeTerminationSignal::requested)
     {
-        if let Err(code) = crate::native_session::record_rejection(&session_root, &my_name) {
+        if let Some(bootstrap) = native_bootstrap.as_ref()
+            && let Err(code) = crate::native_session::record_rejection(
+                &session_root,
+                &my_name,
+                &bootstrap.mission_id,
+            )
+        {
             warn!("refus de reprise non persisté : {code}");
         }
         let deadline = Instant::now() + Duration::from_secs(3);
