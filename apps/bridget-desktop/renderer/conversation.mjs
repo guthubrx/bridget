@@ -202,20 +202,38 @@ function disclosure(key,summary,body,cls='',tip=''){
   return '<details class="'+cls+'" data-collapse="'+esc(key)+'" '+(openStates.has(key)?'open':'')+'><summary data-tip="'+esc(tip)+'">'+
     icon('ChevronRight',14)+summary+'</summary>'+body+'</details>'
 }
+function liveDuration(ms){
+  const seconds=Math.max(0,Math.floor(ms/1000))
+  const minutes=Math.floor(seconds%3600/60)
+  return (seconds>=3600?Math.floor(seconds/3600)+' h ':'')+
+    (seconds>=60?minutes+' min ':'')+seconds%60+'s'
+}
+function liveStatus(j,count=0){
+  const machine=j.details.machine
+  const station=machine==='monordinateur'?'Mac':machine&&displayMachine(machine)
+  const info=[station,count&&count+(count===1?' opération':' opérations')].filter(Boolean).join(' - ')
+  const text='Réflexion en cours'+(info?' ('+info+')':'')
+  const clock=Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
+  const tag=count?'summary':'div'
+  return '<'+tag+' class="storyNow isThinking liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
+    '<i></i><span>'+esc(text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
+}
 // Les phrases coupent le journal en groupes. Les bornes sont les numéros
 // publiés par Bridget, y compris si plusieurs événements ont la même heure.
 function recordedSteps(j,events,{key=j.key,live=false,header='',overview=false}={}){
   const count=Number(j.details.steps)
-  const say=(part,active=false)=>publishedSteps(part,{key:key+'-'+(part[0]?.seq??'now'),live:active,openStates,voice:phraseControls})
-  if(!count)return say(events,live)+header
-  const list=(total,open,first,last)=>{
+  const say=part=>publishedSteps(part,{key:key+'-'+(part[0]?.seq??'now'),openStates,voice:phraseControls})
+  const status=()=>live?liveStatus(j):header
+  if(!count)return say(events)+status()
+  const list=(total,current,first,last)=>{
     const range=first==null?'':' data-from="'+first+'" data-to="'+last+'"'
-    return '<details class="activity ops" data-record="'+esc(j.key)+'" data-total="'+total+'"'+range+(open?' open':'')+'><summary data-tip="Faire défiler les opérations enregistrées. Rien ne sera relancé.">'+
-      icon('ChevronRight',14)+'Opérations · '+total+'</summary><div class="activityBody"></div></details>'
+    const summary=current?liveStatus(j,total):'<summary data-tip="Faire défiler les opérations enregistrées. Rien ne sera relancé.">'+
+      icon('ChevronRight',14)+'Opérations · '+total+'</summary>'
+    return '<details class="activity ops" data-record="'+esc(j.key)+'" data-total="'+total+'"'+range+(current?' open':'')+'>'+summary+'<div class="activityBody"></div></details>'
   }
   // Certains anciens reçus ne portent que des notes et un compteur.
   if(!events.some(e=>e.type!=='note'&&Number.isSafeInteger(e.seq)))
-    return say(events,live)+header+(overview?list(count,live):'')
+    return say(events)+(overview?(live?'':header)+list(count,live):status())
   let html=''
   for(let i=0;i<events.length;){
     const first=events[i++]
@@ -226,11 +244,11 @@ function recordedSteps(j,events,{key=j.key,live=false,header='',overview=false}=
     const start=i-1
     while(i<events.length&&events[i].type!=='note'&&Number.isSafeInteger(events[i].seq))i++
     const last=i===events.length
-    if(last)html+=say([],live)+header
+    if(last&&!live)html+=header
     html+=list(i-start,last&&live,first.seq,events[i-1].seq)
     if(last)return html
   }
-  return html+say([],live)+header
+  return html+status()
 }
 function publicActivity(j){
   if(!j)return ''
@@ -241,8 +259,9 @@ function publicActivity(j){
   const lines=j.details.lines||[]
   const diagnostics=/^(?:Exécution|Dépôt|Commits|Clôture)\s*:/u
   const notices=lines.filter(line=>!diagnostics.test(line)).map(note).join('')
-  if(!events.length&&!j.details.machine&&!j.details.engine&&!j.details.model&&!lines.length&&!j.details.steps&&!j.ended)return ''
   const live=!j.ended&&j.phase==='working'
+  if(!(live&&Number.isFinite(j.started))&&!events.length&&!j.details.machine&&!j.details.engine&&!j.details.model&&!lines.length&&!j.details.steps&&!j.ended)return ''
+  if(live)return '<div class="liveActivity">'+notices+recordedSteps(j,events,{live,overview:!echo.activity.has(j.key)})+'</div>'
   const prefix='Depuis la demande · '
   const elapsed=reportedDuration?'Travail effectué en '+dt:j.ended?'Durée observée · '+dt:prefix+dt
   const help=(reportedDuration?'Durée communiquée par Bridget. Les heures indiquent l’envoi et la réception sur le poste du fil.':'Durée entre l’envoi et le dernier état observé sur le poste du fil.')+
@@ -1024,7 +1043,8 @@ export function startConversation(){
   setInterval(()=>{
     if(!document.hidden)for(const el of all('.feed [data-since]')){
       const prefix=el.dataset.sincePrefix||'Depuis '
-      el.textContent=prefix+duration(Math.max(0,Date.now()-Number(el.dataset.since)))
+      const elapsed=Math.max(0,Date.now()-Number(el.dataset.since))
+      el.textContent=el.hasAttribute('data-compact')?liveDuration(elapsed):prefix+duration(elapsed)
     }
   },1000)
   register({
