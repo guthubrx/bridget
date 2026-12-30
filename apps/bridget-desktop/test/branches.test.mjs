@@ -1460,6 +1460,7 @@ test('363 - une discussion a sa propre adresse et refuse la session, un autre re
   bridge.call=async(_p,name,{profile,generation,operation},guard)=>{
     guard()
     assert.equal(name,'desktop_address')
+    if(operation.action==='publish_contact')return registered.get(profile)
     assert.equal(operation.action,'reserve')
     const record={address:randomUUID(),generation,profile,revision:1,archived:false}
     registered.set(profile,record)
@@ -1545,4 +1546,77 @@ test('Palier 1 suite - inlineDraft envoie le texte saisi sans save() préalable 
   await e.actions.send({key,thread:f.id,target:f.target,version:currentVersion,text:'texte final direct',inlineDraft:true})
   assert.ok(s.job(key))
   assert.equal(s.getThread(f.id).draft.text,'')
+})
+
+async function mailbox(t){
+  const {s,f,a}=setup(t),p=s.must('projects',f.project)
+  const {actions,calls,events,send}=engine(s)
+  const receipt={profile:a.id,generation:0,address:randomUUID(),revision:1,archived:false}
+  s.setPref('owner:'+p.identity,randomUUID())
+  const bridge=new Bridge({store:s,emit:msg=>events.push(msg)})
+  const names=[]
+  bridge.call=async(_p,name,{operation})=>{
+    if(operation.action==='publish_contact')names.push(operation.display_name)
+    return receipt
+  }
+  await bridge.syncAddresses(p)
+  Object.assign(actions.bridge,{store:s,assert:q=>bridge.assert(q)})
+  bridge.preparePersonalRequest=(...args)=>actions.preparePersonalRequest(...args)
+  const packet={delivery:randomUUID(),sender:randomUUID(),reference:'courrier',body:'Où est le plan ?'}
+  return {s,f,p,a,actions,bridge,receipt,packet,names,calls,events,send}
+}
+
+test('la recherche conserve l’adresse du profil renommé et le courrier silencieux rejoint le tour suivant',async t=>{
+  const {s,f,p,a,bridge,receipt,packet,names,calls,send}=await mailbox(t)
+  s.agent(p.id,{id:a.id,name:'Pilote Nord'})
+  await bridge.syncAddresses(p)
+  assert.deepEqual(names,['Pilote','Pilote Nord'])
+  assert.equal(s.pref('personalAddress:'+a.id).receipt.address,receipt.address)
+  bridge.receivePersonal(p,{...packet,...receipt})
+  assert.equal(calls.length,0)
+  assert.equal(s.waiting.has(f.id),false)
+  const result=await send(f,'As-tu reçu le courrier ?')
+  assert.match(calls[0][1].task,/Où est le plan/)
+  assert.match(calls[0][1].task,/As-tu reçu/)
+  const job=s.job(result.key??calls[0][1].request_id)
+  s.progress(job.key,'finished',{body:'Oui'})
+  await send(f,'Merci')
+  assert.doesNotMatch(calls.at(-1)[1].task,/Où est le plan/)
+})
+
+test('demande au repos, un seul départ vers le profil vérifié après perte du reçu, brouillon intact',async t=>{
+  const {s,f,p,a,actions,bridge,receipt,packet,calls,events}=await mailbox(t)
+  s.draft(f.id,f.version,{text:'Mon brouillon',files:[]})
+  packet.return_address=randomUUID()
+  let lost=true
+  bridge.call=async(_p,name,{operation},guard)=>{
+    guard()
+    if(operation.action==='collect')return {...receipt,packet}
+    if(lost){lost=false;throw Error('Confirmation perdue')}
+    return {...receipt,confirmed:packet.delivery}
+  }
+  await assert.rejects(bridge.collectPersonal(p,a.id),/Confirmation perdue/)
+  await bridge.collectPersonal(p,a.id)
+  assert.equal(events.filter(x=>x.personalRequest).length,1)
+  assert.equal(s.waiting.list(f.id).length,1)
+  await actions.release(f.id)
+  await actions.release(f.id)
+  assert.equal(calls.length,1,JSON.stringify(events))
+  assert.equal(calls[0][1].request_id,packet.delivery)
+  assert.ok(calls[0][1].task.includes('intent=queue, reply=false et to='+packet.return_address))
+  assert.equal(s.getThread(f.id).draft.text,'Mon brouillon')
+  assert.equal(s.job(packet.delivery).payload.personalRequest,true)
+  assert.equal(s.waiting.list(f.id).length,0)
+  assert.throws(()=>bridge.receivePersonal(p,{...packet,...receipt,return_address:randomUUID()}))
+})
+
+test('un changement de titulaire ne donne aucun droit de départ au courrier en attente',async t=>{
+  const {s,p,f,a,actions,bridge,receipt,packet,calls}=await mailbox(t)
+  packet.return_address=randomUUID()
+  bridge.call=async(_p,name,{operation})=>operation.action==='collect'?{...receipt,packet}:{...receipt,confirmed:packet.delivery}
+  await bridge.collectPersonal(p,a.id)
+  s.run("INSERT INTO custody VALUES(?,2,'retired','autre','passation')",a.id)
+  await actions.release(f.id)
+  assert.equal(calls.length,0)
+  assert.equal(s.waiting.list(f.id).length,1)
 })

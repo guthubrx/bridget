@@ -1095,7 +1095,9 @@ async function checkReading(page){
           state.f.messages.push({...question,id:probe.result,role:'assistant',body:'Plan vérifié.'})
         }
         renderConversation({end:true})
-        return feed.querySelector('.jobLine strong,.answerActions .msgTime')?.textContent
+        const status=feed.querySelector('.mine .bubbleMeta .jobLine')
+        if(!status?.parentElement.querySelector('time.msgTime')||feed.querySelector('article .jobLine'))return 'statut déplacé'
+        return status.querySelector('strong')?.textContent
       })
       // La reprise concerne le départ, même si les interventions partagent son identifiant.
       const job={key:'reprise',kind:'mission',phase:'finished',result:89999,

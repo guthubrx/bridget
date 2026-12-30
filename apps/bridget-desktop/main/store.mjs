@@ -1063,21 +1063,21 @@ export class Store {
       requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
       requireThat(!consume || (version===f.version && f.target===payload.target),'La saisie ou le destinataire a changé. Vérifiez le message.')
       requireThat(!(consume||held) || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
-      if(kind!=='delegate'&&!payload.personalWake)nameBranch(this,thread,text)
+      if(kind!=='delegate'&&!payload.personalWake&&!payload.personalRequest)nameBranch(this,thread,text)
       // Deux fenêtres peuvent écrire au même instant. Sans changement explicite
       // de contexte, un seul travail à la fois pour le même agent.
       if((consume&&f.handoff==null||held)&&['local','mission'].includes(kind))requireThat(!this.one(`SELECT 1 FROM jobs WHERE thread=? AND kind IN ('local','mission')
         AND phase IN ('prepared','emitted','accepted','working','decision','paused') LIMIT 1`,thread),'Un autre envoi vient de commencer dans cette conversation. Votre texte est conservé.')
       const t=Date.now()
       this.run('INSERT INTO jobs(key,thread,project,kind,phase,payload,started) VALUES(?,?,?,?,?,?,?)',key,thread,f.project,kind,'prepared',json(payload),t)
-      this.message(thread,'user',payload.personalWake?'Rappel programmé\n'+text:text,{job:key,files,time:t,meta:{target:payload.target,...(refs.length?{refs}:{}),...meta}})
+      this.message(thread,'user',payload.personalWake?'Rappel programmé\n'+text:text,{job:key,files,time:t,meta:{target:payload.target,...(payload.personalRequest?{personal:true}:{}),...(refs.length?{refs}:{}),...meta}})
       if(held)requireThat(this.run("DELETE FROM waiting WHERE id=? AND state='sending'",held).changes===1,'Ce message n’est plus en attente.')
       if(consume) {
         this.draft(thread,version,empty())
         // Le modèle, l'effort et le compte choisis valent pour toute la conversation.
         this.run("UPDATE threads SET handoff='null' WHERE id=?",thread)
       }
-      if(!payload.personalWake&&!f.manual && f.title==='Nouvel échange') {
+      if(!payload.personalRequest&&!payload.personalWake&&!f.manual && f.title==='Nouvel échange') {
         const title=text.replace(/\p{Cc}+/gu,' ').trim().slice(0,86) || files[0]?.name
         if(title) this.editThread(thread,{title,manual:false})
       }
@@ -1100,6 +1100,9 @@ export class Store {
         details={...details,replaced:null,replacementKey:null}
       }
       let result=old.result
+      if(phase==='finished'&&old.kind==='mission')for(const id of old.payload.personalNotices||[]){
+        this.run("UPDATE incoming SET payload=json_remove(payload,'$.pendingNotice') WHERE project=? AND thread=? AND id=?",old.project,old.thread,id)
+      }
       if(body && phase==='finished' && !result) {
         result=this.message(old.thread,'assistant',body,{job:key,meta:{target:old.payload.target,...meta}})
       }

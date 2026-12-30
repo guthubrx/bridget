@@ -20,6 +20,7 @@ export function installProfileAddresses(db){
     ['temporary',"UPDATE OF lifetime ON agents WHEN old.lifetime='persistent' AND new.lifetime='temporary'",'new.id',"'archive'"],
     ['return','UPDATE OF target ON threads WHEN old.target<>new.target AND new.target=new.agent','new.agent',"'restore'"],
     ['persistent',"UPDATE OF lifetime ON agents WHEN old.lifetime='temporary' AND new.lifetime='persistent'",'new.id',"'reserve'"],
+    ['rename',"UPDATE OF name ON agents WHEN old.name<>new.name",'new.id',"'reserve'"],
     ['create','INSERT ON agents','new.id',"'reserve'"],
     ['attach','INSERT ON threads','new.agent',"CASE WHEN new.archived=0 THEN 'restore' ELSE 'archive' END"],
     ['archive','UPDATE OF archived ON threads WHEN old.archived<>new.archived','new.agent,new.target',
@@ -45,6 +46,15 @@ export function installProfileAddresses(db){
       AND CASE WHEN json_valid(o.settings) THEN json_type(o.settings)='text' AND length(json_extract(o.settings,'$'))=36 ELSE 0 END
       AND NOT EXISTS(SELECT 1 FROM custody c WHERE c.agent=a.id)
       AND NOT EXISTS(SELECT 1 FROM prefs k WHERE k.key='personalAddress:'||a.id)
+      AND EXISTS(SELECT 1 FROM threads t WHERE t.agent=a.id AND t.target=a.id AND t.project=a.project AND t.archived=0)
+    ON CONFLICT(profile) DO NOTHING`)
+  // Publier les noms des profils déjà rattachés avant cette version.
+  db.exec(`INSERT INTO profile_address_changes(profile,project,identity,root,generation,stamp,intent)
+    SELECT a.id,a.project,p.identity,p.root,coalesce(c.generation,0),hex(randomblob(16)),'reserve'
+    FROM agents a JOIN projects p ON p.id=a.project JOIN prefs k ON k.key='personalAddress:'||a.id
+      LEFT JOIN custody c ON c.agent=a.id
+    WHERE a.kind='auto' AND a.lifetime='persistent' AND coalesce(c.state,'active')='active'
+      AND NOT EXISTS(SELECT 1 FROM prefs n WHERE n.key='publishedContact:'||a.id AND n.settings=json_quote(a.name))
       AND EXISTS(SELECT 1 FROM threads t WHERE t.agent=a.id AND t.target=a.id AND t.project=a.project AND t.archived=0)
     ON CONFLICT(profile) DO NOTHING`)
 }
@@ -74,11 +84,25 @@ export async function syncProfiles(bridge,p,stopped){
     if(!current())continue
     try{
       const cached=s.pref('personalAddress:'+profile,null)
-      const record=await request(cached||lifetime==='temporary'?'read':'reserve')
+      let record=await request(cached||lifetime==='temporary'?'read':'reserve')
       if(!current())continue
       const open=personalThread(s,p.id,profile)
       if(!open&&!record.archived)await request('archive')
-      if(open&&record.archived)await request('restore')
+      if(open&&record.archived)record=await request('restore')
+      if(open&&current()){
+        const {generation,address,revision}=record
+        const name=s.must('agents',profile).name
+        const guard=()=>{
+          if(!current()||personalThread(s,p.id,profile)!==open||s.must('agents',profile).name!==name)
+            throw Error('Le profil a changé pendant la publication.')
+        }
+        const reply=await bridge.call(p,'desktop_address',{profile,generation,
+          operation:{action:'publish_contact',display_name:name,address,revision}},guard)
+        guard()
+        if(reply?.address!==address||reply.profile!==profile||reply.generation!==generation||
+          reply.revision!==revision||reply.archived!==false)throw Error('Adresse à vérifier.')
+        s.setPref('publishedContact:'+profile,name)
+      }
       if(current())s.run('DELETE FROM profile_address_changes WHERE profile=? AND stamp=?',profile,stamp)
     }catch{
       // Limiter les contrôles d'une liaison absente. La prochaine lecture retrouve

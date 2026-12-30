@@ -142,11 +142,13 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       if(job?.kind==='message')actions.release(job.thread)
       safeEmit({...msg,type:'job',phase:'finished'})
     }else if(msg.type==='incoming'&&msg.thread){
+      if(msg.personalRequest)actions.release(msg.thread)
       actions.restoreThreadPending(msg.thread).catch(()=>{})
       safeEmit(msg)
     }else safeEmit(msg)
   }})
   const actions=new Actions({store:s,bridge,workspace,archive,local,silenio,tracer,emit:safeEmit,stationLabel})
+  bridge.preparePersonalRequest=(...args)=>actions.preparePersonalRequest(...args)
   setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
   const project=id=>s.must('projects',id)
   // Après une demi-heure sans travail, Bridget arrête le programme de l'agent.
