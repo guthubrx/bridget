@@ -4,6 +4,40 @@ export const atBottom=host=>host.scrollHeight-host.clientHeight-host.scrollTop<=
 
 // Conserver les nœuds en place, y compris les sélections, images et journaux
 // chargés après le rendu. Comparer le HTML demandé, pas le DOM enrichi.
+// Les actions du compositeur et de la zone de lecture restent distinctes.
+// Réutiliser les textes strictement identiques, sans importer une commande
+// ou un contrôle interactif dans une zone passive.
+let incoming
+export function keepReadingText(thread,source){incoming={thread,source}}
+export function carryText(source,dest){
+  if(!source||source===dest)return
+  const lines=new Map()
+  for(const el of source.querySelectorAll(':scope > [data-message],:scope > [data-line]')){
+    const text=el.querySelector(':scope > .answer > .responseText,:scope > .responseText,:scope > .mineText')
+    if(text)lines.set(el.dataset.message||el.dataset.line,text)
+  }
+  for(const el of dest.querySelectorAll(':scope > [data-message],:scope > [data-line]')){
+    const original=lines.get(el.dataset.message||el.dataset.line)
+    if(!original)continue
+    const copy=el.querySelector(':scope > .answer > .responseText,:scope > .responseText,:scope > .mineText')
+    if(!copy)continue
+    // Un lien peut être un bouton dans le fil actif et du texte dans
+    // l'aperçu. Conserver quand même les autres paragraphes du message.
+    if(!exchange(original,copy)){
+      const left=[...original.children],right=[...copy.children]
+      if(left.length===right.length)left.forEach((node,i)=>exchange(node,right[i]))
+    }
+  }
+}
+function exchange(original,copy){
+  const actions='button,[data-act],input,textarea,iframe'
+  if(!original.isEqualNode(copy)||original.matches(actions)||original.querySelector(actions))return false
+  const slot=document.createComment('')
+  original.replaceWith(slot)
+  copy.replaceWith(original)
+  slot.replaceWith(copy)
+  return true
+}
 const views=new WeakMap()
 export function updateFeed(host,thread,parts){
   let view=views.get(host)
@@ -17,11 +51,15 @@ export function updateFeed(host,thread,parts){
     }
     const root=saved||document.createElement('div')
     root.className='transcript'
-    host.replaceChildren(root)
     view={thread,root,recent}
     views.set(host,view)
   }
   updateRows(view.root,parts)
+  if(incoming){
+    if(incoming.thread===thread)carryText(incoming.source,view.root)
+    incoming=null
+  }
+  if(view.root.parentNode!==host)host.replaceChildren(view.root)
 }
 
 const contents=new WeakMap()

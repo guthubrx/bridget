@@ -462,4 +462,4 @@ body:not(.browser) #diffusion header{padding-left:88px}
 
 /* Laisser le navigateur différer la mise en page des longues réponses
    hors écran et conserver leur hauteur dès la première lecture. */
-.feed .transcript>article[data-message],.tileHistory>.tileLine{content-visibility:auto;contain-intrinsic-block-size:auto 240px}
+.feed .transcript>article[data-message]:nth-last-child(n+7),.tileHistory>.tileLine:nth-last-child(n+7){content-visibility:auto;contain-intrinsic-block-size:auto 240px}

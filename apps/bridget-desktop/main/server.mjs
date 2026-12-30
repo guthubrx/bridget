@@ -175,6 +175,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
           requireThat(!closing,'Ce poste se ferme. Rouvrez le Bureau pour reprendre la lecture.')
           checkpointWaitMs=performance.now()-cw
         }
+        const startedAtRevision=revision
         const result=await guardCommand(service.store,q,()=>{
           if(remote)return local.run({confirmed:params.confirmed===true,folder:name==='project'?params.path:undefined},()=>handleRemote(service,q,device))
           requireThat(Object.hasOwn(service.commands,name),'Action inconnue sur ce poste.')
@@ -196,7 +197,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         if(name==='tree')return {...result,station:{id,label,version},revision}
         if(name==='thread'&&result.origin&&result.messages.some(m=>['running','queued','pending'].includes(m.meta?.status)))sync?.follow()
         if(name==='send'&&result?.thread)sync?.follow(45000)
-        if(name==='thread')return {...result,hostStation:id,...(sync?.opening(result)?{recovering:true}:{})}
+        if(name==='thread')return {...result,hostStation:id,...(revision===startedAtRevision?{treeRevision:revision}:{}),...(sync?.opening(result)?{recovering:true}:{})}
         return result
       }catch(e){
         rpcError=e

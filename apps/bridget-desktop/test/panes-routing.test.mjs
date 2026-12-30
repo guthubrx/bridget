@@ -44,6 +44,8 @@ test('un même fil sur deux postes ne reçoit ni saisie ni lecture par erreur',a
   assert.equal((await a.call('thread',{id:common})).version,0)
   const open=await a.call('thread',q,b.id)
   assert.equal(open.hostStation,b.id)
+  assert.ok(open.treeRevision)
+  assert.equal(open.treeRevision,(await b.call('changes',{})).revision)
   b.store.notify('après',common,'Arrivée après la lecture')
   await assert.rejects(a.call('seen',{...q,alerts:open.unread}),/poste/)
   await a.call('seen',{...q,alerts:open.unread},b.id)

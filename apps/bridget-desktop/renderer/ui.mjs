@@ -8,11 +8,17 @@ export { esc }
 export const fold=v=>String(v||'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
 export const clamp=(n,min,max)=>Math.max(min,Math.min(max,n))
 export const unique=items=>Array.from(new Set(items.filter(Boolean)))
-export const time=(ts,seconds=false)=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit',...(seconds?{second:'2-digit'}:{})})
-export const stamp=ts=>ts?new Date(ts).toLocaleString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):''
+const clock={hour:'2-digit',minute:'2-digit'}
+const calendar={day:'numeric',month:'short',year:'numeric'}
+const minute=new Intl.DateTimeFormat('fr-FR',clock)
+const second=new Intl.DateTimeFormat('fr-FR',{...clock,second:'2-digit'})
+const dateTime=new Intl.DateTimeFormat('fr-FR',{...calendar,...clock})
+const exactTime=new Intl.DateTimeFormat('fr-FR',{...calendar,...clock,second:'2-digit'})
+export const time=(ts,seconds=false)=>(seconds?second:minute).format(new Date(ts))
+export const stamp=ts=>ts?dateTime.format(new Date(ts)):''
 export function messageTime(ts){
   if(!Number.isFinite(ts)||ts<=0||!Number.isFinite(new Date(ts).getTime()))return ''
-  const exact=new Date(ts).toLocaleString('fr-FR',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+  const exact=exactTime.format(ts)
   return '<time class="msgTime" datetime="'+new Date(ts).toISOString()+'" data-tip="'+esc(exact)+'">'+time(ts)+'</time>'
 }
 export function duration(ms){

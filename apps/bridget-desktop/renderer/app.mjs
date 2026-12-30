@@ -1,5 +1,5 @@
 import {refreshBatch,measureFrame} from './timings.mjs'
-import { visibleThread,rememberThread } from './tiles.mjs'
+import { visibleThread,rememberThread,anticipated } from './tiles.mjs'
 import { adoptThread } from './client.mjs'
 import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
@@ -69,7 +69,7 @@ async function refresh({keepRevision=false}={}){
 // Une actualisation du même fil peut finir avant la lecture demandée au clic.
 // Tant que le fil affiché ne change pas, elle doit demander la même page.
 const pendingPages=new WeakMap()
-async function reload({resetDraft=false,end=false,background=false,observed,waitingOffset}={}){
+async function reload({resetDraft=false,end=false,background=false,observed,waitingOffset,switching=false}={}){
   const before=s.f,epoch=viewEpoch,token=++reloadEpoch
   if(!before)return refresh()
   // Une actualisation peut commencer après le clic mais avant le changement
@@ -114,9 +114,13 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   availability(f.offline)
   if(resetDraft)mountComposer()
   else reconcileDraft(f)
-  await refresh()
+  // Le poste confirme si la liste déjà affichée reste à jour. Ne pas
+  // reconstruire la colonne et les messages identiques après une bascule.
+  const stable=switching&&sameTree(f)
+  if(stable){header();controls();fit()}
+  else await refresh()
   if(epoch!==viewEpoch||s.f!==f)return
-  renderConversation({end})
+  if(!stable||JSON.stringify(before)!==JSON.stringify(f))renderConversation({end})
   if(observed!==undefined&&!s.offline){
     const same=()=>s.f===f&&epoch===viewEpoch
     measureFrame('visual',observed,same)
@@ -132,6 +136,10 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
 }
+function sameTree(f){
+  return !!f?.treeRevision&&f.treeRevision===s.revision&&!s.offline&&!f.offline&&
+    !f.unread?.length&&!f.unseenReply&&!f.unread_mark&&agent(f.agent)?.latest===f.id
+}
 async function selectView(request){
   const opened=performance.now()
   if(!request.id)keepEdits(null)
@@ -146,7 +154,10 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   await saveForView(ticket)
   if(ticket!==viewEpoch)return
   const visible=id&&(layout||fromAgent||fromHistory)&&id!==s.f?.id&&!link&&!passage&&!restoring&&!receipt&&visibleThread(id)
-  const f=visible?adoptThread(visible):id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
+  const early=!visible&&id&&(fromAgent||layout)&&!link&&!passage&&!restoring&&!receipt&&anticipated(id)
+  const prepared=early&&await early
+  if(ticket!==viewEpoch)return
+  const f=visible||prepared?adoptThread(visible||prepared):id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
   if(ticket!==viewEpoch)return
   if(restoring&&f?.missing&&f.id===id){
     if(browser)history.replaceState(null,'',location.pathname+location.search)
@@ -170,6 +181,8 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   if(ticket!==viewEpoch)return
   if(layout||!id)keepEdits(layout||null)
   const priorId=s.f?.id
+  const switching=!!(fromAgent||layout)&&s.p?.id===next?.id&&!s.screen&&!s.panel&&
+    !restoring&&!passage&&!link&&!receipt&&!$('#find').value&&!s.offline
   latestDraft(f)
   leavingPane()
   // Un lien ouvre le passage vérifié. Retirer le reçu précédent avant de
@@ -226,7 +239,8 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   // Le fil vient d'être lu et affiché. Une coupure pendant la relecture
   // de la colonne ou l'enregistrement de la vue ne doit plus le fermer.
   try{
-    if(visible)await reload({background:true})
+    if(visible)await reload({background:true,switching})
+    else if(switching&&!prepared&&sameTree(f)){controls();fit()}
     else await refresh()
   }
   catch(error){
