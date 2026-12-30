@@ -27,6 +27,10 @@ test('les douze phases donnent quatre états, sans confondre remise et exécutio
 test('la file, l’arrêt demandé et les incertitudes locales gardent une explication',()=>{
   const row={state:'held',next_choice:{after:'a'}}
   assert.equal(heldCaption(row),'Envoi · En file')
+  const pending={...row,next_choice:{pendingTask:'t'}}
+  assert.match(heldCaption(pending),/Envoi automatique/)
+  assert.match(heldCaption({...pending,note:'À vérifier'}),/Bloqué/)
+  assert.match(heldCaption({...pending,state:'sending'}),/Vérification/)
   assert.equal(heldCaption(row,{id:'a',mission:true}),'Envoi · Nouveau modèle après la réponse')
   assert.equal(heldCaption(row,{id:'a',requested:true}),'Envoi · Arrêt demandé')
   assert.equal(heldCaption({state:'unknown'}),'Bloqué · Remise à vérifier')

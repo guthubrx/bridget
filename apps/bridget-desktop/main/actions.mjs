@@ -1236,7 +1236,8 @@ export class Actions {
     this.releasing.add(thread)
     try{
       store.waiting.mark(row.id,'sending')
-      await this.submit({key:row.id,thread,target:f.target,text:row.text,held:row,priority},false)
+      const receipt=await this.submit({key:row.id,thread,target:f.target,text:row.text,held:row,priority},false)
+      if(receipt?.waiting===row.id)return 'waitingForSession'
     }catch(error){
       // Une demande enregistrée a son propre reçu. Sinon le texte reste ici.
       if(store.db.isOpen&&!store.job(row.id)){
@@ -1403,7 +1404,7 @@ export class Actions {
     else if(operation==='move')waiting.move(id,before||null)
     else if(operation==='remove')waiting.remove(id)
     // Le travail a pu finir pendant la tentative : ne pas laisser le message bloqué.
-    else if(operation==='now')try{result=await this.pushHeld(row,expected)}finally{this.release(thread)}
+    else if(operation==='now')try{result=await this.pushHeld(row,expected)}finally{if(!result?.waitingForSession)this.release(thread)}
     else throw Error('Action inconnue pour ce message.')
     if(operation!=='now')this.release(thread)
     return result
@@ -1438,6 +1439,7 @@ export class Actions {
       if(first.id!==row.id)store.waiting.move(row.id,first.id)
       const pending=await this.release(f.id,true)
       const left=store.waiting.find(f.id,row.id)
+      if(left?.state==='held'&&!left.note&&pending==='waitingForSession')return {waitingForSession:true}
       if(left&&pending==='waitingForReceipt')return {waitingForReceipt:true}
       requireThat(!left||pending!=='uncertain','La remise du message précédent est incertaine. Vérifiez son reçu avant de poursuivre.')
       requireThat(!left,left?.note||'Le Bureau ne confirme pas encore l’envoi. Vérifiez la file sans renvoyer le message.')
