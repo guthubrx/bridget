@@ -4,6 +4,7 @@ import { stations,changeStation,readOnStation,beginView,viewEpoch } from './clie
 import { activeRef,activate,leaves,neighbour,parseBoard,place,remove,openThread,resize,same,selection,serializeBoard,single,token } from './board.mjs'
 import { caption,here,opened,checkTile,mountTiles,rememberTiles,startTiles,tileEvent } from './tiles.mjs'
 import { readingPage,rememberReading,restoreReading,followEndOnResize } from './reading.mjs'
+import { startPaneDraft } from './pane-draft.mjs'
 
 let board,root,chat,zoom=false,drag,painted='',pendingSeen=''
 let previousPane
@@ -175,7 +176,7 @@ function resizer(grip){
     grip.onlostpointercapture=()=>{grip.onpointermove=null;store()}
   }
 }
-async function display(next){
+async function display(next,ready){
   const turn=beginView()
   keepEdits(next)
   const to=activeRef(next)
@@ -187,7 +188,7 @@ async function display(next){
     $('#msg')?.focus({preventScroll:true})
     return
   }
-  if(to.post===here())return go('open',{id:to.id,layout:next})
+  if(to.post===here())return go('open',{id:to.id,layout:next,ready})
   keepEdits(null)
   if(!stations?.stations.some(p=>p.id===to.post))throw Error('Ce poste n’est plus associé. Aucun message transmis.')
   // Ne pas quitter un poste sain au profit d'une référence disparue.
@@ -392,6 +393,7 @@ export function startMosaic(){
     root.classList.toggle('tileMedium',width>=626&&width<=995)
   }).observe(root)
   startTiles()
+  startPaneDraft(root,(index,ready)=>display(activate(board,index),ready))
   startDocuments(root,()=>board,slot=>display(activate(board,slot.index,slot.tab)),split)
   dragging()
   register({
@@ -420,7 +422,7 @@ export function startMosaic(){
   })
   const focusTile=e=>{
     const host=e.target.closest('.tileRead')
-    if(!host||e.target.closest('button')||e.type==='click'&&!window.getSelection()?.isCollapsed)return
+    if(!host||e.target.closest('button,details')||e.type==='click'&&!window.getSelection()?.isCollapsed)return
     if(e.type==='keydown'){
       if(!['Enter',' '].includes(e.key))return
       e.preventDefault()

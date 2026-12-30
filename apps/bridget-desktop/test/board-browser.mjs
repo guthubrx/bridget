@@ -258,6 +258,29 @@ try{
   assert.ok(Math.abs((await atTop())-y)<3)
   assert.equal(await input(),txt(lead))
   assert.equal(await page.locator('#msg').count(),1)
+  step='le passage entre deux saisies déjà visibles ne dépend pas du réseau'
+  assert.equal(await page.locator('.tile textarea:visible').count(),2)
+  const beside=page.locator('.paneDraft textarea')
+  assert.equal(await beside.inputValue(),txt(pilot))
+  await page.evaluate(()=>{
+    const get=window.fetch
+    let resume
+    const hold=new Promise(resolve=>{resume=resolve})
+    window.fetch=async (url,options)=>{
+      const q=typeof options?.body==='string'&&url==='./api'?JSON.parse(options.body):null
+      if(['thread','tree','view'].includes(q?.name))await hold
+      return get(url,options)
+    }
+    window.unblockPane=()=>{window.fetch=get;resume()}
+  })
+  try{
+    await beside.click()
+    await page.waitForFunction(text=>document.activeElement?.id==='msg'&&document.activeElement.value===text,txt(pilot))
+  }finally{await page.evaluate(()=>window.unblockPane())}
+  assert.equal(await beside.inputValue(),txt(lead))
+  await beside.click()
+  await active(lead)
+  assert.equal(await input(),txt(lead))
   await passive.evaluate(el=>{el.scrollTop=el.scrollHeight})
   step='déplacer la séparation et prendre le focus'
   const grip=page.locator('.tileGrip').first()
@@ -569,6 +592,24 @@ try{
     return [auto,manual]
   }),[false,true])
   await second.close()
+  step='les opérations et le texte du volet voisin arrivent pendant la rédaction'
+  await page.setViewportSize(original)
+  await page.waitForFunction(()=>document.querySelectorAll('.paneDraft textarea').length===3)
+  const key=crypto.randomUUID(),actions=desk.station.service.actions
+  desk.store.begin({key,thread:check.id,kind:'local',payload:{target:check.agent},
+    version:desk.store.thread(check.id).version,text:'Comparer les mesures'})
+  desk.store.claim(key)
+  actions.update(key,'working',{events:[{type:'note',seq:1,time:Date.now(),text:'Je compare les mesures.'},
+    {type:'tool',seq:2,time:Date.now(),text:'Lecture des plans',kind:'command'}],details:{machine:'monordinateur',steps:2}})
+  await page.locator('.tileHistory .storySay').filter({hasText:'Je compare les mesures.'}).waitFor()
+  await page.locator('.tileHistory .liveStatus').waitFor()
+  actions.emit({type:'chunk',key,thread:check.id,text:'Deux accès côté cour.'})
+  const partial=page.locator('.tileHistory .partial').filter({hasText:'Deux accès côté cour.'})
+  await partial.waitFor()
+  await active(lead)
+  assert.equal(await input(),txt(lead))
+  actions.update(key,'finished',{body:'Deux accès confirmés.'})
+  await partial.waitFor({state:'detached'})
   assert.deepEqual(errors,[])
   await context.close()
   console.log('Quatre zones, deux postes, quatre brouillons, glissement, dictée, lecture visible, téléphone et absence d’envoi vérifiés.')

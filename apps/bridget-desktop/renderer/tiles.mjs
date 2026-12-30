@@ -1,5 +1,5 @@
-// Une seule saisie et une seule lecture à voix haute. Ces aperçus n'acquittent
-// rien et ne modifient jamais la génération du compositeur.
+// Chaque zone garde son brouillon. Seule la saisie active peut émettre.
+// La lecture d'une zone voisine n'acquitte aucun message.
 import { $,all,state as s,esc,icon,button,agent,time,done } from './ui.mjs'
 import { current,stations,readOnStation,observePosts } from './client.mjs'
 import { voicePanes } from './follow-voice.mjs'
@@ -9,6 +9,11 @@ import { echoes } from './echoes.mjs'
 import { readEnvelope,withoutRelay } from './envelope.mjs'
 import { prose,userProse } from './prose.mjs'
 import { readingPage,rememberReading,restoreReading,followEndOnResize } from './reading.mjs'
+import { showPaneDraft } from './pane-draft.mjs'
+import { bubbleStatus,liveStatus } from './conversation.mjs'
+import { mailSender,requestBody } from './branches.mjs'
+import { publishedSteps } from './story.mjs'
+import { wholeNotes } from './narration.mjs'
 
 const panels=new Map()
 export const here=()=>current?.id||''
@@ -33,26 +38,46 @@ function labelViews(root,key,name,title){
     node.title=title
   }
 }
-function conversation(row,name){
+function conversation(row,name,key){
   const hasOpen=row.jobs?.some(j=>!done(j))
   const alert=row.jobs?.find(j=>j.phase==='decision')
   const flag=row.archived?'Archivé':row.offline?'Hors ligne':alert?'Décision attendue':hasOpen?'Travail en cours':row.unread?.length?'Nouveaux messages':''
-  const {order,silent,hidden}=echoes(row)
+  const {order,silent,hidden,activity}=echoes(row)
+  const jobs=new Map(row.jobs.map(j=>[j.key,j]))
   const lines=[]
+  const steps=(j,events,part,tail)=>publishedSteps(wholeNotes(events),{key:key+'-'+j.key+'-'+part,tail})
   for(const m of order){
     if(silent.has(m.id)||hidden.has(m.id))continue
-    const mine=m.role==='user'
+    const mine=m.role==='user'||m.agentMail
+    const job=jobs.get(m.job),split=activity.get(m.job)
+    const prior=split?.before.get(m.id)
+    if(prior?.length)lines.push(['before-'+m.id,'<div class="tileProgress transcript">'+steps(job,prior,m.id)+'</div>'])
+    const current=mine&&job&&(split?split.last===m.id:!m.meta?.during)
     const notice=!mine&&m.role!=='assistant'
     const envelope=notice&&readEnvelope(m.body)
-    const body=envelope?envelope.text:mine?m.body:withoutRelay(m.body||m.summary)
+    const body=envelope?envelope.text:mine?requestBody(m,m.body):withoutRelay(m.body||m.summary)
     const by=mine?'Vous':envelope?.title||m.name||(notice?'Activité':name)
     const copy=mine?'<div class="mineText">'+userProse(body,m.files)+'</div>':
       notice?'<p class="tileNotice">'+esc(String(body||'').replace(/\s+/gu,' ').slice(0,150))+'</p>':
       '<div class="responseText gk-prose" data-gk-prose="true">'+prose(body,{hasFiles:Boolean(m.files?.length)})+'</div>'
     const attachments=(m.files||[]).map(file=>'<span class="tileAttachment">'+icon('Paperclip',14)+esc(file.name)+'</span>').join('')
     if(!body&&!attachments&&!m.meta?.partial)continue
-    lines.push([m.id,'<div class="tileLine'+(mine?' fromMe':'')+'" data-line="'+esc(m.id)+'"><small>'+esc(by)+(m.time?' · '+esc(time(m.time)):'')+
-      (m.meta?.partial?' · Réponse partielle':'')+'</small>'+copy+attachments+'</div>'])
+    const clock=m.time?esc(time(m.time)):''
+    const header=mine?mailSender(m):'<small>'+esc(by)+(clock?' · '+clock:'')+(m.meta?.partial?' · Réponse partielle':'')+'</small>'
+    const footer=mine?'<div class="bubbleMeta">'+(current?bubbleStatus(job):'')+'<small>'+clock+'</small></div>':''
+    lines.push([m.id,'<div class="tileLine'+(mine?' fromMe':'')+'" data-line="'+esc(m.id)+'">'+header+copy+attachments+footer+'</div>'])
+    if(current&&!job.result&&!done(job)){
+      const events=split?.tail??job.events??[]
+      const live=job.phase==='working'
+      const detail=steps(job,events,'tail',live?(count,items,start)=>count?
+        '<details class="activity ops" data-collapse="'+esc(key+'-'+job.key+'-tail-'+start)+'">'+liveStatus(job,count)+
+          '<div class="storyDetail">'+items+'</div></details>':liveStatus(job):null)
+      const partial=job.partialText||(row.hostStation===here()&&s.streams.get(job.key))||''
+      const reason=job.details.reason||job.details.error
+      lines.push(['progress-'+job.key,'<div class="tileProgress transcript" data-progress="'+esc(job.key)+'">'+
+        (reason?'<p class="note">'+esc(reason)+'</p>':'')+detail+'</div>'])
+      if(partial)lines.push(['partial-'+job.key,'<div class="partial gk-prose">'+prose(partial)+'</div>'])
+    }
   }
   if(!lines.length)lines.push(['empty','<p class="note">Aucun message dans ce fil.</p>'])
   const header='<b>'+esc(row.title)+'</b>'+(flag?'<span class="'+(alert?'tileQuestion':'')+'">'+flag+'</span>':'')
@@ -61,7 +86,7 @@ function conversation(row,name){
 function passive(content){
   // Ne jamais laisser une commande du texte d'un autre poste atteindre le
   // gestionnaire du fil actif. Le premier clic sélectionne la zone.
-  for(const node of content.querySelectorAll('.tileLine button,.tileLine [data-act]')){
+  for(const node of content.querySelectorAll('button,[data-act]')){
     if(node.classList.contains('gk-codeblock-btn')){node.remove();continue}
     const span=document.createElement('span')
     span.className=node.className
@@ -78,7 +103,13 @@ function install(host,view,previous){
     followEndOnResize(history)
   }
   if(previous?.header!==view.header)$('header',host).innerHTML=view.header
+  const open=new Map(all('details[open][data-collapse]',history).map(el=>[el.dataset.collapse,$('.storyDetail',el)?.scrollTop||0]))
   updateRows(history,view.lines,passive)
+  for(const el of all('details[data-collapse]',history))if(open.has(el.dataset.collapse)){
+    el.open=true
+    const list=$('.storyDetail',el)
+    if(list)list.scrollTop=open.get(el.dataset.collapse)
+  }
 }
 export function rememberTiles(){
   for(const entry of panels.values())rememberReading(entry.key,$('.tileHistory',entry.host),entry.earlier)
@@ -101,7 +132,7 @@ function schedule(entry,delay=160){
 }
 async function read(entry){
   if(entry.running||entry.host?.isConnected!==true||document.hidden)return
-  const {r,key,seq,epoch}=entry
+  const {r,key,seq,epoch,lastChunk}=entry
   entry.running=true
   try{
     const row=await readOnStation(r.post,'thread',{id:r.id,...readingPage(key)})
@@ -112,13 +143,22 @@ async function read(entry){
     entry.label=nameFor(row,r)
     entry.title=row.title
     labelViews(entry.root,key,entry.label,entry.title)
-    paint(entry,conversation(row,entry.label))
+    if(entry.lastChunk!==lastChunk){
+      const {key,text}=entry.lastChunk
+      const current=row.jobs.find(j=>j.key===key&&j.phase==='working')
+      if(current)current.partialText=text
+    }
+    entry.row=row
+    entry.readAt=performance.now()
+    paint(entry,conversation(row,entry.label,key))
     entry.earlier=row.hasNewer
     entry.dest=row.archived||row.offline||row.custody!=='active'?null:{id:row.id,target:row.target,version:row.version,generation:row.generation,choice:row.choice}
     entry.ok=true
+    showPaneDraft(entry.host,row,entry.label,r.post===here())
   }catch{
     if(panels.get(key)!==entry||seq!==entry.seq)return
     entry.ok=false
+    showPaneDraft(entry.host,null)
     entry.label=''
     entry.title=''
     labelViews(entry.root,key,'Fil indisponible','')
@@ -128,6 +168,16 @@ async function read(entry){
     entry.running=false
     if(panels.get(key)===entry&&entry.seq!==seq)schedule(entry)
   }
+}
+// Réutiliser uniquement la page que l'utilisateur voit. La relecture
+// continue en arrière-plan, les écritures gardent leurs versions attendues.
+export function visibleThread(id){
+  const post=here(),entry=panels.get(token({post,id})),row=entry?.row
+  if(!entry?.ok||!entry.host?.isConnected||!row||row.id!==id||post&&row.hostStation!==post||
+    s.offline||row.offline||row.archived||row.custody!=='active'||performance.now()-entry.readAt>30000||
+    !s.projects.some(p=>p.id===row.project)||!agent(row.agent)||!agent(row.target)||
+    (agent(row.agent).generation??0)!==row.generation)return null
+  return row
 }
 export function destination(r){
   const panel=panels.get(token(r))
@@ -139,9 +189,22 @@ export function tileEvent(e){
   if(!['pane-change','peer-stream-down','remote-change','changed','service-ready','job','incoming','chunk','text','stream-disconnected'].includes(e.type))return
   for(const item of panels.values()){
     if(item.r.post!==post||e.thread&&e.thread!==item.r.id)continue
+    if(e.type==='chunk'&&typeof e.text==='string'){
+      const job=item.row?.jobs.find(j=>j.key===e.key&&j.phase==='working')
+      if(job){
+        job.partialText=e.text
+        item.lastChunk={key:e.key,text:e.text}
+        if(!document.hidden&&!item.frame)item.frame=requestAnimationFrame(()=>{
+          item.frame=null
+          if(item.ok&&panels.get(item.key)===item)paint(item,conversation(item.row,item.label,item.key))
+        })
+        continue
+      }
+    }
     if(e.type==='peer-stream-down'||e.type==='stream-disconnected'){
       item.epoch++
       item.ok=false
+      showPaneDraft(item.host,null)
       paint(item,'<div class="tileEmpty">'+icon('CloudOff',22)+'<strong>Connexion interrompue</strong>'+
         button('tileRetry','RefreshCw','Réessayer','Relire le fil sur son poste, sans renvoyer de demande.','small outlined',item.key)+'</div>')
     }
@@ -165,10 +228,15 @@ export function mountTiles(root,board,previous){
     item.host=host
     if(!item.html&&previous?.key===key){
       item.earlier=previous.row.hasNewer
-      item.html=conversation(previous.row,nameFor(previous.row,r))
+      item.html=conversation(previous.row,nameFor(previous.row,r),key)
+      item.row=previous.row
+      item.readAt=performance.now()
+      item.ok=true
+      item.label=nameFor(previous.row,r)
     }
     if(item.html){
       install(host,item.html)
+      if(item.ok)showPaneDraft(host,item.row,item.label,r.post===here())
       restoreReading(key,$('.tileHistory',host))
     }
     panels.set(key,item)

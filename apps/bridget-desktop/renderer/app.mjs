@@ -1,4 +1,6 @@
 import {refreshBatch,measureFrame} from './timings.mjs'
+import { visibleThread } from './tiles.mjs'
+import { adoptThread } from './client.mjs'
 import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
 import {startDiffusion,sharing} from './diffusion.mjs'
@@ -138,11 +140,12 @@ async function selectView(request){
   try{await showView(request,ticket,finish,opened)}
   finally{finish()}
 }
-async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passage,restoring=false,layout,fromAgent},ticket,finish,opened){
+async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passage,restoring=false,layout,fromAgent,ready},ticket,finish,opened){
   reconnected=null
   await saveForView(ticket)
   if(ticket!==viewEpoch)return
-  const f=id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
+  const visible=id&&layout&&!link&&!passage&&!restoring&&!receipt&&!fromAgent&&visibleThread(id)
+  const f=visible?adoptThread(visible):id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
   if(ticket!==viewEpoch)return
   if(restoring&&f?.missing&&f.id===id){
     if(browser)history.replaceState(null,'',location.pathname+location.search)
@@ -205,6 +208,10 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
     // avant la lecture de l'ensemble des agents et l'enregistrement de la vue.
     header()
     mountComposer()
+    if(layout&&!restoring){
+      $('#msg')?.focus({preventScroll:true})
+      ready?.()
+    }
     if(link?.message||passage)await go('showPassage',link?.message||passage,link?.focus)
     else {
       renderConversation({end:true})
@@ -215,7 +222,10 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   }else homeScreen()
   // Le fil vient d'être lu et affiché. Une coupure pendant la relecture
   // de la colonne ou l'enregistrement de la vue ne doit plus le fermer.
-  try{await refresh()}
+  try{
+    if(visible)await reload({background:true})
+    else await refresh()
+  }
   catch(error){
     if(ticket!==viewEpoch)return
     if(!browser||!f||s.f!==f||error.code!==interruptedRead||
@@ -243,7 +253,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   }
   if(ticket!==viewEpoch||s.screen)return
   if(browser&&f&&!restoring)rememberPage(f.id,current?.id,passage||link?.message)
-  $('#msg')?.focus({preventScroll:true})
+  if(!layout||restoring)$('#msg')?.focus({preventScroll:true})
   if(enabled('bridget')&&s.p)checkConnection(s,api,s.p.id)
 }
 

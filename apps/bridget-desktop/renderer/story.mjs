@@ -78,7 +78,7 @@ function eventFamily(e){
   const name=String(e.text||'')
   return /^(?:read|grep|glob|ls|view)\b/i.test(name)?'read':/^(?:edit|write)\b/i.test(name)?'edit':/^web/i.test(name)?'web':'tool'
 }
-export function publishedSteps(events,{key,live=false,openStates,voice}){
+export function publishedSteps(events,{key,live=false,openStates,voice,tail}){
   // Même récit que les fils synchronisés : phrases, puis groupes d'opérations.
   const blocks=[]
   events.forEach((e,i)=>{
@@ -98,5 +98,7 @@ export function publishedSteps(events,{key,live=false,openStates,voice}){
     return detail?'<details class="publicStep" data-collapse="'+esc(item)+'"'+(openStates?.has(item)?' open':'')+'><summary data-tip="Afficher les détails publiés. Aucune commande ne sera relancée.">'+icon('ChevronRight',14)+title+'</summary>'+detail+'</details>':
       '<div class="publicStep line">'+title+'</div>'
   }).join('')
-  return events.length||live?storyHtml(blocks,{key,live,openStates,detail:entries,voice}):''
+  const end=tail&&blocks.at(-1)?.type==='work'?blocks.pop():null
+  const story=blocks.length||live?storyHtml(blocks,{key,live,openStates,detail:entries,voice}):''
+  return story+(tail?tail(end?.n||0,end?entries(end):'',end?.id):'')
 }

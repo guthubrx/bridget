@@ -577,6 +577,12 @@ export function peerTree(id){
   return call('tree',{},peer.local?'':peer.id)
 }
 
+// Seule la promotion du fil affiché sur le poste courant peut alimenter
+// les références de ses actions. Les aperçus des autres postes restent isolés.
+export function adoptThread(row){
+  if(current?.id&&row.hostStation!==current.id)throw Error('Le poste du fil a changé.')
+  return remember('thread',row)
+}
 // Lecture des zones inactives. Ne pas alimenter les références d'écriture du poste courant.
 export function readOnStation(id,name,params={}){
   if(!['thread','tree','markPicture','publicationInfo','receipt','preview','readCode','diff','codeReceipt','publication'].includes(name))throw Error('Cette zone est en lecture seule.')
