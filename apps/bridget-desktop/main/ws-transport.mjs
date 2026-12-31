@@ -6,6 +6,7 @@ const WebSocketServer=wsModule.WebSocketServer||wsModule.default?.WebSocketServe
 
 export const WS_PART_BYTES=49152
 export const WS_ACK_WINDOW=4
+export const WS_REPLAY_BUFFER=200
 const WS_IDLE_TIMEOUT_MS=95000
 const WS_MAX_ASSEMBLED_BYTES=18*1024*1024
 
@@ -40,6 +41,29 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
     }
   })
   const sockets=new Set()
+  // Tampon circulaire par poste pour rejouer sans trou les micro-coupures reseau (1 trame delta).
+  const replayState=new Map()
+  const scopeOf=stationParam=>{
+    const key=stationParam||''
+    let st=replayState.get(key)
+    if(!st){st={seq:0,items:[]};replayState.set(key,st)}
+    return st
+  }
+  const recordEvent=(stationParam,event)=>{
+    const st=scopeOf(stationParam)
+    const seq=++st.seq
+    st.items.push({seq,data:event})
+    if(st.items.length>WS_REPLAY_BUFFER)st.items.shift()
+    return seq
+  }
+  const missedSince=(stationParam,sinceSeq)=>{
+    const st=scopeOf(stationParam)
+    if(!Number.isSafeInteger(sinceSeq)||sinceSeq<=0||sinceSeq>st.seq)return {gap:true,seq:st.seq,events:[]}
+    if(sinceSeq===st.seq)return {gap:false,seq:st.seq,events:[]}
+    const oldest=st.items.length?st.items[0].seq:st.seq+1
+    if(sinceSeq<oldest-1)return {gap:true,seq:st.seq,events:[]}
+    return {gap:false,seq:st.seq,events:st.items.filter(item=>item.seq>sinceSeq)}
+  }
 
   server.on('close',()=>{
     for(const closeFn of Array.from(sockets))closeFn(true)
@@ -81,16 +105,18 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
       const sinceRevision=query.get('sinceRevision')||''
       const bootThread=query.get('thread')||''
       const excludeArchived=query.get('excludeArchived')==='1'
+      const rawSinceSeq=Number(query.get('sinceSeq')||0)
+      const sinceSeq=Number.isSafeInteger(rawSinceSeq)&&rawSinceSeq>0?rawSinceSeq:0
 
       wss.handleUpgrade(req,socket,head,ws=>{
-        handleConnection({ws,req,headers,principal,deviceId,initialStation,initialZones,bootstrap,sinceRevision,bootThread,excludeArchived})
+        handleConnection({ws,req,headers,principal,deviceId,initialStation,initialZones,bootstrap,sinceRevision,bootThread,excludeArchived,sinceSeq})
       })
     }catch{
       rejectUpgrade(socket,400,'Bad Request')
     }
   })
 
-  function handleConnection({ws,headers,principal,deviceId,initialStation,initialZones,bootstrap=false,sinceRevision='',bootThread='',excludeArchived=false}){
+  function handleConnection({ws,headers,principal,deviceId,initialStation,initialZones,bootstrap=false,sinceRevision='',bootThread='',excludeArchived=false,sinceSeq=0}){
     let closed=false,lastActivity=Date.now(),unsubscribe=null,partSeq=0
     const assembled=new Map()
     const outStreams=new Map()
@@ -163,19 +189,24 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
       setImmediate(()=>pumpStream(st))
     }
 
-    const subscribeTo=(stationParam,zonesList)=>{
+    const subscribeTo=(stationParam,zonesList,resumeSeq=0)=>{
       const prev=unsubscribe
       unsubscribe=null
       prev?.()
       if(closed)return
       try{
+        const replay=resumeSeq>0?missedSince(stationParam,resumeSeq):null
         unsubscribe=subscribe({
           deviceId,
           station:stationParam,
           zones:zonesList,
-          send:event=>sendFrame({t:'ev',data:event}),
+          send:event=>{
+            const seq=recordEvent(stationParam,event)
+            sendFrame({t:'ev',seq,data:event})
+          },
           close:destroy=>closeConn(destroy,4001,'Session fermée')
         })
+        if(replay)sendFrame({t:'replay',seq:replay.seq,gap:replay.gap,events:replay.events})
       }catch(error){
         sendDirect({t:'ev',data:{type:'issue',message:errorText(error)}})
         closeConn(false,4000,'Poste invalide')
@@ -191,8 +222,9 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
         const known=stationsVal?.stations?.find(p=>p.id===wantedStation)
         const effectiveStation=known&&!known.local?known.id:''
         subscribeTo(effectiveStation,initialZones)
+        const currentSeq=scopeOf(effectiveStation).seq
         if(initialStation&&!known){
-          sendFrame({t:'boot',station:'',stations:stationsVal,tree:null,thread:null})
+          sendFrame({t:'boot',seq:currentSeq,station:'',stations:stationsVal,tree:null,thread:null})
           return
         }
         const treeParams={...(sinceRevision?{sinceRevision}:{}),...(excludeArchived?{excludeArchived:true}:{})}
@@ -201,10 +233,10 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
           uuid(bootThread)?invoke({name:'thread',params:{id:bootThread,waitingOffset:0,compactEvents:true},station:effectiveStation},deviceId).catch(()=>null):Promise.resolve(null)
         ])
         if(closed||deviceId!==devices.lookup(headers,principal,null,false))return
-        sendFrame({t:'boot',station:effectiveStation||stationsVal?.id||'',stations:stationsVal,tree:treeVal,thread:threadVal})
+        sendFrame({t:'boot',seq:scopeOf(effectiveStation).seq,station:effectiveStation||stationsVal?.id||'',stations:stationsVal,tree:treeVal,thread:threadVal})
       }).catch(()=>{if(!closed&&!unsubscribe)subscribeTo('',initialZones)})
     }else{
-      subscribeTo(initialStation,initialZones)
+      subscribeTo(initialStation,initialZones,sinceSeq)
     }
 
     const handleParsed=async msg=>{
