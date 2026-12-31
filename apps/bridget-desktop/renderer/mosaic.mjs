@@ -551,4 +551,15 @@ export function startMosaic(){
   followEndOnResize($('.feed',chat))
   new ResizeObserver(markVisible).observe($('.feed',chat))
 }
+export function currentBoardSnapshot(){
+  return board&&many(board)?serializeBoard(board):''
+}
+export async function applyBoardSnapshot(raw){
+  if(!raw)return false
+  const parsed=parseBoard(raw)
+  if(!parsed)return false
+  zoom=false
+  await display(parsed)
+  return true
+}
 export { tileEvent }

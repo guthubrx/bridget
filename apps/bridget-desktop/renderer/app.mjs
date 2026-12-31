@@ -24,6 +24,8 @@ import { openOutbox,drainOutbox,resumeOutbox } from './outbox.mjs'
 import { keepEdits } from './documents.mjs'
 import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,panePage,tileEvent } from './mosaic.mjs'
 import { startFollowVoice } from './follow-voice.mjs'
+import { startCommandPalette } from './command-palette.mjs'
+import { startThreadFind,closeThreadFind } from './thread-find.mjs'
 import { applyTreeResponse,applyThreadResponse,readCachedTree,writeCachedTree,readCachedThread,writeCachedThread } from './read-cache.mjs'
 
 let settingsMod=null,settingsLoading=null
@@ -615,6 +617,8 @@ async function start(){
   mount()
   startMosaic()
   startNavigation()
+  startCommandPalette()
+  startThreadFind()
   startPanels()
   registerLazyActions()
   startSilenio()
@@ -653,6 +657,7 @@ async function start(){
   })
   document.addEventListener('keydown',e=>{
     if(!e.defaultPrevented&&e.key==='Escape'&&!s.settingsOpen&&!$('#modal')&&!$('#popup')){
+      if($('.threadFindBar')){closeThreadFind();$('#msg')?.focus();return}
       if(s.screen)doAction('returnToWork')
       else if(s.returnScreen)doAction('returnScreen')
       else if(s.termFull)doAction('expandTerminal')
