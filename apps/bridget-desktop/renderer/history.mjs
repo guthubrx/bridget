@@ -42,7 +42,7 @@ export function ensureVisibleInFeed(el){
     }
   })
 }
-const captions={input:'Demande',output:'Sortie',exitCode:'Code de retour',fileName:'Fichier',diffStr:'Changements',
+const captions={duration:'Durée',input:'Demande',output:'Sortie',exitCode:'Code de retour',fileName:'Fichier',diffStr:'Changements',
   changes:'Modifications',questions:'Questions',questionAnswer:'Réponse',failure:'Erreur',summary:'Synthèse',detail:'Détail',files:'Fichiers',
   prompt:'Demande',strategy:'Méthode',decision:'Décision',requestKind:'Type de demande',toolName:'Outil',results:'Résultats',plan:'Plan'}
 const authors={user:'Vous',assistant:'Réponse',agent:'Message d’agent',integration:'Message automatique',event:'Activité'}
@@ -238,16 +238,11 @@ export function sourceNotice(m){
   const label=overview[m.meta.status]
   return label?'<small class="sourceStatus">'+esc(label)+'</small>':''
 }
-async function showStep(details,id,event,offset=0){
+async function showStep(details,id,event){
   const host=$('.stepText',details)
-  try{
-    const {next,...part}=await api.stepDetail({id,event,offset})
-    if(!details.isConnected)return
-    host.innerHTML=Object.entries(part).map(([field,text])=>(captions[field]?'<strong>'+captions[field]+'</strong>':'')+
-      '<pre>'+esc(text)+'</pre>').join('')+pages(offset,next,128*1024)
-    paginate(host,page=>showStep(details,id,event,page))
-    ensureVisibleInFeed(details)
-  }catch(error){host.innerHTML=errorHtml(error)}
+  const {readStep}=await import('./step-reader.mjs')
+  readStep(details,host,offset=>api.stepDetail({id,event,offset}),captions)
+  ensureVisibleInFeed(details)
 }
 // Le fil peut remplacer toute la réponse courante, y compris au dernier
 // événement. Conserver le lecteur de ce tour avec ses sorties déjà ouvertes.
@@ -301,7 +296,8 @@ function wireList(box,id,turn){
       if(reader.more&&remaining(host)<100)loadSteps(host,id,turn,reader)
     }
     host.addEventListener('toggle',({target:entry})=>{
-      if(!entry.matches('.archivedStep[open]'))return
+      if(!entry.matches('.archivedStep'))return
+      if(!entry.open){$('.stepText',entry).replaceChildren();return}
       if(!$('.stepText',entry).childElementCount)showStep(entry,id,Number(entry.dataset.event))
       else ensureVisibleInFeed(entry)
     },true)

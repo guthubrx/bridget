@@ -42,16 +42,25 @@ export function tell(rows,open){
       continue
     }
     let g=blocks.at(-1)
-    if(g?.type!=='work')blocks.push(g={type:'work',id:r.id,time:r.time,from:r.position,to:r.position,n:0,counts:{},failed:0,images:[]})
+    if(g?.type!=='work'||!!r.file!==!!g.files)blocks.push(g={type:'work',id:r.id,time:r.time,from:r.position,to:r.position,n:0,counts:{},failed:0,images:[]})
     const kind=family(r.kind,r.label)
     g.to=r.position
     g.n++
     g.counts[kind]=(g.counts[kind]||0)+1
     if(failing.has(r.status))g.failed++
     g.last={kind,label:shortLabel(r.label),running:active.has(r.status)}
+    if(r.file){
+      g.files??=[]
+      g.files.push(r.file)
+    }
     if(r.image)g.images.push(r.image)
   }
   return blocks.map(b=>{
+    if(b.files){
+      b.counts.edit=new Set(b.files.map(f=>f.path)).size
+      if(b.files.every(f=>Number.isInteger(f.added)))b.lines={added:b.files.reduce((n,f)=>n+f.added,0),removed:b.files.reduce((n,f)=>n+f.removed,0)}
+      delete b.files
+    }
     if(b.type!=='say')return b
     const {hash,...rest}=b
     return {...rest,text:String(open(hash)?.text||'').trim()}

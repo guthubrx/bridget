@@ -1,3 +1,4 @@
+import {trafficMeter} from './portal-fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, realpathSync } from 'node:fs'
@@ -480,6 +481,8 @@ test('E2E navigateur réel (Chromium) : WSS multiplexé, cache immutable/304, In
   const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
   t.after(()=>browser.close())
   const {page}=await pairBrowser(browser,{station,base})
+  const meter=trafficMeter()
+  meter.attach(page)
   await page.goto(base+'#fil='+th.id)
   await page.waitForSelector('#msg')
   await wait(800)
@@ -529,6 +532,7 @@ test('E2E navigateur réel (Chromium) : WSS multiplexé, cache immutable/304, In
 
   console.log(JSON.stringify({
     e2eMeasure:{
+      wire:meter.report(),
       firstLoadReqs:firstLoadCount,
       firstLoadBytes,
       reloadReqs:proxyMetrics.httpReqs.length,
@@ -540,4 +544,58 @@ test('E2E navigateur réel (Chromium) : WSS multiplexé, cache immutable/304, In
       idbCounts
     }
   }))
+})
+
+test('une miniature impossible ne fait passer aucun original sur les deux liaisons',async t=>{
+  const {station,base,cookie}=await startPortalFixture(t)
+  const {store,workspace}=station.service
+  const proj=store.project(tempDir(t,'preview-'))
+  const saved=await workspace.saveBytes(proj,'capture.png',makeLargePng(800,600))
+  const source=trafficMeter(),client=trafficMeter()
+  const original=workspace.pieceBinary.bind(workspace)
+  workspace.pieceBinary=(...args)=>source.read(()=>original(...args))
+  workspace.buildThumbnail=async()=>null
+  await assert.rejects(station.invoke({name:'piecePreview',params:{id:proj.id,file:saved.id}},'tel'),/Aperçu/)
+  const res=await client.read(async()=>{
+    const response=await fetch(base+'piece?project='+proj.id+'&file='+saved.id+'&thumb=1',{headers:{cookie}})
+    assert.equal(response.ok,false)
+    return (await response.arrayBuffer()).byteLength
+  })
+  assert.ok(res<1024)
+  assert.equal(source.report().bytes,0)
+  assert.equal(client.report().calls,1)
+  assert.equal(allowedRemote('piecePreview'),true)
+})
+
+test('le terminal conserve sa position pendant dix secondes hors ligne et reprend une seule fois',async t=>{
+  const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
+  t.after(()=>browser.close())
+  const page=await browser.newPage()
+  const src=readFileSync(new URL('../renderer/contact-history.mjs',import.meta.url)).toString('base64')
+  await page.setContent('<details open data-contact="a"><summary>Fil</summary><div class="contactBody"></div></details>')
+  await page.evaluate(async src=>{
+    const {mountContactHistory}=await import('data:text/javascript;base64,'+src)
+    const panel=document.querySelector('details')
+    window.calls=[]
+    const timeout=window.setTimeout
+    window.setTimeout=(fn,ms,...args)=>ms===2500?(window.tick=fn):timeout(fn,ms,...args)
+    const api={subagents:async q=>{
+      window.calls.push(q.from||1)
+      if(!navigator.onLine)throw Error('Hors ligne')
+      const seq=q.from||1
+      return {events:[{type:'note',seq,text:seq===1?'Début':'Retour'}],next:seq+1,cursor:'suite',live:true,state:'working'}
+    }}
+    mountContactHistory(panel,{id:'a',project:'p'},false,()=>true,{
+      api,post:()=>({id:'Mac'}),esc:s=>s,wirePublic(){},publishedSteps:rows=>rows.map(r=>r.text).join(' ')
+    })
+  },src)
+  await page.getByText('Début',{exact:false}).first().waitFor({timeout:2000})
+  await page.context().setOffline(true)
+  for(let i=0;i<4;i++)await page.evaluate(()=>{window.tick()})
+  assert.deepEqual(await page.evaluate(()=>window.calls),[1])
+  assert.match(await page.locator('.contactBody').innerText(),/Début/)
+  await page.context().setOffline(false)
+  await page.evaluate(()=>{window.tick()})
+  assert.deepEqual(await page.evaluate(()=>window.calls),[1,2])
+  assert.match(await page.locator('.contactBody').innerText(),/Début[\s\S]*Retour/)
 })

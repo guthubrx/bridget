@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { requireThat } from './validation.mjs'
+import {portion,changeInfo} from './public-step.mjs'
 import { tell } from './story.mjs'
 
 // Les détails restent sur le poste. Une page de messages ne lit jamais les sorties
 // des commandes. L'identité de la source est locale au fil, y compris après un retour.
 const pageSize=50
-const maxPart=128*1024
+
 export const digest=bytes=>createHash('sha256').update(bytes).digest('hex')
 export function unpack(bytes,limit,expected){
   const raw=inflateRawSync(bytes,limit?{maxOutputLength:limit}:{})
@@ -147,6 +148,11 @@ export class History {
       const out=this.s.one('SELECT bytes FROM outputs WHERE hash=?',hash)
       return out&&unpack(out.bytes)
     }
+    for(const row of rows.slice(at)){
+      if(row.kind!=='file_change')continue
+      const value=read(row.detail)
+      if(value&&!value.expired)row.file=changeInfo({path:value.fileName,revision:row.detail,diff:value.diffStr})
+    }
     // Une seule lecture du tour et une seule limite, quel que soit le nombre de consignes.
     if(cuts.length){
       let first=at
@@ -160,7 +166,7 @@ export class History {
   }
   // Toutes les images montrées entre deux questions, dans l'ordre d'apparition.
   shown({id,file}){
-    const rows=[...this.s.all(`SELECT i.file AS id,f.name,p.time,p.position AS rank FROM step_images i JOIN files f ON f.id=i.file
+    const rows=[...this.s.all(`SELECT i.file AS id,f.name,p.time,p.position AS rank,p.detail FROM step_images i JOIN files f ON f.id=i.file
         JOIN steps p ON p.thread=i.thread AND p.turn=i.turn AND p.ref=i.ref WHERE i.thread=?`,id),
       ...this.s.all(`SELECT json_extract(j.value,'$.id') AS id,json_extract(j.value,'$.name') AS name,m.time,CASE m.role WHEN 'user' THEN -1 ELSE 1e12 END AS rank
         FROM messages m,json_each(m.files) j WHERE m.thread=? AND json_extract(j.value,'$.mime') LIKE 'image/%' AND json_extract(j.value,'$.missing') IS NULL`,id)]
@@ -169,8 +175,17 @@ export class History {
     if(!chosen)return []
     const start=this.s.one("SELECT max(time) t FROM messages WHERE thread=? AND role='user' AND time<=?",id,chosen.time)?.t??0
     const end=this.s.one("SELECT min(time) t FROM messages WHERE thread=? AND role='user' AND time>?",id,chosen.time)?.t??Infinity
-    const seen=new Set()
-    return rows.filter(r=>r.time>=start&&r.time<end&&!seen.has(r.id)&&seen.add(r.id)).map(({id:key,name})=>({id:key,name}))
+    const seen=new Set(),versions=new Map()
+    return rows.filter(r=>r.time>=start&&r.time<end&&!seen.has(r.id)&&seen.add(r.id)).map(r=>{
+      const item={id:r.id,name:r.name}
+      const record=r.detail&&this.s.one('SELECT bytes FROM outputs WHERE hash=?',r.detail)
+      const source=record&&unpack(record.bytes)?.imageSource
+      if(source?.version===1&&source.key){
+        if(versions.has(source.key))item.before=versions.get(source.key)
+        versions.set(source.key,r.id)
+      }
+      return item
+    })
   }
   saveImage(thread,turn,ref,file){
     this.s.run('INSERT OR REPLACE INTO step_images(thread,turn,ref,file) VALUES(?,?,?,?)',thread,turn,ref,file)
@@ -199,18 +214,7 @@ export class History {
     if(data?.expired===true){
       return {notice:String(data.notice||'Sortie technique brute purgée automatiquement selon votre règle de conservation.'),expired:true,next:null}
     }
-    let skip=offsetOf(offset),left=maxPart,more=false
-    const part={}
-    for(const [key,value] of Object.entries(data)){
-      if(typeof value!=='string')continue
-      if(skip>=value.length){skip-=value.length;continue}
-      const text=value.slice(skip,skip+left)
-      if(text)part[key]=text
-      if(skip+left<value.length)more=true
-      left-=text.length
-      skip=0
-    }
-    return {...part,next:more?offsetOf(offset)+maxPart:null}
+    return portion(data,offset)
   }
   saveMessage(thread,{role,body,time,files,meta}){
     const old=this.s.one(`SELECT id,body FROM messages WHERE thread=? AND

@@ -308,3 +308,57 @@ test('le titre public du terminal suit le tour même sans nouvelle commande',asy
   await symlink(file+'.bak',file)
   await refresh(undefined)
 })
+
+test('deux appels parallèles, fragments, fin répétée et détail public borné par la session',async()=>{
+  const {b,read,a,p}=fixture()
+  const member={agent_id:a.address,communication_project:{root:p.root,host:localHost},connection_id:id(),mode:'cli',state:'busy',host:localHost}
+  b.rosterRows=async()=>[member]
+  const rows=[{event:'turn_start',payload:{from:'human',body:'Mesure',provider_turn_id:id()}}]
+  const put=(kind,more)=>rows.push({event:'update',payload:{kind,...more}})
+  put('text',{content:'Un'})
+  put('text',{content:' et deux'})
+  for(const item_id of ['x','y'])put('command',{item_id,status:'started'})
+  const result='é🪴'.repeat(350000)
+  const finished={status:'completed',item_id:'y',exit_code:0,public_step:{command:'npm test',output:result}}
+  put('command',finished)
+  put('command',finished)
+  put('commentary',{text:'Suite'})
+  put('command',{status:'failed',item_id:'x',text:'privé',output_tail:'secret',exit_code:1})
+  rows.forEach((row,i)=>Object.assign(row,{session_id:'s',seq:i+1,ts:1700000000+i}))
+  b.read=async(_,args)=>args[1]==='history'?{agent:a.address,unassigned:true}:
+    {agent:a.address,entries:rows.filter(r=>r.seq>=Number(args[3])),complete:true,next_seq:rows.length+1}
+  const page=await read()
+  assert.deepEqual(page.events.map(e=>e.type),['question','note','tool','note','tool'])
+  assert.equal(page.events[1].text,'Un et deux')
+  assert.equal(page.events.at(-1).failed,true)
+  assert.equal(page.events[2].duration,1000)
+  assert.doesNotMatch(JSON.stringify(page),/secret|privé|npm test|🪴/)
+  const detail=page.events[2].detailRef
+  assert.ok(detail)
+  const first=await read({detail,offset:0})
+  assert.equal(first.input,'npm test')
+  assert.ok(Buffer.byteLength(first.input+first.output)<=131072)
+  const second=await read({detail,offset:first.next})
+  assert.ok(result.startsWith(first.output+second.output))
+  assert.doesNotMatch(first.output+second.output,/�/)
+  member.connection_id=id()
+  await assert.rejects(read({detail,offset:first.next}))
+})
+
+test('mission, même nom et nouvelle version ne réutilisent pas le résultat ouvert',async()=>{
+  const {missionPage,changeInfo}=await import('../main/public-step.mjs')
+  const s={},query={id:id(),parent:id(),mission:id()},scope=JSON.stringify(query)
+  const change={seq:2,type:'file',text:'src/vue.js',output:'@@ -1 +1 @@\n-ancien\n+nouveau'}
+  const read=async()=>({events:[change]})
+  const page=await missionPage(s,scope,query,read)
+  const [row]=page.events
+  assert.equal(row.file.added,1)
+  assert.equal(row.file.removed,1)
+  assert.equal(row.output,undefined)
+  const details={...query,detail:row.detailRef,offset:0}
+  assert.equal((await missionPage(s,scope,details,read)).diff,change.output)
+  await assert.rejects(missionPage(s,'autre',details,read))
+  change.output='suite'
+  assert.equal((await missionPage(s,scope,details,read)).expired,true)
+  assert.equal(changeInfo({path:'test',revision:1,partial:true,diff:change.output}).added,undefined)
+})

@@ -47,6 +47,10 @@ function step(p,r){
     if(p[field]!==null&&p[field]!==undefined)detail[field]=printable(p[field])
   }
   if(!Object.keys(detail).length&&p.title)detail.text=p.title
+  if(p.viewedImagePath&&typeof p.viewedImagePath==='string'&&isAbsolute(p.viewedImagePath))
+    detail.imageSource={version:1,key:createHash('sha256').update(normalize(p.viewedImagePath)).digest('hex')}
+  if(p.completedAt&&date(p.completedAt)>=date(p.startedAt)&&date(p.startedAt))
+    detail.duration=String((date(p.completedAt)-date(p.startedAt))/1000)+' s'
   return {ref:p.id,position:p.ordinal,time:date(p.startedAt)||date(r.requested_at),kind:p.type,status:p.status,
     label:name(p.toolName||p.fileName||p.title||p.text||detail.input,''),detail}
 }

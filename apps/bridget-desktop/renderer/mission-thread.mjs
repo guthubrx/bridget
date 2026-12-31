@@ -1,4 +1,5 @@
 import {state as s,api,agent,project,enabled,button,go,done,esc,waiting,note,fail,messageTime} from './ui.mjs'
+import {wirePublic} from './story.mjs'
 import {publishedSteps} from './story.mjs'
 import {userProse} from './prose.mjs'
 
@@ -18,7 +19,7 @@ export async function drawMission({area,put,active,more},verdicts){
   const valid=()=>active()&&s.mission===m
   if(!m.data)put(waiting('Lecture de la mission…'))
   const from=more?m.data?.next:undefined
-  let data=await api.subagents({...m.query,from})
+  let data=await api.subagents({...m.query,from,compact:true})
   if(!valid())return
   const pending=data.phase==='accepted'&&!m.query.job
   const write=data.dialogue?button('missionDialogue','MessagesSquare','Poursuivre la discussion',
@@ -79,6 +80,7 @@ export async function drawMission({area,put,active,more},verdicts){
     (pending?note('Bridget a enregistré la mission. La remise de la consigne reste à confirmer.'):'')+
     (pending?content:content||note(done(data)?'Aucune réponse publiée dans ce journal.':'Le sous-agent n’a pas encore publié de réponse.'))+
     ((data.partial||data.recent?.partial||data.events.some(e=>e.partial))?note('Certaines étapes ou sorties d’outils ne sont pas disponibles.'):'')+'</div>')
+  if(area?.querySelector)wirePublic(area,m.query)
   if(!done(data)){
     const update=()=>{
       if(!valid())return

@@ -1,3 +1,4 @@
+import {missionPage} from './public-step.mjs'
 import {missionDialogue,missionProof} from './branches.mjs'
 import {checkFileCount} from '../renderer/piece-limits.mjs'
 import {shortcuts} from '../renderer/shortcuts.mjs'
@@ -716,6 +717,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     codeReceipt:({id,path,request})=>workspace.fileWrites.status(id,path,request),
     pieceData:({id,file,offset})=>workspace.pieceData(project(id),file,offset),
+    piecePreview:({id,file,maxDim})=>workspace.pieceThumb(project(id),file,maxDim),
     pieceThumb:({id,file,maxDim})=>workspace.pieceThumb(project(id),file,maxDim),
     folders:({path,finder}={})=>workspace.folders(path,finder),
     decisionResult:({id})=>results.get(id)||null,
@@ -767,13 +769,18 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       return syncProfile(missionDialogue(s,q))
     },
     subagents:q=>{
-      if(!q.job)return bridge.subagents(project(q.id),q)
-      const j=s.job(q.job)
-      requireThat(j?.kind==='delegate'&&j.project===q.id&&s.getThread(j.thread).agent===q.parent,
-        'Cette mission ne correspond plus au fil.')
-      const answer=j.result&&s.one('SELECT body,time FROM messages WHERE id=? AND thread=? AND job=?',j.result,j.thread,j.key)
-      return {phase:j.phase,question:j.payload.question,questionTime:j.started,events:j.events,answer:answer?.body,
-        answerTime:answer?.time,dialogue:missionProof(s,j)}
+      const read=q=>{
+        if(!q.job)return bridge.subagents(project(q.id),q)
+        const j=s.job(q.job)
+        requireThat(j?.kind==='delegate'&&j.project===q.id&&s.getThread(j.thread).agent===q.parent,
+          'Cette mission ne correspond plus au fil.')
+        const answer=j.result&&s.one('SELECT body,time FROM messages WHERE id=? AND thread=? AND job=?',j.result,j.thread,j.key)
+        return {phase:j.phase,question:j.payload.question,questionTime:j.started,events:j.events,answer:answer?.body,
+          answerTime:answer?.time,dialogue:missionProof(s,j)}
+      }
+      if(q.contact!==undefined||!q.compact||(!q.job&&!q.mission))return read(q)
+      const p=project(q.id)
+      return missionPage(s,JSON.stringify([p.id,p.identity,p.root,q.parent,q.mission,q.job]),q,read)
     },
     rights:({id})=>bridge.rights(project(id)),
     maintainer:async({id})=>{

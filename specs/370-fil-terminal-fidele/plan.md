@@ -1,0 +1,18 @@
+# Plan de réalisation du fil fidèle
+
+Le contrat de mesure [réseau](contracts/reseau.md) s’applique à chaque étape. Le premier essai utilise le témoin courant, puis la combinaison avec le lot 369. Les décisions issues de la lecture du code et les chiffres de référence sont dans [research.md](research.md).
+
+## Ordre et responsabilités
+
+1. **Mesurer avant de modifier.** Étendre les témoins réseau existants aux deux liaisons et aux lectures métier transportées par WebSocket. Relever le trafic même en cas d’erreur. Employer des données synthétiques sans journal personnel. Conserver les protections des lots 366 à 369 et les restrictions de 367.
+2. **US1. Projeter les événements.** Dans le lecteur de contact et son affichage, valider l’identité du poste, du projet, de l’agent et du tour à chaque page. Construire une séquence de références publiques selon [le modèle](data-model.md). Conserver le titre d’activité autorisé fourni par le client. Mettre à jour uniquement l’élément modifié. Distinguer fragment de texte et nouvelle prise de parole. Dédupliquer les appels par identité, jamais par libellé ou heure.
+3. **US2. Lire à la demande.** Partir de la liste des étapes et du détail paginé pour les tours du Bureau. Pour un terminal rattaché, une référence de journal n’est pas un identifiant d’étape du Bureau. Prolonger la lecture de contact avec une référence opaque validée côté source. Ne pas importer le journal brut dans la base. N’autoriser que les contenus publiables identifiés par client. Revalider chaque portion, lier les tentatives par preuve, arrêter au repli et conserver l’ouverture au rafraîchissement.
+4. **US3. Relier modifications et images.** Réutiliser les pièces, associations d’étapes et visionneuse. Sur une demande d’aperçu léger, contrôler la capacité du poste avant transmission puis la taille dès la source. Pour un pair ancien susceptible de retourner le fichier complet, garder l’icône tant que la capacité sûre n’est pas établie. Réserver la lecture intégrale au clic autorisé. Charger le comparateur et la présentation des changements à l’ouverture. Ne transmettre aucun contenu lors du déplacement de la séparation.
+5. **US4. Relier les enfants et les tuiles.** Lire uniquement les relations de délégation établies. Utiliser les tuiles existantes, conserver la destination de chaque saisie et ne réactiver aucune mission. Faire partager la lecture aux vues équivalentes. Maintenir les vues distinctes visibles sans modifier le focus. Conserver le comportement clavier et téléphone.
+6. **US5. Vérifier la convergence des vues.** Reprendre les abonnements existants, conserver les curseurs séparés du passé et du direct. Un signal de changement ne remplace la lecture de repli que lorsqu’il couvre effectivement la source. Vérifier le rattrapage, les caches protégés, l’expiration et les budgets avant publication. Rejouer les tests utiles après tout changement des lots voisins.
+
+## Preuves et intégration
+
+Huit situations de référence dans l’ordre de la galerie approuvée le 31 décembre 2026. Fil, commandes, fichiers, rendu, sous-agents, deux tuiles, reprise, mobile. Comparer les captures sur la même séquence et vérifier les quatre bandes, les états dégradés, la stabilité de la saisie et l’absence de doublons. Ne pas déposer d’image personnelle dans Git.
+
+Aucune nouvelle dépendance, table ou connexion permanente prévue. Respecter les feuilles de style et icônes existantes. Vérifier types, analyse statique, construction, essais ciblés et essais navigateur. Livraison par Iris et PR. Pour une évolution exécutable, activation et vérification sur les postes concernés, contrôle du retour arrière et comparaison des contrôles après fusion. Une spécification seule n’active aucune version.
