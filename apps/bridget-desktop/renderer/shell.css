@@ -243,8 +243,7 @@ details:not([open])>:not(summary){display:none!important}
 /* Le champ reste un seul contrôle visuel, même avec deux filtres actifs. */
 .as-app .find{padding:0 4px 0 9px;gap:3px;height:40px}
 .find input{min-width:0;margin-inline:4px}
-.find .scope{width:30px;height:30px;flex:none;color:var(--text-2)}
-.find .scope[aria-pressed=true],.navShort [aria-pressed=true]{color:var(--accent);background:var(--tint);box-shadow:inset 0 -2px currentColor}
+.navMore [aria-pressed=true]{color:var(--accent);background:var(--tint);box-shadow:inset 0 -2px currentColor}
 .navShort,.machine,.identityMark{display:flex;align-items:center}
 .navShort{gap:4px;justify-content:space-between;margin:4px}
 .navShort .bt{font-size:.75rem;padding:4px;gap:4px}
@@ -256,5 +255,4 @@ details:not([open])>:not(summary){display:none!important}
 [data-icon-style=expressif] .as-nav-stack .identityMark{background:var(--tint);color:var(--accent)}
 [data-icon-style=expressif] .as-nav-stack :is(.machine svg,.status.working,.pin){color:var(--accent)}
 [data-icon-style=neutre] .as-nav-stack :is(.identityMark,.machine svg,.status,.pin,.advisor,.crown,.hasdraft),
-[data-icon-style=neutre] .find .scope{color:var(--text-2);background:transparent}
-@media(pointer:coarse){.find .scope{width:40px;height:36px}.as-app .find{height:46px}.as-nav-stack .aRow .ctx{opacity:1}}
+@media(pointer:coarse){.as-app .find{height:46px}.as-nav-stack .aRow .ctx{opacity:1}}

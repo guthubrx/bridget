@@ -7,7 +7,7 @@ import { agentBody,rowData,previewAgents } from './agent-peek.mjs'
 import { ancestry, projectOf } from './identity.mjs'
 import { emblem,loadMarks } from './project-marks.mjs'
 import { follows } from './follow-voice.mjs'
-import { peerTree,changeStation,beginView,viewEpoch } from './client.mjs'
+import { projectAt,peerTree,changeStation,beginView,viewEpoch } from './client.mjs'
 import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, saveForView, doAction,
   popup,dismiss, askDialog,dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, theme, fail, done } from './ui.mjs'
@@ -166,7 +166,7 @@ function scope(key,el){
   const projects=key==='projects'
   const choices=projects?[...new Set([s,...peers.values()].filter(Boolean).flatMap(t=>t.agents.map(a=>projectOf(t,a))))].sort((a,b)=>a.localeCompare(b,'fr')).map(n=>[n,n]):posts().map(p=>[p.id,p.label])
   choices.unshift(['',projects?'Tous les projets':'Tous les postes'])
-  popup(el,choices.map(([id,n])=>item(projects?'filterProject':'filterStation',id===(projects?selectedProject:selectedStation)?'Check':projects?'Layers':'Monitor',n,'Filtrer la liste des agents.',id)).join('')+
+  popup(el?.isConnected?el:$('[data-act="navMore"]'),choices.map(([id,n])=>item(projects?'filterProject':'filterStation',id===(projects?selectedProject:selectedStation)?'Check':projects?'Layers':'Monitor',n,'Filtrer la liste des agents.',id)).join('')+
     (!projects&&stations?'<hr>'+item('stations','Laptop','Ouvrir un poste…','Consulter ses conversations ou déconnecter cet appareil.'):''))
 }
 const unreadDot='<span class="unreadDot" role="img" aria-label="Non lu" data-tip="Conversation à lire"></span>'
@@ -299,7 +299,8 @@ function branch(p,g=null){
 function businessProjectBranch(bp){
   const repos=s.projects.filter(p=>p.business_project===bp.id)
   if(!repos.length)return ''
-
+  // La création donne le même nom au dossier et à son projet métier.
+  if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0])
   const open=remote()?(expanded['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
   const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p)+'</div>').join(''):''
   const total=repos.reduce((n,p)=>n+agents(p).filter(a=>!a.quick_access&&matchesPin(a)).length,0)
@@ -458,7 +459,7 @@ export function navigation(){
     shownQuery=''
     terminalCards.clear()
     const mode=activeNavMode()
-    const showControls=hasLabels()||s.projects.length>1||mode==='labels'
+    const showControls=hasLabels()||s.projects.length>0||mode==='labels'
     const controlsHtml=showControls?'<div class="navControls"><div class="navSeg" role="group" aria-label="Mode d’organisation">'+
       '<button type="button" data-act="navView" data-id="labels" aria-pressed="'+(mode==='labels')+'" data-tip="Une ligne par fil. Les accès rapides passent en premier, puis vos groupes.">Groupes</button>'+
       '<button type="button" data-act="navView" data-id="projects" aria-pressed="'+(mode==='projects')+'">Projets</button></div></div>':''
@@ -524,12 +525,10 @@ export function navigation(){
       for(const p of s.projects)if(!covered.has(p.id))bodyParts.push(['proj:'+p.id,branch(p)])
       bodyParts.push(['federated-others',federated('',true)])
       if(s.projects.length>1)bodyParts.push(['manage-bp-btn',button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool')])
-      bodyParts.push(['open-proj-btn',button('project','FolderPlus','Ouvrir un projet','Choisir un dossier sur ce poste. Les documents restent à cet emplacement.','fill navTool')])
     }
     const scoped=selectedProject||selectedStation||listening
-    const toggles='<div class="navShort">'+button('togglePinFilter','Pin','Épinglés','Limiter aux agents épinglés.','small','','aria-pressed="'+onlyPinned+'"')+
-      button('filterVoice','Headphones','En écoute','Filtrer les fils suivis ici.','small','','aria-pressed="'+listening+'"')+
-      (scoped?button('resetScope','X','','Effacer les filtres.','small'):'')+'</div>'
+    const activeFilters=[onlyPinned&&'Épinglés',listening&&'En écoute',selectedProject,posts().find(p=>p.id===selectedStation)?.label].filter(Boolean)
+    const toggles=activeFilters.length?'<div class="navShort">'+button('resetScope','X',activeFilters.join(' · '),'Effacer les filtres.','small')+'</div>':''
     let changed=false
     if(scoped){
       changed=draw(nav(),toggles+(federated('')||note('Aucun agent pour ces filtres.')))
@@ -615,28 +614,38 @@ export function navigation(){
   }
   updateLinks()
 }
-export function updateLinks(){
+function navCreate(_id,el){
+  popup(el,(s.projects.length?item('startConversation','SquarePen','Nouvelle conversation','Choisir le projet de la conversation.'):'')+
+    item('newProject','Plus','Nouveau projet','Créer un dossier et commencer une conversation.')+
+    item('project','FolderOpen','Ouvrir un dossier existant','Utiliser un dossier de ce poste.'),'startMenu')
+}
+function navMore(_id,el){
   const unseen=s.alerts.filter(a=>!a.seen).length
-  const available=s.p!=null
-  const badge=(html,n,css)=>n?html.replace('</button>','<span aria-hidden="true" class="'+css+'">'+n+'</span></button>'):html
-  const link=(name,symbol,label,tip,n)=>badge(button('panel',symbol,'',label+'. '+tip,
-    s.panel?.type===name&&!s.screen?'isOn':'',name,'',label+(n?' ('+n+')':'')),n,'linkCount')
+  const filter=(action,symbol,label,on)=>button(action,on?'Check':symbol,label,label,'fill','','aria-pressed="'+on+'"')
+  const link=(name,symbol,label)=>item('panel',symbol,label,label,name)
+  popup(el,(s.p||s.screen?item(s.screen?'returnToWork':'history','MessagesSquare',s.screen?'Revenir au travail':'Conversations','Retrouver les conversations et les archives.'):'')+
+    item('destination','Network','Activité','Suivre les missions et les incidents.','activity')+
+    (s.alerts.length?link('alerts','Bell','Notifications'+(unseen?' · '+unseen:'')):'')+
+    (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget'):'')+
+    (enabled('kairn')?link('kairn','Compass','Kairn'):'')+
+    (enabled('iris')?link('iris','GitPullRequest','Iris'):'')+'<hr>'+
+    filter('togglePinFilter','Pin','Épinglés',onlyPinned)+
+    filter('filterVoice','Headphones','En écoute',listening)+
+    item('scope','Layers','Filtrer par projet','Limiter la liste à un projet.','projects')+
+    item('scope','Monitor','Filtrer par poste','Limiter la liste à un poste.','posts')+
+    (stations?'<hr>'+item('stations','Laptop','Ouvrir un poste','Voir les postes associés.'):''),
+  'navMore')
+  filters()
+}
+export function updateLinks(){
   const known=s.pendingIssues&&Date.now()-s.pendingIssues.at<45000&&!s.offline
   const pending=attentionJobs(s.jobs).length+(known?s.pendingIssues.count:0)
-  const entry=(id,symbol,name,help,n)=>badge(button('destination',symbol,'',name+'. '+help,'destination',id,
-    id===s.screen?'aria-current="page"':'',name+(n?' ('+n+')':'')),n,'needCount')
-  draw($('#links'),(s.projects.length&&!s.offline?button('startConversation','SquarePen','Nouveau',
-      'Nouvelle conversation. Un nouveau fil sera créé dans le projet choisi.','outlined compose','','','Nouvelle conversation'):'')+
-    (available||s.screen?button(s.screen?'returnToWork':'history','MessagesSquare','',
-      s.screen?'Revenir au travail et au brouillon.':'Conversations. Retrouver les fils, les favoris et les archives de tous les projets.',
-      '','','','Conversations'):'')+
-    entry('attention','Inbox','À traiter',known?'Demandes et blocages relevés sur ce poste et dans le service.':
-      'Le nombre indique les demandes du poste. Ouvrir pour vérifier aussi les brouillons et les signalements.',pending)+
-    entry('activity','Network','Activité','Retrouver une mission, ses dépendances et la machine qui travaille. Consulter les incidents.')+
-    (s.alerts.length?link('alerts','Bell','Notifications','Décisions, réponses et incidents enregistrés par le bureau.',unseen):'')+
-    (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget','Retrouver un agent ou les messages à classer.'):'')+
-    (enabled('kairn')?link('kairn','Compass','Kairn','Voir la tâche du fil et consulter la mémoire de ce projet. Une liaison se confirme avant tout partage.'):'')+
-    (enabled('iris')?link('iris','GitPullRequest','Iris','Lire l’état du dossier et de sa livraison dans Iris. Aucune publication.'):''))
+  const inbox=button('destination','Inbox','','À traiter. Demandes et blocages de ce poste.','destination','attention',
+    s.screen==='attention'?'aria-current="page"':'','À traiter'+(pending?' ('+pending+')':''))
+  const more=s.alerts.some(a=>!a.seen)?'Autres commandes, nouvelles notifications':'Autres commandes'
+  draw($('#links'),(!s.offline?button('navCreate','Plus','','Nouveau projet ou conversation. Ouvrir un dossier existant.','','','aria-haspopup="true"','Nouveau'):'')+
+    (pending?inbox.replace('</button>','<span aria-hidden="true" class="needCount">'+pending+'</span></button>'):inbox)+
+    button('navMore','Ellipsis','',more,'','','aria-haspopup="true"'))
   draw($('#usageLink'),button('destination','ChartNoAxesCombined','Consommation',
     'Consommation. Jetons, coût estimé et abonnements partagés de tous les projets.','destination','usage',
     s.screen==='usage'?'aria-current="page"':''))
@@ -699,8 +708,9 @@ export function homeScreen(){
     (p?'<p>'+(agents(p).length?'Choisissez un agent à gauche pour reprendre sa conversation.':'Ajoutez votre premier agent. Vous pourrez ensuite lui écrire dans ce projet.')+'</p>'+
       '<div class="line wrap">'+button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil local, confier des missions à Bridget ou rattacher un agent.','primary',p.id)+
       button('settings','Plug','Liaisons','Activer ou couper Bridget, Kairn ou Iris pour ce projet.','outlined','project')+'</div>':
-    '<p>Choisissez le dossier dans lequel vous voulez travailler. Vous pourrez ensuite créer un agent ou retrouver ceux du projet.</p>'+
-    button('project','FolderOpen','Ouvrir un projet','Sélectionner un dossier sur le Mac. Les liaisons se règlent ensuite pour ce projet.','primary')+
+    '<p>Créez un projet ou ouvrez le dossier dans lequel vous travaillez.</p>'+
+    button('newProject','Plus','Nouveau projet','Créer un dossier et commencer une conversation.','primary')+
+    button('project','FolderOpen','Ouvrir un dossier existant','Choisir un dossier sur ce poste.','outlined')+
     button('settings','Settings','Paramètres','Modèles locaux, liaisons et préférences du bureau.','textlink'))+'</div>'
 }
 
@@ -996,7 +1006,7 @@ function startMenu(el){
   if(s.projects.length===1)return startIn(s.projects[0].id)
   const others=s.projects.filter(p=>p.id!==s.p?.id).sort((a,b)=>a.name.localeCompare(b.name,'fr'))
   const entry=p=>button('startIn','Folder',p.name,p.root,'fill',p.id)
-  popup(el,'<div class="menuTitle">Dans quel projet ?</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
+  popup(el?.isConnected?el:$('[data-act=navCreate]'),'<div class="menuTitle">Dans quel projet ?</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
 }
 async function startIn(id){
   dismiss()
@@ -1263,26 +1273,106 @@ async function edit(id,patch){
   return f
 }
 // Dans un navigateur, choisir le dossier dans une liste présentée par le poste.
-function pickFolder(){
+function pickFolder(post,initial=''){
   return new Promise(resolve=>{
     let chosen=null
-    const d=dialog('Ouvrir un projet','<div class="stack folderPick"></div>','wide',()=>resolve(chosen))
+    const d=dialog(post!==undefined?'Dossier parent':'Ouvrir un dossier existant','<div class="stack folderPick"></div>','wide',()=>resolve(chosen))
     const host=$('.folderPick',d)
     const show=async path=>{
       try{
-        const here=await api.folders({path})
+        const here=await (post!==undefined?projectAt(post,{path}):api.folders({path}))
         if(!d.isConnected)return
         host.innerHTML='<div class="copyable">'+esc(here.path)+'</div><div class="line wrap">'+
           (here.parent?'<button type="button" class="bt small outlined" data-path="'+esc(here.parent)+'">'+icon('ArrowUp',14)+'Dossier parent</button>':'')+
           here.roots.filter(r=>r!==here.path).map(r=>'<button type="button" class="bt small" data-path="'+esc(r)+'">'+icon('House',14)+esc(r)+'</button>').join('')+'</div>'+
           '<div class="folderRows">'+(here.entries.map(x=>'<button type="button" class="hit" data-path="'+esc(x.path)+'">'+icon('Folder')+'<span>'+esc(x.name)+'</span></button>').join('')||note('Aucun sous-dossier.'))+'</div>'+
-          '<div class="line end formEnd"><button type="button" class="bt primary" data-choose>Ouvrir ce dossier</button></div>'
+          '<div class="line end formEnd"><button type="button" class="bt primary" data-choose>'+(post!==undefined?'Choisir ce dossier':'Ouvrir ce dossier')+'</button></div>'
         for(const el of all('[data-path]',host))el.onclick=()=>show(el.dataset.path)
         $('[data-choose]',host).onclick=()=>{chosen=here.path;closeDialog()}
       }catch(error){fail(error)}
     }
-    show('')
+    show(initial)
   })
+}
+function newProject(name='',station=stationNow?.id||'',parent=''){
+  const choices=posts().map(p=>[p.id||'',p.label])
+  const form=formDialog('Nouveau projet',input('name','Nom du projet',name,'required maxlength="180" autocomplete="off"')+
+    select('station','Poste',choices,station)+
+    '<div class="field"><span>Dossier parent</span><button type="button" class="bt outlined projectParent"><span></span>'+icon('FolderOpen',16)+'</button></div>'+
+    '<p class="note projectNotice" role="status" hidden></p>','Créer',async values=>{
+      if(!parent||!values.name.trim())return false
+      const turn=beginView()
+      const args={parent,name:values.name,openExisting:existing}
+      const inputs=[form.elements.name,form.elements.station,picker]
+      inputs.forEach(el=>el.disabled=true)
+      let result
+      try{
+        if(values.station!==(stationNow?.id||''))await saveView()
+        await saveForView(turn)
+        if(!form.isConnected||turn!==viewEpoch||s.sending)return false
+        result=await projectAt(values.station,args,true)
+      }finally{
+        inputs.forEach(el=>el.disabled=false)
+      }
+      if(!form.isConnected||turn!==viewEpoch)return false
+      if(result.exists){
+        existing=true
+        notice.textContent='Ce dossier existe déjà. Vous pouvez l’ouvrir sans modifier son contenu.'
+        notice.hidden=false
+        submitButton.textContent='Ouvrir'
+        return false
+      }
+      if(values.station!==(stationNow?.id||'')){
+        changeStation(values.station,result.thread)
+        return
+      }
+      selectedStation=selectedProject=''
+      listening=onlyPinned=false
+      $('#find').value=''
+      cancelSearch()
+      closeDialog()
+      await go('refresh')
+      await go('open',{id:result.thread})
+      $('#msg')?.focus()
+    },'projectDialog')
+  const picker=$('.projectParent',form),notice=$('.projectNotice',form),submitButton=$('[type=submit]',form)
+  let existing=false,revision=0
+  const reset=()=>{
+    existing=false
+    notice.hidden=true
+    submitButton.textContent='Créer'
+  }
+  const choose=async(id,path='')=>{
+    const token=++revision
+    reset()
+    parent=''
+    picker.removeAttribute('title')
+    picker.disabled=submitButton.disabled=true
+    $('span',picker).textContent='Recherche du dossier…'
+    try{
+      const data=await projectAt(id,{path})
+      if(token!==revision||!form.isConnected)return
+      parent=data.path
+      $('span',picker).textContent=parent
+      picker.title=parent
+      picker.disabled=submitButton.disabled=false
+    }catch(error){
+      if(token!==revision||!form.isConnected)return
+      $('span',picker).textContent='Réessayer'
+      picker.disabled=false
+      notice.textContent=error.message
+      notice.hidden=false
+    }
+  }
+  form.elements.name.oninput=()=>{if(existing)reset()}
+  form.elements.station.onchange=e=>choose(e.target.value)
+  picker.onclick=async()=>{
+    const post=form.elements.station.value,value=form.elements.name.value
+    if(!parent)return choose(post)
+    const chosen=await pickFolder(post,parent)
+    newProject(value,post,chosen||parent)
+  }
+  choose(station,parent)
 }
 async function pickProject(){
   const path=remote()?await pickFolder():null
@@ -1355,7 +1445,7 @@ export function startNavigation(){
       await go('refresh')
     }
   })
-  register({mobileWork,closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
+  register({mobileWork,navMore,navCreate,newProject:()=>newProject(),closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
     filterStation(id){selectedStation=id;cancelSearch();navigation()},
     filterVoice(){listening=!listening;navigation()},

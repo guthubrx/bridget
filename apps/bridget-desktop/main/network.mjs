@@ -13,7 +13,7 @@ const remote=new Set([
   'newThread','missionDialogue','migrationPreview','limitInfo','profileMailbox','startConversation','fork','held','queueOffline','editThread','removeThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','uploadPart','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess',
-  'intervene','decision','decisionResult','confirm','advisors','maintainer','rights','types','spawn','agent','group','ungroup','folders','project',
+  'intervene','decision','decisionResult','confirm','advisors','maintainer','rights','types','spawn','agent','group','ungroup','folders','project','createProject',
   'editProject','businessProject','assignBusinessProject','settings','attach','preview','readCode','writeCode','appendExcerpt','layouts','codeReceipt','folder','diff','pieceData','link',
   'archiveList','archiveImport','syncControl',
   'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','previewProtected','sendProtected','silenioForget','silenioRestoreMessage',

@@ -92,7 +92,7 @@ export function mount(){
     nomApplication:'Bridget',logoHtml:mark,titreVue:'Bridget',largeurSidebarPx:280,
     boutonRepliHtml:button('menu','PanelLeft','','Replier les projets et les agents','as-rail-toggle').replace('<button','<button id="btnToggleNavrail"'),
     groupesNavigation:[],iconeParametresHtml:icon('Settings',17),
-    contenuSidebarAvantNavHtml:'<div class="find">'+icon('Search',15)+'<input type="search" id="find" aria-label="Chercher un agent" placeholder="Rechercher" autocomplete="off" data-tip="Rechercher un agent par nom, groupe, projet ou poste. Pour les messages, ouvrez Conversations.">'+button('scope','Layers','','Filtrer par projet.','scope','projects','aria-haspopup="true"')+button('scope','Monitor','','Filtrer par poste.','scope','posts','aria-haspopup="true"')+'</div>'+button('search','Search','','Chercher un agent.','railFind'),
+    contenuSidebarAvantNavHtml:'<div class="navBar"><div class="find">'+icon('Search',15)+'<input type="search" id="find" aria-label="Chercher un agent" placeholder="Rechercher" autocomplete="off" data-tip="Rechercher un agent par nom, groupe, projet ou poste. Pour les messages, ouvrez Conversations."></div>'+button('search','Search','','Chercher un agent.','railFind')+'<div id="links" class="navStart"></div></div>',
     filArianeHtml:'<div id="heading"></div>',boutonThemeHtml:'<div class="line" id="tools"></div>',
     contenuPrincipalHtml:'<div class="chat"><div class="feed" tabindex="0" aria-label="Messages"></div><div class="foot"></div></div>'+
       divider('termResize','Hauteur du terminal',true)+'<section id="terminal" aria-label="Terminal du projet"></section>',
@@ -101,7 +101,6 @@ export function mount(){
   })
   $('.as-workspace-split').insertAdjacentHTML('afterend',
     '<main id="overview" tabindex="-1" hidden aria-labelledby="heading"></main>')
-  $('.as-nav-stack').before(Object.assign(document.createElement('div'),{id:'links',className:'navStart'}))
   const settings=$('#btnSettings')
   settings.dataset.act='settings'
   settings.dataset.tip='Paramètres du bureau et du projet. ⌘ ,'

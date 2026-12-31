@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
-import { requireThat, uuid } from './store.mjs'
+import { requireThat, uuid, line } from './store.mjs'
 import { run, environment, program } from './system.mjs'
 import { PieceUploads,checkFilename,checkContent,isImage } from './piece-uploads.mjs'
 import { documentLimit,linkType } from '../renderer/link-choice.mjs'
@@ -90,7 +90,7 @@ export class Workspace {
     this.store=store;this.dir=dir;this.terminals=new Map()
     this.delivery=new PieceDelivery(join(dirname(dir),'remises'),this.uploads)
   }
-  async project(folder,{importName}={}){
+  async project(folder,{importName,fromBureau=false}={}){
     let root,present=true
     try{
       root=await realpath(folder)
@@ -109,14 +109,14 @@ export class Workspace {
       const path=(await git(root,['rev-parse','--path-format=absolute','--git-common-dir'])).trim()
       common=await realpath(path)
     }catch{ /* Un projet local peut ne pas être un dépôt. */ }
-    if(!importName)return this.store.project(root,common)
+    if(!importName&&!fromBureau)return this.store.project(root,common)
     return this.store.transaction(()=>{
       const previous=this.store.one('SELECT * FROM projects WHERE root=?',root)
-      if(previous)return previous
+      if(previous)return fromBureau?this.store.project(root,common):previous
       const p=this.store.project(root,common,importName)
       // Un dossier découvert reçoit les droits donnés à ce poste. Sans cet accord, il reste en lecture seule.
       const settings={bridget:true,kairn:false,iris:false}
-      return this.store.editProject(p.id,{collapsed:true,settings:this.store.pref('launch',null)?settings:{...settings,readOnly:true}})
+      return this.store.editProject(p.id,{collapsed:!fromBureau,settings:this.store.pref('launch',null)?settings:{...settings,readOnly:true}})
     })
   }
   async head(p){
@@ -354,6 +354,29 @@ export class Workspace {
     const bytes=await this.verifiedBytes(id)
     requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
     return {name:file.name,mime:file.mime,data:bytes.toString('base64')}
+  }
+  async createProject({parent,name,openExisting=false}){
+    requireThat(typeof openExisting==='boolean','Confirmez l’ouverture du dossier existant.')
+    const leaf=line(name)
+    requireThat(!/[\\/]/u.test(leaf)&&!['.','..'].includes(leaf)&&Buffer.byteLength(leaf)<=255,
+      'Indiquez un seul nom de dossier, sans chemin.')
+    const base=await this.browse(parent)
+    requireThat(base===parent,'Le dossier parent a changé. Choisissez-le à nouveau.')
+    const path=join(base,leaf)
+    if(!openExisting){
+      try{
+        await mkdir(path,{mode:0o700})
+      }catch(error){
+        if(error.code!=='EEXIST')throw Error('Création impossible dans ce dossier. Vérifiez les droits ou choisissez un autre emplacement.')
+        const existing=await lstat(path)
+        requireThat(existing.isDirectory(),'Un fichier ou un lien porte déjà ce nom. Choisissez un autre nom.')
+        return {exists:true,path}
+      }
+    }
+    const here=await lstat(path).catch(()=>null)
+    requireThat(here?.isDirectory()&&await this.browse(path)===path,
+      'Le dossier a changé ou a disparu. Vérifiez son emplacement.')
+    return {project:await this.project(path,{fromBureau:true})}
   }
   // Un navigateur ne peut pas ouvrir la fenêtre de choix du système : lui
   // présenter les dossiers du poste, sans en lire le contenu.

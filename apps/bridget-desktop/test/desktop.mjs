@@ -162,6 +162,11 @@ async function localScenario(){
     assert.ok(await logo.evaluate(el=>el.naturalWidth>0&&el.naturalWidth===el.naturalHeight))
   }
   await shot('01-accueil')
+  await click('newProject',undefined,'.emptyHome ')
+  await page.waitForSelector('form .projectParent:enabled')
+  assert.equal(await page.innerText('.projectParent'),dir)
+  await escape()
+  await page.waitForSelector('#modal',{state:'detached'})
   await choose(root)
   await click('project',undefined,'.emptyHome ')
   await page.locator('#heading').getByText('Twinz').waitFor()
@@ -218,6 +223,7 @@ async function localScenario(){
   await page.waitForFunction(old=>document.querySelector('#heading .topic')?.dataset.id&&document.querySelector('#heading .topic').dataset.id!==old,currentThread)
   assert.equal(await page.inputValue('#msg'),'')
   await page.locator('#heading .topic').click()
+  await click('navMore')
   await click('history')
   await page.selectOption('#modal select','archives')
   await page.waitForSelector('.results .hit')
@@ -281,6 +287,7 @@ async function localScenario(){
   }
   await page.fill('#msg',draft)
   await choose(other)
+  await click('navCreate')
   await click('project')
   await page.locator('#heading').getByText('Atelier').waitFor()
   await page.locator('.person').first().click()
@@ -295,7 +302,7 @@ async function localScenario(){
   assert.equal((await page.locator('#appSidebar').boundingBox()).width,savedWidth)
   await page.locator('#sidebarResizer').dblclick()
   assert.equal(await page.locator('.project:not(.bpFolder)').count(),2)
-  assert.equal(await page.locator('.bpFolder').count(),2)
+  assert.equal(await page.locator('.bpFolder').count(),0)
   await step('deux projets et fermeture juste après la dernière frappe')
   await close()
 }
@@ -345,7 +352,7 @@ async function managedScenario(ids){
   for(const key of ['bridget','kairn','iris'])await page.selectOption('.linkRows [name='+key+']','on')
   await shot('03-liaisons')
   await page.click('.sk-modal [type=submit]')
-  await page.waitForFunction(()=>document.querySelector('[data-id=kairn]'))
+  await page.waitForFunction(async()=>Boolean((await import('./ui.mjs')).state.p.settings.kairn))
   await escape()
   await page.waitForSelector('.sk-overlay',{state:'detached'})
   assert.equal(await page.inputValue('#msg'),draft)
@@ -368,6 +375,7 @@ async function managedScenario(ids){
   await page.locator('.activity>summary').first().click()
   await click('version')
   await step('réponse courte, original intégral et journal public repliable')
+  await click('navMore')
   await click('panel','kairn')
   await page.locator('.chooseTask[data-id="D3D-07"]').first().click()
   assert.equal(await page.isChecked('#modal [name=share]'),false)
@@ -398,6 +406,7 @@ async function managedScenario(ids){
   assert.match(await page.innerText('#modal pre'),/profil/)
   await escape()
   await shot('07-memoire')
+  await click('navMore')
   await click('panel','iris')
   await page.getByText('voirie/ormes',{exact:true}).first().waitFor()
   await shot('08-Iris')
@@ -534,6 +543,7 @@ async function permissionScenario(thread,calls){
   await escape()
   await page.waitForSelector('#modal',{state:'detached'})
   assert.ok(!calls().includes('bridget inbox'))
+  await click('navMore')
   await click('panel','directory')
   // L'autorisation porte sur le poste. Seul l'exécutable factice du profil isolé est appelé.
   const grantCount=()=>calls().split('\n').filter(cmd=>cmd==='bridget desktop-access').length
@@ -909,7 +919,7 @@ async function settingsScenario(ids,calls){
   assert.ok(await page.locator('.sk-modal').isVisible())
   for(const key of ['bridget','kairn','iris'])await page.selectOption('.linkRows [name='+key+']','off')
   await page.click('.sk-modal [type=submit]')
-  await page.waitForFunction(()=>!document.querySelector('[data-id=kairn]'))
+  await page.waitForFunction(async()=>!(await import('./ui.mjs')).state.p.settings.kairn)
   await escape()
   const before=calls()
   const result=await page.evaluate(async id=>{
