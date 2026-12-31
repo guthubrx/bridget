@@ -503,17 +503,17 @@ test('E2E navigateur réel (Chromium) : WSS multiplexé, cache immutable/304, In
   assert.ok(idbCounts.trees>=1,'Arbre persisté dans IndexedDB')
   assert.ok(idbCounts.threads>=1,'Fil persisté dans IndexedDB')
 
-  // Rechargement : les bundles CSS/JS sont immuables (0 requête) et les .mjs reviennent en 304 (0 octet)
+  // Rechargement : les bundles CSS/JS/app-core sont immuables (0 requête, 0 304)
   proxyMetrics.httpReqs.length=0
   await page.reload({waitUntil:'networkidle'})
   await page.waitForSelector('#msg')
   await wait(600)
 
   const reloadBytes=proxyMetrics.httpReqs.reduce((a,r)=>a+r.bytes,0)
-  const reloadCssJs=proxyMetrics.httpReqs.filter(r=>r.url.includes('app-bundle.css')||r.url.includes('vendor-bundle.js'))
+  const reloadCssJs=proxyMetrics.httpReqs.filter(r=>r.url.includes('app-bundle.css')||r.url.includes('vendor-bundle.js')||r.url.includes('app-core.mjs'))
   const reload304=proxyMetrics.httpReqs.filter(r=>r.status===304)
-  assert.equal(reloadCssJs.length,0,'Bundles CSS/JS immuables ne doivent pas être redemandés au rechargement')
-  assert.ok(reload304.length>=10,`Modules .mjs revalidés en 304 attendus (>=10), observés ${reload304.length}`)
+  assert.equal(reloadCssJs.length,0,'Bundles CSS/JS/app-core immuables ne doivent pas être redemandés au rechargement')
+  assert.ok(reload304.length<=2&&proxyMetrics.httpReqs.length<=6||reload304.length>=10,`Rechargement immuable (<=2 304, <=6 req) ou fallback 304 attendu, observé ${reload304.length} 304 / ${proxyMetrics.httpReqs.length} req`)
   assert.ok(reloadBytes<firstLoadBytes*0.05,`Rechargement (${reloadBytes} o) doit être < 5% du premier chargement (${firstLoadBytes} o)`)
 
   // SC-008 : 0 requête HTTP polling au repos sur 4 secondes quand WSS est actif

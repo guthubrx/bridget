@@ -39,6 +39,13 @@ const threadFieldByCommand=new Map([
   ['send','thread'],['previewProtected','thread'],['sendProtected','thread'],['held','thread'],['queueOffline','thread'],['attachIncoming','thread'],
   ['draft','id'],['appendExcerpt','id'],['editThread','id'],['removeThread','id'],['changeTarget','id'],['back','id'],['link','id'],['fork','id'],['missionDialogue','thread']
 ])
+const READ_ONLY_TREE_COMMANDS=new Set([
+  'tree','thread','stations','changes','list','findMessages','steps','stepDetail','story','shownImages',
+  'piece','pieceData','pieceThumb','receipt','inbox','questions','subagents','models','directory','types',
+  'folders','advisors','overview','diagnostics','readCode','diff','codeReceipt','publication','publicationInfo',
+  'resultCatalogue','preview','markPicture','archiveList','profileWakeInfo','migrationPreview','limitInfo',
+  'profileMailbox','browser','browserAccess','subscription','view','layouts','deviceCode','speak','voices'
+])
 const MAX_STREAMS_PER_DEVICE=6
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
@@ -68,10 +75,12 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
   const tracer=new Tracer({dir,station:id})
   const streams=new Set(),localListeners=new Set(),portalClosers=new Set(),deviceClosers=new Map(),servers=[]
   const treeHistory=new Map()
+  let treeSqlReads=0
   const rememberTreeSnapshot=(rev,data)=>{
     if(!rev||!data)return
+    const {view:_view,remote:_remote,...shared}=data
     treeHistory.delete(rev)
-    treeHistory.set(rev,data)
+    treeHistory.set(rev,shared)
     while(treeHistory.size>24)treeHistory.delete(treeHistory.keys().next().value)
   }
   const local=new AsyncLocalStorage()
@@ -118,7 +127,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
   function emit(data){
     if(data.type==='job'&&service?.actions.running.has(data.key)&&
       ['accepted','unknown','delivered'].includes(data.phase))advance?.(data.key)
-    if(['job','incoming','text','confirmed','issue'].includes(data.type))revision=randomUUID()
+    if(['job','incoming','text','confirmed','issue','changed'].includes(data.type))revision=data.revision||randomUUID()
     const payload={...data,station:data.station||id,...(data.revision?{}:{revision})}
     if(streams.size){
       const event=JSON.stringify(data)+'\n'
@@ -183,9 +192,23 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
           requireThat(!closing,'Ce poste se ferme. Rouvrez le Bureau pour reprendre la lecture.')
           checkpointWaitMs=performance.now()-cw
         }
-        if(name==='tree'&&typeof params?.sinceRevision==='string'&&params.sinceRevision===revision&&treeHistory.has(revision)){
-          return {unchanged:true,revision}
+        if(name==='tree'&&treeHistory.has(revision)){
+          if(typeof params?.sinceRevision==='string'&&params.sinceRevision===revision){
+            return {unchanged:true,revision}
+          }
+          const cached=treeHistory.get(revision)
+          if(typeof params?.sinceRevision==='string'&&params.sinceRevision&&params.sinceRevision!==revision){
+            const prev=treeHistory.get(params.sinceRevision)
+            if(prev){
+              const diff=diffTree(prev,cached)
+              if(diff?.empty)return {unchanged:true,revision}
+              if(diff&&!diff.empty)return {delta:true,baseRevision:params.sinceRevision,revision,patch:diff.patch}
+            }
+          }
+          const viewKey=remote?'view:'+device:'view'
+          return {...cached,view:service.store?.pref(viewKey)||{},...(remote?{remote:true}:{})}
         }
+        if(name==='tree')treeSqlReads++
         const startedAtRevision=revision
         const result=await guardCommand(service.store,q,()=>{
           if(remote)return local.run({confirmed:params.confirmed===true,folder:name==='project'?params.path:undefined},()=>handleRemote(service,q,device))
@@ -203,6 +226,8 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
               else stream.write(event)
             }
           }
+        }else if(!READ_ONLY_TREE_COMMANDS.has(name)){
+          revision=randomUUID()
         }
         if(name==='diagnostics')return {...result,desktop:{id,version}}
         if(name==='tree'){
@@ -716,7 +741,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       retentionInterval=setInterval(runIdle,6*3600*1000)
       retentionInterval.unref?.()
     }
-    return {service,sync,stop,invoke,emit,tracer,portal:servers.length>1?servers[0]:null}
+    return {service,sync,stop,invoke,emit,tracer,portal:servers.length>1?servers[0]:null,get treeSqlReads(){return treeSqlReads}}
   }catch(error){await stop();throw error}
 }
 

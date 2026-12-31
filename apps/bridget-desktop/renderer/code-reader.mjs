@@ -7,6 +7,20 @@ const pageSize=300
 const action=(id,symbol,label,tip,more='')=>button('codeAction',symbol,label,tip,'small',id,more)
 const inRange=(n,lo,hi)=>Math.max(lo,Math.min(n,hi))
 const title=(a,b)=>a===b?'Ligne '+a:'Lignes '+Math.min(a,b)+' à '+Math.max(a,b)
+let diffLoader=null
+function ensureDiff(){
+  if(window.Diff)return Promise.resolve(window.Diff)
+  if(!diffLoader){
+    diffLoader=new Promise((resolve,reject)=>{
+      const s=document.createElement('script')
+      s.src='vendor/diff.js'
+      s.onload=()=>window.Diff?resolve(window.Diff):reject(Error('Outil de comparaison indisponible.'))
+      s.onerror=()=>{diffLoader=null;reject(Error('Impossible de charger l’outil de comparaison.'))}
+      document.head.append(s)
+    })
+  }
+  return diffLoader
+}
 export function createReader(entry,changed){
   const {ref:r,node,station}=entry
   const diff=r.kind==='diff'
@@ -120,10 +134,17 @@ export function createReader(entry,changed){
         action('save','Check',entry.saving?'Enregistrement…':'Enregistrer','Enregistrer sur '+station+'. Si le fichier est ouvert dans un autre éditeur, rouvrez-le ensuite.',entry.dirty&&!entry.saving?'':'disabled'))+'</footer>'
     const area=$('.codeWork',node)
     if(comparison){
-      const patch=window.Diff.createTwoFilesPatch('Fichier du poste','Ma version',(other||view).text,input.value,'','',{timeout:140,context:3})
-      area.innerHTML=patch&&patch.includes('@@')?'<pre class="codeChanges gk-prose">'+highlightCode(patch.replace(/^=+\n/,''),'diff')+'</pre>':
-        '<p class="note">'+(patch?'Aucune différence.':'Fichier trop complexe pour une comparaison rapide. Copiez votre version.')+'</p>'
-      if(!patch&&other)$('[data-id=rebase]',node).disabled=true
+      if(!window.Diff){
+        area.innerHTML='<p class="note">Chargement de la comparaison…</p>'
+        ensureDiff().then(()=>{if(comparison&&editor===input)paintEditor()}).catch(e=>{
+          if(comparison&&editor===input)area.innerHTML='<p class="codeWarn" role="alert">'+esc(e.message)+'</p>'
+        })
+      }else{
+        const patch=window.Diff.createTwoFilesPatch('Fichier du poste','Ma version',(other||view).text,input.value,'','',{timeout:140,context:3})
+        area.innerHTML=patch&&patch.includes('@@')?'<pre class="codeChanges gk-prose">'+highlightCode(patch.replace(/^=+\n/,''),'diff')+'</pre>':
+          '<p class="note">'+(patch?'Aucune différence.':'Fichier trop complexe pour une comparaison rapide. Copiez votre version.')+'</p>'
+        if(!patch&&other)$('[data-id=rebase]',node).disabled=true
+      }
     }else{
       area.append(input)
       if(initial){

@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, existsSync, cpSync,rmSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, existsSync, cpSync, rmSync, readdirSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -137,17 +138,131 @@ services(vendor,file=>{
 // Regrouper les feuilles CSS et les bibliothèques IIFE de index.html pour le portail web.
 // Les fichiers d'origine restent intacts pour l'application Electron et les tests unitaires.
 const indexHtml=readFileSync(join(root,'renderer/index.html'),'utf8')
-const cssFiles=[...indexHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"]+)">/g)].map(m=>m[1])
+
+// 1. Extraire uniquement les icônes Lucide réellement utilisées pour le portail web (~37 Ko vs 528 Ko).
+const req=createRequire(import.meta.url)
+const lucidePkg=req(join(deps,'lucide/dist/cjs/lucide.js'))
+const allLucideKeys=new Set(Object.keys(lucidePkg.icons||{}))
+const usedLucide=new Set()
+const scanIconsInText=text=>{
+  for(const m of text.matchAll(/['"]([A-Z][A-Za-z0-9]{0,32})['"]/g)){
+    if(allLucideKeys.has(m[1]))usedLucide.add(m[1])
+  }
+}
+for(const ent of readdirSync(join(root,'renderer'),{withFileTypes:true})){
+  if(!ent.isFile()||!/\.(mjs|js|html)$/.test(ent.name))continue
+  scanIconsInText(readFileSync(join(root,'renderer',ent.name),'utf8'))
+}
+for(const kit of ['theme-kit.iife.js','grammaire-kit.iife.js','app-shell-kit.iife.js','settings-kit.iife.js','notifications-kit.iife.js','draft-kit.iife.js']){
+  const kitPath=join(vendor,kit)
+  if(existsSync(kitPath))scanIconsInText(readFileSync(kitPath,'utf8'))
+}
+const slimIcons={}
+for(const name of [...usedLucide].sort())slimIcons[name]=lucidePkg.icons[name]
+const lucideSlimCode=`(function(g){
+var NS="http://www.w3.org/2000/svg";
+var icons=${JSON.stringify(slimIcons)};
+function createElement(nodes,attrs){
+  var svg=document.createElementNS(NS,"svg");
+  var base={xmlns:NS,width:24,height:24,viewBox:"0 0 24 24",fill:"none",stroke:"currentColor","stroke-width":2,"stroke-linecap":"round","stroke-linejoin":"round"};
+  if(attrs){for(var k in attrs)if(attrs[k]!=null)base[k]=attrs[k];}
+  for(var a in base)svg.setAttribute(a,String(base[a]));
+  if(Array.isArray(nodes)){
+    for(var i=0;i<nodes.length;i++){
+      var child=document.createElementNS(NS,nodes[i][0]);
+      var ca=nodes[i][1]||{};
+      for(var ck in ca)if(ca[ck]!=null)child.setAttribute(ck,String(ca[ck]));
+      svg.appendChild(child);
+    }
+  }
+  return svg;
+}
+g.lucide={icons:icons,createElement:createElement};
+})(typeof window!=="undefined"?window:globalThis);`
+writeFileSync(join(vendor,'lucide-slim.js'),lucideSlimCode)
+
+// 2. Regrouper les CSS du portail web (sans xterm.css, réservé au terminal natif Electron).
+const cssFiles=[...indexHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"]+)">/g)]
+  .map(m=>m[1]).filter(rel=>rel!=='vendor/xterm.css')
 if(cssFiles.length){
   const mergedCss=cssFiles.map(rel=>{
     let text=readFileSync(join(root,'renderer',rel),'utf8')
-    if(!rel.startsWith('vendor/'))text=text.replace(/url\(\s*(['"]?)vendor\//g,'url($1')
+    if(!rel.startsWith('vendor/'))text=text.replace(/url\(\s*(['"]?)vendor\/([A-Za-z0-9_.-]+)\1\s*\)/g,(_m,q,name)=>{
+      const full=join(vendor,name)
+      const v=existsSync(full)?'?v='+digest(full).slice(0,12):''
+      return `url(${q}${name}${v}${q})`
+    })
     return '/* '+rel+' */\n'+text
   }).join('\n')
   writeFileSync(join(vendor,'app-bundle.css'),mergedCss)
 }
-const vendorScripts=[...indexHtml.matchAll(/<script\s+src="(vendor\/[^"]+\.js)"><\/script>/g)].map(m=>m[1])
+
+// 3. Regrouper les scripts IIFE du portail web (sans xterm.js, fit.js ni diff.js chargé à la demande, et avec lucide-slim.js).
+const skipWebScripts=new Set(['vendor/xterm.js','vendor/fit.js','vendor/diff.js'])
+const vendorScripts=[...indexHtml.matchAll(/<script\s+src="(vendor\/[^"]+\.js)"><\/script>/g)]
+  .map(m=>m[1])
+  .filter(rel=>!skipWebScripts.has(rel))
+  .map(rel=>rel==='vendor/lucide.js'?'vendor/lucide-slim.js':rel)
 if(vendorScripts.length){
   const mergedJs=vendorScripts.map(rel=>'/* '+rel+' */\n'+readFileSync(join(root,'renderer',rel),'utf8')).join('\n;\n')
   writeFileSync(join(vendor,'vendor-bundle.js'),mergedJs)
+}
+
+// 4. Empaqueter et minifier le cœur ESM du portail web en un seul fichier immuable (0 revalidation 304).
+// Conserve les modules sources intacts pour Electron et les tests, et expose des ré-exports live-binding pour les tests Playwright.
+const esbuildCandidates=[
+  process.env.BRIDGET_ESBUILD,
+  join(deps,'.bin/esbuild'),
+  resolve(root,'../../../73.parix/node_modules/esbuild/bin/esbuild'),
+  join(homedir(),'Nextcloud/10.Scripts/73.parix/node_modules/esbuild/bin/esbuild'),
+  join(homedir(),'Nextcloud/10.Scripts/81.smala/node_modules/esbuild/bin/esbuild'),
+  join(homedir(),'Nextcloud/10.Scripts/32.sophie/node_modules/esbuild/bin/esbuild')
+].filter(Boolean)
+const esbuildBin=esbuildCandidates.find(p=>existsSync(p))
+const appCoreOut=join(vendor,'app-core.mjs')
+const appCoreMeta=join(vendor,'app-core.json')
+if(esbuildBin){
+  const {init,parse}=await import(join(deps,'es-module-lexer/dist/lexer.js'))
+  await init
+  const shimmedFiles=[
+    'ui.mjs','client.mjs','composer.mjs','composer-tools.mjs','conversation.mjs',
+    'follow-voice.mjs','mission.mjs','outbox.mjs','picker.mjs','speaker.mjs',
+    'timings.mjs','typography.mjs','navigation.mjs','read-cache.mjs'
+  ]
+  const entryLines=[`import ${JSON.stringify(join(root,'renderer/app.mjs'))};`]
+  const modulesMeta={}
+  shimmedFiles.forEach((file,idx)=>{
+    const full=join(root,'renderer',file)
+    if(!existsSync(full))return
+    const [,exps]=parse(readFileSync(full,'utf8'))
+    const names=[...new Set(exps.map(e=>typeof e==='string'?e:(e?.name||e?.n)).filter(n=>n&&n!=='default'))]
+    if(!names.length)return
+    const prefix=`__m${idx}_`
+    modulesMeta[file]={prefix,exports:names}
+    entryLines.push(`export { ${names.map(n=>`${n} as ${prefix}${n}`).join(', ')} } from ${JSON.stringify(full)};`)
+  })
+  const tmpEntry=join(tmpdir(),`bridget-app-core-entry-${process.pid}.mjs`)
+  try{
+    writeFileSync(tmpEntry,entryLines.join('\n'))
+    execFileSync(esbuildBin,[
+      tmpEntry,
+      '--bundle',
+      '--format=esm',
+      '--minify',
+      '--platform=browser',
+      '--target=es2022',
+      '--external:./vendor/pdf.mjs',
+      '--external:./vendor/pdf.worker.mjs',
+      '--external:./vendor/service-controls.mjs',
+      '--outfile='+appCoreOut
+    ],{cwd:join(root,'renderer'),stdio:['ignore','pipe','inherit']})
+    const hash12=digest(appCoreOut).slice(0,12)
+    writeFileSync(appCoreMeta,JSON.stringify({hash12,modules:modulesMeta}))
+    console.log(`Cœur portail empaqueté : app-core.mjs (${Math.round(readFileSync(appCoreOut).length/1024)} Ko, ${usedLucide.size} icônes Lucide).`)
+  }finally{
+    rmSync(tmpEntry,{force:true})
+  }
+}else{
+  rmSync(appCoreOut,{force:true})
+  rmSync(appCoreMeta,{force:true})
 }
