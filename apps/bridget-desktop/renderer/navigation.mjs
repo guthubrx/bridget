@@ -1,3 +1,4 @@
+import {projectDialog} from './project-dialog.mjs'
 import {checkInstructions} from './text-size.mjs'
 import {messageLabel} from './message-state.mjs'
 import {inlineNames} from './inline-name.mjs'
@@ -18,7 +19,7 @@ import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 import { silenioDetected } from './silenio-ui.mjs'
 import { updateRows,resetRows } from './feed.mjs'
-import { primaryGroups,threadActivity,readingScopes } from './sidebar-state.mjs'
+import { primaryGroups,threadActivity,readingScopes,matchesActivity } from './sidebar-state.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
@@ -94,7 +95,12 @@ function status(j){
 const peers=new Map()
 let selectedStation='',selectedProject='',listening=false
 const posts=()=>stations?.stations?.length?stations.stations:[{id:stationNow?.id,label:'Ce poste'}]
-const allowed=(tree,post,a)=>(!selectedStation||selectedStation===post?.id)&&(!selectedProject||selectedProject===projectOf(tree,a))&&(!listening||post===stationNow&&follows(a.latest))&&(!onlyPinned||a.favorite)
+const allowed=(tree,post,a)=>(!selectedStation||selectedStation===post?.id)&&(!selectedProject||selectedProject===projectOf(tree,a))&&(!listening||post===stationNow&&follows(a.latest))&&(!onlyPinned||a.favorite)&&matchesState(tree,a)
+function matchesState(tree,a){
+  if(!states.size)return true
+  const activity=threadActivity(a,tree.jobs,s.offline||tree.offline)
+  return matchesActivity(states,activity,a.markedUnread)
+}
 let preview
 function agentTools(a,label){
   const pin=button('pinAgent','Pin','',a.favorite?'Retirer l’épingle':'Épingler dans ce dossier','pinToggle',a.id,'aria-pressed="'+!!a.favorite+'"')
@@ -126,7 +132,10 @@ function federated(query,others=false,terminals=new Map()){
       const labels=(tree.agentLabels||[]).filter(l=>l.agent===a.id).map(l=>tree.labels?.find(x=>x.id===l.label)?.name)
       return fold([a.name,a.mandate,post.label,projectOf(tree,a),...labels,...ancestry(tree,'agent',a.id).map(x=>x.name)].join(' ')).includes(q)
     })
-    for(const [name,list] of Map.groupBy(matches,a=>projectOf(tree,a))){
+    const grouped=!q&&activeNavMode()==='labels'&&tree.labels?.length
+    const links=grouped?(here?primary:primaryGroups(tree.labels,tree.agentLabels||[])):null
+    const heading=a=>links?tree.labels.find(l=>l.id===links.get(a.id)?.label)?.name||'Non classés':projectOf(tree,a)
+    for(const [name,list] of Map.groupBy(matches,heading)){
       if(!q)rows.push('<div class="menuTitle">'+esc(name)+' · '+esc(post.label)+'</div>')
       for(const a of list){
         if(here){
@@ -138,7 +147,7 @@ function federated(query,others=false,terminals=new Map()){
       }
     }
   }
-  if(!selectedProject&&!listening&&!onlyPinned)for(const r of terminals.values()){
+  if(!selectedProject&&!listening&&!onlyPinned&&!states.size&&(!selectedStation||stationNow?.id===selectedStation))for(const r of terminals.values()){
     if(!s.agents.some(a=>a.address===r.address))rows.push(person({id:r.address,name:r.name,terminal:r},true))
   }
   return rows.join('')
@@ -152,23 +161,115 @@ async function readPeer(id){
   if($('#find').value.trim())cancelSearch()
   navigation()
 }
+const states=new Set()
+const options=[
+  ['pin','Pin','Épinglés'],['voice','Headphones','En écoute'],['working','CircleDot','En cours'],
+  ['unread','MessagesSquare','Réponses non lues'],['decision','Clock3','En attente de ma réponse']
+]
+function chosen(key){
+  return key==='pin'?onlyPinned:key==='voice'?listening:states.has(key)
+}
+function changeFilter(key){
+  if(key==='project')selectedProject=''
+  else if(key==='post')selectedStation=''
+  else if(key==='pin')onlyPinned=!onlyPinned
+  else if(key==='voice')listening=!listening
+  else if(key==='reset'){
+    selectedStation=''
+    listening=onlyPinned=false
+    states.clear()
+  }else if(states.has(key))states.delete(key)
+  else states.add(key)
+  cancelSearch()
+  navigation()
+}
 function filters(){
-  for(const [key,val,title] of [['projects',selectedProject,'Projets'],['posts',selectedStation,'Postes']]){
-    const el=$('[data-act="scope"][data-id="'+key+'"]')
-    if(!el)continue
-    const hint=title+' · '+(key==='posts'?posts().find(p=>p.id===val)?.label:val||'')
-    el.dataset.tip=el.title=val?hint:key==='posts'?'Filtrer par poste ou ouvrir un autre poste'+(stationNow?' · '+stationNow.label:''):'Filtrer par projet'
-    el.setAttribute('aria-label',el.title)
-    el.setAttribute('aria-pressed',String(!!val))
+  const chip=(key,name)=>name?button('removeFilter','X',name,'Retirer le filtre '+name,'small',key,'','Retirer '+name):''
+  draw($('#navChips'),chip('project',selectedProject)+chip('post',posts().find(p=>selectedStation&&p.id===selectedStation)?.label)+
+    options.map(([key,,label])=>chosen(key)?chip(key,label):'').join(''))
+  for(const el of all('.navBar [data-act=scope]')){
+    const applied=el.dataset.id==='projects'?selectedProject:onlyPinned||selectedStation||listening||states.size
+    el.classList.toggle('applied',!!applied)
   }
 }
-function scope(key,el){
-  const projects=key==='projects'
-  const choices=projects?[...new Set([s,...peers.values()].filter(Boolean).flatMap(t=>t.agents.map(a=>projectOf(t,a))))].sort((a,b)=>a.localeCompare(b,'fr')).map(n=>[n,n]):posts().map(p=>[p.id,p.label])
-  choices.unshift(['',projects?'Tous les projets':'Tous les postes'])
-  popup(el?.isConnected?el:$('[data-act="navMore"]'),choices.map(([id,n])=>item(projects?'filterProject':'filterStation',id===(projects?selectedProject:selectedStation)?'Check':projects?'Layers':'Monitor',n,'Filtrer la liste des agents.',id)).join('')+
-    (!projects&&stations?'<hr>'+item('stations','Laptop','Ouvrir un poste…','Consulter ses conversations ou déconnecter cet appareil.'):''))
+function filterMenu(el){
+  const row=(key,name,glyph,active,post=false)=>'<button type="button" class="bt fill" aria-pressed="'+active+'" data-'+(post?'station':'filter')+'="'+esc(key)+'">'+
+    icon(glyph)+'<span class="grow">'+esc(name)+'</span>'+(active?icon('Check'):'')+'</button>'
+  const menu=popup(el,'','scopeMenu')
+  function render(){
+    menu.innerHTML='<div class="menuTitle">Poste</div>'+row('','Tous les postes','LayoutGrid',!selectedStation,true)+
+      posts().filter(p=>p.id).map(p=>row(p.id,p.label,'Monitor',selectedStation===p.id,true)).join('')+
+      '<hr><div class="menuTitle">Afficher uniquement</div>'+options.map(([key,glyph,label])=>row(key,label,glyph,chosen(key))).join('')+
+      '<hr>'+button('removeFilter','Undo2','Réinitialiser les filtres','Garder le projet sélectionné.','fill','reset')+
+      (stations?item('stations','Laptop','Ouvrir un poste','Voir les postes associés.'):'')
+    for(const b of all('[data-filter],[data-station]',menu))b.onclick=()=>{
+      if(b.hasAttribute('data-filter'))changeFilter(b.dataset.filter)
+      else{selectedStation=b.dataset.station;cancelSearch();navigation()}
+      const i=all('button',menu).indexOf(b)
+      render()
+      all('button',menu)[i]?.focus({preventScroll:true})
+    }
+  }
+  render()
 }
+function scope(key,el){
+  if(key!=='projects')return filterMenu(el)
+  const memory=storage('projets.epingles.'+(stations?.outboxOwner||'local')),saved=memory.lire()
+  const pins=new Set(Array.isArray(saved)?saved:[]),entries=new Map()
+  for(const post of posts()){
+    const tree=post.id===stationNow?.id?s:peers.get(post.id)
+    if(!tree)continue
+    for(const p of tree.projects){
+      const name=projectOf(tree,{project:p.id})
+      if(!entries.has(name))entries.set(name,emblem(tree,post,'project',p.id,'Folder'))
+    }
+    for(const a of tree.agents){
+      const name=projectOf(tree,a)
+      if(!entries.has(name))entries.set(name,icon('Layers'))
+    }
+  }
+  const menu=popup(el,'<div class="find">'+icon('Search')+'<input type="search" aria-label="Rechercher un projet" placeholder="Rechercher un projet" autocomplete="off"></div>'+
+    (s.offline?'':item('addProject','FolderPlus','Ajouter un projet','Créer, ouvrir ou cloner un projet.')+'<hr>')+
+    item('filterProject',selectedProject?'Folders':'Check','Tous les projets','Voir les conversations de tous les projets.','')+
+    '<div class="projectResults"></div>','scopeMenu projectMenu')
+  const field=$('input',menu),results=$('.projectResults',menu)
+  const render=()=>{
+    const names=[...entries.keys()].filter(name=>fold(name).includes(fold(field.value.trim())))
+    results.innerHTML=[true,false].map(pin=>{
+      const list=names.filter(name=>pins.has(name)===pin)
+      if(!list.length)return ''
+      return '<div class="menuTitle">'+(pin?'Épinglés':'Autres projets')+'</div>'+list.map(name=>
+        '<div class="line"><button class="bt grow" type="button" data-act="filterProject" data-id="'+esc(name)+'">'+entries.get(name)+
+        '<span class="grow">'+esc(name)+'</span>'+(selectedProject===name?icon('Check'):'')+'</button>'+
+        '<button type="button" class="bt ico" data-pin="'+esc(name)+'" aria-label="'+esc((pin?'Désépingler ':'Épingler ')+name)+'" aria-pressed="'+pin+'">'+icon('Pin',15)+'</button></div>').join('')
+    }).join('')||note('Aucun projet trouvé.')
+    loadMarks(results)
+    for(const b of all('[data-pin]',results))b.onclick=()=>{
+      const name=b.dataset.pin
+      if(pins.has(name))pins.delete(name)
+      else pins.add(name)
+      memory.ecrire([...pins])
+      render()
+      all('[data-pin]',results).find(btn=>btn.dataset.pin===name)?.focus()
+    }
+  }
+  field.oninput=render
+  menu.onkeydown=e=>{
+    const rows=all('[data-act=filterProject],[data-act=addProject]',menu)
+    if(e.key==='Enter'&&e.target===field){
+      e.preventDefault()
+      if(field.value.trim())$('[data-act=filterProject]',results)?.click()
+      else rows[0]?.click()
+    }else if(['ArrowDown','ArrowUp'].includes(e.key)){
+      e.preventDefault()
+      const i=rows.indexOf(e.target)
+      ;(rows[i+(e.key==='ArrowDown'?1:-1)]||field).focus()
+    }
+  }
+  render()
+  field.focus()
+}
+
 const unreadDot='<span class="unreadDot" role="img" aria-label="Non lu" data-tip="Conversation à lire"></span>'
 const unreadScopes=new Set()
 const readingDot=(type,id)=>unreadScopes.has(type+':'+id)?unreadDot:''
@@ -450,7 +551,6 @@ export function navigation(){
     const due=snoozed.reduce((n,f)=>Math.min(n,f.snoozedUntil),Infinity)
     snoozeTimer=setTimeout(()=>go('refresh').catch(fail),Math.min(2147483647,due-now+10))
   }
-  filters()
   const q=$('#find').value.trim()
   if(q)paintSearch(q)
   else{
@@ -526,12 +626,10 @@ export function navigation(){
       bodyParts.push(['federated-others',federated('',true)])
       if(s.projects.length>1)bodyParts.push(['manage-bp-btn',button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool')])
     }
-    const scoped=selectedProject||selectedStation||listening
-    const activeFilters=[onlyPinned&&'Épinglés',listening&&'En écoute',selectedProject,posts().find(p=>p.id===selectedStation)?.label].filter(Boolean)
-    const toggles=activeFilters.length?'<div class="navShort">'+button('resetScope','X',activeFilters.join(' · '),'Effacer les filtres.','small')+'</div>':''
+    const scoped=selectedProject||selectedStation||listening||states.size||onlyPinned
     let changed=false
     if(scoped){
-      changed=draw(nav(),toggles+(federated('')||note('Aucun agent pour ces filtres.')))
+      changed=draw(nav(),controlsHtml+(federated('')||note('Aucun agent pour ces filtres.')))
     }else{
       const panel=nav()
       if(navDirectDraw){
@@ -542,7 +640,6 @@ export function navigation(){
       }
       const parts=[
         ['nav-undo',undoHtml],
-        ['nav-toggles',toggles],
         ['nav-controls',controlsHtml],
         ['nav-multi',multiHtml],
         ['nav-quick',quickHtml],
@@ -614,28 +711,15 @@ export function navigation(){
   }
   updateLinks()
 }
-function navCreate(_id,el){
-  popup(el,(s.projects.length?item('startConversation','SquarePen','Nouvelle conversation','Choisir le projet de la conversation.'):'')+
-    item('newProject','Plus','Nouveau projet','Créer un dossier et commencer une conversation.')+
-    item('project','FolderOpen','Ouvrir un dossier existant','Utiliser un dossier de ce poste.'),'startMenu')
-}
 function navMore(_id,el){
   const unseen=s.alerts.filter(a=>!a.seen).length
-  const filter=(action,symbol,label,on)=>button(action,on?'Check':symbol,label,label,'fill','','aria-pressed="'+on+'"')
   const link=(name,symbol,label)=>item('panel',symbol,label,label,name)
-  popup(el,(s.p||s.screen?item(s.screen?'returnToWork':'history','MessagesSquare',s.screen?'Revenir au travail':'Conversations','Retrouver les conversations et les archives.'):'')+
+  popup(el,(s.p||s.screen?item(s.screen?'returnToWork':'history','MessagesSquare',s.screen?'Revenir au travail':'Conversations et archives','Retrouver les conversations et les archives.'):'')+
     item('destination','Network','Activité','Suivre les missions et les incidents.','activity')+
     (s.alerts.length?link('alerts','Bell','Notifications'+(unseen?' · '+unseen:'')):'')+
     (enabled('bridget')?link('directory','ContactRound','Répertoire Bridget'):'')+
     (enabled('kairn')?link('kairn','Compass','Kairn'):'')+
-    (enabled('iris')?link('iris','GitPullRequest','Iris'):'')+'<hr>'+
-    filter('togglePinFilter','Pin','Épinglés',onlyPinned)+
-    filter('filterVoice','Headphones','En écoute',listening)+
-    item('scope','Layers','Filtrer par projet','Limiter la liste à un projet.','projects')+
-    item('scope','Monitor','Filtrer par poste','Limiter la liste à un poste.','posts')+
-    (stations?'<hr>'+item('stations','Laptop','Ouvrir un poste','Voir les postes associés.'):''),
-  'navMore')
-  filters()
+    (enabled('iris')?link('iris','GitPullRequest','Iris'):''),'navMore')
 }
 export function updateLinks(){
   const known=s.pendingIssues&&Date.now()-s.pendingIssues.at<45000&&!s.offline
@@ -643,9 +727,12 @@ export function updateLinks(){
   const inbox=button('destination','Inbox','','À traiter. Demandes et blocages de ce poste.','destination','attention',
     s.screen==='attention'?'aria-current="page"':'','À traiter'+(pending?' ('+pending+')':''))
   const more=s.alerts.some(a=>!a.seen)?'Autres commandes, nouvelles notifications':'Autres commandes'
-  draw($('#links'),(!s.offline?button('navCreate','Plus','','Nouveau projet ou conversation. Ouvrir un dossier existant.','','','aria-haspopup="true"','Nouveau'):'')+
+  draw($('#links'),button('scope','SlidersHorizontal','','Filtres','railFilter','posts','aria-haspopup="true"')+
+    button('scope','Folder','','Projets. Filtrer ou ajouter un projet.','','projects','aria-haspopup="true"')+
     (pending?inbox.replace('</button>','<span aria-hidden="true" class="needCount">'+pending+'</span></button>'):inbox)+
+    (s.offline?'':button('startConversation','SquarePen','','Nouvelle conversation.','','','aria-haspopup="true"'))+
     button('navMore','Ellipsis','',more,'','','aria-haspopup="true"'))
+  filters()
   draw($('#usageLink'),button('destination','ChartNoAxesCombined','Consommation',
     'Consommation. Jetons, coût estimé et abonnements partagés de tous les projets.','destination','usage',
     s.screen==='usage'?'aria-current="page"':''))
@@ -1003,10 +1090,11 @@ async function fillLocal(container,current='',onChange){
 }
 // Le projet courant d'abord. Le nom viendra de la première demande.
 function startMenu(el){
+  if(!s.projects.length)return addProject()
   if(s.projects.length===1)return startIn(s.projects[0].id)
   const others=s.projects.filter(p=>p.id!==s.p?.id).sort((a,b)=>a.name.localeCompare(b.name,'fr'))
   const entry=p=>button('startIn','Folder',p.name,p.root,'fill',p.id)
-  popup(el?.isConnected?el:$('[data-act=navCreate]'),'<div class="menuTitle">Dans quel projet ?</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
+  popup(el?.isConnected?el:$('#links [data-act=startConversation]'),'<div class="menuTitle">Dans quel projet ?</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
 }
 async function startIn(id){
   dismiss()
@@ -1272,117 +1360,31 @@ async function edit(id,patch){
   if(id===s.f?.id||f.archived===false&&'archived' in patch)await go('open',id)
   return f
 }
-// Dans un navigateur, choisir le dossier dans une liste présentée par le poste.
-function pickFolder(post,initial=''){
-  return new Promise(resolve=>{
-    let chosen=null
-    const d=dialog(post!==undefined?'Dossier parent':'Ouvrir un dossier existant','<div class="stack folderPick"></div>','wide',()=>resolve(chosen))
-    const host=$('.folderPick',d)
-    const show=async path=>{
-      try{
-        const here=await (post!==undefined?projectAt(post,{path}):api.folders({path}))
-        if(!d.isConnected)return
-        host.innerHTML='<div class="copyable">'+esc(here.path)+'</div><div class="line wrap">'+
-          (here.parent?'<button type="button" class="bt small outlined" data-path="'+esc(here.parent)+'">'+icon('ArrowUp',14)+'Dossier parent</button>':'')+
-          here.roots.filter(r=>r!==here.path).map(r=>'<button type="button" class="bt small" data-path="'+esc(r)+'">'+icon('House',14)+esc(r)+'</button>').join('')+'</div>'+
-          '<div class="folderRows">'+(here.entries.map(x=>'<button type="button" class="hit" data-path="'+esc(x.path)+'">'+icon('Folder')+'<span>'+esc(x.name)+'</span></button>').join('')||note('Aucun sous-dossier.'))+'</div>'+
-          '<div class="line end formEnd"><button type="button" class="bt primary" data-choose>'+(post!==undefined?'Choisir ce dossier':'Ouvrir ce dossier')+'</button></div>'
-        for(const el of all('[data-path]',host))el.onclick=()=>show(el.dataset.path)
-        $('[data-choose]',host).onclick=()=>{chosen=here.path;closeDialog()}
-      }catch(error){fail(error)}
+function addProject(source){
+  projectDialog(posts(),selectedStation||stationNow?.id||'',async(form,station,args)=>{
+    const turn=beginView()
+    if(station!==(stationNow?.id||''))await saveView()
+    await saveForView(turn)
+    if(!form.isConnected||turn!==viewEpoch||s.sending)return false
+    if(args.directory&&station===(stationNow?.id||''))args.homeIfEmpty=true
+    const result=await projectAt(station,args,true)
+    if(!form.isConnected||turn!==viewEpoch)return false
+    if(result.exists)return result
+    if(station!==(stationNow?.id||'')){
+      changeStation(station,result.thread)
+      return
     }
-    show(initial)
-  })
-}
-function newProject(name='',station=stationNow?.id||'',parent=''){
-  const choices=posts().map(p=>[p.id||'',p.label])
-  const form=formDialog('Nouveau projet',input('name','Nom du projet',name,'required maxlength="180" autocomplete="off"')+
-    select('station','Poste',choices,station)+
-    '<div class="field"><span>Dossier parent</span><button type="button" class="bt outlined projectParent"><span></span>'+icon('FolderOpen',16)+'</button></div>'+
-    '<p class="note projectNotice" role="status" hidden></p>','Créer',async values=>{
-      if(!parent||!values.name.trim())return false
-      const turn=beginView()
-      const args={parent,name:values.name,openExisting:existing}
-      const inputs=[form.elements.name,form.elements.station,picker]
-      inputs.forEach(el=>el.disabled=true)
-      let result
-      try{
-        if(values.station!==(stationNow?.id||''))await saveView()
-        await saveForView(turn)
-        if(!form.isConnected||turn!==viewEpoch||s.sending)return false
-        result=await projectAt(values.station,args,true)
-      }finally{
-        inputs.forEach(el=>el.disabled=false)
-      }
-      if(!form.isConnected||turn!==viewEpoch)return false
-      if(result.exists){
-        existing=true
-        notice.textContent='Ce dossier existe déjà. Vous pouvez l’ouvrir sans modifier son contenu.'
-        notice.hidden=false
-        submitButton.textContent='Ouvrir'
-        return false
-      }
-      if(values.station!==(stationNow?.id||'')){
-        changeStation(values.station,result.thread)
-        return
-      }
-      selectedStation=selectedProject=''
-      listening=onlyPinned=false
-      $('#find').value=''
-      cancelSearch()
-      closeDialog()
-      await go('refresh')
-      await go('open',{id:result.thread})
-      $('#msg')?.focus()
-    },'projectDialog')
-  const picker=$('.projectParent',form),notice=$('.projectNotice',form),submitButton=$('[type=submit]',form)
-  let existing=false,revision=0
-  const reset=()=>{
-    existing=false
-    notice.hidden=true
-    submitButton.textContent='Créer'
-  }
-  const choose=async(id,path='')=>{
-    const token=++revision
-    reset()
-    parent=''
-    picker.removeAttribute('title')
-    picker.disabled=submitButton.disabled=true
-    $('span',picker).textContent='Recherche du dossier…'
-    try{
-      const data=await projectAt(id,{path})
-      if(token!==revision||!form.isConnected)return
-      parent=data.path
-      $('span',picker).textContent=parent
-      picker.title=parent
-      picker.disabled=submitButton.disabled=false
-    }catch(error){
-      if(token!==revision||!form.isConnected)return
-      $('span',picker).textContent='Réessayer'
-      picker.disabled=false
-      notice.textContent=error.message
-      notice.hidden=false
-    }
-  }
-  form.elements.name.oninput=()=>{if(existing)reset()}
-  form.elements.station.onchange=e=>choose(e.target.value)
-  picker.onclick=async()=>{
-    const post=form.elements.station.value,value=form.elements.name.value
-    if(!parent)return choose(post)
-    const chosen=await pickFolder(post,parent)
-    newProject(value,post,chosen||parent)
-  }
-  choose(station,parent)
-}
-async function pickProject(){
-  const path=remote()?await pickFolder():null
-  if(remote()&&!path)return
-  const p=await api.project(path?{path}:{})
-  if(!p)return
-  await go('refresh')
-  const recent=(await api.list({project:p.id})).rows[0]
-  if(recent)return go('open',recent.id)
-  return go('home',p.id)
+    selectedStation=selectedProject=''
+    listening=onlyPinned=false
+    states.clear()
+    $('#find').value=''
+    cancelSearch()
+    closeDialog()
+    await go('refresh')
+    if(!result.thread)return go('home',result.project)
+    await go('open',{id:result.thread})
+    $('#msg')?.focus()
+  },source)
 }
 async function editScope(id,section){
   closeDialog()
@@ -1445,11 +1447,9 @@ export function startNavigation(){
       await go('refresh')
     }
   })
-  register({mobileWork,navMore,navCreate,newProject:()=>newProject(),closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
+  register({mobileWork,navMore,addProject:()=>addProject(),newProject:()=>addProject(0),closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
-    filterStation(id){selectedStation=id;cancelSearch();navigation()},
-    filterVoice(){listening=!listening;navigation()},
-    resetScope(){selectedStation=selectedProject='';listening=onlyPinned=false;navigation()},
+    removeFilter:changeFilter,
     async visitPeer(value){
       const [id,aid]=JSON.parse(value)
       if(s.sending||s.offline)throw Error('Changement de poste indisponible.')
@@ -1487,7 +1487,7 @@ export function startNavigation(){
       $('[data-act="station"]',d)?.focus()
     },
     markRead:key=>markReading(key,true),markUnread:key=>markReading(key,false),
-    copyProfileAddress,profileReminder,loadAdvisors,context,project:pickProject,newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
+    copyProfileAddress,profileReminder,loadAdvisors,context,project:()=>addProject(1),newAgent:id=>addAgent(id),startConversation:(_id,el)=>startMenu(el),startIn,history,profileReset:()=>go('renderPanel'),
     directory:id=>editScope(id,'directory'),projectSettings:id=>editScope(id,'project'),
     async profile(id){
       const a=agent(id||s.f?.target)
@@ -1529,7 +1529,6 @@ export function startNavigation(){
     },
     new:id=>openAgent(id,true),
     navView:mode=>{navViewPref=mode;selectedIds.clear();showFolds()},
-    togglePinFilter:()=>{onlyPinned=!onlyPinned;navigation()},
     foldQuick:()=>{quickOpen=!quickOpen;showFolds()},
     foldSnoozed:()=>{snoozedOpen=!snoozedOpen;showFolds()},
     snoozeMenu:id=>openSnoozeDialog(id),

@@ -417,6 +417,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       if(result.exists)return result
       const project=result.project.id
       const recent=s.list({project}).rows[0]
+      if(args.directory&&!recent&&args.homeIfEmpty===true)return {project}
       const thread=recent||syncProfile(s.startConversation({project}))
       return {project,thread:thread.id}
     },
@@ -664,7 +665,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     codeReceipt:({id,path,request})=>workspace.fileWrites.status(id,path,request),
     pieceData:({id,file,offset})=>workspace.pieceData(project(id),file,offset),
-    folders:({path}={})=>workspace.folders(path),
+    folders:({path,finder}={})=>workspace.folders(path,finder),
     decisionResult:({id})=>results.get(id)||null,
     piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),
     folder:({id,path})=>workspace.list(project(id),path),

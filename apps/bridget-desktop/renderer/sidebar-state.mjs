@@ -36,6 +36,12 @@ const progress={
   partial:['CircleEllipsis','Bloqué · Réponse incomplète','warn']
 }
 
+export function matchesActivity(states,activity,markedUnread){
+  return (!states.has('working')||activity===progress.working)&&
+    (!states.has('unread')||markedUnread||activity===progress.finished)&&
+    (!states.has('decision')||activity===progress.decision)
+}
+
 export function threadActivity(agent,jobs=[],offline=false){
   if(offline||agent.custody&&agent.custody!=='active')return null
   if(agent.terminal?.busy)return progress.working

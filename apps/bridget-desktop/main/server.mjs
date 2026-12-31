@@ -156,7 +156,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         return navigation.handle(q.params,device||'desktop')
       }
       // Le dernier poste contrôle lui-même la destination, y compris derrière le portail.
-      if(modifying.has(q.name)||['profileWakeInfo','migrationPreview','limitInfo','profileMailbox','seen','upload','uploadPart','view','decision','voiceFollow','layouts'].includes(q.name))
+      if(modifying.has(q.name)||(q.name==='folders'&&q.params.finder===true)||['profileWakeInfo','migrationPreview','limitInfo','profileMailbox','seen','upload','uploadPart','view','decision','voiceFollow','layouts'].includes(q.name))
         requireThat(q.params._expectedStation===id,'Poste non confirmé. Actualisez le Bureau avant de continuer.')
       if(Object.hasOwn(q.params,'_expectedStation')){
         const {_expectedStation,...params}=q.params

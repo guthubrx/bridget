@@ -12,12 +12,45 @@
 #appShell #links .bt{width:30px;height:32px}
 #appShell.is-navrail .navBar{display:grid;gap:5px;width:100%}
 #desktop .navMore{max-height:calc(100dvh - 16px);overflow-y:auto}
-#desktop .projectDialog{width:min(420px,calc(100vw - 24px))}
-#desktop .projectParent{width:100%;height:auto;min-height:32px;justify-content:space-between}
-#desktop .projectParent span{min-width:0;white-space:normal;overflow-wrap:anywhere;text-align:left}
-.navShort .bt span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.projectParent svg{flex:none}
-.navShort .bt{min-width:0;max-width:100%}
+#appShell .navBar .find .bt{width:26px;height:30px}
+#appShell .navBar .find{container:recherche / inline-size}
+#appShell .navBar .find input{margin-inline:0;font-size:min(.78125rem,13px)}
+#find:placeholder-shown::-webkit-search-cancel-button{display:none}
+@container recherche (max-width:8.5rem){.navBar .find>svg{display:none}}
+@container recherche (max-width:98px){#find::placeholder{color:transparent}.navBar .find>svg{display:block}}
+#appShell:not(.is-navrail) .railFilter{display:none}
+#appShell .navBar :is(.find,#links) .applied{color:var(--accent)}
+#navChips:empty{display:none}
+#navChips{justify-content:flex-start;flex-wrap:wrap;margin:6px 2px 0}
+#navChips .bt{background:var(--tint);min-width:0;max-width:100%;height:25px;padding:0 7px;flex-direction:row-reverse}
+#desktop .scopeMenu{width:min(330px,calc(100vw - 16px));max-height:calc(100dvh - 106px);scrollbar-width:thin}
+#desktop .scopeMenu .bt{display:flex;justify-content:flex-start;gap:10px;height:35px;font-weight:470;font-size:.8125rem;text-align:left}
+.scopeMenu .bt .grow,.projectDialog .grow{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#desktop .scopeMenu [aria-pressed=true] svg:last-child,.projectResults .bt .grow+svg{color:var(--accent)}
+.scopeMenu .menuTitle{color:var(--muted);font-size:.72rem;padding:9px 10px 4px}
+.projectMenu .find{display:flex;gap:9px;align-items:center;padding:9px;color:var(--muted);border-bottom:var(--line);margin:0 4px 5px}
+.projectMenu .find:focus-within{border-color:var(--accent)}
+.projectMenu .line{gap:0}
+.projectMenu .line>.ico{justify-content:center!important}
+#desktop .projectDialog{width:min(548px,calc(100vw - 24px))}
+.projectDialog header h2{flex:1}
+#desktop .projectDialog .field:has([name=station]){flex-direction:row;align-items:center;justify-content:space-between}
+#desktop .projectDialog [name=station]{max-width:70%;width:auto}
+.projectDialog .sources{margin:12px 0}
+#desktop .projectDialog .sources .bt,#desktop #folderOptions .bt{display:flex;gap:12px;width:100%;justify-content:flex-start;text-align:left;height:auto;min-height:34px}
+#desktop .projectDialog .sources .bt{padding:14px 10px;white-space:normal;font-size:.9rem;font-weight:540}
+#desktop .sources .bt .grow{white-space:normal}
+#desktop .sources .bt svg:first-child{width:21px;height:21px;color:var(--accent)}
+.sources small{display:block;color:var(--text-2);font-size:.75rem;font-weight:425;line-height:1.55;margin-top:3px}
+#desktop .sources .bt:focus,#desktop #folderOptions [aria-selected=true]{background:var(--tint)}
+#desktop .projectParent{min-width:0;flex:1;font-family:var(--mono);font-size:.8rem}
+#folderOptions{max-height:min(28dvh,204px);overflow:auto;scrollbar-width:thin}
+#desktop #folderOptions .bt{color:var(--text-2);font-weight:440;font-size:.8125rem}
+#folderOptions [aria-selected=false] kbd{visibility:hidden}
+.projectDialog kbd{border:var(--line);background:var(--sub);padding:1px 5px;border-radius:4px;color:var(--text-2)}
+.projectKeys{font-size:.6875rem;color:var(--text-2);font-weight:440;line-height:1.9}
+.projectNotice{overflow-wrap:anywhere}
+#desktop .projectDialog:has(#projectPath){margin-top:clamp(22px,calc((100dvh - 660px)/2),23vh)}
 @media(pointer:coarse){
  #appShell:not(.is-navrail) #links .bt{width:36px;height:38px}
  #appShell .navBar .find{height:38px}

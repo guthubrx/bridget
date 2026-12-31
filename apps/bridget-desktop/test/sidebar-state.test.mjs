@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
-import { primaryGroups,threadActivity } from '../renderer/sidebar-state.mjs'
+import { primaryGroups,threadActivity,matchesActivity } from '../renderer/sidebar-state.mjs'
 
 test('un seul groupe principal, sans retirer le classement importé ou les autres liens',()=>{
   const labels=[{id:'p'},{id:'r'},{id:'v'}]
@@ -187,4 +187,15 @@ test('un dossier replié inclut ses sous-dossiers et les branches visibles sous 
   assert.equal(store.getThread(outside.id).unread_mark,null)
   assert.equal(store.markBranch('label:'+other.id,true).count,1)
   assert.ok(store.getThread(nested.id).unread_mark)
+})
+
+test('les filtres distinguent une réponse, une décision et un reçu incertain',()=>{
+  const active=(phase,...keys)=>matchesActivity(new Set(keys),threadActivity({id:'a',latest:'f'},[{thread:'f',owner:'a',phase}]))
+  assert.ok(active('decision','decision'))
+  assert.ok(!active('unknown','decision'))
+  assert.ok(!active('delivered','working'))
+  assert.ok(active('working','working'))
+  assert.ok(active('finished','unread'))
+  assert.ok(!active('finished','unread','working'))
+  assert.ok(matchesActivity(new Set(['unread']),null,true))
 })

@@ -67,3 +67,34 @@ test('le nom reste un seul dossier, sans traversée, lien ni écrasement',async 
   assert.deepEqual(readdirSync(parent).sort(),['Fichier','Lien'])
   assert.equal(store.all('SELECT * FROM projects').length,0)
 })
+
+test('les trois sources respectent le dossier choisi et les données déjà présentes',async t=>{
+  const {create,parent,store}=setup(t)
+  const name='Atelier',directory=join(parent,name)
+  mkdirSync(directory)
+  const opened=await create({directory,homeIfEmpty:true})
+  assert.equal(opened.thread,undefined)
+  assert.equal(store.must('projects',opened.project).root,directory)
+  assert.equal((await create({directory,homeIfEmpty:true})).project,opened.project)
+  const created=await create({parent,name:'Essai',initGit:true})
+  assert.ok(readFileSync(join(parent,'Essai','.git','HEAD'),'utf8').startsWith('ref:'))
+  assert.ok(created.thread)
+  for(const arg of [{initGit:true},{clone:'proprietaire/depot'}]){
+    assert.equal((await create({parent,name,...arg})).exists,true)
+    await assert.rejects(create({parent,name,openExisting:true,...arg}))
+    await assert.rejects(create({directory,...arg}))
+  }
+  assert.deepEqual(readdirSync(directory),[])
+})
+test('un dépôt GitHub et une URL distante se distinguent des options, chemins et secrets',async t=>{
+  const {repository}=await import('../main/project-source.mjs')
+  const {create,parent}=setup(t)
+  assert.equal(repository('dev/projet'),'https://github.com/dev/projet')
+  for(const url of ['git@github.com:dev/projet.git','https://exemple.fr/dev/projet.git','ssh://git@exemple.fr/dev/projet.git']){
+    assert.equal(repository(url),url)
+  }
+  for(const clone of ['','../local','file:///tmp/test','--help','ext::test','https://moi:secret@exemple.fr/projet','https://exemple.fr/depot?token=valeur']){
+    await assert.rejects(create({parent,name:'Clone',clone}))
+  }
+  assert.deepEqual(readdirSync(parent),[])
+})
