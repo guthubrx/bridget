@@ -99,3 +99,25 @@ export function readingScopes(tree){
   }
   return scopes
 }
+
+// Chaque liste ne contient que les titres réellement voisins. Un projet
+// réduit à son unique dépôt garde sa place quand un second dépôt arrive.
+export function headingLists({projects,businessProjects=[],groups,headingOrder={}}){
+  const lists=new Map()
+  const add=(scope,node,kind)=>{
+    if(!lists.has(scope))lists.set(scope,[])
+    lists.get(scope).push({id:node.id,node,kind})
+  }
+  const known=new Set(businessProjects.map(b=>b.id))
+  for(const p of projects)if(known.has(p.business_project))add('repos:'+p.business_project,p,'project')
+  for(const bp of businessProjects)if(lists.has('repos:'+bp.id))add('root',bp,'bp')
+  for(const p of projects)if(!known.has(p.business_project))add('root',p,'project')
+  for(const g of groups)add('groups:'+g.project+(g.parent?':'+g.parent:''),g,'group')
+  for(const [scope,rows] of lists){
+    const order=headingOrder?.[scope]
+    if(!order)continue
+    const rank=new Map(order.map((id,i)=>[id,i]))
+    rows.sort((a,b)=>(rank.get(a.id)??order.length)-(rank.get(b.id)??order.length))
+  }
+  return lists
+}

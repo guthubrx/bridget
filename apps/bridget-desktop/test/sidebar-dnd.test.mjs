@@ -53,3 +53,9 @@ test('computeRangeSelection sélectionne une plage continue et respecte le mode 
   assert.deepEqual([...computeRangeSelection(vis,'a2','a4',new Set(),false)],['a2','a3','a4'])
   assert.deepEqual([...computeRangeSelection(vis,'a4','a2',new Set(['a1']),true)].sort(),['a1','a2','a3','a4'])
 })
+
+test('déposer un dossier en bas d’un dossier ouvert le place après, le centre conserve l’imbrication',()=>{
+  assert.equal(dropZoneForFolder(.85,true,'label').intoFolder,false)
+  assert.equal(dropZoneForFolder(.5,true,'label').intoFolder,true)
+  assert.equal(dropZoneForFolder(.85,true,'agent').pos,'start')
+})
