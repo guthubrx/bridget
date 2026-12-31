@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 const methods = [
  'transferInfo','prepareTransfer','commitTransfer','resumeTransfer','abortTransfer',
  'stations','vault','vaultOpen','displayPosts','browserControl','devices','deviceCode','devicePolicy','deviceRevoke','changes','upload','uploadPart','overview','subscription','limitChange',
- 'findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','fork','held','archiveList','archiveImport','syncControl','syncStatus','savePiece',
+ 'findMessages','messageBody','archivedAgents','steps','publication','resultCatalogue','stepDetail','story','shownImages','fork','held','archiveList','archiveImport','syncControl','syncStatus','savePiece',
  'tree','project','createProject','editProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess','businessProject','assignBusinessProject','agent','newThread','missionDialogue','migrationPreview','limitInfo','profileMailbox','profileWakeInfo','profileWake','startConversation','thread','list','editThread','removeThread','draft','changeTarget','back',
  'send','receipt','inspect','intervene','context','openFiles','attach','preview','readCode','writeCode','appendExcerpt','browser','layouts','codeReceipt','piece','pieceData','pieceThumb','folder','folders','diff','terminal','input',
  'settings','view','inbox','attachIncoming','seen','alertsRead','catalogue','directory','subagents','rights','advisors','maintainer','types','spawn','connect','questions',

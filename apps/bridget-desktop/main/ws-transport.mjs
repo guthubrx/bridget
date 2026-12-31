@@ -80,16 +80,17 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
       const bootstrap=query.get('bootstrap')==='1'
       const sinceRevision=query.get('sinceRevision')||''
       const bootThread=query.get('thread')||''
+      const excludeArchived=query.get('excludeArchived')==='1'
 
       wss.handleUpgrade(req,socket,head,ws=>{
-        handleConnection({ws,req,headers,principal,deviceId,initialStation,initialZones,bootstrap,sinceRevision,bootThread})
+        handleConnection({ws,req,headers,principal,deviceId,initialStation,initialZones,bootstrap,sinceRevision,bootThread,excludeArchived})
       })
     }catch{
       rejectUpgrade(socket,400,'Bad Request')
     }
   })
 
-  function handleConnection({ws,headers,principal,deviceId,initialStation,initialZones,bootstrap=false,sinceRevision='',bootThread=''}){
+  function handleConnection({ws,headers,principal,deviceId,initialStation,initialZones,bootstrap=false,sinceRevision='',bootThread='',excludeArchived=false}){
     let closed=false,lastActivity=Date.now(),unsubscribe=null,partSeq=0
     const assembled=new Map()
     const outStreams=new Map()
@@ -194,7 +195,7 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
           sendFrame({t:'boot',station:'',stations:stationsVal,tree:null,thread:null})
           return
         }
-        const treeParams=sinceRevision?{sinceRevision}:{}
+        const treeParams={...(sinceRevision?{sinceRevision}:{}),...(excludeArchived?{excludeArchived:true}:{})}
         const [treeVal,threadVal]=await Promise.all([
           invoke({name:'tree',params:treeParams,station:effectiveStation},deviceId).catch(()=>null),
           uuid(bootThread)?invoke({name:'thread',params:{id:bootThread,waitingOffset:0,compactEvents:true},station:effectiveStation},deviceId).catch(()=>null):Promise.resolve(null)

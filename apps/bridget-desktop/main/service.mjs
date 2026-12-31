@@ -21,8 +21,11 @@ import { normalizeBriefLevel, normalizeBriefModel } from './spoken-brief.mjs'
 import { Actions, recentContext, offlineDigest } from './actions.mjs'
 import { Links,suggest } from './links.mjs'
 import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.mjs'
-import { normalizeRetentionDays, runRetention, storageStatus } from './retention.mjs'
+import { normalizeRetentionDays, normalizeStepDeleteDays, normalizeAutoSettleDays, optimizeFts, runRetention, storageStatus } from './retention.mjs'
+import { inspectWorktrees, cleanWorktree } from './worktree-cleanup.mjs'
 import { compactJobEvents } from './sync-delta.mjs'
+
+const MAX_COMPACT_BODY_CHARS=65536
 
 const withoutIdentity=({identity:_identity,...row})=>row
 // L’édition d’un brouillon ne change pas la destination. L’inverse est aussi
@@ -73,6 +76,8 @@ function safeSettings(value={}) {
   if(['transfer','also'].includes(value.voiceFollowDefault))o.voiceFollowDefault=value.voiceFollowDefault
   if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
   if(value.retentionDays!==undefined)o.retentionDays=normalizeRetentionDays(value.retentionDays)
+  if(value.stepDeleteDays!==undefined)o.stepDeleteDays=normalizeStepDeleteDays(value.stepDeleteDays)
+  if(value.autoSettleDays!==undefined)o.autoSettleDays=normalizeAutoSettleDays(value.autoSettleDays)
   if(value.shortcuts!==undefined)o.shortcuts=shortcuts(value.shortcuts)
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
@@ -193,7 +198,13 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       const partial=partials.get(job.key)
       if(partial?.thread===id&&job.phase==='working'&&job.kind==='local')job.partialText=partial.text
     }
-    return {...row,immediateSend:true,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs,silenioProtected:isSilenioProtected(id),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
+    const messages=compactEvents&&Array.isArray(row.messages)?row.messages.map(m=>{
+      if(typeof m.body==='string'&&m.body.length>MAX_COMPACT_BODY_CHARS){
+        return {...m,body:m.body.slice(0,MAX_COMPACT_BODY_CHARS),bodyTruncated:true,bodyLength:m.body.length}
+      }
+      return m
+    }):row.messages
+    return {...row,messages,immediateSend:true,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs,silenioProtected:isSilenioProtected(id),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){
@@ -557,6 +568,19 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       return thread(id,before,around,waitingOffset===undefined?null:waitingOffset,{compactEvents:compactEvents===true})
     },
     findMessages:q=>s.history.find(q),
+    messageBody:({thread:threadId,id})=>{
+      requireThat(uuid(threadId)&&Number.isSafeInteger(Number(id)),'Message introuvable.')
+      const row=s.one('SELECT id,thread,body FROM messages WHERE thread=? AND id=?',threadId,Number(id))
+      requireThat(row,'Ce message ne fait pas partie de cette conversation.')
+      return {id:row.id,thread:row.thread,body:row.body}
+    },
+    archivedAgents:({offset=0,limit=25}={})=>{
+      const off=Math.max(0,Number(offset)||0)
+      const lim=Math.min(100,Math.max(1,Number(limit)||25))
+      const allArchived=s.tree().agents.filter(a=>!a.latest&&a.hasArchived)
+      const rows=allArchived.slice(off,off+lim)
+      return {rows,total:allArchived.length,next:off+rows.length<allArchived.length?off+rows.length:null}
+    },
     steps:q=>s.history.steps(q),
     story:({id,turn,before})=>s.history.story({id,turn,before}),
     shownImages:({id,file})=>s.history.shown({id,file}),
@@ -855,10 +879,13 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       }
       return snapshot
     },
-    storageMaintenance:({action='status',retentionDays,resetCursor=false}={})=>{
-      requireThat(['status','run'].includes(action),'Action de maintenance inconnue.')
+    storageMaintenance:({action='status',retentionDays,stepDeleteDays,resetCursor=false,projectId,path:wtPath}={})=>{
+      requireThat(['status','run','optimizeFts','worktrees','cleanWorktree'].includes(action),'Action de maintenance inconnue.')
       if(action==='status')return storageStatus(s,{cacheRoot})
-      return runRetention(s,{days:retentionDays,cacheRoot,manual:true,resetCursor:Boolean(resetCursor),
+      if(action==='optimizeFts')return optimizeFts(s,{cacheRoot,isTransferActive,isClosing:()=>stopping||isClosing?.(),checkpoint,tracer})
+      if(action==='worktrees')return inspectWorktrees(s)
+      if(action==='cleanWorktree')return cleanWorktree(s,{projectId,path:wtPath})
+      return runRetention(s,{days:retentionDays,stepDeleteDays,cacheRoot,manual:true,resetCursor:Boolean(resetCursor),
         isTransferActive,isClosing:()=>stopping||isClosing?.(),checkpoint,tracer})
     },
     agentVoice:async({id,voice,autoSpeak}={})=>{

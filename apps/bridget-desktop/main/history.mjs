@@ -45,12 +45,6 @@ export class History {
         WHERE json_extract(meta,'$.sourceId') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS by_message_turn ON messages(thread,json_extract(meta,'$.turn'))
         WHERE json_extract(meta,'$.origin')='t3' AND job IS NULL;
-      CREATE TRIGGER IF NOT EXISTS message_delete AFTER DELETE ON messages BEGIN
-        DELETE FROM search WHERE rowid=old.id;
-      END;
-      CREATE TRIGGER IF NOT EXISTS message_edit AFTER UPDATE OF body ON messages WHEN new.body<>old.body BEGIN
-        UPDATE search SET body=new.body WHERE rowid=new.id;
-      END;
       CREATE TABLE IF NOT EXISTS origins(thread TEXT PRIMARY KEY REFERENCES threads, source TEXT NOT NULL, remote TEXT NOT NULL,
         address TEXT NOT NULL, originRoot TEXT NOT NULL, fetched INTEGER, UNIQUE(source,remote,thread));
       CREATE INDEX IF NOT EXISTS by_remote ON origins(source,remote);

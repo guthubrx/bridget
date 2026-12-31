@@ -29,7 +29,7 @@ import { waitForCheckpoint } from './checkpoint.mjs'
 import { connectPeers, stationId, PEER_SAFE_EVENTS } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 import { Tracer } from './tracer.mjs'
-import { defaultSystemCacheRoot, isStandardProfileDir, runRetention } from './retention.mjs'
+import { defaultSystemCacheRoot, isStandardProfileDir, reclaimFreePages, runRetention } from './retention.mjs'
 import { buildThreadDelta, createEventCoalescer, diffTree, threadDigests } from './sync-delta.mjs'
 
 const modifying=new Set(['profileWake','writeCode','agent','project','createProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
@@ -40,7 +40,7 @@ const threadFieldByCommand=new Map([
   ['draft','id'],['appendExcerpt','id'],['editThread','id'],['removeThread','id'],['changeTarget','id'],['back','id'],['link','id'],['fork','id'],['missionDialogue','thread']
 ])
 const READ_ONLY_TREE_COMMANDS=new Set([
-  'tree','thread','stations','changes','list','findMessages','steps','stepDetail','story','shownImages',
+  'tree','archivedAgents','thread','messageBody','stations','changes','list','findMessages','steps','stepDetail','story','shownImages',
   'piece','pieceData','pieceThumb','receipt','inbox','questions','subagents','models','directory','types',
   'folders','advisors','overview','diagnostics','readCode','diff','codeReceipt','publication','publicationInfo',
   'resultCatalogue','preview','markPicture','archiveList','profileWakeInfo','migrationPreview','limitInfo',
@@ -84,7 +84,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     while(treeHistory.size>24)treeHistory.delete(treeHistory.keys().next().value)
   }
   const local=new AsyncLocalStorage()
-  let vault,vaultIssue=false,navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,mesh,sync,active=0
+  let vault,vaultIssue=false,navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,vacuumInterval,mesh,sync,active=0
   let advance,early
   const stop=async()=>{
     if(closing)return
@@ -93,6 +93,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     clearTimeout(early)
     clearTimeout(retentionTimer)
     clearInterval(retentionInterval)
+    clearInterval(vacuumInterval)
     presence?.close?.()
     await vault?.close()
     await sync?.close()
@@ -192,14 +193,20 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
           requireThat(!closing,'Ce poste se ferme. Rouvrez le Bureau pour reprendre la lecture.')
           checkpointWaitMs=performance.now()-cw
         }
+        const shapeTree=(row,excludeArchived)=>{
+          if(!excludeArchived||!Array.isArray(row?.agents))return row
+          const activeAgents=row.agents.filter(a=>a.latest||!a.hasArchived)
+          return {...row,agents:activeAgents,archivedAgentsCount:row.agents.length-activeAgents.length,archivedExcluded:true}
+        }
         if(name==='tree'&&treeHistory.has(revision)){
           if(typeof params?.sinceRevision==='string'&&params.sinceRevision===revision){
             return {unchanged:true,revision}
           }
-          const cached=treeHistory.get(revision)
+          const cached=shapeTree(treeHistory.get(revision),params?.excludeArchived===true)
           if(typeof params?.sinceRevision==='string'&&params.sinceRevision&&params.sinceRevision!==revision){
-            const prev=treeHistory.get(params.sinceRevision)
-            if(prev){
+            const prevRaw=treeHistory.get(params.sinceRevision)
+            if(prevRaw){
+              const prev=shapeTree(prevRaw,params?.excludeArchived===true)
               const diff=diffTree(prev,cached)
               if(diff?.empty)return {unchanged:true,revision}
               if(diff&&!diff.empty)return {delta:true,baseRevision:params.sinceRevision,revision,patch:diff.patch}
@@ -215,7 +222,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
           requireThat(Object.hasOwn(service.commands,name),'Action inconnue sur ce poste.')
           return local.run(q.meta,()=>service.commands[name](params))
         })
-        if(modifying.has(name)||name==='storageMaintenance'&&params?.action==='run'){
+        if(modifying.has(name)||name==='storageMaintenance'&&['run','optimizeFts','cleanWorktree'].includes(params?.action)){
           const threadKey=threadFieldByCommand.get(name)
           const definiteThread=threadKey&&typeof params?.[threadKey]==='string'?params[threadKey]:undefined
           changed(definiteThread)
@@ -233,15 +240,17 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         if(name==='tree'){
           const full={...result,station:{id,label,version},revision}
           rememberTreeSnapshot(revision,full)
+          const shaped=shapeTree(full,params?.excludeArchived===true)
           if(typeof params?.sinceRevision==='string'&&params.sinceRevision&&params.sinceRevision!==revision){
-            const prev=treeHistory.get(params.sinceRevision)
-            if(prev){
-              const diff=diffTree(prev,full)
+            const prevRaw=treeHistory.get(params.sinceRevision)
+            if(prevRaw){
+              const prev=shapeTree(prevRaw,params?.excludeArchived===true)
+              const diff=diffTree(prev,shaped)
               if(diff?.empty)return {unchanged:true,revision}
               if(diff&&!diff.empty)return {delta:true,baseRevision:params.sinceRevision,revision,patch:diff.patch}
             }
           }
-          return full
+          return shaped
         }
         if(name==='thread'&&result.origin&&result.messages.some(m=>['running','queued','pending'].includes(m.meta?.status)))sync?.follow()
         if(name==='send'&&result?.thread)sync?.follow(45000)
@@ -741,6 +750,16 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       retentionTimer.unref?.()
       retentionInterval=setInterval(runIdle,6*3600*1000)
       retentionInterval.unref?.()
+      // Restitution progressive des pages libres SQLite toutes les 2 minutes au repos (garde-fou WAL < 256 Mio).
+      vacuumInterval=setInterval(()=>{
+        if(closing||active>0||sync?.checkpoint||transfer?.pending?.size||!service?.store?.db?.isOpen)return
+        try{
+          const pageSize=service.store.db.prepare('PRAGMA page_size').get()?.page_size||4096
+          const free=service.store.db.prepare('PRAGMA freelist_count').get()?.freelist_count||0
+          if(free*pageSize>=16*1024*1024)reclaimFreePages(service.store,{maxPages:1024})
+        }catch{/* Ignore si occupé. */}
+      },120000)
+      vacuumInterval.unref?.()
     }
     return {service,sync,stop,invoke,emit,tracer,portal:servers.length>1?servers[0]:null,get treeSqlReads(){return treeSqlReads}}
   }catch(error){await stop();throw error}

@@ -101,6 +101,9 @@
 .launchSetting .bt{flex:none}
 .preferences:has(>.retentionBlock){gap:12px}
 .preferences .retentionBlock,.preferences:has(>.retentionBlock) .defaults{gap:10px}
+.retentionGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;align-items:end}
+.retentionGrid .field{min-width:0}
+.retentionGrid select{max-width:100%}
 
 .silenioPane{gap:12px}
 .silenioCard{border:var(--line);border-radius:11px;padding:11px 14px;background:var(--panel);gap:8px}

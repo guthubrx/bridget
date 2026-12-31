@@ -361,7 +361,7 @@ export async function browserAccess(){
 let bootState=null
 let earlyEventHandler=null
 const earlyEventBuffer=[]
-export function beginWebBootstrap({station='',sinceRevision='',thread=''}={}){
+export function beginWebBootstrap({station='',sinceRevision='',thread='',excludeArchived=false}={}){
   if(!browser||wsClient||typeof WebSocket!=='function')return null
   let resolveBoot
   const promise=new Promise(resolve=>{resolveBoot=resolve})
@@ -376,6 +376,7 @@ export function beginWebBootstrap({station='',sinceRevision='',thread=''}={}){
       u.searchParams.set('bootstrap','1')
       if(boot.sinceRevision)u.searchParams.set('sinceRevision',boot.sinceRevision)
       if(boot.thread)u.searchParams.set('thread',boot.thread)
+      if(boot.excludeArchived)u.searchParams.set('excludeArchived','1')
     }
     return u.href
   }
@@ -407,7 +408,7 @@ export function beginWebBootstrap({station='',sinceRevision='',thread=''}={}){
       wsStateForward?.(live)
     }
   })
-  wsClient.start(station,[],{bootstrap:true,sinceRevision,thread})
+  wsClient.start(station,[],{bootstrap:true,sinceRevision,thread,excludeArchived})
   return promise
 }
 export function takeBootTree(){

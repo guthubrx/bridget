@@ -221,6 +221,7 @@ const esbuildCandidates=[
 const esbuildBin=esbuildCandidates.find(p=>existsSync(p))
 const appCoreOut=join(vendor,'app-core.mjs')
 const appCoreMeta=join(vendor,'app-core.json')
+const appCoreDir=join(vendor,'core')
 if(esbuildBin){
   const {init,parse}=await import(join(deps,'es-module-lexer/dist/lexer.js'))
   await init
@@ -243,26 +244,36 @@ if(esbuildBin){
   })
   const tmpEntry=join(tmpdir(),`bridget-app-core-entry-${process.pid}.mjs`)
   try{
+    rmSync(appCoreDir,{recursive:true,force:true})
+    mkdirSync(appCoreDir,{recursive:true})
     writeFileSync(tmpEntry,entryLines.join('\n'))
     execFileSync(esbuildBin,[
-      tmpEntry,
+      `app-core=${tmpEntry}`,
       '--bundle',
+      '--splitting',
       '--format=esm',
       '--minify',
       '--platform=browser',
       '--target=es2022',
+      '--entry-names=[name]',
+      '--chunk-names=chunk-[name]-[hash]',
+      '--out-extension:.js=.mjs',
       '--external:./vendor/pdf.mjs',
       '--external:./vendor/pdf.worker.mjs',
       '--external:./vendor/service-controls.mjs',
-      '--outfile='+appCoreOut
+      '--outdir='+appCoreDir
     ],{cwd:join(root,'renderer'),stdio:['ignore','pipe','inherit']})
+    const builtCore=join(appCoreDir,'app-core.mjs')
+    copyFileSync(builtCore,appCoreOut)
     const hash12=digest(appCoreOut).slice(0,12)
-    writeFileSync(appCoreMeta,JSON.stringify({hash12,modules:modulesMeta}))
-    console.log(`Cœur portail empaqueté : app-core.mjs (${Math.round(readFileSync(appCoreOut).length/1024)} Ko, ${usedLucide.size} icônes Lucide).`)
+    const chunks=readdirSync(appCoreDir).filter(f=>f.startsWith('chunk-')&&f.endsWith('.mjs')).sort()
+    writeFileSync(appCoreMeta,JSON.stringify({hash12,chunks,modules:modulesMeta}))
+    console.log(`Cœur portail empaqueté : app-core.mjs (${Math.round(readFileSync(appCoreOut).length/1024)} Ko, ${chunks.length} morceaux différés, ${usedLucide.size} icônes Lucide).`)
   }finally{
     rmSync(tmpEntry,{force:true})
   }
 }else{
   rmSync(appCoreOut,{force:true})
   rmSync(appCoreMeta,{force:true})
+  rmSync(appCoreDir,{recursive:true,force:true})
 }
