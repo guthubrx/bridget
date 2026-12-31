@@ -96,6 +96,12 @@ async function exactReceipt(bridge,p,owner,{id,to,body},allowed){
   }catch{/* Une ancienne liaison peut ne pas connaître cette lecture. */}
   return null
 }
+function deferredProtocol(protocol,engine,payload){
+  // Les reçus précédant la mise à jour ne retenaient pas le protocole.
+  if(protocol)return protocol==='acp'
+  return payload.options?.engine==='antigravity'||/^antigravity(?:-|$)/i.test(engine||'')
+}
+
 function receipt(response,request) {
   // Le statut ne vaut que pour la demande et le destinataire d’origine.
   if(!request?.id||response?.id!==request.id||response.to!==undefined&&response.to!==request.to)
@@ -644,7 +650,8 @@ export class Actions {
       requireThat(!immediate&&!held&&!delegating&&!beforeStop&&!q.scope&&f.handoff==null&&
         q.version===store.getThread(f.id).version&&active?.supplement===supplement,
         'La réponse ou le brouillon a changé. Relisez le fil avant d’envoyer.')
-      return active.id
+      // Un ancien onglet peut encore proposer un guidage pour ce tour.
+      return active.queueOnly?null:active.id
     }
     if(supplement)checkSupplement()
     const enqueue=async pendingTask=>{
@@ -1200,7 +1207,8 @@ export class Actions {
   control(f){
     if(f.archived||f.custody!=='active')return null
     const {store}=this
-    const [job,other]=store.all(`SELECT key,kind,phase,task,child,payload,json_extract(details,'$.round') AS round FROM jobs
+    const [job,other]=store.all(`SELECT key,kind,phase,task,child,payload,json_extract(details,'$.round') AS round,
+      json_extract(details,'$.protocol') AS protocol,json_extract(details,'$.engine') AS engine FROM jobs
       WHERE thread=? AND kind IN ('mission','local') AND phase IN ('working','decision','accepted','emitted')
       AND json_extract(payload,'$.target')=? LIMIT 2`,f.id,f.target)
     if(other)return null
@@ -1213,7 +1221,10 @@ export class Actions {
       if(local&&!job.payload.protectedReply)return {id:job.key,requested,now:true,local:true}
       // L'adresse peut changer pendant une reprise de la même conversation.
       const supplement=mission&&!requested&&uuid(job.child)?JSON.stringify([job.key,job.task,job.round,job.child]):null
-      return {id:job.key,requested,mission,now:!local&&job.phase==='working'&&!!job.child,supplement}
+      // Une remise ACP en plein tour quitte la file modifiable sans guider
+      // le travail. Garder la consigne ici pour le chevron et le raccourci.
+      const queueOnly=mission&&deferredProtocol(job.protocol,job.engine,job.payload)
+      return {id:job.key,requested,mission,now:!queueOnly&&!local&&job.phase==='working'&&!!job.child,supplement,queueOnly}
     }
     if(!f.origin||!enabled(store,store.must('projects',f.project),'bridget'))return null
     const live=followedTurn(this.archive,f)
@@ -1553,6 +1564,8 @@ export class Actions {
     requireThat(!row.next_choice?.retryOf,'Cette reprise appartient à une demande antérieure. Attendez la fin de la réponse avant de la vérifier.')
     const active=live?null:store.one("SELECT * FROM jobs WHERE thread=? AND kind='mission' AND phase='working' ORDER BY started DESC LIMIT 1",f.id)
     requireThat(row.target===f.target&&(live?.run||active&&uuid(active.child)&&active.payload.target===row.target),'L’agent ne peut pas encore recevoir ce message. Il partira à la fin du travail en cours.')
+    if(active&&deferredProtocol(active.details.protocol,active.details.engine,active.payload))
+      return {waiting:row.id,thread:f.id}
     requireThat(live||!row.next_choice?.context&&!changesModel(active,runtime(store,f).options)&&
       (!row.next_choice||row.next_choice.after!==active.key&&choiceMatches(row.next_choice,active.payload.options)),
       'Le modèle a changé. Le message attend la fin de la réponse ou son arrêt.')

@@ -1804,3 +1804,43 @@ for(const incident of ['refus','coupure','changement de session']){
     assert.equal(!!confirmed(),incident!=='coupure')
   })
 }
+
+for(const priority of [false,true])test('ACP garde la précision dans le Bureau jusqu’à '+(priority?'l’arrêt confirmé':'la fin du tour'),async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const call=e.actions.bridge.call
+  let stops=0
+  e.actions.bridge.call=async(p,name,args)=>{
+    if(name==='bridget_task_cancel'){
+      stops++
+      return {task_id:args.task_id,status:'cancelling'}
+    }
+    const result=await call(p,name,args)
+    return {...result,factual_summary:{protocol:'acp',agent_type:'profil-personnalise'}}
+  }
+  const first=await e.send(f,'Travail initial')
+  const control=e.actions.control(s.thread(f.id))
+  const key=randomUUID(),text='Vérifie le plan'
+  // Un onglet ouvert avant la mise à jour peut encore demander un guidage.
+  const j=s.job(first.key),supplement=JSON.stringify([first.key,j.task,j.details.round,j.child])
+  const result=await e.actions.send({key,thread:f.id,target:f.target,version:s.getThread(f.id).version,text,supplement})
+  assert.equal(result.waiting,key)
+  assert.equal(control.queueOnly,true)
+  assert.equal(s.waiting.one(key).state,'held')
+  assert.equal(e.calls.some(([op])=>op==='bridget_send'),false)
+  assert.equal(stops,0)
+  if(priority){
+    const expected={thread:f.id,target:f.target,text,control:first.key,stopMission:true,recipient:e.actions.deliveryChoice(f.id)}
+    const interrupt=()=>e.actions.held({operation:'interrupt',id:key,expected},{fromClient:true})
+    assert.equal((await interrupt()).requested,true)
+    await assert.rejects(interrupt())
+    assert.equal(stops,1)
+  }
+  assert.equal(s.job(key),undefined)
+  e.state.status=priority?'cancelled':'result_available'
+  await e.actions.inspect(first.key)
+  e.state.status='running'
+  await Promise.all([e.actions.release(f.id),e.actions.release(f.id)])
+  await until(()=>!!s.job(key))
+  assert.equal(e.calls.filter(([,a])=>a.request_id===key).length,1)
+  assert.equal(s.waiting.has(f.id),false)
+})

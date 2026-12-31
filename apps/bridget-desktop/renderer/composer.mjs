@@ -129,7 +129,7 @@ async function stopTurn(id,el){
   }
 }
 function supplementFor(f){
-  return !s.offline&&!f.handoff&&!editor.files.length&&!f.waiting?.length&&!f.control?.requested&&f.control?.supplement||null
+  return !s.offline&&!f.handoff&&!editor.files.length&&!f.waiting?.length&&!f.control?.requested&&!f.control?.queueOnly&&f.control?.supplement||null
 }
 function updateButtons(){
   if(!editor)return
