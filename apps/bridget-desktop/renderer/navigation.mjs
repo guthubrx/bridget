@@ -419,22 +419,86 @@ function hit(f,quiet=false){
 }
 // Une recherche ne crée aucune fiche. Seul un geste explicite classe
 // une session sans fiche, après vérification de son identité par le service.
-let terminalCards=new Map()
-function fileTerminal(id,action='agent'){
-  const row=terminalCards.get(id)
+let terminalCards=new Map(),liveTerminals=new Map(),readingTerminals,lastScan=0
+function terminalSource(){
+  return s.projects.find(p=>p.id===s.p?.id&&enabled('bridget',p))||s.projects.find(p=>enabled('bridget',p))
+}
+async function scanTerminals(){
+  if(readingTerminals)return readingTerminals
+  const p=terminalSource(),post=stationNow?.id
+  if(!p||s.offline)return []
+  lastScan=Date.now()
+  readingTerminals=api.directory({id:p.id,terminalList:true}).then(rows=>{
+    if(post!==stationNow?.id||!project(p.id)||s.offline)return []
+    liveTerminals=new Map(rows.map(r=>[r.address,r]))
+    navigation()
+    return rows
+  }).finally(()=>{readingTerminals=null})
+  return readingTerminals
+}
+function unfiledTerminals(){
+  if(!terminalSource()||s.offline)return ''
+  if(!document.hidden&&Date.now()-lastScan>20000)scanTerminals().catch(()=>liveTerminals.clear())
+  const rows=[...liveTerminals.values()].filter(r=>!s.agents.some(a=>a.address===r.address))
+  return rows.length?'<div class="ungrSection"><div class="menuTitle">À classer</div>'+
+    rows.map(r=>person({id:r.address,name:r.name,terminal:r},true)).join('')+'</div>':''
+}
+async function findTerminal(address){
+  const p=terminalSource()
+  if(!p){
+    const first=s.p||s.projects[0]
+    if(!first)return addProject()
+    return dialog('Retrouver un agent',note('Activez la liaison Bridget dans un projet pour consulter les sessions du poste.')+
+      button('projectSettings','Plug','Régler la liaison','Ouvrir les réglages du projet.','outlined',first.id))
+  }
+  const d=dialog('Retrouver un agent','<div class="stack">'+input('query','Nom de l’agent','')+
+    '<div class="stack" id="sessions">'+waiting('Recherche des sessions')+'</div>'+
+    button('directoryForAgent','Contact','Répertoire Bridget','Voir aussi les autres agents du projet.','outlined',p.id)+'</div>')
+  const field=$('[name=query]',d),list=$('#sessions',d)
+  field.focus()
+  try{
+    const rows=await scanTerminals()
+    if(!d.isConnected)return
+    if(address&&liveTerminals.has(address))return fileTerminal(address)
+    if(address){list.innerHTML=note('Cette session n’est plus visible sur ce poste.');return}
+    const draw=()=>{
+      const q=field.value.trim().toLowerCase()
+      list.innerHTML=rows.filter(r=>r.name.toLowerCase().includes(q)).map(r=>{
+        const same=rows.some(o=>o!==r&&o.name===r.name&&o.host===r.host&&o.project===r.project)
+        const title=[r.name,r.host,project(r.project)?.name||'À classer',same?r.address.slice(0,8):''].filter(Boolean).join(' · ')
+        return button('terminalCard','Terminal',title,'Ouvrir la fiche de cette session.','fill',r.address)
+      }).join('')||note('Aucune session trouvée sur ce poste.')
+    }
+    field.oninput=draw
+    draw()
+  }catch(e){if(d.isConnected)list.innerHTML=errorHtml(e)}
+}
+function fileTerminal(id,action='agent',selected){
+  const row=liveTerminals.get(id)||terminalCards.get(id)
   if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
-  const projects=s.projects.filter(p=>enabled('bridget',p)).map(p=>[p.id,p.name])
-  formDialog(row.name,
-    note('Choisissez où classer cette fiche dans le Bureau. La session reste sur son poste.'+
-      (row.confirmed?'':' L’envoi reste indisponible tant que le projet du terminal n’est pas confirmé.'))+
-    select('project','Projet du Bureau',[['','Choisir un projet',true],...projects],'','required'),
-    action==='pinAgent'?'Classer et épingler':action==='agent'?'Classer et ouvrir':'Classer et continuer',async v=>{
-      const a=await api.agent({project:v.project,data:{kind:'contact',address:id,name:row.name,terminalHost:row.host}})
+  const projects=s.projects.map(p=>[p.id,p.name])
+  const form=formDialog(row.name,
+    note('La session reste ouverte sur '+row.host+'. Le Bureau lit ses échanges une fois le dossier vérifié.')+
+    select('project','Projet du Bureau',[['','Choisir un projet',true],...projects],selected||row.project||'','required')+
+    '<div id="activation"></div>'+button('projectForTerminal','FolderPlus','Ajouter un projet','Créer ou ouvrir un projet sur ce poste.','outlined',action+':'+id),
+    action==='pinAgent'?'Rattacher et épingler':action==='agent'?'Rattacher et ouvrir':'Rattacher et continuer',async v=>{
+      await go('save')
+      const a=await api.agent({project:v.project,data:{kind:'contact',address:id,name:row.name,terminalHost:row.host,
+        terminalAttach:true,activate:!enabled('bridget',project(v.project))}})
+      selectedProject=selectedStation=''
+      cancelSearch()
+      $('#find').value=''
       await go('refresh')
-      if(action==='pinAgent'&&agent(a.id)?.favorite)return
       closeDialog()
+      if(action==='pinAgent'&&agent(a.id)?.favorite)return
       await go(action,a.id)
     })
+  const field=form.elements.project
+  field.onchange=()=>{
+    $('#activation',form).innerHTML=field.value&&!enabled('bridget',project(field.value))?
+      note('Le rattachement activera la liaison Bridget dans ce projet.'):''
+  }
+  field.onchange()
 }
 let searchTask,shownQuery=''
 const firstHit=()=>$('.person[data-act=visitPeer],.person[data-act=agent],.person[data-act=terminalCard]',nav())
@@ -642,6 +706,7 @@ export function navigation(){
         ['nav-undo',undoHtml],
         ['nav-controls',controlsHtml],
         ['nav-multi',multiHtml],
+        ['nav-terminals',unfiledTerminals()],
         ['nav-quick',quickHtml],
         ['nav-snoozed',snoozedHtml],
         ...bodyParts
@@ -849,7 +914,7 @@ async function context(value,el,event){
     return popup(el,html,'',pos)
   }
   if(type==='terminalCard'){
-    const row=terminalCards.get(id)
+    const row=liveTerminals.get(id)||terminalCards.get(id)
     if(!row)return
     const choice=(action,symbol,title)=>item('classTerminal',symbol,title,'Classer cette session dans le Bureau pour continuer.',action+':'+id)
     html=head(row.name)+choice('openLabelsMenu','Tags','Libellés…')+
@@ -1091,10 +1156,10 @@ async function fillLocal(container,current='',onChange){
 // Le projet courant d'abord. Le nom viendra de la première demande.
 function startMenu(el){
   if(!s.projects.length)return addProject()
-  if(s.projects.length===1)return startIn(s.projects[0].id)
+  if(s.projects.length===1&&!terminalSource())return startIn(s.projects[0].id)
   const others=s.projects.filter(p=>p.id!==s.p?.id).sort((a,b)=>a.name.localeCompare(b.name,'fr'))
   const entry=p=>button('startIn','Folder',p.name,p.root,'fill',p.id)
-  popup(el?.isConnected?el:$('#links [data-act=startConversation]'),'<div class="menuTitle">Dans quel projet ?</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
+  popup(el?.isConnected?el:$('#links [data-act=startConversation]'),button('findTerminal','Search','Retrouver un agent existant','Voir les sessions ouvertes.','fill')+'<hr><div class="menuTitle">Nouvelle conversation</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
 }
 async function startIn(id){
   dismiss()
@@ -1105,18 +1170,23 @@ async function startIn(id){
   await go('open',{id:f.id})
   $('#msg')?.focus()
 }
-async function addAgent(id){
+function addAgent(id){
+  dialog('Ajouter un agent','<div class="stack">'+
+    button('findTerminal','Search','Retrouver un agent existant','Voir les sessions déjà ouvertes.','outlined')+
+    button('createAgent','UserRoundPlus','Créer un nouvel agent','Choisir un moteur et un profil.','primary',id)+'</div>')
+}
+async function createAgent(id){
   const [projectId,g]=id.split(':')
   const p=project(projectId||s.p?.id)
   if(!p)return go('project')
   const linked=enabled('bridget',p)
-  const kinds=[['local','Modèle local avec Ollama'],['auto','Missions confiées à Bridget'],['contact','Rattacher un agent Bridget'],['spawn','Lancer un agent sur ce Mac']]
-  const d=dialog('Ajouter un agent','<form class="stack">'+select('mode','Exécution',kinds,linked?'auto':'local')+
+  const kinds=[['local','Modèle local avec Ollama'],['auto','Missions confiées à Bridget'],['spawn','Lancer un agent sur ce Mac']]
+  const d=dialog('Créer un nouvel agent','<form class="stack">'+select('mode','Exécution',kinds,linked?'auto':'local')+
     '<div id="agentInfo"></div><div id="agentChoice"></div><div class="stack" id="agentFields">'+basicFields(p,{groupId:g})+'</div>'+
     '<div class="stack" id="agentLifetime"></div><div class="line end formEnd">'+button('dismissDialog','','Annuler','Fermer sans créer de profil.','outlined')+submit('Créer le profil')+'</div></form>')
   const form=$('form',d),mode=form.elements.mode,info=$('#agentInfo',form),choice=$('#agentChoice',form),life=$('#agentLifetime',form)
   const send=$('[type=submit]',form)
-  let entries=[],loading=0
+  let loading=0
   async function change(){
     const token=++loading
     const kind=mode.value
@@ -1125,7 +1195,7 @@ async function addAgent(id){
     life.innerHTML=['auto','spawn'].includes(kind)?lifetime({}):''
     choice.replaceChildren()
     choice.hidden=false
-    send.textContent=kind==='contact'?'Rattacher':kind==='spawn'?'Lancer…':'Créer le profil'
+    send.textContent=kind==='spawn'?'Lancer…':'Créer le profil'
     send.disabled=disconnected
     if(disconnected){
       choice.innerHTML=note('La liaison Bridget est coupée pour '+p.name+'.')+
@@ -1137,23 +1207,16 @@ async function addAgent(id){
     send.disabled=true
     choice.innerHTML=waiting('Lecture du répertoire Bridget')
     try{
-      const data=await (kind==='contact'?api.directory({id:p.id}):api.types({id:p.id}))
+      const data=await api.types({id:p.id})
       if(token!==loading||!d.isConnected)return
-      entries=data
-      if(!data.length)throw Error(kind==='contact'?'Aucun agent annoncé pour ce dossier.':'Aucun moteur géré observé sur ce Mac.')
-      if(kind==='contact'){
-        choice.innerHTML=select('address','Agent',data.map(row=>[row.address,[row.name,row.type,row.host].filter(Boolean).join(' · ')]),data[0].address,'required')
-        const fillName=()=>{form.elements.name.value=entries.find(a=>a.address===form.elements.address.value)?.name||''}
-        form.elements.address.onchange=fillName
-        fillName()
-      }else choice.innerHTML=select('type','Moteur',data,data[0],'required')
+      if(!data.length)throw Error('Aucun moteur géré observé sur ce Mac.')
+      choice.innerHTML=select('type','Moteur',data,data[0],'required')
       send.disabled=false
     }catch(e){if(token===loading)choice.innerHTML=errorHtml(e)}
   }
   mode.onchange=()=>change().catch(fail)
   actForm(form,async v=>{
-    const from=entries.find(row=>row.address===v.address)
-    const data={...fields(v),kind:v.mode,address:v.address||null,lifetime:from?(from.persistent?'persistent':'temporary'):(v.lifetime||'persistent'),
+    const data={...fields(v),kind:v.mode,lifetime:v.lifetime||'persistent',
       options:v.localModel?{localModel:v.localModel}:{}}
     const a=await (v.mode==='spawn'?api.spawn({id:p.id,data:{...data,type:v.type,persistent:v.lifetime==='persistent'}}):
       api.agent({project:p.id,data}))
@@ -1360,13 +1423,15 @@ async function edit(id,patch){
   if(id===s.f?.id||f.archived===false&&'archived' in patch)await go('open',id)
   return f
 }
-function addProject(source){
-  projectDialog(posts(),selectedStation||stationNow?.id||'',async(form,station,args)=>{
+function addProject(source,terminal){
+  const here=stationNow?.id||''
+  projectDialog(terminal?posts().filter(p=>(p.id||'')===here):posts(),terminal?here:selectedStation||here,async(form,station,args)=>{
     const turn=beginView()
     if(station!==(stationNow?.id||''))await saveView()
     await saveForView(turn)
     if(!form.isConnected||turn!==viewEpoch||s.sending)return false
     if(args.directory&&station===(stationNow?.id||''))args.homeIfEmpty=true
+    if(terminal){args.homeIfEmpty=true;args.terminalAttach=true}
     const result=await projectAt(station,args,true)
     if(!form.isConnected||turn!==viewEpoch)return false
     if(result.exists)return result
@@ -1381,6 +1446,7 @@ function addProject(source){
     cancelSearch()
     closeDialog()
     await go('refresh')
+    if(terminal)return fileTerminal(terminal.id,terminal.action,result.project)
     if(!result.thread)return go('home',result.project)
     await go('open',{id:result.thread})
     $('#msg')?.focus()
@@ -1447,6 +1513,9 @@ export function startNavigation(){
       await go('refresh')
     }
   })
+  setInterval(()=>{
+    if(!s.offline&&!document.hidden&&Date.now()-lastScan>20000)scanTerminals().catch(()=>liveTerminals.clear())
+  },21000)
   register({mobileWork,navMore,addProject:()=>addProject(),newProject:()=>addProject(0),closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
     removeFilter:changeFilter,
@@ -1678,6 +1747,12 @@ export function startNavigation(){
       toast(result.kept?'Fil supprimé. Certaines copies locales n’ont pas pu être retirées.':'Fil supprimé.')
     },
     async rename(id){const f=await api.thread({id});formDialog('Renommer le fil',input('title','Titre',f.title,'required maxlength="180"'),'Renommer',v=>edit(id,v))},
+    findTerminal,createAgent,
+    directoryForAgent(id){closeDialog();return editScope(id,'directory')},
+    projectForTerminal(value){
+      const [action,id]=value.split(':')
+      return addProject(undefined,{action,id})
+    },
     terminalCard:id=>fileTerminal(id),
     classTerminal(value){const [action,id]=value.split(':');fileTerminal(id,action)},
     search(){if(s.compact){s.rail.basculerRail(false);if(s.panel&&innerWidth<1030)doAction('closePanel');fit()}$('#find').focus();$('#find').select()}

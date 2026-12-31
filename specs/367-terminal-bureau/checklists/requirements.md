@@ -1,0 +1,3 @@
+- [x] Résultat visible et cas négatifs définis.
+- [x] Séparation des deux intentions et préservation de l'identité.
+- [x] Critères mesurables, hors périmètre et dépendances explicites.

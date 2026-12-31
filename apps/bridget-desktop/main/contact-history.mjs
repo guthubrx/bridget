@@ -1,3 +1,6 @@
+import {open,readdir,realpath} from 'node:fs/promises'
+import {constants} from 'node:fs'
+import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {requireThat,uuid} from './store.mjs'
 
@@ -10,7 +13,10 @@ const cursors=new WeakMap()
 function remember(bridge,context){
   let pages=cursors.get(bridge)
   if(!pages)cursors.set(bridge,pages=new Map())
-  if(pages.size>=128)pages.delete(pages.keys().next().value)
+  if(pages.size>=128){
+    const first=[...pages].find(([,v])=>!v.earlier)
+    pages.delete(first?.[0]??pages.keys().next().value)
+  }
   const key=randomUUID()
   pages.set(key,context)
   return key
@@ -40,6 +46,44 @@ function terminalText(entries,human){
     }
   }
   return {events,human}
+}
+
+// Repérer les questions depuis la fin, sans exposer de ligne du fichier.
+// Le texte vient exclusivement du service, après validation du projet.
+async function recentStart(root,address,before){
+  if(!root)return 1
+  const dir=join(root,'sessions',address)
+  try{
+    if(await realpath(dir)!==dir)return 1
+    const names=(await readdir(dir)).filter(n=>/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).sort().reverse()
+    let found=0
+    const block=Buffer.alloc(128*1024)
+    for(const name of names){
+      const file=await open(join(dir,name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
+      try{
+        const stat=await file.stat()
+        if(!stat.isFile()||stat.uid!==process.getuid())return 1
+        let end=stat.size,rest=''
+        while(end){
+          const n=Math.min(end,block.length)
+          end-=n
+          const {bytesRead}=await file.read(block,0,n,end)
+          if(bytesRead!==n)return 1
+          const lines=(block.toString('latin1',0,n)+rest).split('\n')
+          rest=end?lines.shift().slice(0,1048576):''
+          for(const line of lines.reverse()){
+            if(!line.includes('turn_start')&&!line.includes('user_message'))continue
+            let e
+            try{e=JSON.parse(line)}catch{continue}
+            if(!['turn_start','user_message'].includes(e.event)||e.payload?.from!=='human'||
+              !Number.isSafeInteger(e.seq)||e.seq<1||e.seq>=before)continue
+            if(++found===(before===Infinity?1:3))return e.seq
+          }
+        }
+      }finally{await file.close()}
+    }
+  }catch{ /* Sans repère local, le journal du service commence au début. */ }
+  return 1
 }
 
 export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePage){
@@ -99,26 +143,38 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     requireThat(!context.revision||context.revision===revision,changed)
     context={...context,revision}
   }else{
-    // Une présence seule, sans projet établi, n'autorise aucune lecture.
     const live=async()=>{
       const rows=await bridge.rosterRows(p,0)
       const hits=rows.filter(r=>r.agent_id===address)
       if(hits.length!==1||hits[0].mode!=='cli'||!['busy','connected'].includes(hits[0].state))return null
-      const member=bridge.projectMember(p,hits)
-      return member&&JSON.stringify([member.host,member.root,member.projectHost,hits[0].connection_id])
+      const row=hits[0],member=bridge.projectMember(p,hits)
+      if(member)return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id])
+      if(row.communication_project||context.task)return null
+      const local=await bridge.localTerminal(row)
+      return local?.root===p.root?JSON.stringify([local.instance,p.root,row.connection_id]):null
     }
     const identity=await live()
     if(!identity)return unavailable
     requireThat(check()===address&&(!context.identity||identity===context.identity),changed)
-    const page=await bridge.read(p,['journal',address,'--from-seq',String(from)],8000)
+    const stop=context.stop
+    const start=from===1&&!context.identity||context.earlier
+      ?await recentStart(bridge.cacheRoot,address,stop??Infinity):from
+    const page=await bridge.read(p,['journal',address,'--from-seq',String(start)],8000)
     requireThat(page.agent===address&&Array.isArray(page.entries)&&await live()===identity&&check()===address,changed)
-    const next=page.next_seq
-    const more=Number.isSafeInteger(next)&&next>from&&page.notices?.some(n=>String(n).startsWith('excerpt_limit:'))===true
-    const {events,human}=terminalText(page.entries,context.human)
-    data={events,next,more,partial:(!more&&page.complete!==true)||
+    const next=page.next_seq??(page.entries.length?page.entries.at(-1).seq+1:start)
+    requireThat(Number.isSafeInteger(next)&&next>=start&&(!page.entries.length||next>start),changed)
+    const limited=page.notices?.some(n=>String(n).startsWith('excerpt_limit:'))===true
+    const more=(!stop||next<stop)&&next>start&&limited
+    const entries=stop?page.entries.filter(e=>e.seq<stop):page.entries
+    const {events,human}=terminalText(entries,context.human)
+    data={events,next,more,partial:(!limited&&page.complete!==true)||
       page.notices?.some(n=>!String(n).startsWith('excerpt_limit:'))===true}
-    context={...context,identity,human}
+    if((!context.identity||context.earlier)&&start>1){
+      data.earlier=remember(bridge,{key,identity,next:1,stop:start,earlier:true})
+    }
+    context={...context,identity,human,earlier:false}
+    if(!stop)data.live=true
   }
-  if(data.more)data.cursor=remember(bridge,{...context,next:data.next})
+  if(data.more||data.live)data.cursor=remember(bridge,{...context,next:data.next})
   return data
 }

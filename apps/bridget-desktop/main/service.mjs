@@ -151,7 +151,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     }
     emit(msg)
   }
-  const bridge=new Bridge({store:s,binary,cli,env,emit:msg=>{
+  const bridge=new Bridge({store:s,binary,cli,env,cacheRoot,emit:msg=>{
     if(msg.type==='refresh-job')actions.inspect(msg.key).catch(()=>{})
     else if(msg.type==='incoming'&&msg.key){
       const job=s.job(msg.key)
@@ -427,7 +427,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       if(result.exists)return result
       const project=result.project.id
       const recent=s.list({project}).rows[0]
-      if(args.directory&&!recent&&args.homeIfEmpty===true)return {project}
+      if((args.directory||args.terminalAttach===true)&&!recent&&args.homeIfEmpty===true)return {project}
       const thread=recent||syncProfile(s.startConversation({project}))
       return {project,thread:thread.id}
     },
@@ -461,6 +461,23 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       if(!data.id&&data.kind==='contact'){
         const p=project(projectId)
         if(typeof data.terminalHost==='string'){
+          if(data.terminalAttach===true){
+            const source=enabled(s,p,'bridget')?p:s.all('SELECT * FROM projects').find(q=>enabled(s,q,'bridget'))
+            requireThat(source,'Activez la liaison Bridget dans les réglages du projet.')
+            const rows=await bridge.terminalNames(source,null,0)
+            const live=rows.find(r=>r.address===data.address&&r.host===data.terminalHost&&r.name===cleaned.name)
+            requireThat(live,'La session du terminal a changé. Relancez la recherche.')
+            requireThat(!live.project||live.project===p.id,'Choisissez le projet du terminal pour retrouver ses échanges.')
+            return s.transaction(()=>{
+              const fresh=project(p.id)
+              requireThat(fresh.root===p.root&&fresh.identity===p.identity,'Le dossier du projet a changé.')
+              if(!enabled(s,fresh,'bridget')){
+                requireThat(data.activate===true,'Activez Bridget pour ce projet.')
+                s.editProject(p.id,{settings:{...fresh.settings,bridget:true}})
+              }
+              return s.attachTerminal(p.id,live)
+            })
+          }
           // Classer une présence crée uniquement une fiche locale. La remise
           // reste soumise au répertoire et à la vérification du projet.
           const rows=await bridge.terminalNames(p,cleaned.name,0)
@@ -712,7 +729,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     seen:({id,alerts,reply,mark,scope,read})=>scope===undefined?s.markSeen(id,alerts,reply,mark):s.markBranch(scope,read),
     alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
     catalogue:({id,force})=>bridge.catalogue(project(id),force),
-    directory:async({id,all,thread,terminalQuery})=>{
+    directory:async({id,all,thread,terminalQuery,terminalList})=>{
+      if(terminalList===true)return bridge.terminalNames(project(id),null)
       if(typeof terminalQuery==='string')return bridge.terminalNames(project(id),terminalQuery)
       const rows=await bridge.directory(project(id),all===true)
       const f=thread&&s.getThread(thread)

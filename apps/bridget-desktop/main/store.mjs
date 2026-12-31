@@ -766,6 +766,28 @@ export class Store {
       this.run('DELETE FROM groups_local WHERE id=?',id)
     })
   }
+  // Le déplacement conserve le fil et ses liens. Un classement ne transfère
+  // jamais du contenu ou une mission entre deux dossiers.
+  attachTerminal(project,{address,name}){
+    const cards=this.all("SELECT * FROM agents WHERE kind='contact' AND address=?",address)
+    const here=cards.find(a=>a.project===project)
+    if(here)return here
+    if(!cards.length)return this.agent(project,{kind:'contact',name,address})
+    const a=cards[0],threads=this.all('SELECT id FROM threads WHERE agent=? OR target=?',a.id,a.id)
+    const f=threads.length===1?this.getThread(threads[0].id):null
+    requireThat(cards.length===1&&!a.parent&&!a.groupId&&!a.mandate&&!a.pilot&&
+      !this.one('SELECT 1 FROM agents WHERE parent=?',a.id)&&
+      !this.one('SELECT 1 FROM t3_agent_projects WHERE agent=?',a.id)&&
+      (!threads.length||f&&f.agent===a.id&&f.target===a.id&&!f.archived&&!f.manual&&!f.handoff&&!f.forkedFrom&&
+        !f.draft?.text&&!f.draft?.files?.length&&!f.draft?.refs?.length&&!f.kairn&&
+        !this.one('SELECT 1 FROM messages WHERE thread=?',f.id)&&
+        !this.one('SELECT 1 FROM jobs WHERE thread=?',f.id)&&
+        !this.one('SELECT 1 FROM incoming WHERE thread=?',f.id)&&!this.waiting.has(f.id)),
+      'Cette fiche contient déjà du travail ou un classement. Ouvrez-la dans son projet actuel.')
+    this.run('UPDATE agents SET project=? WHERE id=?',project,a.id)
+    if(f)this.run('UPDATE threads SET project=?,version=version+1 WHERE id=?',project,f.id)
+    return this.must('agents',a.id)
+  }
   agent(project,data){
     const old=data.id?this.must('agents',data.id):{project,id:randomUUID(),kind:'auto',lifetime:'persistent'}
     const row={...old,...data}
@@ -1182,6 +1204,7 @@ export class Store {
     const details={...j.details,journalUnavailable:!page}
     let events=j.events
     if(page){
+      if(page.turnObserved)details.turnObserved=true
       details.next=Math.max(details.next||0,page.next)
       // Un résultat abrégé concerne cette commande seule. L'ancien indicateur
       // mélangeait les deux cas, on le conserve pour les copies historiques.
@@ -1209,7 +1232,7 @@ export class Store {
     const changed=json(events)!==json(j.events)
     if(!changed&&json(details)===json(j.details))return false
     this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json(details),j.key)
-    return this.conclude(j.key)||changed||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
+    return this.conclude(j.key)||changed||details.turnObserved!==j.details.turnObserved||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
   }
   notify(id,thread,body){
     const category=id.endsWith(':decision')?'permission':id.endsWith(':finished')?'resultat':'incident'
