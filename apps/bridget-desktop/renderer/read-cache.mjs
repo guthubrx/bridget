@@ -277,3 +277,25 @@ export async function purgeReadCache(){
     }
   }catch{/* ignore */}
 }
+
+// Même périmètre, durée de vie et purge à la déconnexion que les fils.
+// Le curseur opaque doit encore être accepté par le poste avant tout rendu.
+export function terminalCache(owner,station,thread){
+  if(!owner||!station||!isCacheableThread(thread))return null
+  const key=source=>'terminal-v1:'+JSON.stringify([thread.id,source])
+  return {
+    async read(source){
+      const row=await readCachedThread(owner,station,key(source))
+      if(row?.id===key(source)&&typeof row.cursor==='string'&&row.cursor&&
+        Number.isSafeInteger(row.from)&&row.from>0&&Array.isArray(row.events)&&
+        row.events.every(e=>e&&typeof e.text==='string'))return row
+      return null
+    },
+    save(source,data){
+      const id=key(source)
+      if(JSON.stringify(data).length>2*1024*1024)return deleteCachedThread(owner,station,id)
+      return writeCachedThread(owner,station,{id,...data})
+    },
+    clear:source=>deleteCachedThread(owner,station,key(source))
+  }
+}

@@ -158,7 +158,7 @@ function paint(entry,html){
   install(host,html)
   const panel=$('.contactHistory',host),a=agent(entry.row?.agent)
   if(panel&&a)mountContactHistory(panel,a,!entry.row.messages.length,()=>panels.get(entry.key)===entry&&
-    entry.r.post===here()&&entry.row.agent===a.id&&agent(a.id)?.address===a.address&&enabled('bridget',project(a.project)))
+    entry.r.post===here()&&entry.row.agent===a.id&&agent(a.id)?.address===a.address&&enabled('bridget',project(a.project)),entry.row)
   entry.html=html
   restoreReading(entry.key,$('.tileHistory',host))
 }

@@ -1648,3 +1648,42 @@ test('une urgence directe exige le marqueur et le motif de Bridget, même après
     else assert.equal(m.agentMail,undefined)
   }
 })
+
+test('un fil rattaché peut écrire au terminal local occupé dont le dossier est confirmé',async t=>{
+  const [desk]=await stations(t,['atelier'])
+  await desk.open()
+  const {store}=desk,{bridge,commands}=desk.station.service
+  const p=store.editProject(store.project(desk.dir).id,{settings:{bridget:true}})
+  const address=randomUUID(),host=hostname().split('.')[0]
+  const a=store.agent(p.id,{kind:'contact',name:'Étude',address})
+  const f=store.newThread(a.id)
+  const row={agent_id:address,connection_id:randomUUID(),mode:'cli',agent_type:'codex',state:'busy',
+    display_name:a.name,host,communication_project:null}
+  let rows=[row],root=p.root
+  bridge.read=async()=>rows
+  bridge.localTerminal=async()=>({root,instance:address})
+  const lookup=()=>commands.directory({id:p.id,all:true,thread:f.id})
+  assert.deepEqual(await commands.directory({id:p.id,all:true}),[])
+  assert.equal((await lookup())[0]?.address,address)
+  root='/ailleurs'
+  assert.deepEqual(await lookup(),[])
+  root=p.root
+  for(const other of [[row,row],[{...row,state:'offline'}],[{...row,host:'ailleurs'}]]){
+    rows=other
+    assert.deepEqual(await lookup(),[])
+  }
+  rows=[row]
+  const calls=[]
+  const sender={directory:bridge.directory.bind(bridge),call:async(_p,name,args)=>{
+    calls.push({name,args})
+    return {id:args.id,status:'stored'}
+  }}
+  const actions=new Actions({store,bridge:sender,workspace:{content:async()=>[]},emit:()=>{}})
+  const q={key:randomUUID(),thread:f.id,target:a.id,version:0,text:'Suite du travail'}
+  root='/ailleurs'
+  await assert.rejects(actions.send(q),/destinataire/)
+  assert.equal(calls.length,0)
+  root=p.root
+  await actions.send(q)
+  assert.deepEqual(calls.map(c=>[c.name,c.args.to]),[['bridget_send',address]])
+})
