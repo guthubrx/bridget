@@ -1566,6 +1566,33 @@ async function mailbox(t){
   return {s,f,p,a,actions,bridge,receipt,packet,names,calls,events,send}
 }
 
+test('fiche personnelle au premier tour et après renommage, sans ajouter de texte à la conversation',async t=>{
+  const {s,f,a,p,bridge,receipt,calls,send}=await mailbox(t)
+  const question='Quel est ton nom et ton identifiant Bridget ?'
+  const first=await send(f,question)
+  const card=name=>JSON.stringify({nom:name,adresse:receipt.address})
+  assert.equal(calls[0][1].desktop_work.address,receipt.address)
+  assert.ok(calls[0][1].task.includes(card(a.name)))
+  assert.ok(calls[0][1].task.endsWith(question))
+  assert.equal(s.thread(f.id).messages.at(-1).body,question)
+  s.progress(first.key??calls[0][1].request_id,'finished',{body:'Réponse'})
+  const name='Atelier "Nord"'
+  s.agent(p.id,{id:a.id,name})
+  await bridge.syncAddresses(p)
+  await send(f,question)
+  const next=calls.at(-1)[1].task
+  assert.ok(next.includes(card(name)))
+  assert.ok(!next.includes(card(a.name)))
+  assert.equal(s.thread(f.id).messages.at(-1).body,question)
+})
+
+test('la fiche personnelle laisse la place à une demande de 64 Kio',async t=>{
+  const {f,calls,send}=await mailbox(t)
+  const exact='🌍'.repeat(16384)
+  await send(f,exact)
+  assert.equal(calls[0][1].task,exact)
+})
+
 test('la recherche conserve l’adresse du profil renommé et le courrier silencieux rejoint le tour suivant',async t=>{
   const {s,f,p,a,bridge,receipt,packet,names,calls,send}=await mailbox(t)
   s.agent(p.id,{id:a.id,name:'Pilote Nord'})

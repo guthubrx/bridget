@@ -74,7 +74,8 @@ de couverture.
 | `domain` | MCP exposé | `bridget_domain` | Change ou réinitialise le domaine propre avec le même canon technique ASCII que le CLI ; aucune cible, socket ou chemin n'est accepté du modèle. |
 | `dnd` | MCP exposé | `bridget_dnd` | Active la disponibilité propre pour une durée bornée ou la lève uniquement avec `off` ; une réponse corrélée valide reste livrable. |
 | `install-hooks` | CLI humain | Aucun | Modifie la configuration Claude après sauvegarde, ou retire l'entrée avec `--remove`; les sessions déjà ouvertes ne sont pas modifiées. |
-| `who` | MCP exposé | `bridget_who` | Annuaire attesté, éventuellement filtré par domaine ; absence de projection disponible n'est pas une liste vide. |
+| `whoami` | Équivalence MCP | `bridget_status` | Identifiant et nom actuels dans `self`. Au terminal, `bridget whoami --json` fournit cette fiche seule. |
+| `who` | MCP exposé | `bridget_who` | Annuaire attesté, filtre `name` sur les noms des sessions et des profils du projet, filtre `domain` sur les sessions ; absence de projection disponible n'est pas une liste vide. |
 | `agents` | Équivalence MCP | `bridget_who` | Variante CLI orientée machine (`--json`) du même annuaire ; aucun doublon MCP. |
 | `status` | MCP exposé | `bridget_status` | Santé et inventaire assainis depuis le daemon ; aucun accès direct à la base, à la socket ou aux instances. |
 | `ledger` | MCP exposé | `bridget_ledger` | Projection bornée des messages et demandes ; `ledger search` et `ledger read` (104) cherchent dans ses propres échanges ou un fil dont on est membre et relisent un message exact, mêmes actions `search`/`read` côté MCP ; une coupure reste une indisponibilité, jamais un historique vide inventé. |

@@ -25,6 +25,13 @@ Utiliser `bridget` pour les échanges, `bridget-loop` pour la surveillance et le
 
 Utiliser la connexion Bridget de la session courante. Ne pas démarrer de daemon, changer de namespace, installer une skill globale ou relancer un fournisseur pour envoyer un message. Une panne de connexion n'autorise pas une autre route. Lors d'un déploiement de la flotte, chaque façade `bridget mcp` active bascule automatiquement sur la nouvelle image entre deux requêtes et émet `notifications/tools/list_changed` (désactivable via `BRIDGET_MCP_HOT_RELOAD=0`).
 
+## Retrouver un agent par son nom
+
+Quand l’utilisateur te donne un nom, demande directement `bridget_who` avec `{"name":"Jack"}` en remplaçant Jack par le nom reçu. La recherche accepte une partie du nom et ignore les majuscules. Vérifie le nom complet et le projet. Si la page est incomplète, continue avec le même filtre et le curseur. Pour rechercher dans les autres projets, utilise le même nom avec `scope="global"` si la demande le justifie. Cette recherche ne donne aucun droit d’envoi supplémentaire.
+
+- Pour écrire au profil permanent du Bureau, utilise `mailboxes[].address` même si sa session est au repos. Pour identifier une session précise, lis `agents[].agent_id`. Ne déduis aucun lien entre les deux de la seule ressemblance des noms.
+- Si plusieurs destinataires restent possibles, précise le projet ou le poste avec l’utilisateur avant tout envoi. Si la demande porte seulement sur l’identité, réponds sans écrire au destinataire. Une fiche absente du projet ne prouve pas une déconnexion.
+
 ## Informer sans consommer un tour (251)
 
 Pour un avis sans action, utiliser `bridget_send intent="information"` ou `bridget send --to UUID --intent information -- CORPS` (sur ancienne façade : fil existant avec `notify:[]`). Ne jamais remplacer un dépôt silencieux refusé par un message ordinaire. Le reçu `stored` atteste le journal, sans prompt ni réveil, pas la lecture. `reply=false` seul ne supprime pas le coût d'un tour. Une information n'a ni `reply`, ni `in_reply_to`, ni délai de réponse.
