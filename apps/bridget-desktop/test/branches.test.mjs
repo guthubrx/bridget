@@ -1851,3 +1851,33 @@ for(const priority of [false,true])test('ACP garde la précision dans le Bureau 
   assert.equal(e.calls.filter(([,a])=>a.request_id===key).length,1)
   assert.equal(s.waiting.has(f.id),false)
 })
+
+test('un arrêt rejoint une lecture saturée et revérifie la même mission avant un seul ordre',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const {key}=await e.send(f,'Travail initial')
+  const call=e.actions.bridge.call,blocked=Promise.withResolvers(),started=Promise.withResolvers()
+  const stops=[],checks=[]
+  e.actions.bridge.call=async(p,name,args,check,urgent)=>{
+    if(name==='bridget_task_status'){
+      checks.push(urgent)
+      if(checks.length===1){
+        started.resolve()
+        await blocked.promise
+        throw Object.assign(Error('Lecture différée'),{code:'desktop_read_busy'})
+      }
+    }
+    if(name==='bridget_task_cancel'){
+      stops.push(args.task_id)
+      return {task_id:args.task_id,status:'cancelling'}
+    }
+    return call(p,name,args,check)
+  }
+  const polling=e.actions.inspect(key)
+  await started.promise
+  const stop=e.actions.intervene(key,'cancel')
+  blocked.resolve()
+  await assert.rejects(polling,/différée/)
+  await stop
+  assert.deepEqual(checks.slice(0,2),[false,true])
+  assert.deepEqual(stops,[s.job(key).task])
+})

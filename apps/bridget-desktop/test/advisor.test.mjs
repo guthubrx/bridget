@@ -911,3 +911,53 @@ test('la liaison refuse un ancien relais ou une réponse provenant d’un autre 
   await assert.rejects(bridge.limitInfo(p,q),/liaison/)
   bridge.links.clear()
 })
+
+test('les vérifications avant envoi et arrêt passent devant le suivi sans retarder les écritures',async t=>{
+  const {bridge,p}=personalFixture(t)
+  const calls=[],gate=Promise.withResolvers(),started=Promise.withResolvers()
+  const link={limitScope:'b'.repeat(64),async call(action,args,check){
+    check?.()
+    calls.push(args.task_id||action)
+    if(args.task_id==='premier'){started.resolve();await gate.promise}
+    return {scope:{project:this.limitScope}}
+  }}
+  bridge.session=async()=>link
+  bridge.links.set(p.identity,link)
+  const status=(task_id,urgent=false)=>bridge.call(p,'bridget_task_status',{task_id},undefined,urgent)
+  const first=status('premier')
+  await started.promise
+  const background=status('suivi')
+  const limit=bridge.call(p,'desktop_limits_read',{target:{level:'project'}})
+  const stop=status('avant arrêt',true)
+  await bridge.call(p,'bridget_send',{})
+  gate.resolve()
+  await Promise.all([first,background,limit,stop])
+  assert.deepEqual(calls,['premier','bridget_send','desktop_limits_read','avant arrêt','suivi'])
+  bridge.links.clear()
+})
+
+test('après un refus de lecture le contrôle suivant revérifie le profil avant émission',async t=>{
+  const {bridge,p}=personalFixture(t)
+  const first=Promise.withResolvers(),started=Promise.withResolvers()
+  let valid=true,writes=0
+  const link={limitScope:'b'.repeat(64),async call(action,args,check){
+    check?.()
+    if(action==='bridget_ledger'){started.resolve();await first.promise;throw Error('lecture interrompue')}
+    writes++
+    return {scope:{project:this.limitScope}}
+  }}
+  bridge.session=async()=>link
+  bridge.links.set(p.identity,link)
+  const ledger=bridge.call(p,'bridget_ledger')
+  await started.promise
+  const limit=bridge.call(p,'desktop_limits_read',{target:{level:'project'}},()=>{if(!valid)throw Error('profil modifié')})
+  await new Promise(resolve=>setImmediate(resolve))
+  valid=false
+  first.resolve()
+  await assert.rejects(ledger,/interrompue/)
+  await assert.rejects(limit,/profil modifié/)
+  assert.equal(writes,0)
+  await bridge.call(p,'bridget_task_status')
+  assert.equal(writes,1)
+  bridge.links.clear()
+})

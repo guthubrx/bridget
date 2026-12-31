@@ -2082,7 +2082,7 @@ export class Actions {
       current.phase!==j.phase||current.details.round!==j.details.round||
       current.details.interventionVersion!==j.details.interventionVersion
     let status
-    try{status=await bridge.call(p,'bridget_task_status',{task_id:j.task})}
+    try{status=await bridge.call(p,'bridget_task_status',{task_id:j.task},undefined,this.decisions.has(key+':cancel'))}
     catch(error){
       // La panne du reçu ne doit pas geler la lecture du journal du même tour.
       if(store.db.isOpen&&j.kind==='mission'&&['working','accepted'].includes(j.phase)&&!changed(store.job(key))){
@@ -2157,7 +2157,14 @@ export class Actions {
     this.decisions.add(lock)
     try{
       let action,payload
-      const live=await this.inspect(key)
+      // Un arrêt peut avoir rejoint une lecture automatique déjà saturée.
+      // Seule la consultation refusée est reprise, avant tout ordre d’arrêt.
+      let live
+      try{live=await this.inspect(key)}
+      catch(error){
+        if(operation!=='cancel'||error.code!=='desktop_read_busy')throw error
+        live=await this.inspect(key)
+      }
       requireThat(!closed.has(live.phase)&&live.task===j.task&&live.child===j.child&&live.details.round===j.details.round,
         'La mission a changé ou elle est terminée. Relisez le reçu avant d’intervenir.')
       if(transmits)this.requireAgentAccess(j.thread)
