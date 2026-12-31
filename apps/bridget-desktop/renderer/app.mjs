@@ -181,6 +181,11 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
       (!link.turn||m.meta?.turn===link.turn&&!m.meta?.inherited)&&(!link.job||m.job===link.job)&&
       (link.focus!=='work'||m.meta?.steps>0)&&(link.focus!=='question'||m.role==='user'))))
     throw Error('Ce passage n’est plus disponible sur ce poste. Actualisez les mesures.')
+  // Le deuxième clic peut déjà avoir lancé le renommage dans la colonne
+  // quand la sauvegarde du brouillon ou la relecture du poste se termine.
+  const focusDraft=()=>{
+    if(!document.activeElement?.matches('.inlineName'))$('#msg')?.focus({preventScroll:true})
+  }
   const next=project(f?.project||home)
   // Un passage retrouvé dans les messages peut appartenir à un agent caché
   // dans plusieurs groupes repliés. Ouvrir seulement son chemin.
@@ -236,7 +241,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
     header()
     mountComposer({initial:true})
     if(!restoring&&!receipt&&!link&&!passage){
-      $('#msg')?.focus({preventScroll:true})
+      focusDraft()
       if(layout)ready?.()
     }
     if(link?.message||passage)await go('showPassage',link?.message||passage,link?.focus)
@@ -284,7 +289,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   }
   if(ticket!==viewEpoch||s.screen)return
   if(browser&&f&&!restoring)rememberPage(f.id,current?.id,passage||link?.message)
-  if(!layout||restoring)$('#msg')?.focus({preventScroll:true})
+  if(!layout||restoring)focusDraft()
   if(enabled('bridget')&&s.p)checkConnection(s,api,s.p.id)
 }
 

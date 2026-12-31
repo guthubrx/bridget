@@ -1,6 +1,7 @@
 import {checkInstructions} from './text-size.mjs'
 import {messageLabel} from './message-state.mjs'
 import {inlineNames} from './inline-name.mjs'
+import {destination} from './tiles.mjs'
 import {vaultButtons} from './vault-ui.mjs'
 import { agentBody,rowData,previewAgents } from './agent-peek.mjs'
 import { ancestry, projectOf } from './identity.mjs'
@@ -1341,7 +1342,8 @@ export function startNavigation(){
     find:id=>{
       const a=agent(id)
       if(!a||s.offline||moving(a))return null
-      return {...a,thread:s.f?.agent===id?s.f.id:a.latest,station:stationNow?.id,view:viewEpoch}
+      const inTile=a.latest&&destination({post:stationNow?.id||'',id:a.latest})
+      return {...a,thread:s.f?.agent===id?s.f.id:a.latest,station:stationNow?.id,view:viewEpoch,inTile:!!inTile}
     },
     fail,open:(id,button)=>doAction('agent',id,button),
     save:async(a,title)=>{

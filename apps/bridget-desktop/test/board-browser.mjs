@@ -284,6 +284,25 @@ try{
   await beside.click()
   await active(lead)
   assert.equal(await input(),txt(lead))
+  step='le clic sur le nom d’une tuile visible agit dès le premier clic et conserve le renommage'
+  const nameOf=row=>page.locator('.person[data-act=agent][data-id="'+row.agent+'"] .nm').first()
+  // Un vrai clic a un compteur positif, contrairement à HTMLElement.click().
+  assert.ok(await nameOf(pilot).evaluate(async el=>{
+    const api=await import('./client.mjs')
+    const before=api.viewEpoch
+    el.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:1}))
+    return api.viewEpoch!==before
+  }))
+  await active(pilot)
+  assert.equal(await input(),txt(pilot))
+  await nameOf(lead).dblclick()
+  await page.locator('.inlineName').waitFor()
+  await active(lead)
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
+  assert.equal(await page.evaluate(()=>document.activeElement?.className),'inlineName')
+  await page.keyboard.press('Escape')
+  await page.locator('.inlineName').waitFor({state:'detached'})
+  assert.equal(await input(),txt(lead))
   await passive.evaluate(el=>{el.scrollTop=el.scrollHeight})
   step='déplacer la séparation et prendre le focus'
   const grip=page.locator('.tileGrip').first()

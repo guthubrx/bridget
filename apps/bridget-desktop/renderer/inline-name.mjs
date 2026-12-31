@@ -1,4 +1,5 @@
-// Le clic simple ouvre le fil. Seul le texte attend le deuxième clic.
+// Le double clic renomme sans ouvrir de fil. Si le fil est déjà affiché
+// dans une autre tuile, le premier clic peut lui donner le focus aussitôt.
 export function inlineNames(host,{find,save,open,fail}){
   let pending
   const clear=()=>{clearTimeout(pending);pending=null}
@@ -12,6 +13,7 @@ export function inlineNames(host,{find,save,open,fail}){
     if(!a)return
     event.preventDefault()
     event.stopPropagation()
+    if(event.detail===1&&a.inTile)return open(a.id,button)
     if(event.detail===1)pending=setTimeout(()=>{
       // Une mise à jour des statuts peut remplacer toute la branche pendant le double clic.
       const current=find(a.id)
