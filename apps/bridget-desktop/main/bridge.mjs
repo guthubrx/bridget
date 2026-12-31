@@ -634,6 +634,40 @@ function archivePage(archive,task,address,from){
     partial:!journal||archive.round>references.length||(!more&&!journal.complete)||notices.some(n=>!String(n).startsWith('excerpt_limit:'))}
 }
 
+// Le relais lit les reçus et les limites sur un seul lecteur. Garder les
+// lectures en attente ici permet de donner la main à un geste avant le
+// prochain rafraîchissement. Les écritures ne passent jamais par cette file.
+const readers=new WeakMap()
+async function readInOrder(link,urgent,read){
+  let queue=readers.get(link)
+  if(queue){
+    const busy=()=>Object.assign(Error(urgent?
+      'Le poste ne répond pas à temps pour cette vérification. Vérifiez le fil avant de poursuivre.':
+      'Suivi momentanément différé.'),{code:'desktop_read_busy'})
+    if(queue.filter(item=>item.urgent===urgent).length>=4)throw busy()
+    await new Promise((resolve,reject)=>{
+      const item={urgent,start:()=>{clearTimeout(timer);resolve()}}
+      const timer=setTimeout(()=>{
+        queue.splice(queue.indexOf(item),1)
+        reject(busy())
+      },urgent?12000:2000)
+      const next=urgent?queue.findIndex(other=>!other.urgent):-1
+      if(next<0)queue.push(item)
+      else queue.splice(next,0,item)
+    })
+  }else{
+    queue=[]
+    readers.set(link,queue)
+  }
+  try{
+    requireThat(!link.closed,'La liaison a changé. Vérifiez le fil avant de poursuivre.')
+    return await read()
+  }finally{
+    if(queue.length)queue.shift().start()
+    else readers.delete(link)
+  }
+}
+
 export class Bridge {
   constructor({store,binary,cli,emit,env=environment(),cacheRoot}) {
     this.cacheRoot=cacheRoot
@@ -1448,7 +1482,7 @@ export class Bridge {
     this.assert(p)
     return link
   }
-  async call(p,action,args={},beforeWrite){
+  async call(p,action,args={},beforeWrite,urgent=false){
     const lease=this.activeRoots.get(p.identity)||{root:p.root,count:0}
     if(lease.root!==p.root)throw notWritten(Error('Une opération est en cours dans un autre dossier du dépôt. Attendez son reçu.'))
     lease.count++
@@ -1463,15 +1497,17 @@ export class Bridge {
       }
       if(action==='desktop_limits_read'){
         let proof
-        const result=await link.call(action,args,()=>{
+        const result=await readInOrder(link,true,()=>link.call(action,args,()=>{
           beforeWrite?.()
           proof=link.limitScope
-        })
+        }))
         requireThat(proof&&!link.closed&&this.links.get(p.identity)===link&&link.limitScope===proof&&
           (args.target.level==='instance'||result?.scope?.project===proof),
           'La liaison du projet a changé. Actualisez ses limites.')
         return result
       }
+      if(action==='bridget_task_status'||action==='bridget_ledger')
+        return await readInOrder(link,urgent,()=>link.call(action,args,beforeWrite))
       return await link.call(action,args,beforeWrite)
     }finally{
       if(!--lease.count)this.activeRoots.delete(p.identity)
