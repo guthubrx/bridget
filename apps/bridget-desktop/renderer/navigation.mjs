@@ -19,7 +19,7 @@ import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 import { silenioDetected } from './silenio-ui.mjs'
 import { updateRows,resetRows,invalidateRowContaining } from './feed.mjs'
-import { primaryGroups,threadActivity,readingScopes,matchesActivity } from './sidebar-state.mjs'
+import { headingLists,primaryGroups,threadActivity,readingScopes,matchesActivity } from './sidebar-state.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
@@ -369,7 +369,7 @@ function labelBranch(lbl,tree,depth=0){
     return sub?'<div class="treeNode">'+sub+'</div>':''
   }).join(''):''
   const dndAttrs=!s.offline?' data-dnd-label="'+esc(lbl.id)+'" data-parent-label="'+esc(lbl.parent||'')+'" data-open="'+(open?'1':'0')+'"':''
-  const tip=(open?'Replier ':'Déplier ')+labelPath(s.labels,lbl.id)+'. Glisser-déposer pour réordonner ou imbriquer.'
+  const tip=(open?'Replier ':'Déplier ')+labelPath(s.labels,lbl.id)+'. Glissez un dossier sur le bord pour le réordonner, au centre pour l’imbriquer.'
   return '<div class="folder team'+(depth===0?' rootLabel':'')+'"><div class="gRow"'+rightMenu('label',lbl.id)+dndAttrs+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="foldLabel" data-id="'+lbl.id+'" data-tip="'+esc(tip)+'">'+
     '<i class="arrow"></i>'+emblem(s,stationNow,'label',lbl.id,'Folder')+'<span class="nm">'+esc(lbl.name)+'</span>'+readingDot('label',lbl.id)+'</button>'+
@@ -379,35 +379,41 @@ function labelBranch(lbl,tree,depth=0){
     '</div>'+
     (open&&childrenHtml?'<div class="treeBranch'+(depth>=3?' deep':'')+'">'+childrenHtml+'</div>':'')+'</div>'
 }
-function branch(p,g=null){
+function headingAttrs(scope,id){
+  return s.offline?'':' data-dnd-heading="'+esc(id)+'" data-heading-scope="'+esc(scope)+'"'
+}
+function branch(p,lists,scope,id,g=null){
   const node=g||p
   const type=g?'group':'project'
   const open=remote()?(expanded[node.id]??!node.collapsed):!node.collapsed
   const name=g?path(g):p.name+' · '+p.root
-  const children=s.groups.filter(v=>v.project===p.id&&v.parent===(g?.id||null))
+  const childScope='groups:'+p.id+(g?':'+g.id:'')
+  const children=lists.get(childScope)||[]
+  const child=v=>branch(p,lists,childScope,v.id,v.node)
   const profiles=agents(p).filter(a=>!a.quick_access&&!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
-  if(onlyPinned&&!profiles.length&&!children.some(v=>branch(p,v)))return ''
+  if(onlyPinned&&!profiles.length&&!children.some(child))return ''
   const childrenHtml=open?profiles.sort(byPosition).map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels(),projectList:true})+'</div>').join('')+
-    children.map(v=>{const h=branch(p,v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
-  const tip=(open?'Replier ':'Déplier ')+name+'. Clic droit pour classer les agents ou créer un sous-groupe.'
-  return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+'>'+
+    children.map(v=>{const h=child(v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
+  const tip=(open?'Replier ':'Déplier ')+name+'. Glissez pour réordonner. Clic droit pour classer les agents ou créer un sous-groupe.'
+  return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+headingAttrs(scope,id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="'+(g?'foldGroup':'foldProject')+'" data-id="'+node.id+'" data-tip="'+esc(tip)+'">'+
     '<i class="arrow"></i>'+(emblem(s,stationNow,type,node.id,g?'Folder':'Layers'))+
     '<span class="nm">'+esc(node.name)+'</span>'+readingDot(type,node.id)+'</button>'+
     (g?contextButton(type,node.id,node.name):button('context','Plus','','Ajouter un agent ou un groupe dans '+node.name+'. Choisir une action avant toute création.','plus',type+':'+p.id))+'</div>'+
     (open?'<div class="branch treeBranch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
 }
-function businessProjectBranch(bp){
-  const repos=s.projects.filter(p=>p.business_project===bp.id)
+function businessProjectBranch(bp,lists){
+  const scope='repos:'+bp.id
+  const repos=lists.get(scope).map(row=>row.node)
   if(!repos.length)return ''
   // La création donne le même nom au dossier et à son projet métier.
-  if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0])
+  if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0],lists,'root',bp.id)
   const open=remote()?(expanded['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
-  const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p)+'</div>').join(''):''
+  const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p,lists,scope,p.id)+'</div>').join(''):''
   const total=repos.reduce((n,p)=>n+agents(p).filter(a=>!a.quick_access&&matchesPin(a)).length,0)
   if(onlyPinned&&!total)return ''
-  return '<div class="folder project bpFolder"><div class="gRow"'+rightMenu('bp',bp.id)+'>'+
-    '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires.">'+
+  return '<div class="folder project bpFolder"><div class="gRow"'+rightMenu('bp',bp.id)+headingAttrs('root',bp.id)+'>'+
+    '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires. Glissez pour réordonner.">'+
     '<i class="arrow"></i><span class="entity-ico">'+emblem(s,stationNow,'bp',bp.id,'Layers')+'</span><span class="nm">'+esc(bp.name)+'</span>'+readingDot('bp',bp.id)+'</button>'+
     contextButton('bp',bp.id,bp.name)+(total>0?'<span class="folderCount">'+total+'</span>':'')+'</div>'+
     (open?'<div class="treeBranch">'+inner+'</div>':'')+'</div>'
@@ -419,22 +425,86 @@ function hit(f,quiet=false){
 }
 // Une recherche ne crée aucune fiche. Seul un geste explicite classe
 // une session sans fiche, après vérification de son identité par le service.
-let terminalCards=new Map()
-function fileTerminal(id,action='agent'){
-  const row=terminalCards.get(id)
+let terminalCards=new Map(),liveTerminals=new Map(),readingTerminals,lastScan=0
+function terminalSource(){
+  return s.projects.find(p=>p.id===s.p?.id&&enabled('bridget',p))||s.projects.find(p=>enabled('bridget',p))
+}
+async function scanTerminals(){
+  if(readingTerminals)return readingTerminals
+  const p=terminalSource(),post=stationNow?.id
+  if(!p||s.offline)return []
+  lastScan=Date.now()
+  readingTerminals=api.directory({id:p.id,terminalList:true}).then(rows=>{
+    if(post!==stationNow?.id||!project(p.id)||s.offline)return []
+    liveTerminals=new Map(rows.map(r=>[r.address,r]))
+    navigation()
+    return rows
+  }).finally(()=>{readingTerminals=null})
+  return readingTerminals
+}
+function unfiledTerminals(){
+  if(!terminalSource()||s.offline)return ''
+  if(!document.hidden&&Date.now()-lastScan>20000)scanTerminals().catch(()=>liveTerminals.clear())
+  const rows=[...liveTerminals.values()].filter(r=>!s.agents.some(a=>a.address===r.address))
+  return rows.length?'<div class="ungrSection"><div class="menuTitle">À classer</div>'+
+    rows.map(r=>person({id:r.address,name:r.name,terminal:r},true)).join('')+'</div>':''
+}
+async function findTerminal(address){
+  const p=terminalSource()
+  if(!p){
+    const first=s.p||s.projects[0]
+    if(!first)return addProject()
+    return dialog('Retrouver un agent',note('Activez la liaison Bridget dans un projet pour consulter les sessions du poste.')+
+      button('projectSettings','Plug','Régler la liaison','Ouvrir les réglages du projet.','outlined',first.id))
+  }
+  const d=dialog('Retrouver un agent','<div class="stack">'+input('query','Nom de l’agent','')+
+    '<div class="stack" id="sessions">'+waiting('Recherche des sessions')+'</div>'+
+    button('directoryForAgent','Contact','Répertoire Bridget','Voir aussi les autres agents du projet.','outlined',p.id)+'</div>')
+  const field=$('[name=query]',d),list=$('#sessions',d)
+  field.focus()
+  try{
+    const rows=await scanTerminals()
+    if(!d.isConnected)return
+    if(address&&liveTerminals.has(address))return fileTerminal(address)
+    if(address){list.innerHTML=note('Cette session n’est plus visible sur ce poste.');return}
+    const draw=()=>{
+      const q=field.value.trim().toLowerCase()
+      list.innerHTML=rows.filter(r=>r.name.toLowerCase().includes(q)).map(r=>{
+        const same=rows.some(o=>o!==r&&o.name===r.name&&o.host===r.host&&o.project===r.project)
+        const title=[r.name,r.host,project(r.project)?.name||'À classer',same?r.address.slice(0,8):''].filter(Boolean).join(' · ')
+        return button('terminalCard','Terminal',title,'Ouvrir la fiche de cette session.','fill',r.address)
+      }).join('')||note('Aucune session trouvée sur ce poste.')
+    }
+    field.oninput=draw
+    draw()
+  }catch(e){if(d.isConnected)list.innerHTML=errorHtml(e)}
+}
+function fileTerminal(id,action='agent',selected){
+  const row=liveTerminals.get(id)||terminalCards.get(id)
   if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
-  const projects=s.projects.filter(p=>enabled('bridget',p)).map(p=>[p.id,p.name])
-  formDialog(row.name,
-    note('Choisissez où classer cette fiche dans le Bureau. La session reste sur son poste.'+
-      (row.confirmed?'':' L’envoi reste indisponible tant que le projet du terminal n’est pas confirmé.'))+
-    select('project','Projet du Bureau',[['','Choisir un projet',true],...projects],'','required'),
-    action==='pinAgent'?'Classer et épingler':action==='agent'?'Classer et ouvrir':'Classer et continuer',async v=>{
-      const a=await api.agent({project:v.project,data:{kind:'contact',address:id,name:row.name,terminalHost:row.host}})
+  const projects=s.projects.map(p=>[p.id,p.name])
+  const form=formDialog(row.name,
+    note('La session reste ouverte sur '+row.host+'. Le Bureau lit ses échanges une fois le dossier vérifié.')+
+    select('project','Projet du Bureau',[['','Choisir un projet',true],...projects],selected||row.project||'','required')+
+    '<div id="activation"></div>'+button('projectForTerminal','FolderPlus','Ajouter un projet','Créer ou ouvrir un projet sur ce poste.','outlined',action+':'+id),
+    action==='pinAgent'?'Rattacher et épingler':action==='agent'?'Rattacher et ouvrir':'Rattacher et continuer',async v=>{
+      await go('save')
+      const a=await api.agent({project:v.project,data:{kind:'contact',address:id,name:row.name,terminalHost:row.host,
+        terminalAttach:true,activate:!enabled('bridget',project(v.project))}})
+      selectedProject=selectedStation=''
+      cancelSearch()
+      $('#find').value=''
       await go('refresh')
-      if(action==='pinAgent'&&agent(a.id)?.favorite)return
       closeDialog()
+      if(action==='pinAgent'&&agent(a.id)?.favorite)return
       await go(action,a.id)
     })
+  const field=form.elements.project
+  field.onchange=()=>{
+    $('#activation',form).innerHTML=field.value&&!enabled('bridget',project(field.value))?
+      note('Le rattachement activera la liaison Bridget dans ce projet.'):''
+  }
+  field.onchange()
 }
 let searchTask,shownQuery=''
 const firstHit=()=>$('.person[data-act=visitPeer],.person[data-act=agent],.person[data-act=terminalCard]',nav())
@@ -680,13 +750,11 @@ export function navigation(){
       if(!s.offline)bodyParts.push(['new-label-btn',button('newLabel','FolderPlus','Nouveau dossier','Créer un dossier global à la racine.','fill navTool','')])
       bodyParts.push(['federated-others',federated('',true)])
     }else{
-      const bps=s.businessProjects||[]
-      const covered=new Set()
-      for(const bp of bps){
-        for(const p of s.projects)if(p.business_project===bp.id)covered.add(p.id)
-        bodyParts.push(['bp:'+bp.id,businessProjectBranch(bp)])
+      const lists=headingLists(s)
+      for(const {node,kind,id} of lists.get('root')||[]){
+        const html=kind==='bp'?businessProjectBranch(node,lists):branch(node,lists,'root',id)
+        bodyParts.push([kind+':'+id,html])
       }
-      for(const p of s.projects)if(!covered.has(p.id))bodyParts.push(['proj:'+p.id,branch(p)])
       bodyParts.push(['federated-others',federated('',true)])
       if(s.projects.length>1)bodyParts.push(['manage-bp-btn',button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool')])
     }
@@ -706,6 +774,7 @@ export function navigation(){
         ['nav-undo',undoHtml],
         ['nav-controls',controlsHtml],
         ['nav-multi',multiHtml],
+        ['nav-terminals',unfiledTerminals()],
         ['nav-quick',quickHtml],
         ['nav-snoozed',snoozedHtml],
         ...bodyParts
@@ -744,8 +813,8 @@ export function navigation(){
     if(changed&&!scoped&&!s.offline&&!onlyPinned){
       attachSidebarDnd(nav(),{
         state:s,selectedIds,selectedFrom,visibleOrder:visibleAgentOrder,
-        onSort:async(section,ids)=>{
-          try{await api.reorderTree({section,ids});await go('refresh')}
+        onSort:async(section,ids,scope)=>{
+          try{await api.reorderTree({section,ids,scope});await go('refresh')}
           catch(error){fail(error)}
         },
         onSpringOpen:async lid=>{
@@ -936,7 +1005,7 @@ async function context(value,el,event){
     return popup(el,html,'',pos)
   }
   if(type==='terminalCard'){
-    const row=terminalCards.get(id)
+    const row=liveTerminals.get(id)||terminalCards.get(id)
     if(!row)return
     const choice=(action,symbol,title)=>item('classTerminal',symbol,title,'Classer cette session dans le Bureau pour continuer.',action+':'+id)
     html=head(row.name)+choice('openLabelsMenu','Tags','Libellés…')+
@@ -1178,10 +1247,10 @@ async function fillLocal(container,current='',onChange){
 // Le projet courant d'abord. Le nom viendra de la première demande.
 function startMenu(el){
   if(!s.projects.length)return addProject()
-  if(s.projects.length===1)return startIn(s.projects[0].id)
+  if(s.projects.length===1&&!terminalSource())return startIn(s.projects[0].id)
   const others=s.projects.filter(p=>p.id!==s.p?.id).sort((a,b)=>a.name.localeCompare(b.name,'fr'))
   const entry=p=>button('startIn','Folder',p.name,p.root,'fill',p.id)
-  popup(el?.isConnected?el:$('#links [data-act=startConversation]'),'<div class="menuTitle">Dans quel projet ?</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
+  popup(el?.isConnected?el:$('#links [data-act=startConversation]'),button('findTerminal','Search','Retrouver un agent existant','Voir les sessions ouvertes.','fill')+'<hr><div class="menuTitle">Nouvelle conversation</div>'+(s.p?entry(s.p)+(others.length?'<hr>':''):'')+others.map(entry).join(''),'startMenu')
 }
 async function startIn(id){
   dismiss()
@@ -1192,18 +1261,23 @@ async function startIn(id){
   await go('open',{id:f.id})
   $('#msg')?.focus()
 }
-async function addAgent(id){
+function addAgent(id){
+  dialog('Ajouter un agent','<div class="stack">'+
+    button('findTerminal','Search','Retrouver un agent existant','Voir les sessions déjà ouvertes.','outlined')+
+    button('createAgent','UserRoundPlus','Créer un nouvel agent','Choisir un moteur et un profil.','primary',id)+'</div>')
+}
+async function createAgent(id){
   const [projectId,g]=id.split(':')
   const p=project(projectId||s.p?.id)
   if(!p)return go('project')
   const linked=enabled('bridget',p)
-  const kinds=[['local','Modèle local avec Ollama'],['auto','Missions confiées à Bridget'],['contact','Rattacher un agent Bridget'],['spawn','Lancer un agent sur ce Mac']]
-  const d=dialog('Ajouter un agent','<form class="stack">'+select('mode','Exécution',kinds,linked?'auto':'local')+
+  const kinds=[['local','Modèle local avec Ollama'],['auto','Missions confiées à Bridget'],['spawn','Lancer un agent sur ce Mac']]
+  const d=dialog('Créer un nouvel agent','<form class="stack">'+select('mode','Exécution',kinds,linked?'auto':'local')+
     '<div id="agentInfo"></div><div id="agentChoice"></div><div class="stack" id="agentFields">'+basicFields(p,{groupId:g})+'</div>'+
     '<div class="stack" id="agentLifetime"></div><div class="line end formEnd">'+button('dismissDialog','','Annuler','Fermer sans créer de profil.','outlined')+submit('Créer le profil')+'</div></form>')
   const form=$('form',d),mode=form.elements.mode,info=$('#agentInfo',form),choice=$('#agentChoice',form),life=$('#agentLifetime',form)
   const send=$('[type=submit]',form)
-  let entries=[],loading=0
+  let loading=0
   async function change(){
     const token=++loading
     const kind=mode.value
@@ -1212,7 +1286,7 @@ async function addAgent(id){
     life.innerHTML=['auto','spawn'].includes(kind)?lifetime({}):''
     choice.replaceChildren()
     choice.hidden=false
-    send.textContent=kind==='contact'?'Rattacher':kind==='spawn'?'Lancer…':'Créer le profil'
+    send.textContent=kind==='spawn'?'Lancer…':'Créer le profil'
     send.disabled=disconnected
     if(disconnected){
       choice.innerHTML=note('La liaison Bridget est coupée pour '+p.name+'.')+
@@ -1224,23 +1298,16 @@ async function addAgent(id){
     send.disabled=true
     choice.innerHTML=waiting('Lecture du répertoire Bridget')
     try{
-      const data=await (kind==='contact'?api.directory({id:p.id}):api.types({id:p.id}))
+      const data=await api.types({id:p.id})
       if(token!==loading||!d.isConnected)return
-      entries=data
-      if(!data.length)throw Error(kind==='contact'?'Aucun agent annoncé pour ce dossier.':'Aucun moteur géré observé sur ce Mac.')
-      if(kind==='contact'){
-        choice.innerHTML=select('address','Agent',data.map(row=>[row.address,[row.name,row.type,row.host].filter(Boolean).join(' · ')]),data[0].address,'required')
-        const fillName=()=>{form.elements.name.value=entries.find(a=>a.address===form.elements.address.value)?.name||''}
-        form.elements.address.onchange=fillName
-        fillName()
-      }else choice.innerHTML=select('type','Moteur',data,data[0],'required')
+      if(!data.length)throw Error('Aucun moteur géré observé sur ce Mac.')
+      choice.innerHTML=select('type','Moteur',data,data[0],'required')
       send.disabled=false
     }catch(e){if(token===loading)choice.innerHTML=errorHtml(e)}
   }
   mode.onchange=()=>change().catch(fail)
   actForm(form,async v=>{
-    const from=entries.find(row=>row.address===v.address)
-    const data={...fields(v),kind:v.mode,address:v.address||null,lifetime:from?(from.persistent?'persistent':'temporary'):(v.lifetime||'persistent'),
+    const data={...fields(v),kind:v.mode,lifetime:v.lifetime||'persistent',
       options:v.localModel?{localModel:v.localModel}:{}}
     const a=await (v.mode==='spawn'?api.spawn({id:p.id,data:{...data,type:v.type,persistent:v.lifetime==='persistent'}}):
       api.agent({project:p.id,data}))
@@ -1447,13 +1514,15 @@ async function edit(id,patch){
   if(id===s.f?.id||f.archived===false&&'archived' in patch)await go('open',id)
   return f
 }
-function addProject(source){
-  projectDialog(posts(),selectedStation||stationNow?.id||'',async(form,station,args)=>{
+function addProject(source,terminal){
+  const here=stationNow?.id||''
+  projectDialog(terminal?posts().filter(p=>(p.id||'')===here):posts(),terminal?here:selectedStation||here,async(form,station,args)=>{
     const turn=beginView()
     if(station!==(stationNow?.id||''))await saveView()
     await saveForView(turn)
     if(!form.isConnected||turn!==viewEpoch||s.sending)return false
     if(args.directory&&station===(stationNow?.id||''))args.homeIfEmpty=true
+    if(terminal){args.homeIfEmpty=true;args.terminalAttach=true}
     const result=await projectAt(station,args,true)
     if(!form.isConnected||turn!==viewEpoch)return false
     if(result.exists)return result
@@ -1468,6 +1537,7 @@ function addProject(source){
     cancelSearch()
     closeDialog()
     await go('refresh')
+    if(terminal)return fileTerminal(terminal.id,terminal.action,result.project)
     if(!result.thread)return go('home',result.project)
     await go('open',{id:result.thread})
     $('#msg')?.focus()
@@ -1534,6 +1604,9 @@ export function startNavigation(){
       await go('refresh')
     }
   })
+  setInterval(()=>{
+    if(!s.offline&&!document.hidden&&Date.now()-lastScan>20000)scanTerminals().catch(()=>liveTerminals.clear())
+  },21000)
   register({mobileWork,navMore,addProject:()=>addProject(),newProject:()=>addProject(0),closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
     removeFilter:changeFilter,
@@ -1813,6 +1886,12 @@ export function startNavigation(){
       toast(result.kept?'Fil supprimé. Certaines copies locales n’ont pas pu être retirées.':'Fil supprimé.')
     },
     async rename(id){const f=await api.thread({id});formDialog('Renommer le fil',input('title','Titre',f.title,'required maxlength="180"'),'Renommer',v=>edit(id,v))},
+    findTerminal,createAgent,
+    directoryForAgent(id){closeDialog();return editScope(id,'directory')},
+    projectForTerminal(value){
+      const [action,id]=value.split(':')
+      return addProject(undefined,{action,id})
+    },
     terminalCard:id=>fileTerminal(id),
     classTerminal(value){const [action,id]=value.split(':');fileTerminal(id,action)},
     search(){if(s.compact){s.rail.basculerRail(false);if(s.panel&&innerWidth<1030)doAction('closePanel');fit()}$('#find').focus();$('#find').select()}

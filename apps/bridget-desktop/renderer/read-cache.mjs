@@ -186,6 +186,7 @@ export async function writeCachedTree(owner,station,tree){
       revision:tree.revision||null,
       station:tree.station||null,
       projects:tree.projects||[],
+      headingOrder:tree.headingOrder||{},
       businessProjects:tree.businessProjects||[],
       groups:tree.groups||[],
       labels:tree.labels||[],

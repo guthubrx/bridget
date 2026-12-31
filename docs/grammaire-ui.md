@@ -73,6 +73,7 @@ Paramètres mécaniques lus par `audit_ecran.py` : `docs/grammaire-ui.json`.
 
 | Besoin | Emplacement | Règle de lecture |
 |---|---|---|
+| Suivre un avis reçu pendant le travail | Dans le fil, entre les opérations | Une double coche près du nom indique que la session a reçu le message. Elle ne prouve ni lecture ni exécution. |
 | Retrouver un fil | Sous la recherche | Groupes et Projets sont deux vues exclusives. Un accès rapide prend la place du classement ordinaire. Le repli est propre au navigateur et au poste. |
 | Distinguer travail, attente et fin | À droite du nom | Cercle pointillé en cours, horloge en attente, enveloppe à la remise, coche verte à la fin confirmée. Un libellé accompagne chaque état. |
 | Choisir un projet | Dossier près de la recherche | Projets épinglés, recherche et ajout. Le crayon démarre une conversation. |
@@ -82,3 +83,5 @@ Paramètres mécaniques lus par `audit_ecran.py` : `docs/grammaire-ui.json`.
 | Interrompre la réponse | À droite de la saisie | Carré blanc sur fond rouge. La flèche reste distincte pendant la rédaction. |
 | Transmettre une consigne en attente | Ligne du message concerné | Éclair et texte « Envoyer maintenant ». Indiquer si le moteur ne l’accepte qu’au tour suivant. |
 | Ajuster la lecture | Paramètres > Polices | Exemple et retour à la valeur initiale par usage. Interface et réponses, saisie, code et terminal se règlent séparément. |
+| Retrouver un agent | À classer ou Retrouver un agent existant | Confirmer le dossier du terminal avant de lire les échanges. Le choix du moteur appartient à la création. |
+| Démarrage à confirmer | Bulle et ligne de suivi | La demande est enregistrée. Afficher le travail en cours dès la première trace du tour, sur la tuile active et les autres tuiles. |

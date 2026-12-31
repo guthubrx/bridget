@@ -2,7 +2,7 @@ import {bodyBytes,checkTransport,directBodyBytes} from './text-transport.mjs'
 import {checkDraft,checkHandoff,checkLocalContext} from '../renderer/text-size.mjs'
 import {queuePolicy,workTarget} from './queue-policy.mjs'
 import {minimumPiecePath} from './piece-delivery.mjs'
-import {personalNotices,assertPersonalRequest} from './personal-inbox.mjs'
+import {personalNotices,assertPersonalRequest,destination,noticeBody,restoreNotice} from './personal-inbox.mjs'
 import { assertWakeDeparture } from './personal-wake.mjs'
 import {models,protectedReply} from './protected-reply.mjs'
 import { resolveStoredThread } from './silenio.mjs'
@@ -81,6 +81,9 @@ async function ledgerReceipt(bridge,p,ledger,owner,{id,to,body},allowed){
   // Ne chercher une preuve plus ancienne que si la page est pleine.
   // Une contradiction dans la page ne se résout jamais en choisissant une copie.
   if(ledger.messages.length!==200||!uuid(id)||!uuid(to)||!allowed())return null
+  return exactReceipt(bridge,p,owner,{id,to,body},allowed)
+}
+async function exactReceipt(bridge,p,owner,{id,to,body},allowed){
   const digest=createHash('sha256').update(body).digest('hex')
   try{
     const r=await bridge.call(p,'bridget_ledger',{action:'read',id,target:to,digest},()=>{
@@ -1863,6 +1866,90 @@ export class Actions {
     await Promise.race([read().catch(()=>{}),new Promise(resolve=>{timer=setTimeout(resolve,LAST_WORDS_MS)})])
     clearTimeout(timer)
   }
+  // Un avis est une donnée de tiers. Seul un tour déjà en cours, appartenant
+  // au profil de réception, peut le recevoir sans ouvrir une nouvelle mission.
+  async forwardNotice(p,j){
+    const {store:s,bridge}=this
+    if(!uuid(j.child)||!uuid(j.task)||j.kind!=='mission'||j.payload.personalRequest||j.payload.personalWake)return
+    const row=s.one(`SELECT id,payload FROM incoming WHERE project=? AND thread=? AND id LIKE 'personal:%' AND
+      json_extract(payload,'$.liveJob')=? AND json_extract(payload,'$.pendingNotice')=1
+      ORDER BY time,rowid LIMIT 1`,p.id,j.thread,j.key)
+    if(!row)return
+    const mail=row.payload,scope=j.payload.args?.desktop_work
+    if(mail.notice!==true||mail.return_address||mail.id!==row.id||scope?.level!=='profile'||scope.work!==j.thread||scope.address!==mail.address||
+      scope.profile!==mail.profile||scope.generation!==mail.generation||scope.revision!==mail.revision)return
+    const owner=s.pref('owner:'+p.identity,null)
+    const guard=()=>{
+      const f=s.getThread(j.thread),live=s.job(j.key)
+      this.requireAgentAccess(j.thread)
+      requireThat(!bridge.stopping&&enabled(s,s.must('projects',p.id),'bridget')&&
+        destination(bridge,p,mail)===f.id&&!f.archived&&f.target===mail.profile&&
+        s.pref('owner:'+p.identity,null)===owner&&live?.phase==='working'&&
+        !s.pref('action:'+j.key+':cancel',null)&&live.payload.target===mail.profile&&live.child===j.child&&live.task===j.task&&
+        live.details.round===j.details.round,'Le destinataire de cet avis a changé.')
+    }
+    guard()
+    const body=noticeBody(mail)
+    try{
+      guardText(mail.text)
+      checkTransport(body)
+    }catch{
+      // Un avis trop long pour le canal direct ne bloque pas les suivants.
+      s.run("UPDATE incoming SET payload=json_remove(payload,'$.liveJob') WHERE project=? AND id=? AND json_extract(payload,'$.liveJob')=?",p.id,row.id,j.key)
+      return
+    }
+    const args={id:randomUUID(),to:j.child,issued_at:now(),body,intent:'steer',reply:false}
+    const attempt={id:args.id,to:j.child,owner,when:Date.now(),next:Date.now()+1500}
+    let response
+    try{
+      response=await bridge.call(p,'bridget_send',args,()=>{
+        guard()
+        // Réserver avant écriture. Une coupure ne donne jamais droit à un
+        // deuxième envoi, même sur une nouvelle connexion ou au tour suivant.
+        const result=s.run(`UPDATE incoming SET payload=json_set(json_remove(payload,'$.pendingNotice','$.liveJob'),'$.attempt',json(?))
+          WHERE project=? AND thread=? AND id=? AND json_extract(payload,'$.liveJob')=?
+          AND json_extract(payload,'$.pendingNotice')=1`,JSON.stringify(attempt),p.id,j.thread,row.id,j.key)
+        requireThat(result.changes===1,'Avis déjà réservé.')
+      })
+      const state=receipt(response,args)
+      if(state.phase!=='refused'||state.details.receipt==='duplicate')return
+    }catch(error){
+      if(!error.notWritten)return
+    }
+    // Un refus avant remise conserve le courrier pour le prochain tour normal.
+    restoreNotice(s,p.id,row.id,args.id)
+  }
+  async checkNoticeReceipts(projects,at=Date.now()){
+    const s=this.store
+    if(this.readingNotices||this.bridge.stopping)return
+    this.readingNotices=true
+    try{
+      for(const p of projects){
+        const rows=s.all(`SELECT id,thread,payload FROM incoming WHERE project=? AND id LIKE 'personal:%' AND
+          json_extract(payload,'$.attempt.next')<=? ORDER BY json_extract(payload,'$.attempt.next') LIMIT 8`,p.id,at)
+        for(const row of rows){
+          if(this.bridge.stopping)return
+          const mail=row.payload,a=mail.attempt
+          if(mail.notice!==true||mail.return_address||mail.id!==row.id||![a.owner,a.id,a.to].every(uuid))continue
+          const delay=Math.min(300000,Math.max(3000,Math.floor((at-a.when)/3)))
+          s.run("UPDATE incoming SET payload=json_set(payload,'$.attempt.next',?) WHERE project=? AND id=? AND json_extract(payload,'$.attempt.id')=?",
+            at+delay,p.id,row.id,a.id)
+          const allowed=()=>!this.bridge.stopping&&s.pref('owner:'+p.identity,null)===a.owner&&
+            destination(this.bridge,p,mail)===row.thread
+          try{
+            if(!allowed())continue
+            const proof=await exactReceipt(this.bridge,p,a.owner,{...a,body:noticeBody(mail)},allowed)
+            if(!allowed())continue
+            if(proof?.delivery_status==='orphelin')restoreNotice(s,p.id,row.id,a.id)
+            if(proof?.delivery_status!=='recu')continue
+            s.run(`UPDATE incoming SET payload=json_set(json_remove(payload,'$.attempt'),'$.confirmed',json('true'))
+              WHERE project=? AND id=? AND json_extract(payload,'$.attempt.id')=?`,p.id,row.id,a.id)
+            this.emit({type:'incoming',project:p.id,thread:row.thread})
+          }catch{ /* Relire uniquement la preuve, sans répéter la transmission. */ }
+        }
+      }
+    }finally{this.readingNotices=false}
+  }
   async inspect(key,pass){
     if(this.checks.has(key))return this.checks.get(key)
     const started=performance.now()
@@ -1937,6 +2024,10 @@ export class Actions {
     requireThat(status.task_id===j.task,'Bridget n’a pas confirmé le détail de cette mission.')
     requireThat(!j.details.round||status.round===j.details.round,'Le tour renvoyé diffère du reçu. Aucun résultat n’a été importé.')
     const progress=taskProgress(status)
+    if(j.phase==='working'&&progress.phase==='working'&&progress.child===j.child&&
+        ['running','working','started','in_progress'].includes(status.status||status.work_state)){
+      try{await this.forwardNotice(p,j)}catch{ /* L’avis reste disponible au prochain tour ordinaire. */ }
+    }
     if(progress.details.pending.some(r=>r.verdict==='human')) {
       const human=progress.details.pending.filter(r=>r.verdict==='human')
       try{

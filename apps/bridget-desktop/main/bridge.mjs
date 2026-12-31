@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { writeFile, rm } from 'node:fs/promises'
+import { writeFile, rm, readdir, readFile, realpath, lstat } from 'node:fs/promises'
 import { environment, program, readService, run } from './system.mjs'
 import { requireThat, uuid } from './store.mjs'
 import { custody } from './custody.mjs'
@@ -629,7 +629,8 @@ function archivePage(archive,task,address,from){
 }
 
 export class Bridge {
-  constructor({store,binary,cli,emit,env=environment()}) {
+  constructor({store,binary,cli,emit,env=environment(),cacheRoot}) {
+    this.cacheRoot=cacheRoot
     this.store=store;this.binary=binary;this.cli=cli;this.emit=emit;this.env=env;this.links=new Map()
     this.activeRoots=new Map()
     this.trackingChanges=new Map()
@@ -713,11 +714,46 @@ export class Bridge {
     return projectAgents(await this.rosterRows(p,maxAge),projectRoots(p),localHost,all)
   }
   // Une annonce de terminal est consultable sans devenir une adresse de remise.
+  // L'annonce Git peut manquer quand le dépôt est né après le terminal.
+  // Une fiche ou un nom ne suffisent jamais à autoriser la lecture.
+  async localTerminal(a){
+    if(!this.cacheRoot||a.host!==localHost||a.communication_project||!uuid(a.agent_id)||
+      !a.connection_id||a.mode!=='cli'||['operator','desktop'].includes(a.agent_type))return null
+    const dir=join(this.cacheRoot,'agent-pids')
+    const names=await readdir(dir).catch(()=>[])
+    const matches=[]
+    for(const pid of names.filter(n=>/^[1-9]\d{0,8}$/.test(n))){
+      try{
+        const path=join(dir,pid),stat=await lstat(path)
+        if(!stat.isFile()||stat.uid!==process.getuid()||stat.size>4096)continue
+        const m=JSON.parse(await readFile(path,'utf8'))
+        if(m.pid!==Number(pid)||!uuid(m.instance_id)||!Number.isSafeInteger(m.birth))continue
+        const name=join(this.cacheRoot,'agent-names','instance-'+m.instance_id)
+        if(m.name_file!==name||await realpath(name)!==name||(await readFile(name,'utf8')).trim()!==a.agent_id)continue
+        let cwd
+        if(process.platform==='darwin'){
+          const opt={timeout:1800,env:{...environment(),LC_ALL:'C'}}
+          const listing=await run('/usr/sbin/lsof',['-a','-p',pid,'-d','cwd','-Fn'],opt)
+          cwd=listing.match(/^n(\/[^\n]+)$/m)?.[1]
+          const stamp=await run('/bin/ps',['-p',pid,'-o','lstart='],opt)
+          if(Date.parse(stamp.trim())!==Math.floor(m.birth/1e6)*1000)continue
+        }else if(process.platform==='linux'){
+          cwd=await realpath('/proc/'+pid+'/cwd')
+          const proc=await readFile('/proc/'+pid+'/stat','utf8')
+          if(Number(proc.slice(proc.lastIndexOf(')')+2).split(' ')[19])!==m.birth)continue
+        }
+        if(cwd)matches.push({root:await realpath(cwd),instance:m.instance_id})
+      }catch{ /* Une présence périmée ne donne aucune autorité. */ }
+    }
+    return matches.length===1?matches[0]:null
+  }
   async terminalNames(p,query,maxAge=3000){
     const fold=v=>v.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
-    const q=fold(cut(query,140).trim())
-    if(q.length<3)return []
+    const q=fold(cut(query??'',140).trim())
+    const all=query===null
+    if(!all&&q.length<3)return []
     const rows=await this.rosterRows(p,maxAge)
+    const projects=all?this.store.all('SELECT id,root,common FROM projects'):[]
     const byId=new Map()
     for(const a of rows){
       if(uuid(a?.agent_id))byId.set(a.agent_id,byId.has(a.agent_id)?null:a)
@@ -730,7 +766,12 @@ export class Bridge {
       matches.push({address:a.agent_id,name,host:cut(a.host,80),busy:a.state==='busy',
         confirmed:!!(a.communication_project?.root&&a.communication_project.host),
         engine:cut(a.agent_type,48),model:cut(a.model,120),effort:cut(a.effort,32)})
-      if(matches.length>=24)break
+      if(all){
+        const reported=a.communication_project
+        const folder=reported?.host===localHost?reported.root:(await this.localTerminal(a))?.root
+        const choices=folder?projects.filter(row=>projectRoots(row).includes(folder)):[]
+        matches.at(-1).project=choices.length===1?choices[0].id:null
+      }else if(matches.length>=24)break
     }
     return matches
   }
@@ -1256,7 +1297,9 @@ export class Bridge {
     const limited=notices.some(n=>String(n).startsWith('excerpt_limit:'))
     const more=limited&&result.entries.length>0&&next>(from||0)
     const gap=notices.some(n=>!String(n).startsWith('excerpt_limit:'))
-    return {events:publicEvents(result.entries,ref),next:Math.max(from||1,next),more,
+    const turnObserved=result.entries.some(e=>e.message_id===ref&&
+      (e.event==='turn_start'||e.event==='prompt_dispatched'))
+    return {turnObserved,events:publicEvents(result.entries,ref),next:Math.max(from||1,next),more,
       partial:gap||(!more&&(result.complete===false||limited)),stalled:limited&&!more&&!gap}
   }
   resumeInboxes(projects){

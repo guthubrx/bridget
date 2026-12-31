@@ -3,7 +3,7 @@ import {checkDraft,checkInstructions,checkHandoff} from '../renderer/text-size.m
 import { installPersonalWakes } from './personal-wake.mjs'
 import { identifyMail } from './personal-inbox.mjs'
 import { installProfileAddresses } from './profile-addresses.mjs'
-import {readingScopes} from '../renderer/sidebar-state.mjs'
+import {headingLists,readingScopes} from '../renderer/sidebar-state.mjs'
 import {waitingStates} from '../renderer/turn-states.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { DatabaseSync } from 'node:sqlite'
@@ -113,6 +113,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS by_mission_child ON jobs(child) WHERE kind='mission' AND child IS NOT NULL;
       CREATE TABLE IF NOT EXISTS incoming(project TEXT NOT NULL REFERENCES projects, id TEXT NOT NULL, payload TEXT NOT NULL,
         thread TEXT REFERENCES threads, time INTEGER NOT NULL, PRIMARY KEY(project,id));
+      CREATE INDEX IF NOT EXISTS by_live_notice ON incoming(project,json_extract(payload,'$.liveJob')) WHERE json_extract(payload,'$.liveJob') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS by_notice_proof ON incoming(project,json_extract(payload,'$.attempt.next')) WHERE json_extract(payload,'$.attempt.next') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS by_pending_reply ON incoming(project,json_extract(payload,'$.replyTo')) WHERE thread IS NULL;
       CREATE INDEX IF NOT EXISTS by_pending_task ON incoming(project,json_extract(payload,'$.task')) WHERE thread IS NULL;
       CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, name TEXT NOT NULL,
@@ -614,7 +616,29 @@ export class Store {
       return true
     })
   }
-  reorderTree({section,ids,parent=null,moving=null,order=null,items=[],removeFromLabel=null,unclassify=false,copy=false}){
+  reorderTree({section,ids,scope,parent=null,moving=null,order=null,items=[],removeFromLabel=null,unclassify=false,copy=false}){
+    if(section==='headings'){
+      return this.transaction(()=>{
+        const lists=headingLists({
+          projects:this.all('SELECT id,business_project FROM projects'),
+          businessProjects:this.all('SELECT id FROM business_projects'),
+          groups:this.all('SELECT id,project,parent FROM groups_local')
+        })
+        const neighbors=new Set(lists.get(scope)?.map(row=>row.id))
+        requireThat(Array.isArray(ids)&&ids.length>=2&&ids.length===neighbors.size&&
+          new Set(ids).size===ids.length&&ids.every(id=>neighbors.has(id)),
+        'La liste a changé. Actualisez le classement.')
+        const saved=this.pref('headingOrder')
+        const order={}
+        for(const [key,rows] of lists){
+          if(!saved[key])continue
+          const present=new Set(rows.map(row=>row.id))
+          order[key]=saved[key].filter(id=>present.has(id))
+        }
+        this.setPref('headingOrder',{...order,[scope]:ids})
+        return {updated:ids.length}
+      })
+    }
     if(section!==undefined){
       requireThat(['quick','project','unclassified','branches'].includes(section)&&Array.isArray(ids)
         &&ids.length>=2&&ids.length<=500&&new Set(ids).size===ids.length,'Classement invalide.')
@@ -764,6 +788,28 @@ export class Store {
       this.run('DELETE FROM groups_local WHERE id=?',id)
     })
   }
+  // Le déplacement conserve le fil et ses liens. Un classement ne transfère
+  // jamais du contenu ou une mission entre deux dossiers.
+  attachTerminal(project,{address,name}){
+    const cards=this.all("SELECT * FROM agents WHERE kind='contact' AND address=?",address)
+    const here=cards.find(a=>a.project===project)
+    if(here)return here
+    if(!cards.length)return this.agent(project,{kind:'contact',name,address})
+    const a=cards[0],threads=this.all('SELECT id FROM threads WHERE agent=? OR target=?',a.id,a.id)
+    const f=threads.length===1?this.getThread(threads[0].id):null
+    requireThat(cards.length===1&&!a.parent&&!a.groupId&&!a.mandate&&!a.pilot&&
+      !this.one('SELECT 1 FROM agents WHERE parent=?',a.id)&&
+      !this.one('SELECT 1 FROM t3_agent_projects WHERE agent=?',a.id)&&
+      (!threads.length||f&&f.agent===a.id&&f.target===a.id&&!f.archived&&!f.manual&&!f.handoff&&!f.forkedFrom&&
+        !f.draft?.text&&!f.draft?.files?.length&&!f.draft?.refs?.length&&!f.kairn&&
+        !this.one('SELECT 1 FROM messages WHERE thread=?',f.id)&&
+        !this.one('SELECT 1 FROM jobs WHERE thread=?',f.id)&&
+        !this.one('SELECT 1 FROM incoming WHERE thread=?',f.id)&&!this.waiting.has(f.id)),
+      'Cette fiche contient déjà du travail ou un classement. Ouvrez-la dans son projet actuel.')
+    this.run('UPDATE agents SET project=? WHERE id=?',project,a.id)
+    if(f)this.run('UPDATE threads SET project=?,version=version+1 WHERE id=?',project,f.id)
+    return this.must('agents',a.id)
+  }
   agent(project,data){
     const old=data.id?this.must('agents',data.id):{project,id:randomUUID(),kind:'auto',lifetime:'persistent'}
     const row={...old,...data}
@@ -812,6 +858,7 @@ export class Store {
     const queued=waitingStates.map(value=>"'"+value+"'").join(',')
     return {
       snoozed:this.all('SELECT id,agent,title,project,favorite,updated,snoozed_until FROM threads WHERE archived=0 AND snoozed_until>? ORDER BY snoozed_until,rowid',now),
+      headingOrder:this.pref('headingOrder'),
       projects:this.all('SELECT * FROM projects ORDER BY rowid'),
       businessProjects:this.all('SELECT * FROM business_projects ORDER BY rowid'),
       groups:this.all('SELECT * FROM groups_local ORDER BY rowid'),
@@ -1115,7 +1162,7 @@ export class Store {
       }
       let result=old.result
       if(phase==='finished'&&old.kind==='mission')for(const id of old.payload.personalNotices||[]){
-        this.run("UPDATE incoming SET payload=json_remove(payload,'$.pendingNotice') WHERE project=? AND thread=? AND id=?",old.project,old.thread,id)
+        this.run("UPDATE incoming SET payload=json_set(json_remove(payload,'$.pendingNotice','$.liveJob'),'$.confirmed',json('true')) WHERE project=? AND thread=? AND id=? AND json_extract(payload,'$.pendingNotice')=1",old.project,old.thread,id)
       }
       if(body && phase==='finished' && !result) {
         result=this.message(old.thread,'assistant',body,{job:key,meta:{target:old.payload.target,...meta}})
@@ -1180,6 +1227,7 @@ export class Store {
     const details={...j.details,journalUnavailable:!page}
     let events=j.events
     if(page){
+      if(page.turnObserved)details.turnObserved=true
       details.next=Math.max(details.next||0,page.next)
       // Un résultat abrégé concerne cette commande seule. L'ancien indicateur
       // mélangeait les deux cas, on le conserve pour les copies historiques.
@@ -1207,7 +1255,7 @@ export class Store {
     const changed=json(events)!==json(j.events)
     if(!changed&&json(details)===json(j.details))return false
     this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json(details),j.key)
-    return this.conclude(j.key)||changed||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
+    return this.conclude(j.key)||changed||details.turnObserved!==j.details.turnObserved||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
   }
   notify(id,thread,body){
     const category=id.endsWith(':decision')?'permission':id.endsWith(':finished')?'resultat':'incident'

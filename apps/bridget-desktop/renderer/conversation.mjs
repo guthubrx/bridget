@@ -1,6 +1,6 @@
 import {contactSection,mountContactHistory} from './contact-history.mjs'
 import {secondsLabel} from './limit-values.mjs'
-import {messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
+import {pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
@@ -221,10 +221,11 @@ export function liveStatus(j,count=0){
   const machine=j.details.machine
   const station=machine==='monordinateur'?'Mac':machine&&displayMachine(machine)
   const info=[station,count&&count+(count===1?' opération':' opérations')].filter(Boolean).join(' - ')
-  const text='Réflexion en cours'+(info?' ('+info+')':'')
+  const state=count?'':pendingStart(j)
+  const text=(state||(j.details.waiting?'Attente des sous-agents':'Réflexion en cours'))+(info?' ('+info+')':'')
   const clock=Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
   const tag=count?'summary':'div'
-  return '<'+tag+' class="storyNow isThinking liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
+  return '<'+tag+' class="storyNow '+(state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
     '<i></i><span>'+esc(text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
 }
 // Les phrases coupent le journal en groupes. Les bornes sont les numéros
@@ -416,7 +417,8 @@ function userTime(m){
     (received?'<span class="msgTime">Reçu dans le fil à '+messageTime(received)+'</span>':'')+'</div>'
 }
 function display(m){
-  const j=job(m.job)
+  const key=echo.mailTurns.get(m.id)??m.job
+  const j=job(key)
   if(echo.silent.has(m.id))return priorActivity(m,openStates)
   // La réponse synchronisée porte aussi le récit. Le reçu et l'ancre du double
   // masqué restent joignables depuis elle.
@@ -431,11 +433,12 @@ function display(m){
   }
   if(answer)return assistant(m,j)
   if(m.role!=='user'&&!m.agentMail)return otherMessage(m,files(m.files)+selectionControls(m),openStates)
-  const split=echo.activity.get(m.job)
+  const split=echo.activity.get(key)
   const prior=split?.before.get(m.id)
   const steps=prior?.length?recordedSteps(j,wholeNotes(prior),{key:j.key+'-before-'+m.id}):''
   const showJob=j&&(split?split.last===m.id:!m.meta?.during)
   const status=showJob?bubbleStatus(j):''
+  const showTail=split?split.tailAt===m.id:showJob
   const queueTitle=echo.waiting.values().next().value===m.id
     ?'<div class="day">'+icon('Clock3',14)+'Envoi · En file</div>':''
   const body=userProse(requestBody(m,m.body),m.files)
@@ -447,8 +450,8 @@ function display(m){
     (m.meta?.confirmedCopy&&!m.meta.copied?'<div class="sentState">'+icon('Check',13)+'<span>Reçu par le poste de l’agent. Copie retirée de la file.</span></div>':'')+
     '<div class="bubbleMeta">'+toggle+status+userTime(m)+'</div><div class="mineActions">'+
     userSilenioBadge(m)+linkButton(m)+button('copy','Copy','',m.agentMail?'Copier le message reçu.':'Copier votre message.','small',m.id)+messageGestures(m)+'</div></div>'+
-    (m.meta?.during?'':wakeNote(j))+priorActivity(m,openStates)+
-    (showJob&&!j.result?jobDetails(j):'')
+    (m.meta?.during||m.agentMail?'':wakeNote(j))+priorActivity(m,openStates)+
+    (showTail&&!j.result?jobDetails(j):'')
 }
 // La largeur réelle décide si la bulle dépasse trois lignes, y compris au zoom.
 const folded=new Set(),measured=new WeakSet()

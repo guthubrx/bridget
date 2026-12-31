@@ -4,6 +4,8 @@ import {mkdtempSync,existsSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
+import {diffTree} from '../main/sync-delta.mjs'
+import {headingLists} from '../renderer/sidebar-state.mjs'
 import {desktopService} from '../main/service.mjs'
 
 function sample(t){
@@ -127,4 +129,34 @@ test('362 - le retrait conserve le fil qui porte un rappel autorisé ou son reç
   await assert.rejects(api.removeThread(f),/rappels autorisés/)
   assert.equal(s.getThread(f.id).agent,owner.id)
   assert.equal(s.one('SELECT confirmed FROM profile_wake_grants WHERE schedule=?',schedule).confirmed,0)
+})
+
+test('les titres du Bureau se réordonnent uniquement entre voisins et gardent leurs agents',t=>{
+  const {s,api,p,a,dir}=sample(t)
+  const q=s.project(join(dir,'studio')), r=s.project(join(dir,'plans'))
+  s.assignBusinessProject(r.id,p.business_project)
+  const x=s.group(p.id,{name:'Plans'}),y=s.group(p.id,{name:'Coupes'})
+  const sub=s.group(p.id,{name:'Détail',parent:x.id})
+  const move=(scope,ids)=>api.reorderTree({section:'headings',scope,ids})
+  const tops=[q.business_project,p.business_project]
+  const before=s.tree()
+  move('root',tops)
+  const after=s.tree()
+  assert.deepEqual(diffTree(before,after).patch.fields.headingOrder.root,tops)
+  assert.deepEqual(headingLists(after).get('root').map(row=>row.id),tops)
+  move('repos:'+p.business_project,[r.id,p.id])
+  move('groups:'+p.id,[y.id,x.id])
+  const order=s.tree().headingOrder
+  assert.deepEqual(order.root,tops)
+  assert.deepEqual(order['repos:'+p.business_project],[r.id,p.id])
+  assert.deepEqual(order['groups:'+p.id],[y.id,x.id])
+  assert.throws(()=>move('root',[p.id,q.business_project]))
+  assert.throws(()=>move('root',[p.business_project,p.business_project]))
+  assert.throws(()=>move('groups:'+p.id,[sub.id,x.id]))
+  assert.throws(()=>move('repos:'+p.business_project,[p.id,q.id]))
+  assert.throws(()=>move('__proto__',tops))
+  assert.deepEqual(s.tree().headingOrder,order)
+  assert.equal(s.must('agents',a.id).project,p.id)
+  assert.equal(s.must('groups_local',sub.id).parent,x.id)
+  assert.equal(s.must('projects',r.id).business_project,p.business_project)
 })

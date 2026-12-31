@@ -46,14 +46,15 @@ function labelViews(root,key,name,title){
   }
 }
 function conversation(row,name,key){
-  const {order,silent,hidden,activity}=echoes(row)
+  const {order,silent,hidden,activity,mailTurns}=echoes(row)
   const jobs=new Map(row.jobs.map(j=>[j.key,j]))
   const lines=[]
   const steps=(j,events,part,tail)=>publishedSteps(wholeNotes(events),{key:key+'-'+j.key+'-'+part,tail,passive:true})
   for(const m of order){
     if(silent.has(m.id)||hidden.has(m.id))continue
     const mine=m.role==='user'||m.agentMail
-    const split=activity.get(m.job),job=split?.displayJob??jobs.get(m.job)
+    const turn=mailTurns.get(m.id)??m.job
+    const split=activity.get(turn),job=split?.displayJob??jobs.get(turn)
     const prior=split?.before.get(m.id)
     if(prior?.length)lines.push(['before-'+m.id,'<div class="tileProgress transcript">'+steps(job,prior,m.id)+'</div>'])
     const current=mine&&job&&(split?split.last===m.id:!m.meta?.during)
@@ -76,7 +77,7 @@ function conversation(row,name,key){
       const storyHtml=storyParts(m.meta.story,{key:key+'-t'+m.id,live:!m.meta.continues&&working(m.meta.status)}).map(([,h])=>h).join('')
       if(storyHtml)lines.push(['story-'+m.id,'<div class="tileProgress transcript"><div class="story">'+storyHtml+'</div></div>'])
     }
-    if(current&&!job.result&&!done(job)){
+    if((split?split.tailAt===m.id:current)&&!job.result&&!done(job)){
       const events=split?.tail??job.events??[]
       const live=job.phase==='working'
       const detail=steps(job,events,'tail',live?(count,items,start)=>count?

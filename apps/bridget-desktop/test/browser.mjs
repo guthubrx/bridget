@@ -1259,6 +1259,14 @@ async function checkReading(page){
       const probe={key:'lecture',kind:'mission',payload:{},events:[],details:{}}
       const question={id:89980,role:'user',body:'Vérifier le plan',job:probe.key,time:Date.now(),meta:{},files:[]}
       state.f={...original,id:'lecture',hasNewer:true,messages:[question],jobs:[probe]}
+      probe.phase='working'
+      probe.started=Date.now()-600000
+      renderConversation({end:true})
+      if(feed.querySelector('.liveStatus span')?.textContent!=='Démarrage à confirmer'||
+        feed.querySelector('.mine .jobLine strong')?.textContent!=='Démarrage à confirmer')
+        throw Error('Une demande sans trace du tour est présentée comme active.')
+      delete probe.started
+      probe.details.turnObserved=true
       const states=['accepted','working','decision','finished'].map(phase=>{
         probe.phase=phase
         if(phase==='finished'){

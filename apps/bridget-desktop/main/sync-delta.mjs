@@ -12,7 +12,7 @@ const TREE_COLLECTIONS=[
   ['recent',r=>r.key],
   ['agentLabels',r=>r.agent+':'+r.label]
 ]
-const TREE_FIELDS=['prefs','launch','silenio','marks','station','uploadRoomV1','view','remote']
+const TREE_FIELDS=['headingOrder','prefs','launch','silenio','marks','station','uploadRoomV1','view','remote']
 const THREAD_META_FIELDS=[
   'project','agent','target','title','manual','favorite','archived','updated','draft','version',
   'options','handoff','history','kairn','snoozedUntil','unread_mark','unseenReply','unread',
@@ -116,7 +116,7 @@ export function prefixDigest(messages=[]){
     m.meta?.status??'',m.meta?.ended??0,m.meta?.steps??0,
     m.meta?.partial?1:0,m.meta?.silenioRestored?1:0,
     m.files?.length??0,m.results?.length??0,
-    m.meta?.story?m.meta.story.length:0
+    m.meta?.story?m.meta.story.length:0,m.agentMail?.confirmed?1:0
   ])
   return hash16(summary)
 }
