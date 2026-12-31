@@ -428,4 +428,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .contactHistory .historyOrigin { font-size: .8125rem; color: var(--muted); margin-block: 0 16px }
 .contactHistory .contactBody > button { margin-top: 16px }
 .contactHistory .contactBody { padding-bottom: 12px }
+.contactHistory .contactBody > .contactEarlier { margin: 0 0 16px }
+.contactHistory .terminalTurn + .terminalTurn,
+.contactHistory .terminalTurn .story + .mine { margin-top: 20px }
 .contactHistory .emptyHome { min-height: auto }

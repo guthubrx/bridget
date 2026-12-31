@@ -27,6 +27,19 @@ export function journalTime(ts){
   return Number.isFinite(date)&&date>0?date:undefined
 }
 
+// Le terminal enveloppe parfois la réponse dans une liste de questions.
+// Conserver les mots de l'échange, jamais les identifiants de transport.
+function humanText(body){
+  const match=body.trim().match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/)
+  if(!match)return body
+  try{
+    const rows=JSON.parse(match[1])
+    if(Array.isArray(rows)&&rows.length&&rows.every(r=>typeof r?.answer==='string'))
+      return rows.map(r=>[typeof r.question==='string'&&r.question,r.answer].filter(Boolean).join('\n\n')).join('\n\n')
+  }catch{ /* Une réponse mal formée reste consultable dans le terminal. */ }
+  return 'Réponse à consulter dans le terminal.'
+}
+
 function terminalText(entries,human){
   const events=[]
   for(const {event,payload:p,session_id:session,ts} of entries){
@@ -36,9 +49,14 @@ function terminalText(entries,human){
     if(event==='prompt_dispatched'&&p?.from&&p.from!=='human')human=null
     if(event==='turn_start'||event==='user_message'){
       human=p?.from==='human'?{session}:null
-      if(human&&typeof p.body==='string')events.push({type:'question',text:p.body,time:journalTime(ts)})
+      if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time:journalTime(ts)})
     }else if(event==='turn_end')human=null
-    else if(human&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
+    // Une opération terminée fournit un repère, sans commande, sortie ni argument.
+    else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)&&
+      (['completed','failed'].includes(p.status)||p.kind==='file'&&p.write_confirmed===true)){
+      const text=p.kind==='command'?'Commande':p.kind==='file'?'Fichier':'Outil'
+      events.push({type:p.kind==='file'?'file':'tool',kind:p.kind,text,time:journalTime(ts),failed:p.status==='failed'})
+    }else if(human&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
       const text=p?.content??p?.text
       if(typeof text!=='string'||!text)continue
       if(events.at(-1)?.type==='note')events.at(-1).text+=text
@@ -56,7 +74,6 @@ async function recentStart(root,address,before){
   try{
     if(await realpath(dir)!==dir)return 1
     const names=(await readdir(dir)).filter(n=>/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).sort().reverse()
-    let found=0
     const block=Buffer.alloc(128*1024)
     for(const name of names){
       const file=await open(join(dir,name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
@@ -77,7 +94,7 @@ async function recentStart(root,address,before){
             try{e=JSON.parse(line)}catch{continue}
             if(!['turn_start','user_message'].includes(e.event)||e.payload?.from!=='human'||
               !Number.isSafeInteger(e.seq)||e.seq<1||e.seq>=before)continue
-            if(++found===(before===Infinity?1:3))return e.seq
+            return e.seq
           }
         }
       }finally{await file.close()}
@@ -159,8 +176,15 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     const stop=context.stop
     const start=from===1&&!context.identity||context.earlier
       ?await recentStart(bridge.cacheRoot,address,stop??Infinity):from
-    const page=await bridge.read(p,['journal',address,'--from-seq',String(start)],8000)
-    requireThat(page.agent===address&&Array.isArray(page.entries)&&await live()===identity&&check()===address,changed)
+    const readPage=async()=>{
+      const page=await bridge.read(p,['journal',address,'--from-seq',String(start)],8000)
+      requireThat(page.agent===address&&Array.isArray(page.entries)&&await live()===identity&&check()===address,changed)
+      return page
+    }
+    // Une coupure en pleine lecture ne doit ni perdre ni dupliquer le début de page.
+    let page=await readPage()
+    if(page.notices?.some(n=>/^(journal_ended_before_snapshot|fragment_missing|journal_read_error)(:|$)/.test(n)))
+      page=await readPage()
     const next=page.next_seq??(page.entries.length?page.entries.at(-1).seq+1:start)
     requireThat(Number.isSafeInteger(next)&&next>=start&&(!page.entries.length||next>start),changed)
     const limited=page.notices?.some(n=>String(n).startsWith('excerpt_limit:'))===true
@@ -175,6 +199,13 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     context={...context,identity,human,earlier:false}
     if(!stop)data.live=true
   }
-  if(data.more||data.live)data.cursor=remember(bridge,{...context,next:data.next})
+  // Un contrôle sans nouveauté ne doit pas épuiser le cache des autres
+  // onglets. Conserver le repère actif tant que la position ne change pas.
+  if(data.live&&cursor&&data.next===from){
+    const pages=cursors.get(bridge)
+    pages.delete(cursor)
+    pages.set(cursor,context)
+    data.cursor=cursor
+  }else if(data.more||data.live)data.cursor=remember(bridge,{...context,next:data.next})
   return data
 }

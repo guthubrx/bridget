@@ -151,3 +151,70 @@ test('terminal local sans annonce : lecture liée au dossier réel, suivi puis c
   b.localTerminal=async()=>({root:'/ailleurs',instance})
   assert.equal((await read()).unavailable,true)
 })
+
+test('un terminal repris remonte le tour précédent sans bloquer la suite ni exposer les commandes',async t=>{
+  const {mkdtemp,writeFile,rm,mkdir,realpath}=await import('node:fs/promises')
+  const {tmpdir}=await import('node:os')
+  const {join}=await import('node:path')
+  const {b,read,a,p}=fixture()
+  b.cacheRoot=await realpath(await mkdtemp(join(tmpdir(),'bridget-terminal-')))
+  t.after(()=>rm(b.cacheRoot,{recursive:true,force:true}))
+  const dir=join(b.cacheRoot,'sessions',a.address)
+  await mkdir(dir,{recursive:true})
+  const q=(seq,body)=>({seq,session_id:'s',event:'turn_start',payload:{from:'human',body}})
+  const update=(seq,payload)=>({seq,session_id:'s',event:'update',payload})
+  const rows=[q(1,'Début'),q(2,'Question précédente'),update(3,{kind:'text',content:'Avant'}),
+    q(4,'Reprends'),update(5,{kind:'command',text:'privé',detail:'item/started'}),
+    update(6,{kind:'command',item_id:'a',status:'completed',text:'privé',output_tail:'secret'}),
+    update(7,{kind:'text',content:'Après'})]
+  await writeFile(join(dir,'2026-12-31.jsonl'),rows.map(v=>JSON.stringify(v)+'\n').join(''))
+  b.rosterRows=async()=>[{agent_id:a.address,communication_project:{root:p.root,host:localHost},
+    mode:'cli',state:'busy',host:localHost,transport:'unix'}]
+  b.read=async(_,args)=>{
+    if(args[1]==='history')return {agent:a.address,unassigned:true}
+    const from=Number(args[3]),entries=rows.filter(v=>v.seq>=from).slice(0,1)
+    return {agent:a.address,next_seq:from+entries.length,entries,complete:from>=7,notices:from<7?['excerpt_limit: suite']:[]}
+  }
+  const first=await read()
+  assert.equal(first.events[0].text,'Reprends')
+  const before=await read({cursor:first.earlier,from:1})
+  assert.equal(before.events[0].text,'Question précédente')
+  assert.ok(before.earlier)
+  const next=page=>read({cursor:page.cursor,from:page.next})
+  const start=await next(first)
+  const done=await next(start)
+  assert.equal(done.events[0].kind,'command')
+  assert.doesNotMatch(JSON.stringify([start,done]),/privé|secret/)
+  const end=await next(before)
+  assert.equal(end.more,false)
+  assert.deepEqual(end.events.map(e=>e.text),['Avant'])
+  const last=await next(done)
+  assert.equal(last.events[0].text,'Après')
+  assert.equal((await next(last)).cursor,last.cursor)
+})
+
+test('réponse du terminal lisible, opérations confirmées et reprise du même extrait après une coupure',async()=>{
+  const {b,read,a,p}=fixture()
+  b.rosterRows=async()=>[{agent_id:a.address,communication_project:{root:p.root,host:localHost},
+    mode:'cli',state:'busy',host:localHost,transport:'unix'}]
+  const reply=JSON.stringify([{question:'Quelle variante ?',answer:'La seconde.',questionItemId:'privé'}])
+  const entries=[
+    {seq:1,event:'user_message',payload:{from:'human',body:'<send_user_message_question_reply>\n'+reply+'\n</send_user_message_question_reply>'}},
+    {seq:2,event:'update',payload:{kind:'file',text:'/privé',write_confirmed:true}},
+    {seq:3,event:'update',payload:{kind:'tool',status:'running',text:'privé'}},
+    {seq:4,event:'update',payload:{kind:'tool',status:'completed',text:'privé'}},
+    {seq:5,event:'update',payload:{kind:'command',status:'failed',output_tail:'privé'}}]
+  let calls=0
+  b.read=async(_,args)=>{
+    if(args[1]==='history')return {agent:a.address,unassigned:true}
+    assert.equal(args[3],'1')
+    if(!calls++)return {agent:a.address,entries:entries.slice(0,1),complete:false,notices:['journal_ended_before_snapshot']}
+    return {agent:a.address,entries,complete:true}
+  }
+  const r=await read()
+  assert.equal(calls,2)
+  assert.equal(r.partial,false)
+  assert.deepEqual(r.events.map(e=>e.text),['Quelle variante ?\n\nLa seconde.','Fichier','Outil','Commande'])
+  assert.equal(r.events.at(-1).failed,true)
+  assert.doesNotMatch(JSON.stringify(r),/privé|send_user_message/)
+})
