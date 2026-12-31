@@ -12,7 +12,7 @@ const TREE_COLLECTIONS=[
   ['recent',r=>r.key],
   ['agentLabels',r=>r.agent+':'+r.label]
 ]
-const TREE_FIELDS=['prefs','launch','silenio','marks','station','uploadRoomV1','view','remote']
+const TREE_FIELDS=['headingOrder','prefs','launch','silenio','marks','station','uploadRoomV1','view','remote']
 const THREAD_META_FIELDS=[
   'project','agent','target','title','manual','favorite','archived','updated','draft','version',
   'options','handoff','history','kairn','snoozedUntil','unread_mark','unseenReply','unread',

@@ -19,7 +19,7 @@ import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 import { silenioDetected } from './silenio-ui.mjs'
 import { updateRows,resetRows } from './feed.mjs'
-import { primaryGroups,threadActivity,readingScopes,matchesActivity } from './sidebar-state.mjs'
+import { headingLists,primaryGroups,threadActivity,readingScopes,matchesActivity } from './sidebar-state.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
@@ -369,7 +369,7 @@ function labelBranch(lbl,tree,depth=0){
     return sub?'<div class="treeNode">'+sub+'</div>':''
   }).join(''):''
   const dndAttrs=!s.offline?' data-dnd-label="'+esc(lbl.id)+'" data-parent-label="'+esc(lbl.parent||'')+'" data-open="'+(open?'1':'0')+'"':''
-  const tip=(open?'Replier ':'Déplier ')+labelPath(s.labels,lbl.id)+'. Glisser-déposer pour réordonner ou imbriquer.'
+  const tip=(open?'Replier ':'Déplier ')+labelPath(s.labels,lbl.id)+'. Glissez un dossier sur le bord pour le réordonner, au centre pour l’imbriquer.'
   return '<div class="folder team'+(depth===0?' rootLabel':'')+'"><div class="gRow"'+rightMenu('label',lbl.id)+dndAttrs+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="foldLabel" data-id="'+lbl.id+'" data-tip="'+esc(tip)+'">'+
     '<i class="arrow"></i>'+emblem(s,stationNow,'label',lbl.id,'Folder')+'<span class="nm">'+esc(lbl.name)+'</span>'+readingDot('label',lbl.id)+'</button>'+
@@ -379,35 +379,41 @@ function labelBranch(lbl,tree,depth=0){
     '</div>'+
     (open&&childrenHtml?'<div class="treeBranch'+(depth>=3?' deep':'')+'">'+childrenHtml+'</div>':'')+'</div>'
 }
-function branch(p,g=null){
+function headingAttrs(scope,id){
+  return s.offline?'':' data-dnd-heading="'+esc(id)+'" data-heading-scope="'+esc(scope)+'"'
+}
+function branch(p,lists,scope,id,g=null){
   const node=g||p
   const type=g?'group':'project'
   const open=remote()?(expanded[node.id]??!node.collapsed):!node.collapsed
   const name=g?path(g):p.name+' · '+p.root
-  const children=s.groups.filter(v=>v.project===p.id&&v.parent===(g?.id||null))
+  const childScope='groups:'+p.id+(g?':'+g.id:'')
+  const children=lists.get(childScope)||[]
+  const child=v=>branch(p,lists,childScope,v.id,v.node)
   const profiles=agents(p).filter(a=>!a.quick_access&&!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
-  if(onlyPinned&&!profiles.length&&!children.some(v=>branch(p,v)))return ''
+  if(onlyPinned&&!profiles.length&&!children.some(child))return ''
   const childrenHtml=open?profiles.sort(byPosition).map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels(),projectList:true})+'</div>').join('')+
-    children.map(v=>{const h=branch(p,v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
-  const tip=(open?'Replier ':'Déplier ')+name+'. Clic droit pour classer les agents ou créer un sous-groupe.'
-  return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+'>'+
+    children.map(v=>{const h=child(v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
+  const tip=(open?'Replier ':'Déplier ')+name+'. Glissez pour réordonner. Clic droit pour classer les agents ou créer un sous-groupe.'
+  return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+headingAttrs(scope,id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="'+(g?'foldGroup':'foldProject')+'" data-id="'+node.id+'" data-tip="'+esc(tip)+'">'+
     '<i class="arrow"></i>'+(emblem(s,stationNow,type,node.id,g?'Folder':'Layers'))+
     '<span class="nm">'+esc(node.name)+'</span>'+readingDot(type,node.id)+'</button>'+
     (g?contextButton(type,node.id,node.name):button('context','Plus','','Ajouter un agent ou un groupe dans '+node.name+'. Choisir une action avant toute création.','plus',type+':'+p.id))+'</div>'+
     (open?'<div class="branch treeBranch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
 }
-function businessProjectBranch(bp){
-  const repos=s.projects.filter(p=>p.business_project===bp.id)
+function businessProjectBranch(bp,lists){
+  const scope='repos:'+bp.id
+  const repos=lists.get(scope).map(row=>row.node)
   if(!repos.length)return ''
   // La création donne le même nom au dossier et à son projet métier.
-  if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0])
+  if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0],lists,'root',bp.id)
   const open=remote()?(expanded['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
-  const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p)+'</div>').join(''):''
+  const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p,lists,scope,p.id)+'</div>').join(''):''
   const total=repos.reduce((n,p)=>n+agents(p).filter(a=>!a.quick_access&&matchesPin(a)).length,0)
   if(onlyPinned&&!total)return ''
-  return '<div class="folder project bpFolder"><div class="gRow"'+rightMenu('bp',bp.id)+'>'+
-    '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires.">'+
+  return '<div class="folder project bpFolder"><div class="gRow"'+rightMenu('bp',bp.id)+headingAttrs('root',bp.id)+'>'+
+    '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires. Glissez pour réordonner.">'+
     '<i class="arrow"></i><span class="entity-ico">'+emblem(s,stationNow,'bp',bp.id,'Layers')+'</span><span class="nm">'+esc(bp.name)+'</span>'+readingDot('bp',bp.id)+'</button>'+
     contextButton('bp',bp.id,bp.name)+(total>0?'<span class="folderCount">'+total+'</span>':'')+'</div>'+
     (open?'<div class="treeBranch">'+inner+'</div>':'')+'</div>'
@@ -680,13 +686,11 @@ export function navigation(){
       if(!s.offline)bodyParts.push(['new-label-btn',button('newLabel','FolderPlus','Nouveau dossier','Créer un dossier global à la racine.','fill navTool','')])
       bodyParts.push(['federated-others',federated('',true)])
     }else{
-      const bps=s.businessProjects||[]
-      const covered=new Set()
-      for(const bp of bps){
-        for(const p of s.projects)if(p.business_project===bp.id)covered.add(p.id)
-        bodyParts.push(['bp:'+bp.id,businessProjectBranch(bp)])
+      const lists=headingLists(s)
+      for(const {node,kind,id} of lists.get('root')||[]){
+        const html=kind==='bp'?businessProjectBranch(node,lists):branch(node,lists,'root',id)
+        bodyParts.push([kind+':'+id,html])
       }
-      for(const p of s.projects)if(!covered.has(p.id))bodyParts.push(['proj:'+p.id,branch(p)])
       bodyParts.push(['federated-others',federated('',true)])
       if(s.projects.length>1)bodyParts.push(['manage-bp-btn',button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool')])
     }
@@ -745,8 +749,8 @@ export function navigation(){
     if(changed&&!scoped&&!s.offline&&!onlyPinned){
       attachSidebarDnd(nav(),{
         state:s,selectedIds,selectedFrom,visibleOrder:visibleAgentOrder,
-        onSort:async(section,ids)=>{
-          try{await api.reorderTree({section,ids});await go('refresh')}
+        onSort:async(section,ids,scope)=>{
+          try{await api.reorderTree({section,ids,scope});await go('refresh')}
           catch(error){fail(error)}
         },
         onSpringOpen:async lid=>{

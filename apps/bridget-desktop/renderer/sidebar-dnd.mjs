@@ -88,9 +88,9 @@ export function computeInsertList(existing,movingRefs,anchorRef,pos){
   return rest
 }
 
-export function dropZoneForFolder(relY,isOpen){
+export function dropZoneForFolder(relY,isOpen,kind='agent'){
   if(relY<0.26)return {mode:'before',intoFolder:false}
-  if(relY>0.74)return isOpen?{mode:'after',intoFolder:true,pos:'start'}:{mode:'after',intoFolder:false}
+  if(relY>0.74)return isOpen&&kind==='agent'?{mode:'after',intoFolder:true,pos:'start'}:{mode:'after',intoFolder:false}
   return {mode:'inside',intoFolder:true,pos:'end'}
 }
 
@@ -137,13 +137,63 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
     host.querySelectorAll('.dragging').forEach(el=>el.classList.remove('dragging'))
   }
 
+  // Le titre démarre le geste. Toute la branche ouverte reçoit le dépôt
+  // pour permettre de passer après son dernier enfant sans la refermer.
+  for(const row of host.querySelectorAll('[data-dnd-heading]')){
+    const {dndHeading:id,headingScope:scope}=row.dataset
+    const folder=row.parentElement
+    const accepts=()=>activeDrag?.kind==='heading'&&activeDrag.scope===scope&&activeDrag.id!==id
+    const position=e=>{
+      const rect=row.getBoundingClientRect()
+      return e.clientY<rect.top+rect.height/2?'before':'after'
+    }
+    row.draggable=true
+    row.ondragstart=e=>{
+      activeDrag={kind:'heading',scope,id}
+      e.dataTransfer.effectAllowed='move'
+      e.dataTransfer.setData('text/plain',row.querySelector('.nm').textContent)
+      setDragGhost(e,row.querySelector('.nm').textContent,1)
+      requestAnimationFrame(()=>row.classList.add('dragging'))
+    }
+    row.ondragend=cleanup
+    folder.ondragover=e=>{
+      if(!accepts())return
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect='move'
+      const pos=position(e)
+      const marker=pos==='before'?row:folder
+      if(lastDrop!==marker||!marker.classList.contains('drop-'+pos)){
+        clearDrop()
+        marker.classList.add('drop-'+pos)
+        lastDrop=marker
+      }
+    }
+    folder.ondragleave=e=>{
+      if((lastDrop===folder||lastDrop===row)&&!folder.contains(e.relatedTarget))clearDrop()
+    }
+    folder.ondrop=e=>{
+      if(!accepts())return
+      e.preventDefault()
+      e.stopPropagation()
+      const current=activeDrag
+      const rows=[...host.querySelectorAll('[data-dnd-heading]')].filter(n=>n.dataset.headingScope===scope)
+      const list=rows.map(n=>({kind:'heading',id:n.dataset.dndHeading}))
+      const pos=position(e)
+      cleanup()
+      if(!list.some(ref=>ref.id===current.id))return
+      const ids=computeInsertList(list,[current],{kind:'heading',id},pos).map(ref=>ref.id)
+      if(ids.some((key,i)=>list[i].id!==key))onSort('headings',ids,scope)
+    }
+  }
+
   for(const row of host.querySelectorAll('.aRow[data-dnd-agent]')){
     const aid=row.dataset.dndAgent
     const parentLabel=row.dataset.parentLabel||null
     const isUngrouped=row.dataset.ungrouped==='1'
     const {orderSection,orderScope}=row.dataset
     const sameList=()=>orderScope&&activeDrag?.scope===orderScope
-    const accepts=()=>activeDrag&&(!orderScope||sameList()||isUngrouped&&activeDrag.kind==='agent'&&!activeDrag.scope)
+    const accepts=()=>activeDrag&&activeDrag.kind!=='heading'&&(!orderScope||sameList()||isUngrouped&&activeDrag.kind==='agent'&&!activeDrag.scope)
       &&!(activeDrag.kind==='agent'&&activeDrag.ids.includes(aid))
     row.draggable=true
     row.ondragstart=e=>{
@@ -234,7 +284,7 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
     }
     row.ondragend=cleanup
     row.ondragover=e=>{
-      if(!activeDrag)return
+      if(!activeDrag||activeDrag.kind==='heading')return
       if(activeDrag.kind==='label'&&descendantsOf(state.labels,activeDrag.labelId).has(lid)){
         clearDrop();row.classList.add('drop-invalid');return
       }
@@ -242,11 +292,12 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
       if(e.dataTransfer)e.dataTransfer.dropEffect=activeDrag.kind==='agent'&&e.altKey?'copy':'move'
       const rect=row.getBoundingClientRect()
       const rel=(e.clientY-rect.top)/Math.max(1,rect.height)
-      const {mode}=dropZoneForFolder(rel,isOpen)
-      if(lastDrop!==row||!row.classList.contains('drop-'+mode)){
+      const {mode}=dropZoneForFolder(rel,isOpen,activeDrag.kind)
+      const marker=mode==='after'&&activeDrag.kind==='label'?row.parentElement:row
+      if(lastDrop!==marker||!marker.classList.contains('drop-'+mode)){
         clearDrop()
-        row.classList.add('drop-'+mode)
-        lastDrop=row
+        marker.classList.add('drop-'+mode)
+        lastDrop=marker
       }
       if(mode==='inside'&&!isOpen){
         if(springTarget!==lid){
@@ -257,11 +308,11 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
       }else clearSpring()
     }
     row.ondrop=e=>{
-      if(!activeDrag)return
+      if(!activeDrag||activeDrag.kind==='heading')return
       e.preventDefault()
       const rect=row.getBoundingClientRect()
       const rel=(e.clientY-rect.top)/Math.max(1,rect.height)
-      const zone=dropZoneForFolder(rel,isOpen)
+      const zone=dropZoneForFolder(rel,isOpen,activeDrag.kind)
       const copy=Boolean(e.altKey)
       const current=activeDrag
       cleanup()
@@ -278,12 +329,12 @@ export function attachSidebarDnd(host,{state,selectedIds,selectedFrom,visibleOrd
   const tail=host.querySelector('[data-root-tail]')
   if(tail){
     tail.ondragover=e=>{
-      if(!activeDrag)return
+      if(!activeDrag||activeDrag.kind==='heading')return
       e.preventDefault()
       if(lastDrop!==tail){clearDrop();clearSpring();tail.classList.add('drop-after');lastDrop=tail}
     }
     tail.ondrop=e=>{
-      if(!activeDrag)return
+      if(!activeDrag||activeDrag.kind==='heading')return
       e.preventDefault()
       const current=activeDrag
       cleanup()

@@ -3,7 +3,7 @@ import {checkDraft,checkInstructions,checkHandoff} from '../renderer/text-size.m
 import { installPersonalWakes } from './personal-wake.mjs'
 import { identifyMail } from './personal-inbox.mjs'
 import { installProfileAddresses } from './profile-addresses.mjs'
-import {readingScopes} from '../renderer/sidebar-state.mjs'
+import {headingLists,readingScopes} from '../renderer/sidebar-state.mjs'
 import {waitingStates} from '../renderer/turn-states.mjs'
 import {guardText} from '../renderer/secret-text.mjs'
 import { DatabaseSync } from 'node:sqlite'
@@ -616,7 +616,29 @@ export class Store {
       return true
     })
   }
-  reorderTree({section,ids,parent=null,moving=null,order=null,items=[],removeFromLabel=null,unclassify=false,copy=false}){
+  reorderTree({section,ids,scope,parent=null,moving=null,order=null,items=[],removeFromLabel=null,unclassify=false,copy=false}){
+    if(section==='headings'){
+      return this.transaction(()=>{
+        const lists=headingLists({
+          projects:this.all('SELECT id,business_project FROM projects'),
+          businessProjects:this.all('SELECT id FROM business_projects'),
+          groups:this.all('SELECT id,project,parent FROM groups_local')
+        })
+        const neighbors=new Set(lists.get(scope)?.map(row=>row.id))
+        requireThat(Array.isArray(ids)&&ids.length>=2&&ids.length===neighbors.size&&
+          new Set(ids).size===ids.length&&ids.every(id=>neighbors.has(id)),
+        'La liste a changé. Actualisez le classement.')
+        const saved=this.pref('headingOrder')
+        const order={}
+        for(const [key,rows] of lists){
+          if(!saved[key])continue
+          const present=new Set(rows.map(row=>row.id))
+          order[key]=saved[key].filter(id=>present.has(id))
+        }
+        this.setPref('headingOrder',{...order,[scope]:ids})
+        return {updated:ids.length}
+      })
+    }
     if(section!==undefined){
       requireThat(['quick','project','unclassified','branches'].includes(section)&&Array.isArray(ids)
         &&ids.length>=2&&ids.length<=500&&new Set(ids).size===ids.length,'Classement invalide.')
@@ -836,6 +858,7 @@ export class Store {
     const queued=waitingStates.map(value=>"'"+value+"'").join(',')
     return {
       snoozed:this.all('SELECT id,agent,title,project,favorite,updated,snoozed_until FROM threads WHERE archived=0 AND snoozed_until>? ORDER BY snoozed_until,rowid',now),
+      headingOrder:this.pref('headingOrder'),
       projects:this.all('SELECT * FROM projects ORDER BY rowid'),
       businessProjects:this.all('SELECT * FROM business_projects ORDER BY rowid'),
       groups:this.all('SELECT * FROM groups_local ORDER BY rowid'),
