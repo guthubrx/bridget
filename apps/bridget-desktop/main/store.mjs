@@ -1,3 +1,4 @@
+import {lastProgress,progressDelay} from '../renderer/message-state.mjs'
 import {checkFileCount} from '../renderer/piece-limits.mjs'
 import {checkDraft,checkInstructions,checkHandoff} from '../renderer/text-size.mjs'
 import { installPersonalWakes } from './personal-wake.mjs'
@@ -1170,6 +1171,10 @@ export class Store {
       this.run(`UPDATE jobs SET phase=?,task=?,remoteId=?,child=?,events=?,details=?,ended=?,result=? WHERE key=?`,
         phase,task??old.task,remoteId??old.remoteId,child??old.child,json(events??old.events),json({...old.details,...details}),
         terminal.has(phase)?Date.now():null,result,key)
+      if(old.details.watch&&(!['working','accepted'].includes(phase)||details.waiting)){
+        this.run("UPDATE jobs SET details=json_remove(details,'$.watch') WHERE key=?",key)
+        this.run('UPDATE alerts SET seen=1 WHERE id=?',key+':silence')
+      }
       if(['decision','failed','refused'].includes(phase)){
         this.run('UPDATE threads SET snoozed_until=0 WHERE id=? AND snoozed_until>0',old.thread)
       }
@@ -1228,6 +1233,8 @@ export class Store {
     let events=j.events
     if(page){
       if(page.turnObserved)details.turnObserved=true
+      if(page.activityAt>Math.max(j.started,details.lastActivity||0)&&page.activityAt<=Date.now())
+        details.lastActivity=page.activityAt
       details.next=Math.max(details.next||0,page.next)
       // Un résultat abrégé concerne cette commande seule. L'ancien indicateur
       // mélangeait les deux cas, on le conserve pour les copies historiques.
@@ -1256,6 +1263,32 @@ export class Store {
     if(!changed&&json(details)===json(j.details))return false
     this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json(details),j.key)
     return this.conclude(j.key)||changed||details.turnObserved!==j.details.turnObserved||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
+  }
+  // Un état de suivi est réversible. Ne jamais en déduire une annulation,
+  // une remise ou une fin de travail. Un seul avis par demande, même après reprise.
+  reviewProgress(source,verified,now=Date.now()){
+    if(!this.db.isOpen||source?.kind!=='mission')return false
+    const j=this.job(source.key)
+    if(!j||j.task!==source.task||j.child!==source.child||j.remoteId!==source.remoteId||
+        j.details.round!==source.details.round||j.phase!==source.phase||!['working','accepted'].includes(j.phase))return false
+    const d=j.details,at=lastProgress(j,now),age=now-at
+    const started=d.lastActivity||j.events.some(e=>e.time>=j.started&&e.time<=now)
+    const kind=!verified?'receipt':d.journalUnavailable||d.journalPending?'journal':started?'quiet':'start'
+    const watch=age>=progressDelay&&!d.waiting&&!d.pending?.length&&!d.quotaWait&&!['result_available','completed','succeeded'].includes(d.receipt)
+      ?{kind,at,alert:age>=600000}:null
+    if(json(d.watch??null)===json(watch))return false
+    return this.transaction(()=>{
+      const id=j.key+':silence'
+      if(watch?.alert&&!d.watch?.alert){
+        const body=kind==='start'?'Démarrage non confirmé depuis dix minutes.':
+          kind==='quiet'?'Aucune activité reçue depuis dix minutes.':'Suivi incomplet depuis la dernière activité.'
+        this.notify(id,j.thread,body+' Le suivi reste actif. Aucun renvoi.')
+      }else if(!watch?.alert&&d.watch?.alert)this.run('UPDATE alerts SET seen=1 WHERE id=?',id)
+      if(watch)d.watch=watch
+      else delete d.watch
+      this.run('UPDATE jobs SET details=? WHERE key=?',json(d),j.key)
+      return true
+    })
   }
   notify(id,thread,body){
     const category=id.endsWith(':decision')?'permission':id.endsWith(':finished')?'resultat':'incident'

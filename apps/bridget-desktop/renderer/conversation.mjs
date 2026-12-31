@@ -1,6 +1,6 @@
 import {contactSection,mountContactHistory} from './contact-history.mjs'
 import {secondsLabel} from './limit-values.mjs'
-import {pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
+import {watchLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
@@ -221,11 +221,13 @@ export function liveStatus(j,count=0){
   const machine=j.details.machine
   const station=machine==='monordinateur'?'Mac':machine&&displayMachine(machine)
   const info=[station,count&&count+(count===1?' opération':' opérations')].filter(Boolean).join(' - ')
-  const state=count?'':pendingStart(j)
+  const watch=watchLabel(j)
+  const state=watch==='Sans nouvelle'?'Dernière activité à '+hour(j.details.watch.at):
+    watch||(count?'':pendingStart(j))
   const text=(state||(j.details.waiting?'Attente des sous-agents':'Réflexion en cours'))+(info?' ('+info+')':'')
-  const clock=Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
+  const clock=!watch&&Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
   const tag=count?'summary':'div'
-  return '<'+tag+' class="storyNow '+(state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
+  return '<'+tag+' class="storyNow '+(watch?'isQuiet ':state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
     '<i></i><span>'+esc(text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
 }
 // Les phrases coupent le journal en groupes. Les bornes sont les numéros
@@ -380,6 +382,9 @@ function active(j){
 const hour=ts=>new Date(ts).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})
 let echo=echoes({messages:[],jobs:[]})
 // Le statut suit la demande. Les motifs et les actions restent sous la bulle.
+export function deferredStatus(){
+  return '<span class="jobLine" role="status" data-tip="Consigne enregistrée pour le prochain tour. Inutile de la renvoyer.">'+icon('Clock3',13)+'<strong>En file</strong></span>'
+}
 export function bubbleStatus(j){
   if(!j)return ''
   const problem=messageLabel(j)==='Bloqué'
@@ -412,7 +417,7 @@ function wakeNote(j){
 }
 function userTime(m){
   const received=echo.readAt.get(m.id)
-  if(!received&&!echo.waiting.has(m.id))return messageTime(m.time)
+  if(!received&&(!echo.waiting.has(m.id)||m.meta?.during==='next'))return messageTime(m.time)
   return '<div class="line wrap"><span class="msgTime">Envoyé à '+messageTime(m.time)+'</span>'+
     (received?'<span class="msgTime">Reçu dans le fil à '+messageTime(received)+'</span>':'')+'</div>'
 }
@@ -437,9 +442,9 @@ function display(m){
   const prior=split?.before.get(m.id)
   const steps=prior?.length?recordedSteps(j,wholeNotes(prior),{key:j.key+'-before-'+m.id}):''
   const showJob=j&&(split?split.last===m.id:!m.meta?.during)
-  const status=showJob?bubbleStatus(j):''
+  const status=showJob?bubbleStatus(j):m.meta?.during==='next'&&echo.waiting.has(m.id)?deferredStatus():''
   const showTail=split?split.tailAt===m.id:showJob
-  const queueTitle=echo.waiting.values().next().value===m.id
+  const queueTitle=m.meta?.during!=='next'&&echo.waiting.values().next().value===m.id
     ?'<div class="day">'+icon('Clock3',14)+'Envoi · En file</div>':''
   const body=userProse(requestBody(m,m.body),m.files)
   const toggle=body?button('foldMessage','ChevronUp','','Réduire le message','small foldMessage',m.id,
