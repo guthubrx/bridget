@@ -6,6 +6,11 @@ description: "Communiquer, déléguer, consulter les quotas restants (`usage`) e
 
 # Communication et orchestration Bridget
 
+## Mon nom et mon identifiant Bridget
+
+Pour te présenter, appelle une seule fois `bridget_status` sans argument. Réponds avec `self.display_name` et `self.agent_id`. Le nom actuel prime sur celui du démarrage. Si tu as déjà le résultat de `bridget_who` pour cette demande, lis directement `self` sur la première page. Une fiche `parent` désigne le parent d’un sous-agent sans identité propre.
+Si ta session utilise un ancien outil sans ce champ, exécute `bridget whoami --json` dans son terminal. Si le lien manque ou que le nom est indisponible, dis-le et donne seulement les éléments confirmés. Ne parcours pas les pages, les processus ou les journaux pour deviner ton identité. Poursuis le travail demandé.
+
 ## Commandes directes `/bridget ...` (exécution immédiate)
 
 Quand l’utilisateur invoque `/bridget <sous-commande>` (`usage`, `status`, `who`, `updates`), **arrêter immédiatement la lecture de ce fichier ici** (ne pas lire les sections suivantes) et exécuter directement la sous-commande demandée. Vérifier une seule fois la liste des outils chargés, puis choisir une seule route : l'outil MCP s'il est présent, sinon la CLI. Ne jamais appeler un outil absent ni essayer des variantes de nom :

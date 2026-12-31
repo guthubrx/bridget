@@ -632,6 +632,7 @@ fn run_with_args(args: Vec<String>) {
         "hook" => cmd_hook(&args[2..]),
         "install-hooks" => cmd_install_hooks(&args[2..]),
         "reply" => cmd_reply(&args[2..]),
+        "whoami" => cmd_whoami(&args[2..]),
         "who" => cmd_who(&args[2..]),
         "agents" => cmd_agents(&args[2..]),
         "discover" => cmd_discover(),
@@ -1243,6 +1244,7 @@ fn print_usage() {
            domain <N> | --reset   Change le domaine de l'agent courant\n  \
            dnd [off]              Ne pas déranger [--duration 30m]\n  \
            install-hooks          Installe la détection auto du modèle (Claude)\n  \
+           whoami [--json]        Nom actuel et identifiant de ma session Bridget\n  \
            who [--domain <D>]     Même projet ; --global explicite [--project-root RACINE]\n  \
            agents [--json]        Idem, format machine [--domain <D>] [--global] [--project-root RACINE]\n  \
            status                 Santé du daemon\n  \
@@ -8761,6 +8763,36 @@ fn filter_who_agents(agents: Vec<AgentInfo>, include_all: bool) -> (Vec<AgentInf
         }
     }
     (visible, hidden)
+}
+
+fn cmd_whoami(args: &[String]) {
+    let json = match args {
+        [] => false,
+        [arg] if arg == "--json" => true,
+        _ => exit_argument_error("usage: bridget whoami [--json]"),
+    };
+    let identity = resolve_command_identity("whoami");
+    // Authentifier la session, y compris si elle n'a pas encore annoncé de projet.
+    let response = crate::communication::client::directory_request(
+        Some((&identity.name, &identity.instance_id)),
+        &socket_path(),
+        bridget_transport::protocol::CommunicationDirectoryScope::Global,
+        None,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("bridget whoami: {error}");
+        crate::cli_table::exit(1)
+    });
+    let DaemonToWrapper::CommunicationDirectory { agents, .. } = response else {
+        unreachable!("réponse validée par le client")
+    };
+    let card = identity.public_card(agents.iter().map(|entry| &entry.agent));
+    if json {
+        println!("{card}");
+    } else {
+        let name = card["display_name"].as_str().unwrap_or("Nom indisponible");
+        println!("{name} ({})", identity.name);
+    }
 }
 
 fn cmd_who(args: &[String]) {
