@@ -90,6 +90,7 @@ def main():
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
     wrapper = None
+    desktop = None
     attach = None
     attached = bytearray()
     observer = None
@@ -103,7 +104,7 @@ def main():
     # Session 149 : l'alias de socket du serveur Codex n'est plus dans
     # BRIDGET_HOME. Il vit dans /tmp/bridget-codex-<uuid>/s.sock, répertoire
     # privé que le wrapper possède jusqu'à l'arrêt de SON serveur. Le harnais
-    # retrouve le chemin par l'argument --listen du fils direct du wrapper, et
+    # retrouve --listen sur le serveur du service indépendant et
     # garde chaque alias vu pour prouver sa disparition.
     alias_seen = set()
     alias_scan_at = [0.0]
@@ -115,9 +116,11 @@ def main():
             return []
         listing = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
         found = []
+        children = {row[0] for line in listing.splitlines()
+            if len(row := line.split(None, 2)) == 3 and row[1] == wrapper_pid}
         for line in listing.splitlines():
             fields = line.split(None, 2)
-            if len(fields) == 3 and fields[1] == wrapper_pid and "app-server" in fields[2]:
+            if len(fields) == 3 and fields[1] in children and "app-server" in fields[2]:
                 match = re.search(r"--listen unix://(\S+)", fields[2])
                 if match:
                     found.append(pathlib.Path(match.group(1)))
@@ -462,15 +465,65 @@ def main():
         if not live:
             until(lambda: probe.Fixture.count >= 1, "tour humain transmis par TUI")
             if "--human-busy" in sys.argv:
-                queued_issue = cli("send", "--to", "90000000-0000-4000-8000-000000000001", "--from", "90000000-0000-4000-8000-000000000002",
-                    "--id", "queued090", "--issued-at", str(int(time.time())), "--issuer-scope", "fixture_090_queue_scope", "QUEUED-090")
-                assert "in_flight" in queued_issue, queued_issue
+                if "--two-views" in sys.argv:
+                    os.close(master)
+                    os.close(slave)
+                    wrapper.wait(timeout=6)
+                    wrapper = None
+                    master, slave = os.openpty()
+                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+                    assert socket_path.exists()
+                    print("terminal_detached_during_turn", flush=True)
+                if "--desktop" in sys.argv:
+                    desktop = subprocess.Popen([os.environ.get("BRIDGET_DESKTOP_TEST_LINK", str(pathlib.Path(bridget).with_name("bridget-desktop-link")))],
+                        env=environment, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+                    desktop.stdin.write(b"90000000-0000-4000-8000-000000000004\n")
+                    desktop.stdin.flush()
+                    def frame():
+                        assert select.select([desktop.stdout], [], [], 8)[0], "liaison du Bureau muette"
+                        return json.loads(desktop.stdout.readline())
+                    assert frame().get("ready")
+                    request = {"action": "bridget_send", "id": 1, "args": {
+                        "to": "90000000-0000-4000-8000-000000000001", "reply": True, "reply_timeout": 0,
+                        "id": "90000000-0000-4000-8000-000000000005", "issued_at": int(time.time()), "body": "QUEUED-090"}}
+                    desktop.stdin.write((json.dumps(request) + "\n").encode())
+                    desktop.stdin.flush()
+                    response = frame()
+                    while response.get("id") != 1:
+                        response = frame()
+                    assert not response.get("error"), response
+                    assert response["data"]["status"] == "in_flight", response
+                    print("desktop_send_in_flight", flush=True)
+                else:
+                    queued_issue = cli("send", "--to", "90000000-0000-4000-8000-000000000001", "--from", "human",
+                        "--id", "90000000-0000-4000-8000-000000000005", "--issued-at", str(int(time.time())), "--issuer-scope", "fixture_090_queue_scope", "QUEUED-090")
+                    assert "in_flight" in queued_issue, queued_issue
                 assert probe.Fixture.count == 1, "tour Bridget concurrent avec le tour humain bloqué"
-                assert not any(b'"message_id":"queued090"' in p.read_bytes() for p in (state / "sessions").rglob("*.jsonl")), "ACK/journal de tour fabriqué avant consommation"
+                assert not any(b'"message_id":"90000000-0000-4000-8000-000000000005"' in p.read_bytes() for p in (state / "sessions").rglob("*.jsonl")), "ACK/journal de tour fabriqué avant consommation"
                 probe.Fixture.first_release.set()
                 until(lambda: probe.Fixture.count == 2, "FIFO libérée par le terminal humain réel")
-                until(lambda: any(json.loads(line).get("event") == "turn_end" and json.loads(line).get("message_id") == "queued090" for p in (state / "sessions").rglob("*.jsonl") for line in p.read_bytes().splitlines()), "tour Bridget en attente terminé")
+                until(lambda: any(json.loads(line).get("event") == "turn_end" and json.loads(line).get("message_id") == "90000000-0000-4000-8000-000000000005" for p in (state / "sessions").rglob("*.jsonl") for line in p.read_bytes().splitlines()), "tour Bridget en attente terminé")
                 print("human_busy_fifo_no_early_ack", flush=True)
+                if "--two-views" in sys.argv:
+                    assert probe.Fixture.count == 2
+                    assert observer.rpc("thread/loaded/list", {})["result"]["data"] == [thread_id]
+                    transcript.clear()
+                    query_counts.clear()
+                    wrapper = subprocess.Popen([sys.executable, __file__, "--terminal-host", str(root),
+                        bridget, "codex", "--no-alt-screen", "resume", thread_id],
+                        env=environment, cwd=root, stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal)
+                    until(lambda: b"OK-090" in transcript and b"QUEUED-090" in transcript, "deux réponses sur le fil repris")
+                    assert probe.Fixture.count == 2
+                    assert socket_path.exists()
+                    mark = len(transcript)
+                    os.write(master, b"/quit")
+                    until(lambda: b"/quit" in transcript[mark:], "sortie explicite")
+                    os.write(master, b"\r")
+                    until(lambda: wrapper.poll() is not None, "fermeture du service")
+                    assert wrapper.returncode == 0
+                    assert_aliases_cleaned()
+                    print("two_views_same_thread_no_replay_explicit_stop", flush=True)
+                    return
         until(lambda: any(json.loads(line).get("event") == "turn_end" for p in (state / "sessions").rglob("*.jsonl") for line in p.read_bytes().splitlines()), "terminal du tour humain attesté")
         until(lambda: b"OK-090" in transcript, "réponse visible dans la TUI")
         agents = json.loads(cli("agents", "--json", "--global"))
@@ -763,6 +816,16 @@ def main():
             peer.close()
         if peer_reader:
             peer_reader.join(timeout=3)
+        # Le service survit désormais à une fermeture de fenêtre. En cas
+        # d’échec de la recette, arrêter uniquement le service de cet essai.
+        for endpoint in alias_seen:
+            stop = endpoint.with_name("stop")
+            if stop.exists():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+                    control.sendto(b"Q", str(stop))
+        if desktop:
+            desktop.stdin.close()
+            desktop.wait(timeout=6)
         cleanup_errors = []
         for process in [attach, wrapper, daemon]:
             if process and process.poll() is None:

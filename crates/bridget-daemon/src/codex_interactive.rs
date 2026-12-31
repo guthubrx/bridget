@@ -11,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 pub(crate) struct Launch {
+    pub reservation: std::cell::RefCell<Option<std::fs::File>>,
     pub server_args: Vec<String>,
     pub tui_args: Vec<String>,
     pub model: Option<String>,
@@ -108,6 +109,7 @@ impl Launch {
         }
         server_args.push("app-server".into());
         Ok(Self {
+            reservation: Default::default(),
             server_args,
             tui_args,
             model,
@@ -203,7 +205,9 @@ impl Launch {
     }
 
     pub(crate) fn check_terminal() -> Result<(), String> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        if !io::stdin().is_terminal()
+            || (!io::stdout().is_terminal() && !crate::wrapper::shared_terminal::is_host())
+        {
             return Err("Codex interactif exige stdin et stdout sur un terminal ; utilisez bridget spawn pour un agent détaché".into());
         }
         Ok(())
@@ -402,13 +406,17 @@ impl NativeTui {
         })
     }
 
+    pub(crate) fn clean_exit(&self) -> bool {
+        !self.stopped.load(Ordering::SeqCst) && self.exit_code.load(Ordering::SeqCst) == 0
+    }
+
     pub(crate) fn result(&self) -> Result<(), String> {
         match self.exit_code.load(Ordering::SeqCst) {
             0 => Ok(()),
             i32::MIN if self.stopped.load(Ordering::SeqCst) => Ok(()),
             i32::MIN => Err("serveur Codex arrêté ; session interactive terminée".into()),
             code => Err(format!(
-                "interface Codex terminée en erreur (code {code}), session Bridget fermée"
+                "interface Codex terminée en erreur (code {code}), reprenez le fil avec la commande affichée"
             )),
         }
     }
