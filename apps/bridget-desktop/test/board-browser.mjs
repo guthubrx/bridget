@@ -348,7 +348,8 @@ try{
   const note=pilot.id+':nouveau'
   desk.store.notify(note,pilot.id,'Nouveau message')
   await desk.call('editThread',{id:pilot.id,patch:{title:'Nouveau titre reçu',manual:true}})
-  await page.waitForFunction(()=>[...document.querySelectorAll('.tileRead header')].some(el=>el.innerText.includes('Nouveau titre reçu')))
+  await page.waitForFunction(()=>[...document.querySelectorAll('.tileTab [data-caption]')].some(el=>el.title==='Nouveau titre reçu'))
+  assert.equal(await page.locator('.tileRead header').count(),0,'pas de titre dupliqué sous les onglets de tuile')
   await page.locator('.tileRead .tileLine').filter({hasText:'Nouvelle ligne.'}).waitFor()
   assert.ok(await readingArea.evaluate(el=>el.isConnected),'zone de lecture remplacée')
   assert.match(await readingArea.evaluate(el=>el.querySelector('.tileLine:not(.fromMe) small').textContent),/Nouveau titre reçu/)
@@ -606,10 +607,19 @@ try{
   desk.store.claim(key)
   actions.update(key,'working',{events:[{type:'note',seq:1,time:Date.now(),text:'Je compare les mesures.'},
     {type:'tool',seq:2,time:Date.now(),text:'Vérifier le dossier',kind:'tool'},
-    {type:'note',seq:3,time:Date.now(),text:'Mesures relevées.'}],details:{machine:'monordinateur',steps:3}})
+    {type:'note',seq:3,time:Date.now(),text:'Mesures relevées.'},
+    {type:'tool',seq:4,time:Date.now(),text:'Contrôler les accès',kind:'command'}],details:{machine:'monordinateur',steps:4}})
   await page.locator('.tileHistory .storySay').filter({hasText:'Je compare les mesures.'}).waitFor()
   await page.locator('.tileHistory .storyOps > summary').filter({hasText:'1 outil'}).waitFor()
   await page.locator('.tileHistory .liveStatus').waitFor()
+  await page.locator('.tileHistory details[data-live-ops][open] .publicStep').filter({hasText:'Contrôler les accès'}).waitFor()
+  actions.update(key,'working',{events:[{type:'note',seq:1,time:Date.now(),text:'Je compare les mesures.'},
+    {type:'tool',seq:2,time:Date.now(),text:'Vérifier le dossier',kind:'tool'},
+    {type:'note',seq:3,time:Date.now(),text:'Mesures relevées.'},
+    {type:'tool',seq:4,time:Date.now(),text:'Contrôler les accès',kind:'command'},
+    {type:'tool',seq:5,time:Date.now(),text:'Lire les relevés',kind:'read'}],details:{machine:'monordinateur',steps:5}})
+  await page.locator('.tileHistory details[data-live-ops][open] .publicStep').filter({hasText:'Lire les relevés'}).waitFor()
+  await page.locator('.tileHistory .liveStatus').filter({hasText:'2 opérations'}).waitFor()
   actions.emit({type:'chunk',key,thread:check.id,text:'Deux accès côté cour.'})
   const partial=page.locator('.tileHistory .partial').filter({hasText:'Deux accès côté cour.'})
   await partial.waitFor()

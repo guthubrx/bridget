@@ -1,4 +1,3 @@
-import {timeThread} from './timings.mjs'
 import {immediateGesture} from './shortcuts.mjs'
 import {submissionEnvelope} from './envelope.mjs'
 import {guardText} from './secret-text.mjs'
@@ -38,7 +37,6 @@ function remember(name,data){
     for(const a of data.agents)generations.set(a.id,a.generation||0)
   }
   if(name==='thread'||name==='newThread'){
-    data=timeThread(data)
     threads.set(data.id,data.agent)
     for(const job of data.jobs||[])jobs.set(job.key,data.agent)
     for(const m of data.messages||[])messages.set(m.id,data.agent)
@@ -588,8 +586,7 @@ export function adoptThread(row){
 // Lecture des zones inactives. Ne pas alimenter les références d'écriture du poste courant.
 export function readOnStation(id,name,params={}){
   if(!['thread','tree','markPicture','publicationInfo','receipt','preview','readCode','diff','codeReceipt','publication'].includes(name))throw Error('Cette zone est en lecture seule.')
-  const result=onStation(id,name,params)
-  return name==='thread'?result.then(timeThread):result
+  return onStation(id,name,params)
 }
 // Les références de lecture ne donnent aucun droit implicite d'écriture.
 export function documentAction(id,name,params){

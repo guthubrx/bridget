@@ -38,7 +38,7 @@ h2{font-size:1.1875rem}h3{font-size:.875rem}p{line-height:1.62}input::placeholde
 .find:focus-within{border-color:var(--accent)}kbd{font:.65625rem var(--font-sans);white-space:nowrap}
 #desktop .railFind{display:none}
 #appShell .as-nav-stack>*{flex-shrink:0}
-#appShell .as-nav-stack{flex:1;gap:2px;min-height:0;overflow:auto;overscroll-behavior:contain}
+#appShell .as-nav-stack{flex:1;gap:2px;min-height:0;overflow:auto;overscroll-behavior:contain;contain:layout style}
 .as-nav-stack,.feed,#page,.menu,.output,.tablist{scrollbar-width:thin;scrollbar-color:var(--border-strong) transparent}
 .aRow,.gRow{position:relative;display:flex;align-items:center;min-width:0;border-radius:7px;margin:1px 0}
 .aRow.on{background:var(--tint);color:var(--accent)}
@@ -176,7 +176,7 @@ details:not([open])>:not(summary){display:none!important}
 #viewMain,.chat,#right,#terminal{display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden}
 .as-workspace-split{overflow:hidden}
 .chat{flex:1;container-type:inline-size;position:relative;background:var(--canvas,var(--bg))}
-.feed{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb,var(--border-strong)) transparent}
+.feed{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;contain:layout style;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb,var(--border-strong)) transparent}
 .feed::-webkit-scrollbar{width:6px;height:6px}
 .feed::-webkit-scrollbar-thumb{background:var(--scroll-thumb,var(--border-strong));border-radius:999px}
 .feed::-webkit-scrollbar-thumb:hover{background:var(--scroll-thumb-hover,var(--accent))}

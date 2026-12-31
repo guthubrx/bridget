@@ -9,7 +9,7 @@ import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,r
 import {destinationOf,rememberPage} from './passage.mjs'
 import { initialize,beginView,interruptedRead,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
-import { navigation,header,homeScreen,startNavigation,reveal,openingAgent } from './navigation.mjs'
+import { navigation,header,homeScreen,startNavigation,reveal,openingAgent,updateLinks } from './navigation.mjs'
 import { latestDraft,mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
 import { startPicker } from './picker.mjs'
 import { startConversation,renderConversation,chunk,stopVoice } from './conversation.mjs'
@@ -69,7 +69,7 @@ async function refresh({keepRevision=false}={}){
 // Une actualisation du même fil peut finir avant la lecture demandée au clic.
 // Tant que le fil affiché ne change pas, elle doit demander la même page.
 const pendingPages=new WeakMap()
-async function reload({resetDraft=false,end=false,background=false,observed,waitingOffset,switching=false}={}){
+async function reload({resetDraft=false,end=false,background=false,observed,waitingOffset,switching=false,projectChanged=false}={}){
   const before=s.f,epoch=viewEpoch,token=++reloadEpoch
   if(!before)return refresh()
   // Une actualisation peut commencer après le clic mais avant le changement
@@ -117,10 +117,12 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   // Le poste confirme si la liste déjà affichée reste à jour. Ne pas
   // reconstruire la colonne et les messages identiques après une bascule.
   const stable=switching&&sameTree(f)
-  if(stable){header();controls();fit()}
-  else await refresh()
+  if(stable){
+    if(projectChanged){updateLinks();refreshChildren()}
+    header();controls();fit()
+  }else await refresh()
   if(epoch!==viewEpoch||s.f!==f)return
-  if(!stable||JSON.stringify(before)!==JSON.stringify(f))renderConversation({end})
+  if(!stable||!sameThreadView(before,f))renderConversation({end})
   if(observed!==undefined&&!s.offline){
     const same=()=>s.f===f&&epoch===viewEpoch
     measureFrame('visual',observed,same)
@@ -135,6 +137,14 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
     const current=j=>j.key===s.panel.id
     if(!background||JSON.stringify(before.jobs.find(current))!==JSON.stringify(f.jobs.find(current)))await renderPanel()
   }
+}
+function sameThreadView(a,b){
+  if(!a||!b)return false
+  const strip=row=>{
+    const {treeRevision:_tr,waitingPage:_wp,...rest}=row
+    return rest
+  }
+  return JSON.stringify(strip(a))===JSON.stringify(strip(b))
 }
 function sameTree(f){
   return !!f?.treeRevision&&f.treeRevision===s.revision&&!s.offline&&!f.offline&&
@@ -181,7 +191,8 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   if(ticket!==viewEpoch)return
   if(layout||!id)keepEdits(layout||null)
   const priorId=s.f?.id
-  const switching=!!(fromAgent||layout)&&s.p?.id===next?.id&&!s.screen&&!s.panel&&
+  const projectChanged=s.p?.id!==next?.id
+  const switching=!!(fromAgent||layout)&&!!next&&!s.screen&&!s.panel&&
     !restoring&&!passage&&!link&&!receipt&&!$('#find').value&&!s.offline
   latestDraft(f)
   leavingPane()
@@ -193,7 +204,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   }
   if(s.screen)leaveOverview()
   if(!keepReturn)s.returnScreen=null
-  if(s.p?.id!==next?.id)changeProject()
+  if(projectChanged)changeProject()
   if(s.f?.id!==f?.id){
     leaveThread()
     $('.feed').replaceChildren()
@@ -201,7 +212,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   }
   closeDialog()
   dismiss()
-  s.rail.basculerMobile(false)
+  if($('#appSidebar')?.classList.contains('is-mobile-open'))s.rail.basculerMobile(false)
   clearEditor()
   s.p=next||null
   s.f=f
@@ -223,14 +234,14 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
     // Le fil vérifié, le titre et la ligne changent dans le même rendu,
     // avant la lecture de l'ensemble des agents et l'enregistrement de la vue.
     header()
-    mountComposer()
-    if(layout&&!restoring){
+    mountComposer({initial:true})
+    if(!restoring&&!receipt&&!link&&!passage){
       $('#msg')?.focus({preventScroll:true})
-      ready?.()
+      if(layout)ready?.()
     }
     if(link?.message||passage)await go('showPassage',link?.message||passage,link?.focus)
     else {
-      renderConversation({end:true})
+      renderConversation({end:true,keepScroll:true})
       restorePosition()
       if(!restoring&&!f.offline)measureFrame('open',opened,()=>s.f===f&&ticket===viewEpoch)
     }
@@ -239,8 +250,11 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   // Le fil vient d'être lu et affiché. Une coupure pendant la relecture
   // de la colonne ou l'enregistrement de la vue ne doit plus le fermer.
   try{
-    if(visible)await reload({background:true,switching})
-    else if(switching&&!prepared&&sameTree(f)){controls();fit()}
+    if(visible)await reload({background:true,switching,projectChanged})
+    else if(switching&&!prepared&&sameTree(f)){
+      if(projectChanged){updateLinks();refreshChildren()}
+      controls();fit()
+    }
     else await refresh()
   }
   catch(error){

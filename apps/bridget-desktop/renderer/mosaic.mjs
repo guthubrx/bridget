@@ -69,6 +69,7 @@ function tree(node,cells,path=''){
     (r.kind?'<div class="tileDocument" data-document="'+i+'"></div>':same(r,opened())?'':'<div class="tileRead" data-ref="'+esc(token(r))+'" role="button" tabindex="0" aria-label="Activer la zone '+(i+1)+'"><p class="note">Ouverture du fil…</p></div>')+'</section>'
 }
 export function leavingPane(){
+  rememberTiles()
   const item=opened(),feed=$('.feed',chat)
   previousPane=item?{key:token(item),row:s.f,body:$('.transcript',feed)}:null
   if(item)rememberReading(token(item),feed,s.f.hasNewer)
@@ -111,11 +112,13 @@ function updateGrid(html){
   const template=document.createElement('template')
   template.innerHTML=html
   const grid=template.content
-  $('.tileStrip',root).replaceWith($('.tileStrip',grid))
+  const strip=$('.tileStrip',root),nextStrip=$('.tileStrip',grid)
+  if(strip.innerHTML!==nextStrip.innerHTML)strip.replaceWith(nextStrip)
   for(const cell of all('.tile',grid)){
     const host=$('[data-cell="'+cell.dataset.cell+'"]',root)
-    host.className=cell.className
-    $('.tileHead',host).replaceWith($('.tileHead',cell))
+    if(host.className!==cell.className)host.className=cell.className
+    const head=$('.tileHead',host),nextHead=$('.tileHead',cell)
+    if(head.innerHTML!==nextHead.innerHTML)head.replaceWith(nextHead)
     const reader=$('.tileRead',host),next=$('.tileRead',cell)
     if(reader&&reader.dataset.ref!==next?.dataset.ref){
       $('.paneDraft',host)?.remove()
@@ -132,10 +135,11 @@ function paint(){
   const previous=previousPane
   previousPane=null
   if(signature===painted)return
-  rememberTiles()
+  if(!previous)rememberTiles()
   const msg=$('#msg')
   const focused=msg&&document.activeElement===msg
-  const scroll=$('.feed',chat).scrollTop
+  const feed=$('.feed',chat)
+  const scroll=previous?0:feed.scrollTop
   const start=msg?.selectionStart,end=msg?.selectionEnd
   const list=split?leaves(board):[]
   root.classList.toggle('hasTiles',split)
@@ -161,7 +165,7 @@ function paint(){
   for(const previous of old)if(previous!==chat)previous.remove()
   if(!next)attachDocuments(root,null)
   if(focused&&msg.isConnected&&(!split||writer===board.focus)){msg.focus({preventScroll:true});msg.setSelectionRange(start,end)}
-  $('.feed',chat).scrollTop=scroll
+  if(!previous)feed.scrollTop=scroll
   if(!reuse)for(const handle of all('.tileGrip',root))resizer(handle)
   mountTiles(root,board,previous)
   painted=signature

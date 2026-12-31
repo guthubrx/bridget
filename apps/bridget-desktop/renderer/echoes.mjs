@@ -87,13 +87,14 @@ export function echoes(f){
 function splitActivity(messages,jobs){
   const groups=new Map(),activity=new Map()
   for(const m of messages){
-    if(!m.job||m.role!=='user'||m.meta?.during==='next')continue
+    if(!m.job||m.role!=='user'||m.meta?.copied||m.meta?.during==='next')continue
     if(!m.meta?.during)groups.set(m.job,[])
     else if(m.meta.during==='now'&&Number.isFinite(m.time))groups.get(m.job)?.push(m)
   }
   const visible=new Set(messages.map(m=>m.id))
   for(const j of jobs){
-    const cuts=groups.get(j.key)
+    const cuts=groups.get(j.key)?.filter(m=>
+      (!Number.isFinite(j.started)||m.time>=j.started)&&(!j.ended||m.time<=j.ended))
     if(!cuts?.length||j.kind==='message'||(j.result&&!visible.has(j.result)))continue
     const events=j.events||[],before=new Map()
     let cursor=0,end=0
@@ -108,7 +109,11 @@ function splitActivity(messages,jobs){
       }
       before.set(m.id,events.slice(start,end))
     }
-    activity.set(j.key,{before,last:cuts.at(-1).id,tail:events.slice(end)})
+    // Le compteur et les étapes couvrent le même passage. La durée du moteur
+    // concerne la mission entière, conservée telle quelle pour le reçu.
+    const last=cuts.at(-1)
+    const displayJob={...j,started:last.time,details:{...j.details,duration:undefined}}
+    activity.set(j.key,{before,last:last.id,tail:events.slice(end),displayJob})
   }
   return activity
 }

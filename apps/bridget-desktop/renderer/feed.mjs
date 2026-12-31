@@ -45,9 +45,9 @@ export function updateFeed(host,thread,parts){
     const recent=view?.recent||new Map()
     const saved=recent.get(thread)
     recent.delete(thread)
-    if(view&&view.thread!==thread&&view.root.childElementCount<=100){
+    if(view&&view.thread!==thread&&view.root.childElementCount<=300){
       recent.set(view.thread,view.root)
-      if(recent.size>3)recent.delete(recent.keys().next().value)
+      if(recent.size>6)recent.delete(recent.keys().next().value)
     }
     const root=saved||document.createElement('div')
     root.className='transcript'

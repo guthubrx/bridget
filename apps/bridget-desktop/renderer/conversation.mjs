@@ -252,7 +252,9 @@ function recordedSteps(j,events,{key=j.key,live=false,header='',overview=false}=
 }
 function publicActivity(j){
   if(!j)return ''
-  const events=wholeNotes(echo.activity.get(j.key)?.tail??j.events)
+  const split=echo.activity.get(j.key)
+  if(split)j=split.displayJob
+  const events=wholeNotes(split?.tail??j.events)
   const {reported:reportedDuration,milliseconds}=turnDuration(j)
   const dt=duration(milliseconds)
   const times=j.ended?'<time>'+time(j.started)+' à '+time(j.ended)+'</time>':''
@@ -442,26 +444,36 @@ function display(m){
 // La largeur réelle décide si la bulle dépasse trois lignes, y compris au zoom.
 const folded=new Set(),measured=new WeakSet()
 let foldObserver,foldThread
-function sizeBubble(text){
-  const row=text.parentElement,control=row.querySelector('.foldMessage')
-  if(!control||!row.isConnected)return
-  const long=text.scrollHeight>3*parseFloat(getComputedStyle(text).lineHeight)+1
-  const compact=long&&folded.has(row.dataset.message)
-  row.classList.toggle('compactMessage',compact)
-  control.hidden=!long
-  control.setAttribute('aria-expanded',String(!compact))
-  control.dataset.tip=compact?'Déplier le message':'Réduire le message'
-  control.setAttribute('aria-label',control.dataset.tip)
+function sizeBubbles(list){
+  const items=[]
+  let lineHeight=0
+  for(const text of list){
+    const row=text.parentElement,control=row?.querySelector('.foldMessage')
+    if(!control||!row.isConnected)continue
+    if(!lineHeight)lineHeight=parseFloat(getComputedStyle(text).lineHeight)||20
+    items.push({row,control,long:text.scrollHeight>3*lineHeight+1})
+  }
+  for(const {row,control,long} of items){
+    const compact=long&&folded.has(row.dataset.message)
+    row.classList.toggle('compactMessage',compact)
+    control.hidden=!long
+    control.setAttribute('aria-expanded',String(!compact))
+    control.dataset.tip=compact?'Déplier le message':'Réduire le message'
+    control.setAttribute('aria-label',control.dataset.tip)
+  }
 }
+function sizeBubble(text){sizeBubbles([text])}
 function mountBubbles(host,thread){
   if(foldThread!==thread){folded.clear();foldThread=thread}
-  foldObserver??=new ResizeObserver(entries=>{for(const entry of entries)sizeBubble(entry.target)})
+  foldObserver??=new ResizeObserver(entries=>sizeBubbles(entries.map(e=>e.target)))
+  const immediate=[]
   for(const text of all('.mine[data-message]>.mineText',host)){
     if(measured.has(text))continue
     measured.add(text)
-    if(folded.has(text.parentElement.dataset.message))sizeBubble(text)
+    if(folded.has(text.parentElement.dataset.message))immediate.push(text)
     foldObserver.observe(text)
   }
+  if(immediate.length)sizeBubbles(immediate)
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
 let sending=null
@@ -488,15 +500,15 @@ function localMessages(f){
   if(page.total>page.size)messages.push(['outbox-pager',queuePages(page,'outboxPage')])
   return messages
 }
-export function renderConversation({end=false,earlier=false}={}){
+export function renderConversation({end=false,earlier=false,keepScroll=false}={}){
   const host=$('.feed'),f=s.f
   if(!f)return
-  const near=atBottom(host),previous=host.scrollTop,old=host.scrollHeight
+  const near=!keepScroll&&atBottom(host),previous=keepScroll?0:host.scrollTop,old=keepScroll?0:host.scrollHeight
   const reading=rememberSteps(host)
   // Si les premières étapes quittent la fenêtre d'historique, suivre le
   // passage lu même quand sa position dans le document change.
-  const top=host.getBoundingClientRect().top
-  const anchor=!near&&!end&&!earlier&&all('.story > *,[data-message] > .answer > .responseText,.mine',host)
+  const top=!keepScroll&&!near&&!end&&!earlier?host.getBoundingClientRect().top:0
+  const anchor=!keepScroll&&!near&&!end&&!earlier&&all('.story > *,[data-message] > .answer > .responseText,.mine',host)
     .find(el=>el.getBoundingClientRect().bottom>top)
   const offset=anchor&&anchor.getBoundingClientRect().top
   const a=target()
@@ -532,9 +544,11 @@ export function renderConversation({end=false,earlier=false}={}){
   keepOpen(host)
   if(player)wirePlayer()
   // Réaffecter scrollTop, même à valeur identique, peut casser un geste en cours.
-  const next=earlier?host.scrollHeight-old+previous:end||near?Math.max(0,host.scrollHeight-host.clientHeight):
-    anchor?.isConnected?host.scrollTop+anchor.getBoundingClientRect().top-offset:previous
-  if(Math.abs(host.scrollTop-next)>.5)host.scrollTop=next
+  if(!keepScroll){
+    const next=earlier?host.scrollHeight-old+previous:end||near?Math.max(0,host.scrollHeight-host.clientHeight):
+      anchor?.isConnected?host.scrollTop+anchor.getBoundingClientRect().top-offset:previous
+    if(Math.abs(host.scrollTop-next)>.5)host.scrollTop=next
+  }
   pinQuestion(host)
   maybePrepareBrief()
   refreshAside().catch(()=>{})

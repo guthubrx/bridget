@@ -116,9 +116,9 @@
 .tileGrip:after{content:"";position:absolute;background:var(--muted);width:2px;height:28px;left:50%;top:50%;transform:translate(-50%,-50%);border-radius:8px}
 .splity>.tileGrip:after{height:2px;width:28px}
 .tileGrip:hover,.tileGrip:focus-visible{background:var(--accent)}
-.tile{background:var(--canvas,var(--bg));isolation:isolate}
+.tile{background:var(--canvas,var(--bg));isolation:isolate;contain:layout style}
 .tile.focused:after{position:absolute;content:"";inset:0;box-shadow:inset 0 0 0 1.5px var(--accent);z-index:5;pointer-events:none}
-.tileHead,.tileHead nav,.tileTab,.tileStrip,.tileTab>button:first-of-type,.tileRead header,.tileAttachment,.tileEmpty,.layouts summary,.tileChoice{display:flex;align-items:center;min-width:0}
+.tileHead,.tileHead nav,.tileTab,.tileStrip,.tileTab>button:first-of-type,.tileAttachment,.tileEmpty,.layouts summary,.tileChoice{display:flex;align-items:center;min-width:0}
 .tileHead,.tileStrip{flex:none;padding:0 6px;min-height:38px;border-bottom:1px solid var(--border);background:var(--surface-2,var(--bg));gap:3px}
 .tileHead nav,.tileStrip{overflow:auto;scrollbar-width:none;flex-wrap:nowrap}
 .tileHead nav{align-self:stretch;flex:1}
@@ -129,7 +129,7 @@
 .tileHead .ico.bt,.tileTab .ico.bt{flex:none;padding:0;width:26px;height:28px;color:var(--muted)}
 .tileTab .ico.bt{width:21px;margin-right:2px}
 .tileTab .ico.bt svg{width:13px}
-.tileTab span,.tileTab small,.tileRead header b,.tileChoice span>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tileTab span,.tileTab small,.tileChoice span>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tileRead{position:relative;cursor:pointer}
 .paneBox:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--tint)}
 .paneBox textarea{height:54px}
@@ -141,10 +141,7 @@
 .panePending,.panePieces{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:.8125rem;padding:4px}
 .panePending span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tileRead:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
-.tileRead header{padding:10px 15px;border-bottom:1px solid var(--border);font-size:.8125rem;gap:10px;justify-content:space-between}
-.tileRead header span{flex:none;font-size:.6875rem;color:var(--accent)}
-.tileRead header .tileQuestion{color:light-dark(#965400,#ffbd78)}
-.tileHistory{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb,var(--border-strong)) transparent;padding:19px max(4.5%,calc(50% - 410px)) 12px}
+.tileHistory{contain:layout style;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb,var(--border-strong)) transparent;padding:19px max(4.5%,calc(50% - 410px)) 12px}
 .tileLine{font-size:.9375rem;line-height:1.6;overflow-wrap:anywhere;margin:0 0 22px;user-select:text;cursor:text}
 .tileLine.fromMe{margin-left:auto;max-width:81%;width:fit-content;padding:11px 15px;border-radius:14px 14px 4px 14px;background:var(--surface-raised,var(--surface));border:var(--line)}
 .tileLine small,.tileRead small,.tileChoice small{font-size:.75rem;line-height:1.4;color:var(--muted)}

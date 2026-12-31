@@ -26,22 +26,30 @@ function createPin(feed,root){
   const text=slot.querySelector('.questionText')
   const toggle=slot.querySelector('button')
   root.prepend(slot)
-  let questions=[],current,compactHeight=0
+  let questions=[],current,compactHeight=0,raf=0,needMeasure=false
 
   function expand(open){
+    const wasOpen=dock.classList.contains('expanded')
+    if(wasOpen===open)return
     dock.classList.toggle('expanded',open)
     toggle.setAttribute('aria-expanded',String(open))
     toggle.textContent=open?'Réduire':'Déplier'
-    text.scrollTop=0
+    if(!open&&text.scrollTop)text.scrollTop=0
   }
   toggle.addEventListener('click',()=>expand(!dock.classList.contains('expanded')))
 
   function measure(){
     const open=dock.classList.contains('expanded')
-    dock.classList.remove('expanded')
-    toggle.hidden=text.scrollHeight<=text.clientHeight+1
+    if(open)dock.classList.remove('expanded')
+    const fits=text.scrollHeight<=text.clientHeight+1
     compactHeight=dock.offsetHeight
-    expand(open&&!toggle.hidden)
+    toggle.hidden=fits
+    if(open&&!fits)dock.classList.add('expanded')
+    else if(open){
+      toggle.setAttribute('aria-expanded','false')
+      toggle.textContent='Déplier'
+      if(text.scrollTop)text.scrollTop=0
+    }
   }
 
   function show(source){
@@ -52,8 +60,8 @@ function createPin(feed,root){
     if(sender)text.before(sender.cloneNode(true))
     // Reprendre uniquement le contenu lisible. Ne pas dupliquer les images,
     // les liens interactifs ou les identifiants des commandes du message.
-    text.textContent=source.querySelector('.mineText')?.innerText||
-      [...source.querySelectorAll('[data-img-name],.filesInMessage>*,.refOpen')].map(el=>el.dataset.imgName||el.innerText).join(' · ')
+    text.textContent=source.querySelector('.mineText')?.textContent||
+      [...source.querySelectorAll('[data-img-name],.filesInMessage>*,.refOpen')].map(el=>el.dataset.imgName||el.textContent).join(' · ')
     const meta=source.querySelectorAll('.jobLine,time.msgTime')
     toggle.parentElement.replaceChildren(toggle,...Array.from(meta,el=>el.cloneNode(true)))
     toggle.parentElement.querySelector('[role="status"]')?.removeAttribute('role')
@@ -61,7 +69,17 @@ function createPin(feed,root){
   }
 
   function sync(){
+    raf=0
     if(!root.isConnected)return
+    if(needMeasure){
+      needMeasure=false
+      if(current)measure()
+    }
+    if(!questions.length){
+      slot.classList.remove('pinned')
+      expand(false)
+      return
+    }
     const top=feed.getBoundingClientRect().top
     // Dernière demande passée au-dessus de la zone de lecture, même après
     // un saut dans l'historique ou un défilement en sens inverse.
@@ -76,24 +94,29 @@ function createPin(feed,root){
     const visible=source&&text.textContent&&source.getBoundingClientRect().bottom<=top+compactHeight&&
       (!questions[lo]||questions[lo].getBoundingClientRect().top>top+dock.offsetHeight)
     slot.classList.toggle('pinned',Boolean(visible))
-    if(!visible&&dock.classList.contains('expanded'))expand(false)
+    if(!visible)expand(false)
+  }
+  function schedule(remeasure=false){
+    if(remeasure)needMeasure=true
+    if(!raf)raf=requestAnimationFrame(sync)
   }
   const resize=new ResizeObserver(entries=>{
-    if(current&&entries.some(entry=>entry.target===feed))measure()
-    sync()
+    schedule(Boolean(current&&entries.some(entry=>entry.target===feed)))
   })
   resize.observe(feed)
   resize.observe(root)
-  feed.addEventListener('scroll',sync,{passive:true})
+  const onScroll=()=>schedule(false)
+  feed.addEventListener('scroll',onScroll,{passive:true})
   return {
     root,
     refresh(){
       questions=root.querySelectorAll(':scope > .mine[data-message]')
-      sync()
+      schedule(false)
     },
     release(){
+      if(raf){cancelAnimationFrame(raf);raf=0}
       resize.disconnect()
-      feed.removeEventListener('scroll',sync)
+      feed.removeEventListener('scroll',onScroll)
       slot.remove()
     }
   }
