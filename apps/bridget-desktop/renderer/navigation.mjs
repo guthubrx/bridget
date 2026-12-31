@@ -13,7 +13,8 @@ import { attentionJobs } from './worklist.mjs'
 import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, saveForView, doAction,
   popup,dismiss, askDialog,dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, theme, fail, done } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
-import { browser,stations,current as stationNow,remote } from './client.mjs'
+import { browser,stations,current as stationNow,remote,streamLive } from './client.mjs'
+import { writeCachedThread } from './read-cache.mjs'
 import { moving,canTransfer,transferText } from './transfer.mjs'
 import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
@@ -1684,8 +1685,61 @@ export function startNavigation(){
       await go('refresh')
     }
   })
-  setInterval(refreshPresence,5000)
-  document.addEventListener('visibilitychange',refreshPresence)
+  // Sonde presence adaptative : 30 s quand le flux temps reel est actif, 10 s en repli (jamais en arriere-plan).
+  let presenceTimer=null
+  const schedulePresence=()=>{
+    clearTimeout(presenceTimer)
+    const wait=browser&&streamLive()?30000:10000
+    presenceTimer=setTimeout(()=>{
+      if(!document.hidden&&!s.stopping)refreshPresence()
+      schedulePresence()
+    },wait)
+  }
+  schedulePresence()
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshPresence()})
+  // Prechargement maitrise au survol (Desktop souris uniquement, 120 ms d'intention, jamais sur saveData/2g).
+  let prefetchHoverTimer=null,prefetchBusy=false
+  const prefetchedAt=new Map()
+  const canPrefetch=()=>{
+    if(s.offline||s.stopping||s.sending||prefetchBusy||document.hidden)return false
+    const conn=globalThis.navigator?.connection
+    if(conn?.saveData||['slow-2g','2g'].includes(conn?.effectiveType))return false
+    return Boolean(stations?.outboxOwner&&stationNow?.id)
+  }
+  const navHost=nav()
+  if(navHost){
+    navHost.addEventListener('pointerover',ev=>{
+      if(ev.pointerType!=='mouse'||!canPrefetch())return
+      const btn=ev.target?.closest?.('button.person[data-act="agent"][data-id]')
+      if(!btn)return
+      const a=agent(btn.dataset.id)
+      const tid=a?.latest
+      if(!tid||tid===s.f?.id)return
+      const last=prefetchedAt.get(tid)||0
+      if(Date.now()-last<15000)return
+      clearTimeout(prefetchHoverTimer)
+      prefetchHoverTimer=setTimeout(async()=>{
+        prefetchHoverTimer=null
+        if(!canPrefetch()||tid===s.f?.id)return
+        prefetchBusy=true
+        const owner=stations.outboxOwner,stId=stationNow.id
+        try{
+          const row=await api.thread({id:tid,waitingOffset:0,...(browser?{compactEvents:true}:{})})
+          if(row?.id===tid){
+            prefetchedAt.set(tid,Date.now())
+            while(prefetchedAt.size>64)prefetchedAt.delete(prefetchedAt.keys().next().value)
+            await writeCachedThread(owner,stId,row)
+          }
+        }catch{/* Prechargement optionnel : silencieux en cas d'echec. */}
+        finally{prefetchBusy=false}
+      },120)
+    })
+    navHost.addEventListener('pointerout',ev=>{
+      if(prefetchHoverTimer&&ev.target?.closest?.('button.person[data-act="agent"][data-id]')){
+        clearTimeout(prefetchHoverTimer);prefetchHoverTimer=null
+      }
+    })
+  }
   register({mobileWork,navMore,addProject:()=>addProject(),newProject:()=>addProject(0),closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
     removeFilter:changeFilter,

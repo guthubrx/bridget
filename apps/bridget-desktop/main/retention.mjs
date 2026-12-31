@@ -202,6 +202,10 @@ function isDeletableStep(row){
   return !isProtectedStep(row)&&deletableStepKinds.has(row.kind)&&deletableStepStatuses.has(row.status)
 }
 
+const statusCountsCache=new WeakMap()
+const COUNTS_CACHE_TTL_MS=45000
+const LARGE_DB_THRESHOLD_BYTES=32*1024*1024
+
 // Les deux recherches par clé partagent le même instantané. Un agrégat
 // min et max combiné parcourrait toutes les entrées de l’index.
 export function storageStatus(store,{cacheRoot=defaultSystemCacheRoot()}={}){
@@ -211,6 +215,7 @@ export function storageStatus(store,{cacheRoot=defaultSystemCacheRoot()}={}){
   const autoSettleDays=normalizeAutoSettleDays(prefs.autoSettleDays)
   const cutoff=retentionDays==='off'?0:Date.now()-retentionDays*DAY_MS
   const dbPath=store.db.location?.()||''
+  const dbBytes=fileSize(dbPath)
   const pageSize=store.db.prepare('PRAGMA page_size').get()?.page_size||4096
   const freelistPages=store.db.prepare('PRAGMA freelist_count').get()?.freelist_count||0
   const autoVacuumMode=store.db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum||0
@@ -225,13 +230,20 @@ export function storageStatus(store,{cacheRoot=defaultSystemCacheRoot()}={}){
   const namesCount=inspectCacheFolder(join(cacheRoot,'agent-names')).length
   const pidsCount=inspectCacheFolder(join(cacheRoot,'agent-pids')).length
   const ftsLegacy=!isExternalFts(store.db)
-  const counts={
-    agents:Number(store.one('SELECT count(*) AS n FROM agents')?.n||0),
-    archivedAgents:Number(store.one('SELECT count(*) AS n FROM agents a WHERE NOT EXISTS (SELECT 1 FROM threads t WHERE t.agent=a.id AND t.archived=0) AND EXISTS (SELECT 1 FROM threads t WHERE t.agent=a.id AND t.archived=1)')?.n||0),
-    threads:Number(store.one('SELECT count(*) AS n FROM threads')?.n||0),
-    messages:Number(store.one('SELECT count(*) AS n FROM messages')?.n||0),
-    steps:Number(store.one('SELECT count(*) AS n FROM steps')?.n||0),
-    outputs:Number(store.one('SELECT count(*) AS n FROM outputs')?.n||0)
+  const cachedCounts=dbBytes>=LARGE_DB_THRESHOLD_BYTES?statusCountsCache.get(store):null
+  let counts
+  if(cachedCounts&&Date.now()-cachedCounts.at<COUNTS_CACHE_TTL_MS){
+    counts=cachedCounts.value
+  }else{
+    counts={
+      agents:Number(store.one('SELECT count(*) AS n FROM agents')?.n||0),
+      archivedAgents:Number(store.one('SELECT count(*) AS n FROM agents a WHERE NOT EXISTS (SELECT 1 FROM threads t WHERE t.agent=a.id AND t.archived=0) AND EXISTS (SELECT 1 FROM threads t WHERE t.agent=a.id AND t.archived=1)')?.n||0),
+      threads:Number(store.one('SELECT count(*) AS n FROM threads')?.n||0),
+      messages:Number(store.one('SELECT count(*) AS n FROM messages')?.n||0),
+      steps:Number(store.one('SELECT count(*) AS n FROM steps')?.n||0),
+      outputs:Number(store.one('SELECT count(*) AS n FROM outputs')?.n||0)
+    }
+    if(dbBytes>=LARGE_DB_THRESHOLD_BYTES)statusCountsCache.set(store,{at:Date.now(),value:counts})
   }
   return {
     retentionDays,
@@ -239,7 +251,7 @@ export function storageStatus(store,{cacheRoot=defaultSystemCacheRoot()}={}){
     autoSettleDays,
     ftsLegacy,
     counts,
-    dbBytes:fileSize(dbPath),
+    dbBytes,
     walBytes:fileSize(dbPath?dbPath+'-wal':''),
     freelistBytes:freelistPages*pageSize,
     reclaimableBytes:freelistPages*pageSize,
@@ -321,6 +333,7 @@ export async function optimizeFts(store,options={}){
     }
     const vacuumedPages=reclaimFreePages(store,{maxPages:4096})
     store.setPref('fts:optimizedAt',Date.now())
+    statusCountsCache.delete(store)
     const status=storageStatus(store,{cacheRoot})
     return {
       ...status,
@@ -386,6 +399,7 @@ export async function runRetention(store,options={}){
       longest=Math.max(longest,sliceMs)
       if(step.done){
         const report=step.value
+        statusCountsCache.delete(store)
         const status=storageStatus(store,{cacheRoot})
         report.durationMs=Math.round((performance.now()-started)*10)/10
         report.longestSliceMs=Math.round(Math.max(longest,sliceMs)*10)/10

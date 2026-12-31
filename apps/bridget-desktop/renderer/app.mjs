@@ -526,11 +526,30 @@ function changed(e){
   if(e?.type==='job'&&done(e))s.streams.delete(e.key)
   requestUpdate(!s.f||!e?.thread||s.f.id===e.thread)
 }
+let lastStallToastAt=0
 async function incoming(e){
   if(e?.type==='vault-request')return vaultNotice()
   if(sharing()&&['shortcut','open-thread'].includes(e?.type))return
   tileEvent(e)
   if(e?.type==='stream-disconnected'){schedulePoll(120);return}
+  if(e?.type==='stream-resumed'){
+    if(!e.gap){
+      lastContact=Date.now()
+      schedulePoll(browser&&streamLive()?120000:1200)
+      return
+    }
+    changed({type:'remote-change'})
+    return
+  }
+  if(e?.type==='host-stall'){
+    if(Date.now()-lastStallToastAt>=60000){
+      lastStallToastAt=Date.now()
+      const sec=Math.max(1,Math.round((Number(e.lagMs)||1000)/100)/10)
+      const label=current?.label||e.station||'Ce poste'
+      toast(label+' a été brièvement ralenti ('+sec.toLocaleString('fr-FR')+' s).')
+    }
+    return
+  }
   if(e?.station&&current?.id&&e.station!==current.id)return
   if(!browser&&current&&!current.local&&!e?.station&&!['closing','shortcut','service-ready','confirmed','terminal','terminal-exit','url'].includes(e.type))return
   if(e.type==='service-ready')s.online.clear()

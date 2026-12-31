@@ -37,7 +37,7 @@ import { outboxRows,outboxPage,changeOutbox } from './outbox.mjs'
 import { takeSpeaker,hasSpeaker,freeSpeaker } from './speaker.mjs'
 import { stopFollowPlayback,connectVoice,followBusy } from './follow-voice.mjs'
 import { assistantSilenioBadge, assistantSilenioWarning, userSilenioBadge } from './silenio-ui.mjs'
-import { applyChunkDelta,terminalCache } from './read-cache.mjs'
+import { applyChunkDelta,splitStableMarkdownBlocks,terminalCache } from './read-cache.mjs'
 
 export { prose }
 
@@ -515,7 +515,7 @@ function outgoing(f){
   const saved=f.messages.some(m=>m.job===key||m.role==='user'&&m.meta?.during&&
     (m.meta.receipt===key||m.meta.submission===key))
   if(saved||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
-  return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">Envoi</div></div>'
+  return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">'+icon('Clock3',13)+'En cours d’acheminement…</div></div>'
 }
 let localSelection=null
 function localMessages(f){
@@ -659,6 +659,38 @@ function wireInteractiveProse(host,projectId){
     openImageLightbox(s.f?.project||projectId,thumb.dataset.imgFile,thumb.dataset.imgName||'Image')
   })
 }
+const streamBlockCache=new WeakMap()
+function patchStreamingNode(targetNode,fullText){
+  targetNode.classList.add('gk-prose')
+  const blocks=splitStableMarkdownBlocks(fullText)
+  if(!blocks.length){
+    streamBlockCache.delete(targetNode)
+    targetNode.textContent=''
+    return
+  }
+  const prev=streamBlockCache.get(targetNode)
+  if(!prev||targetNode.childElementCount!==prev.length){
+    targetNode.innerHTML=blocks.map(b=>'<div class="streamBlk">'+prose(b)+'</div>').join('')
+    streamBlockCache.set(targetNode,blocks)
+    return
+  }
+  const children=targetNode.children
+  let i=0
+  // Conserver les blocs prefixes deja stables sans re-parser leur Markdown.
+  while(i<prev.length&&i<blocks.length&&prev[i]===blocks[i])i++
+  while(targetNode.childElementCount>blocks.length)targetNode.lastElementChild.remove()
+  for(let k=i;k<blocks.length;k++){
+    if(k<children.length){
+      children[k].innerHTML=prose(blocks[k])
+    }else{
+      const div=document.createElement('div')
+      div.className='streamBlk'
+      div.innerHTML=prose(blocks[k])
+      targetNode.append(div)
+    }
+  }
+  streamBlockCache.set(targetNode,blocks)
+}
 export function chunk(e){
   const applied=applyChunkDelta(s.streams.get(e.key)||'',e)
   if(applied.gap){
@@ -674,10 +706,7 @@ export function chunk(e){
     const near=atBottom(host)
     const node=all('[data-job]',host).find(el=>el.dataset.job===e.key)
     const targetNode=node&&$('.partial',node)
-    if(targetNode){
-      targetNode.classList.add('gk-prose')
-      targetNode.innerHTML=prose(s.streams.get(e.key)||'')
-    }
+    if(targetNode)patchStreamingNode(targetNode,s.streams.get(e.key)||'')
     if(near)host.scrollTop=host.scrollHeight
   },60))
 }

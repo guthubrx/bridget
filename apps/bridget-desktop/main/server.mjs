@@ -1,4 +1,6 @@
+import { enableCompileCache } from 'node:module'
 import { systemPresence } from './presence.mjs'
+try{enableCompileCache?.()}catch{/* Optionnel selon version Node. */}
 import {macKit} from './voix-mac.mjs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
@@ -84,7 +86,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     while(treeHistory.size>24)treeHistory.delete(treeHistory.keys().next().value)
   }
   const local=new AsyncLocalStorage()
-  let vault,vaultIssue=false,navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,vacuumInterval,mesh,sync,active=0
+  let vault,vaultIssue=false,navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,vacuumInterval,stallInterval,mesh,sync,active=0
   let advance,early
   const stop=async()=>{
     if(closing)return
@@ -94,6 +96,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
     clearTimeout(retentionTimer)
     clearInterval(retentionInterval)
     clearInterval(vacuumInterval)
+    clearInterval(stallInterval)
     presence?.close?.()
     await vault?.close()
     await sync?.close()
@@ -761,6 +764,20 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       },120000)
       vacuumInterval.unref?.()
     }
+    // Surveillant leger de boucle d'evenements : signale un gel court (> 750 ms) au plus une fois par minute.
+    let stallLastTick=Date.now(),stallLastNotice=0
+    stallInterval=setInterval(()=>{
+      const now=Date.now()
+      const lagMs=now-stallLastTick-1000
+      stallLastTick=now
+      if(closing||lagMs<750)return
+      tracer.recordStall({lagMs,detectedAt:now})
+      if(now-stallLastNotice>=60000){
+        stallLastNotice=now
+        emit({type:'host-stall',station:id,lagMs:Math.round(lagMs),detectedAt:now})
+      }
+    },1000)
+    stallInterval.unref?.()
     return {service,sync,stop,invoke,emit,tracer,portal:servers.length>1?servers[0]:null,get treeSqlReads(){return treeSqlReads}}
   }catch(error){await stop();throw error}
 }

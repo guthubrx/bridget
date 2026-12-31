@@ -21,7 +21,7 @@ export function createWsTransport({
 }={}){
   let ws=null,closed=false,connected=false,everOpened=false
   let lastActivity=Date.now(),pingTimer=null,pongTimer=null,reconnectTimer=null
-  let backoff=1200,fallbackUntil=0,reqSeq=0,partSeq=0
+  let backoff=1200,fallbackUntil=0,reqSeq=0,partSeq=0,lastSeq=0
   const pending=new Map()
   const assembled=new Map()
   const outStreams=new Map()
@@ -154,10 +154,22 @@ export function createWsTransport({
       return
     }
     if(msg.t==='boot'){
+      if(Number.isSafeInteger(msg.seq)&&msg.seq>0)lastSeq=msg.seq
       onBoot?.(msg)
       return
     }
+    if(msg.t==='replay'){
+      if(Number.isSafeInteger(msg.seq)&&msg.seq>lastSeq)lastSeq=msg.seq
+      const missed=Array.isArray(msg.events)?msg.events:[]
+      for(const item of missed){
+        if(Number.isSafeInteger(item?.seq)&&item.seq>lastSeq)lastSeq=item.seq
+        if(item?.data)onEvent?.(item.data)
+      }
+      onEvent?.({type:'stream-resumed',gap:Boolean(msg.gap),count:missed.length,seq:lastSeq})
+      return
+    }
     if(msg.t==='ev'){
+      if(Number.isSafeInteger(msg.seq)&&msg.seq>lastSeq)lastSeq=msg.seq
       onEvent?.(msg.data)
       return
     }
@@ -206,7 +218,8 @@ export function createWsTransport({
     let target
     const bootParams=initialBootParams
     initialBootParams=null
-    try{target=urlFor(currentStation,currentZones,bootParams)}catch{return false}
+    const resumeSeq=!bootParams&&everOpened&&lastSeq>0?lastSeq:0
+    try{target=urlFor(currentStation,currentZones,bootParams,resumeSeq)}catch{return false}
     let openedThisTry=false
     try{ws=new WebSocketImpl(target)}
     catch{
@@ -251,18 +264,21 @@ export function createWsTransport({
     isConnected:()=>connected&&ws?.readyState===1,
     isFallbackActive:()=>fallbackUntil>Date.now(),
     start(station='',zones=[],bootParams=null){
+      if((station||'')!==currentStation)lastSeq=0
       currentStation=station||''
       currentZones=Array.isArray(zones)?zones.slice(0,4):[]
       initialBootParams=bootParams
       connect()
     },
     setZones(station='',zones=[]){
+      if((station||'')!==currentStation)lastSeq=0
       currentStation=station||''
       currentZones=Array.isArray(zones)?zones.slice(0,4):[]
       if(connected&&ws?.readyState===1){
         sendDirect({t:'zones',station:currentStation,zones:currentZones})
       }
     },
+    lastSeq:()=>lastSeq,
     request(name,params={},station='',timeoutMs=0){
       if(!connected||ws?.readyState!==1)return Promise.reject(Object.assign(Error('WebSocket indisponible'),{wsUnavailable:true}))
       const id='r'+(++reqSeq)
