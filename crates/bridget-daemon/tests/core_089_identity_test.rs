@@ -522,6 +522,10 @@ fn spec094_mcp_modifie_uniquement_sa_propre_presence() {
         "params":{"name":"bridget_who","arguments":{"scope":"global"}}}));
     let status = mcp.request(json!({"jsonrpc":"2.0","id":15,"method":"tools/call",
         "params":{"name":"bridget_status","arguments":{}}}));
+    let filtered = mcp.request(json!({"jsonrpc":"2.0","id":18,"method":"tools/call",
+        "params":{"name":"bridget_who","arguments":{"scope":"global","limit":1,"name":"Nom réservé 094"}}}));
+    let current = run_isolated(&root, &["whoami", "--json"], true);
+    let unbound = run_isolated(&root, &["whoami", "--json"], false);
     let control = mcp.request(json!({"jsonrpc":"2.0","id":16,"method":"tools/call",
         "params":{"name":"bridget_control_status","arguments":{"history_limit":2}}}));
     mcp.stop();
@@ -557,6 +561,22 @@ fn spec094_mcp_modifie_uniquement_sa_propre_presence() {
     assert_eq!(actor["effort"], "high");
     let status = &status["result"]["structuredContent"];
     assert_eq!(status["running"], true);
+    // Le filtre exclut l'appelant. Sa fiche reste accessible sans parcourir le répertoire.
+    let mine = json!({"agent_id":ACTOR, "display_name":"Agent 094"});
+    assert_eq!(status["self"], mine);
+    assert_eq!(filtered["result"]["structuredContent"]["self"], mine);
+    assert_eq!(
+        filtered["result"]["structuredContent"]["agents"][0]["agent_id"],
+        ACP_AGENT
+    );
+    assert_eq!(after_reconnect["result"]["structuredContent"]["self"], mine);
+    assert!(current.status.success(), "{current:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&current.stdout).unwrap(),
+        mine
+    );
+    assert!(!unbound.status.success());
+    assert!(!String::from_utf8_lossy(&unbound.stdout).contains(ACTOR));
     assert!(status.get("agents_inventory_available").is_some());
     assert!(status.get("agent_count").is_some());
     for secret in ["socket", "socket_path", "db", "db_path", "instance_id"] {

@@ -1689,13 +1689,13 @@ fn execute_tool_at_with_identity_once(
                 message: error.to_string(),
             })
         }
-        "bridget_who" => execute_who(principal, instance_id, arguments, socket),
+        "bridget_who" => execute_who(identity, arguments, socket),
         "bridget_ledger" => execute_ledger(principal, instance_id, arguments, socket),
         "bridget_rename" => execute_rename(principal, instance_id, arguments, socket),
         "bridget_dnd" => execute_dnd(principal, instance_id, arguments, socket),
         "bridget_domain" => execute_domain(principal, instance_id, arguments, socket),
         "bridget_runtime" => execute_runtime(principal, instance_id, arguments, socket),
-        "bridget_status" => execute_status(arguments, socket),
+        "bridget_status" => execute_status(identity, arguments, socket),
         "bridget_navigateur" => browser::execute(principal, arguments, socket),
         "bridget_usage" => execute_usage(arguments),
         "bridget_control_status" => {
@@ -2670,6 +2670,7 @@ fn execute_runtime(
 }
 
 fn execute_status(
+    identity: &crate::mcp_identity::ResolvedIdentity,
     arguments: &serde_json::Map<String, Value>,
     socket: &Path,
 ) -> Result<Value, ToolError> {
@@ -2684,6 +2685,7 @@ fn execute_status(
     })?;
     let (connected, unreachable, stopped) = crate::daemon::status_agent_counts(&status.agents);
     Ok(json!({
+        "self": identity.public_card(status.agents.iter()),
         "running": status.running,
         "agents_inventory_available": status.agents_inventory_available,
         "agent_count": status.agents_inventory_available.then_some(connected),
@@ -2769,8 +2771,7 @@ fn execute_usage(arguments: &serde_json::Map<String, Value>) -> Result<Value, To
 }
 
 fn execute_who(
-    identity: &str,
-    instance_id: &str,
+    identity: &crate::mcp_identity::ResolvedIdentity,
     arguments: &serde_json::Map<String, Value>,
     socket: &Path,
 ) -> Result<Value, ToolError> {
@@ -2829,7 +2830,7 @@ fn execute_who(
         None => None,
     };
     match crate::communication::client::directory_request(
-        Some((identity, instance_id)),
+        Some((&identity.name, &identity.instance_id)),
         socket,
         scope,
         None,
@@ -2839,13 +2840,18 @@ fn execute_who(
             mailboxes,
             project,
             project_warnings,
-        } => directory::page(
-            agents,
-            &options,
-            domain.as_deref(),
-            scope,
-            json!({"project":project,"project_warnings":project_warnings,"scope":scope,"mailboxes":mailboxes}),
-        ),
+        } => {
+            // Le filtre et la pagination portent sur les contacts, jamais sur
+            // l'appelant. Inclure la fiche dans le budget de la page.
+            let mut base = json!({"project":project,"project_warnings":project_warnings,"scope":scope,"mailboxes":mailboxes});
+            let key = if identity.delegated_origin.is_some() {
+                "parent"
+            } else {
+                "self"
+            };
+            base[key] = identity.public_card(agents.iter().map(|entry| &entry.agent));
+            directory::page(agents, &options, domain.as_deref(), scope, base)
+        }
         other => unexpected_response(other),
     }
 }
@@ -4059,7 +4065,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
             "Boîte: request réveille, queue dépose. urgent={kind:blocker|decision,reason}."
                 .to_owned()
         }
-        "bridget_who" => "Profil par name. Utiliser mailboxes[].address même au repos.".to_owned(),
+        "bridget_who" => "Moi: self. Profil par name, mailboxes[].address au repos.".to_owned(),
         "bridget_cancel" => {
             "Avant création, annuler (kind=admission, id=request_id)."
                 .to_owned()
@@ -4923,7 +4929,7 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_who",
-            "description": format!("Recherche par name, même au repos. mailboxes contient les adresses permanentes du projet. Sur ces boîtes, request demande une réponse, queue dépose sans réveil. Une présence unobserved ne garantit aucune route. Annuaire par pages de 24 Kio au plus. limit accepte un entier de {} à {}, {} par défaut. Une valeur invalide renvoie who_limit_invalid. Les présences arrêtées sont masquées sauf include_stopped=true. Recopier next_cursor avec les mêmes filtres ; annuaire vivant, sans snapshot. scope=global affiche volontairement les autres projets sans autoriser un envoi extérieur. Projet inconnu : aucun candidat local.",
+            "description": format!("Ma fiche est dans self dès la première page, ou parent pour une session déléguée sans identité propre. Recherche par name, même au repos. mailboxes contient les adresses permanentes du projet. Sur ces boîtes, request demande une réponse, queue dépose sans réveil. Une présence unobserved ne garantit aucune route. Annuaire par pages de 24 Kio au plus. limit accepte un entier de {} à {}, {} par défaut. Une valeur invalide renvoie who_limit_invalid. Les présences arrêtées sont masquées sauf include_stopped=true. Recopier next_cursor avec les mêmes filtres ; annuaire vivant, sans snapshot. scope=global affiche volontairement les autres projets sans autoriser un envoi extérieur. Projet inconnu : aucun candidat local.",
                 directory::MIN_LIMIT, directory::MAX_LIMIT, directory::DEFAULT_LIMIT),
             "inputSchema": {
                 "type": "object",
@@ -5017,7 +5023,7 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_status",
-            "description": "Lire la projection assainie du daemon sans exposer socket, base de données ni instance.",
+            "description": "Mon nom et mon identifiant dans self (display_name, agent_id). Santé du service.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

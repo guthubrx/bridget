@@ -96,6 +96,21 @@ pub struct ResolvedIdentity {
     pub delegated_origin: Option<bridget_core::DelegatedOrigin>,
 }
 
+impl ResolvedIdentity {
+    /// Seul le rattachement du processus désigne la session. Son nom peut
+    /// changer depuis le lancement. Ne publier ni instance ni preuve privée.
+    pub(crate) fn public_card<'a>(
+        &self,
+        mut agents: impl Iterator<Item = &'a bridget_transport::protocol::AgentInfo>,
+    ) -> serde_json::Value {
+        let display_name = agents
+            .find(|agent| agent.agent_id == self.name)
+            .map(|agent| agent.display_name.as_str())
+            .filter(|name| !name.trim().is_empty() && *name != "Agent non identifié");
+        serde_json::json!({"agent_id":self.name,"display_name":display_name})
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrivateIdentity {

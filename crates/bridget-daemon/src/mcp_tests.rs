@@ -7194,7 +7194,7 @@ fn spec138_who_inherits_project_and_defaults_to_local_directory() {
         execute_tool_at("codex-1", "bridget_who", &serde_json::Map::new(), &socket).unwrap();
     assert_eq!(
         result,
-        json!({ "agents": [], "mailboxes":[], "project":null, "project_warnings":[], "scope":"same_project", "total_matching":0, "live":true, "has_more":false, "next_cursor":null })
+        json!({ "self":{"agent_id":"codex-1","display_name":null}, "agents": [], "mailboxes":[], "project":null, "project_warnings":[], "scope":"same_project", "total_matching":0, "live":true, "has_more":false, "next_cursor":null })
     );
     server.join().unwrap();
     std::fs::remove_file(socket).unwrap();
@@ -7980,8 +7980,7 @@ fn incident304_who_limit_refusal_is_a_structured_tool_result() {
             &|identity, name, arguments| {
                 assert_eq!(name, "bridget_who");
                 execute_who(
-                    &identity.name,
-                    &identity.instance_id,
+                    identity,
                     arguments.as_object().unwrap(),
                     Path::new("/absent304/socket"),
                 )
