@@ -1216,11 +1216,13 @@ export class Actions {
       const local=job.kind==='local'
       if(local?!this.local?.active?.has(job.key):!job.task)return null
       const requested=local?this.local.active.get(job.key).signal.aborted:!!store.pref('action:'+job.key+':cancel',null)
-      const mission=job.kind==='mission'&&job.phase==='working'&&uuid(job.task)
+      // Dès le reçu de mission, l’arrêt peut cibler cette tâche. Une
+      // précision adressée au moteur exige en plus un tour déjà lancé.
+      const mission=job.kind==='mission'&&['accepted','working'].includes(job.phase)&&uuid(job.task)
       if(changesModel(job,runtime(store,f).options))return {id:job.key,requested,now:false,modelChange:true,mission}
       if(local&&!job.payload.protectedReply)return {id:job.key,requested,now:true,local:true}
       // L'adresse peut changer pendant une reprise de la même conversation.
-      const supplement=mission&&!requested&&uuid(job.child)?JSON.stringify([job.key,job.task,job.round,job.child]):null
+      const supplement=mission&&job.phase==='working'&&!requested&&uuid(job.child)?JSON.stringify([job.key,job.task,job.round,job.child]):null
       // Une remise ACP en plein tour quitte la file modifiable sans guider
       // le travail. Garder la consigne ici pour le chevron et le raccourci.
       const queueOnly=mission&&deferredProtocol(job.protocol,job.engine,job.payload)

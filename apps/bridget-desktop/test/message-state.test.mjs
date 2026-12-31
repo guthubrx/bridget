@@ -54,3 +54,9 @@ test('une mission acceptée sans démarrage observé ne prétend pas travailler'
   j.phase='finished'
   assert.equal(messageCaption(j),'Terminé')
 })
+
+test('la prise en charge et le départ de la mission ont des états distincts',()=>{
+  assert.equal(messageCaption({kind:'mission',phase:'accepted'}),'Démarrage en attente')
+  assert.equal(messageCaption({kind:'mission',phase:'cancelled'}),'Arrêt confirmé')
+  assert.equal(messageCaption({kind:'mission',phase:'working',details:{turnObserved:true}}),'En cours')
+})

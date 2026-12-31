@@ -225,3 +225,24 @@ test('les avis reçus entre deux opérations gardent leur heure sans relancer le
   assert.equal(mixed.mailTurns.has(6),false)
   assert.equal(echoes({messages,jobs:[finished]}).mailTurns.size,0)
 })
+
+test('une précision sans reçu de lecture garde son état après arrêt et renvoi du même texte',()=>{
+  const job=randomUUID(),retry=randomUUID(),receipt=randomUUID()
+  const ask={id:2,role:'user',time:min(1),job,body:'Continue',meta:{during:'next',receipt}}
+  const messages=[{id:1,role:'user',time:min(0),job,body:'Départ'},ask,
+    {id:3,role:'user',time:min(2),job:retry,body:ask.body}]
+  const jobs=[{key:job,kind:'mission',phase:'cancelled'},{key:retry,kind:'mission',phase:'working'}]
+  const read=()=>echoes({messages,jobs})
+  assert.deepEqual([...read().unconfirmed],[2])
+  assert.equal(read().hidden.size,0)
+  assert.equal(read().waiting.size,0)
+  assert.equal(echoes({messages,jobs,hasNewer:true}).unconfirmed.size,0)
+  jobs[0].phase='working'
+  assert.equal(read().unconfirmed.size,0)
+  assert.ok(read().waiting.has(2))
+  jobs[0].phase='finished'
+  assert.ok(read().unconfirmed.has(2))
+  messages.push({id:4,role:'integration',time:min(3),body:'💬 Instruction de l’utilisateur (id='+receipt+')\n<BRIDGET_MSG_123>\nContinue\n</BRIDGET_MSG_123>'})
+  assert.equal(read().unconfirmed.size,0)
+  assert.equal(read().readAt.get(2),min(3))
+})
