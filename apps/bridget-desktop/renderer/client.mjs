@@ -358,8 +358,75 @@ export async function browserAccess(){
     return access
   }catch{post.control=false;return null}
 }
+let bootState=null
+let earlyEventHandler=null
+const earlyEventBuffer=[]
+export function beginWebBootstrap({station='',sinceRevision='',thread=''}={}){
+  if(!browser||wsClient||typeof WebSocket!=='function')return null
+  let resolveBoot
+  const promise=new Promise(resolve=>{resolveBoot=resolve})
+  const settle=value=>{if(resolveBoot){const fn=resolveBoot;resolveBoot=null;fn(value)}}
+  const timer=setTimeout(()=>settle(null),1500)
+  const wsUrlFor=(st,zones,boot)=>{
+    const u=new URL('./ws',location.href)
+    u.protocol=u.protocol==='https:'?'wss:':'ws:'
+    if(st)u.searchParams.set('station',st)
+    if(zones?.length)u.searchParams.set('zones',zones.join(','))
+    if(boot?.bootstrap){
+      u.searchParams.set('bootstrap','1')
+      if(boot.sinceRevision)u.searchParams.set('sinceRevision',boot.sinceRevision)
+      if(boot.thread)u.searchParams.set('thread',boot.thread)
+    }
+    return u.href
+  }
+  bootState={promise,data:null,treeUsed:false,threadUsed:false}
+  wsClient=createWsTransport({
+    urlFor:wsUrlFor,
+    onBoot:msg=>{
+      clearTimeout(timer)
+      if(bootState)bootState.data=msg
+      settle(msg)
+    },
+    onEvent:data=>{
+      if(earlyEventHandler)earlyEventHandler(data)
+      else if(earlyEventBuffer.length<32)earlyEventBuffer.push(data)
+    },
+    onUnauthorized:()=>{
+      clearTimeout(timer)
+      settle(null)
+      handleUnauthorizedWeb()
+    },
+    onStateChange:live=>{
+      if(live){
+        sseHealthy=true
+        sseLastSeen=Date.now()
+      }else{
+        clearTimeout(timer)
+        settle(null)
+      }
+      wsStateForward?.(live)
+    }
+  })
+  wsClient.start(station,[],{bootstrap:true,sinceRevision,thread})
+  return promise
+}
+export function takeBootTree(){
+  if(!bootState?.data?.tree||bootState.treeUsed)return null
+  const target=current?.id||''
+  if(bootState.data.station&&target&&bootState.data.station!==target)return null
+  bootState.treeUsed=true
+  return remember('tree',bootState.data.tree)
+}
+export function takeBootThread(id){
+  if(!id||!bootState?.data?.thread||bootState.threadUsed)return null
+  const th=bootState.data.thread
+  if(th.id!==id||current?.id&&th.hostStation&&th.hostStation!==current.id)return null
+  bootState.threadUsed=true
+  return remember('thread',th)
+}
 export async function initialize(){
-  stations=await call('stations')
+  const booted=bootState?await bootState.promise:null
+  stations=booted?.stations||await call('stations')
   if(stations){
     const id=(browser&&destinationOf(location.hash)?.post)||sessionStorage.getItem(key)||(browser?stations.initial:null)
     current=stations.stations.find(r=>id?r.id===id:r.local)
@@ -499,7 +566,7 @@ export function changeStation(id,thread,layout){
   }
 }
 let readOnly=false
-let sseHealthy=false,sseLastSeen=0,wsClient=null
+let sseHealthy=false,sseLastSeen=0,wsClient=null,wsStateForward=null
 export function streamLive(){
   if(!browser)return Boolean(current?.local)
   if(wsClient?.isConnected())return true
@@ -601,31 +668,45 @@ function listenWebEvents(onEvent){
       scheduleSseReconnect()
     }
   }
-  const wsUrlFor=(station,zones)=>{
-    const u=new URL('./ws',location.href)
-    u.protocol=u.protocol==='https:'?'wss:':'ws:'
-    if(station)u.searchParams.set('station',station)
-    if(zones?.length)u.searchParams.set('zones',zones.join(','))
-    return u.href
-  }
-  wsClient=createWsTransport({
-    urlFor:wsUrlFor,
-    onEvent:dispatchEvent,
-    onUnauthorized:handleUnauthorizedWeb,
-    onStateChange:live=>{
-      if(live){
-        clearSse()
-        backoff=1200
-        if(!current||current.local){
-          sseHealthy=true
-          sseLastSeen=Date.now()
-        }
-      }else if(!stopped&&!loggingOut&&!document.hidden){
-        sseHealthy=false
-        connectSse()
+  const onWsState=live=>{
+    if(live){
+      clearSse()
+      backoff=1200
+      if(!current||current.local){
+        sseHealthy=true
+        sseLastSeen=Date.now()
       }
+    }else if(!stopped&&!loggingOut&&!document.hidden){
+      sseHealthy=false
+      connectSse()
     }
-  })
+  }
+  wsStateForward=onWsState
+  earlyEventHandler=dispatchEvent
+  if(wsClient){
+    const targetStation=current&&!current.local?current.id:''
+    const zonesList=stationList?stationList.split(','):[]
+    if(wsClient.isConnected()){
+      onWsState(true)
+      if(targetStation||zonesList.length)wsClient.setZones(targetStation,zonesList)
+    }
+    while(earlyEventBuffer.length)dispatchEvent(earlyEventBuffer.shift())
+  }else{
+    const wsUrlFor=(station,zones)=>{
+      const u=new URL('./ws',location.href)
+      u.protocol=u.protocol==='https:'?'wss:':'ws:'
+      if(station)u.searchParams.set('station',station)
+      if(zones?.length)u.searchParams.set('zones',zones.join(','))
+      return u.href
+    }
+    wsClient=createWsTransport({
+      urlFor:wsUrlFor,
+      onEvent:dispatchEvent,
+      onUnauthorized:handleUnauthorizedWeb,
+      onStateChange:onWsState
+    })
+    wsClient.start(current&&!current.local?current.id:'',stationList?stationList.split(','):[])
+  }
   const onVisible=()=>{
     if(stopped)return
     if(!document.hidden){
@@ -649,12 +730,13 @@ function listenWebEvents(onEvent){
   }
   window.addEventListener('online',online)
   document.addEventListener('visibilitychange',onVisible)
-  wsClient.start(current&&!current.local?current.id:'',stationList?stationList.split(','):[])
   // Si WebSocket ne s'ouvre pas rapidement (ex. proxy sans Upgrade), SSE prend le relais sans délai perceptible.
   timer=setTimeout(()=>{if(!stopped&&!wsClient?.isConnected()&&!es&&!document.hidden)connectSse()},600)
   return ()=>{
     stopped=true
     refreshStream=null
+    wsStateForward=null
+    earlyEventHandler=null
     sseHealthy=false
     window.removeEventListener('online',online)
     document.removeEventListener('visibilitychange',onVisible)

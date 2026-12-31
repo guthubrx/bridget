@@ -6,6 +6,7 @@ const DB_VERSION=1
 const MAX_THREADS_PER_STATION=20
 const CACHE_TTL_MS=7*24*3600*1000
 
+const AGENT_STRUCTURAL_KEYS=['quick_access','quick_access_order','groupId','project','parent','relation','root_order','position','snoozedUntil','archived','emptyCandidate','favorite']
 const TREE_COLLECTIONS=[
   ['projects',r=>r.id],
   ['businessProjects',r=>r.id],
@@ -41,6 +42,10 @@ export function applyTreeResponse(current,response){
     if(!current?.revision||response.baseRevision!==current.revision||!response.patch)return {applied:'mismatch',data:null}
     const next={}
     const colPatches=response.patch.collections||{}
+    const changedCollections=Object.keys(colPatches)
+    const changedFields=[]
+    let agentsStructural=false
+    const changedAgentIds=[]
     for(const [name,keyOf] of TREE_COLLECTIONS){
       const patch=colPatches[name]
       if(!patch)continue
@@ -54,9 +59,17 @@ export function applyTreeResponse(current,response){
         map.set(k,item)
         order.push(k)
       }
+      if(name==='agents'&&(removed.size>0||Array.isArray(patch.order)))agentsStructural=true
       for(const item of patch.upsert||[]){
         const k=keyOf(item)
-        if(!map.has(k))order.push(k)
+        const prevItem=map.get(k)
+        if(!prevItem){
+          order.push(k)
+          if(name==='agents')agentsStructural=true
+        }else if(name==='agents'){
+          if(AGENT_STRUCTURAL_KEYS.some(f=>prevItem[f]!==item[f]))agentsStructural=true
+          changedAgentIds.push(k)
+        }
         map.set(k,item)
       }
       const finalOrder=Array.isArray(patch.order)?patch.order:order
@@ -68,10 +81,13 @@ export function applyTreeResponse(current,response){
       next[name]=out
     }
     if(response.patch.fields){
-      for(const [k,v] of Object.entries(response.patch.fields))next[k]=v
+      for(const [k,v] of Object.entries(response.patch.fields)){
+        next[k]=v
+        if(k!=='view'&&JSON.stringify(current[k])!==JSON.stringify(v))changedFields.push(k)
+      }
     }
     next.revision=response.revision
-    return {applied:'delta',data:next}
+    return {applied:'delta',data:next,meta:{changedCollections,changedFields,agentsStructural,changedAgentIds}}
   }
   return {applied:'full',data:response}
 }

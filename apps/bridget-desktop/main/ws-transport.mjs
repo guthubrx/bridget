@@ -1,5 +1,6 @@
 import * as wsModule from './vendor/ws/wrapper.mjs'
 import guard from './vendor/http-guard-kit.cjs'
+import { uuid } from './validation.mjs'
 
 const WebSocketServer=wsModule.WebSocketServer||wsModule.default?.WebSocketServer||null
 
@@ -30,9 +31,12 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
     maxPayload:WS_MAX_ASSEMBLED_BYTES,
     perMessageDeflate:{
       threshold:512,
-      zlibDeflateOptions:{level:3},
-      clientNoContextTakeover:true,
-      serverNoContextTakeover:true
+      zlibDeflateOptions:{level:3,windowBits:12},
+      zlibInflateOptions:{windowBits:12},
+      clientNoContextTakeover:false,
+      serverNoContextTakeover:false,
+      clientMaxWindowBits:12,
+      serverMaxWindowBits:12
     }
   })
   const sockets=new Set()
@@ -73,16 +77,19 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
       const query=new URLSearchParams(suffix.startsWith('?')?suffix.slice(1):'')
       const initialStation=query.get('station')||''
       const initialZones=(query.get('zones')||'').split(',').filter(Boolean)
+      const bootstrap=query.get('bootstrap')==='1'
+      const sinceRevision=query.get('sinceRevision')||''
+      const bootThread=query.get('thread')||''
 
       wss.handleUpgrade(req,socket,head,ws=>{
-        handleConnection({ws,req,headers,principal,deviceId,initialStation,initialZones})
+        handleConnection({ws,req,headers,principal,deviceId,initialStation,initialZones,bootstrap,sinceRevision,bootThread})
       })
     }catch{
       rejectUpgrade(socket,400,'Bad Request')
     }
   })
 
-  function handleConnection({ws,headers,principal,deviceId,initialStation,initialZones}){
+  function handleConnection({ws,headers,principal,deviceId,initialStation,initialZones,bootstrap=false,sinceRevision='',bootThread=''}){
     let closed=false,lastActivity=Date.now(),unsubscribe=null,partSeq=0
     const assembled=new Map()
     const outStreams=new Map()
@@ -174,7 +181,30 @@ export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,li
       }
     }
 
-    subscribeTo(initialStation,initialZones)
+    if(bootstrap&&!closed){
+      Promise.resolve().then(async()=>{
+        if(closed||deviceId!==devices.lookup(headers,principal,null,false))return
+        const stationsVal=await invoke({name:'stations',params:{},station:''},deviceId)
+        if(closed||deviceId!==devices.lookup(headers,principal,null,false))return
+        const wantedStation=initialStation||stationsVal?.initial||stationsVal?.id||''
+        const known=stationsVal?.stations?.find(p=>p.id===wantedStation)
+        const effectiveStation=known&&!known.local?known.id:''
+        subscribeTo(effectiveStation,initialZones)
+        if(initialStation&&!known){
+          sendFrame({t:'boot',station:'',stations:stationsVal,tree:null,thread:null})
+          return
+        }
+        const treeParams=sinceRevision?{sinceRevision}:{}
+        const [treeVal,threadVal]=await Promise.all([
+          invoke({name:'tree',params:treeParams,station:effectiveStation},deviceId).catch(()=>null),
+          uuid(bootThread)?invoke({name:'thread',params:{id:bootThread,waitingOffset:0,compactEvents:true},station:effectiveStation},deviceId).catch(()=>null):Promise.resolve(null)
+        ])
+        if(closed||deviceId!==devices.lookup(headers,principal,null,false))return
+        sendFrame({t:'boot',station:effectiveStation||stationsVal?.id||'',stations:stationsVal,tree:treeVal,thread:threadVal})
+      }).catch(()=>{if(!closed&&!unsubscribe)subscribeTo('',initialZones)})
+    }else{
+      subscribeTo(initialStation,initialZones)
+    }
 
     const handleParsed=async msg=>{
       if(closed||!msg||typeof msg!=='object')return

@@ -2,7 +2,7 @@ import {projectDialog} from './project-dialog.mjs'
 import {checkInstructions} from './text-size.mjs'
 import {messageLabel} from './message-state.mjs'
 import {inlineNames} from './inline-name.mjs'
-import {destination} from './tiles.mjs'
+import {destination,anticipate} from './tiles.mjs'
 import {vaultButtons} from './vault-ui.mjs'
 import { agentBody,rowData,previewAgents } from './agent-peek.mjs'
 import { ancestry, projectOf } from './identity.mjs'
@@ -18,7 +18,7 @@ import { moving,canTransfer,transferText } from './transfer.mjs'
 import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 import { silenioDetected } from './silenio-ui.mjs'
-import { updateRows,resetRows } from './feed.mjs'
+import { updateRows,resetRows,invalidateRowContaining } from './feed.mjs'
 import { headingLists,primaryGroups,threadActivity,readingScopes,matchesActivity } from './sidebar-state.mjs'
 
 const nav=()=>$('.as-nav-stack')
@@ -598,13 +598,77 @@ function refreshCards(){
   loadMarks(nav())
   preview?.refresh()
 }
-export function navigation(){
-  if(nav()?.querySelector('.inlineName:not([readonly])'))return
+function recomputeUnreadScopes(){
+  const prevParents=[...unreadScopes].filter(k=>!k.startsWith('agent:')).sort().join('|')
   const unread=new Set(s.agents.filter(a=>a.markedUnread||threadActivity(a,s.jobs)?.[0]==='CircleCheck').map(a=>a.id))
   unreadScopes.clear()
   if(unread.size)for(const [key,members] of readingScopes(s)){
     for(const id of members)if(unread.has(id)){unreadScopes.add(key);break}
   }
+  const nextParents=[...unreadScopes].filter(k=>!k.startsWith('agent:')).sort().join('|')
+  return prevParents!==nextParents
+}
+export function patchNavigationAgents(ids){
+  const panel=nav()
+  if(!panel||!Array.isArray(ids)||!ids.length)return false
+  if(panel.querySelector('.inlineName:not([readonly])'))return false
+  if($('#find')?.value.trim())return false
+  if(selectedIds.size>=2||selectedProject||selectedStation||listening||states.size||onlyPinned)return false
+  if(recomputeUnreadScopes())return false
+  const uniqueIds=[...new Set(ids)]
+  const updates=[]
+  for(const id of uniqueIds){
+    const a=agent(id)
+    if(!a||isSnoozed(a))return false
+    const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
+    const tasks=s.jobs.filter(j=>j.owner===a.id&&j.kind==='delegate').concat(observed.filter(r=>!r.ended),
+      (s.recent||[]).filter(j=>j.owner===a.id),observed.filter(r=>r.ended))
+    if(tasks.length)return false
+    const rows=all('.aRow',panel).filter(row=>row.querySelector(':scope > button.person[data-act="agent"]')?.dataset.id===id)
+    if(!rows.length)return false
+    for(const row of rows){
+      if(row.nextElementSibling?.classList.contains('sub'))return false
+      updates.push({row,a})
+    }
+  }
+  const useBadge=hasLabels()
+  for(const {row,a} of updates){
+    const opts={
+      parentLabel:row.dataset.parentLabel||null,
+      inQuick:row.dataset.quick==='1',
+      inUngrouped:row.dataset.ungrouped==='1',
+      useBadge,
+      nested:Boolean(row.querySelector(':scope > button.person > .forkIcon')),
+      projectList:row.dataset.orderSection==='project'
+    }
+    const tpl=document.createElement('template')
+    tpl.innerHTML=person(a,false,opts)
+    const fresh=tpl.content.firstElementChild
+    if(!fresh)return false
+    const keepOn=row.classList.contains('on')
+    const keepOpening=row.classList.contains('opening')
+    for(const name of row.getAttributeNames())if(!fresh.hasAttribute(name))row.removeAttribute(name)
+    for(const attr of fresh.attributes)row.setAttribute(attr.name,attr.value)
+    if(keepOn)row.classList.add('on')
+    if(keepOpening)row.classList.add('opening')
+    row.replaceChildren(...fresh.childNodes)
+    invalidateRowContaining(panel,row)
+  }
+  if(s.panel?.type==='profile'){
+    const a=agent(s.panel.id),title=$('.profile .profileProject')
+    if(a&&title){
+      const context=profileContext(a)
+      if(title.textContent!==context)title.textContent=context
+    }
+  }
+  rendered.delete(panel)
+  lastNavPartsSig=''
+  refreshCards()
+  return true
+}
+export function navigation(){
+  if(nav()?.querySelector('.inlineName:not([readonly])'))return
+  recomputeUnreadScopes()
   if(s.panel?.type==='profile'){
     const a=agent(s.panel.id),title=$('.profile .profileProject')
     if(a&&title){
@@ -889,10 +953,33 @@ async function loadAdvisors(){
   if(before!==JSON.stringify(roles)&&!$('#find')?.value)navigation()
 }
 async function markReading(scope,read){
-  const result=await api.seen({scope,read})
-  if(!Number.isInteger(result?.count))throw Error('Actualisez le Bureau de ce poste pour modifier la lecture.')
-  await go('refresh')
-  if(!result.count)toast('Aucune conversation dans cette branche.')
+  const members=readingScopes(s).get(scope)
+  const snapshot=[]
+  if(members?.size){
+    for(const id of members){
+      const a=agent(id)
+      if(!a)continue
+      snapshot.push({a,markedUnread:a.markedUnread,lastRead:a.lastActivity?a.lastActivity.read:undefined})
+      a.markedUnread=!read
+      if(read&&a.lastActivity)a.lastActivity={...a.lastActivity,read:true}
+    }
+    if(snapshot.length)navigation()
+  }
+  try{
+    const result=await api.seen({scope,read})
+    if(!Number.isInteger(result?.count))throw Error('Actualisez le Bureau de ce poste pour modifier la lecture.')
+    await go('refresh')
+    if(!result.count)toast('Aucune conversation dans cette branche.')
+  }catch(error){
+    if(snapshot.length){
+      for(const row of snapshot){
+        row.a.markedUnread=row.markedUnread
+        if(row.a.lastActivity&&row.lastRead!==undefined)row.a.lastActivity={...row.a.lastActivity,read:row.lastRead}
+      }
+      navigation()
+    }
+    throw error
+  }
 }
 
 // Menu contextuel et fiche partagent les mêmes commandes.
@@ -1684,8 +1771,17 @@ export function startNavigation(){
       const l=label(id)
       if(!l)return
       if(remote())return foldHere(l,'lbl:')
-      await api.label({data:{id,collapsed:!l.collapsed}})
-      await go('refresh')
+      const prev=Boolean(l.collapsed)
+      l.collapsed=!prev
+      navigation()
+      try{
+        await api.label({data:{id,collapsed:!prev}})
+        await go('refresh')
+      }catch(error){
+        l.collapsed=prev
+        navigation()
+        throw error
+      }
     },
     newLabel:parentId=>openLabelDialog(parentId||''),
     editLabel:id=>openLabelDialog('',[],label(id)),
@@ -1698,8 +1794,17 @@ export function startNavigation(){
       const bp=businessProject(id)
       if(!bp)return
       if(remote())return foldHere(bp,'bp:')
-      await api.businessProject({data:{id,collapsed:!bp.collapsed}})
-      await go('refresh')
+      const prev=Boolean(bp.collapsed)
+      bp.collapsed=!prev
+      navigation()
+      try{
+        await api.businessProject({data:{id,collapsed:!prev}})
+        await go('refresh')
+      }catch(error){
+        bp.collapsed=prev
+        navigation()
+        throw error
+      }
     },
     manageBusinessProjects:()=>openBusinessProjectsModal(),
     previous:()=>s.index>0?go('open',{id:s.trail[s.index-1],index:s.index-1}):null,
@@ -1713,8 +1818,38 @@ export function startNavigation(){
         await go('refresh')
       })
     },
-    async foldGroup(id){const g=group(id);if(remote())return foldHere(g);await api.group({project:g.project,data:{id,collapsed:!g.collapsed}});await go('refresh')},
-    async foldProject(id){if(remote())return foldHere(project(id));await api.editProject({id,collapsed:!project(id).collapsed});await go('refresh')},
+    async foldGroup(id){
+      const g=group(id)
+      if(!g)return
+      if(remote())return foldHere(g)
+      const prev=Boolean(g.collapsed)
+      g.collapsed=!prev
+      navigation()
+      try{
+        await api.group({project:g.project,data:{id,collapsed:!prev}})
+        await go('refresh')
+      }catch(error){
+        g.collapsed=prev
+        navigation()
+        throw error
+      }
+    },
+    async foldProject(id){
+      const p=project(id)
+      if(!p)return
+      if(remote())return foldHere(p)
+      const prev=Boolean(p.collapsed)
+      p.collapsed=!prev
+      navigation()
+      try{
+        await api.editProject({id,collapsed:!prev})
+        await go('refresh')
+      }catch(error){
+        p.collapsed=prev
+        navigation()
+        throw error
+      }
+    },
     foldTasks(id){
       const ids=new Set(remote()?folded:s.view.folded||[])
       if(ids.has(id))ids.delete(id);else ids.add(id)
@@ -1796,6 +1931,28 @@ export function startNavigation(){
     if(!row)return
     e.preventDefault()
     doAction('context',row.dataset.context,row,e)
+  })
+  let hoverTimer=null,hoverAgentId=null
+  const cancelHover=()=>{clearTimeout(hoverTimer);hoverTimer=null;hoverAgentId=null}
+  document.addEventListener('pointerover',e=>{
+    if(e.pointerType!=='mouse'||s.offline)return
+    const btn=e.target?.closest?.('.as-nav-stack button.person[data-act="agent"]')
+    if(!btn){cancelHover();return}
+    const id=btn.dataset.id
+    if(!id||id===hoverAgentId)return
+    cancelHover()
+    hoverAgentId=id
+    hoverTimer=setTimeout(()=>{
+      hoverTimer=null
+      if(!btn.isConnected||s.offline)return
+      const a=agent(id)
+      if(a?.latest&&a.latest!==s.f?.id)anticipate(a.latest)
+    },90)
+  })
+  document.addEventListener('pointerout',e=>{
+    if(e.pointerType!=='mouse'||!hoverAgentId)return
+    const from=e.target?.closest?.('.as-nav-stack button.person[data-act="agent"]')
+    if(from&&!from.contains(e.relatedTarget))cancelHover()
   })
   $('#find').oninput=e=>{
     const query=e.target.value.trim()

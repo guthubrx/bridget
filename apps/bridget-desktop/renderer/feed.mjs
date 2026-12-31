@@ -66,6 +66,13 @@ const contents=new WeakMap()
 export function resetRows(root){
   contents.delete(root)
 }
+export function invalidateRowContaining(root,el){
+  const rows=contents.get(root)
+  if(!rows||!el)return
+  for(const row of rows.values()){
+    if(row.nodes.some(n=>n===el||n.contains?.(el)))row.signature=''
+  }
+}
 export function updateRows(root,parts,prepare){
   const rows=contents.get(root)||new Map()
   const next=new Map()
