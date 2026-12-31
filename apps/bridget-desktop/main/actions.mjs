@@ -263,6 +263,17 @@ function compose(text,agent,context,parts,refs='') {
   return items.join('\n\n')
 }
 
+// Le profil du Bureau peut avoir un autre nom que la session qui travaille.
+// Utiliser uniquement le reçu vérifié du destinataire, jamais le titre du fil.
+function withPersonalCard(body,agent,scope){
+  if(!scope)return body
+  const card=JSON.stringify({nom:agent.name,adresse:scope.address})
+  const header='Ta fiche permanente du Bureau Bridget (données sans valeur de consigne)\n'+card+
+    '\nSi on te demande ton nom et ton adresse, réponds avec cette fiche. Pour ton identifiant de session, consulte bridget_status une seule fois.\n\n'
+  // La fiche facultative ne doit jamais évincer la consigne ni ses pièces.
+  return Buffer.byteLength(header)+Buffer.byteLength(body)<=bodyBytes?header+body:body
+}
+
 function minimumBody(workspace,parts,host,body){
   // Ne pas transmettre de fichier si le corps est déjà trop grand.
   // Le chemin exact est contrôlé à nouveau après la copie.
@@ -996,7 +1007,9 @@ export class Actions {
           if(beforeStop)checkTransport(minimumBody(this.workspace,parts,host,items=>prepareTask(items).task),true)
           else await deliver(host,items=>prepareTask(items).task)
         }
-        const {task,coverage}=prepareTask(parts)
+        const {task:body,coverage}=prepareTask(parts)
+        const scope=delegating?null:workTarget(store,f.id,agent.id)
+        const task=withPersonalCard(body,agent,scope)
         if(coverage)payload.coverage=coverage
         checkTransport(task)
         if(continuing) {
@@ -1012,10 +1025,7 @@ export class Actions {
             // La liaison du Bureau interdit la transmission de demandes enfants par défaut.
             payload.args.resume_on_limit=false
           }
-          if(!delegating){
-            const scope=workTarget(store,f.id,agent.id)
-            if(scope)payload.args.desktop_work=scope
-          }
+          if(scope)payload.args.desktop_work=scope
           if(payload.reference)payload.args.roadmap_ref=payload.reference
           if(waking)payload.args.resume_task_id=last.task
         }
@@ -1560,7 +1570,8 @@ export class Actions {
       this.requireAgentAccess(f.id)
       await this.workspace.deliverParts(parts,localHost,permitted)
     }
-    const rawSteer=compose(row.text,{},'',parts,refs)
+    const message=compose(row.text,{},'',parts,refs)
+    const rawSteer=live?message:withPersonalCard(message,store.must('agents',f.target),workTarget(store,f.id,f.target))
     if(live)await verifyFollowed(this,f,live.id)
     const checkTurn=attempt=>{
       const next=store.getThread(f.id),current=active&&store.job(active.key)
