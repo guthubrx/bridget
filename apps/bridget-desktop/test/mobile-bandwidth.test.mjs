@@ -1,3 +1,4 @@
+import {trafficMeter} from './portal-fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, realpathSync } from 'node:fs'
@@ -480,6 +481,8 @@ test('E2E navigateur réel (Chromium) : WSS multiplexé, cache immutable/304, In
   const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
   t.after(()=>browser.close())
   const {page}=await pairBrowser(browser,{station,base})
+  const meter=trafficMeter()
+  meter.attach(page)
   await page.goto(base+'#fil='+th.id)
   await page.waitForSelector('#msg')
   await wait(800)
@@ -529,6 +532,7 @@ test('E2E navigateur réel (Chromium) : WSS multiplexé, cache immutable/304, In
 
   console.log(JSON.stringify({
     e2eMeasure:{
+      wire:meter.report(),
       firstLoadReqs:firstLoadCount,
       firstLoadBytes,
       reloadReqs:proxyMetrics.httpReqs.length,
@@ -540,4 +544,25 @@ test('E2E navigateur réel (Chromium) : WSS multiplexé, cache immutable/304, In
       idbCounts
     }
   }))
+})
+
+test('une miniature impossible ne fait passer aucun original sur les deux liaisons',async t=>{
+  const {station,base,cookie}=await startPortalFixture(t)
+  const {store,workspace}=station.service
+  const proj=store.project(tempDir(t,'preview-'))
+  const saved=await workspace.saveBytes(proj,'capture.png',makeLargePng(800,600))
+  const source=trafficMeter(),client=trafficMeter()
+  const original=workspace.pieceBinary.bind(workspace)
+  workspace.pieceBinary=(...args)=>source.read(()=>original(...args))
+  workspace.buildThumbnail=async()=>null
+  await assert.rejects(station.invoke({name:'piecePreview',params:{id:proj.id,file:saved.id}},'tel'),/Aperçu/)
+  const res=await client.read(async()=>{
+    const response=await fetch(base+'piece?project='+proj.id+'&file='+saved.id+'&thumb=1',{headers:{cookie}})
+    assert.equal(response.ok,false)
+    return (await response.arrayBuffer()).byteLength
+  })
+  assert.ok(res<1024)
+  assert.equal(source.report().bytes,0)
+  assert.equal(client.report().calls,1)
+  assert.equal(allowedRemote('piecePreview'),true)
 })

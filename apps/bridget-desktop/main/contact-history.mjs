@@ -1,3 +1,4 @@
+import {missionPage,reference,lookup,readReference,publishedFields,changeInfo} from './public-step.mjs'
 import {terminalTitle} from './terminal-title.mjs'
 import {hostname} from 'node:os'
 import {terminalActivity} from './terminal-activity.mjs'
@@ -43,34 +44,54 @@ function humanText(body){
   return 'Réponse à consulter dans le terminal.'
 }
 
-function terminalText(entries,human){
+function terminalText(entries,prior,register){
   const events=[]
-  for(const {event,payload:p,session_id:session,ts} of entries){
-    // Certains terminaux donnent une référence différente à la réponse.
-    // Le tour humain reste lié à sa session, même entre deux pages.
+  let human=prior&&{...prior,operations:new Map(prior.operations)}
+  for(const {event,payload:p,session_id:session,ts,seq} of entries){
+    const time=journalTime(ts)
     if(human&&human.session!==session)human=null
     if(event==='prompt_dispatched'&&p?.from&&p.from!=='human')human=null
     if(event==='turn_start'||event==='user_message'){
-      human=p?.from==='human'?{session,turn:p.provider_turn_id}:null
-      if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time:journalTime(ts)})
+      human=p?.from==='human'?{session,turn:p.provider_turn_id,start:time,operations:new Map()}:null
+      if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time,seq})
     }else if(event==='turn_end')human=null
-    // Une activité provisoire ne doit pas compter comme une seconde opération.
-    else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)&&
-      !['completed','failed'].includes(p.status)&&!p.write_confirmed&&
-      (p.detail==='item/started'||['started','running','in_progress'].includes(p.status))){
-      human={...human,activity:terminalActivity(p)}
-    }
-    else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)&&
-      (['completed','failed'].includes(p.status)||p.kind==='file'&&p.write_confirmed===true)){
-      human={session,turn:human.turn}
+    else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)){
+      const id=p.item_id&&JSON.stringify([p.kind,p.item_id])
+      const previous=id&&human.operations.get(id)
+      if(previous?.done)continue
+      const failed=p.status==='failed'||p.state==='failed'||p.status==='declined'||Number.isInteger(p.exit_code)&&p.exit_code!==0
+      const done=failed||p.status==='completed'||p.state==='completed'||p.kind==='file'&&p.write_confirmed===true
       const text=terminalActivity(p)
-      events.push({type:p.kind==='file'?'file':'tool',kind:p.kind,text,time:journalTime(ts),failed:p.status==='failed'})
+      if(!done){
+        if(p.detail==='item/started'||['started','running','in_progress'].includes(p.status)){
+          if(id&&!previous)human.operations.set(id,{time,text})
+          human.activity=text
+        }
+        continue
+      }
+      const row={type:p.kind==='file'?'file':'tool',kind:p.kind,text,time,seq,failed}
+      if(previous?.time&&time>=previous.time)row.duration=time-previous.time
+      if(Number.isSafeInteger(p.exit_code))row.exit=p.exit_code
+      if(id){
+        const retry=p.retry_of&&human.operations.get(JSON.stringify([p.kind,p.retry_of]))
+        if(retry?.failed)row.retry=retry.seq
+        human.operations.set(id,{done:true,failed,seq})
+      }
+      human.activity=[...human.operations.values()].findLast(op=>!op.done)?.text
+      // Les arguments et la queue de sortie du journal restent privés.
+      const fields=publishedFields(p.public_step)
+      if(fields&&Number.isSafeInteger(seq)){
+        row.detailRef=register(seq,session,fields)
+        if(p.kind==='file')row.file=changeInfo(p.public_step)
+      }
+      events.push(row)
     }else if(human&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
-      human={session,turn:human.turn}
+      human.activity=undefined
       const text=p?.content??p?.text
       if(typeof text!=='string'||!text)continue
-      if(events.at(-1)?.type==='note')events.at(-1).text+=text
-      else events.push({type:'note',text,time:journalTime(ts)})
+      const last=events.at(-1),fragment=p.kind==='text'
+      if(fragment&&last?.fragment)last.text+=text
+      else events.push({type:'note',text,time,seq,fragment})
     }
   }
   return {events,human}
@@ -113,7 +134,7 @@ async function recentStart(root,address,before){
   return 1
 }
 
-export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePage){
+export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offset,compact},archivePage){
   const check=()=>{
     bridge.assert(p)
     const project=bridge.store.must('projects',p.id)
@@ -123,6 +144,16 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
   }
   const address=check()
   const key=JSON.stringify([p.id,p.identity,p.root,contact,address])
+  const found=detail!==undefined?lookup(bridge,key,detail):null
+  if(found?.route.archive){
+    const {task,owner,revision,from:position}=found.route
+    const archive=await bridge.read(p,found.route.direct?['task','history',address,String(position),'--json']:
+      ['task','journal',task,owner,address,String(position),'--json'],8000)
+    requireThat(check()===address&&archive.task_id===task&&archive.owner===owner&&
+      JSON.stringify([archive.message_id,archive.round,archive.references,archive.machine])===revision,changed)
+    const page=archivePage(archive,{task_id:task,owner},address,position)
+    return missionPage(bridge,key,{detail,offset},async()=>page)
+  }
   let context=cursors.get(bridge)?.get(cursor)
   requireThat(cursor===undefined?from===1:context?.key===key&&context.next===from,changed)
   let verified
@@ -158,6 +189,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
   }
   let data
   if(verified||context.closed){
+    requireThat(!found,changed)
     // Le service revalide le dossier d’origine, les deux agents et la fin
     // de la mission à chaque page, même après disparition de la présence.
     const archive=verified||await bridge.read(p,['task','journal',context.task,context.owner,address,String(from),'--json'],8000)
@@ -169,6 +201,10 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     const revision=JSON.stringify([archive.message_id,archive.round,archive.references,archive.machine])
     requireThat(!context.revision||context.revision===revision,changed)
     context={...context,revision}
+    if(compact){
+      const route={archive:true,direct:!!verified,task:context.task,owner:context.owner,revision}
+      data=await missionPage(bridge,key,{},()=>data,route)
+    }
   }else{
     let busy=false,localTitles=false
     const live=async()=>{
@@ -186,6 +222,14 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     const identity=await live()
     if(!identity)return unavailable
     requireThat(check()===address&&(!context.identity||identity===context.identity),changed)
+    if(found){
+      const {seq,session}=found.route
+      requireThat(found.route.identity===identity&&!context.task,changed)
+      const page=await bridge.read(p,['journal',address,'--from-seq',String(seq)],8000)
+      requireThat(page.agent===address&&await live()===identity&&check()===address,changed)
+      const entry=page.entries?.find(e=>e.seq===seq&&e.session_id===session&&e.event==='update')
+      return readReference(found,publishedFields(entry?.payload?.public_step),offset)
+    }
     const stop=context.stop
     const start=from===1&&!context.identity||context.earlier
       ?await recentStart(bridge.cacheRoot,address,stop??Infinity):from
@@ -203,7 +247,8 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     const limited=page.notices?.some(n=>String(n).startsWith('excerpt_limit:'))===true
     const more=(!stop||next<stop)&&next>start&&limited
     const entries=stop?page.entries.filter(e=>e.seq<stop):page.entries
-    const {events,human}=terminalText(entries,context.human)
+    const {events,human}=terminalText(entries.filter(e=>e.seq===undefined||e.seq>=start),context.human,
+      (seq,session,fields)=>reference(bridge,key,{seq,session,identity},fields))
     data={events,next,more,partial:(!limited&&page.complete!==true)||
       page.notices?.some(n=>!String(n).startsWith('excerpt_limit:'))===true}
     if((!context.identity||context.earlier)&&start>1){
@@ -212,6 +257,8 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     context={...context,identity,human,earlier:false}
     if(!stop){
       data.live=true
+      data.state=more?'catchingUp':busy&&human?'working':busy?'starting':'idle'
+      if(data.state==='working')data.started=human.start
       if(!more&&busy&&human&&!data.partial){
         if(localTitles&&human.turn){
           context.caption=await terminalTitle(human,p.root,context.caption)

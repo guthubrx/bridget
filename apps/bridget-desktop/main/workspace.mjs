@@ -417,10 +417,11 @@ im.save(sys.argv[2], format='JPEG', quality=75, optimize=True)`
     const dim=Math.min(768,Math.max(64,Math.round(Number(maxDim)||384)))
     if(thumb&&['image/png','image/jpeg','image/webp'].includes(file.mime)&&raw.length>32*1024){
       const resized=await this.buildThumbnail(join(this.dir,id),fileDigest,dim)
-      if(resized&&resized.length<raw.length){
+      if(resized&&resized.length<35*1024&&resized.length<raw.length){
         return {name:file.name,mime:'image/jpeg',size:resized.length,digest:fileDigest,thumb:true,width:dim,bytes:resized}
       }
     }
+    requireThat(!thumb||raw.length<=32*1024&&file.mime.startsWith('image/'),'Aperçu indisponible. Ouvrez la pièce pour la voir.')
     return {name:file.name,mime:file.mime,size:raw.length,digest:fileDigest,thumb:false,width:0,bytes:raw}
   }
   async pieceThumb(p,id,maxDim=384){

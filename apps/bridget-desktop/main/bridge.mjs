@@ -266,7 +266,7 @@ export function childLinks(rows,contacts,jobs,directory) {
     const phase=ended||({queued:'accepted',admitted:'accepted',starting:'accepted',mission_pending:'accepted',running:'working',working:'working',
       waiting_for_children:'working',suspended:'paused',quota_wait:'paused'})[row.state]||'unknown'
     result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,linked:saved?.id,phase,ended:!!ended,name:member?.name||saved?.name||'Mission de l’agent',
-      machine:member?.host,model:member?.model,age:row.age_secs,deadline:row.deadline_in_secs})
+      machine:member?.host,model:member?.model,...(row.started_at?{started:journalTime(row.started_at)}:{}),age:row.age_secs,deadline:row.deadline_in_secs})
     known.add(row.task_id)
   }
   return result

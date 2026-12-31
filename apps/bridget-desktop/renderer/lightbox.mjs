@@ -25,7 +25,14 @@ async function paint(load){
   const stage=$('.lbStage',current.host)
   stage.classList.remove('zoomed')
   stage.innerHTML=src?'<img src="'+esc(src)+'" alt="'+esc(item.name)+'" draggable="false">':'<p role="alert">Cette image n’est plus disponible.</p>'
-  if(count>1)for(const step of [1,-1])load(current.items[(current.index+step+count)%count].id).catch(()=>{})
+  const compare=$('.lbPair',current.host)
+  compare.hidden=!item.before
+  compare.onclick=async()=>{
+    const chosen=current.items[current.index]
+    if(!chosen.before)return
+    const {compareImages}=await import('./step-reader.mjs')
+    if(view===current&&current.ticket===ticket)compareImages(stage,chosen,src,load,()=>view===current&&current.ticket===ticket,()=>paint(load))
+  }
 }
 export async function openLightbox({file,name='Image',load,pdf=false,thread=s.f?.id}){
   closeLightbox()
@@ -34,7 +41,7 @@ export async function openLightbox({file,name='Image',load,pdf=false,thread=s.f?
   const host=document.createElement('dialog')
   host.className='lightbox'
   host.setAttribute('aria-label',pdf?'Aperçu du PDF':'Image agrandie')
-  host.innerHTML='<div class="lbBar"><span class="lbName" aria-live="polite"></span><button type="button" class="bt ico lbClose" aria-label="Fermer">'+icon('X',18)+'</button></div>'+
+  host.innerHTML='<div class="lbBar"><span class="lbName" aria-live="polite"></span><button type="button" class="bt small lbPair" hidden>Comparer</button><button type="button" class="bt ico lbClose" aria-label="Fermer">'+icon('X',18)+'</button></div>'+
     '<button type="button" class="bt ico lbNav prev" aria-label="Image précédente" hidden>'+icon('ChevronLeft',22)+'</button><div class="lbStage"></div>'+
     '<button type="button" class="bt ico lbNav next" aria-label="Image suivante" hidden>'+icon('ChevronRight',22)+'</button>'
   const mine=view={host,origin:document.activeElement,items:[{id:file,name}],index:0,ticket:0}
@@ -66,6 +73,7 @@ export async function openLightbox({file,name='Image',load,pdf=false,thread=s.f?
     return
   }
   host.addEventListener('keydown',e=>{
+    if(e.target.type==='range')return
     if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();e.stopPropagation();move(e.key==='ArrowLeft'?-1:1)}
   })
   // Un clic sur l'image montre sa taille réelle, un clic à côté ferme.
@@ -88,5 +96,8 @@ export async function openLightbox({file,name='Image',load,pdf=false,thread=s.f?
   // Les flèches ont pu servir pendant la lecture de la liste : garder l'image affichée.
   mine.items=all
   mine.index=at
-  await paint(load)
+  $('.lbPair',host).hidden=!all[at].before
+  if(all[at].before)mine.items[at].before=all[at].before
+  for(const b of host.querySelectorAll('.lbNav'))b.hidden=false
+  $('.lbName',host).textContent=name+'  ('+(at+1)+'/'+all.length+')'
 }

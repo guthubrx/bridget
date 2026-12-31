@@ -330,6 +330,7 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,readPie
       requireThat(!stationParam||/^[a-z0-9][a-z0-9-]{0,47}$/.test(stationParam),'Poste inconnu.')
       const bin=await readPiece({project:projectId,file:fileId,station:stationParam,thumb,maxDim:Number.isFinite(w)?w:384,device:id})
       if(id!==devices.lookup(headers,principal,null,false))throw new Problem(401,'Cet appareil n’est plus associé.')
+      requireThat(!thumb||bin.bytes.length<35*1024,'Aperçu trop volumineux.')
       const pieceDigest=bin.digest||createHash('sha256').update(bin.bytes).digest('hex')
       const etag='"'+(bin.thumb?'thumb-'+bin.width+'-':'')+pieceDigest.slice(0,24)+'"'
       res.setHeader('Cache-Control','private, max-age=31536000, immutable')

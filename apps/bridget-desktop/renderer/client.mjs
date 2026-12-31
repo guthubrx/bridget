@@ -163,12 +163,18 @@ export async function picture(id,file,{directUrl=false,thumb=false,w=384}={}){
     if(cached&&!thumb)return cached.src
     return pieceUrl(id,file,{thumb,w})
   }
-  const key=pictureKey(id,file)
+  const key=pictureKey(id,file)+(thumb?':thumb:'+w:'')
   const cached=previews.get(key)
   if(cached){
     previews.delete(key)
     previews.set(key,cached)
     return cached.src
+  }
+  if(thumb){
+    const initial=current
+    const row=await call('piecePreview',scoped('piecePreview',{id,file,maxDim:w}),current?.local?'':current?.id)
+    if(current!==initial||!row?.data||row.size>=35*1024)throw Error('Aperçu indisponible.')
+    return rememberImage(key,new Blob([Uint8Array.from(atob(row.data),c=>c.charCodeAt(0))],{type:row.mime}))
   }
   const {blob}=await original(id,file)
   return rememberImage(key,blob)

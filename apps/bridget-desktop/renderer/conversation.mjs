@@ -1,4 +1,13 @@
-import {contactSection,mountContactHistory} from './contact-history.mjs'
+export function contactSection(a,empty){
+  return '<details class="contactHistory" data-contact="'+esc(a.id)+'"'+(empty?' open':'')+'>'+
+    '<summary>'+icon('ChevronRight',15)+'Historique de l’agent</summary><div class="contactBody"></div></details>'
+}
+
+export function mountContactHistory(panel,a,empty,valid){
+  if(panel)import('./contact-history.mjs').then(m=>{
+    if(panel.isConnected&&valid())m.mountContactHistory(panel,a,empty,valid,{post:()=>post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration})
+  }).catch(()=>{if(panel.isConnected)panel.querySelector('.contactBody').textContent='Historique indisponible.'})
+}
 import {secondsLabel} from './limit-values.mjs'
 import {watchLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
@@ -15,7 +24,7 @@ import { markWork } from './mission.mjs'
 import { prose,userProse } from './prose.mjs'
 import { pinQuestion } from './question-pin.mjs'
 import { mountMinimap } from './minimap.mjs'
-import { publishedSteps } from './story.mjs'
+import { publishedSteps,wirePublic } from './story.mjs'
 import { openLightbox } from './lightbox.mjs'
 import { readEnvelope,relayTarget,withoutRelay } from './envelope.mjs'
 import { echoes } from './echoes.mjs'
@@ -191,7 +200,7 @@ function loadVisible(){
         delete el.dataset.loaded
         el.retryAt=Math.max(Date.now()+15000,limitedUntil)
       }
-      el.querySelector('.thumbFallback')?.remove()
+      img.onload=()=>el.querySelector('.thumbFallback')?.remove()
       el.prepend(img)
     }).finally(()=>{loading--;loadVisible()})
   }
@@ -519,6 +528,18 @@ function localMessages(f){
   if(page.total>page.size)messages.push(['outbox-pager',queuePages(page,'outboxPage')])
   return messages
 }
+export function refreshBranches(){
+  const a=target(),host=$('.feed .turnBranches')
+  if(!host||!a||!s.f||a.id!==s.f.agent)return
+  const rows=enabled('bridget',s.p)?[...s.jobs,...(s.recent||[])].filter(r=>r.kind==='delegate'&&r.owner===a.id&&r.thread===s.f.id)
+    .concat((s.children.get(a.project)||[]).filter(r=>r.agent===a.id)):[]
+  if(!rows.length){host.replaceChildren();return}
+  const ticket=host.ticket={}
+  import('./contact-history.mjs').then(m=>{
+    if(host.isConnected&&host.ticket===ticket&&target()?.id===a.id)
+      m.mountBranches(host,a,rows,{api,esc,button,userProse,duration,wirePublic,publishedSteps,post:()=>post})
+  }).catch(()=>{if(host.isConnected)host.textContent='Missions indisponibles.'})
+}
 export function renderConversation({end=false,earlier=false,keepScroll=false}={}){
   const host=$('.feed'),f=s.f
   if(!f)return
@@ -542,6 +563,7 @@ export function renderConversation({end=false,earlier=false,keepScroll=false}={}
       ['contact-history',contact?contactSection(a,empty):''],
       ['older',(f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')],
       ...echo.order.map(m=>[m.id,display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')]),
+      ['branches','<div class="turnBranches"></div>'],
       ['sending',leaving],
       ...local,
       ['newer',(f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')]
@@ -552,6 +574,7 @@ export function renderConversation({end=false,earlier=false,keepScroll=false}={}
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
   if(contact)mountContactHistory($('.contactHistory',host),a,empty,
     ()=>s.f?.id===f.id&&target()?.address===a.address&&s.p?.id===a.project&&enabled('bridget',s.p))
+  refreshBranches()
   mountResults(host,f,speakMessage)
   markWork()
   wiredSteps(host,f,{reading,openStates,voice:phraseControls,afterStory:part=>{hydrateImageThumbs(part,f.project);keepOpen(part)}})
@@ -585,19 +608,16 @@ function keepOpen(host){
           if(box){
             box.innerHTML='<p class="note">Chargement du détail…</p>'
             const threadId=s.f.id,turn=d.dataset.stepTurn,seq=Number(d.dataset.stepSeq)
-            api.stepDetail({id:threadId,turn,seq,offset:0}).then(part=>{
-              if(!box.isConnected)return
-              const parts=[part.input,part.output,part.notice].filter(v=>typeof v==='string'&&v)
-              box.innerHTML=parts.length?parts.map(t=>'<pre>'+esc(t)+'</pre>').join(''):'<p class="note">Aucun détail supplémentaire.</p>'
-            }).catch(()=>{
-              if(box.isConnected){delete d.dataset.stepLoaded;box.innerHTML='<p class="note">Détail indisponible.</p>'}
-            })
+            import('./step-reader.mjs').then(({readStep})=>readStep(d,box,offset=>api.stepDetail({id:threadId,turn,seq,offset})))
           }
         }
         if(openStates.has(d.dataset.collapse))return
         openStates.add(d.dataset.collapse)
         ensureVisibleInFeed(d)
-      }else openStates.delete(d.dataset.collapse)
+      }else{
+        openStates.delete(d.dataset.collapse)
+        if(d.dataset.stepLoaded){delete d.dataset.stepLoaded;d.querySelector('.stepLazy')?.replaceChildren()}
+      }
     })
   }
 }

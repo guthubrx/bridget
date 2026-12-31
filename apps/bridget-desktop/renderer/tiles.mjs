@@ -1,6 +1,6 @@
 // Chaque zone garde son brouillon. Seule la saisie active peut émettre.
 // La lecture d'une zone voisine n'acquitte aucun message.
-import { $,all,state as s,esc,icon,button,agent,time,done } from './ui.mjs'
+import { $,all,state as s,esc,icon,button,agent,time,done,enabled,project } from './ui.mjs'
 import { current,stations,readOnStation,observePosts,streamLive } from './client.mjs'
 import { applyChunkDelta,applyThreadResponse } from './read-cache.mjs'
 import { voicePanes } from './follow-voice.mjs'
@@ -11,7 +11,7 @@ import { readEnvelope,withoutRelay } from './envelope.mjs'
 import { prose,userProse } from './prose.mjs'
 import { readingPage,rememberReading,restoreReading,followEndOnResize } from './reading.mjs'
 import { showPaneDraft } from './pane-draft.mjs'
-import { bubbleStatus,liveStatus,deferredStatus } from './conversation.mjs'
+import { bubbleStatus,liveStatus,deferredStatus,contactSection,mountContactHistory } from './conversation.mjs'
 import { mailSender,requestBody } from './branches.mjs'
 import { publishedSteps,storyParts } from './story.mjs'
 import { wholeNotes } from './narration.mjs'
@@ -49,6 +49,9 @@ function conversation(row,name,key){
   const {order,silent,hidden,activity,mailTurns,waiting}=echoes(row)
   const jobs=new Map(row.jobs.map(j=>[j.key,j]))
   const lines=[]
+  const a=agent(row.agent)
+  if(a?.kind==='contact'&&a.address&&!row.origin&&row.project===a.project&&enabled('bridget',project(a.project))&&panels.get(key)?.r.post===here())
+    lines.push(['contact-history',contactSection(a,!row.messages.length)])
   const steps=(j,events,part,tail)=>publishedSteps(wholeNotes(events),{key:key+'-'+j.key+'-'+part,tail,passive:true})
   for(const m of order){
     if(silent.has(m.id)||hidden.has(m.id))continue
@@ -153,6 +156,9 @@ function paint(entry,html){
     html.lines.every(([id,text],i)=>previous.lines[i][0]===id&&previous.lines[i][1]===text))return
   rememberReading(entry.key,$('.tileHistory',host),entry.earlier)
   install(host,html)
+  const panel=$('.contactHistory',host),a=agent(entry.row?.agent)
+  if(panel&&a)mountContactHistory(panel,a,!entry.row.messages.length,()=>panels.get(entry.key)===entry&&
+    entry.r.post===here()&&entry.row.agent===a.id&&agent(a.id)?.address===a.address&&enabled('bridget',project(a.project)))
   entry.html=html
   restoreReading(entry.key,$('.tileHistory',host))
 }

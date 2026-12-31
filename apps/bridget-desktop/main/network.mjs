@@ -14,7 +14,7 @@ const remote=new Set([
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','uploadPart','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess',
   'intervene','decision','decisionResult','confirm','advisors','maintainer','rights','types','spawn','agent','group','ungroup','folders','project','createProject',
-  'editProject','businessProject','assignBusinessProject','settings','attach','preview','readCode','writeCode','appendExcerpt','layouts','codeReceipt','folder','diff','pieceData','pieceThumb','link',
+  'editProject','businessProject','assignBusinessProject','settings','attach','preview','readCode','writeCode','appendExcerpt','layouts','codeReceipt','folder','diff','pieceData','piecePreview','pieceThumb','link',
   'archiveList','archiveImport','syncControl',
   'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','previewProtected','sendProtected','silenioForget','silenioRestoreMessage',
   'diagnostics','storageMaintenance'
@@ -136,9 +136,9 @@ export function compressBuffer(raw,encoding,{staticAsset=false}={}){
   let out=null
   try{
     if(encoding==='zstd'&&typeof zstdCompressSync==='function'){
-      out=zstdCompressSync(raw,{params:{[zlibConstants.ZSTD_c_compressionLevel]:staticAsset?5:2}})
+      out=zstdCompressSync(raw,{params:{[zlibConstants.ZSTD_c_compressionLevel]:staticAsset?8:2}})
     }else if(encoding==='br'){
-      out=brotliCompressSync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:staticAsset?6:4}})
+      out=brotliCompressSync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:staticAsset?7:4}})
     }else if(encoding==='gzip'){
       out=gzipSync(raw,{level:staticAsset?6:1})
     }

@@ -41,7 +41,7 @@ const threadFieldByCommand=new Map([
 ])
 const READ_ONLY_TREE_COMMANDS=new Set([
   'tree','archivedAgents','thread','messageBody','stations','changes','list','findMessages','steps','stepDetail','story','shownImages',
-  'piece','pieceData','pieceThumb','receipt','inbox','questions','subagents','models','directory','types',
+  'piece','pieceData','piecePreview','pieceThumb','receipt','inbox','questions','subagents','models','directory','types',
   'folders','advisors','overview','diagnostics','readCode','diff','codeReceipt','publication','publicationInfo',
   'resultCatalogue','preview','markPicture','archiveList','profileWakeInfo','migrationPreview','limitInfo',
   'profileMailbox','browser','browserAccess','subscription','view','layouts','deviceCode','speak','voices'
@@ -626,13 +626,13 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       }
       requireThat(mesh&&list().some(p=>p.id===wanted&&!p.local),'Poste inaccessible.')
       if(thumb){
-        try{
-          const row=await mesh.call(wanted,{name:'pieceThumb',params:{id:projectId,file,maxDim,_expectedStation:wanted}},device||'desktop')
-          if(row&&typeof row.data==='string'){
-            const bytes=Buffer.from(row.data,'base64')
-            return {name:row.name,mime:row.mime,size:bytes.length,digest:row.digest,thumb:Boolean(row.thumb),width:row.width||0,bytes}
-          }
-        }catch{/* Pair antérieur sans pieceThumb : repli sur pieceData */}
+        // L'ancien appel pouvait renvoyer l'original. Un pair qui ne
+        // connaît pas cette lecture stricte ne reçoit aucune autre demande.
+        const row=await mesh.call(wanted,{name:'piecePreview',params:{id:projectId,file,maxDim,_expectedStation:wanted}},device||'desktop')
+        requireThat(typeof row?.data==='string'&&row.data.length<48*1024,'Aperçu indisponible.')
+        const bytes=Buffer.from(row.data,'base64')
+        requireThat(bytes.length===row.size&&bytes.length<35*1024,'Aperçu incomplet.')
+        return {name:row.name,mime:row.mime,size:bytes.length,digest:row.digest,thumb:Boolean(row.thumb),width:row.width||0,bytes}
       }
       const parts=[]
       let offset=0,size=null,meta=null

@@ -54,3 +54,24 @@ export async function pairBrowser(browser, env) {
   ])
   return { context, page }
 }
+
+// Les compteurs ne conservent ni URL, ni argument, ni contenu des trames.
+export function trafficMeter(){
+  const stats={calls:0,bytes:0,frames:0,frameBytes:0,ms:0}
+  const frame=({payload})=>{stats.frames++;stats.frameBytes+=Buffer.byteLength(payload)}
+  return {
+    attach(page){
+      page.on('websocket',ws=>{ws.on('framesent',frame);ws.on('framereceived',frame)})
+    },
+    async read(fn){
+      const start=performance.now()
+      stats.calls++
+      try{
+        const data=await fn()
+        stats.bytes+=Buffer.byteLength(JSON.stringify(data)??'')
+        return data
+      }finally{stats.ms+=Math.round(performance.now()-start)}
+    },
+    report:()=>({...stats})
+  }
+}

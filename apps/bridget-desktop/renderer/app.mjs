@@ -12,7 +12,7 @@ import { mount,saveView,fit } from './layout.mjs'
 import { navigation,patchNavigationAgents,header,homeScreen,startNavigation,reveal,openingAgent,updateLinks } from './navigation.mjs'
 import { latestDraft,mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
 import { startPicker } from './picker.mjs'
-import { startConversation,renderConversation,chunk,stopVoice } from './conversation.mjs'
+import { startConversation,renderConversation,refreshBranches,chunk,stopVoice } from './conversation.mjs'
 import { startPanels,changeProject,leaveThread,renderPanel,restorePanels } from './panels.mjs'
 import { startTransfers } from './transfer.mjs'
 import { startHistory } from './history.mjs'
@@ -436,6 +436,7 @@ async function refreshChildren({force=false}={}){
   if(observed.get(p.id)!==time||s.stopping||!enabled('bridget',project(p.id)))return
   const before=s.children.get(p.id)||[]
   s.children.set(p.id,rows)
+  refreshBranches()
   const labels=values=>values.map(({id,agent,address,linked,name,phase})=>[id,agent,address,linked,name,phase])
   if(JSON.stringify(labels(before))!==JSON.stringify(labels(rows))&&!$('#find').value)navigation()
 }
