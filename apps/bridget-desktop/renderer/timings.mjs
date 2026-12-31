@@ -74,6 +74,22 @@ export function refreshBatch(read){
   }
 }
 
+// Le récit est découpé à chaque consigne immédiate. Seule la copie présentée
+// dans le fil change de période. Le reçu garde les horaires de la mission.
+export function timeThread(thread){
+  if(!thread?.jobs?.length||!thread.messages?.length)return thread
+  let index,jobs
+  for(const m of thread.messages){
+    if(m.role!=='user'||!m.job||m.meta?.during!=='now'||m.meta.copied||!Number.isFinite(m.time))continue
+    index??=new Map(thread.jobs.map((job,i)=>[job.key,i]))
+    const i=index.get(m.job),job=(jobs||thread.jobs)[i]
+    if(!job||job.kind==='message'||!(m.time>job.started)||job.ended&&m.time>job.ended)continue
+    jobs??=thread.jobs.slice()
+    jobs[i]={...job,started:m.time,details:{...job.details,duration:undefined}}
+  }
+  return jobs?{...thread,jobs}:thread
+}
+
 // Un ancien moteur peut rapporter le cumul de plusieurs échanges.
 // Tolérer uniquement l'arrondi à la seconde du temps de ce tour.
 export function turnDuration({started,ended,details},now=Date.now()){
