@@ -7,9 +7,9 @@ import {startDiffusion,sharing} from './diffusion.mjs'
 import {startVault,vaultNotice} from './vault-ui.mjs'
 import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,fail,toast,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
-import { initialize,beginView,interruptedRead,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive } from './client.mjs'
+import { initialize,beginView,interruptedRead,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive,beginWebBootstrap,takeBootTree,takeBootThread } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
-import { navigation,header,homeScreen,startNavigation,reveal,openingAgent,updateLinks } from './navigation.mjs'
+import { navigation,patchNavigationAgents,header,homeScreen,startNavigation,reveal,openingAgent,updateLinks } from './navigation.mjs'
 import { latestDraft,mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
 import { startPicker } from './picker.mjs'
 import { startConversation,renderConversation,chunk,stopVoice } from './conversation.mjs'
@@ -65,6 +65,7 @@ async function refresh({keepRevision=false,forceFull=false}={}){
   if(applied.applied==='unchanged'){
     if(!keepRevision&&applied.data?.revision)s.revision=applied.data.revision
     availability(s.f?.offline||null)
+    if(!$('.as-nav-stack')?.childElementCount)navigation()
     header()
     controls()
     fit()
@@ -80,7 +81,14 @@ async function refresh({keepRevision=false,forceFull=false}={}){
   s.p=project(s.p?.id)||null
   for(const p of s.projects)if(!enabled('bridget',p)){s.children.delete(p.id);observed.delete(p.id);s.online.delete(p.id)}
   refreshChildren()
-  navigation()
+  const surgical=applied.applied==='delta'&&applied.meta&&
+    applied.meta.changedFields.length===0&&
+    applied.meta.changedCollections.length===1&&
+    applied.meta.changedCollections[0]==='agents'&&
+    !applied.meta.agentsStructural&&
+    applied.meta.changedAgentIds.length>0&&
+    applied.meta.changedAgentIds.length<=12
+  if(!surgical||!patchNavigationAgents(applied.meta.changedAgentIds))navigation()
   header()
   controls()
   if(!s.f)homeScreen()
@@ -115,7 +123,14 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   if(raw?.unchanged===true&&!resetDraft){
     s.f=f
     availability(f.offline)
-    if(switching&&sameTree(f)){header();controls();fit()}
+    if(sameTree(f)){
+      if(switching){
+        if(projectChanged){updateLinks();refreshChildren()}
+        header();controls();fit()
+      }
+      return
+    }
+    await refresh()
     return
   }
   if(before.generation!==f.generation){
@@ -172,8 +187,16 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
 }
 function sameThreadView(a,b){
   if(!a||!b)return false
+  if(a.id!==b.id)return false
+  if(a.deltaDigests&&b.deltaDigests){
+    return a.deltaDigests.lastMessageId===b.deltaDigests.lastMessageId&&
+      a.deltaDigests.messageCount===b.deltaDigests.messageCount&&
+      a.deltaDigests.prefixDigest===b.deltaDigests.prefixDigest&&
+      a.deltaDigests.jobsDigest===b.deltaDigests.jobsDigest&&
+      a.deltaDigests.metaDigest===b.deltaDigests.metaDigest
+  }
   const strip=row=>{
-    const {treeRevision:_tr,waitingPage:_wp,...rest}=row
+    const {treeRevision:_tr,waitingPage:_wp,deltaDigests:_dd,...rest}=row
     return rest
   }
   return JSON.stringify(strip(a))===JSON.stringify(strip(b))
@@ -200,6 +223,23 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   const prepared=early&&await early
   if(ticket!==viewEpoch)return
   let f=visible||prepared?adoptThread(visible||prepared):null
+  let fromIdbCache=false,fromBoot=false
+  if(!f&&id&&!link&&!passage){
+    const bootedThread=takeBootThread(id)
+    if(bootedThread&&(!fromAgent||bootedThread.agent===fromAgent)){
+      f=adoptThread(bootedThread)
+      fromBoot=true
+    }
+  }
+  if(!f&&id&&browser&&!link&&!passage&&!restoring&&!receipt&&stations?.outboxOwner&&current?.id){
+    const cached=await readCachedThread(stations.outboxOwner,current.id,id)
+    if(ticket!==viewEpoch)return
+    if(cached&&cached.id===id&&(!fromAgent||cached.agent===fromAgent)&&(!current?.id||cached.hostStation===current.id)&&
+      !cached.archived&&agent(cached.agent)?.generation===cached.generation){
+      f=adoptThread(cached)
+      fromIdbCache=true
+    }
+  }
   if(!f&&id){
     const reqParams={id,restoring,compactEvents:true,...(link||passage?{around:link?.message||passage||null}:panePage(id))}
     try{f=await api.thread(reqParams)}
@@ -299,9 +339,10 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   // Le fil vient d'être lu et affiché. Une coupure pendant la relecture
   // de la colonne ou l'enregistrement de la vue ne doit plus le fermer.
   try{
-    if(visible)await reload({background:true,switching,projectChanged})
-    else if(switching&&!prepared&&sameTree(f)){
-      if(projectChanged){updateLinks();refreshChildren()}
+    if(visible||fromIdbCache)await reload({background:true,switching,projectChanged})
+    else if((switching&&!prepared||fromBoot)&&sameTree(f)){
+      if(projectChanged||fromBoot){updateLinks();refreshChildren()}
+      if(fromBoot||!$('.as-nav-stack')?.childElementCount)navigation()
       controls();fit()
     }
     else await refresh()
@@ -468,6 +509,12 @@ async function incoming(e){
 async function start(){
   startTypography()
   setAsker(askDialog,()=>s.prefs?.confirmStop===true)
+  if(browser){
+    const earlyRoute=destinationOf(location.hash)
+    const earlyStation=earlyRoute?.post||sessionStorage.getItem('bridget.poste')||''
+    const earlyThread=earlyRoute?.id||''
+    beginWebBootstrap({station:earlyStation,thread:earlyThread})
+  }
   await initialize()
   if(browser)openOutbox(stations?.outboxOwner,current?.id)
   let hydratedTree=false
@@ -480,7 +527,8 @@ async function start(){
     }
   }
   try{
-    const resp=await api.tree(hydratedTree&&s.revision?{sinceRevision:s.revision}:{})
+    const bootedTree=takeBootTree()
+    const resp=bootedTree||await api.tree(hydratedTree&&s.revision?{sinceRevision:s.revision}:{})
     const applied=applyTreeResponse(s,resp)
     if(applied.applied==='mismatch'){
       Object.assign(s,await api.tree({}))
@@ -535,6 +583,7 @@ async function start(){
   const id=route?.id||firstThread()||initial.thread
   if(s.noTree){navigation();header();homeScreen();fit()}
   else{
+    navigation()
     if(id){
       await selectView({id,passage:route?.message,restoring:true})
       if(browser&&s.f?.id===id&&!route&&!location.search)rememberPage(id,current?.id,null,null,true)

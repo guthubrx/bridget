@@ -442,6 +442,27 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,readPie
     const ext=extname(file)
     const type=types[ext]
     if(!type||! /^(?:vendor\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(file))throw new Problem(404,'Ressource introuvable.')
+    if(file==='app-core.mjs'){
+      const coreAsset=await loadAsset('vendor/app-core.mjs')
+      if(!coreAsset)throw new Problem(404,'Ressource introuvable.')
+      const v=versionQuery?queryStr.slice(2):null
+      return sendAsset(req,res,{type,data:coreAsset.data,etag:coreAsset.etag,
+        immutable:Boolean(v&&v===coreAsset.hash12),compressible:true,cacheKey:'app-core.mjs:'+coreAsset.etag})
+    }
+    if(ext==='.mjs'&&!file.startsWith('vendor/')){
+      const [coreAsset,metaAsset]=await Promise.all([loadAsset('vendor/app-core.mjs'),loadAsset('vendor/app-core.json')])
+      if(coreAsset&&metaAsset){
+        let meta=null
+        try{meta=JSON.parse(metaAsset.data.toString('utf8'))}catch{meta=null}
+        const mod=meta?.modules?.[file]
+        if(mod&&Array.isArray(mod.exports)&&mod.exports.length){
+          const shim=`export { ${mod.exports.map(n=>`${mod.prefix}${n} as ${n}`).join(', ')} } from './app-core.mjs?v=${coreAsset.hash12}';\n`
+          const buf=Buffer.from(shim,'utf8')
+          const etag='"shim-'+coreAsset.hash12+'-'+createHash('sha256').update(buf).digest('hex').slice(0,8)+'"'
+          return sendAsset(req,res,{type,data:buf,etag,immutable:false,compressible:true,cacheKey:'shim:'+file+':'+etag})
+        }
+      }
+    }
     const asset=await loadAsset(file)
     if(!asset)throw new Problem(404,'Ressource introuvable.')
     if(file==='direct.html')throw new Problem(404,'Page introuvable.')
@@ -464,10 +485,11 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,readPie
         .replace("frame-src 'self'",frames)
         .replace("connect-src 'none'",connectPolicy)
         .replace("form-action 'none'","form-action 'self'")
-      const [cssBundle,jsBundle,diffStart,serviceStyles]=await Promise.all([
+      const [cssBundle,jsBundle,diffStart,coreBundle,serviceStyles]=await Promise.all([
         loadAsset('vendor/app-bundle.css'),
         loadAsset('vendor/vendor-bundle.js'),
         loadAsset('diffusion-start.js'),
+        loadAsset('vendor/app-core.mjs'),
         shared?loadAsset('vendor/service-styles.css'):Promise.resolve(null)
       ])
       if(cssBundle){
@@ -478,6 +500,9 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,readPie
       }
       if(diffStart){
         html=html.replace('src="diffusion-start.js"','src="diffusion-start.js?v='+diffStart.hash12+'"')
+      }
+      if(coreBundle){
+        html=html.replace('src="app.mjs"','src="app-core.mjs?v='+coreBundle.hash12+'"')
       }
       const serviceCssTag=shared?`<link rel="stylesheet" href="vendor/service-styles.css${serviceStyles?'?v='+serviceStyles.hash12:''}">`:''
       html=html.replace('</head>',appManifest+redirect+serviceCssTag+'</head>')

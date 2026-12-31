@@ -219,7 +219,7 @@ export function anticipate(id){
   const post=here(),key=token({post,id})
   if(readingPage(key).around||pending?.running||pending?.key===key&&performance.now()-pending.at<1500)return
   const item=pending={key,at:performance.now(),running:true}
-  item.promise=readOnStation(post,'thread',{id,waitingOffset:0}).then(row=>{
+  item.promise=readOnStation(post,'thread',{id,waitingOffset:0,compactEvents:true}).then(row=>{
     if(row?.id===id&&!row.offline&&(!post||post===row.hostStation))return row
   }).catch(()=>null).finally(()=>{item.running=false})
 }

@@ -11,6 +11,7 @@ const RETRY_WS_AFTER_FALLBACK_MS=60000
 export function createWsTransport({
   urlFor,
   onEvent,
+  onBoot,
   onStateChange,
   onUnauthorized,
   idlePingMs=IDLE_PING_MS,
@@ -24,7 +25,7 @@ export function createWsTransport({
   const pending=new Map()
   const assembled=new Map()
   const outStreams=new Map()
-  let currentStation='',currentZones=[]
+  let currentStation='',currentZones=[],initialBootParams=null
 
   const notifyState=live=>{
     if(connected===live)return
@@ -152,6 +153,10 @@ export function createWsTransport({
       }
       return
     }
+    if(msg.t==='boot'){
+      onBoot?.(msg)
+      return
+    }
     if(msg.t==='ev'){
       onEvent?.(msg.data)
       return
@@ -199,7 +204,9 @@ export function createWsTransport({
     if(fallbackUntil>Date.now())return false
     cleanupSocket()
     let target
-    try{target=urlFor(currentStation,currentZones)}catch{return false}
+    const bootParams=initialBootParams
+    initialBootParams=null
+    try{target=urlFor(currentStation,currentZones,bootParams)}catch{return false}
     let openedThisTry=false
     try{ws=new WebSocketImpl(target)}
     catch{
@@ -243,9 +250,10 @@ export function createWsTransport({
   return {
     isConnected:()=>connected&&ws?.readyState===1,
     isFallbackActive:()=>fallbackUntil>Date.now(),
-    start(station='',zones=[]){
+    start(station='',zones=[],bootParams=null){
       currentStation=station||''
       currentZones=Array.isArray(zones)?zones.slice(0,4):[]
+      initialBootParams=bootParams
       connect()
     },
     setZones(station='',zones=[]){
