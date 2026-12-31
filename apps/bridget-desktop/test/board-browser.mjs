@@ -60,6 +60,12 @@ try{
   await page.waitForSelector('article[data-message]')
   step='ajout depuis la colonne et conservation du brouillon à l’annulation'
   await page.fill('#msg','Revenir au plan')
+  const initialSize=page.viewportSize()
+  await page.setViewportSize({width:390,height:844})
+  await page.click('#mobileMenuBtn')
+  const space=await page.locator('.gRow:has(>.ctx)>.folderCount:visible').evaluateAll(counts=>
+    counts.map(count=>count.parentElement.querySelector('.ctx').getBoundingClientRect().left-count.getBoundingClientRect().right))
+  assert.ok(space.length&&space.every(gap=>gap>=0),'le bouton du groupe recouvre le compteur')
   await page.click('#links [data-act=navCreate]')
   await page.click('#popup [data-act=newProject]')
   await page.waitForSelector('form .projectParent:enabled')
@@ -69,6 +75,7 @@ try{
   await page.keyboard.press('Escape')
   await page.waitForSelector('#modal',{state:'detached'})
   assert.equal(await input(),'Revenir au plan')
+  await page.setViewportSize(initialSize)
   await page.fill('#msg','')
   await page.click('#links [data-act=navMore]')
   await page.click('#popup [data-act=togglePinFilter]')
