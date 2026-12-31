@@ -12,6 +12,7 @@ import { lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node
 import { digest } from './history.mjs'
 import { waitForCheckpoint } from './checkpoint.mjs'
 import { requireThat, isExternalFts, installFtsTriggers } from './store.mjs'
+import { pruneCheckpoints } from './git-checkpoints.mjs'
 
 export const ALLOWED_RETENTION_DAYS=[1,7,30]
 export const DEFAULT_RETENTION_DAYS=7
@@ -399,6 +400,16 @@ export async function runRetention(store,options={}){
       longest=Math.max(longest,sliceMs)
       if(step.done){
         const report=step.value
+        let prunedCheckpoints=0
+        try{
+          const roots=store.all('SELECT DISTINCT root FROM projects WHERE root IS NOT NULL').map(r=>r.root).filter(Boolean).slice(0,50)
+          for(const root of roots){
+            if(isClosing?.()||isTransferActive?.())break
+            const res=await pruneCheckpoints({root,timeout:1500}).catch(()=>({pruned:0}))
+            prunedCheckpoints+=Number(res?.pruned||0)
+          }
+        }catch{/* La purge des points de reprise ne bloque jamais la rétention principale. */}
+        report.prunedCheckpoints=prunedCheckpoints
         statusCountsCache.delete(store)
         const status=storageStatus(store,{cacheRoot})
         report.durationMs=Math.round((performance.now()-started)*10)/10

@@ -332,6 +332,7 @@ async function submitOffline({attempted,...params},station){
 function invoke(name,params,station){
   const retry=['stations','changes','tree','thread'].includes(name)
   const reading=retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','readCode','diff','pieceThumb'].includes(name)||
+    name==='gitCheckpoints'&&['list','diff'].includes(params?.action||'list')||
     name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op)
   const timeoutMs=name==='receipt'&&params.submission?2000:['queueOffline','voiceFollow'].includes(name)?8000:0
   if(native)return station?native.remote(name,params,station):native[name](params)
@@ -816,12 +817,13 @@ export function adoptThread(row){
 }
 // Lecture des zones inactives. Ne pas alimenter les références d'écriture du poste courant.
 export function readOnStation(id,name,params={}){
-  if(!['thread','tree','markPicture','publicationInfo','receipt','preview','readCode','diff','codeReceipt','publication'].includes(name))throw Error('Cette zone est en lecture seule.')
+  if(!['thread','tree','markPicture','publicationInfo','receipt','preview','readCode','diff','codeReceipt','publication'].includes(name)&&
+    !(name==='gitCheckpoints'&&['list','diff'].includes(params?.action||'list')))throw Error('Cette zone est en lecture seule.')
   return onStation(id,name,params)
 }
 // Les références de lecture ne donnent aucun droit implicite d'écriture.
 export function documentAction(id,name,params){
-  if(readOnly||!['writeCode','appendExcerpt'].includes(name))throw Error('Écriture indisponible. Gardez cette fenêtre ouverte et vérifiez la liaison.')
+  if(readOnly||!['writeCode','appendExcerpt','gitCheckpoints'].includes(name))throw Error('Écriture indisponible. Gardez cette fenêtre ouverte et vérifiez la liaison.')
   return onStation(id,name,params)
 }
 // Une lecture suivie sur une autre machine reste rattachée à cet appareil.

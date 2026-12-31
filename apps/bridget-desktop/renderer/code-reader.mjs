@@ -4,9 +4,64 @@ import { excerpt,quoteText,language } from './code-text.mjs'
 import { highlightCode } from './prose.mjs'
 
 const pageSize=300
+const WORKER_HIGHLIGHT_LINE_THRESHOLD=120
+const WORKER_HIGHLIGHT_CHAR_THRESHOLD=12000
 const action=(id,symbol,label,tip,more='')=>button('codeAction',symbol,label,tip,'small',id,more)
 const inRange=(n,lo,hi)=>Math.max(lo,Math.min(n,hi))
 const title=(a,b)=>a===b?'Ligne '+a:'Lignes '+Math.min(a,b)+' à '+Math.max(a,b)
+const lineRef=(p,a,b)=>{
+  const lo=Math.min(a,b),hi=Math.max(a,b)
+  return lo===hi?p+':L'+lo:p+':L'+lo+'-L'+hi
+}
+let diffWorker=null,diffWorkerBroken=false,diffWorkerSeq=0
+const diffWorkerPending=new Map()
+function getDiffWorker(){
+  if(diffWorkerBroken||typeof Worker==='undefined')return null
+  if(diffWorker)return diffWorker
+  try{
+    const base=typeof document!=='undefined'&&document.baseURI?document.baseURI:import.meta.url
+    const worker=new Worker(new URL('diff-worker.mjs',base),{type:'module',credentials:'same-origin'})
+    worker.onmessage=ev=>{
+      const msg=ev?.data
+      const waiter=msg&&diffWorkerPending.get(msg.id)
+      if(!waiter)return
+      diffWorkerPending.delete(msg.id)
+      clearTimeout(waiter.timer)
+      if(msg.ok)waiter.resolve(msg)
+      else waiter.reject(Error(msg.error||'Erreur de calcul diff.'))
+    }
+    worker.onerror=()=>{
+      diffWorkerBroken=true
+      for(const [,w] of diffWorkerPending){clearTimeout(w.timer);w.reject(Error('Worker indisponible.'))}
+      diffWorkerPending.clear()
+      try{worker.terminate()}catch{}
+      diffWorker=null
+    }
+    diffWorker=worker
+    return worker
+  }catch{
+    diffWorkerBroken=true
+    return null
+  }
+}
+function runDiffWorker(payload,timeoutMs=4000){
+  const worker=getDiffWorker()
+  if(!worker)return Promise.reject(Error('Worker indisponible.'))
+  const id=++diffWorkerSeq
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{
+      diffWorkerPending.delete(id)
+      reject(Error('Calcul diff expiré.'))
+    },timeoutMs)
+    diffWorkerPending.set(id,{resolve,reject,timer})
+    try{worker.postMessage({...payload,id})}
+    catch(e){
+      diffWorkerPending.delete(id)
+      clearTimeout(timer)
+      reject(e)
+    }
+  })
+}
 let diffLoader=null
 function ensureDiff(){
   if(window.Diff)return Promise.resolve(window.Diff)
@@ -25,7 +80,7 @@ export function createReader(entry,changed){
   const {ref:r,node,station}=entry
   const diff=r.kind==='diff'
   const path=diff?'Changements Git':r.path
-  let view,lines,editor,candidate,other,reading=false,first=1,last=1,page=0,comparison=false,error='',attempt
+  let view,lines,editor,candidate,other,reading=false,first=1,last=1,page=0,comparison=false,error='',attempt,renderSeq=0,diffSeq=0,annotating=false
   const updated=()=>{entry.dirty=!!editor&&(!!attempt||editor.value!==view.text);changed()}
   const read=async variant=>{
     if(diff){
@@ -77,6 +132,106 @@ export function createReader(entry,changed){
     }
     const out=$('.codeRange',node)
     if(out)out.textContent=title(first,last)
+    const annotRef=$('.codeAnnotRef',node)
+    if(annotRef)annotRef.textContent=lineRef(diff?'diff-git':path,first,last)
+  }
+  async function checkpointsDialog(){
+    const panel=dialog('Points de reprise Git','<div class="stack"><strong>'+esc(view?.project||station)+' · '+esc(station)+'</strong>'+
+      '<p class="note" data-cp-status>Lecture des points de reprise…</p>'+
+      '<div class="cpList" data-cp-list></div>'+
+      '<pre class="codeSnapshot gk-prose" data-cp-diff tabindex="0" hidden></pre>'+
+      '<div class="line end" data-cp-actions hidden>'+
+      '<button type="button" class="bt outlined" data-cp-restore>'+icon('RotateCcw')+'Restaurer avant ce tour</button></div></div>')
+    const statusEl=$('[data-cp-status]',panel),listEl=$('[data-cp-list]',panel),diffEl=$('[data-cp-diff]',panel),actionsEl=$('[data-cp-actions]',panel),restoreBtn=$('[data-cp-restore]',panel)
+    let selected=null
+    try{
+      const data=await readOnStation(r.post,'gitCheckpoints',{id:r.id,thread:r.thread||'',action:'list'})
+      if(!panel.isConnected)return
+      const items=Array.isArray(data?.items)?data.items:[]
+      if(!items.length){
+        statusEl.textContent=data?.eligible===false?'Ce projet n’est pas un dépôt Git suivi pour les reprises.':'Aucun point de reprise enregistré pour ce fil.'
+        return
+      }
+      statusEl.textContent=items.length+' point'+(items.length>1?'s':'')+' de reprise disponible'+(items.length>1?'s':'')+'. Cliquez sur un tour pour voir ses changements.'
+      const itemLabel=(item,idx)=>item.turn.startsWith('restore-backup-')?'Sauvegarde avant restauration':'Tour #'+(items.length-idx)
+      listEl.innerHTML=items.map((item,idx)=>{
+        const when=item.updatedAt?new Date(item.updatedAt).toLocaleString('fr-FR'):''
+        const badge=item.hasChanges?'Modifié':'Inchangé'
+        return '<button type="button" class="cpItem" data-cp-idx="'+idx+'"><span><strong>'+esc(itemLabel(item,idx))+'</strong><small>'+esc(when)+'</small></span><span class="cpBadge'+(item.hasChanges?' changed':'')+'">'+badge+'</span></button>'
+      }).join('')
+      const inspectTurn=async item=>{
+        selected=item
+        for(const b of listEl.querySelectorAll('.cpItem'))b.classList.toggle('isActive',items[Number(b.dataset.cpIdx)]===item)
+        diffEl.hidden=false
+        actionsEl.hidden=!item.before
+        diffEl.textContent='Calcul du diff du tour…'
+        try{
+          const d=await readOnStation(r.post,'gitCheckpoints',{id:r.id,thread:item.thread,turn:item.turn,action:'diff'})
+          if(!panel.isConnected||selected!==item)return
+          const raw=(d?.stat?d.stat+'\n\n':'')+(d?.text||'Aucune différence sur les fichiers suivis.')
+          diffEl.innerHTML=highlightCode(raw,'diff')
+        }catch(e){
+          if(panel.isConnected&&selected===item)diffEl.textContent=e.message
+        }
+      }
+      listEl.addEventListener('click',ev=>{
+        const btn=ev.target.closest('.cpItem')
+        if(!btn)return
+        const item=items[Number(btn.dataset.cpIdx)]
+        if(item)inspectTurn(item)
+      })
+      restoreBtn.onclick=async()=>{
+        if(!selected?.before)return
+        const when=selected.updatedAt?new Date(selected.updatedAt).toLocaleString('fr-FR'):'point de reprise sélectionné'
+        const ok=await askDialog('Restaurer les fichiers avant ce tour ?',
+          'Les fichiers suivis du projet reviendront à leur état d’avant ce tour ('+when+'). Une sauvegarde automatique est créée juste avant la restauration.','Restaurer')
+        if(!ok)return
+        restoreBtn.disabled=true
+        try{
+          await documentAction(r.post,'gitCheckpoints',{id:r.id,thread:selected.thread,turn:selected.turn,phase:'before',action:'restore',confirmed:true})
+          toast('Fichiers restaurés (sauvegarde automatique conservée).')
+          if(panel.isConnected)panel.close()
+          perform('reload')
+        }catch(e){
+          restoreBtn.disabled=false
+          fail(e)
+        }
+      }
+      inspectTurn(items[0])
+    }catch(e){
+      if(panel.isConnected)statusEl.textContent=e.message
+    }
+  }
+  function openAnnotation(){
+    annotating=true
+    let bar=$('.codeAnnotBar',node)
+    if(!bar){
+      bar=document.createElement('form')
+      bar.className='codeAnnotBar'
+      const foot=$('.codeFoot',node)
+      if(foot)node.insertBefore(bar,foot)
+      else node.append(bar)
+    }
+    const targetLabel=lineRef(diff?'diff-git':path,first,last)
+    bar.innerHTML='<span class="codeAnnotRef">'+esc(targetLabel)+'</span>'+
+      '<input type="text" name="note" placeholder="Ajouter un commentaire sur ces lignes…" autocomplete="off" aria-label="Commentaire sur les lignes sélectionnées">'+
+      '<button type="submit" class="bt small primary">'+icon('Send',13)+'Envoyer au brouillon</button>'+
+      '<button type="button" class="bt small" data-annot-cancel>Annuler</button>'
+    const input=$('input[name=note]',bar)
+    const close=()=>{annotating=false;bar.remove()}
+    $('[data-annot-cancel]',bar).onclick=close
+    input.addEventListener('keydown',ev=>{if(ev.key==='Escape'){ev.stopPropagation();close()}})
+    bar.onsubmit=async ev=>{
+      ev.preventDefault()
+      const note=input.value.trim()
+      const refTag=lineRef(diff?'diff-git':path,first,last)
+      const header=note?'Commentaire sur `'+refTag+'` : '+note:'À revoir sur `'+refTag+'` :'
+      try{
+        await go('citeHere',header+'\n'+entry.quote())
+        close()
+      }catch(e){fail(e)}
+    }
+    input.focus()
   }
   function show(line){
     if(!view||editor)return
@@ -85,15 +240,24 @@ export function createReader(entry,changed){
       page=Math.floor((last-1)/pageSize)
     }
     const start=page*pageSize,end=Math.min(start+pageSize,lines.length)
+    const slice=lines.slice(start,end)
     const lang=diff?'diff':language(path)
-    const body=lines.slice(start,end).map((text,index)=>{
-      const num=index+1+start
-      return '<div class="codeRow" data-num="'+num+'"><button type="button" aria-label="Sélectionner la ligne '+num+
-        '" data-tip="Sélectionner cette ligne. Maj + clic pour étendre la sélection.">'+num+'</button><code>'+highlightCode(text,lang)+'</code></div>'
-    }).join('')
+    const charCount=slice.reduce((acc,s)=>acc+s.length,0)
+    const useWorker=slice.length>=WORKER_HIGHLIGHT_LINE_THRESHOLD||charCount>=WORKER_HIGHLIGHT_CHAR_THRESHOLD
+    const body=useWorker
+      ? slice.map((text,index)=>{
+          const num=index+1+start
+          return '<div class="codeRow" data-num="'+num+'"><button type="button" aria-label="Sélectionner la ligne '+num+
+            '" data-tip="Sélectionner cette ligne. Maj + clic pour étendre la sélection.">'+num+'</button><code>'+esc(text)+'</code></div>'
+        }).join('')
+      : slice.map((text,index)=>{
+          const num=index+1+start
+          return '<div class="codeRow" data-num="'+num+'"><button type="button" aria-label="Sélectionner la ligne '+num+
+            '" data-tip="Sélectionner cette ligne. Maj + clic pour étendre la sélection.">'+num+'</button><code>'+highlightCode(text,lang)+'</code></div>'
+        }).join('')
     const location=[view.project,!diff&&path.includes('/')&&path.slice(0,path.lastIndexOf('/'))].filter(Boolean).join(' / ')
     node.innerHTML='<header class="codeHeader"><div><strong>'+esc(location||station)+'</strong>'+(location?'<small>'+esc(station)+'</small>':'')+'</div>'+
-      (diff?'':view.writable?action('edit','Pencil','Modifier','Modifier le fichier sur '+station+'.'):button('codeAction','Lock','Lecture seule','Vérifier les droits du Bureau et du projet.','small','rights'))+
+      (diff?action('checkpoints','History','Reprises','Consulter, comparer ou restaurer les points de reprise Git par tour.'):view.writable?action('edit','Pencil','Modifier','Modifier le fichier sur '+station+'.'):button('codeAction','Lock','Lecture seule','Vérifier les droits du Bureau et du projet.','small','rights'))+
       recover()+action('reload','RefreshCw','','Relire la version du poste.')+action('copy','Copy','','Copier le texte complet.')+'</header>'+
       (error?'<p class="codeWarn">'+esc(error)+'</p>':'')+
       '<div class="codeList gk-prose" tabindex="0" role="region" aria-label="Contenu du document">'+body+'</div>'+
@@ -101,9 +265,36 @@ export function createReader(entry,changed){
         action('prev','ChevronLeft','','Lignes précédentes.',page?'':'disabled')+'<span>'+(start+1)+' à '+end+' sur '+lines.length+'</span>'+
         action('next','ChevronRight','','Lignes suivantes.',end<lines.length?'':'disabled')+'</div>':'')+
       '<span class="codeRange"></span>'+action('part','Copy','','Copier les lignes sélectionnées.')+
+      action('annotate','MessageSquarePlus','Commenter','Annoter ces lignes et envoyer le commentaire dans le brouillon actif.')+
       action('cite','GripVertical','Citer','Glisser ces lignes vers un autre fil ou cliquer pour les ajouter au brouillon ouvert.','draggable="true" data-excerpt')+'</footer>'
     mark()
+    if(annotating)openAnnotation()
     if(line)scroll(first)
+    if(useWorker){
+      const seq=++renderSeq
+      runDiffWorker({type:'highlightLines',lines:slice,start,lang}).then(res=>{
+        if(seq!==renderSeq||editor||!node.isConnected)return
+        const listEl=$('.codeList',node)
+        if(!listEl||typeof res?.html!=='string')return
+        const prevTop=listEl.scrollTop
+        listEl.innerHTML=res.html
+        listEl.dataset.workerRendered='true'
+        mark()
+        listEl.scrollTop=prevTop
+      }).catch(()=>{
+        if(seq!==renderSeq||editor||!node.isConnected)return
+        const listEl=$('.codeList',node)
+        if(!listEl)return
+        const prevTop=listEl.scrollTop
+        listEl.innerHTML=slice.map((text,index)=>{
+          const num=index+1+start
+          return '<div class="codeRow" data-num="'+num+'"><button type="button" aria-label="Sélectionner la ligne '+num+
+            '" data-tip="Sélectionner cette ligne. Maj + clic pour étendre la sélection.">'+num+'</button><code>'+highlightCode(text,lang)+'</code></div>'
+        }).join('')
+        mark()
+        listEl.scrollTop=prevTop
+      })
+    }
   }
   function paintEditor(){
     const initial=!editor
@@ -134,17 +325,30 @@ export function createReader(entry,changed){
         action('save','Check',entry.saving?'Enregistrement…':'Enregistrer','Enregistrer sur '+station+'. Si le fichier est ouvert dans un autre éditeur, rouvrez-le ensuite.',entry.dirty&&!entry.saving?'':'disabled'))+'</footer>'
     const area=$('.codeWork',node)
     if(comparison){
-      if(!window.Diff){
-        area.innerHTML='<p class="note">Chargement de la comparaison…</p>'
-        ensureDiff().then(()=>{if(comparison&&editor===input)paintEditor()}).catch(e=>{
-          if(comparison&&editor===input)area.innerHTML='<p class="codeWarn" role="alert">'+esc(e.message)+'</p>'
+      const seq=++diffSeq
+      const baseText=(other||view).text
+      const nextText=input.value
+      area.innerHTML='<p class="note">Comparaison en cours…</p>'
+      runDiffWorker({type:'unifiedDiff',oldText:baseText,newText:nextText,oldLabel:'Fichier du poste',newLabel:'Ma version',context:3}).then(res=>{
+        if(seq!==diffSeq||!comparison||editor!==input||!area.isConnected)return
+        if(res.identical||!res.patch){
+          area.innerHTML='<p class="note">Aucune différence.</p>'
+        }else{
+          area.innerHTML='<pre class="codeChanges gk-prose" data-worker-diff="true">'+res.html+'</pre>'
+        }
+      }).catch(()=>{
+        if(seq!==diffSeq||!comparison||editor!==input||!area.isConnected)return
+        const renderFallback=()=>{
+          const patch=window.Diff.createTwoFilesPatch('Fichier du poste','Ma version',baseText,nextText,'','',{timeout:140,context:3})
+          area.innerHTML=patch&&patch.includes('@@')?'<pre class="codeChanges gk-prose">'+highlightCode(patch.replace(/^=+\n/,''),'diff')+'</pre>':
+            '<p class="note">'+(patch?'Aucune différence.':'Fichier trop complexe pour une comparaison rapide. Copiez votre version.')+'</p>'
+          if(!patch&&other)$('[data-id=rebase]',node).disabled=true
+        }
+        if(window.Diff)renderFallback()
+        else ensureDiff().then(()=>{if(seq===diffSeq&&comparison&&editor===input)renderFallback()}).catch(e=>{
+          if(seq===diffSeq&&comparison&&editor===input)area.innerHTML='<p class="codeWarn" role="alert">'+esc(e.message)+'</p>'
         })
-      }else{
-        const patch=window.Diff.createTwoFilesPatch('Fichier du poste','Ma version',(other||view).text,input.value,'','',{timeout:140,context:3})
-        area.innerHTML=patch&&patch.includes('@@')?'<pre class="codeChanges gk-prose">'+highlightCode(patch.replace(/^=+\n/,''),'diff')+'</pre>':
-          '<p class="note">'+(patch?'Aucune différence.':'Fichier trop complexe pour une comparaison rapide. Copiez votre version.')+'</p>'
-        if(!patch&&other)$('[data-id=rebase]',node).disabled=true
-      }
+      })
     }else{
       area.append(input)
       if(initial){
@@ -222,6 +426,8 @@ export function createReader(entry,changed){
   async function perform(id){
     if(entry.saving||reading||!view)return
     if(id==='recovery')return recovery()
+    if(id==='checkpoints')return checkpointsDialog()
+    if(id==='annotate')return openAnnotation()
     if(id==='rights')return toast('Écriture indisponible. Vérifiez les droits du poste, du projet et du fichier.')
     if(id==='copy'||id==='part'){
       const text=id==='part'?excerpt(lines,first,last):editor?.value??view.text

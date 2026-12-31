@@ -113,6 +113,7 @@ function buildItems(query){
     {icon:'Bookmark',label:'Enregistrer la vue de travail courante',detail:'Mosaïque et filtre actif',run:()=>{closeDialog();return saveCurrentWorkspaceView()}},
     {icon:'Inbox',label:'Ouvrir À traiter (triage rapide)',detail:'Décisions, questions et blocages en attente',run:()=>{closeDialog();return go('destination','attention')}},
     {icon:'Search',label:'Rechercher dans ce fil',detail:'⌘F · occurrences dans la conversation ouverte',run:()=>{closeDialog();return go('threadFind')}},
+    ...(s.f&&s.p?[{icon:'GitCompare',label:'Voir les changements Git et points de reprise',detail:'Diff hors fil principal et restauration par tour',run:()=>{closeDialog();const b=document.createElement('button');b.dataset.act='showDiff';b.style.display='none';document.body.append(b);b.click();b.remove()}}]:[]),
     {icon:'PanelsTopLeft',label:'Ouvrir la mosaïque',detail:'Ajouter une tuile ou changer de disposition',run:()=>{closeDialog();return go('mosaic')}},
     {icon:'Activity',label:'Ouvrir Activité et missions',detail:'Suivi des travaux et sous-agents',run:()=>{closeDialog();return go('destination','activity')}},
     {icon:'Settings',label:'Ouvrir Paramètres · Stockage et hygiène',detail:'Base locale, index FTS5 et worktrees Git',run:()=>{closeDialog();return go('settings','execution')}},
