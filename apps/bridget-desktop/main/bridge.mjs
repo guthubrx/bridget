@@ -85,7 +85,13 @@ export function bridgeProblem(message,code='') {
     project_preparation_git_remote_missing:'Ce projet utilise Git sans adresse distante (origin). Bridget en a besoin pour reconnaître le projet. Aucun agent n’a démarré.',
     child_requests_reviewer_unsupported:'Bridget a refusé cette demande. Aucun agent n’a démarré.',
     stale_request:'La demande a changé. Actualisez le reçu avant de décider.',
-    binding_transport_unavailable:'La liaison avec Bridget est interrompue. Vérifiez le reçu sans renvoyer le message.'
+    binding_transport_unavailable:'La liaison avec Bridget est interrompue. Vérifiez le reçu sans renvoyer le message.',
+    native_child_primary_absent:'L’agent cible se reconnecte après une coupure du service et n’est pas revenu à temps. Vérifiez son état avant de renvoyer votre message.',
+    native_child_not_live:'La liaison avec l’agent cible n’est pas encore rétablie. Vérifiez son état avant de renvoyer votre message.',
+    native_sender_primary_absent:'La liaison du bureau avec Bridget s’est interrompue pendant l’envoi. Vérifiez le reçu avant de renvoyer votre message.',
+    native_sender_not_live:'La liaison du bureau avec Bridget n’était pas encore prête. Vérifiez le reçu avant de renvoyer votre message.',
+    native_sender_instance_changed:'La session du bureau a changé pendant l’envoi. Actualisez la conversation et vérifiez le reçu avant de renvoyer.',
+    native_mission_invalid:'La remise du message à l’agent a été refusée par sécurité (agent en cours de reconnexion ou session modifiée). Votre texte est conservé ; vérifiez la conversation avant de renvoyer.'
   }
   for(const key of [status,code])if(Object.hasOwn(known,key))return known[key]
   if(!text||/[{[]["{[]|\b[a-z]+_[a-z_]+\b|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/i.test(text))

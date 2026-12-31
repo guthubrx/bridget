@@ -1428,7 +1428,8 @@ fn spec221_sender_and_prepare_guidance_preserves_unknown_cause_and_task_bytes() 
 }
 
 /// Livraison 329 : une mission lancée juste avant un redémarrage échouait sur
-/// `primary_absent` pendant les secondes où le fil parent se rattachait.
+/// `primary_absent` ou `native_mission_invalid` pendant les secondes où le fil
+/// parent ou le processus enfant se rattachait.
 #[test]
 fn spec329_parent_momentanement_absent_la_mission_attend_puis_echoue() {
     assert!(parent_relink_pending(
@@ -1441,8 +1442,19 @@ fn spec329_parent_momentanement_absent_la_mission_attend_puis_echoue() {
         1_000,
         1_119
     ));
+    assert!(parent_relink_pending(
+        "native_child_primary_absent",
+        1_000,
+        1_030
+    ));
+    assert!(parent_relink_pending("native_child_not_live", 1_000, 1_119));
     assert!(!parent_relink_pending(
         "native_sender_primary_absent",
+        1_000,
+        1_120
+    ));
+    assert!(!parent_relink_pending(
+        "native_child_primary_absent",
         1_000,
         1_120
     ));
@@ -1456,6 +1468,243 @@ fn spec329_parent_momentanement_absent_la_mission_attend_puis_echoue() {
         1_000,
         1_001
     ));
+}
+
+#[test]
+fn spec329_enfant_momentanement_absent_ne_brule_pas_idempotence_puis_remet_mission() {
+    let (mut st, config, mut task, _) = super::tests::remote162_capture_fixture();
+    task.state = "mission_pending".into();
+    task.round += 1;
+    task.mission = format!("m-relink-{}", task.task_id);
+    task.cleanup_done = false;
+    task.guard_released = false;
+    st.delegation_store.save(&task).unwrap();
+    let child_instance = task.child_instance.clone().unwrap();
+    let message = remote_mission_message(&task).unwrap();
+
+    // 1) Enfant absent du routeur (reconnexion après redémarrage daemon) :
+    // Nack retryable SANS brûler la clé d'idempotence.
+    let mut controls = Vec::new();
+    let absent = send_as(
+        &mut st,
+        &task.owner,
+        &task.owner_instance,
+        &task.task_id,
+        message.clone(),
+        unix_timestamp(),
+        &mut controls,
+    );
+    assert!(
+        matches!(
+            absent,
+            DaemonToWrapper::Nack { ref reason, .. } if reason == "native_child_primary_absent"
+        ),
+        "{absent:?}"
+    );
+    assert!(controls.is_empty());
+    assert!(st.store.get_request(&task.mission).unwrap().is_none());
+
+    // 2) Enfant inscrit dans le routeur pour la même instance mais socket pas encore live :
+    // Nack retryable `native_child_not_live`, toujours sans brûler l'idempotence.
+    assert!(matches!(
+        handle_register_with_channel(
+            "child-relink",
+            2,
+            "native-test".into(),
+            task.child.clone(),
+            Some("cartae".into()),
+            Some("codex_app_server".into()),
+            ChannelReport::Known("unix".into()),
+            Some(PresenceMode::Cli),
+            None,
+            Some("linux".into()),
+            Some(child_instance.clone()),
+            None,
+            false,
+            Some(true),
+            &mut st,
+            false
+        ),
+        DaemonToWrapper::Registered { .. }
+    ));
+    st.conn_instances
+        .insert("child-relink".into(), child_instance.clone());
+    let not_live = send_as(
+        &mut st,
+        &task.owner,
+        &task.owner_instance,
+        &task.task_id,
+        message.clone(),
+        unix_timestamp(),
+        &mut controls,
+    );
+    assert!(
+        matches!(
+            not_live,
+            DaemonToWrapper::Nack { ref reason, .. } if reason == "native_child_not_live"
+        ),
+        "{not_live:?}"
+    );
+    assert!(st.store.get_request(&task.mission).unwrap().is_none());
+
+    // 3) La même instance enfant redevient vivante : la mission passe et est admise.
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    st.connections.insert(
+        "child-relink".into(),
+        Arc::new(Mutex::new(BufWriter::new(socket))),
+    );
+    let accepted = send_as(
+        &mut st,
+        &task.owner,
+        &task.owner_instance,
+        &task.task_id,
+        message.clone(),
+        unix_timestamp(),
+        &mut controls,
+    );
+    assert!(
+        matches!(
+            accepted,
+            DaemonToWrapper::IdempotencyResult {
+                issue: IdempotencyIssue::Accepted { .. } | IdempotencyIssue::OutcomeUnknown { .. },
+                ..
+            }
+        ),
+        "{accepted:?}"
+    );
+    assert!(st.store.get_request(&task.mission).unwrap().is_some());
+
+    // 4) Invariant de sécurité : une autre instance enfant échoue immédiatement
+    // sur `native_mission_invalid`, sans jamais attendre.
+    let (mut st_mismatch, config_mismatch, mut task_mismatch, _) =
+        super::tests::remote162_capture_fixture();
+    task_mismatch.state = "mission_pending".into();
+    task_mismatch.round += 1;
+    task_mismatch.mission = format!("m-mismatch-{}", task_mismatch.task_id);
+    task_mismatch.cleanup_done = false;
+    task_mismatch.guard_released = false;
+    st_mismatch.delegation_store.save(&task_mismatch).unwrap();
+    assert!(matches!(
+        handle_register_with_channel(
+            "child-other",
+            2,
+            "native-test".into(),
+            task_mismatch.child.clone(),
+            Some("cartae".into()),
+            Some("codex_app_server".into()),
+            ChannelReport::Known("unix".into()),
+            Some(PresenceMode::Cli),
+            None,
+            Some("linux".into()),
+            Some("other-child-instance".into()),
+            None,
+            false,
+            Some(true),
+            &mut st_mismatch,
+            false
+        ),
+        DaemonToWrapper::Registered { .. }
+    ));
+    let (sock_other, _peer_other) = UnixStream::pair().unwrap();
+    st_mismatch.connections.insert(
+        "child-other".into(),
+        Arc::new(Mutex::new(BufWriter::new(sock_other))),
+    );
+    st_mismatch
+        .conn_instances
+        .insert("child-other".into(), "other-child-instance".into());
+    let mut mismatch_controls = Vec::new();
+    let mismatch_resp = send_as(
+        &mut st_mismatch,
+        &task_mismatch.owner,
+        &task_mismatch.owner_instance,
+        &task_mismatch.task_id,
+        remote_mission_message(&task_mismatch).unwrap(),
+        unix_timestamp(),
+        &mut mismatch_controls,
+    );
+    assert!(
+        matches!(
+            mismatch_resp,
+            DaemonToWrapper::IdempotencyResult {
+                issue: IdempotencyIssue::Rejected { ref category, .. },
+                ..
+            } if category == "native_mission_invalid"
+        ),
+        "{mismatch_resp:?}"
+    );
+    drop(st_mismatch);
+    super::tests::cleanup(&config_mismatch);
+
+    // 5) Invariant de sécurité : une instance enfant révoquée échoue immédiatement
+    // même si sa route est absente.
+    let (mut st_revoked, config_revoked, mut task_revoked, _) =
+        super::tests::remote162_capture_fixture();
+    task_revoked.state = "mission_pending".into();
+    task_revoked.round += 1;
+    task_revoked.mission = format!("m-revoked-{}", task_revoked.task_id);
+    task_revoked.cleanup_done = false;
+    task_revoked.guard_released = false;
+    st_revoked.delegation_store.save(&task_revoked).unwrap();
+    st_revoked
+        .delegation_store
+        .revoke_absent(&task_revoked.child)
+        .unwrap();
+    let mut revoked_controls = Vec::new();
+    let revoked_resp = send_as(
+        &mut st_revoked,
+        &task_revoked.owner,
+        &task_revoked.owner_instance,
+        &task_revoked.task_id,
+        remote_mission_message(&task_revoked).unwrap(),
+        unix_timestamp(),
+        &mut revoked_controls,
+    );
+    assert!(
+        matches!(
+            revoked_resp,
+            DaemonToWrapper::IdempotencyResult {
+                issue: IdempotencyIssue::Rejected { ref category, .. },
+                ..
+            } if category == "native_mission_invalid"
+        ),
+        "{revoked_resp:?}"
+    );
+    drop(st_revoked);
+    super::tests::cleanup(&config_revoked);
+
+    // 6) Projection humaine pour les 3 codes (sans identifiant technique avec `_` dans error_message).
+    task.state = "failed".into();
+    for (err, detail_key, cause) in [
+        (
+            "native_child_primary_absent",
+            "child_relink",
+            "child_primary_absent",
+        ),
+        (
+            "native_child_not_live",
+            "child_relink",
+            "child_live_identity_unconfirmed",
+        ),
+        (
+            "native_mission_invalid:native_mission_invalid",
+            "mission_admission",
+            "mission_exchange_rejected",
+        ),
+    ] {
+        task.error = Some(err.into());
+        let view = task_view(&task, None, true);
+        assert_eq!(view["detail"][detail_key]["scope"], "this_task");
+        assert_eq!(view["detail"][detail_key]["cause"], cause);
+        let msg = view["error_message"].as_str().unwrap();
+        assert!(!msg.is_empty() && !msg.contains('_'), "msg={msg}");
+        assert!(msg.contains("autres tâches"));
+        assert!(!view["error_recovery"].as_str().unwrap().is_empty());
+        assert!(!view["error_human_action"].as_str().unwrap().is_empty());
+    }
+
+    drop(st);
+    super::tests::cleanup(&config);
 }
 
 #[test]

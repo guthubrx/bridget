@@ -9498,6 +9498,55 @@ fn project_sender_and_prepare_refusals(task: &Task, view: &mut Value) {
             "Si le lien reste absent ou si l'instance du parent diffère, demander au responsable Bridget de vérifier le rattachement du même fil et les éventuels enregistrements concurrents. Ne pas changer de compte, de moteur, d'identité ou de droits. Ne pas arrêter un autre travail."
         );
     }
+    let child_relink_cause = match error {
+        "native_child_primary_absent" => Some("child_primary_absent"),
+        "native_child_not_live" => Some("child_live_identity_unconfirmed"),
+        _ => None,
+    };
+    if let Some(cause) = child_relink_cause {
+        if !view["detail"].is_object() {
+            view["detail"] = json!({});
+        }
+        view["detail"]["child_relink"] = json!({
+            "scope": "this_task",
+            "cause": cause,
+            "code": error,
+            "grace_secs": PARENT_RELINK_GRACE_SECS,
+            "verification": "La remise interne de la mission a attendu la reconnexion de l'agent cible avant expiration du délai."
+        });
+        view["error_message"] = json!(
+            "L'agent cible ne s'est pas reconnecté à temps après une coupure ou un redémarrage du service. Votre message reste conservé et les autres tâches suivent leur propre état. Vérifiez que l'agent est joignable avant de renvoyer votre demande."
+        );
+        view["error_recovery"] = json!(
+            "Conservez cette tâche et sa clé, vérifiez la reconnexion de l'agent cible dans le journal puis relisez le statut de cette tâche. Une tâche en échec ne redémarre pas au rejeu : attendez la confirmation d'arrêt avant toute nouvelle demande."
+        );
+        view["error_human_action"] = json!(
+            "Si l'agent ne revient pas après un redémarrage du service, demandez au responsable Bridget de vérifier son processus et sa liaison sur la machine cible. Ne modifiez pas les droits et n'interrompez pas les autres travaux."
+        );
+    }
+    if matches!(
+        error,
+        "native_mission_invalid" | "native_mission_invalid:native_mission_invalid"
+    ) {
+        if !view["detail"].is_object() {
+            view["detail"] = json!({});
+        }
+        view["detail"]["mission_admission"] = json!({
+            "scope": "this_task",
+            "cause": "mission_exchange_rejected",
+            "code": error,
+            "verification": "Le contrôle interne de la mission a refusé la remise (agent absent, instance différente, révocation ou conflit de projet)."
+        });
+        view["error_message"] = json!(
+            "La remise de votre message à l'agent a été refusée par sécurité (session interrompue, identité modifiée ou droits révoqués). Votre texte reste conservé et les autres tâches suivent leur propre état. Vérifiez l'état de la conversation avant de renvoyer."
+        );
+        view["error_recovery"] = json!(
+            "Conservez cette tâche et sa clé, vérifiez dans le journal si l'agent a changé d'instance ou perdu sa liaison, puis lancez un nouvel envoi sous une nouvelle clé une fois la session confirmée."
+        );
+        view["error_human_action"] = json!(
+            "Si ce refus se répète alors que l'agent est actif, demandez au responsable Bridget de vérifier les journaux de remise de mission et la liaison de l'agent sur sa machine."
+        );
+    }
     if error == "remote_start_failed:remote_workspace_prepare:ResourceLimit" {
         if !view["detail"].is_object() {
             view["detail"] = json!({});
@@ -19317,16 +19366,101 @@ pub(super) fn admitted_mission_exchange(
     Ok(true)
 }
 
-/// 329 : pendant un redémarrage du daemon ou du pont T3, le fil parent se
-/// rattache en quelques secondes. Sa mission attend ce retour au lieu d'échouer
-/// sur `primary_absent`. Au-delà de la grâce, le refus reste rendu tel quel.
+/// 329 : pendant un redémarrage du daemon ou du pont T3, le fil parent ou
+/// le processus enfant se rattache en quelques secondes. Sa mission attend ce
+/// retour au lieu d'échouer sur `primary_absent` ou `native_mission_invalid`.
+/// Au-delà de la grâce, le refus reste rendu tel quel.
 const PARENT_RELINK_GRACE_SECS: i64 = 120;
 
 fn parent_relink_pending(reason: &str, first_attempt_at: i64, now: i64) -> bool {
     matches!(
         reason,
-        "native_sender_primary_absent" | "native_sender_not_live"
+        "native_sender_primary_absent"
+            | "native_sender_not_live"
+            | "native_child_primary_absent"
+            | "native_child_not_live"
     ) && now.saturating_sub(first_attempt_at) < PARENT_RELINK_GRACE_SECS
+}
+
+/// Détecte une absence transitoire de la connexion de l'enfant d'une mission
+/// `mission_pending` (ex. reconnexion wrapper après redémarrage du daemon),
+/// AVANT de consommer l'enregistrement d'idempotence.
+/// Ne masque jamais une révocation, un changement d'instance, un conflit de
+/// projet ni un écart de payload : ces cas continuent vers `admitted_mission_exchange`
+/// et échouent immédiatement sur `native_mission_invalid`.
+fn pending_child_relink_reason(
+    st: &DaemonState,
+    owner: &str,
+    instance: &str,
+    message: &bridget_core::BridgetMessage,
+) -> Option<&'static str> {
+    let task = st.delegation_store.for_mission(&message.id).ok()??;
+    let child_instance = task.child_instance.as_deref()?;
+    if task.state != "mission_pending"
+        || task.cleanup_done
+        || task.guard_released
+        || task.owner != owner
+        || task.owner_instance != instance
+        || remote_mission_message(&task).ok().as_ref() != Some(message)
+    {
+        return None;
+    }
+    // Si le parent lui-même n'est pas vivant, laisser le chemin existant
+    // produire `native_sender_*`.
+    let owner_route = st.router.get_agent(owner)?;
+    if live_connection_identity(st, &owner_route.connection_id)
+        != Some((owner.to_string(), instance.to_string()))
+    {
+        return None;
+    }
+    // Toute révocation doit échouer immédiatement (jamais d'attente de reconnexion).
+    if st
+        .delegation_store
+        .revoked_agent(&task.owner)
+        .unwrap_or(true)
+        || st
+            .delegation_store
+            .revoked(&task.owner_instance)
+            .unwrap_or(true)
+        || st
+            .delegation_store
+            .revoked_agent(&task.child)
+            .unwrap_or(true)
+        || st.delegation_store.revoked(child_instance).unwrap_or(true)
+        || st
+            .delegation_store
+            .revoked_agent(&task.root_owner_agent_id)
+            .unwrap_or(true)
+    {
+        return None;
+    }
+    match st.router.get_agent(&task.child) {
+        None => Some("native_child_primary_absent"),
+        Some(route) => {
+            if st
+                .communication_projects
+                .get(&route.connection_id)
+                .is_some_and(|fact| fact.2)
+            {
+                return None;
+            }
+            if st
+                .conn_instances
+                .get(&route.connection_id)
+                .is_some_and(|current| current != child_instance)
+            {
+                return None;
+            }
+            if !st.connections.contains_key(&route.connection_id)
+                || live_connection_identity(st, &route.connection_id)
+                    != Some((task.child.clone(), child_instance.to_string()))
+            {
+                Some("native_child_not_live")
+            } else {
+                None
+            }
+        }
+    }
 }
 
 pub(super) fn send_as(
@@ -19353,6 +19487,14 @@ fn send_as_with_result_authority(
     controls: &mut Vec<DeferredControl>,
     authority: Option<&RetainedResultAuthority>,
 ) -> DaemonToWrapper {
+    if authority.is_none()
+        && let Some(reason) = pending_child_relink_reason(st, owner, instance, &message)
+    {
+        return DaemonToWrapper::Nack {
+            id: message.id,
+            reason: reason.into(),
+        };
+    }
     // Identité interne dérivée de la saga admise. Jamais créée depuis un payload externe.
     let conn = format!("native-delegation:{}", message.id);
     st.conn_names.insert(conn.clone(), owner.into());
@@ -23408,7 +23550,10 @@ fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
                     DaemonToWrapper::Nack { reason, .. } => {
                         if parent_relink_pending(
                             &reason,
-                            task.mission_issued_at.unwrap_or(task.created_at),
+                            // Après un redémarrage du daemon, parent et enfant ont la même grâce.
+                            task.mission_issued_at
+                                .unwrap_or(task.created_at)
+                                .max(st.started_at_unix),
                             unix_timestamp(),
                         ) {
                             // Mission conservée en attente : nouvel essai au tick suivant.
