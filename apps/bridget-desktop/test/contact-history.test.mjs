@@ -257,3 +257,54 @@ test('les intitulés du terminal restent distincts et ne reprennent aucune valeu
   ])assert.equal(label({kind:'command',text}),expected)
   assert.equal(label({kind:'tool',text:'Read /privé'}),'Lecture de fichier')
 })
+
+test('le titre public du terminal suit le tour même sans nouvelle commande',async t=>{
+  const {mkdtemp,mkdir,writeFile,appendFile,rm,symlink,rename}=await import('node:fs/promises')
+  const {tmpdir}=await import('node:os')
+  const dir=await mkdtemp(tmpdir()+'/titre-')
+  const home=process.env.HOME
+  t.after(async()=>{process.env.HOME=home;await rm(dir,{recursive:true,force:true})})
+  process.env.HOME=dir
+  const {a,b,p,read}=fixture()
+  const session='01a2ca2f-dc1f-7000-8000-000000000001',turn=id()
+  const row={agent_id:a.address,connection_id:id(),mode:'cli',state:'busy',host:localHost,agent_type:'codex'}
+  b.rosterRows=async()=>[row]
+  b.localTerminal=async()=>({root:p.root,instance:a.address})
+  const entries=[{seq:1,event:'user_message',session_id:session,payload:{from:'human',provider_turn_id:turn,body:'Continue'}}]
+  b.read=async(_,args)=>args[1]==='history'?{agent:a.address,unassigned:true}:{agent:a.address,complete:true,
+    next_seq:entries.length+1,entries:entries.slice(Number(args[3])-1)}
+  const folder=dir+'/.codex/sessions/2026/12/31'
+  await mkdir(folder,{recursive:true})
+  const file=folder+'/rollout-2026-12-31T04-41-04-'+session+'.jsonl'
+  const line=(type,payload)=>JSON.stringify({type,payload})+'\n'
+  const title=text=>line('event_msg',{type:'agent_reasoning',text})
+  const meta=line('session_meta',{id:session,cwd:p.root})
+  const start=line('turn_context',{turn_id:turn,cwd:p.root})
+  await writeFile(file,meta+start+title('**Réglage des ombres**')+line('event_msg',{type:'agent_reasoning_raw_content',text:'**Privé**'}))
+  let page=await read()
+  assert.equal(page.activity,'Réglage des ombres')
+  const refresh=async expected=>{
+    page=await read({cursor:page.cursor,from:page.next})
+    assert.equal(page.activity,expected)
+    assert.doesNotMatch(JSON.stringify(page),/Privé|secret|agent_reasoning/)
+  }
+  await appendFile(file,line('response_item',{output:'x'.repeat(2*1024*1024)}))
+  await refresh('Réglage des ombres')
+  const split=title('**Contrôle des façades**')
+  await appendFile(file,split.slice(0,-4))
+  await refresh('Réglage des ombres')
+  await appendFile(file,split.slice(-4))
+  await refresh('Contrôle des façades')
+  row.state='connected'
+  await refresh(undefined)
+  row.state='busy'
+  await appendFile(file,title('**secret**\ntexte privé'))
+  await refresh(undefined)
+  await appendFile(file,line('turn_context',{turn_id:id(),cwd:p.root})+title('**Autre tour**'))
+  await refresh(undefined)
+  await writeFile(file,meta+line('turn_context',{turn_id:turn,cwd:'/ailleurs'})+title('**Projet différent**'))
+  await refresh(undefined)
+  await rename(file,file+'.bak')
+  await symlink(file+'.bak',file)
+  await refresh(undefined)
+})
