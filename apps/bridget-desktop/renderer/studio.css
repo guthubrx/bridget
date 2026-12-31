@@ -462,3 +462,39 @@ body:not(.browser) #diffusion header{padding-left:88px}
 /* Laisser le navigateur différer la mise en page des longues réponses
    hors écran et conserver leur hauteur dès la première lecture. */
 .feed .transcript>article[data-message]:nth-last-child(n+7),.tileHistory>.tileLine:nth-last-child(n+7){content-visibility:auto;contain-intrinsic-block-size:auto 240px}
+
+/* Vague 2 : palette Cmd+K, recherche fil Cmd+F et barre de triage rapide */
+.cmdPaletteModal{width:min(620px,92vw)}
+.cmdPalette{display:flex;flex-direction:column;gap:10px}
+.cmdInputRow{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
+.cmdInputRow .cmdInput{flex:1;border:0;background:transparent;color:var(--text);font:inherit;outline:none;min-width:0}
+.cmdKbd{font-size:11px;padding:2px 6px;border:1px solid var(--border);border-radius:6px;color:var(--text-2)}
+.cmdList{max-height:min(52vh,380px);overflow:auto;display:flex;flex-direction:column;gap:2px}
+.cmdGroup{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-2);padding:8px 8px 3px}
+.cmdRow{display:flex;align-items:center;gap:4px;border-radius:8px}
+.cmdRow.isActive,.cmdRow:hover{background:var(--hover)}
+.cmdPick{flex:1;display:flex;align-items:center;gap:9px;padding:8px 10px;border:0;background:transparent;color:var(--text);font:inherit;text-align:left;cursor:pointer;min-width:0}
+.cmdText{display:flex;flex-direction:column;min-width:0}
+.cmdText strong,.cmdText small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cmdText small{color:var(--text-2);font-size:12px}
+.threadFindBar{position:sticky;top:8px;z-index:12;align-self:flex-end;display:flex;align-items:center;gap:6px;margin:8px 14px 0 auto;padding:5px 8px;border:1px solid var(--border);border-radius:10px;background:var(--surface);box-shadow:0 6px 20px rgba(0,0,0,.18)}
+.threadFindBar .tfInput{width:min(220px,42vw);border:0;background:transparent;color:var(--text);font:inherit;font-size:13px;outline:none}
+.threadFindBar .tfCount{font-size:12px;color:var(--text-2);font-variant-numeric:tabular-nums;min-width:44px;text-align:right}
+mark.tfHit{background:rgba(245,197,24,.35);color:inherit;border-radius:3px;padding:0 1px}
+mark.tfHit.isCurrent{background:rgba(245,158,11,.78);outline:2px solid var(--accent,#635bff)}
+.triageBar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:8px 12px;margin-bottom:10px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
+.triageBar .triageHint{color:var(--text-2);font-size:12px}
+.ovJob.isTriageActive{outline:2px solid var(--accent,#635bff);outline-offset:2px}
+
+/* Vague 3 : barre d'annotation de plage de lignes et liste des points de reprise Git. */
+.codeAnnotBar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--border);background:var(--surface);flex-wrap:wrap}
+.codeAnnotRef{font:600 .75rem/1.2 var(--mono);padding:3px 7px;border-radius:6px;background:var(--tint);color:var(--accent);white-space:nowrap}
+.codeAnnotBar input{flex:1 1 180px;min-width:0;min-height:30px;padding:4px 9px;font:inherit;font-size:.8125rem;color:var(--text);background:var(--canvas,var(--bg));border:1px solid var(--border);border-radius:7px}
+.codeAnnotBar input:focus{outline:2px solid var(--accent);outline-offset:0}
+.cpList{display:grid;gap:6px;max-height:28dvh;overflow:auto}
+.cpItem{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--canvas,var(--bg));color:var(--text);text-align:left;cursor:pointer;font:inherit;font-size:.8125rem}
+.cpItem:hover,.cpItem.isActive{border-color:var(--accent);background:var(--tint)}
+.cpItem>span{display:grid;gap:2px;min-width:0}
+.cpItem small{color:var(--muted);font-size:.75rem}
+.cpBadge{font-size:.75rem;padding:2px 8px;border-radius:999px;background:var(--surface-2,var(--surface));color:var(--muted);white-space:nowrap}
+.cpBadge.changed{background:var(--tint);color:var(--accent);font-weight:600}

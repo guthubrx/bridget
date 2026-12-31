@@ -14,6 +14,7 @@ import { requireThat, uuid } from './store.mjs'
 import { enabled, localHost, missionArgs, deliveryPlan, respondArgs, taskProgress } from './bridge.mjs'
 import { branchContext, prepareLocalHistory, recoveryContext, referenceText } from './branches.mjs'
 import { followedTurn, verifyFollowed, stopFollowed } from './followed-turn.mjs'
+import { captureCheckpoint } from './git-checkpoints.mjs'
 
 const closed=new Set(['failed','refused','finished','cancelled'])
 const busy=new Set(['prepared','emitted','accepted','working','decision','paused'])
@@ -1085,6 +1086,9 @@ export class Actions {
     this.storeSubmission(()=>store.begin({key,thread:f.id,kind,payload,text,version:q.version,consume:!delegating&&!held,files,refs,held:held?.id,meta:silenioMeta}))
     requireThat(store.claim(key),'Demande déjà transmise.')
     this.emit({type:'job',thread:f.id,key,phase:'emitted'})
+    if(project?.root&&!project.settings?.readOnly){
+      captureCheckpoint({root:project.root,thread:f.id,turn:key,phase:'before'}).catch(()=>{})
+    }
     const active=this.dispatch(project,store.job(key),silenioBefore,()=>{
       requireThat(permitted(true),'Le destinataire, le projet ou les droits ont changé. Vérifiez le message conservé dans le fil.')
     })
@@ -1801,6 +1805,15 @@ export class Actions {
   }
   afterResult(job){
     this.activity(job)
+    try{
+      const thread=job?.thread?this.store.one('SELECT project FROM threads WHERE id=?',job.thread):null
+      const proj=thread?.project?this.store.one('SELECT root,settings FROM projects WHERE id=?',thread.project):null
+      let settings={}
+      try{settings=typeof proj?.settings==='string'?JSON.parse(proj.settings):(proj?.settings||{})}catch{settings={}}
+      if(proj?.root&&!settings.readOnly&&job?.key){
+        captureCheckpoint({root:proj.root,thread:job.thread,turn:job.key,phase:'after'}).catch(()=>{})
+      }
+    }catch{/* Le point de reprise après tour est best-effort. */}
     const runPost=async()=>{
       if(job?.result&&this.silenio&&this.store.getSilenioThread(job.thread)){
         await this.restoreMessage(job.result).catch(()=>{})

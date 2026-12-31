@@ -24,6 +24,7 @@ import { Links,suggest } from './links.mjs'
 import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.mjs'
 import { normalizeRetentionDays, normalizeStepDeleteDays, normalizeAutoSettleDays, optimizeFts, runRetention, storageStatus } from './retention.mjs'
 import { inspectWorktrees, cleanWorktree } from './worktree-cleanup.mjs'
+import { captureCheckpoint, diffCheckpoint, listCheckpoints, pruneCheckpoints, restoreCheckpoint } from './git-checkpoints.mjs'
 import { compactJobEvents } from './sync-delta.mjs'
 
 const MAX_COMPACT_BODY_CHARS=65536
@@ -83,6 +84,18 @@ function safeSettings(value={}) {
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
   if(value.savedModels)o.savedModels=value.savedModels.filter(v=>typeof v==='string').slice(0,40)
+  if(Array.isArray(value.savedViews)){
+    o.savedViews=value.savedViews
+      .filter(v=>v&&typeof v==='object'&&typeof v.id==='string'&&v.id.length<=64&&typeof v.name==='string'&&v.name.trim())
+      .slice(0,24)
+      .map(v=>({
+        id:v.id.slice(0,64),
+        name:v.name.trim().slice(0,48),
+        project:typeof v.project==='string'?v.project.trim().slice(0,120):'',
+        board:typeof v.board==='string'?v.board.slice(0,8192):'',
+        thread:typeof v.thread==='string'?v.thread.slice(0,64):''
+      }))
+  }
   return o
 }
 
@@ -724,6 +737,16 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),
     folder:({id,path})=>workspace.list(project(id),path),
     diff:({id})=>workspace.diff(project(id)),
+    gitCheckpoints:async({id,thread='',turn='',phase='before',action='list',confirmed=false}={})=>{
+      const p=project(id)
+      requireThat(['list','capture','diff','restore','prune'].includes(action),'Action de point de reprise inconnue.')
+      if(action==='list')return listCheckpoints({root:p.root,thread})
+      if(action==='diff')return diffCheckpoint({root:p.root,thread,turn})
+      if(action==='prune')return pruneCheckpoints({root:p.root})
+      requireThat(!p.settings?.readOnly,'Ce projet est en lecture seule.')
+      if(action==='capture')return captureCheckpoint({root:p.root,thread,turn,phase})
+      return restoreCheckpoint({root:p.root,thread,turn,phase,confirmed:confirmed===true})
+    },
     terminal:({id,cols,rows})=>{
       requireThat(!draining&&!stopping,'Fermeture des terminaux en cours.')
       return workspace.terminal(project(id),Math.max(10,Math.min(500,cols|0)),Math.max(3,Math.min(200,rows|0)),safeEmit)
@@ -737,7 +760,10 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       const saved=s.setPref('prefs',safeSettings({...prefs,
         shortcuts:prefs.shortcuts===undefined?previous.shortcuts:prefs.shortcuts,
         confirmStop:typeof prefs.confirmStop==='boolean'?prefs.confirmStop:previous.confirmStop,
-        retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays}))
+        retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays,
+        stepDeleteDays:prefs.stepDeleteDays===undefined?previous.stepDeleteDays:prefs.stepDeleteDays,
+        autoSettleDays:prefs.autoSettleDays===undefined?previous.autoSettleDays:prefs.autoSettleDays,
+        savedViews:prefs.savedViews===undefined?previous.savedViews:prefs.savedViews}))
       disconnect()
       if(String(saved.voice||'').trim()!==prevVoice){
         const inherited=s.all("SELECT id FROM agents WHERE COALESCE(voice,'')=''").map(r=>r.id)
