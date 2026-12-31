@@ -134,7 +134,8 @@ function splitActivity(messages,jobs){
 // Un message envoyé pendant un travail est lu après lui. Le montrer juste avant
 // le travail qu'il a lancé, ou en bas tant que l'agent ne l'a pas lu.
 function reading({messages,hasNewer,jobs},sent,byKey,deferred){
-  const before=new Map(),last=[],moved=new Set(),readAt=new Map()
+  const before=new Map(),last=[],moved=new Set(),readAt=new Map(),unconfirmed=new Set()
+  const phases=new Map(jobs.map(j=>[j.key,j.phase]))
   for(const m of messages){
     if(m.role!=='user'||m.meta?.copied)continue
     const next=m.meta?.during==='next'&&m.meta.receipt
@@ -149,8 +150,12 @@ function reading({messages,hasNewer,jobs},sent,byKey,deferred){
     }
     // Une page ancienne peut ne pas contenir le reçu. Ne pas déplacer
     // le message sur la seule foi de son état au moment de l'envoi.
+    // La fin du travail initial ne vaut pas lecture de la précision.
+    // Un nouvel envoi, même identique, a son propre reçu.
+    const phase=phases.get(m.job)
+    if(next&&!hasNewer&&['cancelled','finished','failed','refused'].includes(phase))unconfirmed.add(m.id)
     const queued=next
-      ? !hasNewer&&(!m.job||jobs.some(job=>job.key===m.job&&job.phase==='working'))
+      ? !hasNewer&&(!m.job||phase==='working')
       : pending.has(j.phase)&&String(j.details?.mode||'').startsWith('queued')
     if(queued){
       last.push(m)
@@ -162,5 +167,5 @@ function reading({messages,hasNewer,jobs},sent,byKey,deferred){
     if(before.has(m.id))order.push(...before.get(m.id))
     if(!moved.has(m.id))order.push(m)
   }
-  return {order:order.concat(last),readAt,waiting:new Set(last.map(m=>m.id))}
+  return {order:order.concat(last),readAt,unconfirmed,waiting:new Set(last.map(m=>m.id))}
 }

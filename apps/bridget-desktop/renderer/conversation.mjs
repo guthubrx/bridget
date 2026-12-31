@@ -273,11 +273,17 @@ function recordedSteps(j,events,{key=j.key,live=false,header='',overview=false}=
   }
   return html+status()
 }
+function activityNotes(j,events){
+  // Conserver le reçu brut et les paroles de l’agent. Seul l’avis provisoire
+  // du Bureau est périmé quand la fin du travail est connue.
+  return wholeNotes(j?.ended?events?.filter(e=>e.type!=='note'||e.seq!=null||
+    e.text!=='Arrêt demandé. Vérification du reçu en cours.'):events)
+}
 function publicActivity(j){
   if(!j)return ''
   const split=echo.activity.get(j.key)
   if(split)j=split.displayJob
-  const events=wholeNotes(split?.tail??j.events)
+  const events=activityNotes(j,split?.tail??j.events)
   const {reported:reportedDuration,milliseconds}=turnDuration(j)
   const dt=duration(milliseconds)
   const times=j.ended?'<time>'+time(j.started)+' à '+time(j.ended)+'</time>':''
@@ -453,16 +459,20 @@ function display(m){
   if(m.role!=='user'&&!m.agentMail)return otherMessage(m,files(m.files)+selectionControls(m),openStates)
   const split=echo.activity.get(key)
   const prior=split?.before.get(m.id)
-  const steps=prior?.length?recordedSteps(j,wholeNotes(prior),{key:j.key+'-before-'+m.id}):''
+  const steps=prior?.length?recordedSteps(j,activityNotes(j,prior),{key:j.key+'-before-'+m.id}):''
   const showJob=j&&(split?split.last===m.id:!m.meta?.during)
-  const status=showJob?bubbleStatus(j):m.meta?.during==='next'&&echo.waiting.has(m.id)?deferredStatus():''
+  const uncertain=echo.unconfirmed.has(m.id)
+  const status=showJob?bubbleStatus(j):uncertain?
+    '<span class="jobLine" role="status" data-tip="Le travail précédent est terminé. Aucun reçu de lecture pour cette précision dans le fil.">'+
+      icon('Clock3',13)+'<strong>Lecture non confirmée</strong></span>':
+    m.meta?.during==='next'&&echo.waiting.has(m.id)?deferredStatus():''
   const showTail=split?split.tailAt===m.id:showJob
   const queueTitle=m.meta?.during!=='next'&&echo.waiting.values().next().value===m.id
     ?'<div class="day">'+icon('Clock3',14)+'Envoi · En file</div>':''
   const body=userProse(requestBody(m,m.body),m.files)
   const toggle=body?button('foldMessage','ChevronUp','','Réduire le message','small foldMessage',m.id,
     'hidden aria-expanded="true" aria-controls="bubble-'+m.id+'"'):''
-  return steps+queueTitle+'<div class="mine" data-message="'+m.id+'">'+mailSender(m)+
+  return steps+queueTitle+'<div class="mine"'+(uncertain?' data-unconfirmed':'')+' data-message="'+m.id+'">'+mailSender(m)+
     (j?.kind==='delegate'?'<small>Mission déléguée</small>':'')+sourceNotice(m)+
     refChips(m.meta?.refs)+(body?'<div class="mineText" id="bubble-'+m.id+'">'+body+'</div>':'')+files(m.files)+selectionControls(m)+
     (m.meta?.confirmedCopy&&!m.meta.copied?'<div class="sentState">'+icon('Check',13)+'<span>Reçu par le poste de l’agent. Copie retirée de la file.</span></div>':'')+
@@ -472,7 +482,7 @@ function display(m){
     (showTail&&!j.result?jobDetails(j):'')
 }
 // La largeur réelle décide si la bulle dépasse trois lignes, y compris au zoom.
-const folded=new Set(),measured=new WeakSet()
+const folded=new Set(),expanded=new Set(),measured=new WeakSet()
 let foldObserver,foldThread
 function sizeBubbles(list){
   const items=[]
@@ -494,13 +504,15 @@ function sizeBubbles(list){
 }
 function sizeBubble(text){sizeBubbles([text])}
 function mountBubbles(host,thread){
-  if(foldThread!==thread){folded.clear();foldThread=thread}
+  if(foldThread!==thread){folded.clear();expanded.clear();foldThread=thread}
   foldObserver??=new ResizeObserver(entries=>sizeBubbles(entries.map(e=>e.target)))
   const immediate=[]
   for(const text of all('.mine[data-message]>.mineText',host)){
     if(measured.has(text))continue
     measured.add(text)
-    if(folded.has(text.parentElement.dataset.message))immediate.push(text)
+    const row=text.parentElement,id=row.dataset.message
+    if(row.hasAttribute('data-unconfirmed')&&!expanded.has(id))folded.add(id)
+    if(folded.has(id))immediate.push(text)
     foldObserver.observe(text)
   }
   if(immediate.length)sizeBubbles(immediate)
@@ -1204,7 +1216,7 @@ export function startConversation(){
     foldMessage(id,el){
       const row=el.closest('.mine'),feed=row.closest('.feed')
       const top=row.getBoundingClientRect().top-feed.getBoundingClientRect().top
-      if(folded.has(id))folded.delete(id)
+      if(folded.has(id)){folded.delete(id);expanded.add(id)}
       else folded.add(id)
       sizeBubble(row.querySelector('.mineText'))
       // Si le début était déjà hors champ, ramener les trois lignes en vue.

@@ -50,6 +50,8 @@ export function messageCaption(j){
   if(d.notWritten)return label+' · Message non transmis'
   if(j.phase==='paused'&&d.quotaWait)return label+(d.replaced?' · Changement de compte':' · Quota épuisé')
   if(j.phase==='accepted'&&String(d.mode||'').startsWith('queued'))return label+' · En file'
+  if(j.kind==='mission'&&j.phase==='cancelled')return 'Arrêt confirmé'
+  if(j.kind==='mission'&&j.phase==='accepted')return 'Démarrage en attente'
   if(!Object.hasOwn(statusNames,j.phase))return label+' · État à vérifier'
   return reasons[j.phase]?label+' · '+reasons[j.phase]:label
 }

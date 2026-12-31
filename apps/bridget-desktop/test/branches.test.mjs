@@ -1181,10 +1181,17 @@ test('deux bifurcations gardent le texte et la date sans transporter la remise d
   assert.equal(s.thread(f.id).messages[0].meta.receipt,receipt)
 })
 
-for(const switchModel of [true,false]){
-  test('Maintenant attend la fin de la mission ciblée et envoie une fois '+(switchModel?'au nouveau modèle':'au même modèle'),async t=>{
-    const {s,f}=setup(t),e=engine(s)
+for(const [switchModel,status] of [[true,'running'],[false,'running'],[false,'starting']]){
+  const mode=status==='starting'?'avant démarrage':switchModel?'au nouveau modèle':'au même modèle'
+  test('Maintenant attend la fin de la mission ciblée et envoie une fois '+mode,async t=>{
+    const {s,f}=setup(t),e=engine(s,{status})
     const first=await e.send(f,'Travail initial')
+    if(status==='starting'){
+      assert.equal(s.job(first.key).phase,'accepted')
+      const control=e.actions.control(s.thread(f.id))
+      assert.equal(control.mission,true)
+      assert.equal(control.supplement,null)
+    }
     const next=switchModel?changeModel(s,f,e):null
     const text='Reprends la correction'
     const {waiting:id}=await e.send(f,text)
