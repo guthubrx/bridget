@@ -1,5 +1,7 @@
-import { WebSocketServer } from './vendor/ws/wrapper.mjs'
+import * as wsModule from './vendor/ws/wrapper.mjs'
 import guard from './vendor/http-guard-kit.cjs'
+
+const WebSocketServer=wsModule.WebSocketServer||wsModule.default?.WebSocketServer||null
 
 export const WS_PART_BYTES=49152
 export const WS_ACK_WINDOW=4
@@ -22,6 +24,7 @@ function errorText(error){
 }
 
 export function attachWebSocketPortal({server,origin,devices,invoke,subscribe,limit,requireSSO=true,base='/bureau/',idleTimeoutMs=WS_IDLE_TIMEOUT_MS,partBytes=WS_PART_BYTES}){
+  if(typeof WebSocketServer!=='function')return null
   const wss=new WebSocketServer({
     noServer:true,
     maxPayload:WS_MAX_ASSEMBLED_BYTES,

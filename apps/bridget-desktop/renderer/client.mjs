@@ -156,11 +156,11 @@ export async function pdfBytes(id,file){
   if(await blob.slice(0,5).text()!=='%PDF-')throw Error('PDF non reconnu.')
   return new Uint8Array(await blob.arrayBuffer())
 }
-export async function picture(id,file,{thumb=false,w=384}={}){
-  if(browser){
+export async function picture(id,file,{directUrl=false,thumb=false,w=384}={}){
+  if(browser&&(directUrl||thumb)){
     const key=pictureKey(id,file)
     const cached=previews.get(key)
-    if(cached)return cached.src
+    if(cached&&!thumb)return cached.src
     return pieceUrl(id,file,{thumb,w})
   }
   const key=pictureKey(id,file)

@@ -141,7 +141,7 @@ const pendingImages=new Map()
 export async function loadImageSrc(projectId,fileId,{thumb=false}={}){
   const key=JSON.stringify([post?.id,projectId,fileId,thumb?1:0])
   if(pendingImages.has(key))return pendingImages.get(key)
-  const pending=picture(projectId,fileId,{thumb}).catch(()=>null).finally(()=>pendingImages.delete(key))
+  const pending=picture(projectId,fileId,{directUrl:true,thumb}).catch(()=>null).finally(()=>pendingImages.delete(key))
   pendingImages.set(key,pending)
   return pending
 }
