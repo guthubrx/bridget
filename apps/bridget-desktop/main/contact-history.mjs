@@ -1,3 +1,4 @@
+import {terminalActivity} from './terminal-activity.mjs'
 import {open,readdir,realpath} from 'node:fs/promises'
 import {constants} from 'node:fs'
 import {join} from 'node:path'
@@ -51,12 +52,19 @@ function terminalText(entries,human){
       human=p?.from==='human'?{session}:null
       if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time:journalTime(ts)})
     }else if(event==='turn_end')human=null
-    // Une opération terminée fournit un repère, sans commande, sortie ni argument.
+    // Une activité provisoire ne doit pas compter comme une seconde opération.
+    else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)&&
+      !['completed','failed'].includes(p.status)&&!p.write_confirmed&&
+      (p.detail==='item/started'||['started','running','in_progress'].includes(p.status))){
+      human={session,activity:terminalActivity(p)}
+    }
     else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)&&
       (['completed','failed'].includes(p.status)||p.kind==='file'&&p.write_confirmed===true)){
-      const text=p.kind==='command'?'Commande':p.kind==='file'?'Fichier':'Outil'
+      human={session}
+      const text=terminalActivity(p)
       events.push({type:p.kind==='file'?'file':'tool',kind:p.kind,text,time:journalTime(ts),failed:p.status==='failed'})
     }else if(human&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
+      human={session}
       const text=p?.content??p?.text
       if(typeof text!=='string'||!text)continue
       if(events.at(-1)?.type==='note')events.at(-1).text+=text
@@ -160,11 +168,13 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     requireThat(!context.revision||context.revision===revision,changed)
     context={...context,revision}
   }else{
+    let busy=false
     const live=async()=>{
       const rows=await bridge.rosterRows(p,0)
       const hits=rows.filter(r=>r.agent_id===address)
       if(hits.length!==1||hits[0].mode!=='cli'||!['busy','connected'].includes(hits[0].state))return null
       const row=hits[0],member=bridge.projectMember(p,hits)
+      busy=row.state==='busy'
       if(member)return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id])
       if(row.communication_project||context.task)return null
       const local=await bridge.localTerminal(row)
@@ -197,7 +207,10 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
       data.earlier=remember(bridge,{key,identity,next:1,stop:start,earlier:true})
     }
     context={...context,identity,human,earlier:false}
-    if(!stop)data.live=true
+    if(!stop){
+      data.live=true
+      if(!more&&busy&&human?.activity&&!data.partial)data.activity=human.activity
+    }
   }
   // Un contrôle sans nouveauté ne doit pas épuiser le cache des autres
   // onglets. Conserver le repère actif tant que la position ne change pas.

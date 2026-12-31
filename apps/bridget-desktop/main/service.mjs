@@ -730,6 +730,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     alertsRead:()=>{s.run('UPDATE alerts SET seen=1')},
     catalogue:({id,force})=>bridge.catalogue(project(id),force),
     directory:async({id,all,thread,terminalQuery,terminalList})=>{
+      if(terminalList==='presence')return bridge.terminalNames(project(id),null,3000,false)
       if(terminalList===true)return bridge.terminalNames(project(id),null)
       if(typeof terminalQuery==='string')return bridge.terminalNames(project(id),terminalQuery)
       const rows=await bridge.directory(project(id),all===true)

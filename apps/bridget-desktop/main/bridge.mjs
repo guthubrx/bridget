@@ -747,13 +747,13 @@ export class Bridge {
     }
     return matches.length===1?matches[0]:null
   }
-  async terminalNames(p,query,maxAge=3000){
+  async terminalNames(p,query,maxAge=3000,folders=true){
     const fold=v=>v.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
     const q=fold(cut(query??'',140).trim())
     const all=query===null
     if(!all&&q.length<3)return []
     const rows=await this.rosterRows(p,maxAge)
-    const projects=all?this.store.all('SELECT id,root,common FROM projects'):[]
+    const projects=all&&folders?this.store.all('SELECT id,root,common FROM projects'):[]
     const byId=new Map()
     for(const a of rows){
       if(uuid(a?.agent_id))byId.set(a.agent_id,byId.has(a.agent_id)?null:a)
@@ -766,7 +766,7 @@ export class Bridge {
       matches.push({address:a.agent_id,name,host:cut(a.host,80),busy:a.state==='busy',
         confirmed:!!(a.communication_project?.root&&a.communication_project.host),
         engine:cut(a.agent_type,48),model:cut(a.model,120),effort:cut(a.effort,32)})
-      if(all){
+      if(all&&folders){
         const reported=a.communication_project
         const folder=reported?.host===localHost?reported.root:(await this.localTerminal(a))?.root
         const choices=folder?projects.filter(row=>projectRoots(row).includes(folder)):[]

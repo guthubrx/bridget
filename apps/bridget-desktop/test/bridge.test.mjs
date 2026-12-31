@@ -1147,6 +1147,14 @@ test('recherche du nom en terminal sans dossier confirmé ni ouverture de droits
   assert.equal(found.address,profile.address)
   assert.equal(store.must('agents',profile.id).name,'Nom personnel')
   assert.deepEqual(await b.terminalNames(p,'autre'),[])
+  b.localTerminal=async()=>assert.fail('Un voyant ne doit pas rechercher le dossier du processus')
+  a.model='modele-actif'
+  const [live]=await b.terminalNames(p,null,0,false)
+  assert.equal(live.address,profile.address)
+  assert.equal(live.busy,true)
+  assert.equal(live.model,a.model)
+  a.state='connected'
+  assert.equal((await b.terminalNames(p,null,0,false))[0].busy,false)
   b.read=async()=>[a,a]
   await b.directory(p)
   assert.deepEqual(await b.terminalNames(p,'batiments'),[])

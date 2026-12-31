@@ -98,7 +98,7 @@ const posts=()=>stations?.stations?.length?stations.stations:[{id:stationNow?.id
 const allowed=(tree,post,a)=>(!selectedStation||selectedStation===post?.id)&&(!selectedProject||selectedProject===projectOf(tree,a))&&(!listening||post===stationNow&&follows(a.latest))&&(!onlyPinned||a.favorite)&&matchesState(tree,a)
 function matchesState(tree,a){
   if(!states.size)return true
-  const activity=threadActivity(a,tree.jobs,s.offline||tree.offline)
+  const activity=threadActivity(withTerminal(tree,a),tree.jobs,s.offline||tree.offline)
   return matchesActivity(states,activity,a.markedUnread)
 }
 let preview
@@ -274,6 +274,7 @@ const unreadDot='<span class="unreadDot" role="img" aria-label="Non lu" data-tip
 const unreadScopes=new Set()
 const readingDot=(type,id)=>unreadScopes.has(type+':'+id)?unreadDot:''
 function person(a,short=false,opts={}){
+  a=withTerminal(s,a)
   const {parentLabel=null,inQuick=false,inUngrouped=false,useBadge=false,nested:inside=false}=opts
   const unfiled=a.terminal&&!a.project
   const isMulti=selectedIds.size>=2&&selectedIds.has(a.id)
@@ -426,6 +427,34 @@ function hit(f,quiet=false){
 // Une recherche ne crée aucune fiche. Seul un geste explicite classe
 // une session sans fiche, après vérification de son identité par le service.
 let terminalCards=new Map(),liveTerminals=new Map(),readingTerminals,lastScan=0
+let terminalPost,presences=new Map(),readingPresence=false
+function withTerminal(tree,a){
+  if(tree!==s||s.offline||terminalPost!==stationNow?.id||a.terminal||a.kind!=='contact')return a
+  const terminal=presences.get(a.address)
+  return terminal?{...a,terminal}:a
+}
+function updatePresences(post,rows){
+  terminalPost=post
+  presences=new Map(rows.map(r=>[r.address,r]))
+}
+// Les agents classés ont déjà leur dossier. Ne pas redemander les chemins des
+// processus pour actualiser seulement le voyant et le modèle.
+async function refreshPresence(){
+  if(s.offline||document.hidden||readingTerminals||readingPresence)return
+  const p=terminalSource(),post=stationNow?.id
+  if(!p)return
+  if(post!==terminalPost||Date.now()-lastScan>20000){
+    return scanTerminals().catch(()=>{})
+  }
+  if(!s.agents.some(a=>a.kind==='contact'&&a.address))return
+  const scan=lastScan
+  readingPresence=true
+  const rows=await api.directory({id:p.id,terminalList:'presence'}).catch(()=>[]).finally(()=>{readingPresence=false})
+  if(post!==stationNow?.id||s.offline||!project(p.id)||scan!==lastScan)return
+  const before=presences
+  updatePresences(post,rows)
+  if(s.agents.some(a=>a.kind==='contact'&&JSON.stringify(before.get(a.address))!==JSON.stringify(presences.get(a.address))))navigation()
+}
 function terminalSource(){
   return s.projects.find(p=>p.id===s.p?.id&&enabled('bridget',p))||s.projects.find(p=>enabled('bridget',p))
 }
@@ -436,15 +465,24 @@ async function scanTerminals(){
   lastScan=Date.now()
   readingTerminals=api.directory({id:p.id,terminalList:true}).then(rows=>{
     if(post!==stationNow?.id||!project(p.id)||s.offline)return []
+    updatePresences(post,rows)
     liveTerminals=new Map(rows.map(r=>[r.address,r]))
     navigation()
     return rows
+  }).catch(error=>{
+    if(post===stationNow?.id){
+      liveTerminals.clear()
+      updatePresences(post,[])
+      navigation()
+    }
+    throw error
   }).finally(()=>{readingTerminals=null})
   return readingTerminals
 }
 function unfiledTerminals(){
   if(!terminalSource()||s.offline)return ''
-  if(!document.hidden&&Date.now()-lastScan>20000)scanTerminals().catch(()=>liveTerminals.clear())
+  if(!document.hidden&&Date.now()-lastScan>20000)scanTerminals().catch(()=>{})
+  if(terminalPost!==stationNow?.id)return ''
   const rows=[...liveTerminals.values()].filter(r=>!s.agents.some(a=>a.address===r.address))
   return rows.length?'<div class="ungrSection"><div class="menuTitle">À classer</div>'+
     rows.map(r=>person({id:r.address,name:r.name,terminal:r},true)).join('')+'</div>':''
@@ -1586,7 +1624,7 @@ function foldHere(row,prefix=''){
 }
 export function startNavigation(){
   readFolds()
-  preview=previewAgents(nav(),id=>peers.get(id))
+  preview=previewAgents(nav(),id=>peers.get(id),withTerminal)
   inlineNames(nav(),{
     find:id=>{
       const a=agent(id)
@@ -1604,9 +1642,8 @@ export function startNavigation(){
       await go('refresh')
     }
   })
-  setInterval(()=>{
-    if(!s.offline&&!document.hidden&&Date.now()-lastScan>20000)scanTerminals().catch(()=>liveTerminals.clear())
-  },21000)
+  setInterval(refreshPresence,5000)
+  document.addEventListener('visibilitychange',refreshPresence)
   register({mobileWork,navMore,addProject:()=>addProject(),newProject:()=>addProject(0),closeAgentPreview:()=>preview.hide(),refreshNav:navigation,scope,reloadPeer:readPeer,
     filterProject(id){selectedProject=id;cancelSearch();navigation()},
     removeFilter:changeFilter,

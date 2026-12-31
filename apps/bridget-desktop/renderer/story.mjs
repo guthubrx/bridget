@@ -41,7 +41,7 @@ export function storyParts(blocks,{key,live=false,openStates,detail,voice,fullPr
     const running=b===lastWork
     const open=openStates?.has('work-'+id)?' open':''
     return '<div class="storyWork'+enter+(running?' isRunning':'')+'"><details class="storyOps" data-collapse="work-'+esc(id)+'"'+open+(detail?'':' data-from="'+b.from+'" data-to="'+b.to+'"')+'>'+
-      '<summary data-tip="Voir le détail des opérations. Rien ne sera relancé.">'+icon(icons[main],15)+'<span>'+esc(workTitle(b.counts,b.images?.length))+'</span>'+
+      '<summary data-tip="Voir le détail des opérations. Rien ne sera relancé.">'+icon(icons[main],15)+'<span>'+esc(b.terminalLabel||workTitle(b.counts,b.images?.length))+'</span>'+
       (b.failed?'<em>'+b.failed+(b.failed>1?' échecs':' échec')+'</em>':'')+messageTime(b.time)+icon('ChevronRight',13)+'</summary><div class="storyDetail">'+(detail?detail(b):'')+'</div></details>'+
       (running&&b.last?.label&&b.last.running?'<div class="storyNow"><i></i><span>'+esc(b.last.label)+'</span></div>':'')+imageStrip(b.images)+'</div>'
   }
@@ -78,7 +78,7 @@ function eventFamily(e){
   const name=String(e.text||'')
   return /^(?:read|grep|glob|ls|view)\b/i.test(name)?'read':/^(?:edit|write)\b/i.test(name)?'edit':/^web/i.test(name)?'web':'tool'
 }
-export function publishedSteps(events,{key,live=false,openStates,voice,tail,passive=false,turn=''}={}){
+export function publishedSteps(events,{key,live=false,openStates,voice,tail,passive=false,turn='',terminal=false}={}){
   // Même récit que les fils synchronisés : phrases, puis groupes d'opérations.
   const blocks=[]
   events.forEach((e,i)=>{
@@ -89,6 +89,7 @@ export function publishedSteps(events,{key,live=false,openStates,voice,tail,pass
     g.n++;g.counts[kind]=(g.counts[kind]||0)+1
     if(e.failed)g.failed++
     g.last={kind,label:String(e.text||'').replace(/\s+/g,' ').slice(0,140),running:live}
+    if(terminal)g.terminalLabel=g.n===1?e.text:e.text+' · '+workTitle(g.counts)
     g.events.push([e,i])
   })
   const entries=b=>b.events.map(([ev,i])=>{
