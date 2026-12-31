@@ -97,9 +97,13 @@ export function workLink(j){
 // reçu partagé entre la demande et le résultat se place près du résultat.
 export function markWork(){
   const f=s.f,d=s.report,host=$('.feed')
+  if(!host)return
+  const existing=all('.workMark',host)
+  const has=Boolean(f&&d?.byThread.has(f.id))
+  if(!existing.length&&!has)return
   const end=atBottom(host)
-  for(const el of all('.workMark',host))el.remove()
-  if(!f||!d?.byThread.has(f.id))return
+  for(const el of existing)el.remove()
+  if(!has)return
   const pending=new Map(),placed=new Set()
   for(const msg of f.messages.toReversed()){
     if(msg.role!=='assistant'&&msg.role!=='user'&&!msg.meta?.steps)continue

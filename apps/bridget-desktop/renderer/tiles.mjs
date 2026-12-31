@@ -12,8 +12,9 @@ import { readingPage,rememberReading,restoreReading,followEndOnResize } from './
 import { showPaneDraft } from './pane-draft.mjs'
 import { bubbleStatus,liveStatus } from './conversation.mjs'
 import { mailSender,requestBody } from './branches.mjs'
-import { publishedSteps } from './story.mjs'
+import { publishedSteps,storyParts } from './story.mjs'
 import { wholeNotes } from './narration.mjs'
+import { activeTurn,working } from './turn-states.mjs'
 
 const panels=new Map()
 export const here=()=>current?.id||''
@@ -36,12 +37,14 @@ function labelViews(root,key,name,title){
   for(const node of all('[data-caption]',root))if(node.dataset.caption===key){
     node.textContent=name
     node.title=title
+    const btn=node.closest('button[data-tip]')
+    if(btn&&title){
+      const post=btn.querySelector('small')?.textContent||''
+      btn.dataset.tip=[post,title,name].filter(Boolean).join(' · ')
+    }
   }
 }
 function conversation(row,name,key){
-  const hasOpen=row.jobs?.some(j=>!done(j))
-  const alert=row.jobs?.find(j=>j.phase==='decision')
-  const flag=row.archived?'Archivé':row.offline?'Hors ligne':alert?'Décision attendue':hasOpen?'Travail en cours':row.unread?.length?'Nouveaux messages':''
   const {order,silent,hidden,activity}=echoes(row)
   const jobs=new Map(row.jobs.map(j=>[j.key,j]))
   const lines=[]
@@ -61,16 +64,22 @@ function conversation(row,name,key){
       notice?'<p class="tileNotice">'+esc(String(body||'').replace(/\s+/gu,' ').slice(0,150))+'</p>':
       '<div class="responseText gk-prose" data-gk-prose="true">'+prose(body,{hasFiles:Boolean(m.files?.length)})+'</div>'
     const attachments=(m.files||[]).map(file=>'<span class="tileAttachment">'+icon('Paperclip',14)+esc(file.name)+'</span>').join('')
-    if(!body&&!attachments&&!m.meta?.partial)continue
-    const clock=m.time?esc(time(m.time)):''
-    const header=mine?mailSender(m):'<small>'+esc(by)+(clock?' · '+clock:'')+(m.meta?.partial?' · Réponse partielle':'')+'</small>'
-    const footer=mine?'<div class="bubbleMeta">'+(current?bubbleStatus(job):'')+'<small>'+clock+'</small></div>':''
-    lines.push([m.id,'<div class="tileLine'+(mine?' fromMe':'')+'" data-line="'+esc(m.id)+'">'+header+copy+attachments+footer+'</div>'])
+    const liveStory=m.meta?.story?.length&&!m.meta?.ended&&activeTurn(m.meta?.status)
+    if(body||attachments||m.meta?.partial){
+      const clock=m.time?esc(time(m.time)):''
+      const header=mine?mailSender(m):'<small>'+esc(by)+(clock?' · '+clock:'')+(m.meta?.partial?' · Réponse partielle':'')+'</small>'
+      const footer=mine?'<div class="bubbleMeta">'+(current?bubbleStatus(job):'')+'<small>'+clock+'</small></div>':''
+      lines.push([m.id,'<div class="tileLine'+(mine?' fromMe':'')+'" data-line="'+esc(m.id)+'">'+header+copy+attachments+footer+'</div>'])
+    }
+    if(liveStory){
+      const storyHtml=storyParts(m.meta.story,{key:key+'-t'+m.id,live:!m.meta.continues&&working(m.meta.status)}).map(([,h])=>h).join('')
+      if(storyHtml)lines.push(['story-'+m.id,'<div class="tileProgress transcript"><div class="story">'+storyHtml+'</div></div>'])
+    }
     if(current&&!job.result&&!done(job)){
       const events=split?.tail??job.events??[]
       const live=job.phase==='working'
       const detail=steps(job,events,'tail',live?(count,items,start)=>count?
-        '<details class="activity ops" data-collapse="'+esc(key+'-'+job.key+'-tail-'+start)+'">'+liveStatus(job,count)+
+        '<details class="activity ops" data-live-ops="1" data-collapse="'+esc(key+'-'+job.key+'-tail-'+start)+'" open>'+liveStatus(job,count)+
           '<div class="storyDetail">'+items+'</div></details>':liveStatus(job):null)
       const partial=job.partialText||(row.hostStation===here()&&s.streams.get(job.key))||''
       const reason=job.details.reason||job.details.error
@@ -80,8 +89,7 @@ function conversation(row,name,key){
     }
   }
   if(!lines.length)lines.push(['empty','<p class="note">Aucun message dans ce fil.</p>'])
-  const header='<b>'+esc(row.title)+'</b>'+(flag?'<span class="'+(alert?'tileQuestion':'')+'">'+flag+'</span>':'')
-  return {header,lines}
+  return {lines}
 }
 function passive(content){
   // Ne jamais laisser une commande du texte d'un autre poste atteindre le
@@ -94,21 +102,30 @@ function passive(content){
     node.replaceWith(span)
   }
 }
-function install(host,view,previous){
+function install(host,view){
   if(typeof view==='string'){host.innerHTML=view;return}
   let history=$('.tileHistory',host)
   if(!history){
-    host.innerHTML='<header></header><div class="tileHistory"></div>'
+    host.innerHTML='<div class="tileHistory"></div>'
     history=$('.tileHistory',host)
     followEndOnResize(history)
   }
-  if(previous?.header!==view.header)$('header',host).innerHTML=view.header
-  const open=new Map(all('details[open][data-collapse]',history).map(el=>[el.dataset.collapse,$('.storyDetail',el)?.scrollTop||0]))
-  updateRows(history,view.lines,passive)
-  for(const el of all('details[data-collapse]',history))if(open.has(el.dataset.collapse)){
-    el.open=true
+  const open=new Map()
+  for(const el of all('details[open][data-collapse]',history)){
     const list=$('.storyDetail',el)
-    if(list)list.scrollTop=open.get(el.dataset.collapse)
+    const atEnd=!list||list.scrollHeight-list.clientHeight-list.scrollTop<=4
+    open.set(el.dataset.collapse,{top:list?.scrollTop||0,atEnd})
+  }
+  updateRows(history,view.lines,passive)
+  for(const el of all('details[data-collapse]',history)){
+    const saved=open.get(el.dataset.collapse)
+    const list=$('.storyDetail',el)
+    if(saved){
+      el.open=true
+      if(list)list.scrollTop=saved.atEnd?list.scrollHeight:saved.top
+    }else if(el.hasAttribute('data-live-ops')&&el.open&&list){
+      list.scrollTop=list.scrollHeight
+    }
   }
 }
 export function rememberTiles(){
@@ -118,10 +135,10 @@ function paint(entry,html){
   const host=entry.host
   if(!host?.isConnected||entry.html===html)return
   const previous=entry.html
-  if(html.lines&&previous?.header===html.header&&previous.lines.length===html.lines.length&&
+  if(html.lines&&previous?.lines&&previous.lines.length===html.lines.length&&
     html.lines.every(([id,text],i)=>previous.lines[i][0]===id&&previous.lines[i][1]===text))return
   rememberReading(entry.key,$('.tileHistory',host),entry.earlier)
-  install(host,html,previous)
+  install(host,html)
   entry.html=html
   restoreReading(entry.key,$('.tileHistory',host))
 }
@@ -136,7 +153,7 @@ async function read(entry){
   const {r,key,seq,epoch,lastChunk}=entry
   entry.running=true
   try{
-    const row=await readOnStation(r.post,'thread',{id:r.id,...readingPage(key)})
+    const row=await readOnStation(r.post,'thread',{id:r.id,waitingOffset:0,...readingPage(key)})
     // Un événement en cours de lecture programme la lecture suivante. Seule
     // la perte du poste invalide la réponse déjà en route.
     if(panels.get(key)!==entry||epoch!==entry.epoch)return
@@ -198,19 +215,19 @@ export function rememberThread(row){
   if(!row)return
   const key=token({post:here(),id:row.id})
   recent.delete(key)
-  if(row.offline||row.archived||row.hasNewer||row.messages.length>60||row.waitingPage?.offset)return
+  if(row.offline||row.archived||row.hasNewer||row.messages.length>120||row.waitingPage?.offset)return
   recent.set(key,{row,readAt:performance.now()})
-  if(recent.size>5)recent.delete(recent.keys().next().value)
+  if(recent.size>12)recent.delete(recent.keys().next().value)
 }
 export function visibleThread(id){
   const post=here(),key=token({post,id}),panel=panels.get(key)
   if(panel&&(!panel.ok||!panel.host?.isConnected))return null
   const entry=panel||recent.get(key),row=entry?.row
   if(!row||row.id!==id||post&&row.hostStation!==post||
-    s.offline||row.offline||row.archived||row.custody!=='active'||performance.now()-entry.readAt>30000||
+    s.offline||row.offline||row.archived||row.custody!=='active'||performance.now()-entry.readAt>180000||
     !s.projects.some(p=>p.id===row.project)||!agent(row.agent)||!agent(row.target)||
     (agent(row.agent).generation??0)!==row.generation||agent(row.agent).custody!=='active'||
-    !panel&&(readingPage(key).around||row.hasNewer||row.messages.length>60||row.waitingPage?.offset))return null
+    !panel&&(readingPage(key).around||row.hasNewer||row.messages.length>120||row.waitingPage?.offset))return null
   return row
 }
 export function destination(r){
@@ -257,9 +274,9 @@ export function mountTiles(root,board,previous){
   for(const [key,item] of panels)if(!wanted.has(key)){
     clearTimeout(item.timer)
     const history=$('.tileHistory',item.host)
-    if(item.ok&&history&&history.childElementCount<=100&&opened()&&token(opened())===key){
+    if(item.ok&&history&&history.childElementCount<=300&&opened()&&token(opened())===key){
       histories.set(key,history)
-      if(histories.size>3)histories.delete(histories.keys().next().value)
+      if(histories.size>6)histories.delete(histories.keys().next().value)
       keepReadingText(item.r.id,history)
     }
     panels.delete(key)
@@ -283,7 +300,9 @@ export function mountTiles(root,board,previous){
     }
     item.root=root
     item.host=host
+    let fromPrevious=false
     if(!item.html&&previous?.key===key){
+      fromPrevious=true
       item.earlier=previous.row.hasNewer
       item.html=conversation(previous.row,nameFor(previous.row,r),key)
       item.row=previous.row
@@ -296,16 +315,15 @@ export function mountTiles(root,board,previous){
       const history=histories.get(key)
       if(history){
         histories.delete(key)
-        host.innerHTML='<header></header>'
-        host.append(history)
+        host.replaceChildren(history)
       }
       install(host,item.html)
-      carryText(previous.body,$('.tileHistory',host))
+      if(previous?.body)carryText(previous.body,$('.tileHistory',host))
       if(item.ok)showPaneDraft(host,item.row,item.label,r.post===here())
       restoreReading(key,$('.tileHistory',host))
     }
     panels.set(key,item)
-    if(!item.ok||!recent.has(key))schedule(item,0)
+    if(!item.ok||(!fromPrevious&&!recent.has(key)))schedule(item,0)
   }
 }
 export function startTiles(){
