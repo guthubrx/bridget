@@ -134,6 +134,7 @@
 .paneBox:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--tint)}
 .paneBox textarea{height:54px}
 .paneBox .footbar{min-height:33px}
+.paneBox .send.bt:disabled{pointer-events:none}
 .paneBox .send.bt:enabled{color:var(--ink);background:var(--hover);border:1px solid var(--border-strong)}
 .paneBox .send.bt:enabled:hover{color:var(--accent);border-color:currentColor}
 .paneQueue,.panePieces{max-height:min(96px,12vh);overflow:auto}

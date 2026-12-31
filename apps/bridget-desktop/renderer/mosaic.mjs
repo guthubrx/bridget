@@ -464,32 +464,67 @@ export function startMosaic(){
       await split({post:here(),id:r},index,position)
     }
   })
-  const focusTile=e=>{
-    const host=e.target.closest('.tileRead')
-    if(!host||e.target.closest('button,details')||e.type==='click'&&!window.getSelection()?.isCollapsed)return
-    if(e.type==='keydown'){
-      if(!['Enter',' '].includes(e.key))return
-      e.preventDefault()
-    }
-    const index=Number(host.closest('.tile').dataset.cell)
-    doAction('tileFocus',tabId(index,leaves(board)[index].index))
-  }
-  root.addEventListener('focusin',event=>{
-    const host=event.target.closest('.tile:not(.focused)')
-    if(!host||!board||!event.target.closest('.chat,.codeReader'))return
+  const markFocused=host=>{
     const index=Number(host.dataset.cell)
-    if(!same(selection(leaves(board)[index]),opened())&&!event.target.closest('.codeReader'))return
+    const leaf=leaves(board)[index]
+    if(!leaf)return
     // Mettre le focus à jour sur place, sans reconstruire le champ en cours de frappe.
     board=activate(board,index)
     $('.tile.focused',root)?.classList.remove('focused')
     host.classList.add('focused')
     for(const t of all('[data-act=tileFocus]',root)){
       const [i,tab]=pathParts(t.dataset.id)
-      t.setAttribute('aria-pressed',String(i===index&&tab===leaves(board)[index].index))
+      t.setAttribute('aria-pressed',String(i===index&&tab===leaf.index))
     }
     try{remember(board)}catch(error){fail(error)}
     painted=serializeBoard(board)+'/'+zoom
     markVisible()
+  }
+  const focusTile=e=>{
+    if(!board||!many(board))return
+    if(e.type==='keydown'){
+      const host=e.target.closest('.tileRead')
+      if(!host||e.target.closest('button,[data-act]')||!['Enter',' '].includes(e.key))return
+      e.preventDefault()
+      const index=Number(host.closest('.tile').dataset.cell)
+      doAction('tileFocus',tabId(index,leaves(board)[index].index))
+      return
+    }
+    const tile=e.target.closest('.tile')
+    if(!tile||e.target.closest('.paneDraft'))return
+    if(tile.classList.contains('focused')&&!e.target.closest('.tileRead'))return
+    const index=Number(tile.dataset.cell)
+    const leaf=leaves(board)[index]
+    if(!leaf)return
+    if(e.target.closest('.tileHead')){
+      if(!e.target.closest('button,[data-act]'))doAction('tileFocus',tabId(index,leaf.index))
+      return
+    }
+    const sel=window.getSelection()
+    if(sel&&!sel.isCollapsed&&tile.contains(sel.anchorNode))return
+    if(e.target.closest('.tileRead')||e.target===tile){
+      if(e.target.closest('button,[data-act]'))return
+      if(e.target.closest('summary'))e.preventDefault()
+      doAction('tileFocus',tabId(index,leaf.index))
+      return
+    }
+    if(e.target.closest('.chat,.codeReader')){
+      if(!same(selection(leaf),opened())&&!e.target.closest('.codeReader'))return
+      markFocused(tile)
+    }
+  }
+  root.addEventListener('focusin',event=>{
+    const host=event.target.closest('.tile:not(.focused)')
+    if(!host||!board||!event.target.closest('.chat,.codeReader'))return
+    const index=Number(host.dataset.cell)
+    if(!same(selection(leaves(board)[index]),opened())&&!event.target.closest('.codeReader'))return
+    markFocused(host)
+  })
+  window.addEventListener('blur',()=>{
+    if(!board||!many(board))return
+    const frame=document.activeElement
+    const host=frame?.tagName==='IFRAME'&&frame.closest('.tile:not(.focused)')
+    if(host&&frame.closest('.codeReader'))markFocused(host)
   })
   root.addEventListener('click',focusTile)
   root.addEventListener('keydown',focusTile)
