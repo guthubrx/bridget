@@ -432,3 +432,6 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .contactHistory .terminalTurn + .terminalTurn,
 .contactHistory .terminalTurn .story + .mine { margin-top: 20px }
 .contactHistory .emptyHome { min-height: auto }
+
+.terminalTurn .story + .storyNow{margin-top:13px}
+.terminalTurn .storyDetail{max-height:min(45vh,24rem);overflow-y:auto}

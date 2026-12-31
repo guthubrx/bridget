@@ -214,7 +214,46 @@ test('réponse du terminal lisible, opérations confirmées et reprise du même 
   const r=await read()
   assert.equal(calls,2)
   assert.equal(r.partial,false)
-  assert.deepEqual(r.events.map(e=>e.text),['Quelle variante ?\n\nLa seconde.','Fichier','Outil','Commande'])
+  assert.deepEqual(r.events.map(e=>e.text),['Quelle variante ?\n\nLa seconde.','Modification de fichier','Utilisation d’un outil','Commande'])
   assert.equal(r.events.at(-1).failed,true)
   assert.doesNotMatch(JSON.stringify(r),/privé|send_user_message/)
+})
+
+test('une opération en cours décrit son objet sans publier la commande, puis laisse sa place au résultat',async()=>{
+  const {b,read,a,p}=fixture()
+  const row={agent_id:a.address,communication_project:{root:p.root,host:localHost},
+    mode:'cli',state:'busy',host:localHost,transport:'unix'}
+  b.rosterRows=async()=>[row]
+  const entries=[{seq:1,event:'user_message',payload:{from:'human',body:'Continue'}},
+    {seq:2,event:'update',payload:{kind:'command',detail:'item/started',text:"/opt/homebrew/bin/zsh -lc 'cd /privé; npm test --token=secret'"}}]
+  b.read=async(_,args)=>args[1]==='history'?{agent:a.address,unassigned:true}:
+    {agent:a.address,complete:true,entries:entries.filter(e=>e.seq>=Number(args[3]))}
+  const first=await read()
+  assert.equal(first.activity,'Exécution des tests')
+  assert.equal(first.events.length,1)
+  const next=page=>read({cursor:page.cursor,from:page.next})
+  const still=await next(first)
+  assert.equal(still.activity,first.activity)
+  row.state='connected'
+  const idle=await next(still)
+  assert.ok(!idle.activity)
+  row.state='busy'
+  entries.push({seq:3,event:'update',payload:{...entries[1].payload,status:'failed',output_tail:'secret'}})
+  const last=await next(idle)
+  assert.equal(last.events[0].text,'Exécution des tests')
+  assert.equal(last.events[0].failed,true)
+  assert.ok(!last.activity)
+  assert.doesNotMatch(JSON.stringify([first,still,last]),/privé|secret|npm/)
+})
+
+test('les intitulés du terminal restent distincts et ne reprennent aucune valeur libre',async()=>{
+  const {terminalActivity:label}=await import('../main/terminal-activity.mjs')
+  for(const [text,expected] of [
+    ["zsh -lc 'mkdir -p /privé; cd /privé; magick compare a.png b.png'","Comparaison d’images"],
+    ['git -C /privé diff','Comparaison des modifications'],['cat /privé/nom.json','Lecture de données'],
+    ['rg secret /privé','Recherche de texte'],['node --test test.mjs','Exécution des tests'],
+    ['export VAR=secret; python3 - <<EOF\nsecret','Exécution d’un script Python'],
+    ['constructor --private','Commande du terminal']
+  ])assert.equal(label({kind:'command',text}),expected)
+  assert.equal(label({kind:'tool',text:'Read /privé'}),'Lecture de fichier')
 })

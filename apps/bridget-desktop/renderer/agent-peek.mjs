@@ -1,6 +1,7 @@
 import { $,all,state as s,esc,icon,button,hideHint,fail } from './ui.mjs'
 import { current,readOnStation,stations } from './client.mjs'
-import { engineName,effortName,provider } from './picker.mjs'
+import {displayMachine} from './subscriptions.mjs'
+import { engineName,effortName,provider,modelLabel } from './picker.mjs'
 import { projectOf } from './identity.mjs'
 import { threadActivity } from './sidebar-state.mjs'
 
@@ -30,10 +31,12 @@ const chip=r=>'<span class="prSymbol">'+icon('GitPullRequest',12)+'#'+r.number+'
 export function agentBody(tree,post,a,flags,when=''){
   const p=tree.projects.find(r=>r.id===a.project)
   const pub=linked(tree,p)&&active(post?.id,p.id)?.value?.links[0]
+  const machine=a.terminal?.host?displayMachine(a.terminal.host):post?.label||'Ce poste'
+  const caption=a.terminal?.model?machine+' · '+modelLabel(a.terminal.model):machine
   const state=threadActivity(a,tree.jobs,s.offline||tree.offline)
   const activity=state?'<span class="threadState '+state[2]+'" role="img" aria-label="'+esc(state[1])+'" data-tip="'+esc(state[1])+'">'+icon(state[0],16)+'</span>':''
   return '<span class="agentLines"><span class="agentFirst"><span class="nm">'+esc(a.name)+'</span><span class="agentFlags">'+flags+'</span>'+activity+'</span>'+
-    '<span class="agentLast"><span class="machine">'+icon(post?.local?'Laptop':'Monitor',12)+'<span>'+esc(a.terminal?.host||post?.label||'Ce poste')+esc(when)+'</span></span>'+
+    '<span class="agentLast"><span class="machine">'+icon(post?.local?'Laptop':'Monitor',12)+'<span>'+esc(caption)+esc(when)+'</span></span>'+
     '<span class="prPlace">'+(pub?chip(pub):'')+'</span>'+meta(runtime(tree,a))+'</span></span>'
 }
 export function rowData(post,a){
@@ -76,7 +79,7 @@ function fetchRef(post,id,urgent=false){
   return record.ready
 }
 
-export function previewAgents(nav,peer){
+export function previewAgents(nav,peer,withTerminal){
   let hover,origin,closeTimer,card
   const here=()=>current?.id||''
   const find=el=>{
@@ -87,7 +90,7 @@ export function previewAgents(nav,peer){
     if(!a)return null
     const p=tree.projects.find(p=>p.id===directory)
     const post=stations?.stations?.find(v=>v.id===id)||current
-    return {tree,a,p,post,id}
+    return {tree,a:withTerminal(tree,a),p,post,id}
   }
   const visible=new IntersectionObserver(entries=>{
     for(const entry of entries){
@@ -121,7 +124,7 @@ export function previewAgents(nav,peer){
     hideHint()
     const {tree,a,p,id,post}=row
     const runtimeOpts=runtime(tree,a)
-    const model=[runtimeOpts.engine&&engineName(runtimeOpts.engine),runtimeOpts.model||runtimeOpts.localModel,effortName(runtimeOpts.effort)].filter(Boolean).join(' · ')
+    const model=[runtimeOpts.engine&&engineName(runtimeOpts.engine),runtimeOpts.model?modelLabel(runtimeOpts.model):runtimeOpts.localModel,effortName(runtimeOpts.effort)].filter(Boolean).join(' · ')
     const task=a.lastItem||(tree===s&&s.f?.id===a.latest?s.f.kairn?.item:'')
     const box=document.createElement('section')
     box.className='agentPreview'

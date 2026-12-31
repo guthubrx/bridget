@@ -34,7 +34,7 @@ export function mountContactHistory(panel,a,empty,valid){
     b.onclick=()=>load()
     body.append(b)
   }
-  let timer,follow,events=[],partial=false,latest,previous,readingPast=false
+  let timer,follow,activity,events=[],partial=false,latest,previous,readingPast=false
   const earlier=document.createElement('button')
   earlier.type='button'
   earlier.className='bt outlined small contactEarlier'
@@ -65,19 +65,21 @@ export function mountContactHistory(panel,a,empty,valid){
     const blocks=page.live?[]:[header]
     if(page.question)blocks.push(question(page.question,page.questionTime))
     const host=page.live?latest:body
-    const story=transcript(host,events,a.id+'-history')
-    host.innerHTML=blocks.join('')+story+(!story&&!page.question?note('Aucun échange publié pour le moment.'):'')+
+    const story=transcript(host,events,a.id+'-history',page.live)
+    activity=page.activity
+    const now=activity?'<div class="storyNow" role="status"><i></i><span>'+esc(activity)+'</span></div>':''
+    host.innerHTML=blocks.join('')+story+now+(!story&&!now&&!page.question?note('Aucun échange publié pour le moment.'):'')+
       (partial?note('Certaines étapes du journal ne sont pas disponibles.'):'')
     if(atEnd&&page.live&&!readingPast)feed.scrollTop=feed.scrollHeight
     loaded=true
     if(!follow)again()
   }
-  function transcript(host,rows,key){
+  function transcript(host,rows,key,terminal=true){
     const openStates=new Set(Array.from(host.querySelectorAll('details[open][data-collapse]'),e=>e.dataset.collapse))
     const blocks=[]
     let group=[]
     function flush(){
-      if(group.length)blocks.push(publishedSteps(group,{key:key+'-'+blocks.length,openStates}))
+      if(group.length)blocks.push(publishedSteps(group,{key:key+'-'+blocks.length,openStates,terminal}))
       group=[]
     }
     for(const event of rows){
@@ -159,7 +161,7 @@ export function mountContactHistory(panel,a,empty,valid){
         partial||=page.partial||page.events.some(e=>e.partial)
         if(page.live){
           follow=cursor
-          if(!loaded||mode==='initial'||page.events.length)render(page)
+          if(!loaded||mode==='initial'||page.events.length||page.activity!==activity)render(page)
         }else if(page.more&&!body.querySelector('.contactProgress')){
           body.innerHTML=(page.question?question(page.question,page.questionTime):'')+
             '<p class="contactProgress" role="status">Lecture des étapes suivantes…</p>'+
