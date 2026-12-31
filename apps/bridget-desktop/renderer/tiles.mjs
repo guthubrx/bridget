@@ -1,7 +1,8 @@
 // Chaque zone garde son brouillon. Seule la saisie active peut émettre.
 // La lecture d'une zone voisine n'acquitte aucun message.
 import { $,all,state as s,esc,icon,button,agent,time,done } from './ui.mjs'
-import { current,stations,readOnStation,observePosts } from './client.mjs'
+import { current,stations,readOnStation,observePosts,streamLive } from './client.mjs'
+import { applyChunkDelta,applyThreadResponse } from './read-cache.mjs'
 import { voicePanes } from './follow-voice.mjs'
 import { leaves,token,same,selection } from './board.mjs'
 import { updateRows,carryText,keepReadingText } from './feed.mjs'
@@ -165,11 +166,18 @@ async function read(entry){
   const {r,key,seq,epoch,lastChunk}=entry
   entry.running=true
   try{
-    const row=await readOnStation(r.post,'thread',{id:r.id,waitingOffset:0,...readingPage(key)})
+    const paging=readingPage(key)
+    const canDelta=entry.ok&&entry.row?.deltaDigests&&!paging.around&&!paging.before
+    const rawRow=await readOnStation(r.post,'thread',{id:r.id,waitingOffset:0,compactEvents:true,...paging,...(canDelta?{deltaFrom:entry.row.deltaDigests}:{})})
+    const row=applyThreadResponse(entry.row,rawRow)||await readOnStation(r.post,'thread',{id:r.id,waitingOffset:0,compactEvents:true,...paging})
     // Un événement en cours de lecture programme la lecture suivante. Seule
     // la perte du poste invalide la réponse déjà en route.
     if(panels.get(key)!==entry||epoch!==entry.epoch)return
     if(row?.id!==r.id||r.post&&row.hostStation!==r.post)throw Error('Origine non confirmée.')
+    if(rawRow?.unchanged===true&&entry.ok){
+      entry.readAt=performance.now()
+      return
+    }
     entry.label=nameFor(row,r)
     entry.title=row.title
     labelViews(entry.root,key,entry.label,entry.title)
@@ -255,11 +263,13 @@ export function tileEvent(e){
   else if(post===here()||e.type==='stream-disconnected')recent.clear()
   for(const item of panels.values()){
     if(item.r.post!==post||e.thread&&e.thread!==item.r.id)continue
-    if(e.type==='chunk'&&typeof e.text==='string'){
+    if(e.type==='chunk'&&(typeof e.text==='string'||typeof e.delta==='string')){
       const job=item.row?.jobs.find(j=>j.key===e.key&&j.phase==='working')
       if(job){
-        job.partialText=e.text
-        item.lastChunk={key:e.key,text:e.text}
+        const applied=applyChunkDelta(job.partialText||'',e)
+        if(applied.gap){schedule(item,0);continue}
+        job.partialText=applied.text
+        item.lastChunk={key:e.key,text:applied.text}
         if(!document.hidden&&!item.frame)item.frame=requestAnimationFrame(()=>{
           item.frame=null
           if(item.ok&&panels.get(item.key)===item)paint(item,conversation(item.row,item.label,item.key))
@@ -343,6 +353,10 @@ export function startTiles(){
   }
   document.addEventListener('visibilitychange',refresh)
   window.addEventListener('online',refresh)
-  // Les postes plus anciens ne savent pas annoncer les changements d'une zone.
-  setInterval(refresh,20000)
+  // Filet de sécurité uniquement si le flux temps réel est inactif (anciens postes).
+  setInterval(()=>{
+    if(!document.hidden&&!s.stopping&&!streamLive()){
+      for(const item of panels.values())schedule(item,0)
+    }
+  },90000)
 }

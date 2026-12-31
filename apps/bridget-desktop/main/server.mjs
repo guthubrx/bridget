@@ -30,6 +30,7 @@ import { connectPeers, stationId, PEER_SAFE_EVENTS } from './peers.mjs'
 import { configuration, socketPath, verifiedRetirements } from './connection.mjs'
 import { Tracer } from './tracer.mjs'
 import { defaultSystemCacheRoot, isStandardProfileDir, runRetention } from './retention.mjs'
+import { buildThreadDelta, createEventCoalescer, diffTree, threadDigests } from './sync-delta.mjs'
 
 const modifying=new Set(['profileWake','writeCode','agent','project','createProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
   'send','previewProtected','sendProtected','fork','missionDialogue','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
@@ -66,6 +67,13 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
   const release=exclusive(dir)
   const tracer=new Tracer({dir,station:id})
   const streams=new Set(),localListeners=new Set(),portalClosers=new Set(),deviceClosers=new Map(),servers=[]
+  const treeHistory=new Map()
+  const rememberTreeSnapshot=(rev,data)=>{
+    if(!rev||!data)return
+    treeHistory.delete(rev)
+    treeHistory.set(rev,data)
+    while(treeHistory.size>24)treeHistory.delete(treeHistory.keys().next().value)
+  }
   const local=new AsyncLocalStorage()
   let vault,vaultIssue=false,navigation,driver,service,closing=false,revision=randomUUID(),timer,retentionTimer,retentionInterval,mesh,sync,active=0
   let advance,early
@@ -175,6 +183,9 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
           requireThat(!closing,'Ce poste se ferme. Rouvrez le Bureau pour reprendre la lecture.')
           checkpointWaitMs=performance.now()-cw
         }
+        if(name==='tree'&&typeof params?.sinceRevision==='string'&&params.sinceRevision===revision&&treeHistory.has(revision)){
+          return {unchanged:true,revision}
+        }
         const startedAtRevision=revision
         const result=await guardCommand(service.store,q,()=>{
           if(remote)return local.run({confirmed:params.confirmed===true,folder:name==='project'?params.path:undefined},()=>handleRemote(service,q,device))
@@ -194,10 +205,30 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
           }
         }
         if(name==='diagnostics')return {...result,desktop:{id,version}}
-        if(name==='tree')return {...result,station:{id,label,version},revision}
+        if(name==='tree'){
+          const full={...result,station:{id,label,version},revision}
+          rememberTreeSnapshot(revision,full)
+          if(typeof params?.sinceRevision==='string'&&params.sinceRevision&&params.sinceRevision!==revision){
+            const prev=treeHistory.get(params.sinceRevision)
+            if(prev){
+              const diff=diffTree(prev,full)
+              if(diff?.empty)return {unchanged:true,revision}
+              if(diff&&!diff.empty)return {delta:true,baseRevision:params.sinceRevision,revision,patch:diff.patch}
+            }
+          }
+          return full
+        }
         if(name==='thread'&&result.origin&&result.messages.some(m=>['running','queued','pending'].includes(m.meta?.status)))sync?.follow()
         if(name==='send'&&result?.thread)sync?.follow(45000)
-        if(name==='thread')return {...result,hostStation:id,...(revision===startedAtRevision?{treeRevision:revision}:{}),...(sync?.opening(result)?{recovering:true}:{})}
+        if(name==='thread'){
+          if(result.missing||params?.forRemoval)return result
+          const full={...result,hostStation:id,...(revision===startedAtRevision?{treeRevision:revision}:{}),...(sync?.opening(result)?{recovering:true}:{})}
+          if(params?.deltaFrom&&!params.before&&!params.around){
+            const delta=buildThreadDelta(full,params.deltaFrom)
+            if(delta)return delta
+          }
+          return {...full,deltaDigests:threadDigests(full)}
+        }
         return result
       }catch(e){
         rpcError=e
@@ -530,16 +561,19 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         }
         set.add(close)
       }
+      const coalescer=createEventCoalescer(send,{delayMs:55})
+      const deliver=ev=>coalescer.push(ev)
       let unsubInner
       if(isLocal){
-        localListeners.add(send)
+        localListeners.add(deliver)
         send({type:'service-ready',station:id,revision})
-        unsubInner=()=>localListeners.delete(send)
+        unsubInner=()=>localListeners.delete(deliver)
       }else{
-        unsubInner=mesh.subscribeEvents(wanted,send)
+        unsubInner=mesh.subscribeEvents(wanted,deliver)
       }
-      const stopOthers=observePosts(zones,wanted,send)
+      const stopOthers=observePosts(zones,wanted,deliver)
       return ()=>{
+        coalescer.close()
         stopOthers()
         portalClosers.delete(close)
         if(deviceId){
@@ -550,8 +584,36 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         unsubInner?.()
       }
     }
+    async function readPiece({project:projectId,file,station:target='',thumb=false,maxDim=384,device=''}){
+      const wanted=target||id
+      if(wanted===id){
+        const p=service.store.must('projects',projectId)
+        return service.workspace.pieceBinary(p,file,{thumb,maxDim})
+      }
+      requireThat(mesh&&list().some(p=>p.id===wanted&&!p.local),'Poste inaccessible.')
+      if(thumb){
+        try{
+          const row=await mesh.call(wanted,{name:'pieceThumb',params:{id:projectId,file,maxDim,_expectedStation:wanted}},device||'desktop')
+          if(row&&typeof row.data==='string'){
+            const bytes=Buffer.from(row.data,'base64')
+            return {name:row.name,mime:row.mime,size:bytes.length,digest:row.digest,thumb:Boolean(row.thumb),width:row.width||0,bytes}
+          }
+        }catch{/* Pair antérieur sans pieceThumb : repli sur pieceData */}
+      }
+      const parts=[]
+      let offset=0,size=null,meta=null
+      do{
+        const row=await mesh.call(wanted,{name:'pieceData',params:{id:projectId,file,offset,_expectedStation:wanted}},device||'desktop')
+        const chunk=Buffer.from(row.data,'base64')
+        if(!meta){meta=row;size=row.size??chunk.length}
+        parts.push(chunk)
+        offset+=chunk.length
+      }while(offset<size)
+      const bytes=Buffer.concat(parts)
+      return {name:meta.name,mime:meta.mime,size:bytes.length,digest:meta.digest||'',thumb:false,width:0,bytes}
+    }
     if(portal){
-      const web=createPortal({...portal,label,devices,invoke,subscribe:subscribePortal,tools:config.tools===true&&portal.requireSSO===true})
+      const web=createPortal({...portal,label,devices,invoke,subscribe:subscribePortal,readPiece,tools:config.tools===true&&portal.requireSSO===true})
       servers.push(web)
       await listen(web,portal.port,'127.0.0.1')
     }

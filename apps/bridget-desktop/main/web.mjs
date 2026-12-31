@@ -1,11 +1,12 @@
 import { createServer } from 'node:http'
 import { randomBytes, randomUUID, createHash, randomInt } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { extname, join } from 'node:path'
 import guard from './vendor/http-guard-kit.cjs'
 import { line, requireThat, uuid } from './store.mjs'
-import { bytes, json, Problem, readRequest, replyFailure, whileListening } from './network.mjs'
+import { bytes, compressBuffer, json, negotiateEncoding, Problem, readRequest, replyFailure, whileListening } from './network.mjs'
+import { attachWebSocketPortal } from './ws-transport.mjs'
 import { esc } from '../renderer/escape.mjs'
 import { returnPath } from '../renderer/routes.mjs'
 import { logoPath, mark } from '../renderer/mark.mjs'
@@ -109,13 +110,101 @@ const send=(res,type,data,status=200)=>{
   res.writeHead(status,{'Content-Type':type})
   res.end(data)
 }
-export function createPortal({origin,label,devices,invoke,subscribe=null,requireSSO=true,tools=false}){
+const compressibleTypes=new Set(['.html','.mjs','.js','.css','.svg','.webmanifest','.txt'])
+const MAX_COMPRESSED_CACHE_BYTES=32*1024*1024
+function etagMatches(header,etag){
+  if(typeof header!=='string'||!etag)return false
+  const clean=v=>v.trim().replace(/^W\//,'')
+  const target=clean(etag)
+  return header.split(',').some(part=>{
+    const item=clean(part)
+    return item==='*'||item===target
+  })
+}
+function parseRange(header,total){
+  if(typeof header!=='string'||!header.startsWith('bytes='))return null
+  const spec=header.slice(6).trim()
+  if(!spec||spec.includes(','))return {invalid:true}
+  const [rawStart,rawEnd]=spec.split('-')
+  if(rawStart===''&&rawEnd===''){return {invalid:true}}
+  let start,end
+  if(rawStart===''){
+    const suffix=Number(rawEnd)
+    if(!Number.isSafeInteger(suffix)||suffix<=0)return {invalid:true}
+    start=Math.max(0,total-suffix)
+    end=total-1
+  }else{
+    start=Number(rawStart)
+    end=rawEnd===''?total-1:Number(rawEnd)
+    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||start>=total||end<start)return {invalid:true}
+    end=Math.min(end,total-1)
+  }
+  return {start,end}
+}
+export function createPortal({origin,label,devices,invoke,subscribe=null,readPiece=null,requireSSO=true,tools=false}){
   const url=new URL(origin)
   requireThat(url.protocol==='https:'&&url.origin===origin,'Adresse sécurisée du bureau invalide.')
+  const wsOrigin='wss://'+url.host
+  const connectPolicy="connect-src 'self' "+wsOrigin
   const station=label?.trim()||url.host
   const shared=requireSSO&&tools===true
   const redirect=shared?'<script src="./portal-entry.js"></script>':''
   const page=pairingPage(station).replace('</head>',redirect+'</head>')
+  const fileCache=new Map()
+  const compressedCache=new Map()
+  let compressedBytes=0
+  async function loadAsset(file){
+    const full=join(renderer,file)
+    const info=await stat(full).catch(()=>null)
+    if(!info?.isFile())return null
+    const cached=fileCache.get(file)
+    if(cached&&cached.mtimeMs===info.mtimeMs&&cached.size===info.size)return cached
+    const data=await readFile(full).catch(()=>null)
+    if(!data)return null
+    const digest=createHash('sha256').update(data).digest('hex')
+    const entry={mtimeMs:info.mtimeMs,size:info.size,data,hash12:digest.slice(0,12),etag:'"'+digest.slice(0,16)+'"'}
+    fileCache.set(file,entry)
+    return entry
+  }
+  function getCompressed(cacheKey,raw,encoding){
+    if(cacheKey&&compressedCache.has(cacheKey)){
+      const hit=compressedCache.get(cacheKey)
+      compressedCache.delete(cacheKey)
+      compressedCache.set(cacheKey,hit)
+      return hit
+    }
+    const result=compressBuffer(raw,encoding,{staticAsset:true})
+    if(!result)return null
+    if(cacheKey&&result.data.length<=4*1024*1024){
+      while(compressedBytes+result.data.length>MAX_COMPRESSED_CACHE_BYTES&&compressedCache.size){
+        const [oldKey,oldVal]=compressedCache.entries().next().value
+        compressedCache.delete(oldKey)
+        compressedBytes-=oldVal.data.length
+      }
+      compressedCache.set(cacheKey,result)
+      compressedBytes+=result.data.length
+    }
+    return result
+  }
+  function sendAsset(req,res,{type,data,etag,immutable=false,noStore=false,compressible=false,cacheKey=null}){
+    const cc=noStore?'private, no-store':immutable?'private, max-age=31536000, immutable':'private, no-cache'
+    res.setHeader('Cache-Control',cc)
+    if(etag&&!noStore)res.setHeader('ETag',etag)
+    if(compressible)res.setHeader('Vary','Accept-Encoding')
+    if(etag&&!noStore&&etagMatches(req.headers['if-none-match'],etag)){
+      res.writeHead(304)
+      return res.end()
+    }
+    const buf=Buffer.isBuffer(data)?data:Buffer.from(data,'utf8')
+    const enc=compressible&&buf.length>=512?negotiateEncoding(req.headers['accept-encoding']):null
+    const compressed=enc?getCompressed(cacheKey?cacheKey+':'+enc:null,buf,enc):null
+    if(compressed){
+      res.writeHead(200,{'Content-Type':type,'Content-Encoding':compressed.encoding,'Content-Length':compressed.data.length})
+      return res.end(req.method==='HEAD'?undefined:compressed.data)
+    }
+    res.writeHead(200,{'Content-Type':type,'Content-Length':buf.length})
+    return res.end(req.method==='HEAD'?undefined:buf)
+  }
   function access(query){
     const p=new URLSearchParams(query)
     const value=returnPath(p).split('?')[1]||''
@@ -145,7 +234,12 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
     const raw=req.url.slice(base.length)
     const {headers}=req
     const method=req.method==='HEAD'?'GET':req.method
-    const index=method==='GET'&&raw.startsWith('?')
+    const qIdx=raw.indexOf('?')
+    const rawPath=qIdx>=0?raw.slice(0,qIdx):raw
+    const queryStr=qIdx>=0?raw.slice(qIdx+1):''
+    const versionQuery=qIdx>=0&&/^v=[a-f0-9]{12}$/.test(queryStr)
+    const cleanPath=rawPath===''||rawPath==='events'||rawPath==='piece'||versionQuery?rawPath:raw
+    const index=method==='GET'&&rawPath===''
     const path=index?'':raw
     const writing=method==='POST'
     if(method!=='GET'&&!writing)throw new Problem(405,'Méthode refusée.')
@@ -153,17 +247,23 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
       if(headers.origin!==origin||headers['sec-fetch-site']&&headers['sec-fetch-site']!=='same-origin'||
         !guard.ecritureAutorisee({methode:method,origine:headers.origin,secFetchSite:headers['sec-fetch-site']},[origin],{exigerOrigine:true}))throw denied()
     }
-    if(!writing&&path==='session-policy'){
+    if(!writing&&cleanPath==='session-policy'){
       const associated=Boolean(devices.lookup(headers,principal,null,false))
       const {idle,maximum}=devices.policy()
-      return json(res,200,{associated,idle,maximum})
+      return json(res,200,{associated,idle,maximum},req)
     }
     const renew=()=>res.setHeader('Set-Cookie',cookie+'='+devices.token(headers)+'; Max-Age='+devices.maxAge()+scope)
     const id=devices.lookup(headers,principal,path==='logout'||path==='pair'?null:renew)
     // Vérification locale au portail, indépendante du poste qui héberge le fil.
-    if(!writing&&path==='session')return json(res,200,{associated:Boolean(id)})
-    if(!writing&&appAssets.has(path))return send(res,types[extname(path)],await readFile(join(renderer,path)))
-    if(!writing&&path==='deconnecte'){
+    if(!writing&&cleanPath==='session')return json(res,200,{associated:Boolean(id)},req)
+    if(!writing&&appAssets.has(cleanPath)){
+      const asset=await loadAsset(cleanPath)
+      if(!asset)throw new Problem(404,'Ressource introuvable.')
+      const v=queryStr?new URLSearchParams(queryStr).get('v'):null
+      return sendAsset(req,res,{type:types[extname(cleanPath)],data:asset.data,etag:asset.etag,
+        immutable:Boolean(v&&v===asset.hash12),compressible:compressibleTypes.has(extname(cleanPath)),cacheKey:cleanPath+':'+asset.etag})
+    }
+    if(!writing&&cleanPath==='deconnecte'){
       if(id){
         res.writeHead(303,{Location:base})
         return res.end()
@@ -173,9 +273,17 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
         '<a href="./">Associer de nouveau ce navigateur</a></main></body></html>'
       return send(res,types['.html'],locked)
     }
-    if(id&&!writing&&!path)renew()
-    if(!writing&&path==='check-session.js')return send(res,types['.js'],await readFile(join(renderer,path)))
-    if(shared&&!writing&&path==='portal-entry.js')return send(res,types['.js'],await readFile(join(renderer,path)))
+    if(id&&!writing&&!cleanPath)renew()
+    if(!writing&&cleanPath==='check-session.js'){
+      const asset=await loadAsset(cleanPath)
+      if(!asset)throw new Problem(404,'Ressource introuvable.')
+      return sendAsset(req,res,{type:types['.js'],data:asset.data,etag:asset.etag,compressible:true,cacheKey:cleanPath+':'+asset.etag})
+    }
+    if(shared&&!writing&&cleanPath==='portal-entry.js'){
+      const asset=await loadAsset(cleanPath)
+      if(!asset)throw new Problem(404,'Ressource introuvable.')
+      return sendAsset(req,res,{type:types['.js'],data:asset.data,etag:asset.etag,compressible:true,cacheKey:cleanPath+':'+asset.etag})
+    }
     if(writing&&path==='pair'){
       let token,target=''
       try{
@@ -194,18 +302,65 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
       res.writeHead(303,{'Set-Cookie':cookie+'='+token+'; Max-Age='+devices.maxAge()+scope,Location:returnPath(new URLSearchParams(target))})
       return res.end()
     }
-    const component=shared&&!writing&&(path==='service-access.mjs'||/^vendor\/service-[a-z_-]+\.(?:mjs|css)$/.test(path))
+    const component=shared&&!writing&&(cleanPath==='service-access.mjs'||/^vendor\/service-[a-z_-]+\.(?:mjs|css)$/.test(cleanPath))
     if(!id&&!component){
-      if(!writing&&!path){
+      if(!writing&&!cleanPath){
         // Un lien externe peut arriver sans le cookie Strict. Vérifier depuis notre origine.
         const form=access(raw)
         return send(res,types['.html'],headers['sec-fetch-site']==='cross-site'?
           form.replace('</head>','<script defer src="./check-session.js"></script></head>'):form)
       }
-      if(!writing&&path===logoPath)return send(res,types['.svg'],await readFile(join(renderer,logoPath)))
+      if(!writing&&cleanPath===logoPath){
+        const asset=await loadAsset(logoPath)
+        if(!asset)throw new Problem(404,'Ressource introuvable.')
+        return sendAsset(req,res,{type:types['.svg'],data:asset.data,etag:asset.etag,compressible:true,cacheKey:logoPath+':'+asset.etag})
+      }
       throw new Problem(401,'Cet appareil doit être associé depuis les paramètres du bureau.')
     }
-    if(!writing&&(path==='events'||path.startsWith('events?'))){
+    if(!writing&&cleanPath==='piece'){
+      if(typeof readPiece!=='function')throw new Problem(404,'Lecture de pièce indisponible.')
+      await limit('appels',id,600)
+      const q=new URLSearchParams(queryStr)
+      const projectId=q.get('project')||''
+      const fileId=q.get('file')||''
+      const stationParam=q.get('station')||''
+      const thumb=q.get('thumb')==='1'
+      const w=Number(q.get('w')||384)
+      requireThat(uuid(projectId)&&uuid(fileId),'Pièce non reconnue.')
+      requireThat(!stationParam||/^[a-z0-9][a-z0-9-]{0,47}$/.test(stationParam),'Poste inconnu.')
+      const bin=await readPiece({project:projectId,file:fileId,station:stationParam,thumb,maxDim:Number.isFinite(w)?w:384,device:id})
+      if(id!==devices.lookup(headers,principal,null,false))throw new Problem(401,'Cet appareil n’est plus associé.')
+      const pieceDigest=bin.digest||createHash('sha256').update(bin.bytes).digest('hex')
+      const etag='"'+(bin.thumb?'thumb-'+bin.width+'-':'')+pieceDigest.slice(0,24)+'"'
+      res.setHeader('Cache-Control','private, max-age=31536000, immutable')
+      res.setHeader('ETag',etag)
+      res.setHeader('Accept-Ranges','bytes')
+      res.setHeader('X-Content-Type-Options','nosniff')
+      if(etagMatches(headers['if-none-match'],etag)){
+        res.writeHead(304)
+        return res.end()
+      }
+      const total=bin.bytes.length
+      if(headers.range&&total>0){
+        const range=parseRange(headers.range,total)
+        if(range?.invalid){
+          res.writeHead(416,{'Content-Range':'bytes */'+total})
+          return res.end()
+        }
+        if(range){
+          const slice=bin.bytes.subarray(range.start,range.end+1)
+          res.writeHead(206,{
+            'Content-Type':bin.mime||'application/octet-stream',
+            'Content-Range':`bytes ${range.start}-${range.end}/${total}`,
+            'Content-Length':slice.length
+          })
+          return res.end(req.method==='HEAD'?undefined:slice)
+        }
+      }
+      res.writeHead(200,{'Content-Type':bin.mime||'application/octet-stream','Content-Length':total})
+      return res.end(req.method==='HEAD'?undefined:bin.bytes)
+    }
+    if(!writing&&cleanPath==='events'){
       if(typeof subscribe!=='function')throw new Problem(404,'Flux temps réel indisponible.')
       if(req.method==='HEAD'){
         res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'private, no-cache, no-store'})
@@ -280,14 +435,15 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
       if(id!==devices.lookup(headers,principal))throw new Problem(401,'Cet appareil n’est plus associé.')
       const value=await invoke(q,id)
       if(id!==devices.lookup(headers,principal))throw new Problem(401,'Cet appareil n’est plus associé.')
-      return json(res,200,{ok:true,value})
+      return json(res,200,{ok:true,value},req)
     }
-    const file=path||'index.html'
+    const file=cleanPath||'index.html'
     if(!shared&&file.startsWith('vendor/service-'))throw new Problem(404,'Ressource introuvable.')
-    const type=types[extname(file)]
+    const ext=extname(file)
+    const type=types[ext]
     if(!type||! /^(?:vendor\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(file))throw new Problem(404,'Ressource introuvable.')
-    let data=await readFile(join(renderer,file)).catch(()=>null)
-    if(!data)throw new Problem(404,'Ressource introuvable.')
+    const asset=await loadAsset(file)
+    if(!asset)throw new Problem(404,'Ressource introuvable.')
     if(file==='direct.html')throw new Problem(404,'Page introuvable.')
     if(file==='vendor/direct.html'){
       res.removeHeader('X-Frame-Options')
@@ -300,10 +456,42 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,require
       res.setHeader('Content-Security-Policy',"sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
     }
     const frames='frame-src '+origin+base+'render.html '+origin+base+'vendor/diagram.html '+origin+base+'vendor/direct.html'
-    if(file==='index.html'||file==='document-tab.html')res.setHeader('Content-Security-Policy',policy+'; '+frames)
-    if(file==='index.html')data=data.toString().replace("frame-src 'self'",frames).replace("connect-src 'none'","connect-src 'self'").replace("form-action 'none'","form-action 'self'")
-      .replace('</head>',appManifest+redirect+(shared?'<link rel="stylesheet" href="vendor/service-styles.css">':'')+'</head>')
-    send(res,type,data)
+    if(file==='document-tab.html'){
+      res.setHeader('Content-Security-Policy',policy.replace("connect-src 'self'",connectPolicy)+'; '+frames)
+    }
+    if(file==='index.html'){
+      let html=asset.data.toString('utf8')
+        .replace("frame-src 'self'",frames)
+        .replace("connect-src 'none'",connectPolicy)
+        .replace("form-action 'none'","form-action 'self'")
+      const [cssBundle,jsBundle,diffStart,serviceStyles]=await Promise.all([
+        loadAsset('vendor/app-bundle.css'),
+        loadAsset('vendor/vendor-bundle.js'),
+        loadAsset('diffusion-start.js'),
+        shared?loadAsset('vendor/service-styles.css'):Promise.resolve(null)
+      ])
+      if(cssBundle){
+        html=html.replace(/(?:\s*<link\s+rel="stylesheet"\s+href="[^"]+">)+/,`\n  <link rel="stylesheet" href="vendor/app-bundle.css?v=${cssBundle.hash12}">`)
+      }
+      if(jsBundle){
+        html=html.replace(/(?:\s*<script\s+src="vendor\/[^"]+\.js"><\/script>)+/,`\n  <script src="vendor/vendor-bundle.js?v=${jsBundle.hash12}"></script>`)
+      }
+      if(diffStart){
+        html=html.replace('src="diffusion-start.js"','src="diffusion-start.js?v='+diffStart.hash12+'"')
+      }
+      const serviceCssTag=shared?`<link rel="stylesheet" href="vendor/service-styles.css${serviceStyles?'?v='+serviceStyles.hash12:''}">`:''
+      html=html.replace('</head>',appManifest+redirect+serviceCssTag+'</head>')
+      res.setHeader('Content-Security-Policy',policy.replace("connect-src 'self'",connectPolicy)+'; '+frames)
+      const htmlBuf=Buffer.from(html,'utf8')
+      const htmlKey='index.html:'+createHash('sha256').update(htmlBuf).digest('hex').slice(0,16)
+      return sendAsset(req,res,{type,data:htmlBuf,noStore:true,compressible:true,cacheKey:htmlKey})
+    }
+    const v=versionQuery?queryStr.slice(2):null
+    const isImmutable=Boolean(v&&v===asset.hash12)
+    return sendAsset(req,res,{type,data:asset.data,etag:asset.etag,immutable:isImmutable,
+      compressible:compressibleTypes.has(ext),cacheKey:file+':'+asset.etag})
   }
-  return createServer({requestTimeout:30000,headersTimeout:12000},whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))
+  const server=createServer({requestTimeout:30000,headersTimeout:12000},whileListening((req,res)=>handle(req,res).catch(e=>replyFailure(res,e))))
+  attachWebSocketPortal({server,origin,devices,invoke,subscribe,limit,requireSSO,base:'/bureau/'})
+  return server
 }

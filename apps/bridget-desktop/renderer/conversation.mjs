@@ -26,6 +26,7 @@ import { outboxRows,outboxPage,changeOutbox } from './outbox.mjs'
 import { takeSpeaker,hasSpeaker,freeSpeaker } from './speaker.mjs'
 import { stopFollowPlayback,connectVoice,followBusy } from './follow-voice.mjs'
 import { assistantSilenioBadge, assistantSilenioWarning, userSilenioBadge } from './silenio-ui.mjs'
+import { applyChunkDelta } from './read-cache.mjs'
 
 export { prose }
 
@@ -137,16 +138,16 @@ function maybePrepareBrief(){
 const botName=j=>j?.kind==='delegate'?'Sous-agent':j?.payload?.name||''
 
 const pendingImages=new Map()
-export async function loadImageSrc(projectId,fileId){
-  const key=JSON.stringify([post?.id,projectId,fileId])
+export async function loadImageSrc(projectId,fileId,{thumb=false}={}){
+  const key=JSON.stringify([post?.id,projectId,fileId,thumb?1:0])
   if(pendingImages.has(key))return pendingImages.get(key)
-  const pending=picture(projectId,fileId).catch(()=>null).finally(()=>pendingImages.delete(key))
+  const pending=picture(projectId,fileId,{thumb}).catch(()=>null).finally(()=>pendingImages.delete(key))
   pendingImages.set(key,pending)
   return pending
 }
 
 export const openImageLightbox=(projectId,file,name='Image')=>
-  openLightbox({file,name,load:id=>loadImageSrc(projectId,id)})
+  openLightbox({file,name,load:id=>loadImageSrc(projectId,id,{thumb:false})})
 
 // Ne demander que les images proches de la lecture. Le chargement différé
 // de la balise img seule arrive trop tard, après le transfert de la pièce.
@@ -172,7 +173,7 @@ function loadVisible(){
     if(!el.isConnected)continue
     el.dataset.loaded='1'
     loading++
-    loadImageSrc(project,el.dataset.imgFile).then(src=>{
+    loadImageSrc(project,el.dataset.imgFile,{thumb:true}).then(src=>{
       if(!src){
         delete el.dataset.loaded
         el.retryAt=Math.max(Date.now()+15000,limitedUntil)
@@ -180,8 +181,16 @@ function loadVisible(){
       }
       if(!el.isConnected)return
       const img=document.createElement('img')
+      img.decoding='async'
+      img.loading='lazy'
       img.src=src
       img.alt=el.dataset.imgName||'Image'
+      img.onerror=()=>{
+        if(!el.isConnected)return
+        img.remove()
+        delete el.dataset.loaded
+        el.retryAt=Math.max(Date.now()+15000,limitedUntil)
+      }
       el.querySelector('.thumbFallback')?.remove()
       el.prepend(img)
     }).finally(()=>{loading--;loadVisible()})
@@ -222,7 +231,7 @@ export function liveStatus(j,count=0){
 // publiés par Bridget, y compris si plusieurs événements ont la même heure.
 function recordedSteps(j,events,{key=j.key,live=false,header='',overview=false}={}){
   const count=Number(j.details.steps)
-  const say=part=>publishedSteps(part,{key:key+'-'+(part[0]?.seq??'now'),openStates,voice:phraseControls})
+  const say=part=>publishedSteps(part,{key:key+'-'+(part[0]?.seq??'now'),openStates,voice:phraseControls,turn:j.key})
   const status=()=>live?liveStatus(j):header
   if(!count)return say(events)+status()
   const list=(total,current,first,last)=>{
@@ -560,6 +569,21 @@ function keepOpen(host){
     d.addEventListener('toggle',()=>{
       if(!d.isConnected)return
       if(d.open){
+        if(d.dataset.stepTurn&&d.dataset.stepSeq&&!d.dataset.stepLoaded&&s.f?.id){
+          d.dataset.stepLoaded='1'
+          const box=$('.stepLazy',d)
+          if(box){
+            box.innerHTML='<p class="note">Chargement du détail…</p>'
+            const threadId=s.f.id,turn=d.dataset.stepTurn,seq=Number(d.dataset.stepSeq)
+            api.stepDetail({id:threadId,turn,seq,offset:0}).then(part=>{
+              if(!box.isConnected)return
+              const parts=[part.input,part.output,part.notice].filter(v=>typeof v==='string'&&v)
+              box.innerHTML=parts.length?parts.map(t=>'<pre>'+esc(t)+'</pre>').join(''):'<p class="note">Aucun détail supplémentaire.</p>'
+            }).catch(()=>{
+              if(box.isConnected){delete d.dataset.stepLoaded;box.innerHTML='<p class="note">Détail indisponible.</p>'}
+            })
+          }
+        }
         if(openStates.has(d.dataset.collapse))return
         openStates.add(d.dataset.collapse)
         ensureVisibleInFeed(d)
@@ -604,7 +628,12 @@ function wireInteractiveProse(host,projectId){
   })
 }
 export function chunk(e){
-  s.streams.set(e.key,e.text)
+  const applied=applyChunkDelta(s.streams.get(e.key)||'',e)
+  if(applied.gap){
+    go('reload',{background:true}).catch(()=>{})
+    return
+  }
+  s.streams.set(e.key,applied.text)
   if(streamTimers.has(e.key))return
   streamTimers.set(e.key,setTimeout(()=>{
     streamTimers.delete(e.key)

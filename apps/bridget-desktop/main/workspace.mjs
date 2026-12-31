@@ -3,11 +3,13 @@ import {PieceReceipts} from './piece-receipts.mjs'
 import {directSize,copyDirect,readBlocks} from './direct-piece.mjs'
 import { FileWrites,readCode } from './code-file.mjs'
 import { constants } from 'node:fs'
-import { realpath, readdir, stat, lstat, open, mkdir, writeFile, rm } from 'node:fs/promises'
+import { realpath, readdir, stat, lstat, open, mkdir, writeFile, readFile, rename, rm } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep, isAbsolute, extname } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { spawn } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+const execFileAsync=promisify(execFile)
 import { homedir, tmpdir } from 'node:os'
 import { requireThat, uuid, line } from './store.mjs'
 import { run, environment, program } from './system.mjs'
@@ -87,8 +89,9 @@ export function git(cwd,args) {
     '-c','core.quotePath=false',...args],{cwd,env:{...environment(),GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'}})
 }
 export class Workspace {
-  constructor(store,dir){
+  constructor(store,dir,cacheRoot=null){
     this.store=store;this.dir=dir;this.terminals=new Map()
+    this.thumbDir=cacheRoot?join(cacheRoot,'thumbs'):join(dirname(dir),'thumbs')
     this.delivery=new PieceDelivery(join(dirname(dir),'remises'),this.uploads)
   }
   async project(folder,{importName,fromBureau=false}={}){
@@ -349,12 +352,80 @@ export class Workspace {
     requireThat(file.size<=storedLimit,'Pour enregistrer cette pièce de plus de 50 Mio, ouvrez le Bureau sur le poste du fil. La copie y est conservée.')
     if(offset!==undefined){
       const bytes=await bounded(join(this.dir,id),storedLimit,{at:offset,total:file.size})
-      const {digest}=this.store.must('files',id)
-      return {offset,size:file.size,name:file.name,mime:file.mime,digest,data:bytes.toString('base64')}
+      const {digest:fileDigest}=this.store.must('files',id)
+      return {offset,size:file.size,name:file.name,mime:file.mime,digest:fileDigest,data:bytes.toString('base64')}
     }
     const bytes=await this.verifiedBytes(id)
     requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
     return {name:file.name,mime:file.mime,data:bytes.toString('base64')}
+  }
+  async buildThumbnail(sourcePath,fileDigest,dim){
+    const target=join(this.thumbDir,`${fileDigest}-${dim}.jpg`)
+    const cached=await readFile(target).catch(()=>null)
+    if(cached&&cached.length)return cached
+    await mkdir(this.thumbDir,{recursive:true,mode:0o700})
+    const tmp=join(this.thumbDir,`.${fileDigest}-${dim}-${randomUUID()}.jpg`)
+    try{
+      if(process.platform==='darwin'){
+        await execFileAsync('/usr/bin/sips',['-Z',String(dim),'-s','format','jpeg','-s','formatOptions','75',sourcePath,'--out',tmp],{timeout:10000})
+      }else{
+        const py=`import sys
+from PIL import Image, ImageOps
+im = ImageOps.exif_transpose(Image.open(sys.argv[1]))
+if im.mode not in ('RGB', 'L'):
+    im = im.convert('RGB')
+elif im.mode == 'L':
+    im = im.convert('RGB')
+im.thumbnail((int(sys.argv[3]), int(sys.argv[3])))
+im.save(sys.argv[2], format='JPEG', quality=75, optimize=True)`
+        try{
+          await execFileAsync('python3',['-c',py,sourcePath,tmp,String(dim)],{timeout:10000})
+        }catch{
+          await execFileAsync('ffmpeg',['-y','-loglevel','error','-i',sourcePath,'-vf',`scale='min(${dim},iw)':'min(${dim},ih)':force_original_aspect_ratio=decrease`,'-frames:v','1','-q:v','5',tmp],{timeout:10000})
+        }
+      }
+      const data=await readFile(tmp)
+      if(!data.length)return null
+      await rename(tmp,target).catch(()=>rm(tmp,{force:true}))
+      this.pruneThumbCache().catch(()=>{})
+      return data
+    }catch{
+      await rm(tmp,{force:true}).catch(()=>{})
+      return null
+    }
+  }
+  async pruneThumbCache(){
+    const entries=await readdir(this.thumbDir,{withFileTypes:true}).catch(()=>[])
+    const files=entries.filter(e=>e.isFile()&&!e.name.startsWith('.')).map(e=>e.name)
+    if(files.length<=250)return
+    const withTime=await Promise.all(files.map(async name=>{
+      const st=await stat(join(this.thumbDir,name)).catch(()=>null)
+      return {name,mtime:st?.mtimeMs||0}
+    }))
+    withTime.sort((a,b)=>a.mtime-b.mtime)
+    for(const old of withTime.slice(0,withTime.length-200)){
+      await rm(join(this.thumbDir,old.name),{force:true}).catch(()=>{})
+    }
+  }
+  async pieceBinary(p,id,{thumb=false,maxDim=384}={}){
+    const file=this.file(p,id)
+    requireThat(file.size<=storedLimit,'Pour enregistrer cette pièce de plus de 50 Mio, ouvrez le Bureau sur le poste du fil. La copie y est conservée.')
+    const raw=await this.verifiedBytes(id)
+    requireThat(raw.length===file.size,'Cette pièce est incomplète.')
+    const saved=this.store.must('files',id)
+    const fileDigest=saved.digest||digest(raw)
+    const dim=Math.min(768,Math.max(64,Math.round(Number(maxDim)||384)))
+    if(thumb&&['image/png','image/jpeg','image/webp'].includes(file.mime)&&raw.length>32*1024){
+      const resized=await this.buildThumbnail(join(this.dir,id),fileDigest,dim)
+      if(resized&&resized.length<raw.length){
+        return {name:file.name,mime:'image/jpeg',size:resized.length,digest:fileDigest,thumb:true,width:dim,bytes:resized}
+      }
+    }
+    return {name:file.name,mime:file.mime,size:raw.length,digest:fileDigest,thumb:false,width:0,bytes:raw}
+  }
+  async pieceThumb(p,id,maxDim=384){
+    const bin=await this.pieceBinary(p,id,{thumb:true,maxDim})
+    return {name:bin.name,mime:bin.mime,size:bin.size,digest:bin.digest,thumb:bin.thumb,width:bin.width,data:bin.bytes.toString('base64')}
   }
   async createProject({parent,name,openExisting=false,initGit=false,clone,directory}){
     requireThat(typeof initGit==='boolean'&&!(initGit&&clone!==undefined),'Choisissez une seule source Git.')
