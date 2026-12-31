@@ -199,3 +199,29 @@ test('une copie ancienne reste à sa place et ne consomme aucun reçu du fil cou
   assert.equal(next.readAt.size,0)
   assert.equal(next.silent.size,0)
 })
+
+test('les avis reçus entre deux opérations gardent leur heure sans relancer le compteur',()=>{
+  const ask={id:1,role:'user',job:'m',time:min(0)}
+  const mail=(id,at)=>({id,time:min(at),role:'assistant',agentMail:{name:'Joe'}})
+  const events=[1,4,8].map(n=>({time:min(n),seq:n,type:'tool'}))
+  const job={key:'m',kind:'mission',phase:'working',started:min(0),events,details:{}}
+  const messages=[ask,mail(2,2),mail(3,6)]
+  const {activity,mailTurns}=echoes({messages,jobs:[job]})
+  const split=activity.get('m')
+  assert.deepEqual(split.before.get(2),events.slice(0,1))
+  assert.deepEqual(split.before.get(3),events.slice(1,2))
+  assert.deepEqual(split.tail,events.slice(2))
+  assert.equal(split.displayJob.started,min(0))
+  assert.equal(split.last,1)
+  assert.equal(split.tailAt,3)
+  assert.equal(mailTurns.get(3),'m')
+  assert.equal(messages[2].job,undefined)
+  const update={id:4,time:min(5),role:'user',job:'m',meta:{during:'now'}}
+  const finished={...job,phase:'finished',ended:min(9),result:5}
+  const mixed=echoes({messages:[ask,messages[1],update,messages[2],{id:5,role:'assistant',job:'m'},mail(6,11)],jobs:[finished]})
+  assert.equal(mixed.activity.get('m').displayJob.started,min(5))
+  assert.equal(mixed.activity.get('m').last,4)
+  assert.equal(mixed.activity.get('m').tailAt,3)
+  assert.equal(mixed.mailTurns.has(6),false)
+  assert.equal(echoes({messages,jobs:[finished]}).mailTurns.size,0)
+})

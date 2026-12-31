@@ -73,6 +73,7 @@ Paramètres mécaniques lus par `audit_ecran.py` : `docs/grammaire-ui.json`.
 
 | Besoin | Emplacement | Règle de lecture |
 |---|---|---|
+| Suivre un avis reçu pendant le travail | Dans le fil, entre les opérations | Une double coche près du nom indique que la session a reçu le message. Elle ne prouve ni lecture ni exécution. |
 | Retrouver un fil | Sous la recherche | Groupes et Projets sont deux vues exclusives. Un accès rapide prend la place du classement ordinaire. Le repli est propre au navigateur et au poste. |
 | Distinguer travail, attente et fin | À droite du nom | Cercle pointillé en cours, horloge en attente, enveloppe à la remise, coche verte à la fin confirmée. Un libellé accompagne chaque état. |
 | Choisir un projet | Dossier près de la recherche | Projets épinglés, recherche et ajout. Le crayon démarre une conversation. |

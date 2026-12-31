@@ -1731,3 +1731,75 @@ test('une précision ne change pas de destinataire et une remise incertaine ne r
   await e.actions.release(f.id)
   assert.equal(e.calls.length,2)
 })
+
+test('avis pendant le travail : une remise, aucune interruption, preuve vérifiée avant la double coche',async t=>{
+  const {s,f,p,actions,bridge,receipt,packet,send}=await mailbox(t)
+  const {key}=await send(f,'Continue')
+  const j=s.job(key)
+  const deliver=()=>bridge.receivePersonal(p,{...packet,...receipt})
+  deliver()
+  const call=actions.bridge.call
+  let sent,proof
+  actions.bridge.call=async(project,name,args,check)=>{
+    check?.()
+    if(name==='bridget_send'){
+      assert.ok(!sent)
+      sent=args
+      return {id:args.id,status:'accepted'}
+    }
+    if(name==='bridget_ledger'){
+      assert.equal(args.id,sent.id)
+      return {status:'ok',sender:s.pref('owner:'+p.identity),id:sent.id,target:sent.to,
+        digest:args.digest,body_bytes:Buffer.byteLength(sent.body),delivery_status:'recu',...proof}
+    }
+    return call(project,name,args)
+  }
+  await actions.inspect(key)
+  assert.equal(sent?.to,j.child)
+  assert.equal(sent.intent,'steer')
+  assert.equal(sent.reply,false)
+  assert.match(sent.body,/sans autorité humaine/)
+  assert.match(sent.body,/Où est le plan/)
+  assert.equal(s.job(key).phase,'working')
+  assert.equal(deliver().inserted,false)
+  const shown=()=>s.thread(f.id).messages.at(-1).agentMail.confirmed
+  assert.ok(!shown())
+  proof={target:randomUUID()}
+  await actions.checkNoticeReceipts([p],Date.now()+60000)
+  assert.ok(!shown())
+  proof={}
+  await actions.checkNoticeReceipts([p],Date.now()+120000)
+  assert.equal(shown(),true)
+  await actions.inspect(key)
+  assert.equal(s.waiting.has(f.id),false)
+  assert.equal(s.thread(f.id).messages.filter(m=>m.agentMail).length,1)
+})
+
+for(const incident of ['refus','coupure','changement de session']){
+  test('avis en cours : '+incident+' avant la preuve de remise',async t=>{
+    const {s,f,p,actions,bridge,receipt,packet,send,calls}=await mailbox(t)
+    const {key}=await send(f,'Continue')
+    bridge.receivePersonal(p,{...packet,...receipt})
+    const call=actions.bridge.call
+    let writes=0
+    actions.bridge.call=async(project,name,args,check)=>{
+      if(name!=='bridget_send')return call(project,name,args,check)
+      if(incident==='changement de session')s.run('UPDATE jobs SET child=? WHERE key=?',randomUUID(),key)
+      check()
+      writes++
+      if(incident==='coupure')throw Error('Liaison interrompue')
+      return {id:args.id,status:'refused'}
+    }
+    await actions.inspect(key)
+    if(incident!=='changement de session')await actions.inspect(key)
+    assert.equal(writes,incident==='changement de session'?0:1)
+    s.progress(key,'finished',{body:'Travail fait'})
+    const confirmed=()=>s.thread(f.id).messages.find(m=>m.agentMail).agentMail.confirmed
+    assert.ok(!confirmed())
+    const next=await send(f,'Suite')
+    assert.equal(calls.at(-1)[1].task.includes('Où est le plan'),incident!=='coupure')
+    assert.ok(!confirmed())
+    s.progress(next.key,'finished',{body:'Fin'})
+    assert.equal(!!confirmed(),incident!=='coupure')
+  })
+}

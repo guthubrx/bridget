@@ -684,6 +684,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       const {store,bridge}=service
       const projects=store.all('SELECT * FROM projects').filter(p=>enabled(store,p,'bridget'))
       bridge.resumeInboxes(projects)
+      service.actions.checkNoticeReceipts(projects).catch(()=>{})
       const available=new Set(projects.map(p=>p.id))
       const pending=store.receiptProjects().filter(j=>available.has(j.project))
       read(pending,{page:(...args)=>store.receiptPage(...args)})

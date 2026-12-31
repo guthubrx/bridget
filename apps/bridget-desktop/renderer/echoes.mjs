@@ -79,19 +79,33 @@ export function echoes(f){
       JSON.stringify(a.files)===JSON.stringify(b.files)&&JSON.stringify(a.meta?.refs)===JSON.stringify(b.meta?.refs))hidden.add(a.id)
   }
   const readingOrder=reading(f,sent,byKey,deferred)
-  return {byKey,byTurn,answers,hidden,silent,...readingOrder,activity:splitActivity(readingOrder.order,f.jobs)}
+  return {byKey,byTurn,answers,hidden,silent,...readingOrder,...splitActivity(readingOrder.order,f.jobs)}
 }
 
 // Découper avant le regroupement des notes et des commandes, sans trier
 // le journal ni déplacer les messages différés vers le travail en cours.
 function splitActivity(messages,jobs){
-  const groups=new Map(),activity=new Map()
-  for(const m of messages){
-    if(!m.job||m.role!=='user'||m.meta?.copied||m.meta?.during==='next')continue
-    if(!m.meta?.during)groups.set(m.job,[])
-    else if(m.meta.during==='now'&&Number.isFinite(m.time))groups.get(m.job)?.push(m)
-  }
+  const starts=new Map(),groups=new Map(),activity=new Map(),mailTurns=new Map()
   const visible=new Set(messages.map(m=>m.id))
+  const missions=new Map(jobs.filter(j=>j.kind==='mission'&&Number.isFinite(j.started)&&
+    (!j.result||visible.has(j.result))).map(j=>[j.key,j]))
+  let current
+  for(const m of messages){
+    // L'avis coupe le récit, sans devenir une consigne ni déplacer le départ.
+    if(m.role==='assistant'&&m.agentMail&&!m.job&&current&&Number.isFinite(m.time)&&
+        current.started<=m.time&&(!current.ended||m.time<=current.ended)){
+      groups.get(current.key).push(m)
+      mailTurns.set(m.id,current.key)
+      continue
+    }
+    if(current?.result===m.id)current=null
+    if(!m.job||m.role!=='user'||m.meta?.copied||m.meta?.during==='next')continue
+    if(!m.meta?.during){
+      groups.set(m.job,[])
+      starts.set(m.job,m.id)
+      current=missions.get(m.job)
+    }else if(m.meta.during==='now'&&Number.isFinite(m.time))groups.get(m.job)?.push(m)
+  }
   for(const j of jobs){
     const cuts=groups.get(j.key)?.filter(m=>
       (!Number.isFinite(j.started)||m.time>=j.started)&&(!j.ended||m.time<=j.ended))
@@ -111,11 +125,11 @@ function splitActivity(messages,jobs){
     }
     // Le compteur et les étapes couvrent le même passage. La durée du moteur
     // concerne la mission entière, conservée telle quelle pour le reçu.
-    const last=cuts.at(-1)
-    const displayJob={...j,started:last.time,details:{...j.details,duration:undefined}}
-    activity.set(j.key,{before,last:last.id,tail:events.slice(end),displayJob})
+    const last=cuts.findLast(m=>m.role==='user')
+    const displayJob=last?{...j,started:last.time,details:{...j.details,duration:undefined}}:j
+    activity.set(j.key,{before,last:last?.id??starts.get(j.key),tailAt:cuts.at(-1).id,tail:events.slice(end),displayJob})
   }
-  return activity
+  return {activity,mailTurns}
 }
 // Un message envoyé pendant un travail est lu après lui. Le montrer juste avant
 // le travail qu'il a lancé, ou en bas tant que l'agent ne l'a pas lu.
