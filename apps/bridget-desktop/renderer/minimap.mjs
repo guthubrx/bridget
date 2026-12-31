@@ -84,7 +84,7 @@ export function mountMinimap(chatHost, feedHost) {
     if (raf) cancelAnimationFrame(raf)
     delete feedHost._releaseMinimap
   }
-  syncActive()
+  onScroll()
 
   rail.onmouseover = e => {
     const btn = e.target.closest('.mmTick')

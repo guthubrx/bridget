@@ -118,7 +118,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .jobLine strong{font-weight:535}
 
 /* Même colonne que la demande, sans modifier la hauteur du fil. */
-.questionPin{position:sticky;top:0;height:0;z-index:4;overflow-anchor:none;visibility:hidden}
+.questionPin{position:sticky;top:0;height:0;z-index:4;overflow-anchor:none;visibility:hidden;contain:layout style}
 .questionPin.pinned{visibility:visible}
 .questionDock{padding:8px 0;background:var(--canvas,var(--bg));position:relative}
 .questionDock::after{content:"";position:absolute;inset:100% 0 auto;height:12px;background:linear-gradient(var(--canvas,var(--bg)),transparent);pointer-events:none}

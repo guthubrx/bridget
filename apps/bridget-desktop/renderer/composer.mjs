@@ -71,6 +71,7 @@ function size(){resizeComposer(sizeField)}
 function sizeField(){
   const m=$('#msg')
   if(!m)return
+  if(!m.value){m.style.height='54px';return}
   m.style.height='0'
   m.style.height=clamp(m.scrollHeight,54,Math.max(80,innerHeight*.3))+'px'
 }
@@ -263,7 +264,7 @@ async function childRequest(key){
   await go('receipt',key)
 }
 export function controls(){resizeComposer(paintControls)}
-function paintControls(){
+function paintControls(skipFit=false){
   if(!editor||editor.id!==s.f?.id)return
   const f=s.f
   dictationControl()
@@ -297,7 +298,7 @@ function paintControls(){
     disconnected?button('settings','Unplug','Envoi à cet agent désactivé · Régler la liaison','Ouvrir Paramètres > Projets pour activer la messagerie. La lecture de l’historique reste disponible.','textlink','project'):
     unlaunched?'<span>Bridget Desktop n’a pas encore le droit de lancer des agents.</span>'+launchNote():'')
   updateButtons()
-  fit()
+  if(!skipFit)fit()
 }
 function changed(){
   const ed=editor
@@ -368,8 +369,11 @@ async function persist(){
     if(previous===ed.saved&&ed.saved!==ed.count)throw Error('Le brouillon est toujours en cours d’enregistrement.')
   }
 }
-export function mountComposer(){resizeComposer(buildComposer)}
-function buildComposer(){
+export function mountComposer({initial=false}={}){
+  if(initial)buildComposer(true)
+  else resizeComposer(()=>buildComposer(false))
+}
+function buildComposer(initial=false){
   clearEditor()
   const f=s.f,host=$('.foot')
   if(f.archived){
@@ -476,7 +480,7 @@ function buildComposer(){
       if(!e.repeat&&!s.sending&&(action==='sendNow'||!$('#send').disabled))doAction(action)
     }
   }
-  paintControls()
+  paintControls(initial)
   sizeField()
   if(ed.local&&!s.offline)reconcileDraft(f)
 }

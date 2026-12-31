@@ -612,6 +612,9 @@ export function navigation(){
       })
     }
   }
+  updateLinks()
+}
+export function updateLinks(){
   const unseen=s.alerts.filter(a=>!a.seen).length
   const available=s.p!=null
   const badge=(html,n,css)=>n?html.replace('</button>','<span aria-hidden="true" class="'+css+'">'+n+'</span></button>'):html

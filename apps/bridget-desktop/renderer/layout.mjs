@@ -10,13 +10,14 @@ export function saveView(){
   return api.view(s.view)
 }
 
+let lastFit=''
 export function fit(){
   const root=$('#appShell')
   if(!s.rail||!root)return
   const rail=s.rail.etat()
   const w=root.clientWidth,h=root.clientHeight
   const mobile=document.body.classList.contains('browser')&&w<=760
-  $('.as-main-col').inert=mobile&&$('#appSidebar').classList.contains('is-mobile-open')
+  const mobileOpen=mobile&&$('#appSidebar').classList.contains('is-mobile-open')
   const shrunk=!mobile&&(rail.railCompact||!!(!s.screen&&s.panel&&w<1030&&!s.wide))
   const room=w-(shrunk?66:rail.largeurPx+6)
   const maxPanel=Math.max(290,room-390)
@@ -26,6 +27,10 @@ export function fit(){
   const flags={'is-navrail':shrunk,rightOpen:!!s.panel,takeover:s.panel&&(s.wide||room<680),
     termOpen:s.terminal&&!s.wide,termFull:s.terminal&&s.termFull&&!s.wide,thin:!shrunk&&rail.largeurPx<263,narrow:!shrunk&&rail.largeurPx<224}
   s.compact=shrunk
+  const sig=JSON.stringify([w,h,mobileOpen,shrunk,right,maxPanel,term,maxTerm,rail.largeurPx,flags])
+  if(sig===lastFit)return
+  lastFit=sig
+  $('.as-main-col').inert=mobileOpen
   for(const [name,on] of Object.entries(flags))root.classList.toggle(name,!!on)
   $('#right').style.setProperty('--pw',right+'px')
   $('#terminal').style.setProperty('--th',term+'px')
