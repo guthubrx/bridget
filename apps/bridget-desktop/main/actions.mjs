@@ -883,7 +883,12 @@ export class Actions {
             'La tâche Kairn diffère de celle présentée. Rouvrez la délégation.')
         }
         payload.reference=share?{project_id:f.kairn.project,item_id:f.kairn.item}:null
-        const replaced=kind==='mission'&&store.one("SELECT CASE WHEN json_extract(details,'$.resumeBlocked') THEN 'memory' ELSE json_extract(details,'$.replaced') END why FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",f.id)?.why
+        const previous=kind==='mission'&&!wake&&store.one(`SELECT
+          CASE WHEN json_extract(details,'$.resumeBlocked') THEN 'memory' ELSE json_extract(details,'$.replaced') END why,
+          json_extract(details,'$.resumeBlocked') AND json_extract(payload,'$.target')=?
+            AND json_extract(payload,'$.args.workspace.strategy')='worktree' AS isolated
+          FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1`,agent.id,f.id)
+        const replaced=previous?.why
         if(replaced&&retry)payload.recap=replaced
         // Une reprise qui vient d'échouer n'est jamais retentée : ce nouveau départ part du résumé.
         const last=kind==='mission'&&!wake&&!replaced?lastTask(store,f,agent,opts,payload.reference):null
@@ -904,7 +909,7 @@ export class Actions {
           this.waitForSession(held)
           return {waiting:key,thread:f.id}
         }
-        if(pendingTask)requireThat(continuation?.route==='resume',staleChoice)
+        if(pendingTask)requireThat(['resume','isolate'].includes(continuation?.route),staleChoice)
         const route=continuation?.route
         const [models,head]=route==='continue'?[[],null]:await reads
         const plan=deliveryPlan(opts,models,head,{original,paired,attachment,resume:route==='resume',
@@ -921,13 +926,16 @@ export class Actions {
           throw Object.assign(Error('Aucun message envoyé. La disponibilité du modèle sur le poste d’origine n’est pas confirmée. Vérifiez le choix du modèle. Votre message est conservé.'),{code:'resume_model_unavailable'})
         }
         if(alternative)payload.recap=attachment?'piece':'route'
-        const next=alternative?null:route
+        // Une branche différente appartient désormais à un autre travail. Ne pas
+        // tenter de la restaurer ni basculer par défaut dans le dossier partagé.
+        const isolated=route==='isolate'||previous?.isolated===1
+        const next=alternative||route==='isolate'?null:route
         const continuing=next==='continue'?last.task:null
         const oldDefault=continuing?legacyDefaultRequest(store,last):null
         if(oldDefault)requireThat(rights?.desktopDuration===true,
           'La reprise sans limite de cet ancien fil nécessite une mise à jour du service. Aucun message envoyé. Votre texte est conservé.')
         const resumeHost=next==='resume'?original:undefined
-        if(next==='resume'&&continuation.release){
+        if(!alternative&&continuation?.release){
           prepareResume=()=>continuation.release(()=>{
             const fresh=read()
             requireThat(permitted()&&lastTask(store,fresh,agent,opts,payload.reference)?.key===last.key&&
@@ -936,7 +944,8 @@ export class Actions {
           })
         }
         let routing=opts
-        if(next==='resume'&&!opts.workspace){
+        if(isolated&&!opts.workspace)routing={...opts,workspace:'worktree'}
+        else if(next==='resume'&&!opts.workspace){
           // Une continuation ne porte plus le dossier. Reprendre le choix du
           // départ de cette mission, même si le catalogue local a changé.
           const strategy=initialWorkspace(store,f.id,last.task,agent.id)
@@ -958,6 +967,7 @@ export class Actions {
           const summary=!wake&&!delegating&&!waking&&!continuing&&f.handoff==null
             ?recoveryContext(store,f,bodyBytes-Buffer.byteLength(compose(prompt,agent,'',items,refText))-(switched?200:64)):null
           requireThat(!summary?.noRoom,'Le contexte du fil ne tient pas avec cette demande. Raccourcissez le texte pour continuer. La demande est conservée.')
+          if(isolated&&summary?.text&&!alternative)payload.recap='memory'
           let context=delegating?clean(q.context):(f.handoff??summary?.text??'')
           if(switched){
             const notice='Mission précédente annulée pour changement de compte. Vérifier les effets déjà produits avant de poursuivre.'
@@ -1080,12 +1090,18 @@ export class Actions {
     const live=await read()
     if(live.continuable===true)return {route:'continue'}
     const stopped=v=>v.factual_summary?.stop_confirmed===true&&!v.idle_deadline_at
+    const routeFor=value=>{
+      const git=value.factual_summary?.git
+      const changed=report=>report?.strategy==='worktree'&&report.head_on_branch===false
+      return changed(value.workspace)||git?.report_status==='observed'&&changed(git)?'isolate':'resume'
+    }
     const waitForStop=async value=>{
       for(let i=0;i<30&&!stopped(value);i++){
         await new Promise(done=>setTimeout(done,this.pause??500))
         value=await read()
       }
       requireThat(stopped(value),'Bridget n’a pas confirmé l’arrêt de la session précédente. Aucun message envoyé. Vérifiez son activité avant de reprendre le texte conservé.')
+      return value
     }
     if(!live.idle_deadline_at){
       // La dernière ronde est close, mais un échange avec un pair peut encore
@@ -1093,15 +1109,14 @@ export class Actions {
       if(live.status==='result_available'&&live.continuable===false&&live.factual_summary?.stop_confirmed===false&&
         live.continuation?.code==='keep_alive_ended'&&live.continuation.status==='closed'&&
         last.phase==='finished'&&last.child&&live.child_agent_id===last.child)return {route:'waiting'}
-      await waitForStop(live)
-      return {route:'resume'}
+      return {route:routeFor(await waitForStop(live))}
     }
     const releasable=v=>v.status==='result_available'&&v.continuable===false&&
       ['round_limit','idle_deadline_elapsed','remote_execution_ended'].includes(v.continuation?.code)
     requireThat(releasable(live),'La fin de la session précédente reste à vérifier. Aucun nouveau départ. Votre demande est conservée.')
     // Ne jamais annuler une mission pour libérer une garde. La libération
     // conditionnelle est vérifiée par le maître sous le verrou du départ.
-    return {route:'resume',release:async check=>{
+    return {route:routeFor(live),release:async check=>{
       const latest=await read()
       if(stopped(latest))return
       const changed='La session précédente a changé. Votre message est conservé. Vérifiez son activité avant de reprendre.'
@@ -1717,6 +1732,15 @@ export class Actions {
         if(error.admission==='unknown'||capacity&&!error.admission){
           return this.update(key,'unknown',{details:{code,admissionUncertain:true,
             reason:'Le service ne confirme pas encore le sort de cette demande. Vérifiez son reçu dans le fil. Aucun nouvel envoi.'}})
+        }
+        // Ce code seul ne prouve rien. La liaison a vérifié la clé du refus
+        // durable et l'absence de tâche. Ne jamais réémettre le message refusé.
+        if(code==='workspace_path_unsafe'&&error.admission==='refused'){
+          const resumeBlocked=uuid(payload.args.resume_task_id)
+          const reason=resumeBlocked
+            ?'Message non envoyé. Bridget ne peut pas rouvrir le dossier précédent. Récupérez le texte pour reprendre avec le résumé du fil.'
+            :'Message non envoyé. Bridget ne peut pas ouvrir le dossier de travail. Vérifiez le dossier du projet.'
+          return this.update(key,'refused',{details:{code,resumeBlocked,reason}})
         }
         if(capacity){
           const reason=code==='worker_unavailable'?'Le poste est indisponible.':'Aucune place disponible pour cette demande.'

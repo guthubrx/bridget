@@ -1005,3 +1005,92 @@ test('Envoyer maintenant confirme la file si la session précédente travaille e
   assert.equal(b.started().length,2)
   assert.equal(b.started()[1][1].request_id,b.key)
 })
+
+for(const status of ['cancelled','result_available'])test('branche changée après arrêt confirmé, nouvelle demande isolée avec le contexte du fil ('+status+')',async t=>{
+  const b=bench(t)
+  b.s.setPref('prefs',{...b.s.pref('prefs'),runtime:{access:'edit'}})
+  const first=await b.send('Le repère est une rose')
+  await b.finish(first)
+  b.sim.awake=true
+  const second=await b.send('Vérifier la façade')
+  b.sim.status=status
+  b.sim.awake=false
+  const git={strategy:'worktree',head_on_branch:false,report_status:'observed'}
+  b.sim.extra={factual_summary:{stop_confirmed:true,git}}
+  await b.actions.inspect(second.key)
+  await until(()=>b.s.job(second.key).phase===(status==='cancelled'?'cancelled':'finished'))
+  b.actions.bridge.catalogue=async()=>[{machine:localHost}]
+  const third=await b.send('Reprendre les mesures')
+  assert.equal(b.started().length,3)
+  const [call,args]=b.started()[2]
+  assert.equal(call,'bridget_auto_delegate')
+  assert.equal(args.resume_task_id,undefined)
+  assert.equal(args.workspace.strategy,'worktree')
+  assert.match(args.task,/une rose/)
+  assert.equal(args.task.split('Reprendre les mesures').length,2)
+  assert.equal(third.payload.target,b.f.target)
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+})
+test('un simple avertissement écrit ne décide pas du changement de dossier',async t=>{
+  const b=bench(t),first=await b.send('Début')
+  await b.finish(first)
+  b.sim.extra={factual_summary:{stop_confirmed:true,lines:['Alertes : HEAD n’est plus sur la branche attendue du worktree']}}
+  await b.send('Suite')
+  assert.equal(b.started()[1][1].resume_task_id,s_task(b,first))
+})
+test('refus de dossier attesté sur une reprise, brouillon intact et aucun renvoi implicite',async t=>{
+  const b=bench(t)
+  b.s.setPref('prefs',{...b.s.pref('prefs'),runtime:{access:'edit'}})
+  const first=await b.send('Conserver la vue du port')
+  await b.finish(first)
+  const read=b.actions.bridge.call
+  let refusals=0
+  b.actions.bridge.call=async(p,name,args)=>{
+    if(name==='bridget_auto_delegate'&&args.resume_task_id){
+      refusals++
+      throw Object.assign(Error('Reprise refusée'),{code:'native_delegation_refused',refusal:'workspace_path_unsafe',admission:'refused'})
+    }
+    return read(p,name,args)
+  }
+  const rejected=await b.send('Deuxième demande')
+  const live=b.s.job(rejected.key)
+  assert.equal(live.phase,'refused')
+  assert.equal(live.details.resumeBlocked,true)
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text:'Autre demande',files:[]})
+  await b.actions.inspect(rejected.key)
+  assert.equal(b.s.getThread(b.f.id).draft.text,'Autre demande')
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+  assert.equal(b.started().length,1)
+  b.actions.bridge.catalogue=async()=>[{machine:localHost}]
+  await b.send('Autre demande')
+  assert.equal(refusals,1)
+  assert.equal(b.started().length,2)
+  const args=b.started()[1][1]
+  assert.equal(args.workspace.strategy,'worktree')
+  assert.equal(args.resume_task_id,undefined)
+  assert.match(args.task,/vue du port/)
+  assert.doesNotMatch(args.task,/Deuxième demande/)
+})
+test('branche changée pendant la fermeture, départ unique de la consigne en file après arrêt',async t=>{
+  const b=await pendingSession(t)
+  b.sim.extra.workspace={strategy:'worktree',head_on_branch:false}
+  await until(()=>b.calls.filter(([name])=>name==='bridget_task_status').length>5)
+  assert.equal(b.started().length,1)
+  b.sim.extra.factual_summary.stop_confirmed=true
+  await until(()=>b.started().length===2)
+  const args=b.started()[1][1]
+  assert.equal(args.resume_task_id,undefined)
+  assert.equal(args.workspace.strategy,'worktree')
+  assert.equal(args.request_id,b.key)
+  assert.equal(b.s.waiting.list(b.f.id).length,0)
+})
+test('un rapport de branche ne force pas l’arrêt d’une session encore disponible',async t=>{
+  const b=bench(t),first=await b.send('Début')
+  await b.finish(first)
+  b.sim.awake=true
+  b.sim.extra={workspace:{strategy:'worktree',head_on_branch:false}}
+  await b.send('Suite')
+  const [call,args]=b.started()[1]
+  assert.equal(call,'bridget_task_continue')
+  assert.equal(args.task_id,s_task(b,first))
+})
