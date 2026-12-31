@@ -48,7 +48,7 @@ function conversation(row,name,key){
   const {order,silent,hidden,activity}=echoes(row)
   const jobs=new Map(row.jobs.map(j=>[j.key,j]))
   const lines=[]
-  const steps=(j,events,part,tail)=>publishedSteps(wholeNotes(events),{key:key+'-'+j.key+'-'+part,tail})
+  const steps=(j,events,part,tail)=>publishedSteps(wholeNotes(events),{key:key+'-'+j.key+'-'+part,tail,passive:true})
   for(const m of order){
     if(silent.has(m.id)||hidden.has(m.id))continue
     const mine=m.role==='user'||m.agentMail
@@ -102,21 +102,29 @@ function passive(content){
     node.replaceWith(span)
   }
 }
-function install(host,view){
-  if(typeof view==='string'){host.innerHTML=view;return}
-  let history=$('.tileHistory',host)
-  if(!history){
-    host.innerHTML='<div class="tileHistory"></div>'
-    history=$('.tileHistory',host)
-    followEndOnResize(history)
-  }
+// Mesurer les listes avant de détacher la tuile. En la remontant, attendre
+// que les deux fils soient en place avant de relire leurs dimensions.
+function stepPositions(history){
   const open=new Map()
   for(const el of all('details[open][data-collapse]',history)){
     const list=$('.storyDetail',el)
     const atEnd=!list||list.scrollHeight-list.clientHeight-list.scrollTop<=4
     open.set(el.dataset.collapse,{top:list?.scrollTop||0,atEnd})
   }
+  return open
+}
+function install(host,view,body,cached){
+  if(typeof view==='string'){host.innerHTML=view;return}
+  let history=cached?.history||$('.tileHistory',host)
+  if(!history){
+    history=document.createElement('div')
+    history.className='tileHistory'
+    followEndOnResize(history)
+  }
+  const open=cached?.positions||stepPositions(history)
   updateRows(history,view.lines,passive)
+  if(body)carryText(body,history)
+  if(history.parentElement!==host)host.replaceChildren(history)
   for(const el of all('details[data-collapse]',history)){
     const saved=open.get(el.dataset.collapse)
     const list=$('.storyDetail',el)
@@ -129,7 +137,11 @@ function install(host,view){
   }
 }
 export function rememberTiles(){
-  for(const entry of panels.values())rememberReading(entry.key,$('.tileHistory',entry.host),entry.earlier)
+  for(const entry of panels.values()){
+    const history=$('.tileHistory',entry.host)
+    rememberReading(entry.key,history,entry.earlier)
+    entry.positions=history&&stepPositions(history)
+  }
 }
 function paint(entry,html){
   const host=entry.host
@@ -275,7 +287,7 @@ export function mountTiles(root,board,previous){
     clearTimeout(item.timer)
     const history=$('.tileHistory',item.host)
     if(item.ok&&history&&history.childElementCount<=300&&opened()&&token(opened())===key){
-      histories.set(key,history)
+      histories.set(key,{history,positions:item.positions})
       if(histories.size>6)histories.delete(histories.keys().next().value)
       keepReadingText(item.r.id,history)
     }
@@ -304,24 +316,23 @@ export function mountTiles(root,board,previous){
     if(!item.html&&previous?.key===key){
       fromPrevious=true
       item.earlier=previous.row.hasNewer
-      item.html=conversation(previous.row,nameFor(previous.row,r),key)
       item.row=previous.row
       item.dest=recipient(previous.row)
       item.readAt=performance.now()
       item.ok=true
       item.label=nameFor(previous.row,r)
     }
-    if(item.html){
-      const history=histories.get(key)
-      if(history){
-        histories.delete(key)
-        host.replaceChildren(history)
-      }
-      install(host,item.html)
-      if(previous?.body)carryText(previous.body,$('.tileHistory',host))
-      if(item.ok)showPaneDraft(host,item.row,item.label,r.post===here())
+    // Donner le focus au nouveau brouillon avant de reconstruire la tuile
+    // quittée. Les deux vues sont prêtes avant la même mise en peinture.
+    if(fromPrevious)queueMicrotask(()=>{
+      if(panels.get(key)!==item||!host.isConnected||!item.ok)return
+      const cached=histories.get(key)
+      histories.delete(key)
+      item.html=conversation(item.row,item.label,key)
+      showPaneDraft(host,item.row,item.label,r.post===here())
+      install(host,item.html,previous.body,cached)
       restoreReading(key,$('.tileHistory',host))
-    }
+    })
     panels.set(key,item)
     if(!item.ok||(!fromPrevious&&!recent.has(key)))schedule(item,0)
   }

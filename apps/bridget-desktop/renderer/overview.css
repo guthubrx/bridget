@@ -64,7 +64,7 @@
  #overview{scrollbar-gutter:auto}
  .browser #links .destination{height:36px}
  /* Sur téléphone, le sélecteur couvre la conversation. La masquer garde le défilement en place. */
- #desktop:has(#popup.picker) .chat .feed{visibility:hidden}
+ #app:has(~ #popup.picker,~ #modal > #popup.picker) .chat .feed{visibility:hidden}
 }
 @media(max-height:650px){
  #links .destination.bt{height:29px}

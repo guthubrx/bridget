@@ -310,7 +310,7 @@ function businessProjectBranch(bp){
     (open?'<div class="treeBranch">'+inner+'</div>':'')+'</div>'
 }
 function hit(f,quiet=false){
-  return '<button class="hit '+(s.f?.id===f.id?'on':'')+'" data-act="open" data-id="'+f.id+'"'+rightMenu('thread',f.id)+' data-tip="Ouvrir cette conversation. Clic droit pour la classer.">'+
+  return '<button class="hit '+(s.f?.id===f.id?'on':'')+'" data-act="open" data-id="'+f.id+'"'+(f.archived?' data-archived':'')+rightMenu('thread',f.id)+' data-tip="Ouvrir cette conversation. Clic droit pour la classer.">'+
     (f.markedUnread?unreadDot:'')+icon(f.archived?'Archive':f.favorite?'Star':'MessageSquareText')+'<span class="grow"><strong>'+esc(f.title)+'</strong><small>'+
     esc(quiet?f.name:[f.name,project(f.project)?.name,stamp(f.updated)].filter(Boolean).join(' · '))+'</small></span></button>'
 }

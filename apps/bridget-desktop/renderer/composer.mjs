@@ -512,7 +512,9 @@ export function reconcileDraft(f){
     // Une mise à jour en direct peut annoncer notre écriture avant sa réponse.
     // Laisser la vérification ci-dessous attendre le résultat de cette écriture.
   }
-  if(f.version<=ed.version&&ed.generation===f.generation)return
+  // L'archivage ne change pas la version du brouillon. Une tuile réutilisée
+  // doit quand même fermer la saisie après confirmation du poste.
+  if(!f.archived&&f.version<=ed.version&&ed.generation===f.generation)return
   if(ed.saved===ed.count&&!ed.error){
     const field=$('#msg')
     if(!field||f.archived){mountComposer();return}

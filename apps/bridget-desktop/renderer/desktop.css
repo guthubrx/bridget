@@ -28,7 +28,9 @@ button:active:not(:disabled){filter:brightness(.95)}
 .bt.primary svg{stroke:currentColor}
 #desktop #right .primary{background:var(--panel);color:var(--accent);border:var(--line)}
 #desktop #right .primary:hover{background:var(--hover)}
-#desktop:has(.sk-modal,#modal[open],.picker) #appShell :is(.primary,.send){
+/* Les fenêtres sont voisines de #app. Observer tout le Bureau ici force
+   le recalcul des styles de chaque tuile à chaque changement du fil. */
+#app:is([inert],:has(~ #modal[open],~ .picker)) #appShell :is(.primary,.send){
   background:var(--hover);color:var(--muted)
 }
 .gap{flex:1}

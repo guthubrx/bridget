@@ -428,7 +428,7 @@ async function start(){
     if(!s.offline)await saveView()
     await go('save')
     if(turn===viewEpoch&&!s.sending)changeStation(id)
-  },open:(q,el)=>selectView(typeof q==='string'?{id:q,fromHistory:Boolean(el?.closest?.('#modal .results'))}:q),home:home=>selectView({home})})
+  },open:(q,el)=>selectView(typeof q==='string'?{id:q,fromHistory:Boolean(el?.closest?.('#modal .results')&&!el.hasAttribute('data-archived'))}:q),home:home=>selectView({home})})
   startVault()
   await startDiffusion()
   startPicker()

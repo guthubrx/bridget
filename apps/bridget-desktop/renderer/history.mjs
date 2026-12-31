@@ -259,7 +259,7 @@ export function rememberSteps(host){
   for(const box of stepBoxes(host)){
     const list=$('.activityBody,.storyDetail',box)
     if(!box.open&&!box.dataset.record&&!readers.get(list)?.offset)continue
-    boxes.set(stepKey(box),{list,open:box.open,top:list.scrollTop,end:remaining(list)<3,live:!!box.closest('.liveActivity')})
+    boxes.set(stepKey(box),{list,open:box.open,top:box.open?list.scrollTop:0,end:box.open&&remaining(list)<3,live:!!box.closest('.liveActivity')})
   }
   return {root:$('.transcript',host),boxes}
 }
