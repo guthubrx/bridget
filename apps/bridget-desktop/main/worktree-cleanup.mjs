@@ -9,10 +9,25 @@ import { requireThat } from './validation.mjs'
 
 const execFileAsync=promisify(execFile)
 const MIN_AGE_MS=24*3600*1000
+const INSPECT_CONCURRENCY=16
+const INSPECT_DEADLINE_MS=15000
 
-async function git(cwd,args,timeout=8000){
+async function git(cwd,args,timeout=3000){
   const {stdout}=await execFileAsync('git',args,{cwd,timeout,maxBuffer:2*1024*1024})
   return stdout
+}
+
+async function mapLimit(items,limit,fn){
+  const out=Array.from({length:items.length})
+  let idx=0
+  const workers=Array.from({length:Math.min(limit,items.length)},async()=>{
+    while(idx<items.length){
+      const cur=idx++
+      out[cur]=await fn(items[cur],cur)
+    }
+  })
+  await Promise.all(workers)
+  return out
 }
 
 function parsePorcelain(text){
@@ -69,18 +84,19 @@ async function inspectOne(project,entry,baseRef,mainPath,now){
     mtimeMs=Math.max(mtimeMs,gitHeadStat.mtimeMs)
   }catch{/* conserver st.mtimeMs */}
   if(now-mtimeMs<MIN_AGE_MS){item.reason='Actif depuis moins de 24 h';return item}
-  try{
-    const dirty=(await git(path,['status','--porcelain'])).trim()
-    if(dirty){item.reason='Travail non commité';return item}
-  }catch{
-    item.reason='État Git illisible'
-    return item
-  }
   if(!baseRef){item.reason='Branche principale introuvable';return item}
+  // Tester l'appartenance a la branche principale (< 2 ms) avant status --porcelain.
   try{
     await git(mainPath,['merge-base','--is-ancestor',entry.head,baseRef])
   }catch{
     item.reason='Branche non fusionnée dans '+baseRef
+    return item
+  }
+  try{
+    const dirty=(await git(path,['status','--porcelain','--no-renames'])).trim()
+    if(dirty){item.reason='Travail non commité';return item}
+  }catch{
+    item.reason='État Git illisible ou trop lent'
     return item
   }
   item.eligible=true
@@ -88,30 +104,45 @@ async function inspectOne(project,entry,baseRef,mainPath,now){
   return item
 }
 
-export async function inspectWorktrees(store,{now=Date.now()}={}){
+export async function inspectWorktrees(store,{now=Date.now(),deadlineMs=INSPECT_DEADLINE_MS}={}){
   const projects=store.all('SELECT id,name,root FROM projects ORDER BY name')
+  const deadline=Date.now()+deadlineMs
   const seenMain=new Set()
-  const rows=[]
-  for(const p of projects){
+  const candidates=[]
+  const lists=await mapLimit(projects,INSPECT_CONCURRENCY,async p=>{
+    if(Date.now()>deadline)return null
     const root=resolve(p.root)
-    if(!lstatSync(root,{throwIfNoEntry:false})?.isDirectory())continue
-    let raw
-    try{raw=await git(root,['worktree','list','--porcelain'])}
-    catch{continue}
-    const entries=parsePorcelain(raw)
-    if(entries.length<2)continue
-    const mainPath=resolve(entries[0].path)
+    if(!lstatSync(root,{throwIfNoEntry:false})?.isDirectory())return null
+    try{
+      const raw=await git(root,['worktree','list','--porcelain'])
+      return {p,entries:parsePorcelain(raw)}
+    }catch{return null}
+  })
+  const baseRefs=new Map()
+  for(const item of lists){
+    if(!item||item.entries.length<2)continue
+    const mainPath=resolve(item.entries[0].path)
     if(seenMain.has(mainPath))continue
     seenMain.add(mainPath)
-    const baseRef=await defaultBranch(mainPath)
-    for(const entry of entries.slice(1)){
-      rows.push(await inspectOne(p,entry,baseRef,mainPath,now))
+    baseRefs.set(mainPath,null)
+    for(const entry of item.entries.slice(1)){
+      candidates.push({p:item.p,entry,mainPath})
     }
   }
+  await mapLimit([...baseRefs.keys()],INSPECT_CONCURRENCY,async mainPath=>{
+    if(Date.now()<=deadline)baseRefs.set(mainPath,await defaultBranch(mainPath))
+  })
+  let truncated=false
+  const inspected=await mapLimit(candidates,INSPECT_CONCURRENCY,async({p,entry,mainPath})=>{
+    if(Date.now()>deadline){truncated=true;return null}
+    return inspectOne(p,entry,baseRefs.get(mainPath),mainPath,now)
+  })
+  const rows=inspected.filter(Boolean).sort((a,b)=>Number(b.eligible)-Number(a.eligible)||a.projectName.localeCompare(b.projectName,'fr'))
   return {
     checkedAt:now,
     total:rows.length,
     eligible:rows.filter(r=>r.eligible).length,
+    truncated,
     rows
   }
 }
