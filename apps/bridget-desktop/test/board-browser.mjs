@@ -284,6 +284,25 @@ try{
   await beside.click()
   await active(lead)
   assert.equal(await input(),txt(lead))
+  step='le clic sur le nom d’une tuile visible agit dès le premier clic et conserve le renommage'
+  const nameOf=row=>page.locator('.person[data-act=agent][data-id="'+row.agent+'"] .nm').first()
+  // Un vrai clic a un compteur positif, contrairement à HTMLElement.click().
+  assert.ok(await nameOf(pilot).evaluate(async el=>{
+    const api=await import('./client.mjs')
+    const before=api.viewEpoch
+    el.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:1}))
+    return api.viewEpoch!==before
+  }))
+  await active(pilot)
+  assert.equal(await input(),txt(pilot))
+  await nameOf(lead).dblclick()
+  await page.locator('.inlineName').waitFor()
+  await active(lead)
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
+  assert.equal(await page.evaluate(()=>document.activeElement?.className),'inlineName')
+  await page.keyboard.press('Escape')
+  await page.locator('.inlineName').waitFor({state:'detached'})
+  assert.equal(await input(),txt(lead))
   await passive.evaluate(el=>{el.scrollTop=el.scrollHeight})
   step='déplacer la séparation et prendre le focus'
   const grip=page.locator('.tileGrip').first()
@@ -605,12 +624,16 @@ try{
   desk.store.begin({key,thread:check.id,kind:'local',payload:{target:check.agent},
     version:desk.store.thread(check.id).version,text:'Comparer les mesures'})
   desk.store.claim(key)
+  desk.store.history.saveStep(check.id,key,{ref:'outil-2',position:2,time:Date.now(),kind:'command_execution',
+    status:'completed',label:'Vérifier le dossier',detail:{text:'Contrôle terminé.'}})
   actions.update(key,'working',{events:[{type:'note',seq:1,time:Date.now(),text:'Je compare les mesures.'},
     {type:'tool',seq:2,time:Date.now(),text:'Vérifier le dossier',kind:'tool'},
     {type:'note',seq:3,time:Date.now(),text:'Mesures relevées.'},
     {type:'tool',seq:4,time:Date.now(),text:'Contrôler les accès',kind:'command'}],details:{machine:'monordinateur',steps:4}})
   await page.locator('.tileHistory .storySay').filter({hasText:'Je compare les mesures.'}).waitFor()
   await page.locator('.tileHistory .storyOps > summary').filter({hasText:'1 outil'}).waitFor()
+  // L'aperçu garde le compteur des groupes fermés sans recréer leurs lignes.
+  assert.equal(await page.locator('.tileHistory .storyOps .publicStep').count(),0)
   await page.locator('.tileHistory .liveStatus').waitFor()
   await page.locator('.tileHistory details[data-live-ops][open] .publicStep').filter({hasText:'Contrôler les accès'}).waitFor()
   actions.update(key,'working',{events:[{type:'note',seq:1,time:Date.now(),text:'Je compare les mesures.'},
@@ -629,6 +652,10 @@ try{
   await page.locator('.tileRead .storyOps > summary').filter({hasText:'1 outil'}).click()
   await active(check)
   assert.equal(await page.evaluate(()=>document.activeElement?.id),'msg')
+  const firstGroup=page.locator('.feed details[data-record][data-from="2"]')
+  await firstGroup.locator(':scope > summary').click()
+  await firstGroup.locator('.activityBody').filter({hasText:'Vérifier le dossier'}).waitFor()
+  await firstGroup.locator(':scope > summary').click()
   // Une sélection restée dans une autre tuile ne bloque pas la bascule.
   await page.evaluate(()=>{
     const node=document.querySelector('.tile.focused .feed')

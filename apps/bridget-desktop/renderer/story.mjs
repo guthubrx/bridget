@@ -78,7 +78,7 @@ function eventFamily(e){
   const name=String(e.text||'')
   return /^(?:read|grep|glob|ls|view)\b/i.test(name)?'read':/^(?:edit|write)\b/i.test(name)?'edit':/^web/i.test(name)?'web':'tool'
 }
-export function publishedSteps(events,{key,live=false,openStates,voice,tail}){
+export function publishedSteps(events,{key,live=false,openStates,voice,tail,passive=false}){
   // Même récit que les fils synchronisés : phrases, puis groupes d'opérations.
   const blocks=[]
   events.forEach((e,i)=>{
@@ -99,6 +99,8 @@ export function publishedSteps(events,{key,live=false,openStates,voice,tail}){
       '<div class="publicStep line">'+title+'</div>'
   }).join('')
   const end=tail&&blocks.at(-1)?.type==='work'?blocks.pop():null
-  const story=blocks.length||live?storyHtml(blocks,{key,live,openStates,detail:entries,voice}):''
+  // Un clic sur un groupe replié dans une tuile active le fil complet.
+  // Seul le groupe en cours a besoin de ses lignes dans la vue passive.
+  const story=blocks.length||live?storyHtml(blocks,{key,live,openStates,detail:passive?()=>'':entries,voice}):''
   return story+(tail?tail(end?.n||0,end?entries(end):'',end?.id):'')
 }
