@@ -1281,7 +1281,7 @@ export class Bridge {
     const next=value.through_seq!=null?value.through_seq+1:value.next_seq
     return value.agent===address&&Number.isSafeInteger(next)&&next>0?next:null
   }
-  async journal(p,address,ref,from) {
+  async journal(p,address,ref,from,probe=false) {
     requireThat(uuid(address)&&ref,'Agent ou reçu du journal absent.')
     const args=from?['--from-seq',String(from)]:['--tail','200']
     const result=await this.read(p,['journal',address,...args])
@@ -1292,14 +1292,23 @@ export class Bridge {
     // Sans curseur, la fin du journal peut commencer en plein travail.
     // Relire alors depuis le début et garder le filtre strict sur le reçu.
     const skipped=(result.first_seq||result.entries[0]?.seq)>1
-    if(!from&&(skipped||notices.length)&&!result.entries.some(e=>e.event==='turn_start'&&e.message_id===ref))
+    if(!probe&&!from&&(skipped||notices.length)&&!result.entries.some(e=>e.event==='turn_start'&&e.message_id===ref))
       return this.journal(p,address,ref,1)
     const limited=notices.some(n=>String(n).startsWith('excerpt_limit:'))
     const more=limited&&result.entries.length>0&&next>(from||0)
     const gap=notices.some(n=>!String(n).startsWith('excerpt_limit:'))
     const turnObserved=result.entries.some(e=>e.message_id===ref&&
       (e.event==='turn_start'||e.event==='prompt_dispatched'))
-    return {turnObserved,events:publicEvents(result.entries,ref),next:Math.max(from||1,next),more,
+    const events=publicEvents(result.entries,ref)
+    // Seuls les événements du tour concerné font avancer son horloge.
+    let activityAt=0
+    for(const entry of result.entries){
+      if(entry.message_id!==ref)continue
+      if(entry.event==='turn_start'||entry.event==='prompt_dispatched'||
+          entry.event==='update'&&entry.payload?.kind==='text'&&entry.payload.content)
+        activityAt=Math.max(activityAt,journalTime(entry.ts)||0)
+    }
+    return {turnObserved,activityAt,events,next:Math.max(from||1,next),more,
       partial:gap||(!more&&(result.complete===false||limited)),stalled:limited&&!more&&!gap}
   }
   resumeInboxes(projects){

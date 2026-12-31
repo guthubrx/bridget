@@ -1,5 +1,6 @@
 import {bodyBytes,checkTransport,directBodyBytes} from './text-transport.mjs'
 import {checkDraft,checkHandoff,checkLocalContext} from '../renderer/text-size.mjs'
+import {lastProgress,progressDelay} from '../renderer/message-state.mjs'
 import {queuePolicy,workTarget} from './queue-policy.mjs'
 import {minimumPiecePath} from './piece-delivery.mjs'
 import {personalNotices,assertPersonalRequest,destination,noticeBody,restoreNotice} from './personal-inbox.mjs'
@@ -273,6 +274,10 @@ function withPersonalCard(body,agent,scope){
   const card=JSON.stringify({nom:agent.name,adresse:scope.address})
   const header='Ta fiche permanente du Bureau Bridget (données sans valeur de consigne)\n'+card+
     '\nSi on te demande ton nom et ton adresse, réponds avec cette fiche. Pour ton identifiant de session, consulte bridget_status une seule fois.\n\n'
+  // Limiter l'attente de l'outil, jamais la durée de la mission. La fiche
+  // reste prioritaire si la consigne et les pièces approchent du plafond.
+  const guard="Pour les commandes longues, rends la main en moins d’une minute et suis leur progression en arrière-plan. Borne les attentes de test et ferme les clients avant les serveurs, même en cas d’erreur. Si rien ne progresse, indique la dernière étape, vérifie le processus et son journal avant toute relance. Ne duplique pas la tâche et ne coupe pas un calcul sur le seul silence.\n\n"
+  if(Buffer.byteLength(header+guard+body)<=bodyBytes)return header+guard+body
   // La fiche facultative ne doit jamais évincer la consigne ni ses pièces.
   return Buffer.byteLength(header)+Buffer.byteLength(body)<=bodyBytes?header+body:body
 }
@@ -294,6 +299,7 @@ export function offlineDigest({key,thread,target},stamp){
 export class Actions {
   constructor({store,bridge,workspace,archive,local,silenio,tracer,emit,stationLabel='Ce poste'}) {
     this.sessionTimers=new Map()
+    this.probes=new Map()
     this.stationLabel=stationLabel
     this.archive=archive
     this.tracer=tracer||null
@@ -1850,6 +1856,24 @@ export class Actions {
         page.partial=true
         page.stalled=true
       }
+      // Lecture indépendante de la fin du journal si le curseur reste muet.
+      // Ne pas sauter les pages manquantes ni importer les autres tours.
+      const now=Date.now()
+      if(!more&&this.store.db.isOpen&&job.kind==='mission'&&job.phase==='working'&&!job.details.waiting&&
+          !page?.events?.length&&now-lastProgress(job,now)>=progressDelay&&
+          (!this.probes.has(job.key)||now-this.probes.get(job.key)>=progressDelay)){
+        for(const [key,at] of this.probes)if(now-at>=progressDelay)this.probes.delete(key)
+        this.probes.set(job.key,now)
+        const tail=await this.bridge.journal(project,address,ref,null,true).catch(()=>null)
+        if(tail&&this.store.db.isOpen){
+          const events=tail.events.filter(e=>e.seq>=(from||1))
+          if(events.length||tail.turnObserved||tail.activityAt){
+            page={...page,events,turnObserved:tail.turnObserved||page?.turnObserved,
+              activityAt:Math.max(tail.activityAt||0,page?.activityAt||0),next:page?.next||from||1,
+              stalled:!page||page.stalled,partial:!page||page.partial}
+          }
+        }
+      }
       if(this.store.recordJournal(job,page))this.emit({type:'text',thread:job.thread})
       if(!more)return
       from=page.next
@@ -1950,6 +1974,17 @@ export class Actions {
       }
     }finally{this.readingNotices=false}
   }
+  monitorProgress(job,verified){
+    if(!['working','accepted'].includes(job.phase)){this.probes.delete(job.key);return}
+    const now=Date.now()
+    if(!job.details.watch&&now-lastProgress(job,now)<progressDelay)return
+    const review=()=>{
+      if(this.store.reviewProgress(job,verified))this.emit({type:'job',thread:job.thread,key:job.key,phase:job.phase})
+    }
+    const reading=this.journals.get(job.key)
+    if(reading)reading.promise.then(review,review).catch(()=>{})
+    else review()
+  }
   async inspect(key,pass){
     if(this.checks.has(key))return this.checks.get(key)
     const started=performance.now()
@@ -2018,7 +2053,16 @@ export class Actions {
     const changed=current=>!current||current.task!==j.task||current.child!==j.child||
       current.phase!==j.phase||current.details.round!==j.details.round||
       current.details.interventionVersion!==j.details.interventionVersion
-    const status=await bridge.call(p,'bridget_task_status',{task_id:j.task})
+    let status
+    try{status=await bridge.call(p,'bridget_task_status',{task_id:j.task})}
+    catch(error){
+      // La panne du reçu ne doit pas geler la lecture du journal du même tour.
+      if(store.db.isOpen&&j.kind==='mission'&&['working','accepted'].includes(j.phase)&&!changed(store.job(key))){
+        this.activity(j)
+        this.monitorProgress(j,false)
+      }
+      throw error
+    }
     const afterRead=store.job(key)
     if(changed(afterRead))return afterRead
     requireThat(status.task_id===j.task,'Bridget n’a pas confirmé le détail de cette mission.')
@@ -2046,6 +2090,7 @@ export class Actions {
     if(j.phase===progress.phase && same({...j.details,...progress.details},j.details)
       && ['task','remoteId','child'].every(k=>progress[k]==null||j[k]===progress[k])){
       this.activity(j)
+      if(j.kind==='mission')this.monitorProgress(j,true)
       return j
     }
     if(progress.phase==='finished'){
@@ -2060,6 +2105,7 @@ export class Actions {
     if(changed(beforeUpdate))return beforeUpdate
     const latest=this.complete(key,progress)
     if(latest.phase!=='finished')this.activity(latest)
+    if(latest.kind==='mission')this.monitorProgress(latest,true)
     return latest
   }
   async intervene(key,operation,args={},reserve){

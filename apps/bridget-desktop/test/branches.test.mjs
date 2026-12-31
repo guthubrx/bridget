@@ -1573,6 +1573,7 @@ test('fiche personnelle au premier tour et après renommage, sans ajouter de tex
   const card=name=>JSON.stringify({nom:name,adresse:receipt.address})
   assert.equal(calls[0][1].desktop_work.address,receipt.address)
   assert.ok(calls[0][1].task.includes(card(a.name)))
+  assert.match(calls[0][1].task,/ferme les clients avant les serveurs/)
   assert.ok(calls[0][1].task.endsWith(question))
   assert.equal(s.thread(f.id).messages.at(-1).body,question)
   s.progress(first.key??calls[0][1].request_id,'finished',{body:'Réponse'})

@@ -1,3 +1,21 @@
+// Le temps écoulé depuis la demande ne prouve pas une activité du moteur.
+export const progressDelay=180000
+export function lastProgress(j,now){
+  let at=j.started
+  for(const e of j.events||[])if(e.time>at&&e.time<=now)at=e.time
+  const last=j.details?.lastActivity
+  return last>at&&last<=now?last:at
+}
+export function watchLabel(j){
+  if(j.kind!=='mission'||!['working','accepted'].includes(j.phase)||j.details?.waiting)return ''
+  switch(j.details?.watch?.kind){
+    case 'receipt':return 'État à confirmer'
+    case 'journal':return 'Suivi indisponible'
+    case 'start':return 'Démarrage à confirmer'
+    case 'quiet':return 'Sans nouvelle'
+    default:return ''
+  }
+}
 // Le reçu conserve la phase exacte. La vue ne pilote aucune transition.
 export const statusNames=Object.freeze({
   prepared:'Envoi',emitted:'Envoi',accepted:'Envoi',delivered:'Envoi',
@@ -20,7 +38,7 @@ export function pendingStart(j){
 }
 export function messageLabel(j){
   if(storedOnly(j))return 'Terminé'
-  const pending=pendingStart(j)
+  const pending=watchLabel(j)||pendingStart(j)
   if(pending)return pending
   if(j.details?.notWritten)return 'Bloqué'
   return Object.hasOwn(statusNames,j.phase)?statusNames[j.phase]:'Bloqué'

@@ -11,7 +11,7 @@ import { readEnvelope,withoutRelay } from './envelope.mjs'
 import { prose,userProse } from './prose.mjs'
 import { readingPage,rememberReading,restoreReading,followEndOnResize } from './reading.mjs'
 import { showPaneDraft } from './pane-draft.mjs'
-import { bubbleStatus,liveStatus } from './conversation.mjs'
+import { bubbleStatus,liveStatus,deferredStatus } from './conversation.mjs'
 import { mailSender,requestBody } from './branches.mjs'
 import { publishedSteps,storyParts } from './story.mjs'
 import { wholeNotes } from './narration.mjs'
@@ -46,7 +46,7 @@ function labelViews(root,key,name,title){
   }
 }
 function conversation(row,name,key){
-  const {order,silent,hidden,activity,mailTurns}=echoes(row)
+  const {order,silent,hidden,activity,mailTurns,waiting}=echoes(row)
   const jobs=new Map(row.jobs.map(j=>[j.key,j]))
   const lines=[]
   const steps=(j,events,part,tail)=>publishedSteps(wholeNotes(events),{key:key+'-'+j.key+'-'+part,tail,passive:true})
@@ -70,7 +70,7 @@ function conversation(row,name,key){
     if(body||attachments||m.meta?.partial){
       const clock=m.time?esc(time(m.time)):''
       const header=mine?mailSender(m):'<small>'+esc(by)+(clock?' · '+clock:'')+(m.meta?.partial?' · Réponse partielle':'')+'</small>'
-      const footer=mine?'<div class="bubbleMeta">'+(current?bubbleStatus(job):'')+'<small>'+clock+'</small></div>':''
+      const footer=mine?'<div class="bubbleMeta">'+(current?bubbleStatus(job):m.meta?.during==='next'&&waiting.has(m.id)?deferredStatus():'')+'<small>'+clock+'</small></div>':''
       lines.push([m.id,'<div class="tileLine'+(mine?' fromMe':'')+'" data-line="'+esc(m.id)+'">'+header+copy+attachments+footer+'</div>'])
     }
     if(liveStory){
