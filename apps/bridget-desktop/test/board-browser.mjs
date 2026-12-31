@@ -605,14 +605,36 @@ try{
     version:desk.store.thread(check.id).version,text:'Comparer les mesures'})
   desk.store.claim(key)
   actions.update(key,'working',{events:[{type:'note',seq:1,time:Date.now(),text:'Je compare les mesures.'},
-    {type:'tool',seq:2,time:Date.now(),text:'Lecture des plans',kind:'command'}],details:{machine:'monordinateur',steps:2}})
+    {type:'tool',seq:2,time:Date.now(),text:'Vérifier le dossier',kind:'tool'},
+    {type:'note',seq:3,time:Date.now(),text:'Mesures relevées.'}],details:{machine:'monordinateur',steps:3}})
   await page.locator('.tileHistory .storySay').filter({hasText:'Je compare les mesures.'}).waitFor()
+  await page.locator('.tileHistory .storyOps > summary').filter({hasText:'1 outil'}).waitFor()
   await page.locator('.tileHistory .liveStatus').waitFor()
   actions.emit({type:'chunk',key,thread:check.id,text:'Deux accès côté cour.'})
   const partial=page.locator('.tileHistory .partial').filter({hasText:'Deux accès côté cour.'})
   await partial.waitFor()
   await active(lead)
   assert.equal(await input(),txt(lead))
+  step='cliquer sur une ligne d’outil, à sa droite ou dans l’en-tête d’une tuile inactive donne le focus'
+  await page.locator('.tileRead .storyOps > summary').filter({hasText:'1 outil'}).click()
+  await active(check)
+  assert.equal(await page.evaluate(()=>document.activeElement?.id),'msg')
+  // Une sélection restée dans une autre tuile ne bloque pas la bascule.
+  await page.evaluate(()=>{
+    const node=document.querySelector('.tile.focused .feed')
+    if(node?.firstChild){const r=document.createRange();r.selectNodeContents(node.firstChild);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(r)}
+  })
+  const headNav=await page.locator('.tile:not(.focused) .tileHead nav').filter({hasText:lead.name}).boundingBox()
+  await page.mouse.click(headNav.x+headNav.width-4,headNav.y+headNav.height/2)
+  await active(lead)
+  assert.equal(await page.evaluate(()=>document.activeElement?.id),'msg')
+  const toolBand=await page.locator('.tileRead .storyOps').filter({hasText:'1 outil'}).boundingBox()
+  await page.mouse.click(toolBand.x+toolBand.width-4,toolBand.y+toolBand.height/2)
+  await active(check)
+  assert.equal(await page.evaluate(()=>document.activeElement?.id),'msg')
+  const leadHead=await page.locator('.tile:not(.focused) .tileHead nav').filter({hasText:lead.name}).boundingBox()
+  await page.mouse.click(leadHead.x+leadHead.width-4,leadHead.y+leadHead.height/2)
+  await active(lead)
   actions.update(key,'finished',{body:'Deux accès confirmés.'})
   await partial.waitFor({state:'detached'})
   assert.deepEqual(errors,[])
