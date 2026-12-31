@@ -113,6 +113,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS by_mission_child ON jobs(child) WHERE kind='mission' AND child IS NOT NULL;
       CREATE TABLE IF NOT EXISTS incoming(project TEXT NOT NULL REFERENCES projects, id TEXT NOT NULL, payload TEXT NOT NULL,
         thread TEXT REFERENCES threads, time INTEGER NOT NULL, PRIMARY KEY(project,id));
+      CREATE INDEX IF NOT EXISTS by_live_notice ON incoming(project,json_extract(payload,'$.liveJob')) WHERE json_extract(payload,'$.liveJob') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS by_notice_proof ON incoming(project,json_extract(payload,'$.attempt.next')) WHERE json_extract(payload,'$.attempt.next') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS by_pending_reply ON incoming(project,json_extract(payload,'$.replyTo')) WHERE thread IS NULL;
       CREATE INDEX IF NOT EXISTS by_pending_task ON incoming(project,json_extract(payload,'$.task')) WHERE thread IS NULL;
       CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, name TEXT NOT NULL,
@@ -1115,7 +1117,7 @@ export class Store {
       }
       let result=old.result
       if(phase==='finished'&&old.kind==='mission')for(const id of old.payload.personalNotices||[]){
-        this.run("UPDATE incoming SET payload=json_remove(payload,'$.pendingNotice') WHERE project=? AND thread=? AND id=?",old.project,old.thread,id)
+        this.run("UPDATE incoming SET payload=json_set(json_remove(payload,'$.pendingNotice','$.liveJob'),'$.confirmed',json('true')) WHERE project=? AND thread=? AND id=? AND json_extract(payload,'$.pendingNotice')=1",old.project,old.thread,id)
       }
       if(body && phase==='finished' && !result) {
         result=this.message(old.thread,'assistant',body,{job:key,meta:{target:old.payload.target,...meta}})

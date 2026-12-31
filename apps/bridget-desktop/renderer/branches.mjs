@@ -121,7 +121,8 @@ export function mailSender(row){
   if(!mail)return ''
   const label=mail.name||'Agent Bridget'
   return '<div class="mailSender"><img src="'+logoPath+'" alt="Bridget" width="20" height="20">'+
-    (mail.copy?'Copie du message de ':'')+'<bdi>'+esc(label)+'</bdi></div>'
+    (mail.copy?'Copie du message de ':'')+'<bdi>'+esc(label)+'</bdi>' +
+    (mail.confirmed?'<span title="Remise confirmée à la session" role="img" aria-label="Remise confirmée à la session">'+icon('CheckCheck',14)+'</span>':'')+'</div>'
 }
 // Le préambule de transport existe uniquement sur les demandes mises en file.
 // Une information adressée au profil commence directement par le message.
