@@ -430,7 +430,7 @@ export function taskProgress(v) {
   else if(['working','running','started','in_progress'].includes(state))phase='working'
   else if(!v.task_id&&['outcome_unknown','in_flight'].includes(state))phase='unknown'
   const f=v.factual_summary||{}
-  const details={pending,human:[],attentionWarning:'',recent:list(v.recent_requests).slice(0,10),round:v.round,available:v.continuable===true,engine:f.agent_type||v.agent_type,
+  const details={pending,human:[],attentionWarning:'',recent:list(v.recent_requests).slice(0,10),round:v.round,protocol:f.protocol,available:v.continuable===true,engine:f.agent_type||v.agent_type,
     model:f.model||v.model,effort:f.effort||v.effort,machine:f.machine_id||v.machine_id,
     receipt:state,summary:cut(v.summary,1200),reason:cut(v.error?.message||v.error||v.detail?.message||v.detail||v.reason||v.message,1600),
     quota:cut(v.quota_wait?.message||v.quota_wait?.reason,450),quotaWait:Boolean(v.quota_wait),resumesAt:Number(v.quota_wait?.resumes_at)||0,fallback:f.fallback?.used===true,
