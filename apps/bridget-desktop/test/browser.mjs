@@ -422,7 +422,10 @@ try{
   }
   const old=await waitDraft(await page.inputValue('#msg'))
   await capture('web-01-bureau')
-  const panel=name=>page.locator('#links [data-id="'+name+'"]').click()
+  const panel=async name=>{
+    await page.locator('#links [data-act=navMore]').click()
+    await page.locator('#popup [data-act=panel][data-id="'+name+'"]').click()
+  }
   const draft=await page.inputValue('#msg')
   compare(before,await page.screenshot({scale:'css',animations:'disabled'}))
   await journey(page,owner,ids,output,readings,async button=>{

@@ -5,22 +5,26 @@
 #overview :is(h1,h2,h3,p,strong,td,.measureValue,.number){user-select:text}
 #appShell .screenTitle{font-size:.9375rem;font-weight:650;letter-spacing:-.02em;overflow:hidden;text-overflow:ellipsis}
 #desktop #heading .returnScreen{color:var(--accent);padding:0 6px;font-size:.75rem;flex-shrink:0}
-#links{display:flex;flex:none;align-items:center;gap:3px;container:shortcuts / inline-size}
+.navBar{display:flex;align-items:center;gap:4px;padding:0 2px;min-width:0}
+#appShell .navBar .find{flex:1;min-width:0;margin:0;height:34px}
+#links{display:flex;align-items:center;gap:3px;flex:none}
 #links .bt,#usageLink .bt{position:relative;min-width:0;justify-content:center;flex:0 1 32px;padding:0}
-#links .compose{flex:1 1 95px;margin-right:auto;font-weight:560}
+#appShell #links .bt{width:30px;height:32px}
+#appShell.is-navrail .navBar{display:grid;gap:5px;width:100%}
+#desktop .navMore{max-height:calc(100dvh - 16px);overflow-y:auto}
+#desktop .projectDialog{width:min(420px,calc(100vw - 24px))}
+#desktop .projectParent{width:100%;height:auto;min-height:32px;justify-content:space-between}
+#desktop .projectParent span{min-width:0;white-space:normal;overflow-wrap:anywhere;text-align:left}
+.navShort .bt span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.projectParent svg{flex:none}
+.navShort .bt{min-width:0;max-width:100%}
+@media(pointer:coarse){
+ #appShell:not(.is-navrail) #links .bt{width:36px;height:38px}
+ #appShell .navBar .find{height:38px}
+}
 #links .bt[aria-current=page],#usageLink .bt[aria-current=page]{color:var(--accent);background:var(--accent-soft,var(--hover));font-weight:620}
 #links :is(.needCount,.linkCount){position:absolute;top:-3px;right:0;border-radius:6px;padding:1px 3px;background:var(--accent);font-size:.625rem;font-weight:650;line-height:1.15;color:var(--on-accent,#fff);pointer-events:none}
-#links:has(>:nth-child(7)) .compose{flex-basis:32px}
-#links:has(>:nth-child(7)) .compose span{display:none}
-@container shortcuts (max-width:268px){
- #links:has(>:nth-child(6)) .compose{flex-basis:32px}
- #links:has(>:nth-child(6)) .compose span{display:none}
-}
-@container shortcuts (max-width:224px){
- #links .compose{flex-basis:30px}
- #links .compose span{display:none}
-}
-#appShell.is-navrail #links{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0}
+#appShell.is-navrail #links{display:grid;grid-template-columns:minmax(0,1fr);gap:0}
 #appShell.is-navrail #links .bt{width:100%;height:28px;padding:0}
 #appShell.is-navrail #links .bt svg{width:15px}
 #appShell.inOverview .as-workspace-split{display:none!important}

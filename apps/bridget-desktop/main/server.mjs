@@ -31,7 +31,7 @@ import { configuration, socketPath, verifiedRetirements } from './connection.mjs
 import { Tracer } from './tracer.mjs'
 import { defaultSystemCacheRoot, isStandardProfileDir, runRetention } from './retention.mjs'
 
-const modifying=new Set(['profileWake','writeCode','agent','project','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
+const modifying=new Set(['profileWake','writeCode','agent','project','createProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
   'send','previewProtected','sendProtected','fork','missionDialogue','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
   'silenioSetKey','silenioClearKey','silenioSaveScope','silenioForget','silenioRestoreMessage'])
 const threadFieldByCommand=new Map([

@@ -570,6 +570,17 @@ export const client=new Proxy({},{
   }
 })
 
+// La création reste liée au poste choisi dans la fenêtre, même si le fil actif est ailleurs.
+export function projectAt(id,params,create=false){
+  if(readOnly)throw Error('Poste indisponible.')
+  const action=create?'createProject':'folders'
+  // Un Bureau autonome n’a aucun poste associé. Une adresse distante ne doit jamais y aboutir.
+  if(native&&!stations&&id==='')return call(action,params)
+  const post=stations?.stations.find(p=>p.id===id)
+  if(!post)throw Error('Poste indisponible.')
+  return call(action,{...params,_expectedStation:post.id},post.local?'':post.id)
+}
+
 // Lecture seule. Ne jamais mêler les générations des autres postes à celles du fil actif.
 export function peerTree(id){
   const peer=stations?.stations.find(p=>p.id===id)

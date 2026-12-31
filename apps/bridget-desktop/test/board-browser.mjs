@@ -58,6 +58,28 @@ try{
   step='démarrage'
   await page.goto(base+'#fil='+pilot.id)
   await page.waitForSelector('article[data-message]')
+  step='ajout depuis la colonne et conservation du brouillon à l’annulation'
+  await page.fill('#msg','Revenir au plan')
+  const initialSize=page.viewportSize()
+  await page.setViewportSize({width:390,height:844})
+  await page.click('#mobileMenuBtn')
+  const space=await page.locator('.gRow:has(>.ctx)>.folderCount:visible').evaluateAll(counts=>
+    counts.map(count=>count.parentElement.querySelector('.ctx').getBoundingClientRect().left-count.getBoundingClientRect().right))
+  assert.ok(space.length&&space.every(gap=>gap>=0),'le bouton du groupe recouvre le compteur')
+  await page.click('#links [data-act=navCreate]')
+  await page.click('#popup [data-act=newProject]')
+  await page.waitForSelector('form .projectParent:enabled')
+  await page.selectOption('#modal [name=station]',relay.id)
+  await page.waitForSelector('form .projectParent:enabled')
+  await page.fill('#modal [name=name]','Projet à annuler')
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('#modal',{state:'detached'})
+  assert.equal(await input(),'Revenir au plan')
+  await page.setViewportSize(initialSize)
+  await page.fill('#msg','')
+  await page.click('#links [data-act=navMore]')
+  await page.click('#popup [data-act=togglePinFilter]')
+  await page.click('.navShort [data-act=resetScope]')
   step='un emplacement par fil, groupes et projets mémorisés dans le navigateur'
   const localRow=row=>page.locator('.as-nav-stack [data-actor="'+row.agent+'"]')
   const toggle=page.locator('[data-act=foldLabel][data-id="'+secondFolder.id+'"]')
@@ -112,7 +134,8 @@ try{
   assert.equal(await page.locator('#station').count(),0)
   assert.ok(await page.locator('.as-sidebar-bottom').evaluate(el=>el.clientHeight<70))
   assert.ok(await page.locator('#usageLink [data-id=usage]').isVisible())
-  await page.locator('[data-act=scope][data-id=posts]').click()
+  await page.locator('#links [data-act=navMore]').click()
+  await page.locator('#popup [data-act=scope][data-id=posts]').click()
   assert.ok(await page.locator('#popup [data-act=stations]').isVisible())
   await page.keyboard.press('Escape')
   step='le dernier clic dans la colonne passe devant une lecture lente'

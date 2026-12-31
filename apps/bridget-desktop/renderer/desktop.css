@@ -223,6 +223,7 @@ button.hit:hover,.hit.on{background:var(--hover)}
  .browser #desktop .aRow>.ctx.bt,.browser #desktop .gRow>.ctx.bt{display:flex;opacity:1;pointer-events:auto;background:none;width:34px;height:34px}
  .browser #desktop .aRow>.ctx svg,.browser #desktop .gRow>.ctx svg{visibility:visible}
  .browser #desktop .aRow>.person{padding-right:38px}
+ .browser #desktop .gRow:has(>.ctx){padding-right:36px}
 }
 @media (hover:none){.browser .prompt .line:has(kbd){display:none}}
 .snoozeSection{margin:6px 0;padding:4px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}

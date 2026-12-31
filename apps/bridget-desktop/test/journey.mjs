@@ -144,10 +144,13 @@ export async function measures(owner,relay,p,ids){
   }
   return source
 }
+async function side(page,id){
+  if(id==='activity')await page.click('#links [data-act=navMore]')
+  return page.click((id==='activity'?'#popup':'.as-sidebar')+' [data-act="destination"][data-id="'+id+'"]')
+}
 export async function journey(page,owner,ids,output,source,verifyConnection,verifyMachines){
   const before=await owner.call('thread',{id:ids.f})
   const draft=await page.inputValue('#msg')
-  const side=id=>page.click('.as-sidebar [data-act="destination"][data-id="'+id+'"]')
   const act=(name,id)=>page.locator('[data-act="'+name+'"]'+(id?'[data-id="'+id+'"]':'')).first().click()
   const save=async name=>{
     await page.mouse.move(1,1)
@@ -173,7 +176,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
     })
     assert.deepEqual(dimensions,[0,0,0,0],name+' occupe toute la fenêtre, sans débordement')
   }
-  await side('usage')
+  await side(page,'usage')
   await page.waitForSelector('.ovBig')
   await save('unifie-01-jetons')
   await act('usageTab','cost')
@@ -288,7 +291,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await save('unifie-07-choix')
   await page.keyboard.press('Escape')
   await page.waitForSelector('.picker',{state:'detached'})
-  await side('usage')
+  await side(page,'usage')
   await act('usageTab','limits')
   await page.locator('.ovQuotaScope select').waitFor()
   await page.selectOption('.ovQuotaScope select',{index:1})
@@ -451,7 +454,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await act('theme')
   await act('returnToWork')
   assert.equal(await page.inputValue('#msg'),draft)
-  await side('activity')
+  await side(page,'activity')
   await page.waitForSelector('.ovFamily')
   assert.equal(await page.locator('.ovFamily').count(),2)
   assert.equal(await page.locator('.ovBranch .ovStep').count(),4)
@@ -511,11 +514,11 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await act('machineUsage','maison')
   await page.waitForSelector('.ovBig')
   assert.match(await page.innerText('.ovChips'),/maison/)
-  await side('activity')
+  await side(page,'activity')
   await act('activityTab','incidents')
   await page.waitForSelector('[data-act=manage][data-id=incidents]')
   await save('unifie-12-incidents')
-  await side('attention')
+  await side(page,'attention')
   await page.waitForSelector('[data-act=fixDraft]')
   assert.match(await page.innerText('#overview'),/Lire le relevé/)
   assert.equal(await page.innerText('#links .needCount'),'3')
@@ -544,7 +547,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await page.keyboard.press('Escape')
   await act('returnScreen')
   await page.waitForSelector('.ovBalances [data-act=fixDraft]')
-  await side('attention')
+  await side(page,'attention')
   await page.setViewportSize({width:390,height:844})
   await page.waitForSelector('[data-act=fixDraft]')
   await save('unifie-15-decision-mobile')
@@ -560,7 +563,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await act('closePanel')
   assert.equal(await page.inputValue('#msg'),draft)
   // Une perte de la source ne doit pas laisser les anciens chiffres à l’écran.
-  await side('usage')
+  await side(page,'usage')
   await act('usageTab','tokens')
   await page.waitForSelector('.ovBig')
   source.mode='offline'
@@ -601,7 +604,7 @@ export async function importedJourney(page,source,reading,output){
   ])
   await page.getByText(label,{exact:true}).first().waitFor({timeout:11000})
   const button='[data-act=reachMission][data-id="'+task.id+'"]'
-  await page.click('#links [data-id=activity]')
+  await side(page,'activity')
   await page.waitForSelector('.ovFamily')
   await page.click('#tools [data-act=refreshOverview]')
   await page.waitForSelector(button)

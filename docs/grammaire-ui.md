@@ -75,7 +75,8 @@ Paramètres mécaniques lus par `audit_ecran.py` : `docs/grammaire-ui.json`.
 |---|---|---|
 | Retrouver un fil | Sous la recherche | Groupes et Projets sont deux vues exclusives. Un accès rapide prend la place du classement ordinaire. Le repli est propre au navigateur et au poste. |
 | Distinguer travail, attente et fin | À droite du nom | Cercle pointillé en cours, horloge en attente, enveloppe à la remise, coche verte à la fin confirmée. Un libellé accompagne chaque état. |
-| Changer de poste ou de vue | Écran près de la recherche et commandes près de Nouveau | Seuls Consommation et Paramètres restent en pied de colonne. |
+| Créer ou ouvrir | Bouton + près de la recherche | Nouvelle conversation, nouveau projet ou dossier existant. La création précise le poste et le dossier parent. |
+| Changer de poste ou filtrer | Menu à côté de la boîte de réception | Les commandes portent un nom. Un filtre appliqué reste visible et peut être effacé. Consommation et Paramètres restent en pied de colonne. |
 | Lire plusieurs fils | Zones de la mosaïque | Titres, listes, tableaux et code restent lisibles. Seule la zone active propose la saisie et les actions. |
 | Interrompre la réponse | À droite de la saisie | Carré blanc sur fond rouge. La flèche reste distincte pendant la rédaction. |
 | Transmettre une consigne en attente | Ligne du message concerné | Éclair et texte « Envoyer maintenant ». Indiquer si le moteur ne l’accepte qu’au tour suivant. |

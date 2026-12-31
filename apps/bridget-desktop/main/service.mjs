@@ -412,6 +412,14 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       })
       return {...tree,uploadRoomV1:true,marks:readMarks(s),projects,silenio:silenio.snapshot()}
     },
+    createProject:async args=>{
+      const result=await workspace.createProject(args)
+      if(result.exists)return result
+      const project=result.project.id
+      const recent=s.list({project}).rows[0]
+      const thread=recent||syncProfile(s.startConversation({project}))
+      return {project,thread:thread.id}
+    },
     project:async()=>{
       const files=await pick('directory')
       if(!files?.length)return null
