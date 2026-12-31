@@ -193,6 +193,11 @@ export class Tracer {
     row.lastInspectMs=roundMs(durationMs)
     return row
   }
+  recordStall({lagMs,detectedAt=Date.now()}){
+    if(!Number.isFinite(lagMs)||lagMs<=0)return
+    this.lastStall={detectedAt,lagMs:roundMs(lagMs)}
+    this.writeLine({ts:detectedAt,kind:'stall',station:this.station,lagMs:roundMs(lagMs)})
+  }
   recordRetention(report){
     this.writeLine({
       ts:Date.now(),
@@ -243,6 +248,7 @@ export class Tracer {
         peerCount:peers.length,
         peerP50Ms:percentile(peers,0.5),
         pollCount:this.pollCount,
+        lastStall:this.lastStall||null,
         slowestRecent
       },
       job:this.jobSnapshot(key),

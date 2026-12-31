@@ -84,6 +84,18 @@ function safeSettings(value={}) {
   if(value.runtime)o.runtime=runtimeFields(value.runtime)
   if(value.channels)o.channels=Object.fromEntries(['permission','incident','resultat'].map(k=>[k,value.channels[k]==='coupe'?'coupe':'app']))
   if(value.savedModels)o.savedModels=value.savedModels.filter(v=>typeof v==='string').slice(0,40)
+  if(Array.isArray(value.savedViews)){
+    o.savedViews=value.savedViews
+      .filter(v=>v&&typeof v==='object'&&typeof v.id==='string'&&v.id.length<=64&&typeof v.name==='string'&&v.name.trim())
+      .slice(0,24)
+      .map(v=>({
+        id:v.id.slice(0,64),
+        name:v.name.trim().slice(0,48),
+        project:typeof v.project==='string'?v.project.trim().slice(0,120):'',
+        board:typeof v.board==='string'?v.board.slice(0,8192):'',
+        thread:typeof v.thread==='string'?v.thread.slice(0,64):''
+      }))
+  }
   return o
 }
 
@@ -748,7 +760,10 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       const saved=s.setPref('prefs',safeSettings({...prefs,
         shortcuts:prefs.shortcuts===undefined?previous.shortcuts:prefs.shortcuts,
         confirmStop:typeof prefs.confirmStop==='boolean'?prefs.confirmStop:previous.confirmStop,
-        retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays}))
+        retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays,
+        stepDeleteDays:prefs.stepDeleteDays===undefined?previous.stepDeleteDays:prefs.stepDeleteDays,
+        autoSettleDays:prefs.autoSettleDays===undefined?previous.autoSettleDays:prefs.autoSettleDays,
+        savedViews:prefs.savedViews===undefined?previous.savedViews:prefs.savedViews}))
       disconnect()
       if(String(saved.voice||'').trim()!==prevVoice){
         const inherited=s.all("SELECT id FROM agents WHERE COALESCE(voice,'')=''").map(r=>r.id)
@@ -773,7 +788,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       const f=thread&&s.getThread(thread)
       const a=f?.project===id&&!f.archived&&f.agent===f.target?s.must('agents',f.agent):null
       const recipient=a?.kind==='contact'&&a.project===id?a.address:undefined
-      const rows=await bridge.directory(project(id),all===true,0,recipient)
+      const rows=await bridge.directory(project(id),all===true,thread?0:5000,recipient)
       const origin=f?.project===id?s.desktopThreadProject(f):null
       return origin?rows.map(row=>row.address===origin.address?{...row,external:false}:row):rows
     },

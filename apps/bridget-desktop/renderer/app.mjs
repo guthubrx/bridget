@@ -24,6 +24,8 @@ import { openOutbox,drainOutbox,resumeOutbox } from './outbox.mjs'
 import { keepEdits } from './documents.mjs'
 import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,panePage,tileEvent } from './mosaic.mjs'
 import { startFollowVoice } from './follow-voice.mjs'
+import { startCommandPalette } from './command-palette.mjs'
+import { startThreadFind,closeThreadFind } from './thread-find.mjs'
 import { applyTreeResponse,applyThreadResponse,readCachedTree,writeCachedTree,readCachedThread,writeCachedThread } from './read-cache.mjs'
 
 let settingsMod=null,settingsLoading=null
@@ -524,11 +526,30 @@ function changed(e){
   if(e?.type==='job'&&done(e))s.streams.delete(e.key)
   requestUpdate(!s.f||!e?.thread||s.f.id===e.thread)
 }
+let lastStallToastAt=0
 async function incoming(e){
   if(e?.type==='vault-request')return vaultNotice()
   if(sharing()&&['shortcut','open-thread'].includes(e?.type))return
   tileEvent(e)
   if(e?.type==='stream-disconnected'){schedulePoll(120);return}
+  if(e?.type==='stream-resumed'){
+    if(!e.gap){
+      lastContact=Date.now()
+      schedulePoll(browser&&streamLive()?120000:1200)
+      return
+    }
+    changed({type:'remote-change'})
+    return
+  }
+  if(e?.type==='host-stall'){
+    if(Date.now()-lastStallToastAt>=60000){
+      lastStallToastAt=Date.now()
+      const sec=Math.max(1,Math.round((Number(e.lagMs)||1000)/100)/10)
+      const label=current?.label||e.station||'Ce poste'
+      toast(label+' a été brièvement ralenti ('+sec.toLocaleString('fr-FR')+' s).')
+    }
+    return
+  }
   if(e?.station&&current?.id&&e.station!==current.id)return
   if(!browser&&current&&!current.local&&!e?.station&&!['closing','shortcut','service-ready','confirmed','terminal','terminal-exit','url'].includes(e.type))return
   if(e.type==='service-ready')s.online.clear()
@@ -615,6 +636,8 @@ async function start(){
   mount()
   startMosaic()
   startNavigation()
+  startCommandPalette()
+  startThreadFind()
   startPanels()
   registerLazyActions()
   startSilenio()
@@ -653,6 +676,7 @@ async function start(){
   })
   document.addEventListener('keydown',e=>{
     if(!e.defaultPrevented&&e.key==='Escape'&&!s.settingsOpen&&!$('#modal')&&!$('#popup')){
+      if($('.threadFindBar')){closeThreadFind();$('#msg')?.focus();return}
       if(s.screen)doAction('returnToWork')
       else if(s.returnScreen)doAction('returnScreen')
       else if(s.termFull)doAction('expandTerminal')

@@ -1,5 +1,5 @@
 import {messageLabel} from './message-state.mjs'
-import { $,state as s,api,agent,project,enabled,defaults,esc,avatar,icon,button,select,note,stamp,
+import { $,all,state as s,api,agent,project,enabled,defaults,esc,avatar,icon,button,select,note,stamp,
   empty,errorHtml,waiting,formDialog,go,register } from './ui.mjs'
 import { stations,current } from './client.mjs'
 import { provider,modelLabel,rememberQuota } from './picker.mjs'
@@ -215,6 +215,63 @@ async function fixDraft(id){
   return go('visit',{link:{thread:id,agent:owner.id,generation:owner.generation,version:d.version,target:target.id},choose:true})
 }
 
+let triageIndex=0,triageBound=false
+function mountTriage(area){
+  const cards=all('.ovJob',area)
+  const bar=$('.triageBar',area)
+  if(!bar)return
+  if(!cards.length){bar.hidden=true;return}
+  bar.hidden=false
+  if(triageIndex>=cards.length)triageIndex=0
+  const paint=()=>{
+    cards.forEach((c,i)=>c.classList.toggle('isTriageActive',i===triageIndex))
+    const label=$('.triageCount',bar)
+    if(label)label.textContent=(triageIndex+1)+' / '+cards.length+' à traiter'
+    cards[triageIndex]?.scrollIntoView({block:'nearest'})
+  }
+  const openActive=()=>{
+    const card=cards[triageIndex]
+    const btn=card?.querySelector('.ovButtons button,[data-act="jobSource"],[data-act="fixDraft"]')
+    btn?.click()
+  }
+  bar.onclick=e=>{
+    const act=e.target.closest('[data-triage]')?.dataset.triage
+    if(act==='prev'){triageIndex=(triageIndex-1+cards.length)%cards.length;paint()}
+    else if(act==='next'){triageIndex=(triageIndex+1)%cards.length;paint()}
+    else if(act==='open')openActive()
+  }
+  if(!triageBound){
+    triageBound=true
+    document.addEventListener('keydown',e=>{
+      if(e.defaultPrevented||e.isComposing||s.screen!=='attention'||s.settingsOpen||$('#modal')||$('#popup'))return
+      if(e.target?.closest?.('input,textarea,select,[contenteditable=true]'))return
+      const host=$('#overview')
+      const liveCards=host?all('.ovJob',host):[]
+      if(!liveCards.length)return
+      const k=e.key.toLowerCase()
+      if(k==='j'||e.key==='ArrowDown'){
+        e.preventDefault()
+        triageIndex=(triageIndex+1)%liveCards.length
+        liveCards.forEach((c,i)=>c.classList.toggle('isTriageActive',i===triageIndex))
+        const lbl=$('.triageBar .triageCount',host)
+        if(lbl)lbl.textContent=(triageIndex+1)+' / '+liveCards.length+' à traiter'
+        liveCards[triageIndex]?.scrollIntoView({block:'nearest'})
+      }else if(k==='k'||e.key==='ArrowUp'){
+        e.preventDefault()
+        triageIndex=(triageIndex-1+liveCards.length)%liveCards.length
+        liveCards.forEach((c,i)=>c.classList.toggle('isTriageActive',i===triageIndex))
+        const lbl=$('.triageBar .triageCount',host)
+        if(lbl)lbl.textContent=(triageIndex+1)+' / '+liveCards.length+' à traiter'
+        liveCards[triageIndex]?.scrollIntoView({block:'nearest'})
+      }else if(e.key==='Enter'){
+        e.preventDefault()
+        const btn=liveCards[triageIndex]?.querySelector('.ovButtons button,[data-act="jobSource"],[data-act="fixDraft"]')
+        btn?.click()
+      }
+    })
+  }
+  paint()
+}
 async function drawAttention({refresh,active,put,area}){
   s.draftWarnings=null
   const queue=attentionJobs(s.jobs)
@@ -222,13 +279,22 @@ async function drawAttention({refresh,active,put,area}){
     promptTools('actions','Vérifications du service','Examiner les contrôles du service, y compris les alertes mises de côté.')
   const title='Demandes sur '+esc(current?.label||'ce poste')
   const intro=toolbar('<h2>'+title+'</h2>',shortcuts)
+  const triageBar='<div class="triageBar" hidden role="region" aria-label="Triage rapide">'+
+    '<strong class="triageCount"></strong>'+
+    '<span class="triageHint">J / K : naviguer · Entrée : ouvrir</span>'+
+    '<span class="line">'+
+      '<button type="button" class="bt outlined small" data-triage="prev" aria-label="Demande précédente">Précédent</button>'+
+      '<button type="button" class="bt outlined small" data-triage="next" aria-label="Demande suivante">Suivant</button>'+
+      '<button type="button" class="bt primary small" data-triage="open">Ouvrir</button>'+
+    '</span></div>'
   const projects=s.p&&enabled('bridget')&&!s.offline?'<section class="ovSection"><div class="ovTop"><h3>'+esc(s.p.name)+'</h3>'+
     button('readQuestions','MessageCircleQuestion','Questions du projet','Lire les questions adressées à la session de ce projet. Aucun accord ne sera donné.','small outlined',s.p.id)+
     '</div><div class="pendingQuestions" hidden></div></section>':''
   const warning=s.noTree||s.offline?errorHtml('Poste des conversations indisponible. Les demandes en cours ne peuvent pas être vérifiées.'):
     s.jobs.length>=200?note('Aperçu limité aux demandes prioritaires puis aux plus récentes. Vérifiez aussi le journal complet.'):''
-  put(frame(intro+warning+queue.map(j=>jobRow(j,true)).join('')+'<div class="ovSection pendingChecks">'+
+  put(frame(intro+triageBar+warning+queue.map(j=>jobRow(j,true)).join('')+'<div class="ovSection pendingChecks">'+
     waiting('Vérification des blocages…')+'</div>'+projects,'ovAttention'))
+  mountTriage(area)
   const results=await Promise.allSettled([
     !s.offline&&!s.noTree?draftChecks({refresh,active}):null,
     stations?.measurements?go('readReport',{fleet:true,refresh}):null
@@ -249,6 +315,7 @@ async function drawAttention({refresh,active,put,area}){
     (nothing?empty('Aucune décision signalée',partial||service?'Certaines vérifications restent indisponibles.':
       'Les travaux en cours et les résultats restent dans Activité.'):'' )+partial+service
   host.hidden=!host.innerHTML
+  mountTriage(area)
 }
 export function startActivity(){
   register({

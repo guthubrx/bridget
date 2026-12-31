@@ -374,7 +374,7 @@ export function beginWebBootstrap({station='',sinceRevision='',thread='',exclude
   const promise=new Promise(resolve=>{resolveBoot=resolve})
   const settle=value=>{if(resolveBoot){const fn=resolveBoot;resolveBoot=null;fn(value)}}
   const timer=setTimeout(()=>settle(null),1500)
-  const wsUrlFor=(st,zones,boot)=>{
+  const wsUrlFor=(st,zones,boot,sinceSeq=0)=>{
     const u=new URL('./ws',location.href)
     u.protocol=u.protocol==='https:'?'wss:':'ws:'
     if(st)u.searchParams.set('station',st)
@@ -384,6 +384,8 @@ export function beginWebBootstrap({station='',sinceRevision='',thread='',exclude
       if(boot.sinceRevision)u.searchParams.set('sinceRevision',boot.sinceRevision)
       if(boot.thread)u.searchParams.set('thread',boot.thread)
       if(boot.excludeArchived)u.searchParams.set('excludeArchived','1')
+    }else if(Number.isSafeInteger(sinceSeq)&&sinceSeq>0){
+      u.searchParams.set('sinceSeq',String(sinceSeq))
     }
     return u.href
   }
@@ -700,11 +702,12 @@ function listenWebEvents(onEvent){
     }
     while(earlyEventBuffer.length)dispatchEvent(earlyEventBuffer.shift())
   }else{
-    const wsUrlFor=(station,zones)=>{
+    const wsUrlFor=(station,zones,_boot,sinceSeq=0)=>{
       const u=new URL('./ws',location.href)
       u.protocol=u.protocol==='https:'?'wss:':'ws:'
       if(station)u.searchParams.set('station',station)
       if(zones?.length)u.searchParams.set('zones',zones.join(','))
+      if(Number.isSafeInteger(sinceSeq)&&sinceSeq>0)u.searchParams.set('sinceSeq',String(sinceSeq))
       return u.href
     }
     wsClient=createWsTransport({
