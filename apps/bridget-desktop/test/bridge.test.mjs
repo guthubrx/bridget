@@ -1617,3 +1617,26 @@ test('le début du tour exige le reçu courant et reste acquis sur une page vide
   s.recordJournal(s.job(key),await b.journal({},address,ref,3))
   assert.equal(s.job(key).details.turnObserved,true)
 })
+
+test('une urgence directe exige le marqueur et le motif de Bridget, même après classement',t=>{
+  const s=new Store(':memory:'),p=s.project('/projet'),a=s.agent(p.id,{name:'Pilote'}),f=s.newThread(a.id)
+  t.after(()=>s.close())
+  const from=randomUUID(),b=new Bridge({store:s,emit:()=>{}})
+  s.agent(p.id,{name:'Lise',kind:'contact',address:from})
+  for(const [ref,body,urgent] of [
+    ['urgent:blocker','[BLOCAGE : accès au dossier]\n\nAccès refusé.',true],
+    ['urgent:decision','[DÉCISION : version à choisir]\n\nLaquelle ?',true],
+    ['urgent:decision','[BLOCAGE : accès au dossier]',false],
+    ['urgent:blocker','[BLOCAGE :   ]',false],
+    ['','[DÉCISION : version à choisir]',false],
+  ]){
+    const id=randomUUID()
+    b.incoming(p,{id,body,from,references:[ref]})
+    assert.equal(Boolean(s.inbox(p.id)[0].payload.urgent),urgent)
+    s.attachIncoming(p.id,id,f.id)
+    const m=s.thread(f.id).messages.at(-1)
+    assert.equal(m.body,body)
+    if(urgent)assert.deepEqual(m.agentMail,{name:'Lise',copy:false,urgent:true})
+    else assert.equal(m.agentMail,undefined)
+  }
+})

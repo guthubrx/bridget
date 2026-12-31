@@ -1635,7 +1635,7 @@ test('courrier du projet : reçu, reprise exacte et texte ressemblant restent di
   s.agent(p.id,{id:source.id,name:'Rose'})
   assert.equal(s.thread(f.id).messages.at(-2).agentMail.name,'Rose')
   bridge.receivePersonal(p,{...packet,...receipt,delivery:randomUUID(),sender:randomUUID()})
-  assert.deepEqual(s.thread(f.id).messages.at(-1).agentMail,{name:'',copy:false})
+  assert.deepEqual(s.thread(f.id).messages.at(-1).agentMail,{name:'',copy:false,pending:true})
 })
 
 test('demande au repos, un seul départ vers le profil vérifié après perte du reçu, brouillon intact',async t=>{
