@@ -221,6 +221,12 @@ function openDesktop(){
     }
     try{
       if(station&&shared)return {ok:true,value:await service.remote(name,payload,station)}
+      if(!station&&name==='folders'&&payload.finder===true){
+        const {filePaths}=await dialog.showOpenDialog(win,{properties:['openDirectory'],
+          defaultPath:payload.path||undefined,title:'Choisir le dossier du projet'})
+        if(!filePaths.length)return {ok:true,value:{cancelled:true}}
+        payload={...payload,path:filePaths[0],finder:false}
+      }
       if(Object.hasOwn(methods,name))return {ok:true,value:await methods[name](payload)}
       if(shared)return {ok:true,value:await service.call(name,payload)}
       if(name==='stations')return {ok:true,value:null}

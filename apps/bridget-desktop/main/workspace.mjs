@@ -1,3 +1,4 @@
+import {initializeGit,repository,selectFolder} from './project-source.mjs'
 import {PieceReceipts} from './piece-receipts.mjs'
 import {directSize,copyDirect,readBlocks} from './direct-piece.mjs'
 import { FileWrites,readCode } from './code-file.mjs'
@@ -355,7 +356,15 @@ export class Workspace {
     requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
     return {name:file.name,mime:file.mime,data:bytes.toString('base64')}
   }
-  async createProject({parent,name,openExisting=false}){
+  async createProject({parent,name,openExisting=false,initGit=false,clone,directory}){
+    requireThat(typeof initGit==='boolean'&&!(initGit&&clone!==undefined),'Choisissez une seule source Git.')
+    if(directory!==undefined){
+      requireThat(!initGit&&clone===undefined&&!openExisting&&await this.browse(directory)===directory,
+        'Ce dossier a changé. Sélectionnez-le à nouveau.')
+      return {project:await this.project(directory)}
+    }
+    const origin=clone===undefined?'':repository(clone)
+    requireThat(!(openExisting&&(initGit||origin)),'Ouvrez le dossier existant sans le modifier.')
     requireThat(typeof openExisting==='boolean','Confirmez l’ouverture du dossier existant.')
     const leaf=line(name)
     requireThat(!/[\\/]/u.test(leaf)&&!['.','..'].includes(leaf)&&Buffer.byteLength(leaf)<=255,
@@ -376,18 +385,24 @@ export class Workspace {
     const here=await lstat(path).catch(()=>null)
     requireThat(here?.isDirectory()&&await this.browse(path)===path,
       'Le dossier a changé ou a disparu. Vérifiez son emplacement.')
+    if(origin||initGit)await initializeGit(path,origin)
     return {project:await this.project(path,{fromBureau:true})}
   }
   // Un navigateur ne peut pas ouvrir la fenêtre de choix du système : lui
   // présenter les dossiers du poste, sans en lire le contenu.
-  async folders(path=''){
+  async folders(path='',finder=false){
     const roots=[homedir(),...(process.platform==='darwin'?['/Volumes']:[])]
-    const here=path?await this.browse(path):homedir()
+    let here=path?await this.browse(path):homedir()
+    if(finder===true){
+      const selection=await selectFolder(here)
+      if(!selection)return {cancelled:true}
+      here=await this.browse(selection)
+    }
     const rows=await readdir(here,{withFileTypes:true}).catch(()=>{throw Error('Ce dossier ne peut pas être lu sur ce poste.')})
     const entries=rows.filter(x=>x.isDirectory()&&!x.name.startsWith('.')).map(x=>({name:x.name,path:join(here,x.name)}))
       .sort((a,b)=>a.name.localeCompare(b.name,'fr',{numeric:true})).slice(0,1000)
     const parent=dirname(here)
-    return {path:here,parent:roots.some(r=>parent===r||!outside(relative(r,parent)))?parent:null,roots,entries}
+    return {projectSources:true,finder:process.platform==='darwin',path:here,parent:roots.some(r=>parent===r||!outside(relative(r,parent)))?parent:null,roots,entries}
   }
   async browse(path){
     requireThat(typeof path==='string'&&isAbsolute(path),'Choisissez un dossier de ce poste.')
