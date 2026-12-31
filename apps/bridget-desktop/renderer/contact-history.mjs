@@ -24,7 +24,7 @@ export function mountContactHistory(panel,a,empty,valid){
   const resume=mounted.get(panel)
   if(resume)return resume()
   const body=panel.querySelector('.contactBody')
-  let pending=false,loaded=false
+  let pending=false,loaded=false,failures=0
   const current=()=>panel.isConnected&&valid()&&panel.dataset.contact===a.id
   const again=()=>{
     const b=document.createElement('button')
@@ -128,9 +128,11 @@ export function mountContactHistory(panel,a,empty,valid){
     clearTimeout(timer)
     timer=null
     let cursor=mode==='follow'?follow:null
-    if(!cursor){
+    const reconnect=mode==='follow'&&failures>=2
+    if(reconnect)cursor=null
+    if(!cursor&&!reconnect){
       body.innerHTML='<p role="status">Lecture de l’historique…</p>'
-      events=[];partial=false;follow=previous=latest=null
+      events=[];partial=false;follow=previous=latest=null;failures=0
     }
     let page
     try{
@@ -147,7 +149,11 @@ export function mountContactHistory(panel,a,empty,valid){
           again()
           return
         }
+        if(reconnect&&!cursor){
+          events=[];partial=false;follow=previous=latest=null;loaded=false
+        }
         if(!Array.isArray(page.events)||(page.live||page.more)&&(!page.cursor||!Number.isSafeInteger(page.next)))throw Error()
+        failures=0
         cursor={cursor:page.cursor,from:page.next}
         append(events,page.events,page.live)
         partial||=page.partial||page.events.some(e=>e.partial)
@@ -166,6 +172,9 @@ export function mountContactHistory(panel,a,empty,valid){
         render(page)
       }
     }catch{
+      // Lors d'une bascule du service, réessayer la lecture seule puis
+      // redemander une page autorisée si le repère précédent a expiré.
+      if(follow&&!reconnect&&current()&&++failures<=2)return
       follow=null
       if(current()){
         const msg=note('Lecture interrompue. Les échanges directs restent disponibles.')

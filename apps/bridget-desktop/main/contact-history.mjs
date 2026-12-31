@@ -27,6 +27,19 @@ export function journalTime(ts){
   return Number.isFinite(date)&&date>0?date:undefined
 }
 
+// Le terminal enveloppe parfois la réponse dans une liste de questions.
+// Conserver les mots de l'échange, jamais les identifiants de transport.
+function humanText(body){
+  const match=body.trim().match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/)
+  if(!match)return body
+  try{
+    const rows=JSON.parse(match[1])
+    if(Array.isArray(rows)&&rows.length&&rows.every(r=>typeof r?.answer==='string'))
+      return rows.map(r=>[typeof r.question==='string'&&r.question,r.answer].filter(Boolean).join('\n\n')).join('\n\n')
+  }catch{ /* Une réponse mal formée reste consultable dans le terminal. */ }
+  return 'Réponse à consulter dans le terminal.'
+}
+
 function terminalText(entries,human){
   const events=[]
   for(const {event,payload:p,session_id:session,ts} of entries){
@@ -36,11 +49,11 @@ function terminalText(entries,human){
     if(event==='prompt_dispatched'&&p?.from&&p.from!=='human')human=null
     if(event==='turn_start'||event==='user_message'){
       human=p?.from==='human'?{session}:null
-      if(human&&typeof p.body==='string')events.push({type:'question',text:p.body,time:journalTime(ts)})
+      if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time:journalTime(ts)})
     }else if(event==='turn_end')human=null
     // Une opération terminée fournit un repère, sans commande, sortie ni argument.
     else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)&&
-      ['completed','failed'].includes(p.status)){
+      (['completed','failed'].includes(p.status)||p.kind==='file'&&p.write_confirmed===true)){
       const text=p.kind==='command'?'Commande':p.kind==='file'?'Fichier':'Outil'
       events.push({type:p.kind==='file'?'file':'tool',kind:p.kind,text,time:journalTime(ts),failed:p.status==='failed'})
     }else if(human&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
@@ -163,8 +176,15 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     const stop=context.stop
     const start=from===1&&!context.identity||context.earlier
       ?await recentStart(bridge.cacheRoot,address,stop??Infinity):from
-    const page=await bridge.read(p,['journal',address,'--from-seq',String(start)],8000)
-    requireThat(page.agent===address&&Array.isArray(page.entries)&&await live()===identity&&check()===address,changed)
+    const readPage=async()=>{
+      const page=await bridge.read(p,['journal',address,'--from-seq',String(start)],8000)
+      requireThat(page.agent===address&&Array.isArray(page.entries)&&await live()===identity&&check()===address,changed)
+      return page
+    }
+    // Une coupure en pleine lecture ne doit ni perdre ni dupliquer le début de page.
+    let page=await readPage()
+    if(page.notices?.some(n=>/^(journal_ended_before_snapshot|fragment_missing|journal_read_error)(:|$)/.test(n)))
+      page=await readPage()
     const next=page.next_seq??(page.entries.length?page.entries.at(-1).seq+1:start)
     requireThat(Number.isSafeInteger(next)&&next>=start&&(!page.entries.length||next>start),changed)
     const limited=page.notices?.some(n=>String(n).startsWith('excerpt_limit:'))===true

@@ -192,3 +192,29 @@ test('un terminal repris remonte le tour précédent sans bloquer la suite ni ex
   assert.equal(last.events[0].text,'Après')
   assert.equal((await next(last)).cursor,last.cursor)
 })
+
+test('réponse du terminal lisible, opérations confirmées et reprise du même extrait après une coupure',async()=>{
+  const {b,read,a,p}=fixture()
+  b.rosterRows=async()=>[{agent_id:a.address,communication_project:{root:p.root,host:localHost},
+    mode:'cli',state:'busy',host:localHost,transport:'unix'}]
+  const reply=JSON.stringify([{question:'Quelle variante ?',answer:'La seconde.',questionItemId:'privé'}])
+  const entries=[
+    {seq:1,event:'user_message',payload:{from:'human',body:'<send_user_message_question_reply>\n'+reply+'\n</send_user_message_question_reply>'}},
+    {seq:2,event:'update',payload:{kind:'file',text:'/privé',write_confirmed:true}},
+    {seq:3,event:'update',payload:{kind:'tool',status:'running',text:'privé'}},
+    {seq:4,event:'update',payload:{kind:'tool',status:'completed',text:'privé'}},
+    {seq:5,event:'update',payload:{kind:'command',status:'failed',output_tail:'privé'}}]
+  let calls=0
+  b.read=async(_,args)=>{
+    if(args[1]==='history')return {agent:a.address,unassigned:true}
+    assert.equal(args[3],'1')
+    if(!calls++)return {agent:a.address,entries:entries.slice(0,1),complete:false,notices:['journal_ended_before_snapshot']}
+    return {agent:a.address,entries,complete:true}
+  }
+  const r=await read()
+  assert.equal(calls,2)
+  assert.equal(r.partial,false)
+  assert.deepEqual(r.events.map(e=>e.text),['Quelle variante ?\n\nLa seconde.','Fichier','Outil','Commande'])
+  assert.equal(r.events.at(-1).failed,true)
+  assert.doesNotMatch(JSON.stringify(r),/privé|send_user_message/)
+})
