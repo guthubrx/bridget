@@ -525,7 +525,6 @@ export function renderConversation({end=false,earlier=false,keepScroll=false}={}
       ...echo.order.map(m=>[m.id,display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')]),
       ['sending',leaving],
       ...local,
-      ['sleep',(f.asleep&&!leaving&&!f.hasNewer?'<p class="asleep" role="status">'+icon('Moon',14)+'<span>En sommeil. Écrivez-lui pour le réveiller, il se souvient de cette conversation.</span></p>':'')],
       ['newer',(f.hasNewer?'<div class="day">'+button('latestMessages','ArrowDown','Messages récents','Revenir à la fin de la conversation.','outlined')+'</div>':'')]
     ])
   }else host.innerHTML=
