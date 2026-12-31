@@ -33,7 +33,7 @@ function subscribe(key,reader){
 const marks=new Map()
 
 export function mountContactHistory(panel,a,empty,valid,tools){
-  const {post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration}=tools
+  const {terminalCache,post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration}=tools
   const question=(text,time)=>'<div class="mine"><div class="mineText" dir="auto">'+userProse(text)+'</div>'+messageTime(time)+'</div>'
 
   if(!panel)return
@@ -44,7 +44,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
   const read=q=>readOnce(api,source,q)
   let away=marks.get(source),marker,lastState,lastTitle
   const body=panel.querySelector('.contactBody')
-  let pending=false,loaded=false,failures=0
+  let pending=false,loaded=false,failures=0,savedAt=0
   const current=()=>panel.isConnected&&station===post()?.id&&valid()&&panel.dataset.contact===a.id
   const again=()=>{
     const b=document.createElement('button')
@@ -199,14 +199,29 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     if(reconnect)cursor=null
     if(!cursor&&!reconnect){
       body.innerHTML='<p role="status">Lecture de l’historique…</p>'
-      events=[];partial=false;follow=previous=latest=null;failures=0
+      events=[];partial=false;follow=previous=latest=null;failures=0;savedAt=0
     }
-    let page
+    let page,saved
     try{
+      if(!cursor&&terminalCache){
+        saved=await terminalCache.read(source)
+        if(!current()||!panel.open)return
+        if(saved)cursor={cursor:saved.cursor,from:saved.from}
+      }
       do{
-        page=await read({...query,...cursor})
+        try{
+          page=await read({...query,...cursor})
+        }catch(error){
+          // Un redémarrage du service peut avoir invalidé le repère.
+          if(!saved||!current()||!panel.open||!navigator.onLine)throw error
+          void terminalCache.clear(source)
+          saved=null
+          cursor=null
+          page=await read(query)
+        }
         if(!current()||!panel.open)return
         if(page.unavailable){
+          void terminalCache?.clear(source)
           follow=null
           body.innerHTML=empty?'<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1>'+
             '<p>Aucun échange accessible dans ce projet. Vérifiez le dossier de la session.</p>'+
@@ -217,9 +232,21 @@ export function mountContactHistory(panel,a,empty,valid,tools){
           return
         }
         if(reconnect&&!cursor){
+          savedAt=0
           events=[];partial=false;follow=previous=latest=null;loaded=false
         }
         if(!Array.isArray(page.events)||(page.live||page.more)&&(!page.cursor||!Number.isSafeInteger(page.next)))throw Error()
+        if(saved){
+          if(!page.live||page.next<saved.from)throw Error()
+          events=saved.events
+          partial=saved.partial
+          page={...page,earlier:saved.earlier}
+          if(!saved.more)away=saved.from
+          latest=null
+          loaded=false
+          savedAt=saved.from
+          saved=null
+        }
         failures=0
         cursor={cursor:page.cursor,from:page.next}
         const oldLength=events.length
@@ -235,6 +262,12 @@ export function mountContactHistory(panel,a,empty,valid,tools){
         partial||=page.partial||page.events.some(e=>e.partial)
         if(page.live){
           follow=cursor
+          // Point de reprise pendant le rattrapage, puis une seule écriture
+          // par changement. Aucun résultat de commande ou média ouvert.
+          if(terminalCache&&page.next!==savedAt){
+            savedAt=page.next
+            void terminalCache.save(source,{...cursor,events,partial,more:page.more,earlier:page.earlier||previous})
+          }
           if(!loaded||mode==='initial'||page.events.length||page.state!==lastState||page.activity!==lastTitle)render(page)
         }else if(page.more&&!body.querySelector('.contactProgress')){
           body.innerHTML=(page.question?question(page.question,page.questionTime):'')+

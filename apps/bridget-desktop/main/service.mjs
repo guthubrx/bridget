@@ -759,8 +759,10 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       if(terminalList==='presence')return bridge.terminalNames(project(id),null,3000,false)
       if(terminalList===true)return bridge.terminalNames(project(id),null)
       if(typeof terminalQuery==='string')return bridge.terminalNames(project(id),terminalQuery)
-      const rows=await bridge.directory(project(id),all===true)
       const f=thread&&s.getThread(thread)
+      const a=f?.project===id&&!f.archived&&f.agent===f.target?s.must('agents',f.agent):null
+      const recipient=a?.kind==='contact'&&a.project===id?a.address:undefined
+      const rows=await bridge.directory(project(id),all===true,0,recipient)
       const origin=f?.project===id?s.desktopThreadProject(f):null
       return origin?rows.map(row=>row.address===origin.address?{...row,external:false}:row):rows
     },

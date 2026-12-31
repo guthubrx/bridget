@@ -710,8 +710,29 @@ export class Bridge {
     if(rows!==saved?.rows)this.roster={rows,time:Date.now()}
     return list(rows)
   }
-  async directory(p,all=false,maxAge=0) {
-    return projectAgents(await this.rosterRows(p,maxAge),projectRoots(p),localHost,all)
+  async directory(p,all=false,maxAge=0,recipient) {
+    let rows=await this.rosterRows(p,maxAge)
+    const directory=()=>projectAgents(rows,projectRoots(p),localHost,all)
+    if(!recipient||!all)return directory()
+    // Uniquement pour la fiche déjà rattachée. Ne pas publier les autres
+    // terminaux locaux ni déduire leur projet de leur nom.
+    const matches=()=>rows.filter(r=>r.agent_id===recipient)
+    if(maxAge&&matches().some(r=>!r.communication_project))rows=await this.rosterRows(p,0)
+    const hits=matches()
+    if(hits.length!==1)return directory().filter(r=>r.address!==recipient)
+    const row=hits[0]
+    if(row.communication_project||row.host!==localHost||row.mode!=='cli'||!row.connection_id||
+      !['busy','connected'].includes(row.state))return directory()
+    const terminal=await this.localTerminal(row)
+    if(!terminal||terminal.root!==p.root)return directory()
+    rows=await this.rosterRows(p,0)
+    const current=matches()
+    if(current.length!==1||current[0].connection_id!==row.connection_id||current[0].host!==localHost||
+      current[0].mode!=='cli'||!['busy','connected'].includes(current[0].state))
+      return directory().filter(r=>r.address!==recipient)
+    if(current[0].communication_project)return directory()
+    return [...directory(),{address:recipient,host:localHost,projectHost:localHost,root:terminal.root,
+      state:current[0].state,external:false}]
   }
   // Une annonce de terminal est consultable sans devenir une adresse de remise.
   // L'annonce Git peut manquer quand le dépôt est né après le terminal.

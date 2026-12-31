@@ -493,7 +493,7 @@ export class Actions {
     const matches=()=>recipient===this.deliveryChoice(thread)
     if(!matches())return {accepted:false,key,thread,requiresReview:true}
     if(agent.kind==='contact'){
-      const to=(await this.bridge.directory(project,true)).find(row=>row.address===agent.address)
+      const to=(await this.bridge.directory(project,true,0,agent.address)).find(row=>row.address===agent.address)
       if(recorded())return receipt()
       if(!to||(to.external&&(!desktop||desktop.business_project!==businessProject||this.archive?.confirmsProject(desktop)===false))){
         return {accepted:false,key,thread,requiresReview:true}
@@ -824,7 +824,7 @@ export class Actions {
       }
       if(kind==='message'){
         requireThat(uuid(agent.address),'Adresse complète requise.')
-        const find=async age=>(await this.bridge.directory(project,true,age)).find(a=>a.address===agent.address)
+        const find=async age=>(await this.bridge.directory(project,true,age,agent.address)).find(a=>a.address===agent.address)
         const freshRoute=Boolean(attachment||beforeStop||q.priority)
         const recipient=await find(freshRoute?0:60000)||!freshRoute&&await find(0)
         requireThat(recipient,'Bridget ne confirme plus ce destinataire. Actualisez le répertoire. Votre message est conservé.')

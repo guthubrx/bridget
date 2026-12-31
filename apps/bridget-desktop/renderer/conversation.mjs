@@ -3,9 +3,11 @@ export function contactSection(a,empty){
     '<summary>'+icon('ChevronRight',15)+'Historique de l’agent</summary><div class="contactBody"></div></details>'
 }
 
-export function mountContactHistory(panel,a,empty,valid){
+export function mountContactHistory(panel,a,empty,valid,thread){
   if(panel)import('./contact-history.mjs').then(m=>{
-    if(panel.isConnected&&valid())m.mountContactHistory(panel,a,empty,valid,{post:()=>post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration})
+    if(panel.isConnected&&valid())m.mountContactHistory(panel,a,empty,valid,{
+      terminalCache:terminalCache(browser?stations?.outboxOwner:'local',post?.id,thread),
+      post:()=>post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration})
   }).catch(()=>{if(panel.isConnected)panel.querySelector('.contactBody').textContent='Historique indisponible.'})
 }
 import {secondsLabel} from './limit-values.mjs'
@@ -13,7 +15,7 @@ import {watchLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCapt
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
-import { browser,current as post,picture,pdfBytes,limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
+import { browser,stations,current as post,picture,pdfBytes,limitedUntil,sentRequests,takeSentRequest } from './client.mjs'
 import { mountResults,publications,startResults } from './results.mjs'
 import { atBottom,updateFeed } from './feed.mjs'
 import { $,all,state as s,api,agent,target,esc,icon,button,go,register,avatar,time,messageTime,duration,
@@ -35,7 +37,7 @@ import { outboxRows,outboxPage,changeOutbox } from './outbox.mjs'
 import { takeSpeaker,hasSpeaker,freeSpeaker } from './speaker.mjs'
 import { stopFollowPlayback,connectVoice,followBusy } from './follow-voice.mjs'
 import { assistantSilenioBadge, assistantSilenioWarning, userSilenioBadge } from './silenio-ui.mjs'
-import { applyChunkDelta } from './read-cache.mjs'
+import { applyChunkDelta,terminalCache } from './read-cache.mjs'
 
 export { prose }
 
@@ -573,7 +575,7 @@ export function renderConversation({end=false,earlier=false,keepScroll=false}={}
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||(a.kind==='contact'?'Vous pouvez écrire directement à cet agent. Seuls vos échanges directs apparaissent ici.':'Écrivez votre premier message dans la zone en bas de la fenêtre.'))+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
   if(contact)mountContactHistory($('.contactHistory',host),a,empty,
-    ()=>s.f?.id===f.id&&target()?.address===a.address&&s.p?.id===a.project&&enabled('bridget',s.p))
+    ()=>s.f?.id===f.id&&target()?.address===a.address&&s.p?.id===a.project&&enabled('bridget',s.p),f)
   refreshBranches()
   mountResults(host,f,speakMessage)
   markWork()
