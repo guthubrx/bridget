@@ -439,6 +439,12 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,readPie
     }
     const file=cleanPath||'index.html'
     if(!shared&&file.startsWith('vendor/service-'))throw new Problem(404,'Ressource introuvable.')
+    if(/^chunk-[A-Za-z0-9][A-Za-z0-9_.-]*\.mjs$/.test(file)){
+      const chunkAsset=await loadAsset('vendor/core/'+file)
+      if(!chunkAsset)throw new Problem(404,'Ressource introuvable.')
+      return sendAsset(req,res,{type:types['.mjs'],data:chunkAsset.data,etag:chunkAsset.etag,
+        immutable:true,compressible:true,cacheKey:'core-chunk:'+file+':'+chunkAsset.etag})
+    }
     const ext=extname(file)
     const type=types[ext]
     if(!type||! /^(?:vendor\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(file))throw new Problem(404,'Ressource introuvable.')

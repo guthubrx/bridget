@@ -345,10 +345,12 @@ function assistant(m,j,receipt=j){
   const brief=activeVersion(m)
   const canWrite=!m.meta.protectedReply&&!!(s.prefs.writer||j?.kind==='local')
   const text=brief?m.summary:m.body
+  const remainingKb=!brief&&m.bodyTruncated&&m.bodyLength>m.body.length?Math.max(1,Math.round((m.bodyLength-m.body.length)/1024)):0
+  const expandBtn=remainingKb?'<div class="line wrap">'+button('expandMessageBody','ChevronDown','Lire la suite (+'+remainingKb+' Ko)','Charger le texte intégral de ce message depuis le poste.','outlined small',m.id)+'</div>':''
   const scope=m.meta.partial?note('Extrait reçu. La réponse intégrale manque.'):''
   const fallbackNotice=activeBriefLevel()==='complet'?'':audioNotices.get(m.id)
   return '<article data-message="'+m.id+'">'+header+
-    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+publications(m)+'<div class="responseText gk-prose" data-gk-prose="true">'+ (m.meta.protectedReply?'<div class="protectedText">'+esc(text)+'</div>':prose(text,{hasFiles:Boolean(m.files?.length)}))+'</div>'+files(m.files)+
+    '<div class="answer">'+publicActivity(j)+priorActivity(m,openStates)+sourceNotice(m)+scope+(m.reader?'<div class="replyTo"><img class="cardLogo" src="vendor/bridget-logo.svg" alt=""><span>Réponse à '+esc(m.reader)+'</span></div>':'')+publications(m)+'<div class="responseText gk-prose" data-gk-prose="true">'+ (m.meta.protectedReply?'<div class="protectedText">'+esc(text)+'</div>':prose(text,{hasFiles:Boolean(m.files?.length)}))+'</div>'+expandBtn+files(m.files)+
     '<div class="line wrap answerActions gk-actions-discretes">'+playerControls(m)+
     (m.summary?button('version',brief?'BookOpen':'AlignLeft',brief?'Réponse complète':'Version courte',brief?'Afficher le message original reçu, sans réécriture.':'Afficher le résumé déjà produit sur le poste du fil.','small',m.id):
       !m.meta.partial&&canWrite?button('shorten','AlignLeft','Résumer','Demander au modèle local Ollama une version écrite courte.','small',m.id):'')+
@@ -1134,6 +1136,20 @@ export function startConversation(){
     }
   },1000)
   register({
+    async expandMessageBody(id,el){
+      const msg=message(Number(id))
+      if(!msg||!s.f?.id)return
+      if(el)el.disabled=true
+      try{
+        const full=await api.messageBody({thread:s.f.id,id:msg.id})
+        if(full&&typeof full.body==='string'){
+          msg.body=full.body
+          delete msg.bodyTruncated
+          delete msg.bodyLength
+          renderConversation({keepScroll:true})
+        }
+      }finally{if(el?.isConnected)el.disabled=false}
+    },
     foldMessage(id,el){
       const row=el.closest('.mine'),feed=row.closest('.feed')
       const top=row.getBoundingClientRect().top-feed.getBoundingClientRect().top

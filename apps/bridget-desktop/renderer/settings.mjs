@@ -6,7 +6,7 @@ import {storage} from './ui.mjs'
 import { fontSettings } from './typography.mjs'
 import { projectsPane } from './project-marks.mjs'
 import { $,all,state as s,api,esc,theme,enabled,icon,button,go,register,toast,webVisibility,dismiss,hideHint,
-  input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique } from './ui.mjs'
+  input,area,actForm,select,check,submit,options,note,waiting,errorHtml,fail,stamp,unique,askDialog } from './ui.mjs'
 import {bindings,defaults as defaultKeys,shortcuts} from './shortcuts.mjs'
 import { reserveInfo } from './limits.mjs'
 import { allowance,connections,engineName,launchNote,provider } from './picker.mjs'
@@ -398,18 +398,36 @@ async function execution(host){
     select('scope','Appliquer aux nouvelles missions',[['all','Tous les projets'],...(p?[['project',p.name]]:[])],p?'project':'all')+
     note('La fiche de l’agent peut modifier ces réglages. Le choix dans le fil vaut pour le prochain envoi.')+
     '<div class="stack defaults"></div>'+
-    head('Entretien automatique du stockage','Le Bureau conserve vos messages, vos réponses, vos pièces jointes et vos résumés vocaux. Le délai concerne les sorties volumineuses des outils et les journaux intermédiaires des missions terminées.')+
+    head('Stockage et hygiène','Messages, réponses, pièces, preuves Bridget et résumés vocaux restent intacts. Ces réglages allègent les détails techniques anciens, l’index et les worktrees fusionnés.')+
     '<div class="stack retentionBlock">'+
-      select('retentionDays','Durée de conservation des détails techniques',[
-        ['1','24 heures'],['7','7 jours (recommandé)'],['30','30 jours'],['off','Désactiver le ménage automatique']
-      ],retentionVal)+
+      '<div class="retentionGrid">'+
+        select('retentionDays','Sorties d’outils',[
+          ['1','24 heures'],['7','7 jours (recommandé)'],['30','30 jours'],['off','Désactiver']
+        ],retentionVal)+
+        select('stepDeleteDays','Vieilles étapes techniques',[
+          ['30','Après 30 jours (recommandé)'],['7','Après 7 jours'],['off','Conserver']
+        ],String(s.prefs.stepDeleteDays??30))+
+        select('autoSettleDays','Classement « Au calme »',[
+          ['off','Désactivé'],['7','Après 7 jours'],['14','Après 14 jours'],['30','Après 30 jours']
+        ],String(s.prefs.autoSettleDays??'off'))+
+      '</div>'+
       '<div class="retentionStatus" role="status">'+waiting('Lecture de l’état du stockage')+'</div>'+
-      '<div class="line wrap"><button type="button" class="bt outlined" data-run-retention>'+icon('Sparkles',15)+'Nettoyer maintenant</button></div>'+
+      '<div class="line wrap">'+
+        '<button type="button" class="bt outlined" data-run-retention>'+icon('Sparkles',15)+'Nettoyer maintenant</button>'+
+        '<button type="button" class="bt outlined" data-optimize-fts hidden>'+icon('Database',15)+'Optimiser l’index de recherche</button>'+
+        '<button type="button" class="bt outlined" data-inspect-worktrees>'+icon('FolderGit2',15)+'Inspecter les worktrees</button>'+
+      '</div>'+
+      '<div class="worktreeList stack" hidden></div>'+
     '</div>'
   const scopeSelect=$('select[name="scope"]',host)
   const retentionSelect=$('select[name="retentionDays"]',host)
+  const stepDeleteSelect=$('select[name="stepDeleteDays"]',host)
+  const autoSettleSelect=$('select[name="autoSettleDays"]',host)
   const retentionStatusBox=$('.retentionStatus',host)
   const runBtn=$('[data-run-retention]',host)
+  const ftsBtn=$('[data-optimize-fts]',host)
+  const wtBtn=$('[data-inspect-worktrees]',host)
+  const wtList=$('.worktreeList',host)
   async function refreshStorageView(){
     if(!api.storageMaintenance||!retentionStatusBox.isConnected)return
     try{
@@ -417,12 +435,19 @@ async function execution(host){
       if(!retentionStatusBox.isConnected)return
       const parts=['Base locale : '+humanBytes(st.dbBytes)]
       if(st.walBytes>64*1024)parts.push('journal actif : '+humanBytes(st.walBytes))
-      if(st.freelistBytes>64*1024)parts.push('espace interne réutilisable : '+humanBytes(st.freelistBytes))
+      if(st.freelistBytes>64*1024)parts.push('espace récupérable : '+humanBytes(st.freelistBytes))
+      if(st.counts){
+        parts.push(st.counts.messages.toLocaleString('fr-FR')+' messages')
+        parts.push(st.counts.steps.toLocaleString('fr-FR')+' étapes techniques')
+        if(st.counts.archivedAgents>0)parts.push(st.counts.archivedAgents.toLocaleString('fr-FR')+' agents archivés')
+      }
       const cacheTotal=(st.cacheFiles?.agentNames||0)+(st.cacheFiles?.agentPids||0)
       if(cacheTotal>0)parts.push(cacheTotal.toLocaleString('fr-FR')+' marqueurs locaux d’agents')
       const last=st.lastRun?'Dernier passage le '+stamp(st.lastRun.ranAt)+' ('+humanMs(st.lastRun.durationMs)+').':'Aucun entretien exécuté récemment.'
       const deferred=st.lastRun?.cacheDeferred?' Le nettoyage des marqueurs locaux a été reporté.':''
-      retentionStatusBox.innerHTML=note(parts.join(' · ')+'. '+last+deferred)
+      const ftsNote=st.ftsLegacy?' Index de recherche au format ancien (copie en double des messages) : cliquez sur « Optimiser l’index de recherche » pour récupérer plusieurs gigaoctets sans perte.':''
+      ftsBtn.hidden=!st.ftsLegacy
+      retentionStatusBox.innerHTML=note(parts.join(' · ')+'. '+last+deferred+ftsNote)
     }catch(e){
       if(retentionStatusBox.isConnected)retentionStatusBox.innerHTML=errorHtml(e)
     }
@@ -437,23 +462,82 @@ async function execution(host){
     }catch(e){fail(e)}
     finally{retentionSelect.disabled=false}
   }
+  stepDeleteSelect.onchange=async()=>{
+    stepDeleteSelect.disabled=true
+    try{
+      await write({stepDeleteDays:parseRetention(stepDeleteSelect.value)})
+      await refreshStorageView()
+      toast('Règle de suppression des vieilles étapes enregistrée.')
+    }catch(e){fail(e)}
+    finally{stepDeleteSelect.disabled=false}
+  }
+  autoSettleSelect.onchange=async()=>{
+    autoSettleSelect.disabled=true
+    try{
+      await write({autoSettleDays:parseRetention(autoSettleSelect.value)})
+      await go('refresh')
+      toast('Classement Au calme enregistré.')
+    }catch(e){fail(e)}
+    finally{autoSettleSelect.disabled=false}
+  }
   runBtn.onclick=async()=>{
     runBtn.disabled=true
     runBtn.lastChild.textContent='Entretien en cours…'
     try{
-      const res=await api.storageMaintenance({action:'run',retentionDays:parseRetention(retentionSelect.value)})
+      const res=await api.storageMaintenance({action:'run',retentionDays:parseRetention(retentionSelect.value),stepDeleteDays:parseRetention(stepDeleteSelect.value)})
       const r=res?.lastRun
       await refreshStorageView()
       if(res?.skipped==='transfer_active')toast('Entretien interrompu. Relancez-le après le transfert de l’agent.')
       else if(!r)toast('Résultat indisponible. Vérifiez la date du dernier passage avant de relancer.',true)
       else{
-        const cleaned=(r?.expiredSteps||0)+(r?.compactedDelegateJobs||0)+(r?.purgedAgentNames||0)+(r?.purgedAgentPids||0)
+        const cleaned=(r?.deletedSteps||0)+(r?.expiredSteps||0)+(r?.compactedDelegateJobs||0)+(r?.purgedAgentNames||0)+(r?.purgedAgentPids||0)
         const result=cleaned===0?'Aucun élément retiré.':cleaned===1?'Un élément retiré.':cleaned.toLocaleString('fr-FR')+' éléments retirés.'
         toast(result+(r.morePending?' Suite au prochain passage.':''))
       }
     }catch(e){fail(e)}
     finally{runBtn.disabled=false;runBtn.lastChild.textContent='Nettoyer maintenant'}
   }
+  ftsBtn.onclick=async()=>{
+    if(!await askDialog('Optimiser l’index de recherche ?','L’index plein texte va être reconstruit sans dupliquer les messages et sans le bruit technique. Tous vos messages humains, réponses et archives restent recherchables.','Optimiser'))return
+    ftsBtn.disabled=true
+    ftsBtn.lastChild.textContent='Optimisation…'
+    try{
+      const res=await api.storageMaintenance({action:'optimizeFts'})
+      await refreshStorageView()
+      toast(res?.alreadyOptimized?'Index déjà optimisé.':(res?.indexedMessages||0).toLocaleString('fr-FR')+' messages réindexés sans doublon.')
+    }catch(e){fail(e)}
+    finally{ftsBtn.disabled=false;ftsBtn.lastChild.textContent='Optimiser l’index de recherche'}
+  }
+  async function loadWorktrees(){
+    wtBtn.disabled=true
+    wtList.hidden=false
+    wtList.innerHTML=waiting('Inspection des worktrees Git')
+    try{
+      const res=await api.storageMaintenance({action:'worktrees'})
+      if(!wtList.isConnected)return
+      if(!res.rows?.length){
+        wtList.innerHTML=note('Aucun worktree lié détecté dans les projets de ce poste.')
+        return
+      }
+      wtList.innerHTML=note(res.total+' worktree'+(res.total>1?'s':'')+' lié'+(res.total>1?'s':'')+' · '+res.eligible+' retirable'+(res.eligible>1?'s':'')+' sans risque.')+
+        res.rows.map((r,i)=>'<div class="detail"><span><strong>'+esc(r.projectName)+'</strong> · '+esc(r.branch)+' <small>'+esc(r.path)+'</small><br><small>'+esc(r.reason)+'</small></span>'+
+          (r.eligible?'<button type="button" class="bt outlined small" data-clean-wt="'+i+'">Retirer</button>':'')+'</div>').join('')
+      for(const b of all('[data-clean-wt]',wtList))b.onclick=async()=>{
+        const row=res.rows[Number(b.dataset.cleanWt)]
+        if(!row)return
+        if(!await askDialog('Retirer ce worktree ?',row.path+' ('+row.branch+') est propre et fusionné. Le dossier sera retiré sans forcer.','Retirer'))return
+        b.disabled=true
+        try{
+          await api.storageMaintenance({action:'cleanWorktree',projectId:row.projectId,path:row.path})
+          toast('Worktree retiré : '+row.branch)
+          await loadWorktrees()
+        }catch(e){b.disabled=false;fail(e)}
+      }
+    }catch(e){
+      if(wtList.isConnected)wtList.innerHTML=errorHtml(e)
+    }finally{wtBtn.disabled=false}
+  }
+  wtBtn.onclick=()=>loadWorktrees()
   async function draw(){
     const scope=scopeSelect.value
     const global=scope==='all'
