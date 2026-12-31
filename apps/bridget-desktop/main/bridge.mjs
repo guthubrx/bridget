@@ -633,6 +633,9 @@ export class Bridge {
     this.cacheRoot=cacheRoot
     this.store=store;this.binary=binary;this.cli=cli;this.emit=emit;this.env=env;this.links=new Map()
     this.activeRoots=new Map()
+    this._rosterPending=null
+    this._subagentsCache=new Map()
+    this._subagentsPending=new Map()
     this.trackingChanges=new Map()
     this.addressSession=randomUUID()
     this.addressChanges=new Map()
@@ -706,8 +709,13 @@ export class Bridge {
   async rosterRows(p,maxAge){
     this.assert(p)
     const saved=this.roster
-    const rows=maxAge&&saved&&Date.now()-saved.time<maxAge?saved.rows:await this.read(p,['agents','--global','--json'])
-    if(rows!==saved?.rows)this.roster={rows,time:Date.now()}
+    if(maxAge&&saved&&Date.now()-saved.time<maxAge)return list(saved.rows)
+    if(!this._rosterPending){
+      this._rosterPending=this.read(p,['agents','--global','--json'])
+        .then(rows=>{this.roster={rows,time:Date.now()};return rows})
+        .finally(()=>{this._rosterPending=null})
+    }
+    const rows=await this._rosterPending
     return list(rows)
   }
   async directory(p,all=false,maxAge=0,recipient) {
@@ -1032,6 +1040,14 @@ export class Bridge {
   async subagents(p,query={}){
     if(query.contact!==undefined)return contactHistory(this,p,query,archivePage)
     this.assert(p)
+    const isListOnly=!query.mission
+    const cacheKey=p.id+':'+(p.identity||'')
+    if(isListOnly){
+      const cached=this._subagentsCache.get(cacheKey)
+      if(cached&&Date.now()-cached.time<3000)return cached.links
+      const inFlight=this._subagentsPending.get(cacheKey)
+      if(inFlight)return inFlight
+    }
     const contacts=this.store.all("SELECT id,address,name FROM agents WHERE project=? AND kind='contact'",p.id)
     const jobs=this.store.all(`SELECT DISTINCT j.task,j.child,
       CASE j.kind WHEN 'delegate' THEN substr(json_extract(j.payload,'$.question'),1,120) END AS 'by',
@@ -1039,13 +1055,25 @@ export class Bridge {
       FROM jobs j JOIN threads t ON t.id=j.thread WHERE j.project=? AND j.task IS NOT NULL AND j.child IS NOT NULL
       AND (j.phase NOT IN ('cancelled','failed','refused','finished') OR j.ended>?)`,p.id,Date.now()-dayLong*1000)
     if(!contacts.length&&!jobs.length)return []
-    // Les travaux actifs d'abord : une rafale de missions closes ne les cache pas.
-    const [page,recent,roster]=await Promise.all([this.read(p,['task','list','--state','active','--limit','100','--json']),
-      this.read(p,['task','list','--state','all','--limit','100','--json']).catch(()=>({})),this.directory(p)])
-    this.assert(p)
-    const tasks=[...list(page.items),...list(recent.items)]
-    const links=childLinks(tasks,contacts,jobs,roster)
-    if(!query.mission)return links
+    const fetchList=async()=>{
+      // Les travaux actifs d'abord : une rafale de missions closes ne les cache pas.
+      const [page,recent,roster]=await Promise.all([
+        this.read(p,['task','list','--state','active','--limit','100','--json']),
+        this.read(p,['task','list','--state','all','--limit','100','--json']).catch(()=>({})),
+        this.directory(p,false,10000)
+      ])
+      this.assert(p)
+      const tasks=[...list(page.items),...list(recent.items)]
+      const links=childLinks(tasks,contacts,jobs,roster)
+      this._subagentsCache.set(cacheKey,{links,time:Date.now()})
+      return {tasks,links}
+    }
+    if(isListOnly){
+      const req=fetchList().then(r=>r.links).finally(()=>{this._subagentsPending.delete(cacheKey)})
+      this._subagentsPending.set(cacheKey,req)
+      return req
+    }
+    const {tasks,links}=await fetchList()
     // Le navigateur ne choisit jamais une adresse de journal. Refaire le
     // rattachement au projet à chaque lecture, y compris pour la suite.
     const link=links.find(l=>l.id===query.mission&&l.agent===query.parent)

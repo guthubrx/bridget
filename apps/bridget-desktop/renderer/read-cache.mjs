@@ -20,6 +20,28 @@ const TREE_COLLECTIONS=[
   ['agentLabels',r=>r.agent+':'+r.label]
 ]
 
+export function splitStableMarkdownBlocks(text){
+  const src=String(text||'')
+  if(!src)return []
+  const lines=src.split('\n')
+  const blocks=[]
+  let cur=[]
+  let fence=null
+  for(const line of lines){
+    const m=/^\s*(`{3,}|~{3,})/.exec(line)
+    if(m){
+      const marker=m[1][0]
+      if(!fence)fence={marker,len:m[1].length}
+      else if(fence.marker===marker&&m[1].length>=fence.len&&/^\s*(?:`{3,}|~{3,})\s*$/.test(line))fence=null
+    }
+    if(!fence&&line.trim()===''){
+      if(cur.length){blocks.push(cur.join('\n'));cur=[]}
+    }else cur.push(line)
+  }
+  if(cur.length)blocks.push(cur.join('\n'))
+  return blocks
+}
+
 export function applyChunkDelta(previousText='',event){
   const prev=typeof previousText==='string'?previousText:''
   if(!event||typeof event!=='object')return {text:prev,gap:false}
