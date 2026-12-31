@@ -52,7 +52,7 @@ function conversation(row,name,key){
   for(const m of order){
     if(silent.has(m.id)||hidden.has(m.id))continue
     const mine=m.role==='user'||m.agentMail
-    const job=jobs.get(m.job),split=activity.get(m.job)
+    const split=activity.get(m.job),job=split?.displayJob??jobs.get(m.job)
     const prior=split?.before.get(m.id)
     if(prior?.length)lines.push(['before-'+m.id,'<div class="tileProgress transcript">'+steps(job,prior,m.id)+'</div>'])
     const current=mine&&job&&(split?split.last===m.id:!m.meta?.during)

@@ -252,7 +252,9 @@ function recordedSteps(j,events,{key=j.key,live=false,header='',overview=false}=
 }
 function publicActivity(j){
   if(!j)return ''
-  const events=wholeNotes(echo.activity.get(j.key)?.tail??j.events)
+  const split=echo.activity.get(j.key)
+  if(split)j=split.displayJob
+  const events=wholeNotes(split?.tail??j.events)
   const {reported:reportedDuration,milliseconds}=turnDuration(j)
   const dt=duration(milliseconds)
   const times=j.ended?'<time>'+time(j.started)+' à '+time(j.ended)+'</time>':''

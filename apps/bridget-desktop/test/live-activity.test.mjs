@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { echoes } from '../renderer/echoes.mjs'
 import { Store } from '../main/store.mjs'
 import { family, shortLabel } from '../main/story.mjs'
 
@@ -105,5 +106,38 @@ describe('durée du tour',()=>{
     assert.deepEqual(turnDuration({started,ended:null,details},started+12*3600000),
       {reported:false,milliseconds:12*3600000})
     assert.deepEqual(turnDuration({started,ended,details:{duration:-1}}),{reported:false,milliseconds:62*60000})
+  })
+})
+
+describe('durée au pied de la demande visible',()=>{
+  const first=Date.parse('2026-12-30T20:24:33+01:00')
+  const last=Date.parse('2026-12-31T04:30:16+01:00')
+  const now=Date.parse('2026-12-31T04:31:54+01:00')
+  const job={key:'a',kind:'mission',started:first,details:{duration:29100}}
+  const ask=(time,during,extra={})=>({id:time,role:'user',time,job:job.key,meta:{during,...extra}})
+  const messages=[ask(first),ask(last-33000,'now'),ask(last,'now'),ask(last+15000,'next')]
+  it('repart de la dernière intervention immédiate sans toucher au reçu ni aux autres missions',async()=>{
+    const {turnDuration}=await import('../renderer/timings.mjs')
+    const {activity}=echoes({messages,jobs:[job,{...job,key:'b'}]})
+    const part=activity.get('a')
+    assert.equal(part.last,last)
+    assert.equal(part.displayJob.started,last)
+    assert.deepEqual(turnDuration(part.displayJob,now),{reported:false,milliseconds:98000})
+    assert.equal(activity.has('b'),false)
+    assert.equal(job.started,first)
+    assert.equal(job.details.duration,29100)
+  })
+  it('après la réponse garde les bornes du passage même si le moteur annonce un temps plus court',async()=>{
+    const {turnDuration}=await import('../renderer/timings.mjs')
+    const finished={...job,ended:now,details:{duration:12}}
+    const {activity}=echoes({jobs:[finished],messages:[...messages,ask(now+1,'now')]})
+    assert.deepEqual(turnDuration(activity.get('a').displayJob),{reported:false,milliseconds:98000})
+    assert.equal(finished.details.duration,12)
+  })
+  it('une attente, une copie et une date absente ou antérieure ne changent rien',()=>{
+    const view={jobs:[job],messages:[ask(first),ask(last,'next'),ask(last+1,'now',{copied:true}),
+      ask(first-1,'now'),ask(NaN,'now'),{...ask(last+2,'now'),role:'assistant'}]}
+    assert.equal(echoes(view).activity.size,0)
+    assert.equal(echoes({jobs:[{...job,kind:'message'}],messages}).activity.size,0)
   })
 })
