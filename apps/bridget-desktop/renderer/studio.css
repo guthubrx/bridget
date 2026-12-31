@@ -462,3 +462,16 @@ body:not(.browser) #diffusion header{padding-left:88px}
 /* Laisser le navigateur différer la mise en page des longues réponses
    hors écran et conserver leur hauteur dès la première lecture. */
 .feed .transcript>article[data-message]:nth-last-child(n+7),.tileHistory>.tileLine:nth-last-child(n+7){content-visibility:auto;contain-intrinsic-block-size:auto 240px}
+
+/* Vague 3 : barre d'annotation de plage de lignes et liste des points de reprise Git. */
+.codeAnnotBar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--border);background:var(--surface);flex-wrap:wrap}
+.codeAnnotRef{font:600 .75rem/1.2 var(--mono);padding:3px 7px;border-radius:6px;background:var(--tint);color:var(--accent);white-space:nowrap}
+.codeAnnotBar input{flex:1 1 180px;min-width:0;min-height:30px;padding:4px 9px;font:inherit;font-size:.8125rem;color:var(--text);background:var(--canvas,var(--bg));border:1px solid var(--border);border-radius:7px}
+.codeAnnotBar input:focus{outline:2px solid var(--accent);outline-offset:0}
+.cpList{display:grid;gap:6px;max-height:28dvh;overflow:auto}
+.cpItem{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--canvas,var(--bg));color:var(--text);text-align:left;cursor:pointer;font:inherit;font-size:.8125rem}
+.cpItem:hover,.cpItem.isActive{border-color:var(--accent);background:var(--tint)}
+.cpItem>span{display:grid;gap:2px;min-width:0}
+.cpItem small{color:var(--muted);font-size:.75rem}
+.cpBadge{font-size:.75rem;padding:2px 8px;border-radius:999px;background:var(--surface-2,var(--surface));color:var(--muted);white-space:nowrap}
+.cpBadge.changed{background:var(--tint);color:var(--accent);font-weight:600}

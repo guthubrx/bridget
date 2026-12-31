@@ -93,7 +93,7 @@ export class Devices {
 
 const appManifest='<link rel="manifest" href="./bridget.webmanifest" crossorigin="use-credentials">'
 const appAssets=new Set(['bridget.webmanifest','bridget-192.png','bridget-512.png'])
-const policy="default-src 'none'; manifest-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
+const policy="default-src 'none'; manifest-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
 const pairingPage=label=>`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Accès au bureau Bridget</title>
 <link rel="icon" type="image/svg+xml" href="${logoPath}">${appManifest}
 <style>html{font:16px/1.5 system-ui;color-scheme:light dark}body{display:grid;place-items:center;margin:0;min-height:100dvh;background:light-dark(#f5f6fb,#161722);color:light-dark(#25283b,#fafaff)}

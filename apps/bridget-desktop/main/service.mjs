@@ -24,6 +24,7 @@ import { Links,suggest } from './links.mjs'
 import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.mjs'
 import { normalizeRetentionDays, normalizeStepDeleteDays, normalizeAutoSettleDays, optimizeFts, runRetention, storageStatus } from './retention.mjs'
 import { inspectWorktrees, cleanWorktree } from './worktree-cleanup.mjs'
+import { captureCheckpoint, diffCheckpoint, listCheckpoints, pruneCheckpoints, restoreCheckpoint } from './git-checkpoints.mjs'
 import { compactJobEvents } from './sync-delta.mjs'
 
 const MAX_COMPACT_BODY_CHARS=65536
@@ -724,6 +725,16 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),
     folder:({id,path})=>workspace.list(project(id),path),
     diff:({id})=>workspace.diff(project(id)),
+    gitCheckpoints:async({id,thread='',turn='',phase='before',action='list',confirmed=false}={})=>{
+      const p=project(id)
+      requireThat(['list','capture','diff','restore','prune'].includes(action),'Action de point de reprise inconnue.')
+      if(action==='list')return listCheckpoints({root:p.root,thread})
+      if(action==='diff')return diffCheckpoint({root:p.root,thread,turn})
+      if(action==='prune')return pruneCheckpoints({root:p.root})
+      requireThat(!p.settings?.readOnly,'Ce projet est en lecture seule.')
+      if(action==='capture')return captureCheckpoint({root:p.root,thread,turn,phase})
+      return restoreCheckpoint({root:p.root,thread,turn,phase,confirmed:confirmed===true})
+    },
     terminal:({id,cols,rows})=>{
       requireThat(!draining&&!stopping,'Fermeture des terminaux en cours.')
       return workspace.terminal(project(id),Math.max(10,Math.min(500,cols|0)),Math.max(3,Math.min(200,rows|0)),safeEmit)

@@ -42,7 +42,7 @@ const threadFieldByCommand=new Map([
 const READ_ONLY_TREE_COMMANDS=new Set([
   'tree','archivedAgents','thread','messageBody','stations','changes','list','findMessages','steps','stepDetail','story','shownImages',
   'piece','pieceData','piecePreview','pieceThumb','receipt','inbox','questions','subagents','models','directory','types',
-  'folders','advisors','overview','diagnostics','readCode','diff','codeReceipt','publication','publicationInfo',
+  'folders','advisors','overview','diagnostics','readCode','diff','gitCheckpoints','codeReceipt','publication','publicationInfo',
   'resultCatalogue','preview','markPicture','archiveList','profileWakeInfo','migrationPreview','limitInfo',
   'profileMailbox','browser','browserAccess','subscription','view','layouts','deviceCode','speak','voices'
 ])
