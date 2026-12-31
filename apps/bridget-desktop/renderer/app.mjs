@@ -1,6 +1,6 @@
 import {refreshBatch,measureFrame} from './timings.mjs'
 import { visibleThread,rememberThread,anticipated } from './tiles.mjs'
-import { adoptThread } from './client.mjs'
+import { adoptThread,rememberTree } from './client.mjs'
 import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
 import {startDiffusion,sharing} from './diffusion.mjs'
@@ -26,6 +26,7 @@ import { openOutbox,drainOutbox,resumeOutbox } from './outbox.mjs'
 import { keepEdits } from './documents.mjs'
 import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,panePage,tileEvent } from './mosaic.mjs'
 import { startFollowVoice } from './follow-voice.mjs'
+import { applyTreeResponse,applyThreadResponse,readCachedTree,writeCachedTree,readCachedThread,writeCachedThread } from './read-cache.mjs'
 
 let refreshEpoch=0, reloadEpoch=0
 let lastContact=Date.now()
@@ -49,13 +50,32 @@ function markOffline(){
   navigation()
   header()
 }
-async function refresh({keepRevision=false}={}){
+async function refresh({keepRevision=false,forceFull=false}={}){
   const rev=++refreshEpoch
   const prevRevision=s.revision
-  const {view:_view,...tree}=await api.tree()
+  const sinceRevision=!forceFull&&s.revision&&Array.isArray(s.agents)&&s.agents.length?s.revision:undefined
+  let resp=await api.tree(sinceRevision?{sinceRevision}:{})
   if(rev!==refreshEpoch)return
+  let applied=applyTreeResponse(s,resp)
+  if(applied.applied==='mismatch'){
+    resp=await api.tree({})
+    if(rev!==refreshEpoch)return
+    applied=applyTreeResponse(s,resp)
+  }
+  if(applied.applied==='unchanged'){
+    if(!keepRevision&&applied.data?.revision)s.revision=applied.data.revision
+    availability(s.f?.offline||null)
+    header()
+    controls()
+    fit()
+    return
+  }
+  const {view:_view,...tree}=applied.data
   Object.assign(s,tree)
   if(keepRevision&&prevRevision)s.revision=prevRevision
+  if(browser&&stations?.outboxOwner&&current?.id&&!s.offline){
+    void writeCachedTree(stations.outboxOwner,current.id,s)
+  }
   availability(s.f?.offline||tree.offline)
   s.p=project(s.p?.id)||null
   for(const p of s.projects)if(!enabled('bridget',p)){s.children.delete(p.id);observed.delete(p.id);s.online.delete(p.id)}
@@ -78,8 +98,13 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   const requestedPage=()=>pendingPages.get(before)??before.waitingPage?.offset??0
   const offset=requestedPage()
   const stale=()=>before!==s.f||epoch!==viewEpoch||token!==reloadEpoch&&(!resetDraft||offset!==requestedPage())
-  let f
-  try{f=await api.thread({id:before.id,waitingOffset:offset})}
+  const canDelta=!end&&!before.hasNewer&&!before.offline&&before.deltaDigests&&offset===(before.waitingPage?.offset??0)
+  let raw,f
+  try{
+    raw=await api.thread({id:before.id,waitingOffset:offset,compactEvents:true,...(canDelta?{deltaFrom:before.deltaDigests}:{})})
+    f=applyThreadResponse(before,raw)
+    if(!f)f=await api.thread({id:before.id,waitingOffset:offset,compactEvents:true})
+  }
   catch(error){
     if(stale())return
     pendingPages.delete(before)
@@ -87,6 +112,12 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   }
   if(stale())return
   if(f?.id!==before.id||current?.id&&current.id!==f.hostStation)throw Error('Impossible de confirmer le poste de cette conversation.')
+  if(raw?.unchanged===true&&!resetDraft){
+    s.f=f
+    availability(f.offline)
+    if(switching&&sameTree(f)){header();controls();fit()}
+    return
+  }
   if(before.generation!==f.generation){
     s.streams.clear()
   }else if(before.hasNewer&&!end){
@@ -111,6 +142,7 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   if(before.openedMark===f.unread_mark&&before.openedMark)f.openedMark=before.openedMark
   s.f=f
   rememberThread(f)
+  if(browser&&stations?.outboxOwner&&current?.id)void writeCachedThread(stations.outboxOwner,current.id,f)
   availability(f.offline)
   if(resetDraft)mountComposer()
   else reconcileDraft(f)
@@ -167,7 +199,18 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   const early=!visible&&id&&(fromAgent||layout)&&!link&&!passage&&!restoring&&!receipt&&anticipated(id)
   const prepared=early&&await early
   if(ticket!==viewEpoch)return
-  const f=visible||prepared?adoptThread(visible||prepared):id?await api.thread({id,restoring,...(link||passage?{around:link?.message||passage||null}:panePage(id))}):null
+  let f=visible||prepared?adoptThread(visible||prepared):null
+  if(!f&&id){
+    const reqParams={id,restoring,compactEvents:true,...(link||passage?{around:link?.message||passage||null}:panePage(id))}
+    try{f=await api.thread(reqParams)}
+    catch(err){
+      if(browser&&!link&&!passage&&stations?.outboxOwner&&current?.id){
+        const cached=await readCachedThread(stations.outboxOwner,current.id,id)
+        if(cached)f={...cached,offline:Date.now()}
+      }
+      if(!f)throw err
+    }
+  }
   if(ticket!==viewEpoch)return
   if(restoring&&f?.missing&&f.id===id){
     if(browser)history.replaceState(null,'',location.pathname+location.search)
@@ -222,6 +265,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   s.p=next||null
   s.f=f
   if(!visible&&!passage&&!link)rememberThread(f)
+  if(f&&browser&&stations?.outboxOwner&&current?.id&&!passage&&!link)void writeCachedThread(stations.outboxOwner,current.id,f)
   // Une restauration ou un rafraîchissement ne consomme pas le rappel manuel.
   if(f&&!restoring&&f.unread_mark)f.openedMark=f.unread_mark
   syncPanes(layout,restoring,priorId)
@@ -300,12 +344,13 @@ function refreshRoles(){
   rolesAt=Date.now()
   go('loadAdvisors').catch(()=>{})
 }
-async function refreshChildren(){
+async function refreshChildren({force=false}={}){
   refreshRoles()
   const p=s.p
-  if(!enabled('bridget',p)||!p||s.stopping||s.offline)return
+  if(!enabled('bridget',p)||!p||s.stopping||s.offline||document.hidden)return
   const time=Date.now()
-  if(time-(observed.get(p.id)||0)<20000)return
+  const minInterval=browser&&streamLive()?90000:20000
+  if(!force&&time-(observed.get(p.id)||0)<minInterval)return
   observed.set(p.id,time)
   const rows=await api.subagents({id:p.id}).catch(()=>[])
   if(observed.get(p.id)!==time||s.stopping||!enabled('bridget',project(p.id)))return
@@ -335,9 +380,21 @@ function poll(){
     schedulePoll(limitedUntil-Date.now())
     return
   }
-  refreshChildren()
+  if(document.hidden){
+    if(browser&&streamLive()&&!s.offline)return
+    schedulePoll(15000)
+    return
+  }
   if(stations){
-    if(!document.hidden&&!s.sending)api.changes().then(v=>{
+    // Quand le flux temps réel (WS ou SSE) est sain en navigateur, supprimer le polling périodique
+    // toutes les 15-20 s ; garder un filet de sécurité discret à 120 s.
+    if(browser&&streamLive()&&!s.offline){
+      flushOutbox()
+      schedulePoll(120000)
+      return
+    }
+    refreshChildren()
+    if(!s.sending)api.changes().then(v=>{
       if(s.noTree){location.reload();return}
       if(v.revision!==s.revision||s.offline||limitedUntil>lastContact)changed({type:'remote-change'})
       else lastContact=Date.now()
@@ -348,15 +405,11 @@ function poll(){
       markOffline()
       if(s.screen&&s.screen!=='tools')doAction('paintOverview',{top:$('#overview').scrollTop})
     })
-    // Tant que le flux temps réel SSE est actif et le poste en ligne, espacer le filet de sécurité à 15 s.
-    if(browser&&streamLive()&&!s.offline){
-      schedulePoll(document.hidden?30000:15000)
-      return
-    }
     const live=s.f?.messages.some(m=>activeTurn(m.meta?.status))||s.f?.jobs.some(j=>!done(j)&&Date.now()-j.started<10*60000)
-    schedulePoll(document.hidden?6000:live?700:2500)
+    schedulePoll(live?700:2500)
     return
   }
+  refreshChildren()
   const jobs=s.jobs.filter(j=>j.kind!=='local'&&enabled('bridget',project(j.project))&&j.phase!=='emitted')
   readReceipts(jobs,async j=>{
     if(s.stopping||!enabled('bridget',project(j.project)))return false
@@ -417,11 +470,37 @@ async function start(){
   setAsker(askDialog,()=>s.prefs?.confirmStop===true)
   await initialize()
   if(browser)openOutbox(stations?.outboxOwner,current?.id)
-  try{Object.assign(s,await api.tree())}
+  let hydratedTree=false
+  if(browser&&stations?.outboxOwner&&current?.id){
+    const cachedTree=await readCachedTree(stations.outboxOwner,current.id)
+    if(cachedTree&&Array.isArray(cachedTree.agents)){
+      Object.assign(s,cachedTree)
+      rememberTree(cachedTree)
+      hydratedTree=true
+    }
+  }
+  try{
+    const resp=await api.tree(hydratedTree&&s.revision?{sinceRevision:s.revision}:{})
+    const applied=applyTreeResponse(s,resp)
+    if(applied.applied==='mismatch'){
+      Object.assign(s,await api.tree({}))
+    }else if(applied.applied==='delta'||applied.applied==='full'){
+      Object.assign(s,applied.data)
+    }else if(applied.applied==='unchanged'&&applied.data?.revision){
+      s.revision=applied.data.revision
+    }
+    if(browser&&stations?.outboxOwner&&current?.id&&!s.offline){
+      void writeCachedTree(stations.outboxOwner,current.id,s)
+    }
+  }
   catch(e){
-    if(!stations?.measurements||current?.local)throw e
-    s.noTree=true
-    s.offline=Date.now()
+    if(hydratedTree){
+      s.offline=Date.now()
+    }else{
+      if(!stations?.measurements||current?.local)throw e
+      s.noTree=true
+      s.offline=Date.now()
+    }
   }
   availability(s.offline)
   const initial={...s.view}
@@ -489,7 +568,13 @@ async function start(){
     }
   })
   document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden&&!s.screen&&s.f&&!s.offline)reload({background:true}).catch(fail)
+    if(!document.hidden){
+      if(!s.screen&&!s.offline){
+        if(s.f)reload({background:true}).catch(fail)
+        else refresh().catch(fail)
+      }
+      schedulePoll(browser&&streamLive()?120000:1200)
+    }
   })
   if(browser){
     window.addEventListener('storage',e=>{if(e.key?.startsWith('bridget.envois.'))renderConversation()})

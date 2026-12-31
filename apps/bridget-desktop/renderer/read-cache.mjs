@@ -1,0 +1,262 @@
+// Cache de lecture persistant (IndexedDB) et fusion des deltas réseau.
+// Isolé du coffre cryptographique (bridget-coffre) et de la boîte d'envoi (localStorage).
+
+const DB_NAME='bridget-bureau-cache-v1'
+const DB_VERSION=1
+const MAX_THREADS_PER_STATION=20
+const CACHE_TTL_MS=7*24*3600*1000
+
+const TREE_COLLECTIONS=[
+  ['projects',r=>r.id],
+  ['businessProjects',r=>r.id],
+  ['groups',r=>r.id],
+  ['labels',r=>r.id],
+  ['agents',r=>r.id],
+  ['snoozed',r=>r.id],
+  ['alerts',r=>r.id],
+  ['jobs',r=>r.key],
+  ['recent',r=>r.key],
+  ['agentLabels',r=>r.agent+':'+r.label]
+]
+
+export function applyChunkDelta(previousText='',event){
+  const prev=typeof previousText==='string'?previousText:''
+  if(!event||typeof event!=='object')return {text:prev,gap:false}
+  if(typeof event.delta==='string'&&Number.isSafeInteger(event.offset)&&event.offset>=0){
+    if(event.offset===prev.length)return {text:prev+event.delta,gap:false}
+    if(event.offset<prev.length)return {text:prev.slice(0,event.offset)+event.delta,gap:false}
+    return {text:prev,gap:true}
+  }
+  if(typeof event.text==='string')return {text:event.text,gap:false}
+  return {text:prev,gap:false}
+}
+
+export function applyTreeResponse(current,response){
+  if(!response||typeof response!=='object')return {applied:'mismatch',data:null}
+  if(response.unchanged===true){
+    if(!current?.revision||!Array.isArray(current.agents))return {applied:'mismatch',data:null}
+    return {applied:'unchanged',data:{revision:response.revision||current.revision}}
+  }
+  if(response.delta===true){
+    if(!current?.revision||response.baseRevision!==current.revision||!response.patch)return {applied:'mismatch',data:null}
+    const next={}
+    const colPatches=response.patch.collections||{}
+    for(const [name,keyOf] of TREE_COLLECTIONS){
+      const patch=colPatches[name]
+      if(!patch)continue
+      const prevArr=Array.isArray(current[name])?current[name]:[]
+      const removed=new Set(patch.remove||[])
+      const map=new Map()
+      const order=[]
+      for(const item of prevArr){
+        const k=keyOf(item)
+        if(removed.has(k))continue
+        map.set(k,item)
+        order.push(k)
+      }
+      for(const item of patch.upsert||[]){
+        const k=keyOf(item)
+        if(!map.has(k))order.push(k)
+        map.set(k,item)
+      }
+      const finalOrder=Array.isArray(patch.order)?patch.order:order
+      const out=[]
+      for(const k of finalOrder){
+        const item=map.get(k)
+        if(item!==undefined)out.push(item)
+      }
+      next[name]=out
+    }
+    if(response.patch.fields){
+      for(const [k,v] of Object.entries(response.patch.fields))next[k]=v
+    }
+    next.revision=response.revision
+    return {applied:'delta',data:next}
+  }
+  return {applied:'full',data:response}
+}
+
+export function applyThreadResponse(before,response){
+  if(!response||typeof response!=='object')return response
+  if(response.unchanged===true){
+    if(!before||before.id!==response.id)return null
+    return {
+      ...before,
+      ...(response.treeRevision?{treeRevision:response.treeRevision}:{}),
+      ...(response.deltaDigests?{deltaDigests:response.deltaDigests}:{})
+    }
+  }
+  if(response.delta===true){
+    if(!before||before.id!==response.id)return null
+    const messages=Array.isArray(response.appendedMessages)&&response.appendedMessages.length
+      ?(before.messages||[]).concat(response.appendedMessages)
+      :(before.messages||[])
+    const jobs=Array.isArray(response.jobs)?response.jobs:(before.jobs||[])
+    const meta=response.meta&&typeof response.meta==='object'?response.meta:{}
+    return {
+      ...before,
+      ...meta,
+      id:response.id,
+      hostStation:response.hostStation??before.hostStation,
+      ...(response.treeRevision?{treeRevision:response.treeRevision}:{}),
+      messages,
+      jobs,
+      ...(response.deltaDigests?{deltaDigests:response.deltaDigests}:{})
+    }
+  }
+  return response
+}
+
+export function isCacheableThread(row){
+  if(!row||typeof row!=='object'||!row.id)return false
+  if(row.offline||row.archived||row.hasNewer)return false
+  if(row.silenioProtected===true||row.silenioActiveHandle===true)return false
+  return true
+}
+
+let dbPromise=null
+function hasIdb(){
+  return typeof globalThis.indexedDB==='object'&&typeof globalThis.indexedDB?.open==='function'
+}
+function openDb(){
+  if(!hasIdb())return Promise.resolve(null)
+  if(dbPromise)return dbPromise
+  dbPromise=new Promise(resolve=>{
+    try{
+      const req=globalThis.indexedDB.open(DB_NAME,DB_VERSION)
+      req.onupgradeneeded=()=>{
+        const db=req.result
+        if(!db.objectStoreNames.contains('trees'))db.createObjectStore('trees',{keyPath:'key'})
+        if(!db.objectStoreNames.contains('threads')){
+          const store=db.createObjectStore('threads',{keyPath:'key'})
+          store.createIndex('by_scope','scope',{unique:false})
+        }
+      }
+      req.onsuccess=()=>resolve(req.result)
+      req.onerror=()=>{dbPromise=null;resolve(null)}
+      req.onblocked=()=>{dbPromise=null;resolve(null)}
+    }catch{dbPromise=null;resolve(null)}
+  })
+  return dbPromise
+}
+function txRequest(req){
+  return new Promise((resolve,reject)=>{
+    req.onsuccess=()=>resolve(req.result)
+    req.onerror=()=>reject(req.error)
+  })
+}
+const scopeOf=(owner,station)=>owner&&station?owner+':'+station:null
+
+export async function readCachedTree(owner,station){
+  const scope=scopeOf(owner,station)
+  if(!scope)return null
+  const db=await openDb()
+  if(!db)return null
+  try{
+    const tx=db.transaction('trees','readonly')
+    const row=await txRequest(tx.objectStore('trees').get(scope))
+    if(!row||!row.data||Date.now()-(row.savedAt||0)>CACHE_TTL_MS)return null
+    return row.data
+  }catch{return null}
+}
+
+export async function writeCachedTree(owner,station,tree){
+  const scope=scopeOf(owner,station)
+  if(!scope||!tree||tree.offline||!Array.isArray(tree.agents))return false
+  const db=await openDb()
+  if(!db)return false
+  try{
+    const snapshot={
+      revision:tree.revision||null,
+      station:tree.station||null,
+      projects:tree.projects||[],
+      businessProjects:tree.businessProjects||[],
+      groups:tree.groups||[],
+      labels:tree.labels||[],
+      agentLabels:tree.agentLabels||[],
+      agents:tree.agents||[],
+      snoozed:tree.snoozed||[],
+      alerts:tree.alerts||[],
+      jobs:tree.jobs||[],
+      recent:tree.recent||[],
+      prefs:tree.prefs||{},
+      view:tree.view||{},
+      launch:Boolean(tree.launch),
+      marks:tree.marks||{},
+      silenio:tree.silenio||null,
+      uploadRoomV1:Boolean(tree.uploadRoomV1)
+    }
+    const tx=db.transaction('trees','readwrite')
+    await txRequest(tx.objectStore('trees').put({key:scope,owner,station,savedAt:Date.now(),revision:snapshot.revision,data:snapshot}))
+    return true
+  }catch{return false}
+}
+
+export async function readCachedThread(owner,station,threadId){
+  const scope=scopeOf(owner,station)
+  if(!scope||!threadId)return null
+  const db=await openDb()
+  if(!db)return null
+  try{
+    const tx=db.transaction('threads','readonly')
+    const row=await txRequest(tx.objectStore('threads').get(scope+':'+threadId))
+    if(!row||!row.data||Date.now()-(row.savedAt||0)>CACHE_TTL_MS)return null
+    if(!isCacheableThread(row.data))return null
+    return row.data
+  }catch{return null}
+}
+
+export async function deleteCachedThread(owner,station,threadId){
+  const scope=scopeOf(owner,station)
+  if(!scope||!threadId)return
+  const db=await openDb()
+  if(!db)return
+  try{
+    const tx=db.transaction('threads','readwrite')
+    await txRequest(tx.objectStore('threads').delete(scope+':'+threadId))
+  }catch{/* ignore */}
+}
+
+export async function writeCachedThread(owner,station,thread){
+  const scope=scopeOf(owner,station)
+  if(!scope||!thread?.id)return false
+  if(!isCacheableThread(thread)){
+    await deleteCachedThread(owner,station,thread.id)
+    return false
+  }
+  const db=await openDb()
+  if(!db)return false
+  try{
+    const now=Date.now()
+    const key=scope+':'+thread.id
+    const tx=db.transaction('threads','readwrite')
+    const store=tx.objectStore('threads')
+    await txRequest(store.put({key,scope,owner,station,threadId:thread.id,savedAt:now,data:thread}))
+    const rows=await txRequest(store.index('by_scope').getAll(scope))
+    const expiredOrExcess=[]
+    const alive=[]
+    for(const item of rows){
+      if(now-(item.savedAt||0)>CACHE_TTL_MS)expiredOrExcess.push(item.key)
+      else alive.push(item)
+    }
+    if(alive.length>MAX_THREADS_PER_STATION){
+      alive.sort((a,b)=>(b.savedAt||0)-(a.savedAt||0))
+      for(const extra of alive.slice(MAX_THREADS_PER_STATION))expiredOrExcess.push(extra.key)
+    }
+    for(const dropKey of expiredOrExcess)store.delete(dropKey)
+    return true
+  }catch{return false}
+}
+
+export async function purgeReadCache(){
+  if(!hasIdb())return
+  try{
+    const db=await openDb()
+    if(db){
+      const tx=db.transaction(['trees','threads'],'readwrite')
+      tx.objectStore('trees').clear()
+      tx.objectStore('threads').clear()
+      await new Promise(resolve=>{tx.oncomplete=tx.onerror=tx.onabort=resolve})
+    }
+  }catch{/* ignore */}
+}

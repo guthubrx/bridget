@@ -133,3 +133,21 @@ services(vendor,file=>{
   if(file==='styles.css')return style
   return execFileSync('git',['show','5688e6171b64482a8d8b1b1994b714783a485a9a:crates/bridget-daemon/assets/console/'+file],{cwd:root,encoding:'utf8'})
 })
+
+// Regrouper les feuilles CSS et les bibliothèques IIFE de index.html pour le portail web.
+// Les fichiers d'origine restent intacts pour l'application Electron et les tests unitaires.
+const indexHtml=readFileSync(join(root,'renderer/index.html'),'utf8')
+const cssFiles=[...indexHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"]+)">/g)].map(m=>m[1])
+if(cssFiles.length){
+  const mergedCss=cssFiles.map(rel=>{
+    let text=readFileSync(join(root,'renderer',rel),'utf8')
+    if(!rel.startsWith('vendor/'))text=text.replace(/url\(\s*(['"]?)vendor\//g,'url($1')
+    return '/* '+rel+' */\n'+text
+  }).join('\n')
+  writeFileSync(join(vendor,'app-bundle.css'),mergedCss)
+}
+const vendorScripts=[...indexHtml.matchAll(/<script\s+src="(vendor\/[^"]+\.js)"><\/script>/g)].map(m=>m[1])
+if(vendorScripts.length){
+  const mergedJs=vendorScripts.map(rel=>'/* '+rel+' */\n'+readFileSync(join(root,'renderer',rel),'utf8')).join('\n;\n')
+  writeFileSync(join(vendor,'vendor-bundle.js'),mergedJs)
+}

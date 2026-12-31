@@ -194,8 +194,10 @@ export class History {
     return this.s.all(`SELECT id FROM steps WHERE thread=? AND turn=? AND kind='dynamic_tool'
       AND status='completed' AND label='t3-code.html_render' ORDER BY position,id`,id,turn).map(r=>r.id)
   }
-  detail({id,event,offset}){
-    const row=this.s.one('SELECT bytes AS detail FROM steps JOIN outputs ON hash=detail WHERE thread=? AND id=?',id,event)
+  detail({id,event,turn,seq,offset}){
+    const row=turn!==undefined&&Number.isSafeInteger(seq)
+      ?this.s.one('SELECT bytes AS detail FROM steps JOIN outputs ON hash=detail WHERE thread=? AND turn=? AND position=? ORDER BY id DESC LIMIT 1',id,turn,seq)
+      :this.s.one('SELECT bytes AS detail FROM steps JOIN outputs ON hash=detail WHERE thread=? AND id=?',id,event)
     requireThat(row,'Cette étape ne fait pas partie de cette conversation.')
     // Une page peut parcourir plusieurs champs. La taille est bornée aussi
     // pour les outils qui ont produit un seul très grand bloc de texte.

@@ -2,6 +2,8 @@ import {immediateGesture} from './shortcuts.mjs'
 import {submissionEnvelope} from './envelope.mjs'
 import {guardText} from './secret-text.mjs'
 import {pieceLimit,imageLimit,partSize,downloadSize,checkFileCount,checkPieceSize} from './piece-limits.mjs'
+import {purgeReadCache} from './read-cache.mjs'
+import {createWsTransport} from './ws-client.mjs'
 // Une seule interface. L'adresse réseau et les certificats des postes restent
 // dans le service. Un changement de poste ouvre une nouvelle vue sans rejouer.
 // L’identifiant HTML desktop est également exposé par le navigateur.
@@ -31,15 +33,37 @@ export function takeSentRequest(thread,request){
 // Demandes parties de cette fenêtre dont la réponse n'est pas encore arrivée.
 export const sentRequests=thread=>[...requestsSentHere].filter(([,to])=>to===thread).map(([key])=>key)
 const critical=new Set(['agent','newThread','draft','editThread','removeThread','back','changeTarget','link','transform','send','previewProtected','sendProtected','attachIncoming','intervene','decision','fork','missionDialogue','held','silenioForget','silenioRestoreMessage','silenioSaveScope'])
+export function rememberTree(data){
+  if(!data||typeof data!=='object')return
+  if(data.uploadRoomV1===true)uploadRoomStation=current
+  else if(data.uploadRoomV1===false)uploadRoomStation=null
+  if(Array.isArray(data.agents))for(const a of data.agents)generations.set(a.id,a.generation||0)
+}
 function remember(name,data){
   if(name==='tree'){
-    uploadRoomStation=data.uploadRoomV1===true?current:null
-    for(const a of data.agents)generations.set(a.id,a.generation||0)
+    if(data?.unchanged===true)return data
+    if(data?.delta===true){
+      const fields=data.patch?.fields
+      if(fields&&'uploadRoomV1' in fields)uploadRoomStation=fields.uploadRoomV1===true?current:null
+      for(const a of data.patch?.collections?.agents?.upsert||[])generations.set(a.id,a.generation||0)
+      return data
+    }
+    rememberTree(data)
   }
   if(name==='thread'||name==='newThread'){
-    threads.set(data.id,data.agent)
-    for(const job of data.jobs||[])jobs.set(job.key,data.agent)
-    for(const m of data.messages||[])messages.set(m.id,data.agent)
+    if(data?.unchanged===true)return data
+    if(data?.delta===true){
+      const owner=data.meta?.agent||threads.get(data.id)
+      if(owner){
+        threads.set(data.id,owner)
+        for(const job of data.jobs||[])jobs.set(job.key,owner)
+        for(const m of data.appendedMessages||[])messages.set(m.id,owner)
+      }
+      return data
+    }
+    if(data?.id&&data.agent)threads.set(data.id,data.agent)
+    for(const job of data?.jobs||[])jobs.set(job.key,data.agent)
+    for(const m of data?.messages||[])messages.set(m.id,data.agent)
   }
   if(name==='list')for(const row of data.rows)threads.set(row.id,row.agent)
   return data
@@ -108,12 +132,37 @@ function rememberImage(key,blob){
   previewBytes+=blob.size
   return src
 }
+export function pieceUrl(id,file,{thumb=false,w=384}={}){
+  const params=new URLSearchParams({project:id,file})
+  if(current&&!current.local)params.set('station',current.id)
+  if(thumb){params.set('thumb','1');params.set('w',String(w))}
+  return './piece?'+params.toString()
+}
 export async function pdfBytes(id,file){
+  if(browser){
+    try{
+      const res=await fetch(pieceUrl(id,file),{credentials:'same-origin',redirect:'error'})
+      if(res.ok){
+        const buf=await res.arrayBuffer()
+        const view=new Uint8Array(buf)
+        if(new TextDecoder().decode(view.subarray(0,5))!=='%PDF-')throw Error('PDF non reconnu.')
+        return view
+      }
+    }catch(error){
+      if(error?.message==='PDF non reconnu.')throw error
+    }
+  }
   const {blob}=await original(id,file)
   if(await blob.slice(0,5).text()!=='%PDF-')throw Error('PDF non reconnu.')
   return new Uint8Array(await blob.arrayBuffer())
 }
-export async function picture(id,file){
+export async function picture(id,file,{directUrl=false,thumb=false,w=384}={}){
+  if(browser&&(directUrl||thumb)){
+    const key=pictureKey(id,file)
+    const cached=previews.get(key)
+    if(cached&&!thumb)return cached.src
+    return pieceUrl(id,file,{thumb,w})
+  }
   const key=pictureKey(id,file)
   const cached=previews.get(key)
   if(cached){
@@ -144,7 +193,10 @@ export const interruptedRead='desktop_read_unavailable'
 let checkingSession
 let loggingOut=false
 if(browser)window.addEventListener('submit',event=>{
-  if(!event.defaultPrevented&&event.target.matches('form[action="./logout"]'))loggingOut=true
+  if(!event.defaultPrevented&&event.target.matches('form[action="./logout"]')){
+    loggingOut=true
+    void purgeReadCache()
+  }
 })
 function associated(){
   if(!checkingSession)checkingSession=fetch('./session',{credentials:'same-origin',redirect:'error',
@@ -170,6 +222,7 @@ async function post(path,body,headers,reading=false,retry=false,timeoutMs=0){
     const valid=await associated()
     if(valid===true&&retry)return post(path,body,headers,reading,false)
     if(valid!==false)interrupted(res.status)
+    void purgeReadCache()
     // Une navigation ferme aussi les lectures, délais et composants de la session.
     // Ne pas retirer les nœuds pendant que ses autres réponses sont encore en vol.
     document.body.inert=true
@@ -272,10 +325,23 @@ async function submitOffline({attempted,...params},station){
 }
 function invoke(name,params,station){
   const retry=['stations','changes','tree','thread'].includes(name)
-  return native?(station?native.remote(name,params,station):native[name](params)):
-    post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},
-      retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','readCode','diff'].includes(name)||name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op),
-      retry,name==='receipt'&&params.submission?2000:['queueOffline','voiceFollow'].includes(name)?8000:0)
+  const reading=retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','readCode','diff','pieceThumb'].includes(name)||
+    name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op)
+  const timeoutMs=name==='receipt'&&params.submission?2000:['queueOffline','voiceFollow'].includes(name)?8000:0
+  if(native)return station?native.remote(name,params,station):native[name](params)
+  if(browser&&wsClient?.isConnected()&&!loggingOut&&name!=='uploadPart'&&name!=='upload'){
+    return wsClient.request(name,params,station,timeoutMs).catch(error=>{
+      if(error?.wsUnavailable||(reading&&error?.wsClosed&&!loggingOut)){
+        return post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},reading,retry,timeoutMs)
+      }
+      if(error?.status===429)limitedUntil=Date.now()+60000
+      if(error?.transportInterrupted&&reading){
+        throw Object.assign(Error('Impossible de récupérer les données du Bureau. Vérifiez la connexion puis actualisez la vue.'),{code:interruptedRead,status:0})
+      }
+      throw error
+    })
+  }
+  return post('api',JSON.stringify({name,params,station}),{'Content-Type':'application/json'},reading,retry,timeoutMs)
 }
 // La destination du coffre ne suit jamais une tuile ni un changement de conversation.
 export async function vaultRequest(packet,pick=false){
@@ -433,9 +499,10 @@ export function changeStation(id,thread,layout){
   }
 }
 let readOnly=false
-let sseHealthy=false,sseLastSeen=0
+let sseHealthy=false,sseLastSeen=0,wsClient=null
 export function streamLive(){
   if(!browser)return Boolean(current?.local)
+  if(wsClient?.isConnected())return true
   return sseHealthy&&Date.now()-sseLastSeen<45000
 }
 export function setReadOnly(value){
@@ -451,13 +518,28 @@ export function observePosts(posts){
   const next=selected.join(',')
   if(next===stationList)return
   stationList=next
-  if(browser)refreshStream?.()
-  else native.displayPosts({posts:selected}).catch(()=>{stationList=''})
+  if(browser){
+    if(wsClient?.isConnected()){
+      wsClient.setZones(current&&!current.local?current.id:'',selected)
+    }else{
+      refreshStream?.()
+    }
+  }else native.displayPosts({posts:selected}).catch(()=>{stationList=''})
+}
+function handleUnauthorizedWeb(){
+  if(loggingOut)return
+  void associated().then(valid=>{
+    if(valid!==false)return
+    void purgeReadCache()
+    document.body.inert=true
+    document.documentElement.style.visibility='hidden'
+    location.replace('./deconnecte')
+  })
 }
 function listenWebEvents(onEvent){
-  if(typeof EventSource!=='function'||typeof onEvent!=='function')return ()=>{}
+  if(typeof onEvent!=='function')return ()=>{}
   let es=null,timer=null,stopped=false,backoff=1200
-  const clear=()=>{
+  const clearSse=()=>{
     clearTimeout(timer)
     timer=null
     if(es){
@@ -466,22 +548,39 @@ function listenWebEvents(onEvent){
       es=null
     }
   }
-  const scheduleReconnect=()=>{
-    if(stopped||loggingOut)return
+  const dispatchEvent=data=>{
+    if(!data||typeof data!=='object')return
+    if(data.type==='peer-stream-down'){
+      onEvent(data)
+      if(!current?.local&&data.station===current?.id){
+        const wasHealthy=sseHealthy
+        sseHealthy=false
+        if(wasHealthy)onEvent({type:'stream-disconnected'})
+      }
+      return
+    }
+    if(!data.station||!current?.id||data.station===current.id){
+      sseHealthy=true
+      sseLastSeen=Date.now()
+    }
+    onEvent(data)
+  }
+  const scheduleSseReconnect=()=>{
+    if(stopped||loggingOut||wsClient?.isConnected())return
     clearTimeout(timer)
     const waitMs=backoff
     backoff=Math.min(20000,Math.round(backoff*1.8))
-    timer=setTimeout(()=>{if(!document.hidden)connect()},waitMs)
+    timer=setTimeout(()=>{if(!document.hidden&&!wsClient?.isConnected())connectSse()},waitMs)
   }
-  const connect=()=>{
-    if(stopped||loggingOut)return
-    clear()
+  const connectSse=()=>{
+    if(stopped||loggingOut||wsClient?.isConnected()||typeof EventSource!=='function')return
+    clearSse()
     const params=new URLSearchParams()
     if(current&&!current.local)params.set('station',current.id)
     if(stationList)params.set('zones',stationList)
     const target=params.size?'?'+params.toString():''
     try{es=new EventSource('./events'+target,{withCredentials:true})}
-    catch{sseHealthy=false;scheduleReconnect();return}
+    catch{sseHealthy=false;scheduleSseReconnect();return}
     es.onopen=()=>{
       backoff=1200
       if(!current||current.local){
@@ -492,47 +591,76 @@ function listenWebEvents(onEvent){
     es.onmessage=ev=>{
       let data
       try{data=JSON.parse(ev.data)}catch{return}
-      if(data?.type==='peer-stream-down'){
-        onEvent(data)
-        if(!current?.local&&data.station===current?.id){
-          const wasHealthy=sseHealthy
-          sseHealthy=false
-          if(wasHealthy)onEvent({type:'stream-disconnected'})
-        }
-        return
-      }
-      if(!data?.station||!current?.id||data.station===current.id){
-        sseHealthy=true
-        sseLastSeen=Date.now()
-      }
-      onEvent(data)
+      dispatchEvent(data)
     }
     es.onerror=()=>{
       const wasHealthy=sseHealthy
       sseHealthy=false
-      clear()
-      if(wasHealthy)onEvent({type:'stream-disconnected'})
-      scheduleReconnect()
+      clearSse()
+      if(wasHealthy&&!wsClient?.isConnected())onEvent({type:'stream-disconnected'})
+      scheduleSseReconnect()
     }
   }
+  const wsUrlFor=(station,zones)=>{
+    const u=new URL('./ws',location.href)
+    u.protocol=u.protocol==='https:'?'wss:':'ws:'
+    if(station)u.searchParams.set('station',station)
+    if(zones?.length)u.searchParams.set('zones',zones.join(','))
+    return u.href
+  }
+  wsClient=createWsTransport({
+    urlFor:wsUrlFor,
+    onEvent:dispatchEvent,
+    onUnauthorized:handleUnauthorizedWeb,
+    onStateChange:live=>{
+      if(live){
+        clearSse()
+        backoff=1200
+        if(!current||current.local){
+          sseHealthy=true
+          sseLastSeen=Date.now()
+        }
+      }else if(!stopped&&!loggingOut&&!document.hidden){
+        sseHealthy=false
+        connectSse()
+      }
+    }
+  })
   const onVisible=()=>{
-    if(!stopped&&!document.hidden&&!es)connect()
+    if(stopped)return
+    if(!document.hidden){
+      wsClient?.onVisible()
+      if(!wsClient?.isConnected()&&!es)connectSse()
+    }
   }
   refreshStream=()=>{
+    if(wsClient?.isConnected()){
+      wsClient.setZones(current&&!current.local?current.id:'',stationList?stationList.split(','):[])
+      return
+    }
     clearTimeout(timer)
-    timer=setTimeout(()=>{if(!stopped&&!document.hidden)connect();else clear()},250)
+    timer=setTimeout(()=>{if(!stopped&&!document.hidden&&!wsClient?.isConnected())connectSse();else clearSse()},250)
   }
-  const online=()=>{if(!document.hidden&&!sseHealthy){backoff=1200;connect()}}
+  const online=()=>{
+    if(!document.hidden){
+      wsClient?.onOnline()
+      if(!wsClient?.isConnected()&&!sseHealthy){backoff=1200;connectSse()}
+    }
+  }
   window.addEventListener('online',online)
   document.addEventListener('visibilitychange',onVisible)
-  connect()
+  wsClient.start(current&&!current.local?current.id:'',stationList?stationList.split(','):[])
+  // Si WebSocket ne s'ouvre pas rapidement (ex. proxy sans Upgrade), SSE prend le relais sans délai perceptible.
+  timer=setTimeout(()=>{if(!stopped&&!wsClient?.isConnected()&&!es&&!document.hidden)connectSse()},600)
   return ()=>{
     stopped=true
     refreshStream=null
     sseHealthy=false
     window.removeEventListener('online',online)
     document.removeEventListener('visibilitychange',onVisible)
-    clear()
+    clearSse()
+    wsClient?.stop()
+    wsClient=null
   }
 }
 const web={

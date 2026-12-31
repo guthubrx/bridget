@@ -22,6 +22,7 @@ import { Actions, recentContext, offlineDigest } from './actions.mjs'
 import { Links,suggest } from './links.mjs'
 import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.mjs'
 import { normalizeRetentionDays, runRetention, storageStatus } from './retention.mjs'
+import { compactJobEvents } from './sync-delta.mjs'
 
 const withoutIdentity=({identity:_identity,...row})=>row
 // L’édition d’un brouillon ne change pas la destination. L’inverse est aussi
@@ -109,7 +110,7 @@ export function permission(job,id,choice,shown) {
 
 export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeImmediate=confirm,env,cli,stationLabel,tracer=null,cacheRoot,isTransferActive=null,isClosing,checkpoint}) {
   const s=new Store(join(dir,'desktop.db'))
-  const workspace=new Workspace(s,join(dir,'pieces'))
+  const workspace=new Workspace(s,join(dir,'pieces'),cacheRoot)
   const archive=new Archive({store:s,workspace,binary})
   const silenio=new SilenioClient({dir,store:s,env})
   const initialProbe=silenio.refresh().catch(()=>{})
@@ -135,7 +136,15 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     if(stopping)return
     if(msg.type==='chunk'&&msg.key){
       tracer?.markJobChunk?.(msg.key)
-      if(msg.thread&&typeof msg.text==='string')partials.set(msg.key,{thread:msg.thread,text:msg.text})
+      if(msg.thread){
+        if(typeof msg.delta==='string'&&Number.isSafeInteger(msg.offset)&&msg.offset>=0){
+          const prev=partials.get(msg.key)?.text||''
+          const next=msg.offset===prev.length?prev+msg.delta:msg.offset<prev.length?prev.slice(0,msg.offset)+msg.delta:prev
+          partials.set(msg.key,{thread:msg.thread,text:next})
+        }else if(typeof msg.text==='string'){
+          partials.set(msg.key,{thread:msg.thread,text:msg.text})
+        }
+      }
     }else if(msg.type==='job'&&msg.key){
       tracer?.markJobPhase?.(msg.key,msg.phase)
       if(msg.phase!=='working')partials.delete(msg.key)
@@ -171,19 +180,20 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     if(expected!==undefined)requireThat(expected===choiceOf(s.getThread(id)),
       'Le choix de l’agent ou du modèle a changé. Vérifiez le fil avant de continuer. Aucun message envoyé.')
   }
-  const thread=(id,before,around,waitingOffset)=>{
+  const thread=(id,before,around,waitingOffset,{compactEvents=false}={})=>{
     const row=s.thread(id,before,around,waitingOffset)
     // Une conversation en lecture seule reste consultable après une passation.
     let offlineRecipient=null
     if(!row.archived&&row.custody==='active'){
       try{offlineRecipient=actions.deliveryChoice(id)}catch{ /* pas de remise automatique */ }
     }
-    const jobs=row.jobs.map(publicJob)
+    const mapped=row.jobs.map(publicJob)
+    const jobs=compactEvents?compactJobEvents(mapped):mapped
     for(const job of jobs){
       const partial=partials.get(job.key)
       if(partial?.thread===id&&job.phase==='working'&&job.kind==='local')job.partialText=partial.text
     }
-    return {...row,immediateSend:true,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs,asleep:asleep(row),unread:before||around?[]:s.unread(id)}
+    return {...row,immediateSend:true,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs,silenioProtected:isSilenioProtected(id),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){
@@ -519,7 +529,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     queueOffline:q=>submit(q,'queueOffline',()=>actions.queueOffline(q)),
     list:query=>s.list(query),
-    thread:({id,before,around,restoring,forRemoval,waitingOffset})=>{
+    thread:({id,before,around,restoring,forRemoval,waitingOffset,compactEvents})=>{
       if(restoring&&!s.one('SELECT 1 FROM threads WHERE id=?',id))return {id,missing:true}
       if(forRemoval){
         const {agent,title,project,version,updated}=s.getThread(id)
@@ -527,7 +537,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       }
       // Les fenêtres antérieures ne savent pas demander la page suivante.
       requireThat(waitingOffset!==null,'Vérifiez la page des messages en attente.')
-      return thread(id,before,around,waitingOffset===undefined?null:waitingOffset)
+      return thread(id,before,around,waitingOffset===undefined?null:waitingOffset,{compactEvents:compactEvents===true})
     },
     findMessages:q=>s.history.find(q),
     steps:q=>s.history.steps(q),
@@ -665,6 +675,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     codeReceipt:({id,path,request})=>workspace.fileWrites.status(id,path,request),
     pieceData:({id,file,offset})=>workspace.pieceData(project(id),file,offset),
+    pieceThumb:({id,file,maxDim})=>workspace.pieceThumb(project(id),file,maxDim),
     folders:({path,finder}={})=>workspace.folders(path,finder),
     decisionResult:({id})=>results.get(id)||null,
     piece:({id,file,infoOnly})=>workspace.piece(project(id),file,infoOnly===true),

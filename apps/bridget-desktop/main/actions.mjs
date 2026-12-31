@@ -1698,8 +1698,15 @@ export class Actions {
             'Silenio a changé avant la réponse locale. Relisez le message avant de le renvoyer.')
           return policy.enabled&&policy.maskLocal
         }
+        let lastPartial=''
         const reply=this.local.chat(key,payload.local,check()?[]:payload.files,partial=>{
-          this.emit({type:'chunk',key,thread:job.thread,text:partial})
+          if(typeof partial!=='string')return
+          if(lastPartial&&partial.startsWith(lastPartial)&&partial.length>lastPartial.length){
+            this.emit({type:'chunk',key,thread:job.thread,offset:lastPartial.length,delta:partial.slice(lastPartial.length)})
+          }else{
+            this.emit({type:'chunk',key,thread:job.thread,offset:0,text:partial})
+          }
+          lastPartial=partial
         },check)
         localSignal=this.local.active?.get(key)?.signal
         const rawBody=await reply

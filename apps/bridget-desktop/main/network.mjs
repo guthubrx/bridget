@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { chmodSync } from 'node:fs'
-import { gzipSync } from 'node:zlib'
+import { brotliCompressSync, constants as zlibConstants, gzipSync, zstdCompressSync } from 'node:zlib'
 import { requireThat,uuid } from './validation.mjs'
 
 // Le navigateur agit par le même service que la fenêtre du Mac : il a les mêmes
@@ -14,7 +14,7 @@ const remote=new Set([
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','uploadPart','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess',
   'intervene','decision','decisionResult','confirm','advisors','maintainer','rights','types','spawn','agent','group','ungroup','folders','project','createProject',
-  'editProject','businessProject','assignBusinessProject','settings','attach','preview','readCode','writeCode','appendExcerpt','layouts','codeReceipt','folder','diff','pieceData','link',
+  'editProject','businessProject','assignBusinessProject','settings','attach','preview','readCode','writeCode','appendExcerpt','layouts','codeReceipt','folder','diff','pieceData','pieceThumb','link',
   'archiveList','archiveImport','syncControl',
   'silenioStatus','silenioSetKey','silenioClearKey','silenioSaveScope','silenioPreview','previewProtected','sendProtected','silenioForget','silenioRestoreMessage',
   'diagnostics','storageMaintenance'
@@ -108,26 +108,52 @@ export async function readRequest(req,max=1024*1024){
   try{return JSON.parse(body.toString('utf8'))}
   catch{throw new Problem(400,'La demande n’est pas lisible.')}
 }
-function acceptsGzip(header){
-  if(typeof header!=='string')return false
+export function negotiateEncoding(header){
+  if(typeof header!=='string'||!header)return null
+  const supported=['zstd','br','gzip']
+  const parsed=new Map()
+  let wildcard=null
   for(const part of header.split(',')){
-    const [enc,...params]=part.trim().toLowerCase().split(';').map(s=>s.trim())
-    if(enc!=='gzip')continue
+    const [rawEnc,...params]=part.trim().toLowerCase().split(';').map(s=>s.trim())
+    if(!rawEnc)continue
     const qParam=params.find(p=>p.startsWith('q='))
-    if(!qParam||Number(qParam.slice(2))>0)return true
+    const q=qParam?Number(qParam.slice(2)):1
+    if(!Number.isFinite(q)||q<0)continue
+    if(rawEnc==='*')wildcard=q
+    else if(supported.includes(rawEnc))parsed.set(rawEnc,Math.max(parsed.get(rawEnc)??0,q))
   }
-  return false
+  const hasZstd=typeof zstdCompressSync==='function'
+  let best=null,bestQ=0
+  for(const enc of supported){
+    if(enc==='zstd'&&!hasZstd)continue
+    const q=parsed.has(enc)?parsed.get(enc):(wildcard??0)
+    if(q>bestQ){best=enc;bestQ=q}
+  }
+  return best
+}
+export function compressBuffer(raw,encoding,{staticAsset=false}={}){
+  if(!encoding||!Buffer.isBuffer(raw)||raw.length<512)return null
+  let out=null
+  try{
+    if(encoding==='zstd'&&typeof zstdCompressSync==='function'){
+      out=zstdCompressSync(raw,{params:{[zlibConstants.ZSTD_c_compressionLevel]:staticAsset?5:2}})
+    }else if(encoding==='br'){
+      out=brotliCompressSync(raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:staticAsset?6:4}})
+    }else if(encoding==='gzip'){
+      out=gzipSync(raw,{level:staticAsset?6:1})
+    }
+  }catch{return null}
+  return out&&out.length<raw.length?{data:out,encoding}:null
 }
 export function json(res,status,body,req=null){
   const text=JSON.stringify(body)
   const raw=Buffer.from(text,'utf8')
-  if(raw.length>=2048&&acceptsGzip(req?.headers?.['accept-encoding'])){
-    const gz=gzipSync(raw,{level:1})
-    if(gz.length<raw.length){
-      res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Encoding':'gzip','Vary':'Accept-Encoding','Content-Length':gz.length})
-      res.end(gz)
-      return
-    }
+  const encoding=raw.length>=512?negotiateEncoding(req?.headers?.['accept-encoding']):null
+  const compressed=encoding?compressBuffer(raw,encoding):null
+  if(compressed){
+    res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Encoding':compressed.encoding,'Vary':'Accept-Encoding','Content-Length':compressed.data.length})
+    res.end(compressed.data)
+    return
   }
   res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Length':raw.length})
   res.end(raw)

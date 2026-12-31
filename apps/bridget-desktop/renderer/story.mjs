@@ -78,7 +78,7 @@ function eventFamily(e){
   const name=String(e.text||'')
   return /^(?:read|grep|glob|ls|view)\b/i.test(name)?'read':/^(?:edit|write)\b/i.test(name)?'edit':/^web/i.test(name)?'web':'tool'
 }
-export function publishedSteps(events,{key,live=false,openStates,voice,tail,passive=false}){
+export function publishedSteps(events,{key,live=false,openStates,voice,tail,passive=false,turn=''}={}){
   // Même récit que les fils synchronisés : phrases, puis groupes d'opérations.
   const blocks=[]
   events.forEach((e,i)=>{
@@ -95,8 +95,11 @@ export function publishedSteps(events,{key,live=false,openStates,voice,tail,pass
     const title=icon(ev.type==='file'?'FileCode2':'SquareTerminal',14)+'<span>'+(ev.failed?'Échec · ':'')+esc(ev.text)+'</span>'+messageTime(ev.time)
     const detail=[ev.input!==ev.text&&ev.input,ev.output].filter(Boolean).map(t=>'<pre>'+esc(t)+'</pre>').join('')
     const item=key+'-step-'+i
-    return detail?'<details class="publicStep" data-collapse="'+esc(item)+'"'+(openStates?.has(item)?' open':'')+'><summary data-tip="Afficher les détails publiés. Aucune commande ne sera relancée.">'+icon('ChevronRight',14)+title+'</summary>'+detail+'</details>':
-      '<div class="publicStep line">'+title+'</div>'
+    if(detail)return '<details class="publicStep" data-collapse="'+esc(item)+'"'+(openStates?.has(item)?' open':'')+'><summary data-tip="Afficher les détails publiés. Aucune commande ne sera relancée.">'+icon('ChevronRight',14)+title+'</summary>'+detail+'</details>'
+    if(ev.hasDetail&&turn&&Number.isSafeInteger(ev.seq)){
+      return '<details class="publicStep" data-collapse="'+esc(item)+'" data-step-turn="'+esc(turn)+'" data-step-seq="'+ev.seq+'"'+(openStates?.has(item)?' open':'')+'><summary data-tip="Charger le détail de cette étape. Aucune commande ne sera relancée.">'+icon('ChevronRight',14)+title+'</summary><div class="stepLazy"></div></details>'
+    }
+    return '<div class="publicStep line">'+title+'</div>'
   }).join('')
   const end=tail&&blocks.at(-1)?.type==='work'?blocks.pop():null
   // Un clic sur un groupe replié dans une tuile active le fil complet.
