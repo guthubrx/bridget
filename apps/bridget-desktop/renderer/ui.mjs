@@ -110,9 +110,24 @@ export function dismissInterruptedRead(){
   readErrorShown=false
 }
 const commands=new Map()
+const lazyMarker=Symbol('lazy')
+export function registerLazy(loader,names){
+  for(const name of names){
+    if(commands.has(name))throw Error('Commande déjà définie ('+name+').')
+    const stub=async(...args)=>{
+      await loader()
+      const real=commands.get(name)
+      if(!real||real[lazyMarker])throw Error('Commande différée non enregistrée ('+name+').')
+      return real(...args)
+    }
+    stub[lazyMarker]=true
+    commands.set(name,stub)
+  }
+}
 export function register(o){
   for(const [name,fn] of Object.entries(o)){
-    if(commands.has(name))throw Error('Commande déjà définie ('+name+').')
+    const existing=commands.get(name)
+    if(existing&&!existing[lazyMarker])throw Error('Commande déjà définie ('+name+').')
     commands.set(name,fn)
   }
 }

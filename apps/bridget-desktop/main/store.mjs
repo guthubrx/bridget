@@ -43,6 +43,48 @@ const toInspect="kind!='local' AND phase NOT IN ('finished','cancelled','failed'
 const terminal = new Set(['finished','cancelled','refused','failed'])
 const inFlight = ['prepared','emitted','accepted','working','decision','delivered','unknown','paused']
 
+export function isExternalFts(db){
+  const sql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='search'").get()?.sql||''
+  return sql.includes("content='messages'")
+}
+export function installFtsTriggers(db){
+  if(isExternalFts(db)){
+    db.exec(`
+      DROP TRIGGER IF EXISTS message_search;
+      DROP TRIGGER IF EXISTS message_delete;
+      DROP TRIGGER IF EXISTS message_edit;
+      CREATE TRIGGER message_search AFTER INSERT ON messages
+        WHEN new.role<>'integration' AND json_extract(new.meta,'$.copied') IS NULL BEGIN
+        INSERT INTO search(rowid,body) VALUES(new.id,new.body);
+      END;
+      CREATE TRIGGER message_delete AFTER DELETE ON messages
+        WHEN old.role<>'integration' AND json_extract(old.meta,'$.copied') IS NULL BEGIN
+        INSERT INTO search(search,rowid,body) VALUES('delete',old.id,old.body);
+      END;
+      CREATE TRIGGER message_edit AFTER UPDATE OF body,role,meta ON messages
+        WHEN new.body<>old.body OR new.role<>old.role OR coalesce(json_extract(new.meta,'$.copied'),'')<>coalesce(json_extract(old.meta,'$.copied'),'') BEGIN
+        INSERT INTO search(search,rowid,body)
+          SELECT 'delete',old.id,old.body WHERE old.role<>'integration' AND json_extract(old.meta,'$.copied') IS NULL;
+        INSERT INTO search(rowid,body)
+          SELECT new.id,new.body WHERE new.role<>'integration' AND json_extract(new.meta,'$.copied') IS NULL;
+      END;
+    `)
+  }else{
+    db.exec(`
+      DROP TRIGGER IF EXISTS message_search;
+      CREATE TRIGGER message_search AFTER INSERT ON messages WHEN json_extract(new.meta,'$.copied') IS NULL BEGIN
+        INSERT INTO search(rowid,thread,body) VALUES(new.id,new.thread,new.body);
+      END;
+      CREATE TRIGGER IF NOT EXISTS message_delete AFTER DELETE ON messages BEGIN
+        DELETE FROM search WHERE rowid=old.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS message_edit AFTER UPDATE OF body ON messages WHEN new.body<>old.body BEGIN
+        UPDATE search SET body=new.body WHERE rowid=new.id;
+      END;
+    `)
+  }
+}
+
 export class Store {
   constructor(file,{removalOnly=false}={}) {
     let freshDb=true
@@ -97,11 +139,6 @@ export class Store {
       CREATE INDEX IF NOT EXISTS by_protected_turn ON messages(thread,job) WHERE json_extract(meta,'$.silenio.masked')=1;
       CREATE TABLE IF NOT EXISTS read_replies(message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
         ended INTEGER NOT NULL);
-      CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(thread UNINDEXED,body,tokenize='trigram');
-      DROP TRIGGER IF EXISTS message_search;
-      CREATE TRIGGER message_search AFTER INSERT ON messages WHEN json_extract(new.meta,'$.copied') IS NULL BEGIN
-        INSERT INTO search(rowid,thread,body) VALUES(new.id,new.thread,new.body);
-      END;
       CREATE TABLE IF NOT EXISTS jobs(key TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads, project TEXT NOT NULL REFERENCES projects,
         kind TEXT NOT NULL, phase TEXT NOT NULL, payload TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, task TEXT, remoteId TEXT,
         child TEXT, result INTEGER REFERENCES messages, details TEXT DEFAULT '{}', events TEXT DEFAULT '[]');
@@ -147,6 +184,10 @@ export class Store {
       UPDATE jobs SET phase='unknown' WHERE phase='emitted';
       UPDATE jobs SET phase='refused', details='{"error":"Fermeture avant transmission. Le texte est récupérable."}' WHERE phase='prepared';
     `)
+    if(!this.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search'")){
+      this.db.exec("CREATE VIRTUAL TABLE search USING fts5(body,content='messages',content_rowid='id',tokenize='trigram')")
+    }
+    installFtsTriggers(this.db)
     this.history=new History(this)
     this.waiting=new Waiting(this)
     installCustody(this)
@@ -369,8 +410,10 @@ export class Store {
         if(raw!==null&&raw!==body)meta.silenioMasked=raw
         delete meta.silenioRestoreError
         this.run('UPDATE messages SET body=?,summary=NULL,meta=? WHERE id=?',body,json(meta),messageId)
-        this.run('DELETE FROM search WHERE rowid=?',messageId)
-        if(meta.copied==null)this.run('INSERT INTO search(rowid,thread,body) VALUES(?,?,?)',messageId,m.thread,body)
+        if(!isExternalFts(this.db)){
+          this.run('DELETE FROM search WHERE rowid=?',messageId)
+          if(meta.copied==null)this.run('INSERT INTO search(rowid,thread,body) VALUES(?,?,?)',messageId,m.thread,body)
+        }
       }else if(error){
         meta.silenioRestoreError=String(error).slice(0,400)
         this.run('UPDATE messages SET meta=? WHERE id=?',json(meta),messageId)
@@ -866,7 +909,7 @@ export class Store {
       labels:this.all('SELECT * FROM labels ORDER BY sort_order, rowid'),
       agentLabels:this.all('SELECT * FROM agent_labels ORDER BY sort_order, rowid'),
       agents:this.all(`SELECT a.*,COALESCE(t3.project,p.business_project) business_project,
-        COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,f.id AS latest,f.snoozed_until AS latestSnoozedUntil,
+        COALESCE(c.state,'active') custody,COALESCE(c.generation,0) generation,c.peer,c.move,f.id AS latest,f.updated AS latestUpdated,f.snoozed_until AS latestSnoozedUntil,
         json_extract(f.kairn,'$.item') lastItem,
         (a.kind='contact' AND f.target=a.id AND f.manual=0 AND f.favorite=0 AND f.title='Nouvel échange'
           AND NOT EXISTS(SELECT 1 FROM threads b WHERE b.agent=a.id AND b.id<>f.id)

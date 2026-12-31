@@ -5,7 +5,7 @@ import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
 import {startDiffusion,sharing} from './diffusion.mjs'
 import {startVault,vaultNotice} from './vault-ui.mjs'
-import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,fail,toast,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
+import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,registerLazy,fail,toast,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
 import { initialize,beginView,interruptedRead,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive,beginWebBootstrap,takeBootTree,takeBootThread } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
@@ -16,17 +16,55 @@ import { startConversation,renderConversation,chunk,stopVoice } from './conversa
 import { startPanels,changeProject,leaveThread,renderPanel,restorePanels } from './panels.mjs'
 import { startTransfers } from './transfer.mjs'
 import { startHistory } from './history.mjs'
-import { startSettings } from './settings.mjs'
 import { startSilenio } from './silenio-ui.mjs'
 import { prepareWork,startMissions } from './mission.mjs'
 import { startBranches } from './branches.mjs'
-import { startOverview,restoreDestination,leaveOverview,clearReports,invalidateThreadReports } from './overview.mjs'
 import { checkConnection,createReceiptReader } from './checks.mjs'
 import { openOutbox,drainOutbox,resumeOutbox } from './outbox.mjs'
 import { keepEdits } from './documents.mjs'
 import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,panePage,tileEvent } from './mosaic.mjs'
 import { startFollowVoice } from './follow-voice.mjs'
 import { applyTreeResponse,applyThreadResponse,readCachedTree,writeCachedTree,readCachedThread,writeCachedThread } from './read-cache.mjs'
+
+let settingsMod=null,settingsLoading=null
+function loadSettings(){
+  if(settingsMod)return Promise.resolve(settingsMod)
+  if(!settingsLoading)settingsLoading=import('./settings.mjs').then(m=>{
+    settingsMod=m
+    m.startSettings()
+    return m
+  }).finally(()=>{settingsLoading=null})
+  return settingsLoading
+}
+let overviewMod=null,overviewLoading=null
+function loadOverview(){
+  if(overviewMod)return Promise.resolve(overviewMod)
+  if(!overviewLoading)overviewLoading=import('./overview.mjs').then(m=>{
+    overviewMod=m
+    m.startOverview()
+    return m
+  }).finally(()=>{overviewLoading=null})
+  return overviewLoading
+}
+const leaveOverview=()=>overviewMod?.leaveOverview?.()
+const clearReports=()=>overviewMod?.clearReports?.()
+const invalidateThreadReports=id=>overviewMod?.invalidateThreadReports?.(id)
+function restoreDestination(){
+  if(browser&&(location.search||window.bridgetAccountTarget))void loadOverview().then(m=>m.restoreDestination())
+}
+function registerLazyActions(){
+  s.period=7
+  s.usage={tab:'tokens',group:'model',filters:{},day:'',limit:12}
+  s.activity={tab:'missions',filters:{},limit:40}
+  registerLazy(loadSettings,['settings','projectMarks','settingsOverview','serviceView'])
+  registerLazy(loadOverview,[
+    'destination','returnToWork','readReport','visit','paintOverview','openFavorite','drawTools','manage',
+    'backToSource','returnScreen','refreshOverview','retryStation','agentUsage',
+    'drawUsage','usageFilters','clearUsage','usageTab','period',
+    'drawLimits','adjustAccount','profileQuota','poolLimits',
+    'drawActivity','drawAttention','activityFilters','jobSource','fixDraft','readQuestions','activityTab','activityHistory','moreMissions'
+  ])
+}
 
 let refreshEpoch=0, reloadEpoch=0
 let lastContact=Date.now()
@@ -54,11 +92,12 @@ async function refresh({keepRevision=false,forceFull=false}={}){
   const rev=++refreshEpoch
   const prevRevision=s.revision
   const sinceRevision=!forceFull&&s.revision&&Array.isArray(s.agents)&&s.agents.length?s.revision:undefined
-  let resp=await api.tree(sinceRevision?{sinceRevision}:{})
+  const treeBase=browser?{excludeArchived:true}:{}
+  let resp=await api.tree(sinceRevision?{...treeBase,sinceRevision}:treeBase)
   if(rev!==refreshEpoch)return
   let applied=applyTreeResponse(s,resp)
   if(applied.applied==='mismatch'){
-    resp=await api.tree({})
+    resp=await api.tree(treeBase)
     if(rev!==refreshEpoch)return
     applied=applyTreeResponse(s,resp)
   }
@@ -513,7 +552,7 @@ async function start(){
     const earlyRoute=destinationOf(location.hash)
     const earlyStation=earlyRoute?.post||sessionStorage.getItem('bridget.poste')||''
     const earlyThread=earlyRoute?.id||''
-    beginWebBootstrap({station:earlyStation,thread:earlyThread})
+    beginWebBootstrap({station:earlyStation,thread:earlyThread,excludeArchived:true})
   }
   await initialize()
   if(browser)openOutbox(stations?.outboxOwner,current?.id)
@@ -528,10 +567,11 @@ async function start(){
   }
   try{
     const bootedTree=takeBootTree()
-    const resp=bootedTree||await api.tree(hydratedTree&&s.revision?{sinceRevision:s.revision}:{})
+    const treeBase=browser?{excludeArchived:true}:{}
+    const resp=bootedTree||await api.tree(hydratedTree&&s.revision?{...treeBase,sinceRevision:s.revision}:treeBase)
     const applied=applyTreeResponse(s,resp)
     if(applied.applied==='mismatch'){
-      Object.assign(s,await api.tree({}))
+      Object.assign(s,await api.tree(treeBase))
     }else if(applied.applied==='delta'||applied.applied==='full'){
       Object.assign(s,applied.data)
     }else if(applied.applied==='unchanged'&&applied.data?.revision){
@@ -571,12 +611,11 @@ async function start(){
   startMosaic()
   startNavigation()
   startPanels()
-  startSettings()
+  registerLazyActions()
   startSilenio()
   startHistory()
   startTransfers()
   startMissions()
-  startOverview()
   if(browser)window.addEventListener('offline',markOffline)
   api.listen(e=>incoming(e).catch(fail))
   const route=browser&&destinationOf(location.hash)

@@ -47,6 +47,8 @@ let navViewPref=null // 'labels' | 'projects' | null (auto)
 let onlyPinned=false
 let quickOpen=true
 let snoozedOpen=false,snoozeTimer
+let settledOpen=false
+let archivedOpen=false,archivedRows=[],archivedNext=null,archivedLoading=false,archivedStation=''
 let ungroupedOpen=null // null = auto (replié dès qu'au moins un agent est classé)
 let undoArchiveState=null // { threadId, title, timer }
 const selectedIds=new Set()
@@ -326,9 +328,18 @@ const nested=a=>!a.quick_access&&!onlyPinned&&!!a.parent&&agent(a.parent)?.proje
 const isSnoozed=a=>Boolean(a?.latest&&Number(a?.snoozedUntil)>Date.now())
 const byPosition=(a,b)=>(a.sidebar_order??Infinity)-(b.sidebar_order??Infinity)
 const shelved=a=>!a.latest&&(a.hide_empty||Boolean(a.relation)||Boolean(a.hasArchived))
-const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b)&&!isSnoozed(b)).sort(byPosition)
+function isSettled(a){
+  const days=Number(s.prefs?.autoSettleDays)
+  if(!Number.isFinite(days)||days<=0)return false
+  if(!a||!a.latest||a.id===s.f?.agent)return false
+  if(a.lifetime==='persistent'||a.pilot||a.favorite||a.quick_access||a.hasDraft||a.markedUnread||isSnoozed(a)||shelved(a))return false
+  if(threadActivity(a,s.jobs,s.offline))return false
+  const ended=Math.max(Number(a.lastActivity?.ended||0),Number(a.latestUpdated||0))
+  return ended>0&&Date.now()-ended>days*86400*1000
+}
+const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b)&&!isSnoozed(b)&&!isSettled(b)).sort(byPosition)
 const topAgents=()=>s.agents.filter(a=>!a.quick_access&&!nested(a)&&matchesPin(a))
-function matchesPin(a){return !shelved(a)&&!isSnoozed(a)&&(!onlyPinned||a.favorite)}
+function matchesPin(a){return !shelved(a)&&!isSnoozed(a)&&!isSettled(a)&&(!onlyPinned||a.favorite)}
 function formatSnoozeUntil(ts){
   const d=new Date(Number(ts))
   const sameDay=new Date().toDateString()===d.toDateString()
@@ -796,6 +807,20 @@ export function navigation(){
       bodyParts.push(['federated-others',federated('',true)])
       if(s.projects.length>1)bodyParts.push(['manage-bp-btn',button('manageBusinessProjects','Layers','Gérer les projets métier','Regrouper plusieurs répertoires sous un même projet métier.','fill navTool')])
     }
+    const settledAgents=s.agents.filter(a=>isSettled(a)).sort((a,b)=>(b.lastActivity?.ended||0)-(a.lastActivity?.ended||0))
+    const settledHtml=settledAgents.length?'<div class="settledSection"><div class="gRow settledHead"><button class="fold" aria-expanded="'+settledOpen+'" data-act="foldSettled" data-tip="Fils temporaires inactifs rangés au calme. Les agents permanents, pilotes et épinglés restent toujours dans vos dossiers.">'+
+      '<i class="arrow"></i>'+icon('Moon',14)+'<span class="nm">Au calme</span></button><span class="folderCount">'+settledAgents.length+'</span></div>'+
+      (settledOpen?'<div class="treeBranch">'+settledAgents.map(a=>person(a,false,{useBadge:hasLabels()})).join('')+'</div>':'')+'</div>':''
+    const localArchived=s.agents.filter(a=>!a.latest&&a.hasArchived)
+    const archivedCount=s.archivedExcluded?Number(s.archivedAgentsCount||0):localArchived.length
+    if(archivedStation!==(stationNow?.id||'')){archivedStation=stationNow?.id||'';archivedRows=[];archivedNext=null;archivedOpen=false}
+    const shownArchived=s.archivedExcluded?archivedRows:localArchived
+    const archivedHtml=archivedCount>0?'<div class="archivedSection"><div class="gRow archivedHead"><button class="fold" aria-expanded="'+archivedOpen+'" data-act="foldArchivedAgents" data-tip="Agents dont toutes les conversations sont archivées. Chargés à la demande.">'+
+      '<i class="arrow"></i>'+icon('Archive',14)+'<span class="nm">Archivés</span></button><span class="folderCount">'+archivedCount+'</span></div>'+
+      (archivedOpen?'<div class="treeBranch">'+(archivedLoading&&!shownArchived.length?waiting('Chargement des archivés'):shownArchived.map(a=>
+        '<div class="aRow actorRow"'+rightMenu('agent',a.id,'')+'><button class="person" data-act="history" data-id="'+esc(a.id)+'" aria-label="'+esc(a.name)+'">'+
+        emblem(s,stationNow,'agent',a.id,'Archive')+agentBody(s,stationNow,a,'',' · Archivé')+'</button></div>').join('')+
+        (archivedNext!==null?'<div class="line wrap">'+button('moreArchivedAgents','ChevronDown','Voir plus…','Charger la page suivante des agents archivés.','small outlined')+'</div>':''))+'</div>':'')+'</div>':''
     const scoped=selectedProject||selectedStation||listening||states.size||onlyPinned
     let changed=false
     if(scoped){
@@ -815,7 +840,9 @@ export function navigation(){
         ['nav-terminals',unfiledTerminals()],
         ['nav-quick',quickHtml],
         ['nav-snoozed',snoozedHtml],
-        ...bodyParts
+        ...bodyParts,
+        ['nav-settled',settledHtml],
+        ['nav-archived',archivedHtml]
       ]
       const sig=parts.map(([k,v])=>k+'='+v).join('\n')
       if(sig!==lastNavPartsSig){
@@ -1728,6 +1755,31 @@ export function startNavigation(){
     navView:mode=>{navViewPref=mode;selectedIds.clear();showFolds()},
     foldQuick:()=>{quickOpen=!quickOpen;showFolds()},
     foldSnoozed:()=>{snoozedOpen=!snoozedOpen;showFolds()},
+    foldSettled:()=>{settledOpen=!settledOpen;navigation()},
+    async foldArchivedAgents(){
+      archivedOpen=!archivedOpen
+      if(archivedOpen&&s.archivedExcluded&&!archivedRows.length&&!archivedLoading&&api.archivedAgents){
+        archivedLoading=true
+        navigation()
+        try{
+          const page=await api.archivedAgents({offset:0,limit:25})
+          archivedRows=page.rows||[]
+          archivedNext=page.next??null
+        }finally{archivedLoading=false}
+      }
+      navigation()
+    },
+    async moreArchivedAgents(){
+      if(archivedLoading||archivedNext===null||!api.archivedAgents)return
+      archivedLoading=true
+      navigation()
+      try{
+        const page=await api.archivedAgents({offset:archivedNext,limit:25})
+        archivedRows=archivedRows.concat(page.rows||[])
+        archivedNext=page.next??null
+      }finally{archivedLoading=false}
+      navigation()
+    },
     snoozeMenu:id=>openSnoozeDialog(id),
     async wakeSnooze(id){
       await edit(id,{snoozedUntil:0})
