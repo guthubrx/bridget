@@ -258,7 +258,9 @@ function publicActivity(j){
   const times=j.ended?'<time>'+time(j.started)+' à '+time(j.ended)+'</time>':''
   const lines=j.details.lines||[]
   const diagnostics=/^(?:Exécution|Dépôt|Commits|Clôture)\s*:/u
-  const notices=lines.filter(line=>!diagnostics.test(line)).map(note).join('')
+  const notices=lines.filter(line=>!diagnostics.test(line)).map(line=>note(line.replace(
+    /(?:^Alertes : )?HEAD n’est plus sur la branche attendue du worktree/u,
+    'Le dossier de travail a changé de branche. Le travail précédent est conservé.'))).join('')
   const live=!j.ended&&j.phase==='working'
   if(!(live&&Number.isFinite(j.started))&&!events.length&&!j.details.machine&&!j.details.engine&&!j.details.model&&!lines.length&&!j.details.steps&&!j.ended)return ''
   if(live)return '<div class="liveActivity">'+notices+recordedSteps(j,events,{live,overview:!echo.activity.has(j.key)})+'</div>'

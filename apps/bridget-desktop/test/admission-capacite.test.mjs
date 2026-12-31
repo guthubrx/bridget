@@ -18,6 +18,11 @@ test('363 - une saturation ne suffit pas à écarter une admission antérieure',
   const task=randomUUID(),other=randomUUID()
   const cases=[
     ['task_limit',{state:'pending'}],
+    ['workspace_path_unsafe',{state:'refused'},'refused'],
+    ['workspace_path_unsafe',{state:'refused',request_id:other}],
+    ['workspace_path_unsafe',{state:'refused',task_id:task}],
+    ['workspace_path_unsafe',{state:'not_recorded'}],
+    ['workspace_path_unsafe',undefined],
     ['task_limit',{state:'admitted',task_id:task}],
     ['task_limit',{state:'refused',request_id:other}],
     ['task_limit',{state:'refused',task_id:task}],
