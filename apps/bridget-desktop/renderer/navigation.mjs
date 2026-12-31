@@ -1650,6 +1650,21 @@ function foldHere(row,prefix=''){
   expanded[key]=!(expanded[key]??!row.collapsed)
   showFolds()
 }
+export function currentProjectFilter(){return selectedProject}
+export function peerAgentsForPalette(){
+  const out=[]
+  for(const post of posts()){
+    if(!post.id||post.id===stationNow?.id)continue
+    const tree=peers.get(post.id)
+    if(!tree?.agents)continue
+    const projById=new Map((tree.projects||[]).map(p=>[p.id,p.name]))
+    for(const a of tree.agents){
+      if(!a.latest||a.archived)continue
+      out.push({id:a.id,name:a.name,stationId:post.id,stationLabel:post.label||post.id,projectName:projById.get(a.project)||''})
+    }
+  }
+  return out
+}
 export function startNavigation(){
   readFolds()
   preview=previewAgents(nav(),id=>peers.get(id),withTerminal)
