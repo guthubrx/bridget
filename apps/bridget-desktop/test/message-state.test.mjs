@@ -39,3 +39,18 @@ test('la file, l’arrêt demandé et les incertitudes locales gardent une expli
   assert.equal(localCaption({attempted:true}),'Bloqué · Remise à vérifier')
   assert.equal(localCaption({review:true}),'Bloqué · Vérifiez le destinataire')
 })
+
+test('une mission acceptée sans démarrage observé ne prétend pas travailler',()=>{
+  const j={kind:'mission',phase:'working',details:{steps:0,next:1881},events:[]}
+  assert.equal(messageCaption(j),'Démarrage à confirmer')
+  j.details.journalUnavailable=true
+  assert.equal(messageCaption(j),'Suivi indisponible')
+  j.details.journalUnavailable=false
+  j.details.turnObserved=true
+  assert.equal(messageCaption(j),'En cours')
+  j.details.turnObserved=false
+  j.details.steps=1
+  assert.equal(messageCaption(j),'En cours')
+  j.phase='finished'
+  assert.equal(messageCaption(j),'Terminé')
+})

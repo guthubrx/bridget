@@ -177,6 +177,7 @@ async function localScenario(){
   await addGroup('Voirie','Direction 3D')
   await addGroup('Vérifications','Voirie')
   await click('newAgent',undefined,'.emptyHome ')
+  await click('createAgent',undefined,'#modal ')
   await page.fill('#modal [name=name]','Carnet local')
   await page.fill('#modal [name=mandate]','Répondre brièvement en français.')
   await page.waitForSelector('#agentChoice select,#agentChoice .problem')

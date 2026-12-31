@@ -1,6 +1,6 @@
 import {contactSection,mountContactHistory} from './contact-history.mjs'
 import {secondsLabel} from './limit-values.mjs'
-import {messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
+import {pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
@@ -221,10 +221,11 @@ export function liveStatus(j,count=0){
   const machine=j.details.machine
   const station=machine==='monordinateur'?'Mac':machine&&displayMachine(machine)
   const info=[station,count&&count+(count===1?' opération':' opérations')].filter(Boolean).join(' - ')
-  const text='Réflexion en cours'+(info?' ('+info+')':'')
+  const state=count?'':pendingStart(j)
+  const text=(state||(j.details.waiting?'Attente des sous-agents':'Réflexion en cours'))+(info?' ('+info+')':'')
   const clock=Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
   const tag=count?'summary':'div'
-  return '<'+tag+' class="storyNow isThinking liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
+  return '<'+tag+' class="storyNow '+(state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
     '<i></i><span>'+esc(text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
 }
 // Les phrases coupent le journal en groupes. Les bornes sont les numéros

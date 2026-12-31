@@ -1568,3 +1568,52 @@ test('363 - la mission vérifie les octets et les caractères entiers avant tran
   assert.throws(()=>task('fin\ud800'),/caractère incomplet/)
   assert.throws(()=>task(exact+'a'),/64 Kio.*1 octet\./)
 })
+
+test('rattachement du terminal : projet inactif proposé et même fiche vide déplacée une fois',async t=>{
+  const [desk]=await stations(t,['atelier'])
+  await desk.open()
+  const {store}=desk,{bridge,commands}=desk.station.service
+  const p=store.editProject(store.project(desk.dir).id,{settings:{bridget:true}})
+  const other=store.project(desk.dir+'/nouveau')
+  const a={agent_id:randomUUID(),connection_id:randomUUID(),mode:'cli',agent_type:'codex',state:'busy',
+    display_name:'Bâtiments',host:hostname().split('.')[0],communication_project:null}
+  const prior=store.agent(p.id,{kind:'contact',name:a.display_name,address:a.agent_id})
+  const f=store.newThread(prior.id)
+  bridge.read=async()=>[a]
+  bridge.localTerminal=async()=>({root:other.root,instance:randomUUID()})
+  const [row]=await commands.directory({id:p.id,terminalList:true})
+  assert.equal(row.project,other.id)
+  const data={kind:'contact',name:row.name,terminalHost:row.host,address:row.address,terminalAttach:true,activate:true}
+  const attach=()=>commands.agent({project:other.id,data})
+  assert.equal((await attach()).id,prior.id)
+  assert.equal((await attach()).id,prior.id)
+  assert.equal(store.getThread(f.id).project,other.id)
+  assert.equal(store.must('projects',other.id).settings.bridget,true)
+  assert.equal(store.tree().agents.length,1)
+  assert.equal(store.thread(f.id).messages.length,0)
+  store.message(f.id,'user','À conserver')
+  bridge.localTerminal=async()=>({root:p.root,instance:randomUUID()})
+  await assert.rejects(commands.agent({project:p.id,data}),/contient/)
+  assert.equal(store.getThread(f.id).project,other.id)
+})
+
+test('le début du tour exige le reçu courant et reste acquis sur une page vide',async t=>{
+  const b=new Bridge({}),address=randomUUID(),ref=randomUUID()
+  let entries=[{event:'turn_start',message_id:randomUUID(),seq:1}]
+  b.read=async()=>({agent:address,entries,complete:true,next_seq:entries.at(-1)?.seq+1||3})
+  assert.equal((await b.journal({},address,ref,1)).turnObserved,false)
+  entries=[{event:'turn_start',message_id:ref,seq:2}]
+  const page=await b.journal({},address,ref,2)
+  assert.equal(page.turnObserved,true)
+  assert.deepEqual(page.events,[])
+  const s=new Store(':memory:')
+  t.after(()=>s.close())
+  const p=s.project('/projet'),a=s.agent(p.id,{kind:'auto',name:'Atelier'}),f=s.newThread(a.id)
+  const key=randomUUID()
+  s.run("INSERT INTO jobs(key,thread,project,kind,phase,payload,started,remoteId,child) VALUES(?,?,?,'mission','working','{}',?,?,?)",
+    key,f.id,p.id,Date.now(),ref,address)
+  assert.equal(s.recordJournal(s.job(key),page),true)
+  entries=[]
+  s.recordJournal(s.job(key),await b.journal({},address,ref,3))
+  assert.equal(s.job(key).details.turnObserved,true)
+})

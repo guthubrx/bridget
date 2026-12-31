@@ -128,3 +128,26 @@ test('les heures et le tour humain suivent la pagination sans lire une autre ses
   assert.equal(first.events[0].time,Date.parse('2026-12-29T13:00:00Z'))
   assert.equal(second.events[0].time,1798549201000)
 })
+
+test('terminal local sans annonce : lecture liée au dossier réel, suivi puis changement de connexion',async()=>{
+  const {b,read,a,p}=fixture()
+  const row={agent_id:a.address,connection_id:id(),mode:'cli',state:'busy',host:localHost,agent_type:'codex'}
+  b.rosterRows=async()=>[row]
+  const instance=id()
+  b.localTerminal=async()=>({root:p.root,instance})
+  b.read=async(_,args)=>args[1]==='history'?{agent:a.address,unassigned:true}:{agent:a.address,complete:true,
+    next_seq:Number(args[3])+1,entries:[args[3]==='1'?{seq:1,event:'turn_start',session_id:'s',payload:{from:'human',body:'Plan ?'}}:
+      {seq:2,event:'update',session_id:'s',payload:{kind:'text',content:'Terminé'}}]}
+  const first=await read()
+  assert.equal(first.events[0].text,'Plan ?')
+  assert.ok(first.cursor)
+  const follow=await read({cursor:first.cursor,from:first.next})
+  assert.equal(follow.events[0].text,'Terminé')
+  row.connection_id=id()
+  await assert.rejects(read({cursor:follow.cursor,from:follow.next}))
+  row.communication_project={root:'/ailleurs',host:localHost}
+  assert.equal((await read()).unavailable,true)
+  row.communication_project=null
+  b.localTerminal=async()=>({root:'/ailleurs',instance})
+  assert.equal((await read()).unavailable,true)
+})

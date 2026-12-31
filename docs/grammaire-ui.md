@@ -83,3 +83,5 @@ Paramètres mécaniques lus par `audit_ecran.py` : `docs/grammaire-ui.json`.
 | Interrompre la réponse | À droite de la saisie | Carré blanc sur fond rouge. La flèche reste distincte pendant la rédaction. |
 | Transmettre une consigne en attente | Ligne du message concerné | Éclair et texte « Envoyer maintenant ». Indiquer si le moteur ne l’accepte qu’au tour suivant. |
 | Ajuster la lecture | Paramètres > Polices | Exemple et retour à la valeur initiale par usage. Interface et réponses, saisie, code et terminal se règlent séparément. |
+| Retrouver un agent | À classer ou Retrouver un agent existant | Confirmer le dossier du terminal avant de lire les échanges. Le choix du moteur appartient à la création. |
+| Démarrage à confirmer | Bulle et ligne de suivi | La demande est enregistrée. Afficher le travail en cours dès la première trace du tour, sur la tuile active et les autres tuiles. |
