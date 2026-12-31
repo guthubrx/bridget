@@ -566,3 +566,36 @@ test('une miniature impossible ne fait passer aucun original sur les deux liaiso
   assert.equal(client.report().calls,1)
   assert.equal(allowedRemote('piecePreview'),true)
 })
+
+test('le terminal conserve sa position pendant dix secondes hors ligne et reprend une seule fois',async t=>{
+  const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
+  t.after(()=>browser.close())
+  const page=await browser.newPage()
+  const src=readFileSync(new URL('../renderer/contact-history.mjs',import.meta.url)).toString('base64')
+  await page.setContent('<details open data-contact="a"><summary>Fil</summary><div class="contactBody"></div></details>')
+  await page.evaluate(async src=>{
+    const {mountContactHistory}=await import('data:text/javascript;base64,'+src)
+    const panel=document.querySelector('details')
+    window.calls=[]
+    const timeout=window.setTimeout
+    window.setTimeout=(fn,ms,...args)=>ms===2500?(window.tick=fn):timeout(fn,ms,...args)
+    const api={subagents:async q=>{
+      window.calls.push(q.from||1)
+      if(!navigator.onLine)throw Error('Hors ligne')
+      const seq=q.from||1
+      return {events:[{type:'note',seq,text:seq===1?'Début':'Retour'}],next:seq+1,cursor:'suite',live:true,state:'working'}
+    }}
+    mountContactHistory(panel,{id:'a',project:'p'},false,()=>true,{
+      api,post:()=>({id:'Mac'}),esc:s=>s,wirePublic(){},publishedSteps:rows=>rows.map(r=>r.text).join(' ')
+    })
+  },src)
+  await page.getByText('Début',{exact:false}).first().waitFor({timeout:2000})
+  await page.context().setOffline(true)
+  for(let i=0;i<4;i++)await page.evaluate(()=>{window.tick()})
+  assert.deepEqual(await page.evaluate(()=>window.calls),[1])
+  assert.match(await page.locator('.contactBody').innerText(),/Début/)
+  await page.context().setOffline(false)
+  await page.evaluate(()=>{window.tick()})
+  assert.deepEqual(await page.evaluate(()=>window.calls),[1,2])
+  assert.match(await page.locator('.contactBody').innerText(),/Début[\s\S]*Retour/)
+})

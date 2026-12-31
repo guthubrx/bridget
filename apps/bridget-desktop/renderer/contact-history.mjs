@@ -178,9 +178,21 @@ export function mountContactHistory(panel,a,empty,valid,tools){
       if(current())previousButton(failed)
     }
   }
+  function disconnected(){
+    away=follow.from
+    const title=latest?.querySelector('.storyNow')
+    if(title)title.textContent='Reconnexion…'
+    lastState=null
+  }
   async function load(mode='initial'){
     if(pending||!current()||!panel.open||!panel.getClientRects().length)return
     if(mode==='follow'&&document.hidden)return schedule()
+    // Une coupure du navigateur ne périme pas le curseur du poste.
+    // Ne consommer aucun essai tant que la liaison est indisponible.
+    if(mode==='follow'&&follow&&!navigator.onLine){
+      disconnected()
+      return
+    }
     pending=true
     let cursor=mode==='follow'?follow:null
     const reconnect=mode==='follow'&&failures>=2
@@ -238,11 +250,8 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     }catch{
       // Lors d'une bascule du service, réessayer la lecture seule puis
       // redemander une page autorisée si le repère précédent a expiré.
-      if(follow&&!reconnect&&current()&&++failures<=2){
-        away=follow.from
-        const title=latest?.querySelector('.storyNow')
-        if(title)title.textContent='Reconnexion…'
-        lastState=null
+      if(follow&&current()&&(!navigator.onLine||!reconnect&&++failures<=2)){
+        disconnected()
         return
       }
       follow=null

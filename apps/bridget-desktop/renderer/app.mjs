@@ -161,9 +161,13 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   if(f?.id!==before.id||current?.id&&current.id!==f.hostStation)throw Error('Impossible de confirmer le poste de cette conversation.')
   if(raw?.unchanged===true&&!resetDraft){
     s.f=f
+    const wasOffline=!!s.offline
     availability(f.offline)
     if(sameTree(f)){
-      if(switching){
+      // Le contenu peut être inchangé alors que le poste vient de revenir.
+      const connectionChanged=wasOffline!==!!s.offline
+      if(connectionChanged)navigation()
+      if(switching||connectionChanged){
         if(projectChanged){updateLinks();refreshChildren()}
         header();controls();fit()
       }
