@@ -108,7 +108,11 @@ export function identifyMail(s,f,messages,waiting){
   function mark(row,payload,copy=false){
     if(!uuid(payload?.from))return
     if(!names.has(payload.from))names.set(payload.from,senderName(s,f.project,payload.from))
-    row.agentMail={name:names.get(payload.from),copy,...(payload.confirmed===true&&!copy?{confirmed:true}:{})}
+    row.agentMail={name:names.get(payload.from),copy}
+    if(copy)return
+    if(payload.urgent===true)row.agentMail.urgent=true
+    if(payload.confirmed===true)row.agentMail.confirmed=true
+    else if(payload.pendingNotice===true||payload.attempt)row.agentMail.pending=true
   }
   const receipt=id=>s.one('SELECT payload FROM incoming WHERE project=? AND id=? AND thread=?',
     f.project,id,f.id)?.payload
@@ -127,6 +131,9 @@ export function identifyMail(s,f,messages,waiting){
         const p=receipt('personal:'+m.job)
         if(p?.return_address&&p.profile===m.meta.target&&m.body===requestText(p.text))mark(m,p)
       }
+    }else if(m.role==='assistant'&&m.meta?.sender&&m.meta.receipt){
+      const p=receipt(m.meta.receipt)
+      if(p?.urgent===true&&p.from===m.meta.sender&&p.text===m.body)mark(m,p)
     }else if(m.role==='user'&&m.meta?.during&&m.body.startsWith(requestText(''))){
       prior??=s.all(`SELECT payload,time FROM incoming WHERE project=? AND thread=? AND id LIKE 'personal:%'
         AND json_extract(payload,'$.return_address') IS NOT NULL`,f.project,f.id)

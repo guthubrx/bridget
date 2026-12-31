@@ -1238,6 +1238,14 @@ async function checkBubbles(page){
         mail.querySelector('.mineText').innerText.trim()!==notice.body.trim()||!mail.querySelector('time')||
         mail.querySelector('.jobLine,[data-act=fork]')||!feed.querySelector('article[data-message="89975"]'))
         throw Error('Une information reçue doit rester distincte de la réponse du destinataire')
+      if(!mail.querySelector('.mailKind[aria-label^="Information"] svg'))throw Error('Indication du courrier absente')
+      const request={...notice,role:'user',body:'Demande d’un agent du projet\nVérifier la façade',id:89976}
+      const urgent={...notice,agentMail:{name:'Lise',urgent:true},id:89977}
+      state.f.messages=[request,urgent]
+      renderConversation()
+      if(!feed.querySelector('[data-message="89976"] .mailKind[aria-label^="Demande"] svg')||
+        !feed.querySelector('[data-message="89977"] .mailKind[aria-label^="Urgent"] svg'))
+        throw Error('Indications de demande et d’urgence manquantes')
     }finally{
       state.f=original
       await go('hideSending')

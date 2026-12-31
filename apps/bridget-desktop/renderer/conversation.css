@@ -110,6 +110,9 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .bubbleMeta .jobLine.issue{color:var(--warn)}
 .mailSender{display:flex;align-items:center;gap:6px;color:var(--text-2);font-weight:550;font-size:.8125rem;line-height:1.55;margin-bottom:4px;overflow-wrap:anywhere}
 .mailSender img{flex:none}
+.mailSender [role=img]{flex:none;display:inline-flex;align-items:center;color:var(--muted)}
+.mailSender .mailKind{cursor:help}
+.mailSender .mailKind.urgent{color:var(--accent)}
 .mine.compactMessage>.mineText{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
 .bubbleMeta .foldMessage{margin-right:auto;width:24px;height:20px;min-height:0;color:var(--muted)}
 .bubbleMeta .foldMessage[hidden]{display:none}

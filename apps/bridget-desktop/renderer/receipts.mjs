@@ -270,7 +270,8 @@ async function receipts({host,t,p,f}){
 function messageRow(entry,p,f){
   const who=s.agents.find(a=>a.project===p.id&&a.address===entry.payload.from)
   const name=who?.name||entry.payload.name||'Expéditeur non rattaché'
-  return '<details class="record"><summary>'+icon('Mail')+'<span>'+esc(name)+'</span><time>'+esc(stamp(entry.time))+'</time></summary>'+
+  return '<details class="record"><summary>'+(entry.payload.urgent?
+    '<span role="img" aria-label="Urgent" data-tip="Urgent · Signalé par l’expéditeur">'+icon('ArrowUp')+'</span>':icon('Mail'))+'<span>'+esc(name)+'</span><time>'+esc(stamp(entry.time))+'</time></summary>'+
     '<p class="verbatim">'+esc(entry.payload.text)+'</p>'+
     (f?button('attachIncoming','Link','Classer dans ce fil','Associer le message à la conversation ouverte. Ce classement ne confirme pas la fin d’une mission.','small outlined',entry.id):note('Ouvrez une conversation de ce projet pour y rattacher le message.'))+'</details>'
 }

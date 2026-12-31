@@ -1345,7 +1345,11 @@ export class Bridge {
       this.emit({type:'refresh-job',key:matches[0].key})
       return
     }
-    const thread=this.store.receive(project,{id:m.id,text:m.body,replyTo:ref,from:m.from??'',name:m.from_display_name,
+    // Même règle que BridgetMessage.urgent_kind : une mention dans le texte ne suffit pas.
+    const urgent=Array.isArray(m.references)&&(
+      (m.references.includes('urgent:blocker')&&/^\[BLOCAGE : ([^\]]+)\]/.exec(m.body)?.[1].trim())||
+      (m.references.includes('urgent:decision')&&/^\[DÉCISION : ([^\]]+)\]/.exec(m.body)?.[1].trim()))
+    const thread=this.store.receive(project,{...(urgent?{urgent:true}:{}),id:m.id,text:m.body,replyTo:ref,from:m.from??'',name:m.from_display_name,
       notice:Boolean(m.thread_notice||task)})
     const hit=hits.length===1&&hits[0].thread===thread?hits[0]:null
     const key=hit&&hit.phase!=='finished'&&this.store.job(hit.key)?.phase==='finished'?hit.key:undefined

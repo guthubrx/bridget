@@ -120,9 +120,17 @@ export function mailSender(row){
   const mail=row.agentMail
   if(!mail)return ''
   const label=mail.name||'Agent Bridget'
+  const info=row.role==='assistant'
+  const symbol=mail.urgent?'ArrowUp':info?'Info':'Clock3'
+  const tip=mail.urgent?'Urgent · Signalé par l’expéditeur':
+    mail.copy?'Copie d’une demande de réponse':
+    !info?(row.role?'Demande de réponse':'Demande de réponse · En file'):
+    mail.confirmed?'Information · Déjà transmise à la session':
+    mail.pending?'Information · En attente de transmission':'Information · Sans réponse attendue'
   return '<div class="mailSender"><img src="'+logoPath+'" alt="Bridget" width="20" height="20">'+
-    (mail.copy?'Copie du message de ':'')+'<bdi>'+esc(label)+'</bdi>' +
-    (mail.confirmed?'<span title="Remise confirmée à la session" role="img" aria-label="Remise confirmée à la session">'+icon('CheckCheck',14)+'</span>':'')+'</div>'
+    (mail.copy?'Copie du message de ':'')+'<bdi>'+esc(label)+'</bdi>'+
+    '<span class="mailKind'+(mail.urgent?' urgent':'')+'" role="img" aria-label="'+tip+'" data-tip="'+tip+'">'+icon(symbol,15)+'</span>'+
+    (mail.confirmed?'<span data-tip="Remise confirmée à la session" role="img" aria-label="Remise confirmée à la session">'+icon('CheckCheck',14)+'</span>':'')+'</div>'
 }
 // Le préambule de transport existe uniquement sur les demandes mises en file.
 // Une information adressée au profil commence directement par le message.
