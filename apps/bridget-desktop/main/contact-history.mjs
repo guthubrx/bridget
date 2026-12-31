@@ -38,7 +38,12 @@ function terminalText(entries,human){
       human=p?.from==='human'?{session}:null
       if(human&&typeof p.body==='string')events.push({type:'question',text:p.body,time:journalTime(ts)})
     }else if(event==='turn_end')human=null
-    else if(human&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
+    // Une opération terminée fournit un repère, sans commande, sortie ni argument.
+    else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)&&
+      ['completed','failed'].includes(p.status)){
+      const text=p.kind==='command'?'Commande':p.kind==='file'?'Fichier':'Outil'
+      events.push({type:p.kind==='file'?'file':'tool',kind:p.kind,text,time:journalTime(ts),failed:p.status==='failed'})
+    }else if(human&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
       const text=p?.content??p?.text
       if(typeof text!=='string'||!text)continue
       if(events.at(-1)?.type==='note')events.at(-1).text+=text
@@ -56,7 +61,6 @@ async function recentStart(root,address,before){
   try{
     if(await realpath(dir)!==dir)return 1
     const names=(await readdir(dir)).filter(n=>/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).sort().reverse()
-    let found=0
     const block=Buffer.alloc(128*1024)
     for(const name of names){
       const file=await open(join(dir,name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
@@ -77,7 +81,7 @@ async function recentStart(root,address,before){
             try{e=JSON.parse(line)}catch{continue}
             if(!['turn_start','user_message'].includes(e.event)||e.payload?.from!=='human'||
               !Number.isSafeInteger(e.seq)||e.seq<1||e.seq>=before)continue
-            if(++found===(before===Infinity?1:3))return e.seq
+            return e.seq
           }
         }
       }finally{await file.close()}
@@ -175,6 +179,13 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1},archivePag
     context={...context,identity,human,earlier:false}
     if(!stop)data.live=true
   }
-  if(data.more||data.live)data.cursor=remember(bridge,{...context,next:data.next})
+  // Un contrôle sans nouveauté ne doit pas épuiser le cache des autres
+  // onglets. Conserver le repère actif tant que la position ne change pas.
+  if(data.live&&cursor&&data.next===from){
+    const pages=cursors.get(bridge)
+    pages.delete(cursor)
+    pages.set(cursor,context)
+    data.cursor=cursor
+  }else if(data.more||data.live)data.cursor=remember(bridge,{...context,next:data.next})
   return data
 }
