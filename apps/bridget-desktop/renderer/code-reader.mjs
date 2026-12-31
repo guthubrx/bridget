@@ -153,10 +153,11 @@ export function createReader(entry,changed){
         return
       }
       statusEl.textContent=items.length+' point'+(items.length>1?'s':'')+' de reprise disponible'+(items.length>1?'s':'')+'. Cliquez sur un tour pour voir ses changements.'
+      const itemLabel=(item,idx)=>item.turn.startsWith('restore-backup-')?'Sauvegarde avant restauration':'Tour #'+(items.length-idx)
       listEl.innerHTML=items.map((item,idx)=>{
         const when=item.updatedAt?new Date(item.updatedAt).toLocaleString('fr-FR'):''
         const badge=item.hasChanges?'Modifié':'Inchangé'
-        return '<button type="button" class="cpItem" data-cp-idx="'+idx+'"><span><strong>Tour '+esc(item.turn.slice(0,12))+'</strong><small>'+esc(when)+'</small></span><span class="cpBadge'+(item.hasChanges?' changed':'')+'">'+badge+'</span></button>'
+        return '<button type="button" class="cpItem" data-cp-idx="'+idx+'"><span><strong>'+esc(itemLabel(item,idx))+'</strong><small>'+esc(when)+'</small></span><span class="cpBadge'+(item.hasChanges?' changed':'')+'">'+badge+'</span></button>'
       }).join('')
       const inspectTurn=async item=>{
         selected=item
@@ -181,8 +182,9 @@ export function createReader(entry,changed){
       })
       restoreBtn.onclick=async()=>{
         if(!selected?.before)return
+        const when=selected.updatedAt?new Date(selected.updatedAt).toLocaleString('fr-FR'):'point de reprise sélectionné'
         const ok=await askDialog('Restaurer les fichiers avant ce tour ?',
-          'Les fichiers suivis du projet reviendront à leur état d’avant le tour '+selected.turn.slice(0,12)+'. Une sauvegarde automatique est créée juste avant la restauration.','Restaurer')
+          'Les fichiers suivis du projet reviendront à leur état d’avant ce tour ('+when+'). Une sauvegarde automatique est créée juste avant la restauration.','Restaurer')
         if(!ok)return
         restoreBtn.disabled=true
         try{
