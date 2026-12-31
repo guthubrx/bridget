@@ -92,3 +92,16 @@ native_recipe!(
     reprise_historique_pagine_rendu_par_la_tui_native,
     "--paginated-resume"
 );
+
+#[test]
+#[ignore = "recette locale avec terminal et fournisseur déterministe"]
+fn fenetre_fermee_pendant_un_tour_puis_reprise_sans_rejeu() {
+    recipe(&["--human-busy", "--two-views"]);
+}
+
+#[test]
+#[cfg(feature = "desktop-link")]
+#[ignore = "recette locale avec la liaison du Bureau et un terminal isolé"]
+fn message_du_bureau_apres_fermeture_de_la_fenetre() {
+    recipe(&["--human-busy", "--two-views", "--desktop"]);
+}

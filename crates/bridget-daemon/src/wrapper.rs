@@ -2,6 +2,7 @@
 //!
 //! Appelé par le CLI quand l'utilisateur tape : bridget codex, bridget claude, etc.
 
+pub(crate) mod shared_terminal;
 #[path = "wrapper_workspace_repair.rs"]
 mod workspace_repair;
 
@@ -3086,6 +3087,24 @@ pub fn launch(
         crate::codex_interactive::Launch::check_terminal()?;
         let interactive = crate::codex_interactive::Launch::parse(&agent_args)?;
         let registry = crate::registry::AgentRegistry::load()?;
+        if !shared_terminal::is_host() {
+            return shared_terminal::open(
+                &interactive,
+                explicit_name,
+                &registry.get(agent_type)?.command,
+            );
+        }
+        if let Some(thread) = interactive
+            .resume_thread
+            .as_deref()
+            .filter(|_| !interactive.needs_selection())
+        {
+            let Some(file) = shared_terminal::reserve(thread)? else {
+                println!("{thread}");
+                return Ok(());
+            };
+            interactive.reservation.replace(Some(file));
+        }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or("HOME absent")?;
@@ -5674,9 +5693,6 @@ fn validate_managed_session_preconditions<'a>(
 fn finalize_managed_session_exit(
     interactive: Option<&crate::codex_interactive::Launch>,
     codex_socket: &Path,
-    bound_codex_thread: Option<&str>,
-    tui_result: Option<Result<(), String>>,
-    tui_stopped: Option<Result<(), String>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let codex_endpoint_retained = if interactive.is_some() {
         match std::fs::symlink_metadata(codex_socket) {
@@ -5693,20 +5709,6 @@ fn finalize_managed_session_exit(
             codex_socket.display()
         )
         .into());
-    }
-    if let Some(launch) = interactive
-        && let Some(thread_id) = bound_codex_thread
-    {
-        eprintln!(
-            "Bridget : session fermée ; la socket temporaire n'est plus utilisable.\nReprendre : {}",
-            launch.resume_command(thread_id)
-        );
-    }
-    if let Some(result) = tui_result {
-        result?;
-    }
-    if let Some(result) = tui_stopped {
-        result.map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -5739,7 +5741,13 @@ fn spawn_initial_managed_transport(
 > {
     if let Some(launch) = interactive.as_mut() {
         let select = |threads: &[bridget_transport::codex_app_server::CodexThreadSummary]| {
-            launch.select_thread(threads)
+            let thread = launch.select_thread(threads)?;
+            let Some(file) = shared_terminal::reserve(&thread).map_err(|e| e.to_string())? else {
+                println!("{thread}");
+                return Err("reprise sur le service existant".to_owned());
+            };
+            launch.reservation.replace(Some(file));
+            Ok(thread)
         };
         let selector = launch.needs_selection().then_some(
             &select as bridget_transport::codex_app_server::InteractiveThreadSelector<'_>,
@@ -6724,28 +6732,25 @@ fn launch_session_with_status(
     }
     // Après Register, identité durable et activation du journal : aucun
     // premier tour humain ne peut précéder l'abonnement Bridget au même fil.
-    let bound_codex_thread = tui_binding.as_ref().map(|(thread_id, _)| thread_id.clone());
-    let mut native_tui = if let (Some(launch), Some((thread_id, alive))) =
-        (&interactive, tui_binding)
-    {
+    let service = if let (Some(launch), Some((thread_id, alive))) = (&interactive, tui_binding) {
+        let reservation = match launch.reservation.take() {
+            Some(file) => file,
+            None => shared_terminal::reserve(&thread_id)?.ok_or("fil déjà actif")?,
+        };
         // Réutilise le lien de reprise existant, mais avec écriture atomique
         // durable avant toute saisie humaine. Le fil fournisseur n'est jamais
         // rebaptisé : ce fichier contient seulement l'identité Bridget.
         let binding_path = persistent_name_path(&session_hash(std::slice::from_ref(&thread_id)));
         crate::environment::validate_state_file(&binding_path, false)?;
         bridget_transport::fsutil::write_private_file_atomic(&binding_path, my_name.as_bytes())?;
-        let label = display_name
-            .as_ref()
-            .map_or_else(|| my_name.clone(), |name| format!("{name} [{my_name}]"));
-        eprintln!(
-            "Bridget : {label} — Codex interactif, un fil par lancement (quitter pour changer de fil)."
-        );
-        Some(crate::codex_interactive::NativeTui::start(
-            &definition.command,
-            launch,
+        Some(shared_terminal::Service::publish(
+            reservation,
             &codex_socket,
             &thread_id,
-            &mcp_environment,
+            &my_name,
+            display_name.as_deref(),
+            &instance_id,
+            &name_state_path,
             alive,
         )?)
     } else {
@@ -6755,7 +6760,7 @@ fn launch_session_with_status(
     // Même discipline que le wrapper interactif : sans heartbeat, un long tour
     // `busy` laisse `last_seen` geler ; le retain daemon (300 s) jette alors la
     // présence alors que le nom reste au routeur — fantôme unix/connected.
-    if native_tui.is_some() {
+    if service.is_some() {
         send_wrapper_message(&writer, WrapperToDaemon::TerminalSessionReady);
     }
     let mut last_heartbeat = Instant::now();
@@ -7359,12 +7364,6 @@ fn launch_session_with_status(
         transport.stop_native_mission(&bootstrap.mission_id);
     }
     relay.shutdown();
-    let tui_result = native_tui
-        .as_ref()
-        .map(crate::codex_interactive::NativeTui::result);
-    // Fermer le client natif avant le drain du serveur : une élicitation
-    // ouverte appartient à cette connexion, pas au worker Bridget.
-    let tui_stopped = native_tui.as_mut().map(|tui| tui.close());
     #[cfg(target_os = "linux")]
     if let Some(guard) = &remote_drain {
         guard.begin_stop();
@@ -7402,13 +7401,7 @@ fn launch_session_with_status(
         },
     );
     send_wrapper_message(&writer, WrapperToDaemon::Unregister);
-    finalize_managed_session_exit(
-        interactive.as_ref(),
-        &codex_socket,
-        bound_codex_thread.as_deref(),
-        tui_result,
-        tui_stopped.map(|res| res.map_err(|e| e.to_string())),
-    )
+    finalize_managed_session_exit(interactive.as_ref(), &codex_socket)
 }
 
 /// --name sélectionne une identité durable ; Register reste l'arbitre atomique
