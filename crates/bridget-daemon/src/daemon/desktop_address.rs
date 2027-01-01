@@ -599,6 +599,173 @@ pub(super) fn permanent_owner_for_agent(
     })
 }
 
+/// Retrouve le profil permanent du Bureau rattaché à une session `agent`,
+/// qu'elle soit encore en ligne ou déjà endormie, tant que le profil n'est pas archivé.
+pub(super) fn permanent_owner_for_session_any(
+    st: &DaemonState,
+    agent: &str,
+) -> Option<crate::store::wake_schedules::PermanentWakeOwner> {
+    use bridget_transport::protocol::{DesktopLimitTarget, NativeDelegationRequest};
+    use rusqlite::OptionalExtension;
+    if let Some(live) = permanent_owner_for_agent(st, agent) {
+        return Some(live);
+    }
+    let task = st.delegation_store.for_child(agent).ok()??;
+    let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
+        return None;
+    };
+    let receipt = st
+        .delegation_store
+        .auto_admission_receipt(&task.owner, request_id)
+        .ok()??;
+    if receipt.task_id.as_deref() != Some(&task.task_id) {
+        return None;
+    }
+    let NativeDelegationRequest::AutoDelegateV2(auto) =
+        serde_json::from_slice(&receipt.canonical).ok()?
+    else {
+        return None;
+    };
+    let DesktopLimitTarget::Profile {
+        profile,
+        address,
+        generation,
+        work: Some(_),
+        ..
+    } = auto.desktop_work?
+    else {
+        return None;
+    };
+    let (project_id, revision): (String, i64) = st
+        .store
+        .connection()
+        .query_row(
+            "SELECT project_id, revision FROM desktop_profile_addresses
+             WHERE address=?1 AND operator_id=?2 AND profile_id=?3 AND generation=?4 AND archived=0",
+            rusqlite::params![&address, &task.owner, &profile, generation],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()??;
+    Some(crate::store::wake_schedules::PermanentWakeOwner {
+        address,
+        profile,
+        operator_id: task.owner,
+        project_id,
+        generation,
+        revision,
+    })
+}
+
+/// Redirige automatiquement un message direct envoyé par un agent pair vers
+/// l'adresse de session technique d'un profil permanent du Bureau vers son
+/// adresse permanente (`desktop-inbox`), afin que l'échange apparaisse toujours
+/// dans le fil Bureau avec ses bulles Bridget, même si l'expéditeur s'est trompé
+/// d'adresse ou si la session est en sommeil.
+pub(super) fn redirect_session_to_mailbox(
+    st: &DaemonState,
+    conn: &str,
+    message: &bridget_core::BridgetMessage,
+) -> Result<Option<(String, MailRoute)>, (&'static str, String)> {
+    if !matches!(
+        message.origin,
+        None | Some(bridget_core::MessageOrigin::Agent)
+    ) || message.desktop_thread.is_some()
+        || message.thread_notice.is_some()
+        || message.delegated_origin.is_some()
+        || !matches!(
+            message.intent,
+            None | Some(bridget_core::MessageIntent::QueueOnly)
+        )
+    {
+        return Ok(None);
+    }
+    let Some((sender, _)) = live_connection_identity(st, conn) else {
+        return Ok(None);
+    };
+    if sender != message.from || sender == message.to || Uuid::parse_str(&sender).is_err() {
+        return Ok(None);
+    }
+    let Some(perm) = permanent_owner_for_session_any(st, &message.to) else {
+        return Ok(None);
+    };
+    // Ne jamais rediriger le Bureau lui-même ni une boucle vers la même boîte.
+    if sender == perm.operator_id || sender == perm.address {
+        return Ok(None);
+    }
+    // Conserver en direct les échanges hiérarchiques parent <-> sous-agent.
+    if st
+        .delegation_store
+        .for_child(&sender)
+        .ok()
+        .flatten()
+        .is_some_and(|t| t.owner == message.to)
+        || st
+            .delegation_store
+            .for_child(&message.to)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.owner == sender)
+    {
+        return Ok(None);
+    }
+    let Some(source) = connection_communication_project(st, conn) else {
+        return Ok(None);
+    };
+    let Some(scope) = project_scope(&source) else {
+        return Ok(None);
+    };
+    if scope != perm.project_id && message.cross_project_reason.is_none() {
+        return Ok(None);
+    }
+    let inbox = PersonalInbox {
+        binding: ProfileBinding {
+            operator: &perm.operator_id,
+            project: &perm.project_id,
+            profile: &perm.profile,
+            generation: perm.generation,
+        },
+        address: &perm.address,
+        revision: perm.revision,
+    };
+    let instance = inbox.instance();
+    if crate::agent_profile::personal::delivery_blocked(
+        st.store.connection(),
+        &perm.address,
+        &instance,
+    )
+    .unwrap_or(true)
+    {
+        if st.router.get_agent(&message.to).is_some() {
+            return Ok(None);
+        }
+        return Err((
+            "personal_inbox_pending",
+            "Vérifiez le reçu du message précédent pour ce profil. Une ancienne remise reste en attente ou sans confirmation. Aucun nouveau dépôt. Conservez cette demande et sa clé jusqu’à résolution. Les autres profils restent accessibles.".into(),
+        ));
+    }
+    let notify = desktop_inbox_notify_conn(st, &perm.operator_id, &perm.project_id);
+    let wants_reply =
+        message.reply || message.references.as_slice() == [crate::communication::PROFILE_REQUEST];
+    let return_address =
+        if wants_reply && scope == perm.project_id && message.cross_project_reason.is_none() {
+            sender_mailbox(st, conn, &perm.operator_id, &perm.project_id)
+                .filter(|addr| addr != &perm.address)
+                .or_else(|| Some(sender.clone()))
+        } else {
+            None
+        };
+    Ok(Some((
+        perm.address,
+        MailRoute {
+            same_project: scope == perm.project_id,
+            instance,
+            notify,
+            return_address,
+        },
+    )))
+}
+
 pub(super) fn desktop_inbox_notify_conn(
     st: &DaemonState,
     operator: &str,
@@ -687,8 +854,8 @@ pub(super) fn route(
         return Err(unavailable());
     }
     let request = message.references.as_slice() == [crate::communication::PROFILE_REQUEST];
-    if message.reply
-        || message.in_reply_to.is_some()
+    let peer_sender = sender != operator;
+    if (message.reply || message.in_reply_to.is_some()) && !peer_sender
         || message.desktop_thread.is_some()
         || message.thread_notice.is_some()
         || message.delegated_origin.is_some()
@@ -712,14 +879,29 @@ pub(super) fn route(
                 .into(),
         ));
     }
-    let return_address = if request {
+    let wants_reply = request || (peer_sender && message.reply);
+    let return_address = if wants_reply {
         let denied = || {
             ("intent_not_permitted","Une demande de réponse exige deux profils permanents distincts du même Bureau et du même projet. Consultez bridget_who par nom. Aucun réveil demandé.".to_string())
         };
-        if scope!=project || message.cross_project_reason.is_some() || !st.store.connection().query_row(
-            "SELECT EXISTS(SELECT 1 FROM desktop_contacts WHERE address=?1 AND generation=?2 AND revision=?3)",
-            rusqlite::params![message.to,generation,revision],|r|r.get::<_,bool>(0)).map_err(|_|unavailable())? {return Err(denied())}
-        let source = sender_mailbox(st, conn, &operator, &project).ok_or_else(denied)?;
+        if scope != project || message.cross_project_reason.is_some() {
+            return Err(denied());
+        }
+        let published = st
+            .store
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM desktop_contacts WHERE address=?1 AND generation=?2 AND revision=?3)",
+                rusqlite::params![message.to, generation, revision],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|_| unavailable())?;
+        if !published && !peer_sender {
+            return Err(denied());
+        }
+        let source = sender_mailbox(st, conn, &operator, &project)
+            .or_else(|| peer_sender.then(|| sender.clone()))
+            .ok_or_else(denied)?;
         if source == message.to {
             return Err(denied());
         }

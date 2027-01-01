@@ -37,7 +37,6 @@ fn source(message: &BridgetMessage, receipt_only: bool) -> Option<Source> {
         } else if !collective
             && matches!(message.origin, None | Some(MessageOrigin::Agent))
             && uuid::Uuid::parse_str(&message.from).is_ok()
-            && message.in_reply_to.is_none()
         {
             message.from_display_name.as_deref()?
         } else {
@@ -152,6 +151,16 @@ mod tests {
         m.origin = Some(MessageOrigin::Human);
         remember(&m, false);
         assert_eq!(decorate(data.clone()), data);
+        // Une réponse directe entre agents (in_reply_to présent) conserve aussi workSource.
+        let mut reply = BridgetMessage::new(uuid::Uuid::new_v4().to_string(), "dest", "ok");
+        reply.from_display_name = Some("Sophie".into());
+        reply.in_reply_to = Some("mcp-12345-abc".into());
+        remember(&reply, false);
+        let reply_entry = serde_json::json!({"message_id":reply.id,"event":"update","seq":5});
+        let reply_out: serde_json::Value =
+            serde_json::from_slice(&decorate(serde_json::to_vec(&reply_entry).unwrap())).unwrap();
+        assert_eq!(reply_out["workSource"]["name"], "Sophie");
+        assert_eq!(reply_out["workSource"]["collective"], false);
     }
     #[test]
     fn work_source_title_safe_and_typed() {

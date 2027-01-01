@@ -235,7 +235,7 @@ function sourceLabel(job,text){
 }
 export function collectiveLine(f){
   const j=f.jobs?.findLast(job=>job.kind==='mission')
-  const signal=j?.ended&&j.details?.collective
+  const signal=(j?.ended||j?.details?.waiting)&&j.details?.collective
   if(!signal||f.hasNewer)return ''
   const active=signal.state==='active'
   const label=active?'Échange entre agents en cours':signal.state==='ended'?'Échange entre agents terminé':'Échange entre agents interrompu'

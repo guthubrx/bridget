@@ -4,6 +4,7 @@ import { safeRelative,isVisual,isTextCopy,isMarkdown,isReportText,formatted } fr
 // donnée de saisie n'entre dans une disposition, même à la restauration.
 export function token(r){
   if(!r.kind)return JSON.stringify([r.post,r.id])
+  if(r.kind==='discussion')return JSON.stringify([r.post,r.id,r.kind,r.channel])
   const keys=[r.post,r.id,r.kind,r.path,r.message,r.block,r.event]
   if(r.thread&&['textCopy','file','visual','report'].includes(r.kind))keys.push(r.thread)
   if(r.parent)keys.push(r.parent)
@@ -39,6 +40,11 @@ const ref=r=>{
     return {...item,kind,path:r.path,line:r.line,...(r.thread?{thread:r.thread}:{})}
   }
   if(kind==='diff'||kind==='browser')return {...item,kind}
+  if(kind==='discussion'){
+    check(typeof r.channel==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r.channel))
+    const title=typeof r.title==='string'?r.title.trim().replace(/[\p{Cc}\p{Cf}]/gu,' ').slice(0,120):''
+    return {...item,kind,channel:r.channel,...(title?{title}:{})}
+  }
   check(['html','mermaid'].includes(kind)&&Number.isSafeInteger(r.message)&&r.message>0)
   if(kind==='html'&&Number.isSafeInteger(r.event)&&r.event>0)return {...item,kind,message:r.message,event:r.event}
   check(Number.isSafeInteger(r.block)&&r.block>=0&&r.block<1000)

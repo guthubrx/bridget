@@ -454,6 +454,19 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .branchList details{margin-left:12px;border-left:var(--line);padding-left:12px}
 .branchList summary i{display:block;background:var(--accent);height:3px;border-radius:4px;margin-top:5px}
 
+.channelRow{display:flex;align-items:center;gap:2px}
+.channelRow .channelItem{flex:1;min-width:0}
+.channelRow .pinMini,.channelRow .miniClose{flex:none;opacity:.55}
+.channelRow:hover .pinMini,.channelRow:hover .miniClose,.channelRow .pinMini.isPinned{opacity:1}
+.channelRow .pinMini.isPinned{color:var(--accent)}
+.staticFold{display:inline-flex;align-items:center;gap:6px;padding:6px 8px;font-size:.82rem;color:var(--muted)}
+.discussionPane{display:flex;flex-direction:column;height:100%;overflow:hidden;padding:12px 16px;gap:8px;background:var(--panel)}
+.discussionHead{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:var(--line);padding-bottom:8px}
+.discussionTitle{display:flex;align-items:center;gap:8px;min-width:0}
+.discussionTitle strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.95rem}
+.discussionActions{display:flex;align-items:center;gap:6px;flex:none}
+.discussionScroll{flex:1;overflow-y:auto;padding-right:4px}
+.discussionError{padding:24px 16px;display:flex;flex-direction:column;align-items:flex-start;gap:10px;color:var(--muted)}
 .channelItem{width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;height:34px;gap:6px;text-align:left;background:none;border:0;color:var(--text);border-radius:7px;padding:7px 10px;cursor:pointer;font:inherit}
 .channelItem:hover,.channelItem:focus-visible{background:var(--hover)}
 .channelItem small{display:flex;align-items:center;gap:4px}
@@ -461,7 +474,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .channelItem small,.channelMeta,.channelMembers,.agentChannel time{font-size:.8125rem;color:var(--muted)}
 .channelMeta{padding:7px 10px}
 .desktopModal.agentChannel{width:min(720px,94vw)}
-.agentChannel article{padding:14px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;border-top:1px solid var(--line)}
+.agentChannel article{padding:14px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;border-top:var(--line)}
 .agentChannel article header,.channelMembers{display:flex;align-items:center;gap:10px;margin-bottom:6px;overflow-wrap:anywhere}
 .agentChannel time,.channelMembers button{margin-left:auto;flex-shrink:0}
 .channelMembers{position:sticky;top:-4px;z-index:1;background:var(--panel);padding:4px 0}
