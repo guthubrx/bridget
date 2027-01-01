@@ -366,3 +366,60 @@ test('mission, même nom et nouvelle version ne réutilisent pas le résultat ou
   assert.equal((await missionPage(s,scope,details,read)).expired,true)
   assert.equal(changeInfo({path:'test',revision:1,partial:true,diff:change.output}).added,undefined)
 })
+
+test('plan du terminal, deux outils simultanés et retour au plan après leur fin',async()=>{
+  const {b,read,a,p}=fixture()
+  b.rosterRows=async()=>[{agent_id:a.address,connection_id:'ici',communication_project:{root:p.root,host:localHost},
+    mode:'cli',state:'busy',host:localHost}]
+  const entries=[{seq:1,event:'turn_start',payload:{from:'human',body:'Continue'}}]
+  const add=payload=>entries.push({seq:entries.length+1,event:'update',payload})
+  b.read=async(_,args)=>args[1]==='history'?{agent:a.address,unassigned:true}:
+    {agent:a.address,complete:true,entries:entries.filter(e=>e.seq>=Number(args[3]))}
+  add({kind:'plan',active_step:'Vérifier la rue'})
+  add({kind:'tool',status:'started',item_id:'a',public_title:'Mesurer le sol'})
+  add({kind:'tool',status:'started',item_id:'b',public_title:'Vérifier la voie'})
+  const first=await read()
+  assert.equal(first.activity,'Vérifier la voie')
+  add({kind:'tool',status:'failed',item_id:'b'})
+  const next=await read({cursor:first.cursor,from:first.next})
+  assert.equal(next.events[0].text,'Vérifier la voie')
+  assert.equal(next.events[0].failed,true)
+  assert.equal(next.activity,'Mesurer le sol')
+  add({kind:'tool',status:'completed',item_id:'a'})
+  const last=await read({cursor:next.cursor,from:next.next})
+  assert.equal(last.activity,'Vérifier la rue')
+  assert.equal(last.events[0].text,'Mesurer le sol')
+  add({kind:'plan',active_step:null})
+  assert.equal((await read({cursor:last.cursor,from:last.next})).activity,undefined)
+})
+
+test('présence du terminal liée à la conversation, au poste et au dossier, sans aperçu',async t=>{
+  const {mkdtemp,rm,mkdir,realpath}=await import('node:fs/promises')
+  const {tmpdir}=await import('node:os')
+  const {DatabaseSync}=await import('node:sqlite')
+  const {legacyTerminal,conversationId,terminalProgress}=await import('../main/terminal-presence.mjs')
+  const home=process.env.HOME,dir=await realpath(await mkdtemp(tmpdir()+'/presence-'))
+  t.after(async()=>{process.env.HOME=home;await rm(dir,{recursive:true,force:true})})
+  process.env.HOME=dir
+  const root=dir+'/.gemini/antigravity-cli'
+  await mkdir(root,{recursive:true})
+  const key=id()
+  assert.equal(conversationId('agy --conversation '+key),key)
+  assert.equal(conversationId('echo agy --conversation '+key),undefined)
+  assert.equal(conversationId('agy --conversation '+key+' --conversation '+key),undefined)
+  const row={host:'ici',connection_id:id(),agent_type:'antigravity',mode:'tmux'}
+  assert.equal(legacyTerminal(row,'ici'),true)
+  assert.equal(legacyTerminal(row,'ailleurs'),false)
+  const db=new DatabaseSync(root+'/conversation_summaries.db')
+  try{
+    db.exec('CREATE TABLE conversation_summaries(conversation_id, workspace_uris, status, step_count, last_user_input_step_index, killed, has_waiting_steps, preview)')
+    db.prepare('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)').run(key,'["file:///projet"]','CASCADE_RUN_STATUS_RUNNING',6,2,0,0,'privé')
+    assert.equal(await terminalProgress(id(),'/projet'),undefined)
+    assert.equal(await terminalProgress(key,'/autre'),undefined)
+    assert.deepEqual(await terminalProgress(key,'/projet'),{state:'working',activity:'En cours · 3 étapes enregistrées'})
+    db.exec('UPDATE conversation_summaries SET has_waiting_steps=1')
+    assert.deepEqual(await terminalProgress(key,'/projet'),{state:'waiting'})
+    db.exec("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE'")
+    assert.equal(await terminalProgress(key,'/projet'),undefined)
+  }finally{db.close()}
+})

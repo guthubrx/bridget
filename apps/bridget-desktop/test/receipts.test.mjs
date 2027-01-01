@@ -309,3 +309,19 @@ test('une seule étape publique du plan suit la mission, même après rotation e
   s.progress(key,'working',{details:{round:2}})
   assert.equal(title(),undefined)
 })
+
+test('les trois formats de plan, les descriptions des outils et les contenus privés restent distincts',()=>{
+  const read=p=>publicEvents([{event:'update',seq:7,message_id:'m',payload:{kind:'tool',text:'Action',...p}}],'m')[0]
+  assert.equal(read({kind:'plan',active_step:'Comparer les images'}).step,'Comparer les images')
+  assert.equal(read({kind:'plan',active_step:null}).step,'')
+  assert.equal(read({name:'update_steps',public_title:'Contrôle du rendu'}).step,'Contrôle du rendu')
+  assert.equal(read({tool:'TodoWrite',detail:JSON.stringify({todos:[{status:'in_progress',activeForm:'Relecture'}]})}).step,'Relecture')
+  assert.equal(read({name:'run_command',detail:'{"toolSummary":"Check the wall"}'}).text,'Check the wall')
+  assert.equal(read({tool:'Bash',detail:'{"description":"Mesurer","command":"privé"}'}).text,'Mesurer')
+  assert.equal(read({tool:'Bash',public_title:'Mesurer',detail:'{'}).text,'Mesurer')
+  assert.equal(read({name:'run_command',text:'pwd',public_title:'Dossier'}).input,'pwd')
+  assert.ok(!read({name:'run_command',text:'token=12345678',public_title:'Dossier'}).input.includes('12345678'))
+  assert.equal(read({kind:'thinking',public_title:'privé'}),undefined)
+  assert.equal(read({tool:'Bash',private:true,public_title:'privé'}),undefined)
+  assert.equal(read({tool:'Bash',public_title:'token=12345678'}).text,'Action')
+})
