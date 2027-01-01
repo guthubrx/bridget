@@ -32,8 +32,188 @@ if(parent!==window){
         port.close()
         // Une page autonome dans cette origine opaque. Aucun script du parent.
         const policy=document.querySelector('[http-equiv]').outerHTML
+        let output='<!doctype html><meta charset="utf-8">'+policy+'<meta name="referrer" content="no-referrer">'+source
+        if(message.data.hasAssets){
+          const isLocal=raw=>{
+            if(typeof raw!=='string')return false
+            const v=raw.trim()
+            if(!v||v.startsWith('#')||v.startsWith('//'))return false
+            if(/^file:\/\//i.test(v))return true
+            return !/^[a-z][a-z0-9+.-]*:/i.test(v)
+          }
+          const parsed=new DOMParser().parseFromString(source,'text/html')
+          for(const el of parsed.querySelectorAll('meta[http-equiv="Content-Security-Policy" i],base'))el.remove()
+          for(const img of parsed.querySelectorAll('img[src]')){
+            const raw=img.getAttribute('src')
+            if(isLocal(raw)){img.setAttribute('data-bridget-src',raw);img.removeAttribute('src')}
+          }
+          for(const el of parsed.querySelectorAll('img[srcset],source[srcset]')){
+            const raw=el.getAttribute('srcset')
+            if(raw&&raw.split(',').some(part=>isLocal(part.trim().split(/\s+/)[0]))){
+              el.setAttribute('data-bridget-srcset',raw)
+              el.removeAttribute('srcset')
+            }
+          }
+          const loader=parsed.createElement('script')
+          loader.textContent=`'use strict';(()=>{
+const isLocal=r=>{if(typeof r!=='string')return false;const v=r.trim();if(!v||v.startsWith('#')||v.startsWith('//'))return false;if(/^file:\\/\\//i.test(v))return true;return !/^[a-z][a-z0-9+.-]*:/i.test(v)}
+const isImgHref=r=>isLocal(r)&&/\\.(?:png|jpe?g|webp|gif|avif|svg)(?:[?#].*)?$/i.test(r.trim())
+let assetPort=null,seq=0,started=false
+const pending=new Map(),blobs=new Map(),urls=[]
+const fetchBlob=ref=>{
+  const key=ref.trim()
+  if(blobs.has(key))return blobs.get(key)
+  if(!assetPort)return Promise.resolve(null)
+  const p=new Promise(resolve=>{
+    const id=++seq
+    pending.set(id,resolve)
+    assetPort.postMessage({id,ref:key})
+  })
+  blobs.set(key,p)
+  return p
+}
+const loadImg=el=>{
+  const ref=el.getAttribute('data-bridget-src')||el.getAttribute('src')
+  if(!ref||!isLocal(ref)||el.dataset.bridgetLoading===ref)return
+  el.dataset.bridgetLoading=ref
+  fetchBlob(ref).then(url=>{
+    if(el.dataset.bridgetLoading!==ref)return
+    delete el.dataset.bridgetLoading
+    el.removeAttribute('data-bridget-src')
+    if(url)el.setAttribute('src',url)
+  })
+}
+const loadSrcset=el=>{
+  const raw=el.getAttribute('data-bridget-srcset')||el.getAttribute('srcset')
+  if(!raw||el.dataset.bridgetLoadingSet===raw)return
+  const parts=raw.split(',').map(p=>p.trim()).filter(Boolean)
+  if(!parts.some(p=>isLocal(p.split(/\\s+/)[0])))return
+  el.dataset.bridgetLoadingSet=raw
+  Promise.all(parts.map(async part=>{
+    const m=part.match(/^(\\S+)([\\s\\S]*)$/)
+    if(!m||!isLocal(m[1]))return part
+    const url=await fetchBlob(m[1])
+    return url?url+m[2]:''
+  })).then(items=>{
+    if(el.dataset.bridgetLoadingSet!==raw)return
+    delete el.dataset.bridgetLoadingSet
+    el.removeAttribute('data-bridget-srcset')
+    const joined=items.filter(Boolean).join(', ')
+    if(joined)el.setAttribute('srcset',joined)
+  })
+}
+const loadBg=el=>{
+  const style=el.getAttribute('style')
+  if(!style||!style.includes('url(')||el.dataset.bridgetBg===style)return
+  const matches=[...style.matchAll(/url\\(\\s*(?:'([^']+)'|"([^"]+)"|([^)'"\\s]+))\\s*\\)/gi)]
+  const locals=matches.map(m=>m[1]||m[2]||m[3]).filter(r=>isImgHref(r))
+  if(!locals.length)return
+  el.dataset.bridgetBg=style
+  Promise.all(locals.map(async r=>[r,await fetchBlob(r)])).then(pairs=>{
+    let next=style
+    for(const [r,u] of pairs)if(u)next=next.split(r).join(u)
+    if(next!==style){el.dataset.bridgetBg=next;el.setAttribute('style',next)}
+  })
+}
+const io=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+  for(const entry of entries){
+    if(!entry.isIntersecting)continue
+    io.unobserve(entry.target)
+    loadImg(entry.target)
+  }
+},{rootMargin:'600px 0px'}):null
+const handle=el=>{
+  if(!el||el.nodeType!==1)return
+  if(el.tagName==='IMG'){
+    const ref=el.getAttribute('data-bridget-src')||el.getAttribute('src')
+    if(ref&&isLocal(ref)){
+      if(io&&el.getAttribute('loading')==='lazy')io.observe(el)
+      else loadImg(el)
+    }
+    if(el.hasAttribute('data-bridget-srcset')||el.hasAttribute('srcset'))loadSrcset(el)
+  }else if(el.tagName==='SOURCE'){
+    if(el.hasAttribute('data-bridget-srcset')||el.hasAttribute('srcset'))loadSrcset(el)
+  }
+  if(el.hasAttribute('style'))loadBg(el)
+}
+const scan=root=>{
+  if(!root)return
+  handle(root)
+  if(root.querySelectorAll){
+    for(const el of root.querySelectorAll('img[data-bridget-src],img[src],img[data-bridget-srcset],source[data-bridget-srcset],source[srcset],[style*="url("]'))handle(el)
+  }
+}
+const showLightbox=(url,alt)=>{
+  const box=document.createElement('div')
+  box.setAttribute('role','dialog')
+  box.setAttribute('aria-modal','true')
+  box.style.cssText='position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.9);display:grid;place-items:center;padding:24px;cursor:zoom-out'
+  const img=document.createElement('img')
+  img.src=url
+  img.alt=alt||''
+  img.style.cssText='max-width:96vw;max-height:92vh;object-fit:contain;box-shadow:0 12px 48px rgba(0,0,0,.6);background:transparent'
+  const close=()=>{box.remove();removeEventListener('keydown',onKey,true)}
+  const onKey=ev=>{if(ev.key==='Escape'){ev.preventDefault();close()}}
+  box.addEventListener('click',close)
+  addEventListener('keydown',onKey,true)
+  box.append(img)
+  document.body.append(box)
+}
+const boot=()=>{
+  if(started||!assetPort)return
+  started=true
+  scan(document.documentElement)
+  new MutationObserver(muts=>{
+    for(const m of muts){
+      if(m.type==='attributes')handle(m.target)
+      else for(const n of m.addedNodes)if(n.nodeType===1)scan(n)
+    }
+  }).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['src','srcset','data-bridget-src','data-bridget-srcset','style']})
+  document.addEventListener('click',e=>{
+    if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return
+    const a=e.target&&e.target.closest?e.target.closest('a[href]'):null
+    if(!a)return
+    const raw=a.getAttribute('href')
+    if(!isImgHref(raw))return
+    e.preventDefault()
+    fetchBlob(raw).then(url=>{if(url)showLightbox(url,a.querySelector('img')?.alt||a.textContent||'')})
+  })
+}
+const onPort=e=>{
+  if(e.source!==parent||e.data!=='bridget-assets-port'||!e.ports[0])return
+  e.stopImmediatePropagation()
+  removeEventListener('message',onPort,true)
+  assetPort=e.ports[0]
+  assetPort.onmessage=msg=>{
+    const {id,mime,data,error}=msg.data||{}
+    const resolve=pending.get(id)
+    if(!resolve)return
+    pending.delete(id)
+    if(error||typeof mime!=='string'||typeof data!=='string')return resolve(null)
+    try{
+      const bin=atob(data),bytes=new Uint8Array(bin.length)
+      for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i)
+      const url=URL.createObjectURL(new Blob([bytes],{type:mime}))
+      urls.push(url)
+      resolve(url)
+    }catch{resolve(null)}
+  }
+  if(document.readyState==='loading')addEventListener('DOMContentLoaded',boot,{once:true})
+  else boot()
+}
+addEventListener('message',onPort,true)
+addEventListener('pagehide',()=>{for(const u of urls)URL.revokeObjectURL(u);urls.length=0;assetPort&&assetPort.close()},{once:true})
+parent.postMessage('bridget-assets-ready','*')
+})();`
+          const head=parsed.head||parsed.documentElement.insertBefore(parsed.createElement('head'),parsed.documentElement.firstChild)
+          const charset=parsed.createElement('meta');charset.setAttribute('charset','utf-8')
+          const csp=parsed.createElement('meta');csp.setAttribute('http-equiv','Content-Security-Policy');csp.setAttribute('content',document.querySelector('[http-equiv]').getAttribute('content'))
+          const refMeta=parsed.createElement('meta');refMeta.setAttribute('name','referrer');refMeta.setAttribute('content','no-referrer')
+          head.prepend(charset,csp,refMeta,loader)
+          output='<!doctype html>'+parsed.documentElement.outerHTML
+        }
         document.open()
-        document.write('<!doctype html><meta charset="utf-8">'+policy+'<meta name="referrer" content="no-referrer">'+source)
+        document.write(output)
         document.close()
         return
       }

@@ -24,8 +24,18 @@ export {storedLimit}
 
 const pty=()=>createRequire(import.meta.url)('node-pty')
 const imageTypes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif'}
+const assetImageTypes={...imageTypes,'.avif':'image/avif','.svg':'image/svg+xml'}
 const outside=path=>path==='..'||path.startsWith('..'+sep)||isAbsolute(path)
 const fileLimit=12*1024*1024
+function validAssetImage(ext,bytes){
+  if(imageTypes[ext])return isImage(bytes)
+  if(ext==='.avif')return bytes.length>12&&bytes.toString('latin1',4,8)==='ftyp'&&/^(?:avif|avis|mif1|msf1)/.test(bytes.toString('latin1',8,12))
+  if(ext==='.svg'){
+    const text=asText(bytes)
+    return text!==null&&/<svg[\s>]/i.test(text)&&!/<script\b|<foreignObject\b|javascript:/i.test(text)
+  }
+  return false
+}
 // Le choix du propriétaire du poste ne donne ni accès aux dossiers
 // cachés et fichiers de connexion, ni droit d'écriture ou de parcours.
 function readableLink(path){
@@ -243,6 +253,78 @@ export class Workspace {
     const name=basename(full)
     return {path,...await previewBytes(name,await bounded(full,documentLimit(linkType(path))))}
   }
+  async resolveHtmlScope(p,path,thread,parent){
+    const unavailable='Ce document n’est pas accessible depuis ce fil.'
+    requireThat(typeof path==='string'&&path.length>0&&path.length<=4096&&/\.html?$/i.test(path),unavailable)
+    const {reports,linkedFiles}=await this.publishedReports()
+    if(isAbsolute(path)){
+      requireThat(uuid(thread)&&this.store.one('SELECT 1 FROM threads WHERE id=? AND project=?',thread,p.id),unavailable)
+      const rule=reports.get(p.id)
+      const base=rule&&[rule.alias,rule.root].find(root=>path.startsWith(root+sep))
+      requireThat(linkedFiles?readableLink(path):base&&safeRelative(path.slice(base.length+1)),unavailable)
+      if(parent!==undefined){
+        requireThat(typeof parent==='string'&&parent.length<=4096&&isMarkdown(parent),unavailable)
+        const {text}=await this.report(p,parent,thread)
+        const links=text.matchAll(markdownLinks())
+        requireThat(links.some(([,,angled,plain])=>reportTarget(parent,angled||plain)===path),unavailable)
+      }else requireThat(this.citedReport(thread,path),unavailable)
+      const full=linkedFiles?await realpath(path).catch(()=>null):join(rule.root,path.slice(base.length+1))
+      requireThat(full&&(!linkedFiles||readableLink(full)&&isVisual(full)),unavailable)
+      requireThat(await realpath(linkedFiles?path:full).catch(()=>null)===full,unavailable)
+      const root=rule?await realpath(rule.root).catch(()=>null):null
+      return {full,root:linkedFiles?null:root,linkedFiles}
+    }
+    try{
+      const full=await this.inside(p,path)
+      const root=await realpath(p.root).catch(()=>p.root)
+      return {full,root,linkedFiles}
+    }catch(error){
+      if(uuid(thread)&&safeRelative(path)&&isVisual(path)){
+        const origin=this.store.one('SELECT project AS id FROM threads WHERE id=?',thread)
+        if(origin)return this.resolveHtmlScope(origin,join(p.root,path),thread,parent)
+      }
+      throw error
+    }
+  }
+  async previewAsset(p,path,thread,parent,asset,{maxDim=0}={}){
+    const {full,root,linkedFiles}=await this.resolveHtmlScope(p,path,thread,parent)
+    requireThat(typeof asset==='string'&&asset.length>0&&asset.length<=4096,'Ressource non reconnue.')
+    let ref=asset.trim().replace(/[#?].*$/,'')
+    requireThat(ref.length>0,'Ressource non reconnue.')
+    if(/^file:\/\//i.test(ref)){
+      ref=ref.replace(/^file:\/\/localhost(?=\/)/i,'').replace(/^file:\/\//i,'')
+      requireThat(ref.startsWith('/'),'Ressource non reconnue.')
+    }else{
+      requireThat(!/^[a-z][a-z0-9+.-]*:/i.test(ref)&&!ref.startsWith('//'),'Les ressources externes restent bloquées.')
+    }
+    try{ref=decodeURIComponent(ref)}catch{throw Error('Ressource non reconnue.')}
+    requireThat(ref.length>0&&!/[\p{Cc}\p{Cf}\\]/u.test(ref),'Ressource non reconnue.')
+    const ext=extname(ref).toLowerCase()
+    const mime=assetImageTypes[ext]
+    requireThat(!!mime,'Format d’image non pris en charge.')
+    const candidate=isAbsolute(ref)?resolve(ref):resolve(dirname(full),ref)
+    const target=await realpath(candidate).catch(()=>null)
+    requireThat(target,'Image introuvable sur le poste du document.')
+    const inScope=root&&(()=>{
+      const rel=relative(root,target)
+      return Boolean(rel&&!outside(rel)&&safeRelative(rel))
+    })()
+    requireThat(inScope||linkedFiles&&readableLink(target),'Cette image n’est pas accessible depuis le Bureau.')
+    const bytes=await bounded(target,imageLimit)
+    requireThat(await realpath(candidate).catch(()=>null)===target,'Fichier modifié pendant la lecture.')
+    requireThat(validAssetImage(ext,bytes),'Le format de l’image ne correspond pas au lien.')
+    const requestedDim=Number.isFinite(Number(maxDim))&&Number(maxDim)>0?Math.min(2400,Math.max(256,Math.round(Number(maxDim)))):0
+    const canResize=['image/png','image/jpeg','image/webp'].includes(mime)
+    if(canResize&&(bytes.length>fileLimit||requestedDim&&bytes.length>300*1024)){
+      const dim=bytes.length>fileLimit?Math.min(requestedDim||2400,2400):requestedDim
+      const resized=await this.buildThumbnail(target,digest(bytes),dim,82)
+      if(resized&&resized.length<bytes.length&&resized.length<=fileLimit){
+        return {mime:'image/jpeg',data:resized.toString('base64'),resized:true}
+      }
+    }
+    requireThat(bytes.length<=fileLimit,'Cette image dépasse 12 Mio.')
+    return {mime,data:bytes.toString('base64')}
+  }
   async checkSelection(paths){
     let total=0
     for(const path of paths){
@@ -359,15 +441,17 @@ export class Workspace {
     requireThat(bytes.length===file.size,'Cette pièce est incomplète.')
     return {name:file.name,mime:file.mime,data:bytes.toString('base64')}
   }
-  async buildThumbnail(sourcePath,fileDigest,dim){
-    const target=join(this.thumbDir,`${fileDigest}-${dim}.jpg`)
+  async buildThumbnail(sourcePath,fileDigest,dim,quality=75){
+    const q=Math.min(95,Math.max(40,Math.round(Number(quality)||75)))
+    const suffix=q===75?'':`-q${q}`
+    const target=join(this.thumbDir,`${fileDigest}-${dim}${suffix}.jpg`)
     const cached=await readFile(target).catch(()=>null)
     if(cached&&cached.length)return cached
     await mkdir(this.thumbDir,{recursive:true,mode:0o700})
-    const tmp=join(this.thumbDir,`.${fileDigest}-${dim}-${randomUUID()}.jpg`)
+    const tmp=join(this.thumbDir,`.${fileDigest}-${dim}${suffix}-${randomUUID()}.jpg`)
     try{
       if(process.platform==='darwin'){
-        await execFileAsync('/usr/bin/sips',['-Z',String(dim),'-s','format','jpeg','-s','formatOptions','75',sourcePath,'--out',tmp],{timeout:10000})
+        await execFileAsync('/usr/bin/sips',['-Z',String(dim),'-s','format','jpeg','-s','formatOptions',String(q),sourcePath,'--out',tmp],{timeout:10000})
       }else{
         const py=`import sys
 from PIL import Image, ImageOps
@@ -377,9 +461,9 @@ if im.mode not in ('RGB', 'L'):
 elif im.mode == 'L':
     im = im.convert('RGB')
 im.thumbnail((int(sys.argv[3]), int(sys.argv[3])))
-im.save(sys.argv[2], format='JPEG', quality=75, optimize=True)`
+im.save(sys.argv[2], format='JPEG', quality=int(sys.argv[4]), optimize=True)`
         try{
-          await execFileAsync('python3',['-c',py,sourcePath,tmp,String(dim)],{timeout:10000})
+          await execFileAsync('python3',['-c',py,sourcePath,tmp,String(dim),String(q)],{timeout:10000})
         }catch{
           await execFileAsync('ffmpeg',['-y','-loglevel','error','-i',sourcePath,'-vf',`scale='min(${dim},iw)':'min(${dim},ih)':force_original_aspect_ratio=decrease`,'-frames:v','1','-q:v','5',tmp],{timeout:10000})
         }

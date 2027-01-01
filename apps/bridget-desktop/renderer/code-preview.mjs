@@ -1,12 +1,20 @@
 import {playFrame} from './preview-frame.mjs'
 import {documentLimit} from './link-choice.mjs'
-import {fileFor,chooseCopy} from './linked-file.mjs'
+import {fileFor,chooseCopy,assetFetcherFor} from './linked-file.mjs'
 import {pdfView} from './pdf-view.mjs'
 import { $,all,esc,theme,button,api,toast } from './ui.mjs'
 import { picture,readOnStation } from './client.mjs'
 import { prose,highlightCode } from './prose.mjs'
 import { isOffice } from './code-text.mjs'
 import { readReport } from './report-view.mjs'
+
+function isLocalAssetUrl(raw){
+  if(typeof raw!=='string')return false
+  const value=raw.trim()
+  if(!value||value.startsWith('#')||value.startsWith('//'))return false
+  if(/^file:\/\//i.test(value))return true
+  return !/^[a-z][a-z0-9+.-]*:/i.test(value)
+}
 
 const action=(id,symbol,label,tip)=>button('codeAction',symbol,label,tip,'small',id)
 async function sourceFor(r){
@@ -30,6 +38,7 @@ async function sourceFor(r){
 export function createPreview(entry){
   const {ref:r,node,station}=entry
   const chart=r.kind==='mermaid'
+  const assetFetcher=assetFetcherFor(r)
   let source,stop,scale=1,suspended=false
   function close(){
     stop?.()
@@ -62,15 +71,20 @@ export function createPreview(entry){
     const area=$('.renderArea',node)
     if(!live){
       if(r.kind==='visual'||r.event){
-        const {doc,dynamic}=visual({html:source})
+        const {doc,dynamic,localImages}=visual({html:source,keepLocalImages:Boolean(assetFetcher)})
         if(dynamic)cover(area,source)
-        else passive(area,doc)
+        else{
+          const frame=passive(area,doc)
+          if(localImages?.length&&assetFetcher){
+            hydratePassiveImages(frame,doc,localImages,assetFetcher)
+          }
+        }
         return
       }
       area.innerHTML='<pre class="gk-prose">'+highlightCode(source,r.kind)+'</pre>'
       return
     }
-    stop=play(area,source,$('.renderStatus',node),chart)
+    stop=play(area,source,$('.renderStatus',node),chart,assetFetcher)
   }
   // Un clic explicite peut activer une publication. Une disposition restaurée reste passive.
   let requested=false
@@ -183,8 +197,31 @@ function passive(area,doc){
   frame.referrerPolicy='no-referrer'
   frame.srcdoc=doc
   area.append(frame)
+  return frame
 }
-export const play=(area,source,status,chart)=>playFrame(area,source,status,chart,theme.etat().estSombre)
+async function hydratePassiveImages(frame,doc,refs,fetchAsset){
+  const resolved=new Map()
+  const list=refs.slice(0,16)
+  for(let i=0;i<list.length;i+=4){
+    if(!frame.isConnected)return
+    const batch=await Promise.all(list.slice(i,i+4).map(async ref=>{
+      const result=await fetchAsset(ref,1200)
+      return result?.mime&&result?.data?[ref,'data:'+result.mime+';base64,'+result.data]:null
+    }))
+    for(const entry of batch)if(entry)resolved.set(entry[0],entry[1])
+  }
+  if(!frame.isConnected||!resolved.size)return
+  const t=document.createElement('template')
+  t.innerHTML=doc
+  for(const img of t.content.querySelectorAll('img[data-bridget-src]')){
+    const raw=img.getAttribute('data-bridget-src')
+    const dataUrl=resolved.get(raw)
+    img.removeAttribute('data-bridget-src')
+    if(dataUrl)img.setAttribute('src',dataUrl)
+  }
+  frame.srcdoc='<!doctype html>'+t.innerHTML
+}
+export const play=(area,source,status,chart,onAsset)=>playFrame(area,source,status,chart,theme.etat().estSombre,undefined,onAsset)
 // Le contenu non fiable reste dans un modèle inerte puis dans un cadre à origine
 // opaque, sans script, réseau, navigation du parent, formulaire ni accès natif.
 export function visual(data){
@@ -196,15 +233,22 @@ export function visual(data){
     document.documentElement.dataset.mode==='light'?'@media all':'@media not all')
   const scripted=[...root.querySelectorAll('script')].some(node=>!node.textContent.includes('ui/notifications/host-context-changed'))
   for(const node of root.querySelectorAll('script,base,meta,link,iframe,frame,object,embed,portal,form,template,noscript,foreignObject,animate,set,animateTransform'))node.remove()
+  const localImages=[]
+  const seenLocal=new Set()
   for(const node of root.querySelectorAll('*')){
     for(const a of Array.from(node.attributes).reverse()){
       if(/^on|^(?:href|src|srcset|action|formaction|target|ping|autofocus|poster|background|nonce|is)$/i.test(a.localName)){
         if(a.name==='src'&&node.localName==='img'&&/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(a.value))continue
+        if(data.keepLocalImages&&a.name==='src'&&node.localName==='img'&&isLocalAssetUrl(a.value)){
+          const raw=a.value.trim()
+          node.setAttribute('data-bridget-src',raw)
+          if(!seenLocal.has(raw)){seenLocal.add(raw);localImages.push(raw)}
+        }
         node.removeAttributeNode(a)
       }
     }
   }
-  const dynamic=scripted&&!root.querySelector('img[src],svg,table')&&!!root.querySelector('section:empty,main:empty,canvas,div:empty')
+  const dynamic=scripted&&!root.querySelector('img[src],img[data-bridget-src],svg,table')&&!!root.querySelector('section:empty,main:empty,canvas,div:empty')
   const doc=`<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"><style>
     :root{color-scheme:light dark;background:Canvas;color:CanvasText;--font-sans:system-ui;--chart-1:#517df0;--chart-2:#22b69d;--secondary:#80808022;--foreground:CanvasText;--muted-foreground:GrayText;--border:#80808044}
     body{margin:0;font:14px system-ui;overflow-wrap:anywhere}img,svg{max-width:100%}
@@ -212,7 +256,7 @@ export function visual(data){
   for(const el of root.querySelectorAll('style,[hidden],svg,canvas'))el.remove()
   for(const node of root.querySelectorAll('section,div,p,tr,td,th,li,span,strong'))node.append(' ')
   const text=root.textContent.replace(/\s+/g,' ').trim()
-  return {doc,scripted,text,dynamic}
+  return {doc,scripted,text,dynamic,localImages}
 }
 
 // Une lecture passive et éphémère. Le survol ne crée ni onglet ni exécution.

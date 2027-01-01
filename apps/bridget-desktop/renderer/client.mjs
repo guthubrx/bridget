@@ -348,7 +348,7 @@ async function invoke(name,params,station){
 }
 function invokeOnce(name,params,station){
   const retry=['stations','changes','tree','thread'].includes(name)
-  const reading=retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','readCode','diff','pieceThumb'].includes(name)||
+  const reading=retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','previewAsset','readCode','diff','pieceThumb'].includes(name)||
     name==='gitCheckpoints'&&['list','diff'].includes(params?.action||'list')||
     name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op)
   const timeoutMs=name==='receipt'&&params.submission?2000:['queueOffline','voiceFollow'].includes(name)?8000:0
@@ -834,7 +834,7 @@ export function adoptThread(row){
 }
 // Lecture des zones inactives. Ne pas alimenter les références d'écriture du poste courant.
 export function readOnStation(id,name,params={}){
-  if(!['thread','tree','markPicture','publicationInfo','receipt','preview','readCode','diff','codeReceipt','publication'].includes(name)&&
+  if(!['thread','tree','markPicture','publicationInfo','receipt','preview','previewAsset','readCode','diff','codeReceipt','publication'].includes(name)&&
     !(name==='gitCheckpoints'&&['list','diff'].includes(params?.action||'list')))throw Error('Cette zone est en lecture seule.')
   return onStation(id,name,params)
 }

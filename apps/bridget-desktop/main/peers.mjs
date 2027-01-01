@@ -225,7 +225,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
   }
   async function consult(to,q,device){
     const summary=q.name==='tree'&&!q.params.sinceRevision||q.name==='thread'&&!q.params.deltaFrom&&Object.keys(q.params).every(k=>k==='id'||k==='_expectedStation'||k==='compactEvents')&&q.params.id
-    const read=['tree','archivedAgents','thread','messageBody','receipt','changes','stations','piece','piecePreview','pieceThumb','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','directory','diagnostics'].includes(q.name)||
+    const read=['tree','archivedAgents','thread','messageBody','receipt','changes','stations','piece','piecePreview','pieceThumb','preview','previewAsset','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','directory','diagnostics'].includes(q.name)||
       q.name==='storageMaintenance'&&['status','worktrees'].includes(q.params?.action||'status')||
       q.name==='gitCheckpoints'&&['list','diff'].includes(q.params?.action||'list')
     const request=async()=>{
