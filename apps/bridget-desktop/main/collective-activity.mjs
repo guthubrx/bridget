@@ -1,3 +1,4 @@
+import {syncAttached} from './attached-dialogue.mjs'
 import {workSource} from './work-source.mjs'
 import {uuid} from './validation.mjs'
 import {journalTime} from './contact-history.mjs'
@@ -21,9 +22,9 @@ export function collectiveSignal(entry,address,now){
   if(entry.event==='error')return {state:'stopped',at,...origin}
 }
 
-// Les journaux lus pour la demande suffisent pendant un tour. Au repos,
-// consulter seulement la dernière ligne des conversations ouvertes récemment.
-export function collectiveTracker(bridge,store,emit){
+// La dernière ligne signale une avancée du journal, y compris si une mission
+// attend encore son démarrage. La lecture complémentaire reprend au curseur.
+export function collectiveTracker(bridge,store,emit,protectedThread=()=>false){
   const views=new Map()
   let stopped=false
   function report(view,entry){
@@ -42,7 +43,7 @@ export function collectiveTracker(bridge,store,emit){
     const job=store.one(`SELECT j.phase,j.child,j.project FROM jobs j JOIN threads t ON t.id=j.thread
       WHERE j.thread=? AND t.archived=0 AND j.kind='mission' ORDER BY j.started DESC,j.rowid DESC LIMIT 1`,view.thread)
     if(!job||job.project!==view.project||job.child!==view.address){views.delete(view.address);return}
-    if(job.phase==='finished'||view.first||view.signal?.state==='active'&&Date.now()-view.signal.at>12000){
+    if(view.attached||job.phase==='finished'||view.first||view.signal?.state==='active'&&Date.now()-view.signal.at>12000){
       view.first=false
       const seq=view.seq
       try{
@@ -51,6 +52,9 @@ export function collectiveTracker(bridge,store,emit){
         const page=await bridge.read(p,['journal',view.address,'--tail','1'],3500)
         if(page.agent!==view.address||!Array.isArray(page.entries)||page.notices?.length)throw Error()
         if(view.seq===seq)report(view,page.entries.at(-1))
+        const current=()=>!stopped&&store.db.isOpen&&views.get(view.address)===view
+        if(view.attached&&await syncAttached(bridge,store,view,page.entries.at(-1)?.seq,current,protectedThread))
+          emit({type:'text',thread:view.thread})
       }catch{if(view.seq===seq)report(view,null)}
     }
     if(!stopped&&views.get(view.address)===view)view.timer=setTimeout(()=>check(view),6000).unref()
@@ -59,7 +63,7 @@ export function collectiveTracker(bridge,store,emit){
     observe(row,jobs){
       const job=jobs.findLast(j=>j.kind==='mission')
       if(row.origin||row.archived||row.hasNewer||row.custody!=='active'||!job?.task||!uuid(job.child)||
-        !['finished','working','accepted'].includes(job.phase)||job.ended&&Date.now()-job.ended>1800000)return
+        !['finished','working','accepted'].includes(job.phase))return
       let view=views.get(job.child)
       if(!view||view.thread!==row.id||view.project!==row.project){
         if(view)clearTimeout(view.timer)
@@ -68,7 +72,7 @@ export function collectiveTracker(bridge,store,emit){
           clearTimeout(views.get(oldest).timer)
           views.delete(oldest)
         }
-        view={address:job.child,thread:row.id,project:row.project,seq:0,first:true}
+        view={attached:!!row.agent&&row.target===row.agent,address:job.child,thread:row.id,project:row.project,seq:0,first:true}
         views.set(job.child,view)
         view.timer=setTimeout(()=>check(view),100).unref()
       }

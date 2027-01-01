@@ -36,7 +36,7 @@ export function journalTime(ts){
 
 // Le terminal enveloppe parfois la réponse dans une liste de questions.
 // Conserver les mots de l'échange, jamais les identifiants de transport.
-function humanText(body){
+export function humanText(body){
   const match=body.trim().match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/)
   if(!match)return body
   try{
@@ -47,15 +47,19 @@ function humanText(body){
   return 'Réponse à consulter dans le terminal.'
 }
 
+function humanSource(p){
+  return !p?.private&&!p?.expired&&(p?.from==='human'||p?.from==='humain')
+}
+
 function terminalText(entries,prior,register){
   const events=[]
   let human=prior&&{...prior,operations:new Map(prior.operations)}
   for(const {event,payload:p,session_id:session,ts,seq} of entries){
     const time=journalTime(ts)
     if(human&&human.session!==session)human=null
-    if(event==='prompt_dispatched'&&p?.from&&p.from!=='human')human=null
+    if(event==='prompt_dispatched'&&p?.from&&!humanSource(p))human=null
     if(event==='turn_start'||event==='user_message'){
-      human=p?.from==='human'?{session,turn:p.provider_turn_id,start:time,operations:new Map()}:null
+      human=humanSource(p)?{session,turn:p.provider_turn_id,start:time,operations:new Map()}:null
       if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time,seq})
     }else if(event==='turn_end')human=null
     else if(p?.private||p?.expired)continue
@@ -132,7 +136,7 @@ async function recentStart(root,address,before){
             if(!line.includes('turn_start')&&!line.includes('user_message'))continue
             let e
             try{e=JSON.parse(line)}catch{continue}
-            if(!['turn_start','user_message'].includes(e.event)||e.payload?.from!=='human'||
+            if(!['turn_start','user_message'].includes(e.event)||!humanSource(e.payload)||
               !Number.isSafeInteger(e.seq)||e.seq<1||e.seq>=before)continue
             return e.seq
           }
