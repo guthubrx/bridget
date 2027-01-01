@@ -15488,6 +15488,11 @@ fn held159_hold_alerte_fil() {
             now,
         );
         assert_eq!(posted.result["status"], "posted", "{}", posted.result);
+        let mut profiles = crate::agent_profile::AgentProfileStore::open(&config.db_path).unwrap();
+        profiles.ensure_agent_ids([peer]).unwrap();
+        profiles
+            .rename_display_name(peer, "Michel", |_| false)
+            .unwrap();
         dispatch_thread_wakes(&mut st, now, Instant::now(), &mut controls);
     }
     assert!(execute_controls(controls).is_empty());
@@ -15508,6 +15513,7 @@ fn held159_hold_alerte_fil() {
             };
             let deadline = message.deadline_at.expect("échéance du tour");
             assert!((now as u64 + budget..=unix_now_secs() as u64 + budget).contains(&deadline));
+            assert_eq!(message.thread_requester.as_deref(), Some("Michel"));
             assert!(message.thread_notice.is_some());
             assert_eq!(message.origin, Some(bridget_core::MessageOrigin::System));
             delivery_id

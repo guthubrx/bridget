@@ -1741,3 +1741,30 @@ test('une notification collective reste distincte de la demande, y compris au re
   tracker.journal(project,address,[{...notice,seq:9,message_id:randomUUID()}])
   assert.equal(read().details.collective,undefined)
 })
+
+test('origine du travail, réception seule et séparation de la consigne humaine',async()=>{
+  const {collectiveSignal}=await import('../main/collective-activity.mjs')
+  const {terminalSource,workSource}=await import('../main/work-source.mjs')
+  const {messageLabel,pendingStart}=await import('../renderer/message-state.mjs')
+  const address=randomUUID(),at=Date.now(),message_id='thread-notice:'+randomUUID()+':'+address+':1'
+  const source={name:'Michel',collective:true,receiptOnly:false}
+  const entry={message_id,ts:at,event:'prompt_dispatched',payload:{from:'bridget',body:'secret'},workSource:source}
+  const active=collectiveSignal(entry,address,at)
+  assert.deepEqual(active,{name:'Michel',collective:true,state:'active',at})
+  const job={kind:'mission',phase:'working',details:{collective:active}}
+  assert.equal(pendingStart(job),'Travaille pour Michel · Fil collectif')
+  assert.equal(messageLabel(job),'En file')
+  assert.equal(collectiveSignal({...entry,event:'turn_end'},address,at).state,'ended')
+  assert.equal(collectiveSignal(entry,randomUUID(),at),undefined)
+  assert.equal(workSource({...entry,payload:{private:true}},address),undefined)
+  for(const name of [' ','A\x1b]2;B',randomUUID(),'A\u202eB'])
+    assert.equal(workSource({...entry,workSource:{...source,name}},address),undefined)
+  const receipt={...entry,event:'turn_start',workSource:{...source,receiptOnly:true}}
+  assert.equal(collectiveSignal(receipt,address,at),undefined)
+  assert.equal(terminalSource(receipt,address,at,at).text,'Message de Michel · Fil collectif')
+  assert.equal(terminalSource(receipt,address,at+60001,at),undefined)
+  const direct={...entry,message_id:randomUUID(),workSource:{...source,collective:false}}
+  assert.equal(terminalSource(direct,address,at,at).text,'Travaille pour Michel')
+  assert.equal(terminalSource({...direct,event:'turn_end'},address,at,at),undefined)
+  assert.equal(workSource({...direct,message_id},address),undefined)
+})

@@ -12093,6 +12093,21 @@ fn provider_display_name(st: &DaemonState, sender: &str) -> Option<String> {
     }
 }
 
+// Même projection que l'annuaire pour une session de Bureau au nom générique.
+// L'instance et le projet doivent encore être ceux du demandeur.
+fn work_display_name(st: &DaemonState, sender: &str) -> Option<String> {
+    let name = provider_display_name(st, sender)?;
+    if name != "Agent" && !name.starts_with("Agent (") {
+        return Some(name);
+    }
+    let route = st.router.get_agent(sender)?;
+    let instance = st.conn_instances.get(&route.connection_id)?;
+    let scope =
+        crate::agent_profile::personal::project_scope(&agent_communication_project(st, sender)?)?;
+    desktop_address::session_label(st.store.connection(), sender, instance, &scope, &name)
+        .filter(|value| !claims_user_authority(value))
+}
+
 /// Projection de remise : l'appartenance est relue, aucun titre client ne fait
 /// autorité. Une erreur de lecture retire le titre sans bloquer la remise.
 /// O(log T + M), via thread_show existant ; M est borné à 16 membres.
@@ -13399,7 +13414,28 @@ fn advisor_project(
 /// « conseiller de l'utilisateur » ; un nom reçu du client est toujours remplacé.
 fn project_sender(st: &DaemonState, message: &mut bridget_core::BridgetMessage) {
     use bridget_core::MessageOrigin::{Human, System};
-    message.from_display_name = provider_display_name(st, &message.from);
+    // Une sollicitation peut attendre derrière un autre tour. Garder la
+    // séquence figée de la notification, jamais le dernier auteur du fil.
+    message.thread_requester = message.thread_notice.as_ref().and_then(|notice| {
+        if message.from != "bridget" || message.origin != Some(System) {
+            return None;
+        }
+        let author = st
+            .store
+            .connection()
+            .query_row(
+                "SELECT e.author_id FROM discussion_entries e
+             JOIN discussion_members m ON m.thread_id=e.thread_id AND m.agent_id=?3
+             WHERE e.thread_id=?1 AND e.seq=?2 AND e.author_id<>m.agent_id
+             AND EXISTS (SELECT 1 FROM json_each(e.notify_json, '$.targets') WHERE value=?3)",
+                rusqlite::params![notice.thread_id, notice.through_seq, message.to],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()?;
+        work_display_name(st, &author)
+    });
+    message.from_display_name =
+        work_display_name(st, &message.from).or_else(|| provider_display_name(st, &message.from));
     if message.origin.is_none() && sent_by_desktop_operator(st, message) {
         message.origin = Some(Human);
         message.from_display_name = Some("l’utilisateur".to_string());
@@ -14984,6 +15020,7 @@ fn handle_idempotent_send_with_result_authority(
     // une sollicitation.
     message.thread_notice = None;
     message.thread_display_title = None;
+    message.thread_requester = None;
     // Un client négocié sans identité propre parle comme humain, comme sur le
     // chemin de contrôle : l'étiquette humaine n'est pas une identité d'agent
     // que l'on emprunte. Toute autre attribution exige une preuve.

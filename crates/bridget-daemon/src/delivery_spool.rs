@@ -75,6 +75,7 @@ pub(crate) fn normalize_replay_metadata(
     old.deadline_at = new.deadline_at;
     old.from_display_name = new.from_display_name.clone();
     old.thread_display_title = new.thread_display_title.clone();
+    old.thread_requester = new.thread_requester.clone();
     // L'attestation de l'utilisateur est relue à chaque remise : Bridget Desktop
     // peut avoir redémarré entre deux tentatives. Toute autre origine reste figée.
     let user = |origin: &Option<bridget_core::MessageOrigin>| {

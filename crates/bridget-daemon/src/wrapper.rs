@@ -29,6 +29,8 @@ use sha2::{Digest, Sha256};
 
 use crate::agent_profile::AttentionEventType;
 use crate::agent_profile::{AgentProfileStore, InstructionStatus};
+#[path = "work_source.rs"]
+pub(crate) mod work_source;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -3964,6 +3966,7 @@ pub fn launch(
 
     // 6. Attendre la fin de l'agent
     let status = child.wait()?;
+    work_source::clear(None);
     drop(permission_observer);
     // `ephemeral_mcp_config` est libéré ici. Le garde RAII couvre également
     // toutes les sorties anticipées précédentes.
@@ -4779,7 +4782,7 @@ fn emit_one_fragment(emit: &RelayEmitter, subscription: &mut RelaySubscription) 
     if subscription.pending_fragment.is_none()
         && let Some((seq, bytes)) = subscription.pending_events.pop_front()
     {
-        subscription.pending_fragment = Some((seq, bytes, 0));
+        subscription.pending_fragment = Some((seq, work_source::decorate(bytes), 0));
     }
     let Some((seq, bytes, offset)) = subscription.pending_fragment.as_ref() else {
         return false;
@@ -4831,7 +4834,7 @@ fn emit_one_live_fragment(emit: &RelayEmitter, fanout: &mut LiveFanout) -> bool 
     if fanout.pending_fragment.is_none()
         && let Some((seq, bytes)) = fanout.pending_events.pop_front()
     {
-        fanout.pending_fragment = Some((seq, bytes, 0));
+        fanout.pending_fragment = Some((seq, work_source::decorate(bytes), 0));
     }
     let Some((seq, bytes, offset)) = fanout.pending_fragment.as_ref() else {
         return false;
@@ -8090,6 +8093,8 @@ pub(crate) fn record_interactive_turn(
     journal: &JournalWriter,
     message: &bridget_core::BridgetMessage,
 ) {
+    work_source::remember(message, true);
+    work_source::show(&message.id);
     if let Err(detail) = journal.enqueue(
         "turn_start",
         Some(&message.id),
@@ -8869,6 +8874,7 @@ fn delegated_runtime_message(
 /// dans `from` faisait répondre le fournisseur à « Utilisateur » au lieu de
 /// l'identité réelle `humain`, puis le daemon perdait cette réponse.
 fn message_for_provider(message: &bridget_core::BridgetMessage) -> bridget_core::BridgetMessage {
+    work_source::remember(message, false);
     message.clone()
 }
 
@@ -9248,6 +9254,9 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                 mut response,
                 mut terminal,
             } => {
+                if !automatic_reply {
+                    work_source::clear(Some(&message.id));
+                }
                 response = redact_managed_text(redaction, "provider_response", response);
                 if let ManagedTerminal::Failed { detail } = &mut terminal {
                     *detail =
@@ -9416,6 +9425,9 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                 idempotent_deliveries.finish_ordinary(&message_id);
             }
             ManagedEventKind::DeliveryRejected { message_id, reason } => {
+                if !automatic_reply {
+                    work_source::clear(Some(&message_id));
+                }
                 let reason = redact_managed_text(redaction, "provider_rejection", reason);
                 // Un refus de guidage concerne sa livraison, pas la mission active.
                 if !bindings.contains_key(&message_id)
@@ -9486,6 +9498,9 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                 warn!("arrêt de la session gérée : {detail}");
             }
             ManagedEventKind::PromptDispatched { message_id } => {
+                if !automatic_reply {
+                    work_source::show(&message_id);
+                }
                 if let Some(report) =
                     idempotent_deliveries.prompt_dispatched(&message_id, unix_now_secs())
                 {

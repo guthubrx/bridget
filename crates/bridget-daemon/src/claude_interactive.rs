@@ -161,6 +161,13 @@ fn relay(from: RawFd, to: RawFd, stopping: Arc<AtomicBool>) {
         if read == 0 {
             return;
         }
+        if from == libc::STDIN_FILENO
+            && buffer[..read as usize]
+                .iter()
+                .any(|b| matches!(b, b'\r' | b'\n' | 3))
+        {
+            crate::wrapper::work_source::clear(None);
+        }
         let mut offset = 0usize;
         while offset < read as usize {
             // SAFETY: le descripteur est valide et tous les pointeurs de tampon/structure pointent vers des variables locales valides avec leur taille exacte.

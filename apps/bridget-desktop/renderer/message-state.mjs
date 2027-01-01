@@ -34,7 +34,8 @@ export function pendingStart(j){
   if(j.kind!=='mission'||j.phase!=='working'||j.details?.waiting)return ''
   if(j.details?.journalUnavailable)return 'Suivi indisponible'
   if(j.details?.turnObserved||j.details?.steps||j.events?.length)return ''
-  if(j.details?.collective?.state==='active')return 'Échange entre agents en cours'
+  const source=j.details?.collective
+  if(source?.state==='active')return source.name?'Travaille pour '+source.name+(source.collective?' · Fil collectif':''):'Échange entre agents en cours'
   return 'Démarrage à confirmer'
 }
 export function messageLabel(j){

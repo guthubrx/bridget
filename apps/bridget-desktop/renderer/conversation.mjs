@@ -234,7 +234,8 @@ export function collectiveLine(f){
   if(!signal||f.hasNewer)return ''
   const active=signal.state==='active'
   const label=active?'Échange entre agents en cours':signal.state==='ended'?'Échange entre agents terminé':'Échange entre agents interrompu'
-  return '<div class="storyNow'+(active?' isThinking':' isQuiet')+'" role="status"><i></i><span>'+label+'</span><time>'+hour(signal.at)+'</time></div>'
+  const status=signal.name?((active?'Travaille pour ':signal.state==='ended'?'Travail terminé pour ':'Travail interrompu pour ')+signal.name+(signal.collective?' · Fil collectif':'')):label
+  return '<div class="storyNow'+(active?' isThinking':' isQuiet')+'" role="status"><i></i><span>'+esc(status)+'</span><time>'+hour(signal.at)+'</time></div>'
 }
 export function liveStatus(j,count=0){
   const machine=j.details.machine
