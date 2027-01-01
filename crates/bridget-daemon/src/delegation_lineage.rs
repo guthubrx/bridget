@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+// Le + unaire retire l'affinité TEXT héritée de task_id sans changer la valeur.
+// Sinon SQLite parcourt toutes les missions pour chaque descendant, car
+// json_extract n'a pas d'affinité. Les identifiants sont des chaînes.
+const DESCENDANTS_SQL: &str = "WITH RECURSIVE descendants(id,payload,depth) AS (
+            SELECT task_id,payload,1 FROM native_delegations WHERE json_extract(payload,'$.parent_task_id')=?1
+            UNION ALL SELECT d.task_id,d.payload,p.depth+1 FROM native_delegations d JOIN descendants p ON json_extract(d.payload,'$.parent_task_id') = +p.id WHERE p.depth<128)
+            SELECT payload FROM descendants ORDER BY depth, id LIMIT 4097";
+
 #[derive(Clone)]
 pub(crate) struct ProjectionMutation {
     pub generation: String,
@@ -477,10 +485,10 @@ impl DelegationStore {
     }
 
     pub fn descendants(&self, task_id: &str) -> Result<Vec<Task>, String> {
-        let mut statement=self.conn.prepare("WITH RECURSIVE descendants(id,payload,depth) AS (
-            SELECT task_id,payload,1 FROM native_delegations WHERE json_extract(payload,'$.parent_task_id')=?1
-            UNION ALL SELECT d.task_id,d.payload,p.depth+1 FROM native_delegations d JOIN descendants p ON json_extract(d.payload,'$.parent_task_id')=p.id WHERE p.depth<128)
-            SELECT payload FROM descendants ORDER BY depth, id LIMIT 4097").map_err(|e|e.to_string())?;
+        let mut statement = self
+            .conn
+            .prepare(DESCENDANTS_SQL)
+            .map_err(|e| e.to_string())?;
         let rows = statement
             .query_map([task_id], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
