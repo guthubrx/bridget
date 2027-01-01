@@ -43,3 +43,34 @@ test('la perte de la préférence de vue se distingue du refus du poste sans nou
   await assert.rejects(client.view({thread:'fil'}),e=>e.status===403&&!e.transportInterrupted)
   assert.equal(fetch.mock.callCount(),2)
 })
+
+test('une liaison ouverte vers le portail ne masque pas la déconnexion du poste du fil',async t=>{
+  const {client:page,streamLive,initialize}=await import('../renderer/client.mjs?poste')
+  let socket
+  const keep=['document','location','sessionStorage','WebSocket','window'].map(k=>[k,globalThis[k]])
+  t.after(()=>{for(const [k,v] of keep)if(v===undefined)delete globalThis[k];else globalThis[k]=v})
+  globalThis.document={body:{classList:{toggle(){}}},addEventListener(){},removeEventListener(){}}
+  globalThis.location=new URL('https://bureau.example.test/')
+  globalThis.sessionStorage={getItem:()=>null}
+  globalThis.window={addEventListener(){},removeEventListener(){}}
+  globalThis.WebSocket=class{
+    constructor(){socket=this;this.readyState=1}
+    close(){}
+    send(){}
+  }
+  t.mock.method(globalThis,'fetch',async()=>json({initial:'salon',stations:[{id:'salon',local:false}]}))
+  await initialize()
+  const stop=page.listen(()=>{})
+  const emit=(station,type)=>socket.onmessage({data:JSON.stringify({t:'ev',data:{station,type}})})
+  try{
+    socket.onopen()
+    emit('salon','service-ready')
+    assert.ok(streamLive())
+    emit('salon','peer-stream-down')
+    assert.equal(streamLive(),false)
+    emit('autre','service-ready')
+    assert.equal(streamLive(),false)
+    emit('salon','service-ready')
+    assert.ok(streamLive())
+  }finally{stop()}
+})

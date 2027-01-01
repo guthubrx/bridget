@@ -521,7 +521,8 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
       if(q.station&&q.station!==id){
         requireThat(mesh,'Poste inaccessible.')
         if(!device&&transferCommands.includes(q.name))return mesh.manage(q.station,{action:'control',name:q.name,params:q.params})
-        return mesh.call(q.station,{name:q.name,params:q.params},device||'desktop')
+        return mesh.call(q.station,{name:q.name,params:q.params},device||'desktop',
+          ()=>!closing&&(!device||Boolean(service.store.one('SELECT 1 FROM devices WHERE id=? AND expires>?',device,Date.now()))))
       }
       return rpc({...q,station:undefined},!!device,device)
     }

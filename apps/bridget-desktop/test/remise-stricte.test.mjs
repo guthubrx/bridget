@@ -81,7 +81,7 @@ for(const value of [null,{},'incorrect','absent'])test('aucun succès inventé p
     return json(value==='incorrect'?{key:q.key,thread:randomUUID()}:value)
   })
   await assert.rejects(client.send(q),/Vérifiez/)
-  assert.deepEqual(calls,value==='absent'?['send','receipt','receipt']:['send','receipt'])
+  assert.deepEqual(calls,value==='absent'?['send',...Array(7).fill('receipt')]:['send','receipt'])
 })
 for(const variant of ['autre','absent','doublon'])test('la réponse directe ne prouve rien si '+variant,async t=>{
   const {s,q,address,owner}=fixture(t),calls=[]
@@ -799,4 +799,22 @@ test('363 - une file pleine conserve les deux consignes hors ligne puis admet ch
   assert.deepEqual(writes,[first.key,first.key,last.key])
   assert.deepEqual(alerts,[1,1])
   assert.deepEqual(outboxRows(f.id),[])
+})
+
+for(const op of ['send','sendProtected','queueOffline'])test('retour du poste après deux lectures impossibles, seul le reçu est redemandé pour '+op,async t=>{
+  const {q}=fixture(t),calls=[]
+  const offline='Poste injoignable. La liaison avec le poste du fil a été interrompue.'
+  t.mock.method(globalThis,'fetch',async(_path,options)=>{
+    const {name,params}=JSON.parse(options.body)
+    calls.push(name)
+    if(name===op)return Response.json({ok:false,error:offline+' Vérifiez le résultat sur le poste du fil avant de répéter cette action.'},{status:400})
+    assert.equal(params.key,q.key)
+    assert.equal(params.submission.thread,q.thread)
+    assert.equal(params.submission.target,q.target)
+    assert.equal(JSON.stringify(params).includes(q.text),false)
+    if(calls.length<4)return Response.json({ok:false,error:offline},{status:400})
+    return json({thread:q.thread,key:q.key,verified:true})
+  })
+  assert.equal((await client[op](q)).key,q.key)
+  assert.deepEqual(calls,[op,'receipt','receipt','receipt'])
 })

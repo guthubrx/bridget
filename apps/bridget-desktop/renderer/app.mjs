@@ -537,7 +537,7 @@ async function incoming(e){
   tileEvent(e)
   if(e?.type==='stream-disconnected'){schedulePoll(120);return}
   if(e?.type==='stream-resumed'){
-    if(!e.gap){
+    if(!e.gap&&!s.offline&&streamLive()){
       lastContact=Date.now()
       schedulePoll(browser&&streamLive()?120000:1200)
       return

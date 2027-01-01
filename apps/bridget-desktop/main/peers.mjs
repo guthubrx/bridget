@@ -6,6 +6,7 @@ import { X509Certificate } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { isIPv4 } from 'node:net'
 import { once } from 'node:events'
+import { setTimeout as wait } from 'node:timers/promises'
 import { createInterface } from 'node:readline'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -170,7 +171,7 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
       {host:peer.host,port:peer.port,servername:dns(to),agent:peer.writeAgent}
     const started=performance.now()
     return new Promise((resolve,reject)=>{
-      let reused=false
+      let reused=false,submitted=false
       const doneError=err=>{
         tracer?.recordPeer?.({to,op,name:body?.name||body?.action||'',durationMs:performance.now()-started,reused,error:err})
         reject(err)
@@ -199,7 +200,10 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
           if(!allowed)return
           // Une révocation pendant la négociation interdit toute écriture.
           try{
-            if(socket.authorized&&allowed()&&!req.destroyed)return req.end(data)
+            if(socket.authorized&&allowed()&&!req.destroyed){
+              submitted=true
+              return req.end(data)
+            }
           }catch{}
           req.destroy(Error(offline))
         }
@@ -209,11 +213,26 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
       req.on('close',()=>clearTimeout(opening))
       req.on('error',error=>{
         const certificate=error.message===unverified||/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER/.test(error.code||'')
-        doneError(Object.assign(Error(certificate?unverified:offline),{temporary:transient.has(error.code)}))
+        doneError(Object.assign(Error(certificate?unverified:offline),{temporary:!certificate&&transient.has(error.code),unsent:!!allowed&&!submitted}))
       })
       req.setTimeout(op==='admin'&&['vault','vaultDeliver'].includes(body?.action)?45000:op==='admin'&&!['anchorScope','anchors','measures'].includes(body?.action)?3600000:body?.name==='changes'?6000:readOnly&&reused?15000:125000,()=>req.destroy())
       if(!allowed)req.end(data)
     })
+  }
+  // Garder le corps côté portail tant que la liaison authentifiée n'est pas prête.
+  // Après req.end, même un reset ne prouve plus que la demande n'est pas arrivée.
+  async function submitConnected(to,q,device,stillAllowed){
+    const allowed=()=>!closing&&stillAllowed()
+    const start=performance.now(),delays=[200,500,1000,1600,2200,3000]
+    for(let attempt=0;;attempt++){
+      try{return await invoke(to,'view',q,device,false,allowed,attempt>0)}
+      catch(error){
+        const delay=delays[attempt]
+        if(!error.unsent||!error.temporary||!delay||performance.now()-start+delay>9000||!allowed())throw error
+        await wait(delay)
+        if(!allowed())throw error
+      }
+    }
   }
   // Copies de consultation en mémoire, bornées pour tout le poste, cloisonnées
   // par session. Ne jamais répondre depuis une copie à une action ou à un refus.
@@ -223,14 +242,17 @@ export async function connectPeers({config,dir,receive,admin,pilot,tracer=null})
     size-=copies.get(key)?.bytes||0
     copies.delete(key)
   }
-  async function consult(to,q,device){
+  async function consult(to,q,device,stillAllowed){
     const summary=q.name==='tree'&&!q.params.sinceRevision||q.name==='thread'&&!q.params.deltaFrom&&Object.keys(q.params).every(k=>k==='id'||k==='_expectedStation'||k==='compactEvents')&&q.params.id
     const read=['tree','archivedAgents','thread','messageBody','receipt','changes','stations','piece','piecePreview','pieceThumb','preview','previewAsset','story','steps','publication','resultCatalogue','stepDetail','list','overview','subagents','agentDiscussions','directory','diagnostics'].includes(q.name)||
       q.name==='storageMaintenance'&&['status','worktrees'].includes(q.params?.action||'status')||
       q.name==='gitCheckpoints'&&['list','diff'].includes(q.params?.action||'list')
     const request=async()=>{
-      try{return await invoke(to,'view',q,device,read)}
-      catch(error){
+      try{
+        if(stillAllowed&&['draft','send','sendProtected'].includes(q.name))
+          return await submitConnected(to,q,device,stillAllowed)
+        return await invoke(to,'view',q,device,read)
+      }catch(error){
         if(!read&&[offline,unverified].includes(error.message))
           throw Error(error.message+' Vérifiez le résultat sur le poste du fil avant de répéter cette action.')
         if(!read||!error.temporary)throw error
