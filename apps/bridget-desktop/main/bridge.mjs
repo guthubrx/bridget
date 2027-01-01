@@ -14,7 +14,7 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { writeFile, rm, readdir, readFile, realpath, lstat } from 'node:fs/promises'
 import { environment, program, readService, run } from './system.mjs'
-import { requireThat, uuid } from './store.mjs'
+import { isTerminalSpace, requireThat, uuid } from './store.mjs'
 import { custody } from './custody.mjs'
 
 const sourceLabels={agents:'le répertoire',advisor:'les conseillers',delegate:'les modèles',usage:'les quotas',task:'les missions',
@@ -818,10 +818,21 @@ export class Bridge {
     // Uniquement pour la fiche déjà rattachée. Ne pas publier les autres
     // terminaux locaux ni déduire leur projet de leur nom.
     const matches=()=>rows.filter(r=>r.agent_id===recipient)
-    if(maxAge&&matches().some(r=>!r.communication_project))rows=await this.rosterRows(p,0)
+    if(maxAge&&matches().some(r=>!r.communication_project||isTerminalSpace(p)))rows=await this.rosterRows(p,0)
     const hits=matches()
     if(hits.length!==1)return directory().filter(r=>r.address!==recipient)
     const row=hits[0]
+    if(isTerminalSpace(p)){
+      const legacy=legacyTerminal(row,localHost)
+      if((!legacy&&row.mode!=='cli')||['operator','desktop'].includes(row.agent_type)||
+        row.transport==='t3code'||!row.connection_id||!['busy','connected'].includes(row.state))
+        return directory().filter(r=>r.address!==recipient)
+      const reported=row.communication_project
+      const root=reported?.root||''
+      const projectHost=reported?.host||row.host||''
+      return [...directory().filter(r=>r.address!==recipient),{address:recipient,host:row.host||localHost,
+        projectHost,root,state:row.state,external:false,terminalCli:true}]
+    }
     if(row.communication_project||row.host!==localHost||row.mode!=='cli'||!row.connection_id||
       !['busy','connected'].includes(row.state))return directory()
     const terminal=await this.localTerminal(row)
@@ -882,7 +893,7 @@ export class Bridge {
     const all=query===null
     if(!all&&q.length<3)return []
     const rows=await this.rosterRows(p,maxAge)
-    const projects=all&&folders?this.store.all('SELECT id,root,common FROM projects'):[]
+    const projects=all&&folders?this.store.all('SELECT id,root,common,settings FROM projects').filter(row=>!isTerminalSpace(row)):[]
     const byId=new Map()
     for(const a of rows){
       if(uuid(a?.agent_id))byId.set(a.agent_id,byId.has(a.agent_id)?null:a)

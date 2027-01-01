@@ -9,7 +9,7 @@ import {open,readdir,realpath} from 'node:fs/promises'
 import {constants} from 'node:fs'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
-import {requireThat,uuid} from './store.mjs'
+import {isTerminalSpace,requireThat,uuid} from './store.mjs'
 
 // Aucune consigne, sortie ou réponse dans les curseurs. Le navigateur ne
 // choisit ni dossier, ni adresse, ni propriétaire, ni position arbitraire.
@@ -233,6 +233,14 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       busy=row.state==='busy'
       wait=row.execution?.wait_state
       localTitles=row.agent_type==='codex'&&row.host===hostname().split('.')[0]
+      if(isTerminalSpace(p)){
+        if(['operator','desktop'].includes(row.agent_type)||row.transport==='t3code')return null
+        if(legacyTerminal(row,hostname().split('.')[0])&&!row.communication_project){
+          const local=await bridge.localTerminal(row,true)
+          conversation=local?.conversation
+        }
+        return JSON.stringify(['terminalSpace',row.host||'',row.connection_id,row.agent_type||'',row.transport||'',row.communication_project?.root||'',conversation||''])
+      }
       if(member&&row.mode==='cli')return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id,row.agent_type,row.transport])
       if(row.communication_project||context.task)return null
       const local=await bridge.localTerminal(row,true)

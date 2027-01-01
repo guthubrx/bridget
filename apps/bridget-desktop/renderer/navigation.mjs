@@ -296,7 +296,7 @@ function person(a,short=false,opts={}){
   const dndAttrs=!short&&!s.offline&&!onlyPinned&&!moving(a)?(section?' data-order-section="'+section+'" data-order-scope="'+esc(scope)+'"':'')+' data-dnd-agent="'+esc(a.id)+'" data-parent-label="'+esc(parentLabel||'')+'" data-quick="'+(inQuick?'1':'0')+'"'+(inUngrouped?' data-ungrouped="1"':''):''
   const rowCls='aRow actorRow'+(isMulti?' multiSelected':'')
   const kind=unfiled?'terminalCard':'agent'
-  const tools=unfiled?'<span class="agentTools">'+button('classTerminal','Pin','','Épingler dans un dossier','pinToggle','pinAgent:'+a.id)+contextButton(kind,a.id,a.name)+'</span>':agentTools(a,parentLabel)
+  const tools=unfiled?'<span class="agentTools">'+button('openTerminalAction','Pin','','Ouvrir et épingler','pinToggle','pinAgent:'+a.id)+contextButton(kind,a.id,a.name)+'</span>':agentTools(a,parentLabel)
   let result='<div class="'+rowCls+'"'+(unfiled?'':rowData(stationNow,a))+rightMenu(kind,a.id,parentLabel||'')+dndAttrs+'>'+
     '<button class="person" data-act="'+kind+'" data-id="'+esc(a.id)+'" aria-label="'+esc(a.name)+'"'+
     describeState(s,a)+' aria-keyshortcuts="F2">'+
@@ -408,13 +408,14 @@ function branch(p,lists,scope,id,g=null){
   if(onlyPinned&&!profiles.length&&!children.some(child))return ''
   const childrenHtml=open?profiles.sort(byPosition).map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels(),projectList:true})+'</div>').join('')+
     children.map(v=>{const h=child(v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
+  const terminalSpace=Boolean(p.settings?.terminalSpace)
   const tip=(open?'Replier ':'Déplier ')+name+'. Glissez pour réordonner. Clic droit pour classer les agents ou créer un sous-groupe.'
   return '<div class="folder '+(g?'team':'project')+'"><div class="gRow"'+rightMenu(type,node.id)+headingAttrs(scope,id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="'+(g?'foldGroup':'foldProject')+'" data-id="'+node.id+'" data-tip="'+esc(tip)+'">'+
-    '<i class="arrow"></i>'+(emblem(s,stationNow,type,node.id,g?'Folder':'Layers'))+
+    '<i class="arrow"></i>'+(emblem(s,stationNow,type,node.id,g?'Folder':terminalSpace?'Terminal':'Layers'))+
     '<span class="nm">'+esc(node.name)+'</span>'+readingDot(type,node.id)+'</button>'+
-    (g?contextButton(type,node.id,node.name):button('context','Plus','','Ajouter un agent ou un groupe dans '+node.name+'. Choisir une action avant toute création.','plus',type+':'+p.id))+'</div>'+
-    (open?'<div class="branch treeBranch">'+(childrenHtml||button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||'')))+'</div>':'')+'</div>'
+    (g?contextButton(type,node.id,node.name):terminalSpace?contextButton(type,node.id,node.name):button('context','Plus','','Ajouter un agent ou un groupe dans '+node.name+'. Choisir une action avant toute création.','plus',type+':'+p.id))+'</div>'+
+    (open?'<div class="branch treeBranch">'+(childrenHtml||(terminalSpace?note('Sessions CLI ouvertes sans projet.'):button('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent à '+p.name+'.','fill navTool',p.id+':'+(g?.id||''))))+'</div>':'')+'</div>'
 }
 function businessProjectBranch(bp,lists){
   const scope='repos:'+bp.id
@@ -542,28 +543,56 @@ async function attachTerminal(row,action,projectId,verifiedProject=false){
   if(action==='pinAgent'&&agent(a.id)?.favorite)return
   await go(action,a.id)
 }
-async function openTerminal(id){
+async function openTerminalNow(id,action='agent'){
+  const row=liveTerminals.get(id)||terminalCards.get(id)
+  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
+  await go('save')
+  const a=await api.agent({project:null,data:{kind:'contact',address:id,name:row.name,terminalHost:row.host,
+    terminalAttach:true,autoPlace:true}})
+  selectedProject=selectedStation=''
+  cancelSearch()
+  $('#find').value=''
+  await go('refresh')
+  closeDialog()
+  if(action==='pinAgent'&&agent(a.id)?.favorite)return
+  await go(action,a.id)
+}
+async function openTerminal(id,action='agent'){
   // La recherche par nom peut arriver avant la liste qui vérifie les dossiers.
   const row=liveTerminals.get(id)||terminalCards.get(id)
-  if(!row||s.offline)throw Error('Actualisez la recherche de cet agent.')
+  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
   if(row.project===undefined){
     const rows=await scanTerminals()
     if(!rows.some(r=>r.address===id&&r.host===row.host&&r.name===row.name))
       throw Error('La session du terminal a changé. Relancez la recherche.')
   }
   const target=project(liveTerminals.get(id)?.project)
-  if(target&&enabled('bridget',target))return attachTerminal(row,'agent',target.id,true)
-  return fileTerminal(id)
+  if(target&&!target.settings?.terminalSpace&&enabled('bridget',target))return attachTerminal(row,action,target.id,true)
+  return openTerminalNow(id,action)
 }
 function fileTerminal(id,action='agent',selected){
-  const row=liveTerminals.get(id)||terminalCards.get(id)
+  const existingAgent=agent(id)
+  const fromSpace=existingAgent&&Boolean(project(existingAgent.project)?.settings?.terminalSpace)&&existingAgent.kind==='contact'
+  const row=fromSpace?{address:existingAgent.address,name:existingAgent.name,host:presences.get(existingAgent.address)?.host||''}:(liveTerminals.get(id)||terminalCards.get(id))
   if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
-  const projects=s.projects.map(p=>[p.id,p.name])
+  const projects=s.projects.filter(p=>!p.settings?.terminalSpace).map(p=>[p.id,p.name])
   const form=formDialog(row.name,
-    note('La session reste ouverte sur '+row.host+'. Le Bureau lit ses échanges une fois le dossier vérifié.')+
+    note(fromSpace?'Déplacez cette conversation dans un projet du Bureau. Tous ses messages sont conservés.':'La session reste ouverte sur '+row.host+'. Choisissez un projet pour la ranger dans la barre de gauche.')+
     select('project','Projet du Bureau',[['','Choisir un projet',true],...projects],selected||row.project||'','required')+
     '<div id="activation"></div>'+button('projectForTerminal','FolderPlus','Ajouter un projet','Créer ou ouvrir un projet sur ce poste.','outlined',action+':'+id),
-    action==='pinAgent'?'Rattacher et épingler':action==='agent'?'Rattacher et ouvrir':'Rattacher et continuer',v=>attachTerminal(row,action,v.project))
+    fromSpace?'Classer dans ce projet':action==='pinAgent'?'Rattacher et épingler':action==='agent'?'Rattacher et ouvrir':'Rattacher et continuer',async v=>{
+      if(!fromSpace)return attachTerminal(row,action,v.project)
+      await go('save')
+      const a=await api.agent({project:v.project,data:{kind:'contact',address:existingAgent.address,name:existingAgent.name,
+        moveFromTerminalSpace:true,activate:!enabled('bridget',project(v.project))}})
+      selectedProject=selectedStation=''
+      cancelSearch()
+      $('#find').value=''
+      await go('refresh')
+      closeDialog()
+      if(action==='pinAgent'&&agent(a.id)?.favorite)return
+      await go(action,a.id)
+    })
   const field=form.elements.project
   field.onchange=()=>{
     $('#activation',form).innerHTML=field.value&&!enabled('bridget',project(field.value))?
@@ -1092,12 +1121,14 @@ async function context(value,el,event){
   if(type==='terminalCard'){
     const row=liveTerminals.get(id)||terminalCards.get(id)
     if(!row)return
-    const choice=(action,symbol,title)=>item('classTerminal',symbol,title,'Classer cette session dans le Bureau pour continuer.',action+':'+id)
-    html=head(row.name)+choice('openLabelsMenu','Tags','Libellés…')+
-      choice('profile','Contact','Modifier la fiche')+choice('agent','MessagesSquare','Ouvrir dans le Bureau')+
-      '<hr>'+choice('pinAgent','Pin','Épingler dans son dossier')+
-      choice('toggleQuickAccess','Zap','Ajouter aux accès rapides')+
-      choice('agentGroup','FolderInput','Changer de groupe')
+    const choice=(action,symbol,title)=>item('classTerminal',symbol,title,'Classer cette session dans un projet du Bureau.',action+':'+id)
+    html=head(row.name)+
+      item('terminalCard','MessagesSquare','Ouvrir tout de suite','Ouvrir la conversation en lecture et écriture sans choisir de projet.',id)+
+      choice('agent','FolderInput','Classer dans un projet…')+
+      '<hr>'+item('openTerminalAction','Pin','Épingler dans son dossier','Ouvrir et épingler cette session.','pinAgent:'+id)+
+      item('openTerminalAction','Zap','Ajouter aux accès rapides','Ouvrir et ajouter aux accès rapides.','toggleQuickAccess:'+id)+
+      choice('openLabelsMenu','Tags','Libellés…')+
+      choice('profile','Contact','Modifier la fiche')
   }
   const move=a&&canTransfer()?item('transfer','ArrowRightLeft',transferText(a),'Déplacer les fils, les pièces et les brouillons. La session et le dossier restent sur leur machine.',id):''
   if(type==='agent'&&a&&moving(a))html=head(a.name)+
@@ -1108,6 +1139,7 @@ async function context(value,el,event){
     (!moving(a)&&!s.offline?'<hr>'+item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
       (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):''):'')
   else if(type==='agent'&&a)html=head(a.name)+move+
+    (project(a.project)?.settings?.terminalSpace&&!s.offline?item('classTerminal','FolderInput','Classer dans un projet…','Déplacer cette conversation et son historique dans un projet du Bureau.','agent:'+id):'')+
     item('openLabelsMenu','Tags','Libellés…','Retrouver cet agent par un ou plusieurs noms de groupe.',id+':'+ctxLabel)+
     (a.latest&&s.f&&a.latest!==s.f.id?item('placeAside','PanelsTopLeft','Ouvrir à droite','Garder le fil actuel en vue et ouvrir cet agent à côté.',a.latest):'')+
     item('profile','Contact','Modifier la fiche','Nom, consignes, groupe et réglages par défaut de cet agent.',id)+
@@ -1125,11 +1157,12 @@ async function context(value,el,event){
     item('editLabel','Pencil','Renommer ou déplacer','Changer le nom ou le dossier parent.',id)+
     '<hr>'+item('unlabel','FolderMinus','Dissoudre le dossier','Remonter les sous-dossiers au niveau supérieur sans supprimer les conversations.',id)
   if(type==='project'&&p)html=head(p.name)+
-    item('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent du projet existant.',id)+
-    item('newGroup','FolderPlus','Créer un groupe','Ranger vos agents. Vous pourrez imbriquer les groupes.',id)+
-    (api.archiveList?item('archiveList','History','Récupérer des conversations','Choisir les échanges à importer depuis une archive locale.',id):'')+
-    (enabled('bridget',p)?item('directory','ContactRound','Répertoire Bridget','Rattacher un agent déjà connu de Bridget.',id):'')+
-    '<hr>'+item('projectSettings','Settings','Paramètres du projet','Changer les liaisons et les réglages de ce dossier.',id)
+    (p.settings?.terminalSpace?item('findTerminal','Terminal','Retrouver un terminal','Chercher une session CLI active à ouvrir dans le Bureau.',id):(
+      item('newAgent','UserRoundPlus','Ajouter un agent','Créer un profil ou rattacher un agent du projet existant.',id)+
+      item('newGroup','FolderPlus','Créer un groupe','Ranger vos agents. Vous pourrez imbriquer les groupes.',id)+
+      (api.archiveList?item('archiveList','History','Récupérer des conversations','Choisir les échanges à importer depuis une archive locale.',id):'')+
+      (enabled('bridget',p)?item('directory','ContactRound','Répertoire Bridget','Rattacher un agent déjà connu de Bridget.',id):'')+
+      '<hr>'+item('projectSettings','Settings','Paramètres du projet','Changer les liaisons et les réglages de ce dossier.',id)))
   if(type==='group'&&g)html=head(g.name)+
     item('newAgent','UserRoundPlus','Ajouter un agent','Ajouter un profil dans ce groupe.',g.project+':'+id)+
     item('newGroup','FolderPlus','Créer un sous-groupe','Ajouter un groupe dans ce groupe.',g.project+':'+id)+
@@ -2072,7 +2105,8 @@ export function startNavigation(){
       const [action,id]=value.split(':')
       return addProject(undefined,{action,id})
     },
-    terminalCard:openTerminal,
+    terminalCard:id=>openTerminal(id),
+    openTerminalAction(value){const [action,id]=value.split(':');return openTerminal(id,action)},
     classTerminal(value){const [action,id]=value.split(':');fileTerminal(id,action)},
     search(){if(s.compact){s.rail.basculerRail(false);if(s.panel&&innerWidth<1030)doAction('closePanel');fit()}$('#find').focus();$('#find').select()}
   })

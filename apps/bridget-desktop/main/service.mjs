@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import {removeInWorker} from './thread-removal.mjs'
 import {reminderControls,requestProfileWake,withdrawProfileWake,wakeReader} from './personal-wake.mjs'
 import { verifiedMailbox } from './personal-inbox.mjs'
-import { Store, line, requireThat, uuid } from './store.mjs'
+import { Store, isTerminalSpace, line, requireThat, uuid } from './store.mjs'
 import { Bridge, enabled } from './bridge.mjs'
 import { Archive } from './archive.mjs'
 import { custody,writable } from './custody.mjs'
@@ -501,8 +501,28 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       }
       const cleaned=agentData(data)
       if(!data.id&&data.kind==='contact'){
-        const p=project(projectId)
         if(typeof data.terminalHost==='string'){
+          if(data.terminalAttach===true&&data.autoPlace===true){
+            const source=(projectId?s.one('SELECT * FROM projects WHERE id=?',projectId):null)
+            const chosenSource=source&&enabled(s,source,'bridget')?source:s.all('SELECT * FROM projects').find(q=>enabled(s,q,'bridget'))
+            requireThat(chosenSource,'Activez la liaison Bridget dans les réglages d’un projet.')
+            const rows=await bridge.terminalNames(chosenSource,null,0)
+            const live=rows.find(r=>r.address===data.address&&r.host===data.terminalHost&&r.name===cleaned.name)
+            requireThat(live,'La session du terminal a changé. Relancez la recherche.')
+            return s.transaction(()=>{
+              let targetProject=null
+              if(live.project){
+                const matched=s.one('SELECT * FROM projects WHERE id=?',live.project)
+                if(matched&&!isTerminalSpace(matched)){
+                  if(!enabled(s,matched,'bridget'))s.editProject(matched.id,{settings:{...matched.settings,bridget:true}})
+                  targetProject=matched
+                }
+              }
+              if(!targetProject)targetProject=s.ensureTerminalSpace(join(dir,'terminaux'))
+              return s.attachTerminal(targetProject.id,live)
+            })
+          }
+          const p=project(projectId)
           if(data.terminalAttach===true){
             const source=enabled(s,p,'bridget')?p:s.all('SELECT * FROM projects').find(q=>enabled(s,q,'bridget'))
             requireThat(source,'Activez la liaison Bridget dans les réglages du projet.')
@@ -529,6 +549,22 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
             'La session du terminal a changé. Relancez la recherche.')
           return s.agent(p.id,{kind:'contact',name:cleaned.name,address:data.address})
         }
+        if(data.moveFromTerminalSpace===true&&uuid(data.address)){
+          const p=project(projectId)
+          requireThat(!isTerminalSpace(p),'Choisissez un projet du Bureau pour classer cette conversation.')
+          const existing=s.one("SELECT * FROM agents WHERE kind='contact' AND address=? LIMIT 1",data.address)
+          requireThat(existing&&isTerminalSpace(s.one('SELECT * FROM projects WHERE id=?',existing.project)),
+            'Cette session n’est plus dans l’espace Terminaux.')
+          return s.transaction(()=>{
+            const fresh=project(p.id)
+            if(!enabled(s,fresh,'bridget')){
+              requireThat(data.activate===true,'Activez Bridget pour ce projet.')
+              s.editProject(p.id,{settings:{...fresh.settings,bridget:true}})
+            }
+            return s.attachTerminal(p.id,{address:existing.address,name:existing.name})
+          })
+        }
+        const p=project(projectId)
         const rows=await bridge.directory(p,data.external===true)
         requireThat(rows.some(a=>a.address===data.address),'Cet agent n’est plus annoncé dans le projet. Actualisez le répertoire.')
       }

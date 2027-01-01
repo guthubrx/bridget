@@ -85,6 +85,10 @@ export function installFtsTriggers(db){
   }
 }
 
+export function isTerminalSpace(project){
+  return Boolean(project?.settings?.terminalSpace)
+}
+
 export class Store {
   constructor(file,{removalOnly=false}={}) {
     let freshDb=true
@@ -832,14 +836,46 @@ export class Store {
       this.run('DELETE FROM groups_local WHERE id=?',id)
     })
   }
+  ensureTerminalSpace(root){
+    requireThat(typeof root==='string'&&root.length>0,'Dossier de l’espace Terminaux invalide.')
+    const existing=this.one("SELECT * FROM projects WHERE json_extract(settings,'$.terminalSpace')=1 LIMIT 1")
+    if(existing){
+      mkdirSync(existing.root,{recursive:true,mode:0o700})
+      return existing
+    }
+    mkdirSync(root,{recursive:true,mode:0o700})
+    const created=this.project(root,root,'Terminaux')
+    this.editProject(created.id,{settings:{...created.settings,bridget:true,terminalSpace:true,readOnly:true}})
+    return this.must('projects',created.id)
+  }
   // Le déplacement conserve le fil et ses liens. Un classement ne transfère
-  // jamais du contenu ou une mission entre deux dossiers.
+  // jamais du contenu ou une mission entre deux dossiers, sauf depuis l'espace
+  // système « Terminaux » vers un projet choisi par l'utilisateur.
   attachTerminal(project,{address,name}){
     const cards=this.all("SELECT * FROM agents WHERE kind='contact' AND address=?",address)
     const here=cards.find(a=>a.project===project)
     if(here)return here
     if(!cards.length)return this.agent(project,{kind:'contact',name,address})
     const a=cards[0],threads=this.all('SELECT id FROM threads WHERE agent=? OR target=?',a.id,a.id)
+    const origin=this.one('SELECT * FROM projects WHERE id=?',a.project)
+    if(cards.length===1&&isTerminalSpace(origin)&&!a.parent&&!this.one('SELECT 1 FROM agents WHERE parent=?',a.id)){
+      return this.transaction(()=>{
+        this.run('UPDATE agents SET project=?,groupId=NULL WHERE id=?',project,a.id)
+        for(const t of threads){
+          this.run('UPDATE threads SET project=?,version=version+1 WHERE id=?',project,t.id)
+          this.run('UPDATE jobs SET project=? WHERE thread=?',project,t.id)
+          this.run('DELETE FROM incoming WHERE project=? AND id IN (SELECT id FROM incoming WHERE thread=?)',project,t.id)
+          this.run('UPDATE incoming SET project=? WHERE thread=?',project,t.id)
+          const refs=this.all("SELECT files FROM messages WHERE thread=? AND files IS NOT NULL AND files<>'[]'",t.id)
+          for(const row of refs){
+            for(const f of parse(row.files,[])){
+              if(f?.id)this.run('UPDATE files SET project=? WHERE id=? AND project=?',project,f.id,origin.id)
+            }
+          }
+        }
+        return this.must('agents',a.id)
+      })
+    }
     const f=threads.length===1?this.getThread(threads[0].id):null
     requireThat(cards.length===1&&!a.parent&&!a.groupId&&!a.mandate&&!a.pilot&&
       !this.one('SELECT 1 FROM agents WHERE parent=?',a.id)&&
@@ -855,11 +891,13 @@ export class Store {
     return this.must('agents',a.id)
   }
   agent(project,data){
+    const targetProject=this.must('projects',project)
     const old=data.id?this.must('agents',data.id):{project,id:randomUUID(),kind:'auto',lifetime:'persistent'}
     const row={...old,...data}
     requireThat(old.project===project,'Agent d’un autre projet.')
     const address=row.address||null
     requireThat(['auto','local','contact'].includes(row.kind),'Type de profil inconnu.')
+    requireThat(!isTerminalSpace(targetProject)||row.kind==='contact','L’espace Terminaux accueille uniquement des sessions de terminal déjà ouvertes.')
     requireThat(row.kind==='contact'?uuid(address):!address,'Identifiant complet de l’agent nécessaire.')
     if (data.id) requireThat(row.kind===old.kind && address===old.address,'L’identité est fixe. Choisissez un autre agent dans la saisie.')
     if (row.groupId) requireThat(this.must('groups_local',row.groupId).project===project,'Groupe d’un autre projet.')
