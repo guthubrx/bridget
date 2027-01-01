@@ -130,6 +130,7 @@ pub struct JournalLiveFeed {
     queued_bytes: Arc<AtomicUsize>,
     dropped_through: Arc<AtomicU64>,
     latest_seq: Arc<AtomicU64>,
+    sequence_index: JournalSequenceIndex,
     capacity_bytes: usize,
 }
 
@@ -156,6 +157,7 @@ impl JournalLiveFeed {
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             dropped_through: Arc::new(AtomicU64::new(0)),
             latest_seq: Arc::new(AtomicU64::new(0)),
+            sequence_index: JournalSequenceIndex::default(),
             capacity_bytes,
         }
     }
@@ -180,6 +182,10 @@ impl JournalLiveFeed {
             self.dropped_through
                 .fetch_max(self.latest_seq.load(Ordering::SeqCst), Ordering::SeqCst);
         }
+    }
+
+    pub fn sequence_index(&self) -> JournalSequenceIndex {
+        self.sequence_index.clone()
     }
 
     pub fn latest_seq(&self) -> Option<u64> {
@@ -337,7 +343,12 @@ impl JournalWriter {
         live_feed: Option<JournalLiveFeed>,
     ) -> std::io::Result<Self> {
         let root = root.as_ref();
-        let mut journal = SessionJournal::new(root, agent, session_id)?;
+        let mut journal = SessionJournal::with_index(
+            root,
+            agent,
+            session_id,
+            live_feed.as_ref().map(JournalLiveFeed::sequence_index),
+        )?;
         let (sender, receiver) = mpsc::sync_channel(WRITER_QUEUE_CAPACITY);
         let failure = Arc::new(Mutex::new(None));
         let thread_failure = failure.clone();
@@ -569,16 +580,26 @@ pub struct SessionJournal {
     session_id: String,
     next_seq: u64,
     open_file: Option<(String, File)>,
+    sequence_index: Option<JournalSequenceIndex>,
 }
 
 impl SessionJournal {
     pub fn new(root: impl AsRef<Path>, agent: &str, session_id: &str) -> std::io::Result<Self> {
-        let root = root.as_ref();
+        Self::with_index(root.as_ref(), agent, session_id, None)
+    }
+
+    fn with_index(
+        root: &Path,
+        agent: &str,
+        session_id: &str,
+        sequence_index: Option<JournalSequenceIndex>,
+    ) -> std::io::Result<Self> {
         create_private_dir(root)?;
         let directory = root.join(agent);
         create_private_dir(&directory)?;
         Ok(Self {
-            next_seq: last_sequence(&directory).saturating_add(1),
+            next_seq: last_sequence(&directory, sequence_index.as_ref()).saturating_add(1),
+            sequence_index,
             directory,
             session_id: session_id.to_string(),
             open_file: None,
@@ -653,6 +674,7 @@ impl SessionJournal {
 
     fn append_entry_at(&mut self, date: &str, entry: JournalEntry) -> std::io::Result<Vec<u8>> {
         let bytes = serde_json::to_vec(&entry)?;
+        let mut opened_version = None;
         if self
             .open_file
             .as_ref()
@@ -664,14 +686,35 @@ impl SessionJournal {
                 .create(true)
                 .append(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&path)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            opened_version = self
+                .sequence_index
+                .as_ref()
+                .and_then(|_| file.metadata().ok());
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
             self.open_file = Some((date.to_string(), file));
         }
         let file = &mut self.open_file.as_mut().expect("fichier journal ouvert").1;
+        let before = opened_version.or_else(|| {
+            self.sequence_index
+                .as_ref()
+                .and_then(|_| file.metadata().ok())
+        });
         file.write_all(&bytes)?;
         file.write_all(b"\n")?;
         file.flush()?;
+        if let (Some(index), Some(before)) = (&self.sequence_index, before)
+            && let Ok(after) = file.metadata()
+        {
+            index.appended(
+                &self.directory.join(format!("{date}.jsonl")),
+                JournalVersion::new(&before),
+                JournalVersion::new(&after),
+                entry.seq,
+                bytes.len(),
+            );
+        }
         Ok(bytes)
     }
 }
@@ -727,6 +770,129 @@ impl JournalSourceIdentity {
     }
 }
 
+// Repères privés au relais, sans contenu. Chaque saut ne couvre que des lignes
+// v1 complètes, contiguës et ordonnées, strictement antérieures à la demande.
+#[derive(Clone, Default)]
+pub struct JournalSequenceIndex {
+    files: Arc<Mutex<std::collections::BTreeMap<PathBuf, IndexedJournal>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JournalVersion {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl JournalVersion {
+    fn new(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SequencePosition {
+    seq: u64,
+    end: u64,
+    lines: u64,
+}
+
+struct IndexedJournal {
+    version: JournalVersion,
+    samples: std::collections::VecDeque<SequencePosition>,
+    last: SequencePosition,
+}
+
+impl IndexedJournal {
+    fn new(version: JournalVersion) -> Self {
+        Self {
+            version,
+            samples: Default::default(),
+            last: Default::default(),
+        }
+    }
+
+    fn extend(&mut self, seq: u64, offset: u64, bytes: usize) {
+        if offset != self.last.end || seq <= self.last.seq || bytes > MAX_INCREMENTAL_LINE_BYTES {
+            return;
+        }
+        let end = offset.saturating_add(bytes as u64).saturating_add(1);
+        if end > self.version.len {
+            return;
+        }
+        self.last = SequencePosition {
+            seq,
+            end,
+            lines: self.last.lines + 1,
+        };
+        if end - self.samples.back().map_or(0, |p| p.end) >= 64 * 1024 {
+            if self.samples.len() >= 512 {
+                self.samples.pop_front();
+            }
+            self.samples.push_back(self.last);
+        }
+    }
+
+    fn before(&self, seq: u64) -> Option<SequencePosition> {
+        if self.last.seq < seq {
+            return Some(self.last);
+        }
+        let count = self.samples.partition_point(|p| p.seq < seq);
+        self.samples.get(count.checked_sub(1)?).copied()
+    }
+}
+
+impl JournalSequenceIndex {
+    fn install(
+        files: &mut std::collections::BTreeMap<PathBuf, IndexedJournal>,
+        path: &Path,
+        file: IndexedJournal,
+    ) {
+        if files.len() >= 64 && !files.contains_key(path) {
+            files.pop_first();
+        }
+        files.insert(path.to_owned(), file);
+    }
+
+    // L'écrivain ne dépend jamais du lecteur. Sur contention ou modification
+    // externe, la version devenue obsolète sera ignorée au prochain rejeu.
+    fn appended(
+        &self,
+        path: &Path,
+        before: JournalVersion,
+        after: JournalVersion,
+        seq: u64,
+        bytes: usize,
+    ) {
+        if before.len.checked_add(bytes as u64 + 1) != Some(after.len)
+            || before.dev != after.dev
+            || before.ino != after.ino
+        {
+            return;
+        }
+        let Ok(mut files) = self.files.try_lock() else {
+            return;
+        };
+        if before.len == 0 {
+            Self::install(&mut files, path, IndexedJournal::new(before));
+        }
+        if let Some(file) = files.get_mut(path)
+            && file.version == before
+        {
+            file.version = after;
+            file.extend(seq, before.len, bytes);
+        }
+    }
+}
+
 /// Lecteur incrémental : sa mémoire est bornée par une tranche plus la seule
 /// ligne finale incomplète. Celle-ci n'est jamais interprétée avant son newline.
 pub struct IncrementalJournalReader {
@@ -735,6 +901,7 @@ pub struct IncrementalJournalReader {
     next_line: u64,
     pending_offset: u64,
     pending: Vec<u8>,
+    indexed_version: Option<JournalVersion>,
     discarding: Option<(u64, u64, Option<u64>)>,
 }
 
@@ -753,6 +920,7 @@ impl IncrementalJournalReader {
             next_line: 1,
             pending_offset: offset,
             pending: Vec::new(),
+            indexed_version: None,
             discarding: None,
         }
     }
@@ -779,8 +947,32 @@ impl IncrementalJournalReader {
         &mut self,
         max_bytes: usize,
     ) -> std::io::Result<(Vec<JournalReadItem>, Option<JournalSourceIdentity>)> {
+        self.read_chunk_impl(max_bytes, None)
+    }
+
+    /// Saut inclusif au premier repère sûr précédant la séquence sollicitée.
+    /// Les événements éventuellement antérieurs restent filtrés par le relais.
+    pub fn read_indexed_chunk(
+        &mut self,
+        index: &JournalSequenceIndex,
+        from_seq: Option<u64>,
+        max_bytes: usize,
+    ) -> std::io::Result<(Vec<JournalReadItem>, Option<JournalSourceIdentity>)> {
+        self.read_chunk_impl(max_bytes, Some((index, from_seq)))
+    }
+
+    fn read_chunk_impl(
+        &mut self,
+        max_bytes: usize,
+        indexed: Option<(&JournalSequenceIndex, Option<u64>)>,
+    ) -> std::io::Result<(Vec<JournalReadItem>, Option<JournalSourceIdentity>)> {
         assert!(max_bytes > 0, "une tranche de journal doit être non nulle");
-        let mut file = match OpenOptions::new().read(true).open(&self.path) {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        if indexed.is_some() {
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = match options.open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok((Vec::new(), None));
@@ -788,6 +980,45 @@ impl IncrementalJournalReader {
             Err(error) => return Err(error),
         };
         let metadata = file.metadata()?;
+        let version = JournalVersion::new(&metadata);
+        let mut learn = true;
+        if let Some((index, from_seq)) = indexed {
+            if !metadata.is_file() {
+                return Err(std::io::Error::other("source de journal non régulière"));
+            }
+            // Une ligne en attente appartient au fichier précédent. Ne jamais
+            // la compléter sur un autre inode, même avant le contrôle du relais.
+            if let Some(old) = self.indexed_version {
+                if old.dev != version.dev || old.ino != version.ino {
+                    *self = Self::new(self.path.clone());
+                    return Ok((
+                        Vec::new(),
+                        Some(JournalSourceIdentity {
+                            dev: version.dev,
+                            ino: version.ino,
+                            len: version.len,
+                        }),
+                    ));
+                }
+                learn = old == version || self.pending.is_empty();
+            }
+            // Contrôler et lire le même descripteur. Un nouveau fichier, même
+            // plus long ou de taille identique, n'hérite jamais d'un repère.
+            if self.next_offset == 0 {
+                let position = index
+                    .files
+                    .lock()
+                    .recover_poison()
+                    .get(&self.path)
+                    .filter(|f| f.version == version)
+                    .and_then(|f| from_seq.and_then(|seq| f.before(seq)));
+                if let Some(position) = position {
+                    *self = Self::from_offset(self.path.clone(), position.end);
+                    self.next_line = position.lines + 1;
+                }
+            }
+            self.indexed_version = Some(version);
+        }
         let source = JournalSourceIdentity {
             dev: metadata.dev(),
             ino: metadata.ino(),
@@ -803,6 +1034,18 @@ impl IncrementalJournalReader {
         file.seek(SeekFrom::Start(self.next_offset))?;
         let mut chunk = vec![0; max_bytes];
         let count = file.read(&mut chunk)?;
+        let stable = if indexed.is_some() {
+            let current = fs::symlink_metadata(&self.path)?;
+            if !current.is_file() || current.dev() != source.dev || current.ino() != source.ino {
+                return Err(std::io::Error::other("source_replaced"));
+            }
+            if current.len() < self.next_offset.saturating_add(count as u64) {
+                return Err(std::io::Error::other("source_truncated"));
+            }
+            JournalVersion::new(&current) == version
+        } else {
+            false
+        };
         chunk.truncate(count);
         self.next_offset = self.next_offset.saturating_add(count as u64);
         if let Some((_offset, _line, _seq)) = self.discarding {
@@ -869,6 +1112,27 @@ impl IncrementalJournalReader {
                     line: line_number,
                     offset,
                 })),
+            }
+        }
+        if let Some((index, _)) = indexed
+            && learn
+            && stable
+            && !items.is_empty()
+        {
+            let mut files = index.files.lock().recover_poison();
+            if matches!(items.first(), Some(JournalReadItem::Event(e)) if e.offset == 0)
+                && files.get(&self.path).is_none_or(|f| f.version != version)
+            {
+                JournalSequenceIndex::install(&mut files, &self.path, IndexedJournal::new(version));
+            }
+            if let Some(positions) = files.get_mut(&self.path)
+                && positions.version == version
+            {
+                for item in &items {
+                    if let JournalReadItem::Event(event) = item {
+                        positions.extend(event.seq, event.offset, event.bytes.len());
+                    }
+                }
             }
         }
         Ok((items, Some(source)))
@@ -1005,7 +1269,7 @@ fn days_in_month(year: i32, month: u8) -> u8 {
     }
 }
 
-fn last_sequence(directory: &Path) -> u64 {
+fn last_sequence(directory: &Path, index: Option<&JournalSequenceIndex>) -> u64 {
     let files = fs::read_dir(directory)
         .ok()
         .into_iter()
@@ -1014,7 +1278,58 @@ fn last_sequence(directory: &Path) -> u64 {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
         .collect::<Vec<_>>();
-    last_sequence_in_files(&files)
+    let Some(index) = index else {
+        return last_sequence_in_files(&files);
+    };
+    // Le démarrage de l'écrivain parcourt déjà toutes les séquences. Relever
+    // les positions pendant ce passage, sans seconde lecture ni copie des corps.
+    files
+        .iter()
+        .filter_map(|path| {
+            use std::io::BufRead;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .ok()?;
+            let mut input = std::io::BufReader::new(file);
+            let mut positions =
+                IndexedJournal::new(JournalVersion::new(&input.get_ref().metadata().ok()?));
+            let mut last = 0;
+            let mut offset = 0;
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let bytes = input.read_until(b'\n', &mut line).ok()?;
+                if bytes == 0 {
+                    break;
+                }
+                if let Ok(value) = serde_json::from_slice::<Value>(&line)
+                    && value.get("v").and_then(Value::as_u64) == Some(1)
+                    && let Some(seq) = value.get("seq").and_then(Value::as_u64)
+                {
+                    last = last.max(seq);
+                    if line.last() == Some(&b'\n') {
+                        positions.extend(seq, offset, bytes - 1);
+                    }
+                }
+                offset += bytes as u64;
+            }
+            if input
+                .get_ref()
+                .metadata()
+                .is_ok_and(|m| JournalVersion::new(&m) == positions.version)
+            {
+                JournalSequenceIndex::install(
+                    &mut index.files.lock().recover_poison(),
+                    path,
+                    positions,
+                );
+            }
+            Some(last)
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn last_sequence_in_files(files: &[PathBuf]) -> u64 {
@@ -1030,7 +1345,12 @@ fn last_sequence_in_files(files: &[PathBuf]) -> u64 {
 /// d'un crash. Le fragment reste lisible comme ligne invalide, sans corrompre
 /// l'événement appendé qui le suit.
 fn isolate_partial_tail(path: &Path) -> std::io::Result<()> {
-    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) else {
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
         return Ok(());
     };
     let length = file.metadata()?.len();

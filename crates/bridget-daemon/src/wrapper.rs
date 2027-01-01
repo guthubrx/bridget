@@ -3172,11 +3172,34 @@ pub fn launch(
     if equipier {
         return launch_acp(agent_type, &agent_args, explicit_name);
     }
+    // Une demande d'ouverture par identité seule ne relance jamais un pilote actif.
+    if let Some(id) = explicit_name
+        && agent_args.is_empty()
+        && shared_terminal::can_join_from_terminal()
+        && shared_terminal::join_active(agent_type, id, None)?
+    {
+        return Ok(());
+    }
     if agent_type == "codex" {
         crate::codex_interactive::Launch::check_terminal()?;
         let interactive = crate::codex_interactive::Launch::parse(&agent_args)?;
-        let registry = crate::registry::AgentRegistry::load()?;
         if !shared_terminal::is_host() {
+            if interactive.resume_thread.is_none()
+                && interactive.tui_args.is_empty()
+                && let Some(name) = interactive.display_name.as_deref()
+                && let Some((id, true)) = resolve_display_name(name, &socket_path())?
+            {
+                if explicit_name.is_some_and(|explicit| explicit != id)
+                    || !shared_terminal::join_active(agent_type, &id, Some(name))?
+                {
+                    return Err(
+                        "Le nom et la session active ne correspondent plus. Aucune session lancée."
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
+            let registry = crate::registry::AgentRegistry::load()?;
             return shared_terminal::open(
                 &interactive,
                 explicit_name,
@@ -3197,6 +3220,7 @@ pub fn launch(
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or("HOME absent")?;
+        let registry = crate::registry::AgentRegistry::load()?;
         return launch_session_with_status(
             agent_type,
             &[],
@@ -4132,6 +4156,14 @@ impl RelaySubscription {
         self.pending_fragment.is_some() || !self.pending_events.is_empty()
     }
 
+    // Un débordement est commun au flux, les bornes des fenêtres ne le sont pas.
+    fn resume_after_gap(&self, first_missing: u64) -> u64 {
+        first_missing
+            .max(self.from_seq.unwrap_or(0))
+            .max(self.through_seq.unwrap_or(0).saturating_add(1))
+            .max(self.live_floor.unwrap_or(0).saturating_add(1))
+    }
+
     fn restart_from_seq(
         &mut self,
         directory: &std::path::Path,
@@ -4327,6 +4359,10 @@ impl AttachRelayWorker {
         let worker_generation_ack = generation_ack.clone();
         let worker_emit = emit.clone();
         let worker = thread::spawn(move || {
+            let sequence_index = live_feed
+                .as_ref()
+                .map(JournalLiveFeed::sequence_index)
+                .unwrap_or_default();
             let mut subscriptions = BTreeMap::<String, RelaySubscription>::new();
             let mut live_fanout = LiveFanout::default();
             let mut had_live_subscriptions = false;
@@ -4465,28 +4501,32 @@ impl AttachRelayWorker {
                         .reader
                         .as_ref()
                         .map_or(0, IncrementalJournalReader::next_offset);
+                    let from_seq = subscription.from_seq;
                     let reader = subscription
                         .next_reader()
                         .expect("fichier de relais présent");
-                    let (items, source) =
-                        match reader.read_chunk_with_source(ATTACH_RELAY_READ_BYTES) {
-                            Ok(result) => result,
-                            Err(error) => {
-                                // Libérer l'identifiant avant la fin visible : un
-                                // désabonnement à réception de End ne laisse rien.
-                                {
-                                    let mut control = worker_control.lock().recover_poison();
-                                    control.active.remove(&subscription_id);
-                                    control.cancelled.remove(&subscription_id);
-                                }
-                                worker_emit(WrapperToDaemon::End {
-                                    subscription_id: subscription.subscription_id.clone(),
-                                    reason: format!("lecture du journal impossible: {error}"),
-                                });
-                                subscriptions.remove(&subscription_id);
-                                continue;
+                    let (items, source) = match reader.read_indexed_chunk(
+                        &sequence_index,
+                        from_seq,
+                        ATTACH_RELAY_READ_BYTES,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            // Libérer l'identifiant avant la fin visible : un
+                            // désabonnement à réception de End ne laisse rien.
+                            {
+                                let mut control = worker_control.lock().recover_poison();
+                                control.active.remove(&subscription_id);
+                                control.cancelled.remove(&subscription_id);
                             }
-                        };
+                            worker_emit(WrapperToDaemon::End {
+                                subscription_id: subscription.subscription_id.clone(),
+                                reason: format!("lecture du journal impossible: {error}"),
+                            });
+                            subscriptions.remove(&subscription_id);
+                            continue;
+                        }
+                    };
                     let next_offset = reader.next_offset();
                     let source_replaced = source.is_some_and(|source| {
                         subscription
@@ -4639,19 +4679,22 @@ impl AttachRelayWorker {
                             let batch = feed.after(live_fanout.cursor);
                             if let Some((from_seq, to_seq)) = batch.gap {
                                 for subscription_id in live_ids {
-                                    worker_emit(WrapperToDaemon::Gap {
-                                        subscription_id: subscription_id.clone(),
-                                        from_seq,
-                                        to_seq,
-                                        reason: Some("live_feed_overrun".to_string()),
-                                    });
                                     if let Some(subscription) =
                                         subscriptions.get_mut(&subscription_id)
                                     {
+                                        let resume = subscription.resume_after_gap(from_seq);
+                                        if resume <= to_seq {
+                                            worker_emit(WrapperToDaemon::Gap {
+                                                subscription_id: subscription_id.clone(),
+                                                from_seq: resume,
+                                                to_seq,
+                                                reason: Some("live_feed_overrun".to_string()),
+                                            });
+                                        }
                                         let _ = subscription.restart_from_seq(
                                             &directory,
                                             &host_today(),
-                                            from_seq,
+                                            resume,
                                         );
                                     }
                                 }
@@ -5798,6 +5841,7 @@ fn finalize_managed_session_exit(
 
 fn spawn_initial_managed_transport(
     interactive: &mut Option<crate::codex_interactive::Launch>,
+    managed_thread: &mut Option<shared_terminal::ManagedThread>,
     agent_type: &str,
     definition: &crate::registry::AgentDefinition,
     native_args: &[String],
@@ -5867,7 +5911,12 @@ fn spawn_initial_managed_transport(
         );
         Ok((Box::new(native), None, Some(binding)))
     } else {
-        let spawn = |id: Option<&str>| {
+        let mut spawn = |id: Option<&str>| {
+            if definition.protocol == "codex_app_server"
+                && let Some(id) = id.filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            {
+                *managed_thread = Some(shared_terminal::ManagedThread::acquire(id)?);
+            }
             spawn_managed_session_transport(
                 agent_type,
                 definition,
@@ -6133,6 +6182,7 @@ fn handle_provider_dead_relaunch(
     reader: &BufReader<UnixStream>,
     my_name: &str,
     transport: &mut Box<dyn ManagedSession>,
+    managed_thread: &mut Option<shared_terminal::ManagedThread>,
     idempotent_deliveries: &mut IdempotentDeliveryTracker,
     execution_bindings: &mut HashMap<String, ManagedExecutionBinding>,
     redaction_lease: &mut Option<OutputRedactionLease>,
@@ -6188,6 +6238,17 @@ fn handle_provider_dead_relaunch(
     if !persistent_relaunch {
         return false;
     }
+    let resume_id = shared_terminal::restart_target(
+        &definition.protocol,
+        transport.durable_session_id(),
+        transport.supports_operation(ProviderOperation::Resume),
+    );
+    if resume_id.is_none() && definition.protocol != "claude_stream_json" {
+        warn!(
+            "Reprise du même fil non attestée pour {}. La relance conservera la fiche et sa carte de reprise.",
+            definition.protocol
+        );
+    }
     #[cfg(target_os = "linux")]
     if let Some(guard) = remote_drain {
         guard.begin_stop();
@@ -6227,12 +6288,28 @@ fn handle_provider_dead_relaunch(
         socket,
         None,
         &socket.parent().unwrap_or(socket).join("sessions"),
-        None,
+        resume_id.as_deref(),
         // Une mission native, donc un lecteur neutre, n'est jamais relancée ici.
         None,
     ) {
         Ok(new_transport) => {
             *transport = new_transport;
+            if resume_id.is_some() && transport.durable_session_id() != resume_id {
+                warn!("Le moteur n’a pas confirmé le même fil après redémarrage.");
+                return false;
+            }
+            if definition.protocol == "codex_app_server"
+                && let Err(error) = shared_terminal::ManagedThread::bind(
+                    managed_thread,
+                    transport.as_ref(),
+                    my_name,
+                    instance_id,
+                    true,
+                )
+            {
+                warn!("Reprise du fil refusée après redémarrage : {error}");
+                return false;
+            }
             *last_permission_fact = None;
             if native_launch_context.as_ref().is_some_and(|context| {
                 crate::native_permissions::recheck_context_with_env(
@@ -6285,7 +6362,9 @@ fn handle_provider_dead_relaunch(
                 Arc::new(move |message| send_wrapper_message(&relay_writer, message)),
             );
             *deferred_native_context = None;
-            if let Some(definition_digest) = frozen_definition_digest {
+            if resume_id.is_none()
+                && let Some(definition_digest) = frozen_definition_digest
+            {
                 let worktree = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let resume = managed_resume_context(
                     &worktree,
@@ -6583,8 +6662,11 @@ fn launch_session_with_status(
         .and_then(|context| context.store_root.parent())
         .unwrap_or(&state_root)
         .join("sessions");
+    // Déclaré avant le transport pour garder le verrou jusqu'à son arrêt, même sur erreur.
+    let mut managed_thread = None;
     let (mut transport, mut session_resumed, tui_binding) = spawn_initial_managed_transport(
         &mut interactive,
+        &mut managed_thread,
         agent_type,
         definition,
         &native_args,
@@ -6701,6 +6783,15 @@ fn launch_session_with_status(
     let live_feed = JournalLiveFeed::default();
     crate::environment::validate_existing_tree(&journal_root.join(&my_name))?;
     transport.activate_journal(&journal_root, &my_name, Some(live_feed.clone()))?;
+    if interactive.is_none() && definition.protocol == "codex_app_server" {
+        shared_terminal::ManagedThread::bind(
+            &mut managed_thread,
+            transport.as_ref(),
+            &my_name,
+            &instance_id,
+            native_bootstrap.is_none() && std::env::var_os(NATIVE_MISSION_BOOTSTRAP_ENV).is_none(),
+        )?;
+    }
     #[cfg(target_os = "linux")]
     if let Some(guard) = &remote_drain
         && let Some((writer, session)) = transport.journal_writer()
@@ -6824,8 +6915,7 @@ fn launch_session_with_status(
         // durable avant toute saisie humaine. Le fil fournisseur n'est jamais
         // rebaptisé : ce fichier contient seulement l'identité Bridget.
         let binding_path = persistent_name_path(&session_hash(std::slice::from_ref(&thread_id)));
-        crate::environment::validate_state_file(&binding_path, false)?;
-        bridget_transport::fsutil::write_private_file_atomic(&binding_path, my_name.as_bytes())?;
+        shared_terminal::remember_owner(&binding_path, &my_name)?;
         Some(shared_terminal::Service::publish(
             reservation,
             &codex_socket,
@@ -7348,6 +7438,7 @@ fn launch_session_with_status(
                 &reader,
                 &my_name,
                 &mut transport,
+                &mut managed_thread,
                 &mut idempotent_deliveries,
                 &mut execution_bindings,
                 &mut redaction_lease,
@@ -7487,6 +7578,35 @@ fn launch_session_with_status(
     finalize_managed_session_exit(interactive.as_ref(), &codex_socket)
 }
 
+pub(crate) fn resolve_display_name(
+    name: &str,
+    socket: &Path,
+) -> Result<Option<(String, bool)>, String> {
+    use bridget_transport::protocol::{DisplayNameRequest, DisplayNameResolution};
+    let mut client = crate::communication::client::DaemonConnection::connect(socket)
+        .map_err(|error| error.to_string())?;
+    let reply = client
+        .exchange(&WrapperToDaemon::DisplayNameResolve {
+            request: DisplayNameRequest {
+                version: 1,
+                display_name: name.to_owned(),
+            },
+        })
+        .map_err(|error| error.to_string())?;
+    match reply {
+        DaemonToWrapper::DisplayNameResolved {
+            outcome: DisplayNameResolution::Found { agent_id, active },
+        } => {
+            bridget_core::router::validate_agent_id(&agent_id)?;
+            Ok(Some((agent_id, active)))
+        }
+        DaemonToWrapper::DisplayNameResolved {
+            outcome: DisplayNameResolution::NotFound,
+        } => Ok(None),
+        other => Err(format!("résolution du nom Bridget refusée : {other:?}")),
+    }
+}
+
 /// --name sélectionne une identité durable ; Register reste l'arbitre atomique
 /// d'activité si une autre connexion apparaît entre cette lecture et l'inscription.
 fn resolve_interactive_identity(
@@ -7494,7 +7614,6 @@ fn resolve_interactive_identity(
     explicit_id: Option<&str>,
     socket: &Path,
 ) -> Result<Option<String>, String> {
-    use bridget_transport::protocol::{DisplayNameRequest, DisplayNameResolution};
     let mut candidates = explicit_id
         .map(str::to_owned)
         .into_iter()
@@ -7516,33 +7635,15 @@ fn resolve_interactive_identity(
             Err(error) => return Err(format!("liaison de reprise illisible : {error}")),
         }
     }
-    if let Some(name) = &launch.display_name {
-        let mut client = crate::communication::client::DaemonConnection::connect(socket)
-            .map_err(|error| error.to_string())?;
-        let reply = client
-            .exchange(&WrapperToDaemon::DisplayNameResolve {
-                request: DisplayNameRequest {
-                    version: 1,
-                    display_name: name.clone(),
-                },
-            })
-            .map_err(|error| error.to_string())?;
-        match reply {
-            DaemonToWrapper::DisplayNameResolved {
-                outcome: DisplayNameResolution::Found { agent_id, active },
-            } => {
-                if active {
-                    return Err(format!(
-                        "l'agent « {name} » est déjà actif ; fermez sa session avant de le reprendre"
-                    ));
-                }
-                candidates.push(agent_id);
-            }
-            DaemonToWrapper::DisplayNameResolved {
-                outcome: DisplayNameResolution::NotFound,
-            } => {}
-            other => return Err(format!("résolution du nom Bridget refusée : {other:?}")),
+    if let Some(name) = &launch.display_name
+        && let Some((agent_id, active)) = resolve_display_name(name, socket)?
+    {
+        if active {
+            return Err(format!(
+                "L’agent « {name} » est déjà actif. Utilisez bridget attach --name avec son nom pour rejoindre le même fil. Aucun nouveau lancement."
+            ));
         }
+        candidates.push(agent_id);
     }
     if let Some(first) = candidates.first()
         && candidates.iter().any(|id| id != first)
