@@ -31,7 +31,8 @@ export function collectiveTracker(bridge,store,emit){
     if(entry&&(!Number.isSafeInteger(entry.seq)||entry.seq<view.seq))return
     if(entry)view.seq=entry.seq
     const signal=collectiveSignal(entry,view.address,Date.now())
-    if(view.signal?.state===signal?.state&&view.signal?.name===signal?.name&&view.signal?.collective===signal?.collective){view.signal=signal;return}
+    if(signal&&signal.collective!==false)signal.channel=entry.message_id.split(':')[1]
+    if(view.signal?.state===signal?.state&&view.signal?.channel===signal?.channel&&view.signal?.name===signal?.name&&view.signal?.collective===signal?.collective){view.signal=signal;return}
     view.signal=signal
     emit({type:'text',thread:view.thread})
   }

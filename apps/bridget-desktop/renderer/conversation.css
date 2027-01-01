@@ -453,3 +453,19 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .branchList summary{cursor:pointer;padding:6px 0;overflow-wrap:anywhere}
 .branchList details{margin-left:12px;border-left:var(--line);padding-left:12px}
 .branchList summary i{display:block;background:var(--accent);height:3px;border-radius:4px;margin-top:5px}
+
+.channelItem{width:100%;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;height:34px;gap:6px;text-align:left;background:none;border:0;color:var(--text);border-radius:7px;padding:7px 10px;cursor:pointer;font:inherit}
+.channelItem:hover,.channelItem:focus-visible{background:var(--hover)}
+.channelItem small{display:flex;align-items:center;gap:4px}
+.channelItem span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.channelItem small,.channelMeta,.channelMembers,.agentChannel time{font-size:.8125rem;color:var(--muted)}
+.channelMeta{padding:7px 10px}
+.desktopModal.agentChannel{width:min(720px,94vw)}
+.agentChannel article{padding:14px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;border-top:1px solid var(--line)}
+.agentChannel article header,.channelMembers{display:flex;align-items:center;gap:10px;margin-bottom:6px;overflow-wrap:anywhere}
+.agentChannel time,.channelMembers button{margin-left:auto;flex-shrink:0}
+.channelMembers{position:sticky;top:-4px;z-index:1;background:var(--panel);padding:4px 0}
+.storyNow .channelOpen{font:inherit;background:none;border:0;color:inherit;cursor:pointer;padding:0;text-align:left}
+.storyNow .channelOpen:hover,.storyNow .channelOpen:focus-visible{color:var(--text);text-decoration:underline}
+.storyNow .channelOpen{display:inline-flex;align-items:center;gap:4px;max-width:100%}
+.storyNow .channelOpen svg{flex:none}

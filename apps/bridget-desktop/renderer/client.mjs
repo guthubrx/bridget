@@ -336,7 +336,7 @@ export const lostPeer=error=>(error?.message??error)===peerOffline
 async function invoke(name,params,station){
   try{return await invokeOnce(name,params,station)}
   catch(error){
-    if(!lostPeer(error)||!['changes','tree','thread','subagents','stations'].includes(name)||loggingOut)throw error
+    if(!lostPeer(error)||!['changes','tree','thread','subagents','agentDiscussions','stations'].includes(name)||loggingOut)throw error
     await new Promise(resolve=>setTimeout(resolve,300))
     if(loggingOut)throw error
     try{return await invokeOnce(name,params,station)}
@@ -348,7 +348,7 @@ async function invoke(name,params,station){
 }
 function invokeOnce(name,params,station){
   const retry=['stations','changes','tree','thread'].includes(name)
-  const reading=retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','previewAsset','readCode','diff','pieceThumb'].includes(name)||
+  const reading=retry||['overview','subagents','agentDiscussions','receipt','list','findMessages','steps','story','preview','previewAsset','readCode','diff','pieceThumb'].includes(name)||
     name==='gitCheckpoints'&&['list','diff'].includes(params?.action||'list')||
     name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op)
   const timeoutMs=name==='receipt'&&params.submission?2000:['queueOffline','voiceFollow'].includes(name)?8000:0

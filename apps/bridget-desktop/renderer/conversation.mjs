@@ -228,6 +228,11 @@ function liveDuration(ms){
   return (seconds>=3600?Math.floor(seconds/3600)+' h ':'')+
     (seconds>=60?minutes+' min ':'')+seconds%60+'s'
 }
+function sourceLabel(job,text){
+  if(!job?.details?.collective?.channel)return esc(text)
+  return '<button type="button" class="channelOpen" data-act="activeDiscussion" data-id="'+esc(job.key)+
+    '" data-tip="Voir les participants et leurs messages.">'+esc(text)+' '+icon('ChevronRight',12)+'</button>'
+}
 export function collectiveLine(f){
   const j=f.jobs?.findLast(job=>job.kind==='mission')
   const signal=j?.ended&&j.details?.collective
@@ -235,7 +240,7 @@ export function collectiveLine(f){
   const active=signal.state==='active'
   const label=active?'Échange entre agents en cours':signal.state==='ended'?'Échange entre agents terminé':'Échange entre agents interrompu'
   const status=signal.name?((active?'Travaille pour ':signal.state==='ended'?'Travail terminé pour ':'Travail interrompu pour ')+signal.name+(signal.collective?' · Fil collectif':'')):label
-  return '<div class="storyNow'+(active?' isThinking':' isQuiet')+'" role="status"><i></i><span>'+esc(status)+'</span><time>'+hour(signal.at)+'</time></div>'
+  return '<div class="storyNow'+(active?' isThinking':' isQuiet')+'" role="status"><i></i><span>'+sourceLabel(j,status)+'</span><time>'+hour(signal.at)+'</time></div>'
 }
 export function liveStatus(j,count=0){
   const machine=j.details.machine
@@ -250,7 +255,7 @@ export function liveStatus(j,count=0){
   const clock=!watch&&!pendingStart(j)&&Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
   const tag=count?'summary':'div'
   return '<'+tag+' class="storyNow '+(watch?'isQuiet ':state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
-    '<i></i><span>'+esc(text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
+    '<i></i><span>'+sourceLabel(j,text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
 }
 // Les phrases coupent le journal en groupes. Les bornes sont les numéros
 // publiés par Bridget, y compris si plusieurs événements ont la même heure.
