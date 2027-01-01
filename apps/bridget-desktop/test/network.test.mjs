@@ -974,3 +974,34 @@ test('363 T024 - le renouvellement du flux Web n’interrompt ni l’appareil as
   const policy=await (await request('session-policy',{},{cookie})).json()
   assert.equal(policy.associated,true)
 })
+
+test('poste en redémarrage, attendre sa connexion avant de transmettre le brouillon une fois',async t=>{
+  const [portal,host]=await stations(t)
+  await host.open()
+  const p=host.store.project(host.dir)
+  const person=host.store.agent(p.id,{name:'Alice',kind:'local'})
+  const f=await host.call('newThread',{agent:person.id})
+  await host.close()
+  await portal.open()
+  const start=wait(140).then(()=>host.open())
+  try{
+    await portal.call('draft',{id:f.id,version:0,text:'une seule fois',_expectedStation:host.id},host.id)
+  }finally{await start}
+  const row=await host.call('thread',{id:f.id})
+  assert.equal(row.draft.text,'une seule fois')
+  assert.equal(row.version,1)
+})
+
+test('un retrait pendant la reconnexion interdit la transmission au retour du poste',async t=>{
+  const [portal,host]=await stations(t)
+  const mesh=await connectPeers(portal)
+  t.after(()=>mesh.close())
+  let allowed=true,received=0
+  const blocked=assert.rejects(mesh.call(host.id,{name:'send',params:{}},'web',()=>allowed),/injoignable/)
+  await wait(60)
+  allowed=false
+  const remote=await connectPeers({config:host.config,dir:host.dir,receive:()=>{received++}})
+  t.after(()=>remote.close())
+  await blocked
+  assert.equal(received,0)
+})

@@ -281,15 +281,20 @@ async function submitOnce(name,params,station){
     return saved.waiting?{waiting:key,thread}:{key,thread}
   }
 }
-// Une coupure franche de la première consultation autorise une seule
-// seconde lecture. Ne jamais répéter l’écriture, un refus ou un reçu ambigu.
+// Seule la preuve du dépôt peut être relue. Garder la destination initiale
+// même si l'utilisateur ouvre une autre tuile pendant la reconnexion.
 async function readDeposit(params,station){
-  const start=performance.now()
-  try{return await invoke('receipt',params,station)}
-  catch(error){
-    if(error.code!==interruptedRead||error.status&&![502,503,504].includes(error.status)||
-      loggingOut||readOnly||globalThis.navigator?.onLine===false||performance.now()-start>500)throw error
-    return invoke('receipt',params,station)
+  const start=performance.now(),delays=[200,500,1000,1600,2200,3000]
+  for(let attempt=0;;attempt++){
+    try{return await invoke('receipt',params,station)}
+    catch(error){
+      const temporary=lostPeer(error)||error.code===interruptedRead&&(!error.status||[502,503,504].includes(error.status))
+      const delay=delays[attempt]
+      if(!temporary||[401,403,429].includes(error.status)||!delay||loggingOut||
+        globalThis.navigator?.onLine===false||performance.now()-start+delay>10000)throw error
+      await new Promise(resolve=>setTimeout(resolve,delay))
+      if(loggingOut||globalThis.navigator?.onLine===false||limitedUntil>Date.now())throw error
+    }
   }
 }
 function submissionStamp(name,params){
@@ -593,9 +598,11 @@ export function changeStation(id,thread,layout){
   }
 }
 let readOnly=false
-let sseHealthy=false,sseLastSeen=0,wsClient=null,wsStateForward=null
+let peerDown=false,sseHealthy=false,sseLastSeen=0,wsClient=null,wsStateForward=null
 export function streamLive(){
   if(!browser)return Boolean(current?.local)
+  // Un canal ouvert vers le portail ne garantit pas la liaison avec le poste.
+  if(peerDown)return false
   if(wsClient?.isConnected())return true
   return sseHealthy&&Date.now()-sseLastSeen<45000
 }
@@ -647,12 +654,14 @@ function listenWebEvents(onEvent){
     if(data.type==='peer-stream-down'){
       onEvent(data)
       if(!current?.local&&data.station===current?.id){
+        peerDown=true
         const wasHealthy=sseHealthy
         sseHealthy=false
         if(wasHealthy)onEvent({type:'stream-disconnected'})
       }
       return
     }
+    if(data.station&&data.station===current?.id)peerDown=false
     if(!data.station||!current?.id||data.station===current.id){
       sseHealthy=true
       sseLastSeen=Date.now()
@@ -765,6 +774,7 @@ function listenWebEvents(onEvent){
     refreshStream=null
     wsStateForward=null
     earlyEventHandler=null
+    peerDown=false
     sseHealthy=false
     window.removeEventListener('online',online)
     document.removeEventListener('visibilitychange',onVisible)
