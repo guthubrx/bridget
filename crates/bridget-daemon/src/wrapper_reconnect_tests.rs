@@ -264,6 +264,20 @@ fn contexte_tmux_exige_pane_et_localisation() {
 }
 
 #[test]
+fn tmux_rejette_un_volet_ou_un_terminal_etranger() {
+    use std::os::unix::fs::MetadataExt;
+    let result = "%42\tatelier:1.2\t/dev/null\n";
+    let device = std::fs::metadata("/dev/null").unwrap().rdev();
+    assert!(verified_tmux_context(result, "%43", device).is_err());
+    assert!(verified_tmux_context(result, "%42", device + 1).is_err());
+    assert!(verified_tmux_context("%42\tatelier:1.2", "%42", device).is_err());
+    assert_eq!(
+        verified_tmux_context(result, "%42", device).unwrap().0,
+        "%42"
+    );
+}
+
+#[test]
 fn chemin_transcript_claude_suit_le_slug_du_cwd() {
     assert_eq!(
         claude_transcript_directory(

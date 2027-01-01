@@ -115,7 +115,13 @@ def main():
     for directory in (state, home, binaries):
         directory.mkdir(mode=0o700)
     fake_log = root / "fake-claude.jsonl"
-    launcher = binaries / "claude"
+    agy = mode == "--agy"
+    launcher = binaries / ("agy" if agy else "claude")
+    if agy:
+        # Un serveur visible, sans volet appartenant à ce terminal.
+        tmux = binaries / "tmux"
+        tmux.write_text("#!/bin/sh\ntouch tmux-used\nprintf '%s\\n' '%29\tautre:1.1'\n")
+        tmux.chmod(0o700)
     launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{pathlib.Path(__file__).resolve()}" --fake-claude "$@"\n')
     launcher.chmod(0o700)
     live = mode == "--live"
@@ -136,9 +142,13 @@ def main():
         launcher = real_claude
     if mode == "--exit-code":
         environment["BRIDGET_FAKE_CLAUDE_EXIT"] = "7"
-    (state / "agents.json").write_text(json.dumps({"agents": {"claude": {
-        "command": str(launcher), "protocol": "claude_stream_json", "forbidden_env": ["ANTHROPIC_API_KEY"],
-        "mcp": {"interactive": "claude", "acp_session": False}}}}))
+    if agy:
+        (state / "agents.json").write_text(json.dumps({"agents": {"antigravity": {
+            "command": str(launcher), "protocol": "acp", "mcp": {"interactive": "none", "acp_session": False}}}}))
+    else:
+        (state / "agents.json").write_text(json.dumps({"agents": {"claude": {
+            "command": str(launcher), "protocol": "claude_stream_json", "forbidden_env": ["ANTHROPIC_API_KEY"],
+            "mcp": {"interactive": "claude", "acp_session": False}}}}))
     os.chmod(state / "agents.json", 0o600)
     daemon_log = open(root / "daemon.log", "wb")
     def start_daemon():
@@ -226,7 +236,7 @@ def main():
     failed = True
     try:
         until(lambda: (state / "bridget.sock").exists(), "daemon prêt")
-        wrapper_args = [bridget, "claude", "--agent-id", AGENT_ID]
+        wrapper_args = [bridget, "agy" if agy else "claude", "--agent-id", AGENT_ID]
         if mode == "--user-bypass":
             wrapper_args += ["--dangerously-skip-permissions"]
         if live:
@@ -275,8 +285,8 @@ def main():
         until(lambda: any(a.get("agent_id") == AGENT_ID for a in json.loads(cli("agents", "--json", "--global").stdout)), "présence enregistrée")
         agent = next(a for a in json.loads(cli("agents", "--json", "--global").stdout) if a.get("agent_id") == AGENT_ID)
         report["presence"] = {k: agent.get(k) for k in ("agent_type", "transport", "mode", "location", "state")}
-        assert agent["agent_type"] == "claude", agent
-        assert agent["transport"] == "claude_pty", f"transport réel attendu claude_pty : {agent}"
+        assert agent["agent_type"] == ("antigravity" if agy else "claude"), agent
+        assert agent["transport"] == ("antigravity_pty" if agy else "claude_pty"), agent
         assert agent["mode"] == "cli", agent
         assert agent.get("location") in (None, ""), agent
         # 3. Arguments : aucun bypass implicite ; le bypass explicite est relayé.
@@ -286,7 +296,8 @@ def main():
             assert "--dangerously-skip-permissions" in args, args
         else:
             assert not any("dangerously-skip-permissions" in a or "bypassPermissions" in a for a in args), args
-        assert "--strict-mcp-config" in args and "--mcp-config" in args, args
+        if not agy:
+            assert "--strict-mcp-config" in args and "--mcp-config" in args, args
         # 4. Frappe humaine relayée octet pour octet.
         os.write(master, b"hello")
         until(lambda: received_bytes().endswith(b"hello"), "frappe relayée à l'enfant")
@@ -312,6 +323,8 @@ def main():
             assert received[:start].endswith(b" saisie en cours"), "la saisie précède le collage sans effacement"
         assert received.count(PASTE_START) == 1 and received.count(b"\r") == 1, received
         assert any(e.get("event") == "turn_start" and e.get("message_id") == "request-097" for e in journal_events()), "journal turn_start"
+        if agy:
+            assert not (root / "tmux-used").exists(), "accès au volet étranger"
         if mode == "--basic":
             # Journal relayé : tours humain et assistant lus depuis le transcript.
             until(lambda: any(e.get("event") == "update" and e.get("payload", {}).get("text") == "REPONSE-FAKE-097" for e in journal_events()),
