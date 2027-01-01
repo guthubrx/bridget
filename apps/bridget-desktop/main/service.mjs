@@ -509,12 +509,14 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
             const rows=await bridge.terminalNames(source,null,0)
             const live=rows.find(r=>r.address===data.address&&r.host===data.terminalHost&&r.name===cleaned.name)
             requireThat(live,'La session du terminal a changé. Relancez la recherche.')
+            if(data.verifiedProject===true)requireThat(live.project===p.id,
+              'Le projet de cette session a changé. Actualisez la liste des terminaux avant de la rouvrir.')
             requireThat(!live.project||live.project===p.id,'Choisissez le projet du terminal pour retrouver ses échanges.')
             return s.transaction(()=>{
               const fresh=project(p.id)
               requireThat(fresh.root===p.root&&fresh.identity===p.identity,'Le dossier du projet a changé.')
               if(!enabled(s,fresh,'bridget')){
-                requireThat(data.activate===true,'Activez Bridget pour ce projet.')
+                requireThat(data.activate===true&&data.verifiedProject!==true,'Activez Bridget pour ce projet.')
                 s.editProject(p.id,{settings:{...fresh.settings,bridget:true}})
               }
               return s.attachTerminal(p.id,live)
