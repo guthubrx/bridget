@@ -13830,6 +13830,47 @@ fn desktop_thread_scope(
             })
 }
 
+/// Un opérateur humain attesté du Bureau Bridget (Mac ou portail mobile) peut
+/// discuter directement avec ses propres sessions de terminal CLI déjà lancées
+/// (localement ou sur une machine distante) sans motif inter-projets artificiel.
+/// N'élargit jamais les échanges entre agents IA ni vers des enfants managés.
+fn desktop_cli_terminal_scope(
+    st: &DaemonState,
+    conn: &str,
+    message: &bridget_core::BridgetMessage,
+    recipient: &str,
+) -> bool {
+    if message.delegated_origin.is_some() {
+        return false;
+    }
+    let Some((sender, instance)) = live_connection_identity(st, conn) else {
+        return false;
+    };
+    if sender != message.from || !desktop_operator(st, &sender, &instance) {
+        return false;
+    }
+    let Some(route) = st.router.get_agent(recipient) else {
+        return false;
+    };
+    let Some((target, target_instance)) = live_connection_identity(st, &route.connection_id) else {
+        return false;
+    };
+    if target != recipient || st.managed_by_instance.contains_key(&target_instance) {
+        return false;
+    }
+    st.presences.get(&target_instance).is_some_and(|presence| {
+        matches!(
+            presence.mode,
+            Some(
+                bridget_transport::protocol::PresenceMode::Cli
+                    | bridget_transport::protocol::PresenceMode::Tmux
+            )
+        ) && presence.agent_type != "operator"
+            && presence.transport != "operator"
+            && presence.transport != "t3code"
+    })
+}
+
 fn guidance_source(
     st: &DaemonState,
     conn: Option<&str>,
@@ -14924,12 +14965,14 @@ fn prepare_dispatch(
     } else {
         false
     };
+    let desktop_cli_terminal = desktop_cli_terminal_scope(st, conn_id, message, &routing_to);
     // La remise interne exacte et la coordination par le parent attesté ne
     // confondent pas les emplacements d’une même mission avec deux projets.
     // La coordination ordinaire ne gagne ni autorité de mission ni exception au sommeil.
     let mut project_warnings = if native_task_exchange
         || desktop_thread
         || desktop_reply
+        || desktop_cli_terminal
         || native_delegation::admitted_task_communication248(
             st,
             conn_id,

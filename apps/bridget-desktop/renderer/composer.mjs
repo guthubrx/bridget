@@ -277,7 +277,7 @@ function paintControls(skipFit=false){
   paintBlock($('.silenioBar'),composerSilenioMarkup())
   prepareQuota()
   const delegate=$('#delegate')
-  delegate.hidden=!enabled('bridget')
+  delegate.hidden=!enabled('bridget')||Boolean(s.p?.settings?.terminalSpace)
   const att=$('.attachments')
   paintBlock(att,renderAttachmentStrip(editor.files,attachment))
   hydrateImageThumbs(att,f.project)
@@ -958,7 +958,7 @@ function mobileComposerTools(_id,el){
   const model=target().kind==='contact'?fixedRoute(target()):
     button('mobilePicker','Cpu','Choisir le modèle','Régler le modèle de cette conversation.','fill')
   const voice=button('mobileVoice','AudioLines','Choisir la voix','Régler la voix de lecture pour cette conversation.','fill')
-  const mission=enabled('bridget')?button('delegate','Workflow','Déléguer une mission','Confier un travail distinct à un sous-agent.','fill'):''
+  const mission=enabled('bridget')&&!s.p?.settings?.terminalSpace?button('delegate','Workflow','Déléguer une mission','Confier un travail distinct à un sous-agent.','fill'):''
   popup(el,model+voice+mission)
 }
 export function startComposer(){

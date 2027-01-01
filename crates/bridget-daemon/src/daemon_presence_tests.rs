@@ -28189,6 +28189,91 @@ fn spec306_desktop_project_accepts_only_the_authenticated_operator_and_exact_t3_
 }
 
 #[test]
+fn spec381_desktop_cli_terminal_scope_autorise_operateur_et_preserve_barriere_ia() {
+    let (mut st, config) = state_with_registered_agent("desktop-cli-terminal");
+    let (sender_writer, _sender_peer) = control_socket("desktop-cli-sender");
+    st.connections.insert("conn-1".into(), sender_writer);
+    let sender = st.conn_names["conn-1"].clone();
+    let target = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        handle_register_with_channel(
+            "conn-cli",
+            2,
+            "codex".into(),
+            target.clone(),
+            Some("cartae".into()),
+            Some("codex_app_server".into()),
+            ChannelReport::Known("unix".into()),
+            Some(PresenceMode::Cli),
+            None,
+            Some("linux".into()),
+            Some("instance-cli".into()),
+            None,
+            false,
+            Some(false),
+            &mut st,
+            false,
+        ),
+        DaemonToWrapper::Registered { .. }
+    ));
+    let (writer, _peer) = control_socket("desktop-cli-target");
+    st.connections.insert("conn-cli".into(), writer);
+
+    let mut message =
+        bridget_core::BridgetMessage::new(sender.clone(), &target, "Bonjour terminal");
+    message.reply = true;
+
+    // 1. Un agent IA ordinaire (non desktop_operator) n'obtient jamais l'exemption.
+    assert!(
+        !desktop_cli_terminal_scope(&st, "conn-1", &message, &target),
+        "un agent IA ordinaire reste soumis aux barrières inter-projets"
+    );
+
+    // 2. Un opérateur humain attesté du Bureau Bridget peut écrire directement
+    // à un terminal CLI vivant (même sur un autre poste ou un autre projet).
+    let p = st.presences.get_mut("instance-1").unwrap();
+    p.transport = "operator".into();
+    p.agent_type = "operator".into();
+    p.mode = Some(PresenceMode::Cli);
+    p.host = "monordinateur".into();
+    assert!(
+        desktop_cli_terminal_scope(&st, "conn-1", &message, &target),
+        "desktop_operator attesté doit pouvoir écrire à un terminal CLI vivant"
+    );
+
+    // 3. Un message délégué (delegated_origin) ne bénéficie pas de l'exemption.
+    let mut delegated = message.clone();
+    delegated.delegated_origin = Some(bridget_core::DelegatedOrigin {
+        provider: "codex".into(),
+        child_ref: "0123456789abcdef".into(),
+    });
+    assert!(!desktop_cli_terminal_scope(
+        &st, "conn-1", &delegated, &target
+    ));
+
+    // 4. Un enfant managé (managed_by_instance) reste hors périmètre CLI libre.
+    st.managed_by_instance
+        .insert("instance-cli".into(), "cmd-managed".into());
+    assert!(!desktop_cli_terminal_scope(
+        &st, "conn-1", &message, &target
+    ));
+    st.managed_by_instance.remove("instance-cli");
+
+    // 5. Une présence T3 ou un autre opérateur n'est pas couverte ici.
+    st.presences.get_mut("instance-cli").unwrap().transport = "t3code".into();
+    assert!(!desktop_cli_terminal_scope(
+        &st, "conn-1", &message, &target
+    ));
+    st.presences.get_mut("instance-cli").unwrap().transport = "operator".into();
+    assert!(!desktop_cli_terminal_scope(
+        &st, "conn-1", &message, &target
+    ));
+
+    drop(st);
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
 fn spec360_journal_clos_reste_lie_au_projet_et_a_la_mission() {
     let (state, config, tasks) = control158_state_with_tasks("j360");
     let mut t = tasks[0].clone();
