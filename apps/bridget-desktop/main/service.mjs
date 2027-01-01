@@ -185,7 +185,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       safeEmit(msg)
     }else safeEmit(msg)
   }})
-  const collective=collectiveTracker(bridge,s,safeEmit)
+  const collective=collectiveTracker(bridge,s,safeEmit,isSilenioProtected)
   bridge.observeCollective=collective.journal
   const actions=new Actions({store:s,bridge,workspace,archive,local,silenio,tracer,emit:safeEmit,stationLabel})
   bridge.preparePersonalRequest=(...args)=>actions.preparePersonalRequest(...args)

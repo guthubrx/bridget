@@ -1790,3 +1790,68 @@ test('les fils du Bureau utilisent le reçu de la session et ne font jamais avan
   await assert.rejects(open)
   assert.deepEqual(actions,['show','history_recent'])
 })
+
+test('le terminal attaché rejoint le fil de la mission sans acquitter sa demande',async t=>{
+  const {collectiveTracker}=await import('../main/collective-activity.mjs')
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true}})
+  const bridge=new Bridge({store})
+  const who=store.agent(p.id,{name:'Relecture',kind:'auto'})
+  const f=store.newThread(who.id,'Plan de travail')
+  const key=randomUUID(),task=randomUUID(),addressId=randomUUID(),stamp=Date.now()-40000
+  store.run("INSERT INTO jobs(key,thread,project,kind,phase,payload,started,task,child,details) VALUES(?,?,?,'mission','working',?,?,?,?,?)",
+    key,f.id,p.id,JSON.stringify({target:who.id,projectIdentity:p.identity}),stamp,task,addressId,JSON.stringify({watch:{kind:'start',at:stamp}}))
+  store.message(f.id,'user','Vérifie le plan de la façade.',{job:key,time:stamp})
+  const entries=[]
+  function entry(event,payload,mid='premier-envoi'){
+    const seq=entries.length+1
+    entries.push({seq,event,payload,ts:stamp+seq*1000,session_id:'session',message_id:mid})
+  }
+  const human={from:'humain',body:'Tu me reçois depuis le terminal ?'}
+  entry('turn_start',human)
+  entry('prompt_dispatched',human)
+  entry('update',{kind:'text',content:'Oui, je te '})
+  entry('update',{kind:'text',content:'reçois parfaitement.'})
+  entry('update',{kind:'text',content:'Secret',private:true})
+  entry('update',{kind:'text',content:'Autre fil'},'autre')
+  entry('turn_end',{})
+  bridge.read=async(_,args)=>{
+    if(args[0]!=='journal'||args[1]!==addressId)throw Error('lecture étrangère')
+    const rows=args[2]==='--tail'?entries.slice(-Number(args[3])):entries.slice(Number(args[3])-1)
+    return {agent:addressId,entries:rows,next_seq:entries.length+1}
+  }
+  async function visit(){
+    const tracker=collectiveTracker(bridge,store,()=>{})
+    const row=store.thread(f.id)
+    tracker.observe(row,row.jobs)
+    await new Promise(resolve=>setTimeout(resolve,240))
+    tracker.close()
+    return store.thread(f.id).messages.map(m=>m.body)
+  }
+  const expected=['Vérifie le plan de la façade.',human.body,'Oui, je te reçois parfaitement.']
+  assert.deepEqual(await visit(),expected)
+  assert.deepEqual(await visit(),expected)
+  assert.equal(store.job(key).phase,'working')
+  assert.equal(store.job(key).result,null)
+  entry('turn_start',{from:'bridget',body:'Groupe'},'autre')
+  entry('update',{kind:'text',content:'Réponse du groupe'},'autre')
+  entry('turn_end',{},'autre')
+  assert.deepEqual(await visit(),expected)
+  entry('turn_start',human,'abcd123456789')
+  entry('prompt_dispatched',human,'abcd123456789')
+  entry('update',{kind:'text',content:'Autre '},'abcd123456789')
+  assert.deepEqual(await visit(),[...expected,human.body,'Autre '])
+  entry('update',{kind:'text',content:'réponse.'},'abcd123456789')
+  entry('turn_end',{},'abcd123456789')
+  expected.push(human.body,'Autre réponse.')
+  assert.deepEqual(await visit(),expected)
+  const read=bridge.read
+  bridge.read=async(p,args)=>{
+    const page=await read(p,args)
+    if(args[2]==='--from-seq')store.run('UPDATE threads SET archived=1 WHERE id=?',f.id)
+    return page
+  }
+  entry('prompt_dispatched',human,'nouvel-envoi')
+  assert.deepEqual(await visit(),expected)
+})

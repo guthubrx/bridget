@@ -72,10 +72,15 @@ test('un terminal du projet expose le texte des échanges, jamais les sorties ni
     {seq:3,event:'update',payload:{kind:'text',content:'Oui'}},
     {seq:4,event:'update',payload:{kind:'command',output:'privé'}},
     {seq:5,event:'turn_start',payload:{from:id(),body:'privé'}},
-    {seq:6,event:'update',payload:{kind:'text',content:'privé'}}
+    {seq:6,event:'update',payload:{kind:'text',content:'privé'}},
+    {seq:7,event:'turn_start',payload:{from:'humain',body:'Encore ?'}},
+    {seq:8,event:'prompt_dispatched',payload:{from:'humain'}},
+    {seq:9,event:'update',payload:{kind:'text',content:'Bien reçu'}},
+    {seq:10,event:'turn_start',payload:{from:'humain',private:true,body:'privé'}},
+    {seq:11,event:'update',payload:{kind:'text',content:'privé'}}
   ]}
   const r=await read()
-  assert.deepEqual(r.events.map(e=>e.text),['Bonjour','Oui'])
+  assert.deepEqual(r.events.map(e=>e.text),['Bonjour','Oui','Encore ?','Bien reçu'])
   present.communication_project.root='/autre'
   assert.equal((await read()).unavailable,true)
 })
