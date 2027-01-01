@@ -543,11 +543,12 @@ export class Actions {
   async submit(q,wait=false){
     const start=performance.now()
     const queuedMs=q.held?Date.now()-q.held.created:undefined
+    const timings={}
     const trace=(state,error)=>this.tracer?.recordSubmission?.(q.key,state,{
       preparationMs:performance.now()-start,editorMs:q.editorMs,
-      queuedMs,error})
+      queuedMs,error,...timings})
     try{
-      const result=await this.send(q,wait)
+      const result=await this.send({...q,timings},wait)
       trace(result?.waiting?'queued':result?.pieceChoice?'choice':'submitted')
       return result
     }catch(error){
@@ -894,11 +895,24 @@ export class Actions {
         }
         payload.args.body=rawBody
       }else{
-        const checks=this.bridge.authorize?.(project,opts)
-        // Ces trois lectures sont indépendantes. Un refus de droits passe d'abord.
-        const reads=Promise.all([this.bridge.catalogue(project,Boolean(attachment||alternative||beforeStop)),this.workspace.head(project)])
-        reads.catch(()=>{})
+        // Seule la lecture du tour de ce fil peut anticiper le contrôle des droits.
+        // Le service contrôle lui-même l'accès à la tâche. Aucune écriture anticipée.
+        const {timings={}}=q
+        const measure=async(field,read)=>{
+          const start=performance.now()
+          try{return await read()}
+          finally{timings[field]=(timings[field]??0)+performance.now()-start}
+        }
+        const candidate=kind==='mission'&&!wake&&!held&&!beforeStop&&!attachment&&!alternative&&
+          !retry&&!f.kairn?.share&&store.pref('reprise',false)&&lastTask(store,f,agent,opts,null)
+        const status=task=>measure('statusMs',()=>this.bridge.call(project,'bridget_task_status',{task_id:task},undefined,true))
+        const early=candidate&&status(candidate.task).then(value=>({value,at:performance.now()}),()=>null)
+        const routes=()=>measure('routingMs',()=>Promise.all([
+          this.bridge.catalogue(project,Boolean(attachment||alternative||beforeStop)),this.workspace.head(project)]))
         const known=Boolean(store.pref('launch',null))
+        const checks=measure('rightsMs',()=>this.bridge.authorize?.(project,opts))
+        const reads=candidate?null:routes()
+        reads?.catch(()=>{})
         const rights=await checks
         // L'accès du poste vient d'être appris : repartir des réglages à jour, une fois.
         if(!again&&Boolean(store.pref('launch',null))!==known)return this.#prepare(q,wait,true,beforeStop)
@@ -929,7 +943,13 @@ export class Actions {
         if(pendingTurn)requireThat(pendingTask&&pendingTurn.key===last?.key&&pendingTurn.child===last.child&&
           pendingTurn.round===last.details.round,staleChoice)
         if(pendingTask)requireThat(last?.task===pendingTask&&!unavailable&&rights?.resumable===true,staleChoice)
-        const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true,Boolean(pendingTask),pendingTurn):null
+        const same=early&&rights?.resumable===true&&last?.key===candidate.key&&last.task===candidate.task&&last.child===candidate.child
+        const preview=same?await early:null
+        // Une réponse ancienne ou négative ne décide jamais d’une reprise ou d’un arrêt.
+        const fresh=preview?.value?.continuable===true&&performance.now()-preview.at<1000&&
+          preview.value.child_agent_id===last.child&&preview.value.round===last.details.round
+        const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true,
+          Boolean(pendingTask),pendingTurn,status,fresh?preview.value:null):null
         if(continuation?.route==='waiting'){
           requireThat(!immediate&&!alternative&&!q.scope&&!beforeStop&&!q.priority&&!wake&&!retry&&!f.handoff,
             'La session précédente reste active. Aucun départ. Vérifiez son activité avant de reprendre.')
@@ -942,7 +962,7 @@ export class Actions {
         if(pendingTask)requireThat(['resume','isolate'].includes(continuation?.route)||
           pendingTurn&&continuation?.route==='continue',staleChoice)
         const route=continuation?.route
-        const [models,head]=route==='continue'?[[],null]:await reads
+        const [models,head]=route==='continue'?[[],null]:await (reads??routes())
         const plan=deliveryPlan(opts,models,head,{original,paired,attachment,resume:route==='resume',
           pieceHost:retry?originalJob.payload.pieceHost:undefined})
         if(alternative)requireThat(plan.blocked&&alternative.after===last?.key&&plan.destination&&
@@ -1110,18 +1130,18 @@ export class Actions {
   }
   // « continue » : l'agent est encore éveillé. « resume » : il dort, Bridget
   // rouvre sa conversation. Sinon, un nouvel agent reçoit un résumé.
-  async continuation(project,last,resumable,pending=false,pendingTurn){
+  async continuation(project,last,resumable,pending=false,pendingTurn,status,preview){
     if(!resumable)return last.phase==='finished'&&last.details.available?{route:'continue'}:null
     const read=async()=>{
       const note='Impossible de confirmer l’état de la session précédente. Aucun nouveau départ. Le message reste dans le brouillon ou la file.'
       let value
-      try{value=await this.bridge.call(project,'bridget_task_status',{task_id:last.task})}
+      try{value=await status(last.task)}
       catch{throw Error(note)}
       requireThat(value?.task_id===last.task&&(!pending||last.child&&value.child_agent_id===last.child),note)
       if(pendingTurn)requireThat(value.round===pendingTurn.round&&value.status==='result_available',note)
       return value
     }
-    const live=await read()
+    const live=preview?.task_id===last.task?preview:await read()
     if(live.continuable===true)return {route:'continue'}
     const stopped=v=>v.factual_summary?.stop_confirmed===true&&!v.idle_deadline_at
     const routeFor=value=>{

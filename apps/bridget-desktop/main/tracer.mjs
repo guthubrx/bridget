@@ -107,10 +107,13 @@ export class Tracer {
     this.spans.push({kind:'stage',ts:Date.now(),stage,durationMs:roundMs(durationMs),ok:ok===true})
     if(this.spans.length>MAX_SPANS)this.spans.shift()
   }
-  recordSubmission(key,state,{preparationMs,editorMs,queuedMs,error}){
+  recordSubmission(key,state,{preparationMs,editorMs,queuedMs,rightsMs,statusMs,routingMs,error}){
     if(typeof key!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(key))return
     if(!['queued','choice','submitted','interrupted'].includes(state))return
     this.writeLine({ts:Date.now(),kind:'submission',station:this.station,jobKey:key,state,
+      ...(Number.isFinite(rightsMs)&&rightsMs>=0?{rightsMs:roundMs(rightsMs)}:{}),
+      ...(Number.isFinite(statusMs)&&statusMs>=0?{statusMs:roundMs(statusMs)}:{}),
+      ...(Number.isFinite(routingMs)&&routingMs>=0?{routingMs:roundMs(routingMs)}:{}),
       ...(Number.isFinite(preparationMs)&&preparationMs>=0?{preparationMs:roundMs(preparationMs)}:{}),
       ...(Number.isFinite(editorMs)&&editorMs>=0?{editorMs:roundMs(editorMs)}:{}),
       ...(Number.isFinite(queuedMs)&&queuedMs>=0?{queuedMs:roundMs(queuedMs)}:{}),
