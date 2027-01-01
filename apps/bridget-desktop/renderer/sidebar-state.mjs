@@ -49,6 +49,7 @@ export function threadActivity(agent,jobs=[],offline=false){
   const relevant=jobs.filter(j=>j.owner===agent.id&&j.kind!=='delegate'&&j.thread===agent.latest&&!j.waitingForChildren&&!storedOnly(j))
   const pending=relevant.find(j=>j.phase==='decision')||relevant[0]
   const m=agent.lastActivity
+  if(pending?.directActivity)return progress.working
   if(pending&&!['delivered','accepted'].includes(pending.phase))return progress[pending.phase]||null
   if(!m||m.inherited)return pending?progress[pending.phase]:null
   const status=m.status

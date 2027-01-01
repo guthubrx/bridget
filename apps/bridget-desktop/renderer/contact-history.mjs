@@ -364,10 +364,21 @@ export function mountContactHistory(panel,a,empty,valid,tools){
 
 // Les branches sont celles déjà vérifiées pour le parent par le service.
 // Le nom est purement visuel. Seule la clé de mission choisit le destinataire.
+export function branchSummary(rows){
+  const n=phase=>rows.filter(r=>r.phase===phase).length
+  const delegated=rows.filter(r=>r.phase==='working'&&r.waitingForChildren).length
+  const working=n('working')-delegated,queued=n('accepted')+delegated,paused=n('paused')
+  const history=n('finished')+n('cancelled')+n('failed')+n('refused')
+  const unknown=rows.length-working-queued-paused-history
+  const missions=count=>count+(count===1?' mission':' missions')
+  return ['Sous-agents',working&&missions(working)+' en cours',queued&&queued+' en attente',
+    paused&&paused+' en pause',unknown&&unknown+' à vérifier',
+    history&&(history===rows.length?missions(history):history)+' dans l’historique'].filter(Boolean).join(' · ')
+}
 export function mountBranches(host,a,rows,tools){
   const {api,esc,button,wirePublic,publishedSteps,userProse,duration,post}=tools
   const station=post()?.id
-  const signature=JSON.stringify(rows.map(r=>[r.id,r.key,r.phase,r.name,r.ended]))
+  const signature=JSON.stringify(rows.map(r=>[r.id,r.key,r.phase,r.waitingForChildren,r.name,r.ended]))
   if(host.signature===signature&&host.childElementCount)return
   host.signature=signature
   const active=()=>host.isConnected&&host.signature===signature&&station===post()?.id
@@ -377,9 +388,9 @@ export function mountBranches(host,a,rows,tools){
   list.open=host.firstElementChild?.open||false
   list.className='branchList'
   const title=document.createElement('summary')
-  title.textContent=rows.length+(rows.length===1?' sous-agent':' sous-agents')
+  title.textContent=branchSummary(rows)
   list.append(title)
-  const status={accepted:'En attente',working:'En cours',finished:'Terminé',failed:'Échec',paused:'En pause',cancelled:'Annulé'}
+  const status={accepted:'En attente',working:'En cours',finished:'Terminé',failed:'Échec',paused:'En pause',cancelled:'Annulé',refused:'Refusé'}
   for(const row of rows){
     const ref=row.key?'job:'+row.key:'child:'+a.id+':'+row.id
     const query={id:a.project,parent:a.id,compact:true,...(row.key?{job:row.key}:{mission:row.id})}
@@ -387,7 +398,7 @@ export function mountBranches(host,a,rows,tools){
     const box=document.createElement('details')
     const summary=document.createElement('summary')
     const name=row.name||row.question||'Mission'
-    summary.textContent=name+' · '+(status[row.phase]||'État inconnu')
+    summary.textContent=name+' · '+(row.waitingForChildren?'Attend ses sous-agents':status[row.phase]||'État inconnu')
     if(elapsed&&Number.isFinite(row.started)&&elapsed>=row.started&&end>start){
       const bar=document.createElement('i')
       bar.setAttribute('aria-label','Durée de la mission')

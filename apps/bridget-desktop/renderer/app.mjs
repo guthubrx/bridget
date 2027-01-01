@@ -443,7 +443,7 @@ async function refreshChildren({force=false}={}){
   const before=s.children.get(p.id)||[]
   s.children.set(p.id,rows)
   refreshBranches()
-  const labels=values=>values.map(({id,agent,address,linked,name,phase})=>[id,agent,address,linked,name,phase])
+  const labels=values=>values.map(({id,agent,address,linked,name,phase,waitingForChildren})=>[id,agent,address,linked,name,phase,waitingForChildren])
   if(JSON.stringify(labels(before))!==JSON.stringify(labels(rows))&&!$('#find').value)navigation()
 }
 const readReceipts=createReceiptReader()

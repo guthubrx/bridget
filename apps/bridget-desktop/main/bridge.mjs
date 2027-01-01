@@ -275,7 +275,7 @@ export function childLinks(rows,contacts,jobs,directory) {
     const saved=member?null:contacts.find(a=>a.address===row.child)
     const phase=ended||({queued:'accepted',admitted:'accepted',starting:'accepted',mission_pending:'accepted',running:'working',working:'working',
       waiting_for_children:'working',suspended:'paused',quota_wait:'paused'})[row.state]||'unknown'
-    result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,linked:saved?.id,phase,ended:!!ended,name:member?.name||saved?.name||'Mission de l’agent',
+    result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,linked:saved?.id,phase,waitingForChildren:row.state==='waiting_for_children',ended:!!ended,name:member?.name||saved?.name||'Mission de l’agent',
       machine:member?.host,model:member?.model,...(row.started_at?{started:journalTime(row.started_at)}:{}),age:row.age_secs,deadline:row.deadline_in_secs})
     known.add(row.task_id)
   }
@@ -499,7 +499,7 @@ export function taskProgress(v) {
   details.waiting=waiting
   if(typeof v.session_resumed==='boolean')details.resumed=v.session_resumed
   if(phase==='failed'&&/^resume_session_missing\b/.test(String(v.error?.code||v.error||'')))details.lostMemory=true
-  if(waiting)details.reason='Bridget vérifie encore les sous-agents ou le dossier de travail.'
+  if(waiting&&state!=='waiting_for_children')details.reason='Bridget vérifie encore les sous-agents ou le dossier de travail.'
   if(incomplete)details.reason='Le reçu est disponible. La réponse intégrale reste à récupérer.'
   const body=phase==='finished'?(typeof v.result==='string'?v.result:typeof v.result?.text==='string'?v.result.text:cut(v.summary,260000)):undefined
   return {phase,task:v.task_id,remoteId:v.message_id,child:v.child_agent_id,details,body,meta:{partial:!v.result&&Boolean(v.summary_truncated)}}
@@ -1479,7 +1479,8 @@ export class Bridge {
           entry.event==='update'&&entry.payload?.kind==='text'&&entry.payload.content)
         activityAt=Math.max(activityAt,journalTime(entry.ts)||0)
     }
-    return {turnObserved,activityAt,events,next:Math.max(from||1,next),more,
+    const ended=result.entries.some(e=>e.message_id===ref&&e.event==='turn_end')
+    return {turnObserved,...(ended?{turnEnded:true}:{}),activityAt,events,next:Math.max(from||1,next),more,
       partial:gap||(!more&&(result.complete===false||limited)),stalled:limited&&!more&&!gap}
   }
   resumeInboxes(projects){

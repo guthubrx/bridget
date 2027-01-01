@@ -11,7 +11,7 @@ export function mountContactHistory(panel,a,empty,valid,thread){
   }).catch(()=>{if(panel.isConnected)panel.querySelector('.contactBody').textContent='Historique indisponible.'})
 }
 import {secondsLabel} from './limit-values.mjs'
-import {watchLabel,waitingLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
+import {directActivity,watchLabel,waitingLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
@@ -309,7 +309,7 @@ function publicActivity(j){
   const notices=lines.filter(line=>!diagnostics.test(line)).map(line=>note(line.replace(
     /(?:^Alertes : )?HEAD n’est plus sur la branche attendue du worktree/u,
     'Le dossier de travail a changé de branche. Le travail précédent est conservé.'))).join('')
-  const live=!j.ended&&j.phase==='working'
+  const live=!j.ended&&(j.phase==='working'||directActivity(j))
   if(!(live&&Number.isFinite(j.started))&&!events.length&&!j.details.machine&&!j.details.engine&&!j.details.model&&!lines.length&&!j.details.steps&&!j.ended)return ''
   if(live)return '<div class="liveActivity">'+notices+recordedSteps(j,events,{live,overview:!echo.activity.has(j.key)})+'</div>'
   const prefix='Depuis la demande · '
@@ -425,13 +425,14 @@ export function bubbleStatus(j){
   if(!j)return ''
   const problem=messageLabel(j)==='Bloqué'
   const symbol=problem?'CircleAlert':j.phase==='cancelled'?'CircleStop':storedOnly(j)?'Archive':
-    done(j)?'CircleCheck':j.details?.receipt==='waiting_for_children'?'Users':j.phase==='working'?'CircleDashed':j.phase==='delivered'?'CheckCheck':'Clock3'
+    done(j)?'CircleCheck':j.details?.receipt==='waiting_for_children'?'Users':j.phase==='working'||directActivity(j)?'CircleDashed':j.phase==='delivered'?'CheckCheck':'Clock3'
   const label=(j.kind==='delegate'?'Sous-agent · ':'')+messageCaption(j)
   return '<span class="jobLine'+(problem?' issue':j.phase==='finished'?' complete':'')+'" role="status">'+
     icon(symbol,13)+'<strong>'+esc(label)+'</strong></span>'
 }
 function jobDetails(j){
-  if(j.kind==='message'&&['prepared','emitted','accepted','delivered'].includes(j.phase)&&!j.details.notWritten)return ''
+  if(j.kind==='message'&&['prepared','emitted','accepted','delivered'].includes(j.phase)&&!j.details.notWritten&&
+    !directActivity(j)&&!j.details.steps)return ''
   return active(j)
 }
 // Dire en clair à qui s'adresse une réponse, avec le nom connu dans ce fil.
