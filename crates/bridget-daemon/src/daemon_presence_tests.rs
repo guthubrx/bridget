@@ -15498,7 +15498,10 @@ fn held159_hold_alerte_fil() {
             expires_at,
             ..
         } => {
-            assert_eq!(expires_at, now + crate::threads::WAKE_INJECTION_DEADLINE_SECS);
+            assert_eq!(
+                expires_at,
+                now + crate::threads::WAKE_INJECTION_DEADLINE_SECS
+            );
             let budget = {
                 let st = shared.lock().unwrap();
                 live_notify_timeout_secs(&st.registry, &st.presences["instance-1"].agent_type)
