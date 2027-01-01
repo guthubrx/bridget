@@ -1930,6 +1930,7 @@ pub(super) fn on_send(
     bridge_msg.thread_notice = None;
     bridge_msg.thread_display_title = None;
     bridge_msg.thread_requester = None;
+    bridge_msg.direct_rules = None;
     eprintln!(
         "[BRIDGET] Send de {}: to={}, body={}",
         conn_id,

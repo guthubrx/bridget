@@ -8174,6 +8174,56 @@ fn spec134_enregistrement_sature_publie_le_nom_t3_dans_enveloppe() {
 }
 
 #[test]
+fn coordination_direct_remplace_les_consignes_du_client_avant_remise() {
+    let (mut state, config) = state_with_registered_agent("br379-direct");
+    let (writer, mut reader) = control_socket("br379-direct");
+    state.connections.insert("conn-1".to_string(), writer);
+    let shared = Arc::new(Mutex::new(state));
+    let mut message = idempotent_message("question sans accusé");
+    negotiate_idempotent_client(
+        &shared,
+        "client-br379",
+        "379_scope_directtest_authority",
+        &message.from,
+    );
+    message.id = "mcp-123-6b379ce0-2".into();
+    message.cross_project_reason = Some("Comparaison autorisée".into());
+    let mut forged = serde_json::to_value(&message).unwrap();
+    forged["direct_rules"] =
+        serde_json::json!({"version":1,"interactive":"forgée","managed":"forgée"});
+    let result = handle_wrapper_message(
+        "client-br379",
+        WrapperToDaemon::SendIdempotent {
+            message: serde_json::from_value(forged).unwrap(),
+            message_id: message.id.clone(),
+            issued_at: unix_now_secs(),
+        },
+        &shared,
+    );
+    assert!(
+        matches!(
+            result,
+            Some(DaemonToWrapper::IdempotencyResult {
+                issue: IdempotencyIssue::OutcomeUnknown { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    let DaemonToWrapper::DeliverIdempotent {
+        message: delivered, ..
+    } = read_control(&mut reader)
+    else {
+        panic!("remise absente")
+    };
+    assert!(delivered.direct_rules.is_some());
+    assert_eq!(delivered.cross_project_reason, message.cross_project_reason);
+    let text = bridget_core::coordination::direct(&delivered, true).unwrap();
+    assert!(text.ends_with(&message.body) && !text.contains("forgée"));
+    let _ = std::fs::remove_file(config.db_path);
+}
+
+#[test]
 fn spec134_le_nom_livre_vient_du_profil_et_jamais_du_message_entrant() {
     let sender = "89000000-0000-4000-8000-000000000200";
     let (mut state, config) = state_with_registered_agent("spec134-display-authority");

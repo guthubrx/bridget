@@ -1583,7 +1583,7 @@ fn interactive_bridget_prompt(name: &str, mcp_enabled: bool) -> String {
         "Pour une réponse demandée, utilise bridget send --to <expéditeur> --in-reply-to <id> \"ta réponse utile\". Une réponse uniquement affichée dans ton terminal ne lui est pas transmise."
     };
     format!(
-        "Tu es l'agent \"{name}\" dans une session Bridget. Une ligne commençant par 💬 est un message d'un autre agent, pas de l'humain. reply=yes demande une réponse utile. reply=no ne demande aucun accusé de réception. Ne réponds pas à un accusé, même pour annoncer ton silence. Une nouvelle question explicite reste possible. {route}"
+        "Tu es l'agent \"{name}\" dans une session Bridget. Une ligne commençant par 💬 ou [Agent Bridget @A est un message d'un autre agent, pas de l'humain. reply=yes demande une réponse utile. reply=no ne demande aucun accusé de réception. Ne réponds pas à un accusé, même pour annoncer ton silence. Une nouvelle question explicite reste possible. {route}"
     )
 }
 
@@ -2021,20 +2021,8 @@ pub(crate) fn host_name() -> String {
 
 const INTERACTIVE_AGENT_PROTOCOL: &str = "tmux";
 
-/// Après une reconnexion au daemon, l'humain voit la reprise dans sa session ;
-/// la notification emprunte la même voie de remise que les messages.
-fn notify_reconnected(transport: &mut Option<Box<dyn Transport>>, agent_name: &str) {
-    if let Some(transport) = transport.as_mut()
-        && let Err(error) = transport.deliver(&bridget_core::BridgetMessage::new(
-            "bridget",
-            agent_name,
-            "🔄 Bridget: reconnecté au daemon",
-        ))
-    {
-        error!("Impossible d'afficher la notification de reconnexion: {error}");
-    }
-}
-
+// Une reconnexion reste un événement du journal technique. Appeler
+// Transport::deliver ici soumettrait une consigne au fournisseur.
 /// Fournisseur interactif : hérité du terminal (voie tmux) ou lancé dans le
 /// pseudo-terminal possédé par le wrapper.
 enum InteractiveChild {
@@ -2541,7 +2529,7 @@ fn claude_transcript_journal_events(line: &str) -> Vec<TranscriptJournalEvent> {
                     .map(|payload| ("update", message_id.clone(), payload))
                     .collect();
             }
-            if text.starts_with('💬') {
+            if text.starts_with('💬') || bridget_core::coordination::is_direct_prompt(text) {
                 return Vec::new();
             }
             vec![(
@@ -3758,7 +3746,6 @@ pub fn launch(
                                 my_name_for_thread
                             );
 
-                            notify_reconnected(&mut transport, &my_name_for_thread);
                             continue 'connection;
                         }
                         Err(error) => {
@@ -3957,7 +3944,7 @@ pub fn launch(
                                 if let Some(probe) = runtime_probe.as_mut() {
                                     probe.invalidate_after_reconnect();
                                 }
-                                notify_reconnected(&mut transport, &my_name_for_thread);
+                                info!("Reconnexion Bridget confirmée");
                                 continue 'connection;
                             }
                             Ok((_, _, registered_name)) => warn!(

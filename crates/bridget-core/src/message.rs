@@ -179,6 +179,9 @@ pub struct BridgetMessage {
     /// sérialisation ; un client ne peut pas la forger par `send`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_notice: Option<ThreadNotice>,
+    /// Présentation éphémère, retirée des envois clients avant admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_rules: Option<Box<crate::coordination::DirectRules>>,
 }
 
 /// Groupe du fil importé depuis la source locale du Bureau.
@@ -250,6 +253,7 @@ impl BridgetMessage {
             references: Vec::new(),
             delegated_origin: None,
             thread_notice: None,
+            direct_rules: None,
         }
     }
 

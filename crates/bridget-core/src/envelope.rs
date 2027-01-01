@@ -45,12 +45,8 @@ pub fn wrap_envelope(msg: &BridgetMessage) -> String {
         return text;
     }
     let delim = message_delimiter(&msg.id);
-    if let Some(sender) = crate::coordination::direct_sender(msg) {
-        return format!(
-            "[Agent Bridget {sender}] {}\n<{delim}>\n{}\n</{delim}>",
-            crate::coordination::DIRECT_RULE,
-            msg.body
-        );
+    if let Some(header) = crate::coordination::direct_header(msg, true) {
+        return format!("{header}\n<{delim}>\n{}\n</{delim}>", msg.body);
     }
     if !msg.reply && is_human_instruction(msg) {
         return format!(

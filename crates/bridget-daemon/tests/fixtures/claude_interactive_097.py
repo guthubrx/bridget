@@ -115,7 +115,7 @@ def main():
     for directory in (state, home, binaries):
         directory.mkdir(mode=0o700)
     fake_log = root / "fake-claude.jsonl"
-    agy = mode == "--agy"
+    agy = mode in ("--agy", "--agy-restart")
     launcher = binaries / ("agy" if agy else "claude")
     if agy:
         # Un serveur visible, sans volet appartenant à ce terminal.
@@ -346,9 +346,9 @@ def main():
             send("notice-097", "NOTICE-097")
             wait_phase("notice-097", "acked")
             until(lambda: received_bytes().count(PASTE_START) == 2, "notification remise par le PTY")
-        if mode == "--daemon-restart":
+        if mode in ("--daemon-restart", "--agy-restart"):
             # Perte du daemon : le fournisseur continue ; la reconnexion garde
-            # l'identité et la notification passe par la même voie PTY.
+            # l'identité, sans écrire de faux message dans la saisie.
             daemons[0].terminate()
             daemons[0].wait(timeout=10)
             until(lambda: not (state / "bridget.sock").exists() or daemons[0].poll() is not None, "ancien daemon arrêté")
@@ -356,14 +356,17 @@ def main():
             assert wrapper.poll() is None, "le wrapper ne doit pas mourir avec le daemon"
             daemons.append(start_daemon())
             until(lambda: (state / "bridget.sock").exists(), "nouveau daemon prêt")
-            until(lambda: any(a.get("state") == "connected" and a.get("transport") == "claude_pty" for a in presence()),
+            until(lambda: any(a.get("state") == "connected" and a.get("transport") == ("antigravity_pty" if agy else "claude_pty") for a in presence()),
                 f"reconnexion avec la même identité : {presence()}")
-            until(lambda: received_bytes().count(PASTE_START) == 2 and b"reconnect" in received_bytes(),
-                "notification de reconnexion remise par le PTY")
+            assert received_bytes() == received, "écriture parasite à la reconnexion"
             send("request-097-apres-reprise", "APRES-REPRISE-097")
             wait_phase("request-097-apres-reprise", "acked")
-            until(lambda: received_bytes().count(PASTE_START) == 3, "remise après reprise")
-            report["daemon_restart"] = "identité conservée, notification et remise par le PTY"
+            until(lambda: b"APRES-REPRISE-097" in received_bytes() and received_bytes().endswith(b"\r"),
+                  "remise après reprise")
+            after = received_bytes()[len(received):]
+            assert after.count(PASTE_START) == after.count(PASTE_END) == after.count(b"\r") == 1, after
+            assert after.count(b"APRES-REPRISE-097") == 1 and b"reconnect" not in after, after
+            report["daemon_restart"] = "identité conservée, aucun tour technique, une seule remise"
         if mode == "--sigterm":
             # Signal reçu par le wrapper : relayé au fournisseur, terminal restauré.
             signal_wrapper(signal.SIGTERM)

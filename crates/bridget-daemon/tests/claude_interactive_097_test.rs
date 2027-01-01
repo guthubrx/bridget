@@ -78,7 +78,12 @@ fn sigterm_du_wrapper_termine_le_fournisseur_et_restaure_le_terminal() {
 }
 
 #[test]
-fn daemon_redemarre_meme_identite_notification_et_remise_par_le_pty() {
+fn daemon_redemarre_agy_sans_notification_et_remise_unique() {
+    harness("--agy-restart");
+}
+
+#[test]
+fn daemon_redemarre_meme_identite_sans_notification_et_remise_unique() {
     harness("--daemon-restart");
 }
 
