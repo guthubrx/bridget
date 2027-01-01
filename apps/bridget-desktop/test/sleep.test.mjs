@@ -1269,3 +1269,56 @@ test('arrêt confirmé pendant la lecture de la file, une seule reprise sans sec
   assert.equal(b.started()[1][1].resume_task_id,first.task)
   assert.equal(b.s.waiting.has(b.f.id),false)
 })
+
+test('un arrêt en transit attend le reçu du même tour avant de libérer le nouvel envoi',async t=>{
+  const b=bench(t)
+  b.sim.extra={round:1}
+  const first=await b.send('Un')
+  const call=b.actions.bridge.call
+  let confirm
+  b.actions.bridge.call=(p,name,args)=>name==='bridget_task_cancel'?
+    new Promise(resolve=>{confirm=()=>resolve({task_id:first.task,child_agent_id:first.child,round:1,status:'cancelled'})}):
+    call(p,name,args)
+  const stop=b.actions.intervene(first.key,'cancel')
+  await until(()=>confirm)
+  await b.send('Deux')
+  const row=b.s.waiting.first(b.f.id)
+  b.sim.status='cancelled'
+  await b.actions.inspect(first.key)
+  await b.actions.releaseNext(b.f.id,false)
+  assert.equal(b.started().length,1)
+  assert.equal(b.s.waiting.first(b.f.id).note,'')
+  confirm()
+  await stop
+  await until(()=>b.started().length===2)
+  assert.equal(b.started()[1][1].request_id,row.id)
+  assert.equal(b.s.waiting.has(b.f.id),false)
+})
+
+test('une saisie pendant le contrôle initial de l’arrêt ne guide pas le travail abandonné',async t=>{
+  const b=bench(t)
+  b.sim.extra={round:1}
+  const first=await b.send('Un')
+  const call=b.actions.bridge.call
+  let proceed
+  b.actions.bridge.call=async(p,name,args)=>{
+    if(name==='bridget_task_cancel')return {task_id:first.task,child_agent_id:first.child,round:1,status:'cancelling'}
+    if(name==='bridget_task_status'&&!proceed)await new Promise(resolve=>{proceed=resolve})
+    return call(p,name,args)
+  }
+  const stop=b.actions.stop(b.f.id,first.key)
+  await until(()=>proceed)
+  const {supplement}=b.actions.control(b.s.thread(b.f.id))
+  const key=randomUUID()
+  const result=await b.actions.send({key,thread:b.f.id,target:b.f.target,version:b.s.getThread(b.f.id).version,text:'Deux',supplement})
+  assert.equal(result.waiting,key)
+  assert.equal(result.problem,undefined)
+  proceed()
+  await stop
+  await b.actions.inspect(first.key) // La lecture déclenchée par l’arrêt voit encore le travail en cours.
+  assert.equal(b.started().length,1)
+  b.sim.status='cancelled'
+  await b.actions.inspect(first.key)
+  await until(()=>b.started().length===2)
+  assert.equal(b.started()[1][1].request_id,key)
+})
