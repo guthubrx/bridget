@@ -516,7 +516,7 @@ async function findTerminal(address){
   try{
     const rows=await scanTerminals()
     if(!d.isConnected)return
-    if(address&&liveTerminals.has(address))return fileTerminal(address)
+    if(address&&liveTerminals.has(address))return openTerminal(address)
     if(address){list.innerHTML=note('Cette session n’est plus visible sur ce poste.');return}
     const draw=()=>{
       const q=field.value.trim().toLowerCase()
@@ -530,6 +530,31 @@ async function findTerminal(address){
     draw()
   }catch(e){if(d.isConnected)list.innerHTML=errorHtml(e)}
 }
+async function attachTerminal(row,action,projectId,verifiedProject=false){
+  await go('save')
+  const a=await api.agent({project:projectId,data:{kind:'contact',address:row.address,name:row.name,terminalHost:row.host,
+    terminalAttach:true,verifiedProject,activate:!verifiedProject&&!enabled('bridget',project(projectId))}})
+  selectedProject=selectedStation=''
+  cancelSearch()
+  $('#find').value=''
+  await go('refresh')
+  closeDialog()
+  if(action==='pinAgent'&&agent(a.id)?.favorite)return
+  await go(action,a.id)
+}
+async function openTerminal(id){
+  // La recherche par nom peut arriver avant la liste qui vérifie les dossiers.
+  const row=liveTerminals.get(id)||terminalCards.get(id)
+  if(!row||s.offline)throw Error('Actualisez la recherche de cet agent.')
+  if(row.project===undefined){
+    const rows=await scanTerminals()
+    if(!rows.some(r=>r.address===id&&r.host===row.host&&r.name===row.name))
+      throw Error('La session du terminal a changé. Relancez la recherche.')
+  }
+  const target=project(liveTerminals.get(id)?.project)
+  if(target&&enabled('bridget',target))return attachTerminal(row,'agent',target.id,true)
+  return fileTerminal(id)
+}
 function fileTerminal(id,action='agent',selected){
   const row=liveTerminals.get(id)||terminalCards.get(id)
   if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
@@ -538,18 +563,7 @@ function fileTerminal(id,action='agent',selected){
     note('La session reste ouverte sur '+row.host+'. Le Bureau lit ses échanges une fois le dossier vérifié.')+
     select('project','Projet du Bureau',[['','Choisir un projet',true],...projects],selected||row.project||'','required')+
     '<div id="activation"></div>'+button('projectForTerminal','FolderPlus','Ajouter un projet','Créer ou ouvrir un projet sur ce poste.','outlined',action+':'+id),
-    action==='pinAgent'?'Rattacher et épingler':action==='agent'?'Rattacher et ouvrir':'Rattacher et continuer',async v=>{
-      await go('save')
-      const a=await api.agent({project:v.project,data:{kind:'contact',address:id,name:row.name,terminalHost:row.host,
-        terminalAttach:true,activate:!enabled('bridget',project(v.project))}})
-      selectedProject=selectedStation=''
-      cancelSearch()
-      $('#find').value=''
-      await go('refresh')
-      closeDialog()
-      if(action==='pinAgent'&&agent(a.id)?.favorite)return
-      await go(action,a.id)
-    })
+    action==='pinAgent'?'Rattacher et épingler':action==='agent'?'Rattacher et ouvrir':'Rattacher et continuer',v=>attachTerminal(row,action,v.project))
   const field=form.elements.project
   field.onchange=()=>{
     $('#activation',form).innerHTML=field.value&&!enabled('bridget',project(field.value))?
@@ -2058,7 +2072,7 @@ export function startNavigation(){
       const [action,id]=value.split(':')
       return addProject(undefined,{action,id})
     },
-    terminalCard:id=>fileTerminal(id),
+    terminalCard:openTerminal,
     classTerminal(value){const [action,id]=value.split(':');fileTerminal(id,action)},
     search(){if(s.compact){s.rail.basculerRail(false);if(s.panel&&innerWidth<1030)doAction('closePanel');fit()}$('#find').focus();$('#find').select()}
   })
