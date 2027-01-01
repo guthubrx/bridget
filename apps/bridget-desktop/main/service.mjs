@@ -1,3 +1,5 @@
+import {agentDiscussions} from './agent-discussions.mjs'
+import {collectiveTracker} from './collective-activity.mjs'
 import {missionPage} from './public-step.mjs'
 import {missionDialogue,missionProof} from './branches.mjs'
 import {checkFileCount} from '../renderer/piece-limits.mjs'
@@ -183,6 +185,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       safeEmit(msg)
     }else safeEmit(msg)
   }})
+  const collective=collectiveTracker(bridge,s,safeEmit,isSilenioProtected)
+  bridge.observeCollective=collective.journal
   const actions=new Actions({store:s,bridge,workspace,archive,local,silenio,tracer,emit:safeEmit,stationLabel})
   bridge.preparePersonalRequest=(...args)=>actions.preparePersonalRequest(...args)
   setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
@@ -207,6 +211,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       try{offlineRecipient=actions.deliveryChoice(id)}catch{ /* pas de remise automatique */ }
     }
     const mapped=row.jobs.map(publicJob)
+    if(!before&&!around&&!stopping)collective.observe(row,mapped)
     const jobs=compactEvents?compactJobEvents(mapped):mapped
     for(const job of jobs){
       const partial=partials.get(job.key)
@@ -713,6 +718,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     attach:({id,path})=>workspace.attach(project(id),path,true),
     preview:({id,path,thread,parent})=>workspace.preview(project(id),path,thread,parent),
+    previewAsset:({id,path,thread,parent,asset,maxDim})=>workspace.previewAsset(project(id),path,thread,parent,asset,{maxDim}),
     readCode:async({id,path,thread,variant})=>{
       const data=await workspace.readCode(project(id),path,variant)
       const row=uuid(thread)&&s.getThread(thread)
@@ -796,6 +802,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       requireThat(enabled(s,project(q.id),'bridget'),'Activez Bridget dans ce projet avant de reprendre la discussion.')
       return syncProfile(missionDialogue(s,q))
     },
+    agentDiscussions:q=>agentDiscussions(s,bridge,project,q),
     subagents:q=>{
       const read=q=>{
         if(!q.job)return bridge.subagents(project(q.id),q)
@@ -981,6 +988,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     async close(){
       await closeTerminals()
       stopping=true
+      collective.close()
       clearTimeout(wakeTimer)
       await workspace.delivery.close()
       workspace.uploads.close()

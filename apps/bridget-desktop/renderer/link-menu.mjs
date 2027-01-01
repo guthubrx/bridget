@@ -1,7 +1,7 @@
 import { $,state as s,api,storage,menuAction,popup,register,toast,go,fail,hideHint } from './ui.mjs'
 import {browser,remote,current} from './client.mjs'
 import {families,linkType,preferred,rememberLink,documentLimit} from './link-choice.mjs'
-import {fileFor,chooseCopy,hasCopy} from './linked-file.mjs'
+import {fileFor,chooseCopy,hasCopy,assetFetcherFor} from './linked-file.mjs'
 import {formatted,isOffice} from './code-text.mjs'
 import {externalReport} from './report-view.mjs'
 
@@ -28,6 +28,19 @@ function tab(){
         status.setAttribute('role','status')
         area.hidden=true
         area.textContent=data.text
+        if(data.assetFetcher&&typeof BroadcastChannel==='function'){
+          const channelId=crypto.randomUUID()
+          area.dataset.assets=channelId
+          const bc=new BroadcastChannel('doc-assets-'+channelId)
+          bc.onmessage=async({data:req})=>{
+            if(!req||req.kind==='close'){bc.close();return}
+            if(req.kind!=='get'||typeof req.id!=='number'||typeof req.ref!=='string')return
+            const res=await data.assetFetcher(req.ref)
+            if(target.closed){bc.close();return}
+            bc.postMessage({kind:'res',id:req.id,...(res?.mime&&res?.data?{mime:res.mime,data:res.data}:{error:true})})
+          }
+          target.addEventListener('pagehide',()=>bc.close(),{once:true})
+        }
         doc.body.style.margin='0'
         doc.body.replaceChildren(area,status)
         await new Promise((resolve,reject)=>{
@@ -58,7 +71,7 @@ async function system({type,url,ref}){
     const content=ref.kind==='report'&&formatted(ref.path)?
       {type:'html',name:data.name,text:await externalReport(ref.path,data.text)}:
       {type,name:data.name,text:data.text,src:data.src,pdf:data.pdf}
-    if(viewer)return await viewer.show(content)
+    if(viewer)return await viewer.show(type==='html'?{...content,assetFetcher:assetFetcherFor(ref)}:content)
     return api.openDocument(content)
   }catch(error){
     viewer?.close()

@@ -1,4 +1,4 @@
-import { $,state as s,esc,icon,agent,fail,doAction } from './ui.mjs'
+import { $,pendingSends,state as s,esc,icon,agent,fail,doAction } from './ui.mjs'
 import { keyboardAction } from './shortcuts.mjs'
 import { scanSecrets } from './secret-text.mjs'
 import { outboxDraft,holdPaneDraft } from './outbox.mjs'
@@ -16,8 +16,9 @@ export function showPaneDraft(host,row,label,local){
   let box=$('.paneDraft',tile)
   if(!row||row.archived||row.offline||row.custody!=='active'||!row.draft){box?.remove();return}
   const draft=row.draft,files=draft.files||[],refs=draft.refs||[]
-  const value=(local?outboxDraft(row.id)?.text:null)??draft.text
-  const signature=JSON.stringify([row.target,row.version,row.generation,value,files.map(x=>x.id),row.waiting,label])
+  const pending=local&&pendingSends.has(row.id)
+  const value=pending?'':(local?outboxDraft(row.id)?.text:null)??draft.text
+  const signature=JSON.stringify([row.target,row.version,row.generation,pending,value,files.map(x=>x.id),row.waiting,label])
   if(box&&(controls.get(box)?.signature===signature||box.matches(':focus-within')))return
   if(!box){
     box=document.createElement('div')
@@ -36,8 +37,8 @@ export function showPaneDraft(host,row,label,local){
     '<span class="gap"></span>'+(local?tool('send','ArrowUp','Envoyer à '+name,'send'):'')+'</div></div>'
   const field=$('textarea',box)
   field.value=value
-  field.readOnly=!local
-  if(local)$('.send',box).disabled=!canSend
+  field.readOnly=!local||pending
+  if(local)$('.send',box).disabled=pending||!canSend
   controls.set(box,{row,signature,local,field,value})
 }
 

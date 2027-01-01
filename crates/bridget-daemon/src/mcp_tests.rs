@@ -2549,13 +2549,14 @@ fn matrice_fr009_couvre_les_quinze_cas() {
                 let tools = responses.last().unwrap()["result"]["tools"]
                     .as_array()
                     .unwrap();
-                // Les deux derniers ajouts sont la lecture du schéma et la navigation confiée.
+                // Les derniers ajouts sont la lecture du schéma, la navigation confiée et le rattachement projet.
                 for name in [
                     "bridget_delegate_graph",
                     "bridget_graph_status",
                     "bridget_graph_cancel",
                     "bridget_usage",
                     "bridget_navigateur",
+                    "bridget_attach_project",
                 ] {
                     assert!(
                         tools.iter().any(|tool| tool["name"] == name),
@@ -2563,7 +2564,7 @@ fn matrice_fr009_couvre_les_quinze_cas() {
                         case["name"]
                     );
                 }
-                assert_eq!(tools.len(), 43, "{}", case["name"])
+                assert_eq!(tools.len(), 44, "{}", case["name"])
             }
             "tools_twice" => assert_eq!(responses[1]["result"], responses[2]["result"]),
             "ping" => assert_eq!(responses.last().unwrap()["result"], json!({})),
@@ -2903,6 +2904,7 @@ fn catalogue_mcp_expose_exactement_les_quatre_verbes_du_greffe() {
         "bridget_control_status",
         "bridget_dnd",
         "bridget_domain",
+        "bridget_attach_project",
         "bridget_events",
         "bridget_handoff",
         "bridget_journal",
@@ -8045,8 +8047,9 @@ fn spec309_compact_discovery_tools_fits_acp_budget_and_keeps_core_delegation_fie
         // 7 000 depuis l'ajout de bridget_ledger (11/12), relecture des échanges ;
         // 7 500 depuis l'ajout de bridget_wake (13/12), surveillance watch à 0 jeton ;
         // 8 000 depuis l'ajout de bridget_thread (19/12), lecture/ack/dépôt fils partagés ;
-        // 8 400 depuis l'ajout de bridget_tool_schema (26/12), lecture 0 jeton des schémas.
-        total_bytes <= 8_400,
+        // 8 400 depuis l'ajout de bridget_tool_schema (26/12), lecture 0 jeton des schémas ;
+        // 8 800 depuis l'ajout de bridget_attach_project (01/01), rattachement projet 1 fois.
+        total_bytes <= 8_800,
         "budget compact depasse ({total_bytes} octets)"
     );
     let thread_tool = compact

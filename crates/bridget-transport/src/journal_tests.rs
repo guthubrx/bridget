@@ -822,3 +822,28 @@ fn spec307_incremental_reader_from_offset_skips_prefix_and_resets_on_truncation(
     assert_eq!(reader.next_offset(), line3.len() as u64);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn plans_publics_uniques_et_descriptions_sans_arguments() {
+    use super::{active_plan_title, tool_caption};
+    use serde_json::json;
+    for field in ["title", "content", "step"] {
+        let row = json!({"status":"inProgress",field:"Tester la lumière"});
+        assert_eq!(
+            active_plan_title(&json!([row]), field),
+            Some("Tester la lumière")
+        );
+        assert_eq!(active_plan_title(&json!([row, row]), field), None);
+    }
+    let input = json!({"command":"privé","description":"Observer les façades","toolSummary":"Check the wall"});
+    assert_eq!(
+        tool_caption("Bash", &input).as_deref(),
+        Some("Observer les façades")
+    );
+    assert_eq!(
+        tool_caption("run_command", &input).as_deref(),
+        Some("Check the wall")
+    );
+    assert_eq!(tool_caption("other", &input), None);
+    assert_eq!(tool_caption("Bash", &json!({"description":"x\ny"})), None);
+}

@@ -163,14 +163,14 @@ try{
       return result
     }
     try{
-      const issue=document.querySelector('.sendProblem')
       const prior=kind==='thread'?go('agent',first.agent):go('send')
       await Promise.race([blocked.promise,new Promise((_,reject)=>setTimeout(()=>reject(Error('requête attendue')),3500))])
       const next=kind==='thread'?go('agent',last.agent):go('open',last.id)
-      if(kind==='thread')await next
+      await Promise.race([next,new Promise((_,reject)=>setTimeout(()=>reject(Error('navigation bloquée')),3000))])
+      if(state.f.id!==last.id||document.querySelector('#msg').readOnly)throw Error('saisie bloquée')
       release.resolve()
       await Promise.all([prior,next])
-      return {id:state.f.id,count,error:kind==='send'?issue.querySelector('[role=alert] span')?.textContent:null}
+      return {id:state.f.id,count,error:kind==='send'?document.querySelector('.sendProblem [role=alert] span')?.textContent??null:null}
     }finally{release.resolve();window.fetch=raw}
   },{kind,first:lead,last:check})
   await page.fill('#msg',txt(pilot))
@@ -178,10 +178,11 @@ try{
   await page.evaluate(async id=>(await import('./ui.mjs')).go('open',id),pilot.id)
   assert.equal(await input(),txt(pilot))
   step='un clic pendant un envoi est conservé sans double envoi ni perte du brouillon'
-  assert.deepEqual(await switchWhileBusy('send'),{id:check.id,count:1,error:'Refus simulé'})
+  assert.deepEqual(await switchWhileBusy('send'),{id:check.id,count:1,error:null})
   assert.equal(await input(),'')
   await page.evaluate(async id=>(await import('./ui.mjs')).go('open',id),pilot.id)
   assert.equal(await input(),txt(pilot))
+  assert.equal(await page.locator('.sendProblem [role=alert] span').textContent(),'Refus simulé')
   step='quatre polices distinctes, mémorisées au rechargement'
   const size=key=>page.locator('.fontChoice[data-font='+key+'] select[data-size]')
   const font=key=>page.locator('.fontChoice[data-font='+key+'] select:not([data-size])')
@@ -338,6 +339,55 @@ try{
   await page.keyboard.press('Meta+1')
   await active(pilot)
   assert.equal(await input(),txt(pilot))
+  step='deux envois simultanés, refus en ordre inverse et reprise de lecture'
+  await page.evaluate(()=>{
+    const raw=window.fetch
+    window.restoreFetch=()=>{window.fetch=raw}
+    window.envois=[]
+    window.fetch=async (url,options)=>{
+      const q=url==='./api'&&typeof options?.body==='string'?JSON.parse(options.body):null
+      if(q?.name==='send'){
+        const wait=Promise.withResolvers()
+        window.envois.push({wait,q})
+        return wait.promise
+      }
+      return raw(url,options)
+    }
+  })
+  for(const [index,row] of [pilot,lead].entries()){
+    await active(row)
+    assert.equal(await input(),txt(row))
+    await page.click('#send',{timeout:2000})
+    await page.waitForFunction(n=>window.envois.length===n,index+1,{timeout:3500})
+    await page.keyboard.press(index?'Meta+1':'Meta+2')
+  }
+  await active(pilot)
+  assert.deepEqual(await page.evaluate(()=>window.envois.map(e=>e.q.params.thread)),[pilot.id,lead.id])
+  await page.evaluate(()=>window.envois[1].wait.resolve(Response.json({ok:false,error:'Second refus'})))
+  await page.waitForFunction(async()=>!(await import('./ui.mjs')).pendingSends.has(window.envois[1].q.params.thread),null,{timeout:3000})
+  assert.equal(await input(),'')
+  await page.evaluate(()=>window.envois[0].wait.resolve(Response.json({ok:false,error:'Premier refus'})))
+  await page.waitForFunction(()=>!document.querySelector('#msg').readOnly,null,{timeout:3000})
+  assert.equal(await input(),txt(pilot))
+  assert.equal(await page.locator('.sendProblem [role=alert] span').textContent(),'Premier refus')
+  await page.keyboard.press('Meta+2')
+  await active(lead)
+  assert.equal(await input(),txt(lead))
+  assert.equal(await page.locator('.sendProblem [role=alert] span').textContent(),'Second refus')
+  assert.equal(await page.evaluate(async()=>{
+    window.restoreFetch()
+    const {api}=await import('./ui.mjs')
+    const raw=window.fetch
+    let reads=0
+    window.fetch=async(url,options)=>{
+      if(url==='./api'&&JSON.parse(options.body).name==='changes'&&++reads===1)
+        return Response.json({ok:false,error:'Poste injoignable. La liaison avec le poste du fil a été interrompue.'})
+      return raw(url,options)
+    }
+    try{await api.changes();return reads}finally{window.fetch=raw}
+  }),2)
+  await page.keyboard.press('Meta+1')
+  await active(pilot)
   await choose(check,'bottom')
   await page.fill('#msg',txt(check))
   await page.waitForSelector('.tileRead .tileLine')

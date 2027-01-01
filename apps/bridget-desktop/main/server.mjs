@@ -43,16 +43,16 @@ const threadFieldByCommand=new Map([
 ])
 const READ_ONLY_TREE_COMMANDS=new Set([
   'tree','archivedAgents','thread','messageBody','stations','changes','list','findMessages','steps','stepDetail','story','shownImages',
-  'piece','pieceData','piecePreview','pieceThumb','receipt','inbox','questions','subagents','models','directory','types',
+  'piece','pieceData','piecePreview','pieceThumb','receipt','inbox','questions','subagents','agentDiscussions','models','directory','types',
   'folders','advisors','overview','diagnostics','readCode','diff','gitCheckpoints','codeReceipt','publication','publicationInfo',
-  'resultCatalogue','preview','markPicture','archiveList','profileWakeInfo','migrationPreview','limitInfo',
+  'resultCatalogue','preview','previewAsset','markPicture','archiveList','profileWakeInfo','migrationPreview','limitInfo',
   'profileMailbox','browser','browserAccess','subscription','view','layouts','deviceCode','speak','voices'
 ])
 const MAX_STREAMS_PER_DEVICE=6
 
 // Ces lectures touchent au même fichier. Pendant une recopie, la connexion,
 // le statut et les notifications restent disponibles, sans différer un envoi.
-const readsJournal=new Set(['profileWake','profileWakeInfo','migrationPreview','limitInfo','profileMailbox','tree','thread','list','findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents'])
+const readsJournal=new Set(['profileWake','profileWakeInfo','migrationPreview','limitInfo','profileMailbox','tree','thread','list','findMessages','steps','publication','resultCatalogue','stepDetail','story','shownImages','piece','receipt','inbox','questions','subagents','agentDiscussions'])
 
 export async function listen(server,...args){
   server.listen(...args)

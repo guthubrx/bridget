@@ -15488,15 +15488,69 @@ fn held159_hold_alerte_fil() {
             now,
         );
         assert_eq!(posted.result["status"], "posted", "{}", posted.result);
+        let mut profiles = crate::agent_profile::AgentProfileStore::open(&config.db_path).unwrap();
+        profiles.ensure_agent_ids([peer]).unwrap();
+        profiles
+            .rename_display_name(peer, "Michel", |_| false)
+            .unwrap();
+        let earlier = now - crate::threads::WAKE_INJECTION_DEADLINE_SECS - 60;
+        for (index, protocol) in ["codex_app_server", "claude_stream_json", "acp"]
+            .iter()
+            .enumerate()
+        {
+            st.presences.get_mut("instance-1").unwrap().transport = (*protocol).into();
+            dispatch_thread_wakes(
+                &mut st,
+                earlier + index as i64,
+                Instant::now(),
+                &mut controls,
+            );
+            assert!(controls.is_empty());
+            let waiting: bool = st.store.connection().query_row(
+                "SELECT state='pending' AND reason='busy' AND generation=0 AND expires_at IS NULL
+                 FROM thread_wakes WHERE agent_id=?1 AND thread_id=?2",
+                [owner, thread], |r| r.get(0)).unwrap();
+            assert!(waiting);
+        }
+        let next = serde_json::from_value(serde_json::json!({"version":1,"request":{
+            "action":"post","thread_id":thread,"body":"seconde demande","notify":[owner],
+            "operation_id":Uuid::new_v4().to_string()
+        }}))
+        .unwrap();
+        let (second, _) = crate::threads::handle_with_change(
+            &st.store,
+            &DaemonDirectory { state: &st },
+            peer,
+            next,
+            now,
+        );
+        assert_eq!(second.result["status"], "posted");
         dispatch_thread_wakes(&mut st, now, Instant::now(), &mut controls);
+        assert!(controls.is_empty());
+        st.presences.get_mut("instance-1").unwrap().state = "connected".into();
+        dispatch_thread_wakes(&mut st, now, Instant::now(), &mut controls);
+        assert_eq!(controls.len(), 1);
     }
     assert!(execute_controls(controls).is_empty());
     let id = match read_control(&mut reader) {
         DaemonToWrapper::DeliverIdempotent {
             message,
             delivery_id,
+            expires_at,
             ..
         } => {
+            assert_eq!(
+                expires_at,
+                now + crate::threads::WAKE_INJECTION_DEADLINE_SECS
+            );
+            let budget = {
+                let st = shared.lock().unwrap();
+                live_notify_timeout_secs(&st.registry, &st.presences["instance-1"].agent_type)
+            };
+            let deadline = message.deadline_at.expect("échéance du tour");
+            assert!((now as u64 + budget..=unix_now_secs() as u64 + budget).contains(&deadline));
+            assert_eq!(message.thread_requester.as_deref(), Some("Michel"));
+            assert_eq!(message.thread_notice.as_ref().unwrap().through_seq, 2);
             assert!(message.thread_notice.is_some());
             assert_eq!(message.origin, Some(bridget_core::MessageOrigin::System));
             delivery_id
@@ -28856,4 +28910,211 @@ fn option_a_permanent_agent_wake_delivers_to_personal_inbox_when_asleep_and_canc
     if let Some(dir) = config.db_path.parent() {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn attach_project_monotone_git_plain_auxiliary_and_security_guards() {
+    let (mut st, config) = state_with_registered_agent("attach-agent");
+    let agent = st.conn_names["conn-1"].clone();
+    let instance = st.conn_instances["conn-1"].clone();
+    let host = st.presences[&instance].host.clone();
+    st.host = host.clone();
+    let dir = std::env::temp_dir().join(format!("bridget-attach-{}", uuid::Uuid::new_v4()));
+    let git_repo = dir.join("repo-git");
+    let other_dir = dir.join("autre-projet");
+    let ssh_dir = dir.join(".ssh");
+    std::fs::create_dir_all(&git_repo).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&git_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let expected_git = std::fs::canonicalize(git_repo.join(".git"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Enregistrer une connexion auxiliaire (comme MCP ou CLI `bridget project attach`).
+    let _primary_peer = spec094_live_test_connection(&mut st, "conn-1");
+    let _aux_peer = spec094_live_test_connection(&mut st, "aux-attach");
+    let cred = st.identity_credentials["conn-1"].clone();
+    assert!(matches!(
+        register_auxiliary(&mut st, "aux-attach", agent.clone(), instance, cred),
+        DaemonToWrapper::Registered { .. }
+    ));
+    let shared = Arc::new(Mutex::new(st));
+
+    // 1. Chemins interdits ou sensibles refusés avant attachement.
+    for forbidden in [
+        "/".to_string(),
+        "/etc".to_string(),
+        "/tmp".to_string(),
+        "relatif/interdit".to_string(),
+        ssh_dir.to_string_lossy().into_owned(),
+    ] {
+        assert!(matches!(
+            handle_wrapper_message(
+                "aux-attach",
+                WrapperToDaemon::AttachProject {
+                    agent: agent.clone(),
+                    path: forbidden,
+                    host: None,
+                },
+                &shared,
+            ),
+            Some(DaemonToWrapper::Nack { id, .. }) if id == "attach-project"
+        ));
+    }
+    assert!(agent_communication_project(&shared.lock().unwrap(), &agent).is_none());
+
+    // 2. Mauvais poste refusé.
+    assert!(matches!(
+        handle_wrapper_message(
+            "aux-attach",
+            WrapperToDaemon::AttachProject {
+                agent: agent.clone(),
+                path: git_repo.to_string_lossy().into_owned(),
+                host: Some("autre-poste".to_string()),
+            },
+            &shared,
+        ),
+        Some(DaemonToWrapper::Nack { reason, .. }) if reason.contains("attach_project_host_mismatch")
+    ));
+
+    // 3. Rattachement réussi depuis la connexion auxiliaire vers le dépôt Git.
+    let attached = handle_wrapper_message(
+        "aux-attach",
+        WrapperToDaemon::AttachProject {
+            agent: agent.clone(),
+            path: git_repo.to_string_lossy().into_owned(),
+            host: None,
+        },
+        &shared,
+    );
+    match attached {
+        Some(DaemonToWrapper::ProjectContextResult {
+            project: Some(proj),
+            ..
+        }) => {
+            assert_eq!(proj.host, host);
+            assert_eq!(proj.root, expected_git);
+        }
+        other => panic!("rattachement attendu, obtenu {other:?}"),
+    }
+    assert_eq!(
+        agent_communication_project(&shared.lock().unwrap(), &agent).map(|p| p.root),
+        Some(expected_git.clone())
+    );
+
+    // 4. Idempotent sur le même projet.
+    assert!(matches!(
+        handle_wrapper_message(
+            "aux-attach",
+            WrapperToDaemon::AttachProject {
+                agent: agent.clone(),
+                path: git_repo.to_string_lossy().into_owned(),
+                host: None,
+            },
+            &shared,
+        ),
+        Some(DaemonToWrapper::ProjectContextResult {
+            project: Some(proj),
+            ..
+        }) if proj.root == expected_git
+    ));
+
+    // 5. Monotone : impossible de basculer vers un autre projet ensuite.
+    assert!(matches!(
+        handle_wrapper_message(
+            "aux-attach",
+            WrapperToDaemon::AttachProject {
+                agent: agent.clone(),
+                path: other_dir.to_string_lossy().into_owned(),
+                host: None,
+            },
+            &shared,
+        ),
+        Some(DaemonToWrapper::Nack { reason, .. }) if reason.contains("project_already_attached")
+    ));
+    assert_eq!(
+        agent_communication_project(&shared.lock().unwrap(), &agent).map(|p| p.root),
+        Some(expected_git)
+    );
+
+    // 6. Un second agent sans projet peut se rattacher à un dossier simple sans Git.
+    let (mut st_plain, config_plain) = state_with_registered_agent("attach-plain");
+    let _plain_peer = spec094_live_test_connection(&mut st_plain, "conn-1");
+    let plain_agent = st_plain.conn_names["conn-1"].clone();
+    let plain_inst = st_plain.conn_instances["conn-1"].clone();
+    st_plain.host = st_plain.presences[&plain_inst].host.clone();
+    let shared_plain = Arc::new(Mutex::new(st_plain));
+    let expected_plain = std::fs::canonicalize(&other_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(matches!(
+        handle_wrapper_message(
+            "conn-1",
+            WrapperToDaemon::AttachProject {
+                agent: plain_agent,
+                path: other_dir.to_string_lossy().into_owned(),
+                host: None,
+            },
+            &shared_plain,
+        ),
+        Some(DaemonToWrapper::ProjectContextResult {
+            project: Some(proj),
+            ..
+        }) if proj.root == expected_plain
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(config.db_path);
+    let _ = std::fs::remove_file(config_plain.db_path);
+}
+
+#[test]
+fn remote_cli_wrapper_triggers_origin_proof_instead_of_authority_refusal() {
+    let (mut st, config) = state_with_registered_agent("remote-cli");
+    let _primary_peer = spec094_live_test_connection(&mut st, "conn-1");
+    let instance = st.conn_instances["conn-1"].clone();
+    // Simuler le maître sur « cartae » et un terminal `bridget codex` sur « monordinateur ».
+    st.host = "cartae".into();
+    st.conn_hosts
+        .insert("conn-1".into(), "monordinateur".into());
+    if let Some(presence) = st.presences.get_mut(&instance) {
+        presence.host = "monordinateur".into();
+        presence.mode = Some(PresenceMode::Cli);
+        presence.transport = "codex_app_server".into();
+        presence.agent_type = "codex".into();
+    }
+    let shared = Arc::new(Mutex::new(st));
+    let _ = announce_communication_project(
+        &shared,
+        "conn-1",
+        "/Users/moi/Nextcloud/10.Scripts/82.GS3D",
+        bridget_transport::protocol::CommunicationProjectSource::Git,
+        "monordinateur",
+        None,
+    );
+    let st = shared.lock().unwrap();
+    // Ne doit plus échouer en project_authority_unestablished : passe bien par origin_proof
+    // (ici worker absent dans le test -> origin_worker_unavailable + retry armé).
+    assert_ne!(
+        st.communication_project_last_diag
+            .get("conn-1")
+            .map(String::as_str),
+        Some("project_authority_unestablished")
+    );
+    assert!(
+        st.native_project_retries.contains_key("conn-1"),
+        "un terminal CLI distant doit armer le retry origin_proof si le worker est absent"
+    );
+    drop(st);
+    let _ = std::fs::remove_file(config.db_path);
 }

@@ -13307,3 +13307,40 @@ fn inc551a7f3c_exact_confinement_diagnostic_survives_projection() {
         "unknown"
     );
 }
+
+#[test]
+fn disponibilite_native_signalee_sans_attendre_la_releve() {
+    for idle in [false, true] {
+        assert_eq!(relay_interval(true, false, idle), Duration::ZERO);
+        assert_eq!(relay_interval(false, true, idle), Duration::ZERO);
+    }
+    assert_eq!(relay_interval(false, false, false), Duration::from_secs(2));
+    assert_eq!(relay_interval(false, false, true), Duration::from_secs(30));
+}
+
+#[test]
+fn demarrage180_detecte_fermeture_sans_confondre_silence_et_fin() {
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let mut reader = BufReader::new(reader);
+    assert!(!startup_status_available(&reader));
+    drop(writer);
+    assert!(startup_status_available(&reader));
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn demarrage180_ne_consomme_pas_une_erreur_du_moteur() {
+    use std::io::BufRead;
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let mut reader = BufReader::new(reader);
+    writer.write_all(b"refus\n").unwrap();
+    assert!(startup_status_available(&reader));
+    assert_eq!(reader.fill_buf().unwrap(), b"refus\n");
+    assert!(startup_status_available(&reader));
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "refus\n");
+    assert!(!startup_status_available(&reader));
+}

@@ -277,3 +277,51 @@ test('362 - un écran lent ou une mesure absente ne valide pas les délais',asyn
   }
   assert.throws(()=>checkDelays(frames,screenLimits,101),/incomplet/)
 })
+
+test('une seule étape publique du plan suit la mission, même après rotation et relecture',t=>{
+  const s=new Store(':memory:'),p=s.project('/projet')
+  t.after(()=>s.close())
+  const a=s.agent(p.id,{kind:'auto',name:'Contrôle'}),f=s.newThread(a.id)
+  const key=randomUUID(),ref=randomUUID()
+  s.begin({key,thread:f.id,kind:'mission',payload:{target:a.id},version:0,text:'Lire'})
+  s.claim(key)
+  const job=s.progress(key,'working',{remoteId:ref,child:randomUUID(),details:{round:1}})
+  const step={status:'in_progress',title:'Vérifier les ombres'}
+  const entry=(seq,steps,extra={})=>({event:'update',seq,message_id:ref,payload:{
+    kind:'tool',name:'update_steps',text:'Run update_steps',detail:JSON.stringify({steps,other:'Privé'}),...extra}})
+  const read=(...rows)=>s.recordJournal(job,{events:publicEvents(rows,ref),next:rows.at(-1).seq+1})
+  const title=()=>s.job(key).details.planStep?.title
+  read(entry(1,[step,{status:'pending',title:'Privé'}]))
+  assert.equal(title(),step.title)
+  assert.doesNotMatch(JSON.stringify(s.job(key)),/Privé/)
+  read(...Array.from({length:122},(_,i)=>entry(i+2,[step],{name:'read',text:'Lecture'})))
+  assert.equal(title(),step.title)
+  read(entry(124,[{...step,status:'completed'}]))
+  read(entry(1,[step]))
+  assert.equal(title(),'')
+  for(const [i,row] of [entry(125,[step,step]),entry(126,[step],{detail:'{'}),entry(127,[{...step,title:'Privé\ntexte'}]),
+    entry(128,[step],{kind:'thinking'}),{...entry(129,[step]),message_id:randomUUID()}].entries()){
+    read(row)
+    assert.equal(title(),'',String(i))
+  }
+  read(entry(130,[step]))
+  assert.equal(title(),step.title)
+  s.progress(key,'working',{details:{round:2}})
+  assert.equal(title(),undefined)
+})
+
+test('les trois formats de plan, les descriptions des outils et les contenus privés restent distincts',()=>{
+  const read=p=>publicEvents([{event:'update',seq:7,message_id:'m',payload:{kind:'tool',text:'Action',...p}}],'m')[0]
+  assert.equal(read({kind:'plan',active_step:'Comparer les images'}).step,'Comparer les images')
+  assert.equal(read({kind:'plan',active_step:null}).step,'')
+  assert.equal(read({name:'update_steps',public_title:'Contrôle du rendu'}).step,'Contrôle du rendu')
+  assert.equal(read({tool:'TodoWrite',detail:JSON.stringify({todos:[{status:'in_progress',activeForm:'Relecture'}]})}).step,'Relecture')
+  assert.equal(read({name:'run_command',detail:'{"toolSummary":"Check the wall"}'}).text,'Check the wall')
+  assert.equal(read({tool:'Bash',detail:'{"description":"Mesurer","command":"privé"}'}).text,'Mesurer')
+  assert.equal(read({tool:'Bash',public_title:'Mesurer',detail:'{'}).text,'Mesurer')
+  assert.equal(read({name:'run_command',text:'pwd',public_title:'Dossier'}).input,'pwd')
+  assert.ok(!read({name:'run_command',text:'token=12345678',public_title:'Dossier'}).input.includes('12345678'))
+  assert.equal(read({kind:'thinking',public_title:'privé'}),undefined)
+  assert.equal(read({tool:'Bash',private:true,public_title:'privé'}),undefined)
+  assert.equal(read({tool:'Bash',public_title:'token=12345678'}).text,'Action')
+})

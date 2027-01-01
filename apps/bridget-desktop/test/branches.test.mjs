@@ -1881,3 +1881,24 @@ test('un arrêt rejoint une lecture saturée et revérifie la même mission avan
   assert.deepEqual(checks.slice(0,2),[false,true])
   assert.deepEqual(stops,[s.job(key).task])
 })
+
+test('Entrée avec un autre effort conserve la suite sans alerte ni remise au tour actif',async t=>{
+  const {s,f}=setup(t),e=engine(s)
+  const first=await e.send(f,'Travail')
+  s.run("UPDATE jobs SET payload=json_set(payload,'$.options.effort','persistent') WHERE key=?",first.key)
+  const {supplement}=e.actions.control(s.thread(f.id))
+  assert.ok(supplement)
+  const key=randomUUID()
+  const result=await e.actions.send({key,thread:f.id,target:f.target,version:s.getThread(f.id).version,text:'La suite',supplement})
+  assert.equal(result.problem,undefined)
+  assert.equal(result.waiting,key)
+  assert.equal(s.waiting.first(f.id).note,'')
+  assert.equal(e.calls.length,1)
+  await assert.rejects(e.actions.held({id:key,operation:'now'}),/modèle/)
+  e.state.status='result_available'
+  await e.actions.inspect(first.key)
+  e.state.status='running'
+  await until(()=>!!s.job(key))
+  assert.equal(s.waiting.has(f.id),false)
+  assert.equal(e.calls.filter(([name])=>name==='bridget_send').length,0)
+})

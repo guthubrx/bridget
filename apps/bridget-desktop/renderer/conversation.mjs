@@ -228,18 +228,34 @@ function liveDuration(ms){
   return (seconds>=3600?Math.floor(seconds/3600)+' h ':'')+
     (seconds>=60?minutes+' min ':'')+seconds%60+'s'
 }
+function sourceLabel(job,text){
+  if(!job?.details?.collective?.channel)return esc(text)
+  return '<button type="button" class="channelOpen" data-act="activeDiscussion" data-id="'+esc(job.key)+
+    '" data-tip="Voir les participants et leurs messages.">'+esc(text)+' '+icon('ChevronRight',12)+'</button>'
+}
+export function collectiveLine(f){
+  const j=f.jobs?.findLast(job=>job.kind==='mission')
+  const signal=j?.ended&&j.details?.collective
+  if(!signal||f.hasNewer)return ''
+  const active=signal.state==='active'
+  const label=active?'Échange entre agents en cours':signal.state==='ended'?'Échange entre agents terminé':'Échange entre agents interrompu'
+  const status=signal.name?((active?'Travaille pour ':signal.state==='ended'?'Travail terminé pour ':'Travail interrompu pour ')+signal.name+(signal.collective?' · Fil collectif':'')):label
+  return '<div class="storyNow'+(active?' isThinking':' isQuiet')+'" role="status"><i></i><span>'+sourceLabel(j,status)+'</span><time>'+hour(signal.at)+'</time></div>'
+}
 export function liveStatus(j,count=0){
   const machine=j.details.machine
   const station=machine==='monordinateur'?'Mac':machine&&displayMachine(machine)
   const info=[station,count&&count+(count===1?' opération':' opérations')].filter(Boolean).join(' - ')
-  const watch=watchLabel(j)
+  const watch=j.details?.collective?.state==='active'&&j.details.watch?.kind==='start'?'':watchLabel(j)
   const state=watch==='Sans nouvelle'?'Dernière activité à '+hour(j.details.watch.at):
     watch||(count?'':pendingStart(j))
-  const text=(state||(j.details.waiting?'Attente des sous-agents':'Réflexion en cours'))+(info?' ('+info+')':'')
-  const clock=!watch&&Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
+  const first=j.details.turnObserved&&!j.details.steps&&!count&&!j.events?.length
+  const step=!j.details.journalUnavailable&&!j.details.journalPending&&j.details.planStep?.title
+  const text=(state||(j.details.waiting?'Attente des sous-agents':step||(first?'Demande reçue':'Réflexion en cours')))+(info?' ('+info+')':'')
+  const clock=!watch&&!pendingStart(j)&&Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
   const tag=count?'summary':'div'
   return '<'+tag+' class="storyNow '+(watch?'isQuiet ':state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
-    '<i></i><span>'+esc(text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
+    '<i></i><span>'+sourceLabel(j,text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
 }
 // Les phrases coupent le journal en groupes. Les bornes sont les numéros
 // publiés par Bridget, y compris si plusieurs événements ont la même heure.
@@ -518,15 +534,16 @@ function mountBubbles(host,thread){
   if(immediate.length)sizeBubbles(immediate)
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
-let sending=null
+const sendingByThread=new Map()
 function outgoing(f){
-  if(sending?.thread!==f.id)return ''
+  const sending=sendingByThread.get(f.id)
+  if(!sending)return ''
   const {key,text,refs}=sending
   // Une précision garde la mission d'origine. Le reçu ou la clé de dépôt
   // identifie cet envoi, même si deux précisions ont le même texte.
   const saved=f.messages.some(m=>m.job===key||m.role==='user'&&m.meta?.during&&
     (m.meta.receipt===key||m.meta.submission===key))
-  if(saved||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
+  if(saved||f.waiting?.some(w=>w.id===key)){sendingByThread.delete(f.id);return ''}
   return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">'+icon('Clock3',13)+'En cours d’acheminement…</div></div>'
 }
 let localSelection=null
@@ -577,6 +594,7 @@ export function renderConversation({end=false,earlier=false,keepScroll=false}={}
       ['contact-history',contact?contactSection(a,empty):''],
       ['older',(f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')],
       ...echo.order.map(m=>[m.id,display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')]),
+      ['collective',collectiveLine(f)],
       ['branches','<div class="turnBranches"></div>'],
       ['sending',leaving],
       ...local,
@@ -1225,10 +1243,14 @@ export function startConversation(){
     },
     showSending(message){
       if(s.f?.hasNewer)return
-      sending=message
+      sendingByThread.set(message.thread,message)
       renderConversation()
     },
-    hideSending(){sending=null;renderConversation()},
+    hideSending({thread,key}){
+      if(sendingByThread.get(thread)?.key!==key)return
+      sendingByThread.delete(thread)
+      if(s.f?.id===thread)renderConversation()
+    },
     paintOutbox(){localSelection=null;renderConversation({end:true})},
     outboxPage(offset,el){
       if(!s.f||el?.disabled)return

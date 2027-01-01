@@ -95,6 +95,51 @@ pub(crate) fn project_scope(
         .map_err(ProjectScopeError::into_message)
 }
 
+/// Refuse les racines système ou dossiers sensibles comme portée de projet.
+pub(crate) fn is_sensitive_project_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return true;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "/tmp" | "/private/tmp" | "/var" | "/private/var" | "/users" | "/home"
+    ) {
+        return true;
+    }
+    for forbidden in [
+        "/etc",
+        "/private/etc",
+        "/var/db",
+        "/private/var/db",
+        "/var/run",
+        "/private/var/run",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/system",
+        "/library",
+        "/applications",
+        "/boot",
+        "/root",
+    ] {
+        if lowered == forbidden || lowered.starts_with(&format!("{forbidden}/")) {
+            return true;
+        }
+    }
+    for segment in lowered.split('/').filter(|s| !s.is_empty()) {
+        if matches!(segment, ".ssh" | ".gnupg" | ".aws") {
+            return true;
+        }
+    }
+    lowered.contains("/library/keychains") || lowered.contains("/library/application support")
+}
+
 /// Git est résolu une seule fois, hors verrou daemon. Aucun nom de domaine
 /// ni basename ne prouve l'appartenance ; les worktrees partagent common-dir.
 pub(crate) fn resolve_communication_project(

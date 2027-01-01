@@ -130,6 +130,9 @@ pub struct BridgetMessage {
     /// remise seulement. Sans rôle dans le routage, le journal ou le canon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_display_title: Option<String>,
+    /// Auteur du message collectif ayant déclenché cette remise. Affichage seul.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_requester: Option<String>,
     /// Nom du destinataire (ex: "codex-2").
     pub to: String,
     /// Texte du message.
@@ -233,6 +236,7 @@ impl BridgetMessage {
             from: from.into(),
             from_display_name: None,
             thread_display_title: None,
+            thread_requester: None,
             to: to.into(),
             body: body.into(),
             reply: false,

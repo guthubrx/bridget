@@ -1693,3 +1693,167 @@ test('un fil rattaché peut écrire au terminal local occupé dont le dossier es
   await actions.send(q)
   assert.deepEqual(calls.map(c=>[c.name,c.args.to]),[['bridget_send',address]])
 })
+
+test('une notification collective reste distincte de la demande, y compris au repos et après une page tardive',async t=>{
+  const {collectiveTracker,collectiveSignal}=await import('../main/collective-activity.mjs')
+  const {messageLabel,pendingStart}=await import('../renderer/message-state.mjs')
+  const address=randomUUID(),thread=randomUUID(),project=randomUUID(),task=randomUUID(),stamp=Date.now()
+  const message_id='thread-notice:'+randomUUID()+':'+address+':1'
+  const notice={message_id,ts:stamp,seq:7,event:'prompt_dispatched',payload:{from:'bridget',body:'privé'}}
+  const active={state:'active',at:stamp}
+  assert.deepEqual(collectiveSignal(notice,address,stamp),active)
+  assert.equal(collectiveSignal({...notice,event:'turn_start'},address,stamp),undefined)
+  assert.deepEqual(collectiveSignal({...notice,event:'reasoning'},address,stamp),active)
+  assert.equal(collectiveSignal(notice,randomUUID(),stamp),undefined)
+  assert.equal(collectiveSignal({...notice,payload:{from:'human'}},address,stamp),undefined)
+  assert.equal(collectiveSignal({...notice,payload:{private:true}},address,stamp),undefined)
+  assert.equal(collectiveSignal(notice,address,stamp+1800001),undefined)
+  const job={child:address,kind:'mission',thread,project,phase:'finished',task,ended:stamp-2000,details:{}}
+  const row={id:thread,project,custody:'active'}
+  const store={db:{isOpen:true},one:()=>job,must:()=>({id:project})}
+  const bridge={assert(){},read:async(p,args)=>{
+    assert.deepEqual(args,['journal',address,'--tail','1'])
+    return {agent:address,entries:[notice]}
+  }}
+  let notify
+  const emitted=new Promise(resolve=>{notify=resolve})
+  const tracker=collectiveTracker(bridge,store,notify)
+  t.after(()=>tracker.close())
+  const read=(patch={})=>{
+    const j={...job,...patch,details:{...patch.details}}
+    tracker.observe(row,[j])
+    return j
+  }
+  assert.equal(read().details.collective,undefined)
+  const timeout=setTimeout(()=>notify(null),2000)
+  assert.deepEqual(await emitted,{thread,type:'text'})
+  clearTimeout(timeout)
+  assert.deepEqual(read().details.collective,{...active,channel:message_id.split(':')[1]})
+  const waiting={phase:'working',ended:null,started:stamp+1000}
+  const j=read(waiting)
+  assert.equal(pendingStart(j),'Échange entre agents en cours')
+  assert.equal(messageLabel(j),'En file')
+  assert.equal(j.details.turnObserved,undefined)
+  assert.equal(read({...waiting,details:{turnObserved:true}}).details.collective,undefined)
+  tracker.journal(randomUUID(),address,[{...notice,event:'turn_end',seq:8}])
+  assert.deepEqual(read().details.collective,{...active,channel:message_id.split(':')[1]})
+  tracker.journal(project,address,[{...notice,event:'turn_end',seq:8}])
+  tracker.journal(project,address,[notice])
+  assert.equal(read().details.collective.state,'ended')
+  tracker.journal(project,address,[{...notice,seq:9,message_id:randomUUID()}])
+  assert.equal(read().details.collective,undefined)
+})
+
+test('origine du travail, réception seule et séparation de la consigne humaine',async()=>{
+  const {collectiveSignal}=await import('../main/collective-activity.mjs')
+  const {terminalSource,workSource}=await import('../main/work-source.mjs')
+  const {messageLabel,pendingStart}=await import('../renderer/message-state.mjs')
+  const address=randomUUID(),at=Date.now(),message_id='thread-notice:'+randomUUID()+':'+address+':1'
+  const source={name:'Michel',collective:true,receiptOnly:false}
+  const entry={message_id,ts:at,event:'prompt_dispatched',payload:{from:'bridget',body:'secret'},workSource:source}
+  const active=collectiveSignal(entry,address,at)
+  assert.deepEqual(active,{name:'Michel',collective:true,state:'active',at})
+  const job={kind:'mission',phase:'working',details:{collective:active}}
+  assert.equal(pendingStart(job),'Travaille pour Michel · Fil collectif')
+  assert.equal(messageLabel(job),'En file')
+  assert.equal(collectiveSignal({...entry,event:'turn_end'},address,at).state,'ended')
+  assert.equal(collectiveSignal(entry,randomUUID(),at),undefined)
+  assert.equal(workSource({...entry,payload:{private:true}},address),undefined)
+  for(const name of [' ','A\x1b]2;B',randomUUID(),'A\u202eB'])
+    assert.equal(workSource({...entry,workSource:{...source,name}},address),undefined)
+  const receipt={...entry,event:'turn_start',workSource:{...source,receiptOnly:true}}
+  assert.equal(collectiveSignal(receipt,address,at),undefined)
+  assert.equal(terminalSource(receipt,address,at,at).text,'Message de Michel · Fil collectif')
+  assert.equal(terminalSource(receipt,address,at+60001,at),undefined)
+  const direct={...entry,message_id:randomUUID(),workSource:{...source,collective:false}}
+  assert.equal(terminalSource(direct,address,at,at).text,'Travaille pour Michel')
+  assert.equal(terminalSource({...direct,event:'turn_end'},address,at,at),undefined)
+  assert.equal(workSource({...direct,message_id},address),undefined)
+})
+
+test('les fils du Bureau utilisent le reçu de la session et ne font jamais avancer sa lecture',async()=>{
+  const {agentDiscussions}=await import('../main/agent-discussions.mjs')
+  const thread=randomUUID(),key=randomUUID(),child=randomUUID(),channel=randomUUID(),task=randomUUID(),project=randomUUID()
+  const job={child,key,thread,kind:'mission',task,project}
+  let current=key
+  const store={job:()=>job,getThread:()=>({project}),one:()=>({key:current})}
+  const actions=[]
+  const bridge={assert(){},call:async(p,action,q,check)=>{
+    assert.equal(q.profile,child)
+    check()
+    actions.push(q.operation.request.action)
+    assert.equal(q.operation.request.thread_id,channel)
+    if(q.operation.request.action==='show')return {thread_id:channel,status:'shown',members:[{agent_id:child,name:'Jack'}]}
+    return {thread_id:channel,status:'history_recent',entries:[{seq:5,created_at:7,body:'Accord',author_id:child}]}
+  }}
+  const open=()=>agentDiscussions(store,bridge,id=>({id}),{thread,key,channel,child:randomUUID()})
+  assert.deepEqual((await open()).entries,[{seq:5,body:'Accord',author:'Jack',at:7000}])
+  current=randomUUID()
+  await assert.rejects(open)
+  assert.deepEqual(actions,['show','history_recent'])
+})
+
+test('le terminal attaché rejoint le fil de la mission sans acquitter sa demande',async t=>{
+  const {collectiveTracker}=await import('../main/collective-activity.mjs')
+  const store=new Store(':memory:'),p=store.project('/projet')
+  t.after(()=>store.close())
+  store.editProject(p.id,{settings:{bridget:true}})
+  const bridge=new Bridge({store})
+  const who=store.agent(p.id,{name:'Relecture',kind:'auto'})
+  const f=store.newThread(who.id,'Plan de travail')
+  const key=randomUUID(),task=randomUUID(),addressId=randomUUID(),stamp=Date.now()-40000
+  store.run("INSERT INTO jobs(key,thread,project,kind,phase,payload,started,task,child,details) VALUES(?,?,?,'mission','working',?,?,?,?,?)",
+    key,f.id,p.id,JSON.stringify({target:who.id,projectIdentity:p.identity}),stamp,task,addressId,JSON.stringify({watch:{kind:'start',at:stamp}}))
+  store.message(f.id,'user','Vérifie le plan de la façade.',{job:key,time:stamp})
+  const entries=[]
+  function entry(event,payload,mid='premier-envoi'){
+    const seq=entries.length+1
+    entries.push({seq,event,payload,ts:stamp+seq*1000,session_id:'session',message_id:mid})
+  }
+  const human={from:'humain',body:'Tu me reçois depuis le terminal ?'}
+  entry('turn_start',human)
+  entry('prompt_dispatched',human)
+  entry('update',{kind:'text',content:'Oui, je te '})
+  entry('update',{kind:'text',content:'reçois parfaitement.'})
+  entry('update',{kind:'text',content:'Secret',private:true})
+  entry('update',{kind:'text',content:'Autre fil'},'autre')
+  entry('turn_end',{})
+  bridge.read=async(_,args)=>{
+    if(args[0]!=='journal'||args[1]!==addressId)throw Error('lecture étrangère')
+    const rows=args[2]==='--tail'?entries.slice(-Number(args[3])):entries.slice(Number(args[3])-1)
+    return {agent:addressId,entries:rows,next_seq:entries.length+1}
+  }
+  async function visit(){
+    const tracker=collectiveTracker(bridge,store,()=>{})
+    const row=store.thread(f.id)
+    tracker.observe(row,row.jobs)
+    await new Promise(resolve=>setTimeout(resolve,240))
+    tracker.close()
+    return store.thread(f.id).messages.map(m=>m.body)
+  }
+  const expected=['Vérifie le plan de la façade.',human.body,'Oui, je te reçois parfaitement.']
+  assert.deepEqual(await visit(),expected)
+  assert.deepEqual(await visit(),expected)
+  assert.equal(store.job(key).phase,'working')
+  assert.equal(store.job(key).result,null)
+  entry('turn_start',{from:'bridget',body:'Groupe'},'autre')
+  entry('update',{kind:'text',content:'Réponse du groupe'},'autre')
+  entry('turn_end',{},'autre')
+  assert.deepEqual(await visit(),expected)
+  entry('turn_start',human,'abcd123456789')
+  entry('prompt_dispatched',human,'abcd123456789')
+  entry('update',{kind:'text',content:'Autre '},'abcd123456789')
+  assert.deepEqual(await visit(),[...expected,human.body,'Autre '])
+  entry('update',{kind:'text',content:'réponse.'},'abcd123456789')
+  entry('turn_end',{},'abcd123456789')
+  expected.push(human.body,'Autre réponse.')
+  assert.deepEqual(await visit(),expected)
+  const read=bridge.read
+  bridge.read=async(p,args)=>{
+    const page=await read(p,args)
+    if(args[2]==='--from-seq')store.run('UPDATE threads SET archived=1 WHERE id=?',f.id)
+    return page
+  }
+  entry('prompt_dispatched',human,'nouvel-envoi')
+  assert.deepEqual(await visit(),expected)
+})

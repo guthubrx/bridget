@@ -29,6 +29,8 @@ use sha2::{Digest, Sha256};
 
 use crate::agent_profile::AttentionEventType;
 use crate::agent_profile::{AgentProfileStore, InstructionStatus};
+#[path = "work_source.rs"]
+pub(crate) mod work_source;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -1663,7 +1665,7 @@ impl IdempotentDeliveryTracker {
     }
     pub(crate) fn open(home: &std::path::Path, instance_id: &str) -> Result<Self, String> {
         let state_home = crate::environment::root_for_home(home)?.join("state");
-        crate::environment::validate_existing_tree(&state_home)?;
+        ReceiptStore::validate_instance(&state_home, instance_id)?;
         Self::open_at(&state_home, instance_id)
     }
 
@@ -2034,7 +2036,7 @@ fn notify_reconnected(transport: &mut Option<Box<dyn Transport>>, agent_name: &s
 }
 
 /// Fournisseur interactif : hérité du terminal (voie tmux) ou lancé dans le
-/// pseudo-terminal possédé par le wrapper (Claude).
+/// pseudo-terminal possédé par le wrapper.
 enum InteractiveChild {
     Inherited(std::process::Child),
     Pty(crate::claude_interactive::PtySession),
@@ -2104,20 +2106,61 @@ pub(crate) fn operating_system() -> String {
     }
 }
 
-/// Identité du pane courant et localisation humaine attestée par tmux.
+/// Hors tmux, display-message sans cible désigne un autre terminal.
 fn get_current_tmux_context() -> Result<(String, String), String> {
+    use std::io::IsTerminal;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    if !std::io::stdin().is_terminal() {
+        return Err("entrée sans terminal".into());
+    }
+    let pane = std::env::var("TMUX_PANE").map_err(|_| "TMUX_PANE absent")?;
+    if !pane
+        .strip_prefix('%')
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Err("identifiant de volet invalide".into());
+    }
     let output = Command::new("tmux")
         .args([
             "display-message",
             "-p",
-            "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}",
+            "-t",
+            &pane,
+            "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_tty}",
         ])
         .output()
-        .map_err(|e| format!("tmux exec: {}", e))?;
+        .map_err(|e| format!("tmux exec: {e}"))?;
     if !output.status.success() {
         return Err(format!("tmux: {}", String::from_utf8_lossy(&output.stderr)));
     }
-    parse_tmux_context(&String::from_utf8_lossy(&output.stdout))
+    let input = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .map_err(|e| e.to_string())?;
+    verified_tmux_context(
+        &String::from_utf8_lossy(&output.stdout),
+        &pane,
+        input.rdev(),
+    )
+}
+
+fn verified_tmux_context(value: &str, pane: &str, device: u64) -> Result<(String, String), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let (context, tty) = value
+        .trim_end()
+        .rsplit_once('\t')
+        .ok_or("terminal tmux absent")?;
+    let parsed = parse_tmux_context(context)?;
+    if parsed.0 != pane
+        || !tty.starts_with("/dev/")
+        || !std::fs::metadata(tty)
+            .is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == device)
+    {
+        return Err("ce volet ne correspond pas au terminal courant".into());
+    }
+    Ok(parsed)
 }
 
 fn parse_tmux_context(value: &str) -> Result<(String, String), String> {
@@ -2435,12 +2478,37 @@ fn bounded_transcript_text(text: &str) -> String {
     text.chars().take(INJECTED_BODY_MAX_CHARS).collect()
 }
 
+// Lier le début et la fin par identifiant, sans publier ni paramètres,
+// ni sorties privées. La fin ne constitue jamais une saisie humaine.
+fn transcript_tool(block: &serde_json::Value, start: bool) -> Option<serde_json::Value> {
+    use bridget_transport::journal::{public_label, tool_caption};
+    let (kind, key) = if start {
+        ("tool_use", "id")
+    } else {
+        ("tool_result", "tool_use_id")
+    };
+    if block["type"] != kind {
+        return None;
+    }
+    let id = public_label(&block[key])?;
+    if start {
+        let name = public_label(&block["name"])?;
+        let caption = tool_caption(name, &block["input"]);
+        Some(
+            serde_json::json!({"kind":"tool","status":"started","item_id":id,"tool":name,"text":name,"public_title":caption}),
+        )
+    } else {
+        Some(
+            serde_json::json!({"kind":"tool","item_id":id,"status":if block["is_error"]==true{"failed"}else{"completed"}}),
+        )
+    }
+}
+
 /// Traduit une ligne du transcript Claude dans le vocabulaire déjà rendu par
 /// attach : `turn_start {from:"human"}` pour une saisie humaine, `update
 /// {kind:"text"}` pour le texte assistant, `turn_end` à la fin du tour. Les
-/// messages remis par Bridget (corps commençant par 💬) et les résultats
-/// d'outils ne sont pas rejoués : les premiers sont déjà journalisés à la
-/// remise, les seconds ne sont pas des tours. O(taille de la ligne).
+/// messages remis par Bridget sont déjà journalisés à la remise. Les
+/// résultats d'outils ferment une opération sans ouvrir de tour.
 fn claude_transcript_journal_events(line: &str) -> Vec<TranscriptJournalEvent> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return Vec::new();
@@ -2464,7 +2532,16 @@ fn claude_transcript_journal_events(line: &str) -> Vec<TranscriptJournalEvent> {
         Some("user") => {
             let text = transcript_text_blocks(content).join("\n");
             let text = text.trim();
-            if text.is_empty() || text.starts_with('💬') {
+            if text.is_empty() {
+                return content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| transcript_tool(b, false))
+                    .map(|payload| ("update", message_id.clone(), payload))
+                    .collect();
+            }
+            if text.starts_with('💬') {
                 return Vec::new();
             }
             vec![(
@@ -2474,17 +2551,27 @@ fn claude_transcript_journal_events(line: &str) -> Vec<TranscriptJournalEvent> {
             )]
         }
         Some("assistant") => {
-            let mut events: Vec<TranscriptJournalEvent> = transcript_text_blocks(content)
-                .into_iter()
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| {
-                    (
+            let mut events = Vec::new();
+            for block in content
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(content))
+            {
+                if let Some(payload) = transcript_tool(block, true) {
+                    events.push(("update", message_id.clone(), payload));
+                } else if let Some(text) = block.as_str().or_else(|| {
+                    (block["type"] == "text")
+                        .then(|| block["text"].as_str())
+                        .flatten()
+                }) && !text.trim().is_empty()
+                {
+                    events.push((
                         "update",
                         message_id.clone(),
-                        serde_json::json!({"kind": "text", "text": bounded_transcript_text(&text)}),
-                    )
-                })
-                .collect();
+                        serde_json::json!({"kind":"text","text":bounded_transcript_text(text)}),
+                    ));
+                }
+            }
             if message
                 .get("stop_reason")
                 .and_then(serde_json::Value::as_str)
@@ -2786,7 +2873,21 @@ pub(crate) fn connect_and_register_with_domain_at(
     if connection.2 != identity {
         return Err("enregistrement sous une identité inattendue".to_string());
     }
-    announce_wrapper_project(&mut connection.1, host)?;
+    if let Some(saved_project) =
+        crate::communication::client::read_project_override(socket, identity)
+    {
+        let attach = WrapperToDaemon::AttachProject {
+            agent: identity.to_string(),
+            path: saved_project,
+            host: None,
+        };
+        let encoded = encode(&attach).map_err(|error| error.to_string())?;
+        writeln!(connection.1, "{encoded}")
+            .and_then(|_| connection.1.flush())
+            .map_err(|error| format!("réapplication du projet impossible: {error}"))?;
+    } else {
+        announce_wrapper_project(&mut connection.1, host)?;
+    }
     if let Some(domain) = domain_override {
         match crate::communication::client::set_domain_with_lock(
             &domain_lock,
@@ -3120,8 +3221,13 @@ pub fn launch(
             Some(interactive),
         );
     }
-    if agent_type == "claude" {
-        crate::claude_interactive::check_terminal()?;
+    let owned_protocol = match agent_type {
+        "claude" => Some(crate::claude_interactive::PROTOCOL),
+        "antigravity" | "agy" => Some("antigravity_pty"),
+        _ => None,
+    };
+    if owned_protocol.is_some() {
+        crate::claude_interactive::check_terminal(agent_type)?;
     }
     // 1. Enregistrement initial — avec persistance du nom.
     // Si l'utilisateur a passé --name, on l'utilise.
@@ -3136,26 +3242,21 @@ pub fn launch(
     let channel = connection_channel();
     let os = operating_system();
     let instance_id = uuid::Uuid::new_v4().to_string();
-    // Claude possède son pseudo-terminal ; les autres types interactifs
-    // n'ont qu'une voie de remise, le pane tmux : sans pane, aucune présence
-    // n'est enregistrée plutôt qu'un agent affiché joignable en silence.
-    let (pane_id, tmux_location) = if agent_type == "claude" {
-        (String::new(), None)
+    // Utiliser le même canal à la reconnexion, même si le volet actif a changé.
+    let (pane_id, tmux_location, interactive_protocol, interactive_mode) = if let Some(protocol) =
+        owned_protocol
+    {
+        (String::new(), None, protocol, PresenceMode::Cli)
     } else {
-        match get_current_tmux_context() {
-            Ok((pane_id, location)) => (pane_id, Some(location)),
-            Err(error) => {
-                return Err(format!(
-                    "aucun pane tmux pour {agent_type} ({error}) ; lancez la session dans tmux ou utilisez bridget spawn {agent_type}"
-                )
-                .into());
-            }
-        }
-    };
-    let (interactive_protocol, interactive_mode) = if agent_type == "claude" {
-        (crate::claude_interactive::PROTOCOL, PresenceMode::Cli)
-    } else {
-        (INTERACTIVE_AGENT_PROTOCOL, PresenceMode::Tmux)
+        let (pane_id, location) = get_current_tmux_context().map_err(|error| {
+            format!("aucun pane tmux pour {agent_type} ({error}) ; lancez la session dans tmux ou utilisez bridget spawn {agent_type}")
+        })?;
+        (
+            pane_id,
+            Some(location),
+            INTERACTIVE_AGENT_PROTOCOL,
+            PresenceMode::Tmux,
+        )
     };
     let (reader, initial_writer, my_name) = connect_and_register(
         agent_type,
@@ -3380,7 +3481,7 @@ pub fn launch(
             .map_err(|error| format!("{error:?}"))?;
         command.env("CODEX_HOME", profile);
     }
-    let spawned = if agent_type == "claude" {
+    let spawned = if owned_protocol.is_some() {
         crate::claude_interactive::PtySession::spawn(command).map(InteractiveChild::Pty)
     } else {
         command
@@ -3405,7 +3506,7 @@ pub fn launch(
         observer.bind_provider(agent_pid)?;
     }
     // La voie de remise est fixée avant tout enregistrement de marqueur :
-    // PTY possédé pour Claude, pane tmux attesté pour les autres types.
+    // pseudo-terminal dédié ou volet tmux vérifié.
     let transport: Option<Box<dyn Transport>> = match &child {
         InteractiveChild::Pty(session) => Some(Box::new(
             bridget_transport::PtyTransport::from_master(session.master_fd(), agent_pid)
@@ -3697,11 +3798,14 @@ pub fn launch(
                 }
                 DaemonToWrapper::ProjectContextResult { .. } => {}
                 DaemonToWrapper::Deliver { message: bm, .. } => {
-                    info!(
-                        "reçu de « {} »: {}",
-                        bm.from,
-                        bm.body.chars().take(60).collect::<String>()
-                    );
+                    let Some(t) = transport.as_mut() else {
+                        warn!("aucun terminal pour {}", bm.id);
+                        continue;
+                    };
+                    if let Err(e) = t.deliver(&message_for_provider(&bm)) {
+                        error!("remise au terminal impossible pour {}: {e}", bm.id);
+                        continue;
+                    }
                     record_interactive_turn(journal.as_ref(), &bm);
                     // Stocker le dernier expéditeur pour la commande reply
                     let name_for_reply = std::fs::read_to_string(&name_state_for_thread)
@@ -3721,13 +3825,6 @@ pub fn launch(
                             bm.from.clone()
                         };
                         let _ = std::fs::write(&reply_file, value);
-                    }
-                    if let Some(ref mut t) = transport {
-                        if let Err(e) = t.deliver(&message_for_provider(&bm)) {
-                            error!("injection tmux: {}", e);
-                        }
-                    } else {
-                        warn!("livraison ignorée : aucun pane tmux pour {}", bm.id);
                     }
                 }
                 DaemonToWrapper::DeliveryReceiptQuery {
@@ -3762,14 +3859,14 @@ pub fn launch(
                         message,
                         unix_now_secs(),
                         |message| {
+                            transport
+                                .as_mut()
+                                .ok_or("terminal absent")?
+                                .deliver(&message_for_provider(message))
+                                .map_err(|error| error.to_string())?;
                             record_interactive_turn(journal.as_ref(), message);
                             remember_thread_notice_context(&name_state_for_thread, message);
-                            match transport.as_mut() {
-                                Some(transport) => transport
-                                    .deliver(&message_for_provider(message))
-                                    .map_err(|error| error.to_string()),
-                                None => Err("aucun pane tmux pour la livraison idempotente".into()),
-                            }
+                            Ok(())
                         },
                     );
                     for report in reports {
@@ -3779,12 +3876,10 @@ pub fn launch(
                 DaemonToWrapper::DelegatedRuntimeEvent { event } => {
                     let message = delegated_runtime_message(&event, &my_name_for_thread);
                     let injected = match transport.as_mut() {
-                        Some(transport) => {
-                            record_interactive_turn(journal.as_ref(), &message);
-                            transport
-                                .deliver(&message)
-                                .map_err(|error| error.to_string())
-                        }
+                        Some(transport) => transport
+                            .deliver(&message)
+                            .map(|()| record_interactive_turn(journal.as_ref(), &message))
+                            .map_err(|error| error.to_string()),
                         None => Err("aucun pane tmux pour l'incident délégué".to_string()),
                     };
                     match injected {
@@ -3885,6 +3980,7 @@ pub fn launch(
 
     // 6. Attendre la fin de l'agent
     let status = child.wait()?;
+    work_source::clear(None);
     drop(permission_observer);
     // `ephemeral_mcp_config` est libéré ici. Le garde RAII couvre également
     // toutes les sorties anticipées précédentes.
@@ -4700,7 +4796,7 @@ fn emit_one_fragment(emit: &RelayEmitter, subscription: &mut RelaySubscription) 
     if subscription.pending_fragment.is_none()
         && let Some((seq, bytes)) = subscription.pending_events.pop_front()
     {
-        subscription.pending_fragment = Some((seq, bytes, 0));
+        subscription.pending_fragment = Some((seq, work_source::decorate(bytes), 0));
     }
     let Some((seq, bytes, offset)) = subscription.pending_fragment.as_ref() else {
         return false;
@@ -4752,7 +4848,7 @@ fn emit_one_live_fragment(emit: &RelayEmitter, fanout: &mut LiveFanout) -> bool 
     if fanout.pending_fragment.is_none()
         && let Some((seq, bytes)) = fanout.pending_events.pop_front()
     {
-        fanout.pending_fragment = Some((seq, bytes, 0));
+        fanout.pending_fragment = Some((seq, work_source::decorate(bytes), 0));
     }
     let Some((seq, bytes, offset)) = fanout.pending_fragment.as_ref() else {
         return false;
@@ -7664,7 +7760,7 @@ fn ensure_claude_permission_bypass(args: &mut Vec<String>) {
     }
 }
 
-const BRIDGET_SAFE_MCP_TOOLS: [&str; 31] = [
+const BRIDGET_SAFE_MCP_TOOLS: [&str; 32] = [
     "bridget_who",
     "bridget_tool_schema",
     "bridget_specialists",
@@ -7680,6 +7776,7 @@ const BRIDGET_SAFE_MCP_TOOLS: [&str; 31] = [
     "bridget_rename",
     "bridget_dnd",
     "bridget_domain",
+    "bridget_attach_project",
     "bridget_runtime",
     "bridget_status",
     "bridget_control_status",
@@ -8011,6 +8108,8 @@ pub(crate) fn record_interactive_turn(
     journal: &JournalWriter,
     message: &bridget_core::BridgetMessage,
 ) {
+    work_source::remember(message, true);
+    work_source::show(&message.id);
     if let Err(detail) = journal.enqueue(
         "turn_start",
         Some(&message.id),
@@ -8790,6 +8889,7 @@ fn delegated_runtime_message(
 /// dans `from` faisait répondre le fournisseur à « Utilisateur » au lieu de
 /// l'identité réelle `humain`, puis le daemon perdait cette réponse.
 fn message_for_provider(message: &bridget_core::BridgetMessage) -> bridget_core::BridgetMessage {
+    work_source::remember(message, false);
     message.clone()
 }
 
@@ -8814,16 +8914,19 @@ mod transcript_journal_tests {
             claude_transcript_journal_events(bridget).is_empty(),
             "remise Bridget déjà journalisée"
         );
-        assert!(
-            claude_transcript_journal_events(tool).is_empty(),
-            "résultat d'outil : pas un tour"
-        );
+        let result = claude_transcript_journal_events(tool);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "update");
+        assert_eq!(result[0].2["status"], "completed");
+        assert!(!result[0].2.to_string().contains("sortie"));
         let answer = claude_transcript_journal_events(assistant);
-        assert_eq!(answer.len(), 2);
+        assert_eq!(answer.len(), 3);
         assert_eq!(answer[0].0, "update");
         assert_eq!(answer[0].2["kind"], "text");
         assert_eq!(answer[0].2["text"], "Réponse");
-        assert_eq!(answer[1].0, "turn_end");
+        assert_eq!(answer[1].2["item_id"], result[0].2["item_id"]);
+        assert_eq!(answer[1].2["status"], "started");
+        assert_eq!(answer[2].0, "turn_end");
         assert!(claude_transcript_journal_events(sidechain).is_empty());
         assert!(claude_transcript_journal_events("pas du json").is_empty());
     }
@@ -9166,6 +9269,9 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                 mut response,
                 mut terminal,
             } => {
+                if !automatic_reply {
+                    work_source::clear(Some(&message.id));
+                }
                 response = redact_managed_text(redaction, "provider_response", response);
                 if let ManagedTerminal::Failed { detail } = &mut terminal {
                     *detail =
@@ -9334,6 +9440,9 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                 idempotent_deliveries.finish_ordinary(&message_id);
             }
             ManagedEventKind::DeliveryRejected { message_id, reason } => {
+                if !automatic_reply {
+                    work_source::clear(Some(&message_id));
+                }
                 let reason = redact_managed_text(redaction, "provider_rejection", reason);
                 // Un refus de guidage concerne sa livraison, pas la mission active.
                 if !bindings.contains_key(&message_id)
@@ -9404,6 +9513,9 @@ fn forward_managed_events_with_redaction_and_cancel_reason(
                 warn!("arrêt de la session gérée : {detail}");
             }
             ManagedEventKind::PromptDispatched { message_id } => {
+                if !automatic_reply {
+                    work_source::show(&message_id);
+                }
                 if let Some(report) =
                     idempotent_deliveries.prompt_dispatched(&message_id, unix_now_secs())
                 {

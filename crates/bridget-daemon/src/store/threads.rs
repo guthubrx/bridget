@@ -2012,8 +2012,13 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.conn
             .execute(
-                "UPDATE thread_wakes SET state = 'pending', reason = ?3, last_attempt_at = ?4
-                 WHERE thread_id = ?1 AND agent_id = ?2 AND active_through_seq IS NULL",
+                "UPDATE thread_wakes SET
+                     state = CASE WHEN active_through_seq IS NULL THEN 'pending' ELSE state END,
+                     reason = ?3, last_attempt_at = ?4
+                 WHERE thread_id = ?1 AND agent_id = ?2
+                   AND (active_through_seq IS NULL OR
+                        (state='outcome_unknown' AND expires_at <= ?4 AND pending_seq > active_through_seq))
+                   AND (last_attempt_at IS NOT ?4 OR reason IS NOT ?3)",
                 params![thread_id, agent_id, reason, now],
             )
             .map_err(sql)?;

@@ -1,4 +1,4 @@
-//! Session Claude Code interactive sans tmux.
+//! Session interactive sous pseudo-terminal dédié.
 //!
 //! Le wrapper possède un pseudo-terminal : il y lance le fournisseur avec ce
 //! PTY pour terminal de contrôle, met le terminal de l'humain en mode brut,
@@ -27,12 +27,11 @@ const SIGNAL_TICK: Duration = Duration::from_millis(50);
 /// Tranche de relais entre les deux terminaux.
 const RELAY_CHUNK: usize = 16 * 1024;
 
-pub(crate) fn check_terminal() -> Result<(), String> {
+pub(crate) fn check_terminal(agent_type: &str) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(
-            "Claude interactif exige stdin et stdout sur un terminal ; utilisez bridget spawn claude pour un agent détaché"
-                .into(),
-        );
+        return Err(format!(
+            "Ouvrez {agent_type} avec stdin et stdout sur un terminal ou utilisez bridget spawn {agent_type} pour un agent détaché."
+        ));
     }
     Ok(())
 }
@@ -161,6 +160,13 @@ fn relay(from: RawFd, to: RawFd, stopping: Arc<AtomicBool>) {
         }
         if read == 0 {
             return;
+        }
+        if from == libc::STDIN_FILENO
+            && buffer[..read as usize]
+                .iter()
+                .any(|b| matches!(b, b'\r' | b'\n' | 3))
+        {
+            crate::wrapper::work_source::clear(None);
         }
         let mut offset = 0usize;
         while offset < read as usize {
@@ -369,7 +375,7 @@ mod tests {
         if io::stdin().is_terminal() && io::stdout().is_terminal() {
             return;
         }
-        let error = check_terminal().unwrap_err();
+        let error = check_terminal("claude").unwrap_err();
         assert!(error.contains("terminal"), "{error}");
         assert!(error.contains("bridget spawn claude"), "{error}");
     }

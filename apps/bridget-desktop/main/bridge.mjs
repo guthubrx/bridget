@@ -1,3 +1,6 @@
+import {scanSecrets} from '../renderer/secret-text.mjs'
+import {legacyTerminal,conversationId} from './terminal-presence.mjs'
+import {publicActivity} from './public-activity.mjs'
 import {contactHistory,journalTime} from './contact-history.mjs'
 import {LIMIT_RULE_IDS} from './limit-change.mjs'
 import {bodyBytes,checkTransport,directBodyBytes} from './text-transport.mjs'
@@ -384,6 +387,7 @@ export function publicEvents(entries,ref,rounds) {
   for(const entry of list(entries)){
     if(entry.message_id!==ref&&!rounds?.includes(entry.message_id))continue
     const p=entry.payload||{}
+    if(p.private||p.expired)continue
     const time=journalTime(entry.ts)
     const kind=entry.event==='update'?p.kind:entry.event
     let type,text,output,input
@@ -405,11 +409,20 @@ export function publicEvents(entries,ref,rounds) {
     }else if(kind==='refusal'&&p.text){
       type='note';text='Action refusée · '+raw(p.text)
     }else continue
+    const {step,caption}=entry.event==='update'?publicActivity(p):{}
+    if(caption){
+      if(!input&&p.name==='run_command'&&text!==caption&&text!==p.name)input=scanSecrets(text).text
+      text=caption
+    }
+    if(step!==undefined){
+      text='Mise à jour du plan'
+      if(step)output=step
+    }
     if(!text)continue
     const last=events.at(-1)
     if(type==='note'&&kind==='text'&&last?.kind==='text'){
       last.text+=text
-    }else events.push({type,kind,text,input,output,seq:entry.seq,time,failed:p.state==='failed'||['failed','declined'].includes(p.status),
+    }else events.push({type,kind,text,input,output,...(step!==undefined?{step}:{}),seq:entry.seq,time,failed:p.state==='failed'||['failed','declined'].includes(p.status),
       partial:!!(p.output_omitted||p.details_truncated||p.output_tail&&!p.output)})
   }
   return events
@@ -786,9 +799,10 @@ export class Bridge {
   // Une annonce de terminal est consultable sans devenir une adresse de remise.
   // L'annonce Git peut manquer quand le dépôt est né après le terminal.
   // Une fiche ou un nom ne suffisent jamais à autoriser la lecture.
-  async localTerminal(a){
+  async localTerminal(a,observe=false){
+    const legacy=observe&&legacyTerminal(a,localHost)
     if(!this.cacheRoot||a.host!==localHost||a.communication_project||!uuid(a.agent_id)||
-      !a.connection_id||a.mode!=='cli'||['operator','desktop'].includes(a.agent_type))return null
+      !a.connection_id||(!legacy&&a.mode!=='cli')||['operator','desktop'].includes(a.agent_type))return null
     const dir=join(this.cacheRoot,'agent-pids')
     const names=await readdir(dir).catch(()=>[])
     const matches=[]
@@ -798,13 +812,19 @@ export class Bridge {
         if(!stat.isFile()||stat.uid!==process.getuid()||stat.size>4096)continue
         const m=JSON.parse(await readFile(path,'utf8'))
         if(m.pid!==Number(pid)||!uuid(m.instance_id)||!Number.isSafeInteger(m.birth))continue
-        const name=join(this.cacheRoot,'agent-names','instance-'+m.instance_id)
-        if(m.name_file!==name||await realpath(name)!==name||(await readFile(name,'utf8')).trim()!==a.agent_id)continue
-        let cwd
+        const namesDir=join(this.cacheRoot,'agent-names')
+        const name=legacy&&/^[a-f0-9]{16}$/.test(m.name_file?.split('/').at(-1))
+          ?join(namesDir,m.name_file.split('/').at(-1)):join(namesDir,'instance-'+m.instance_id)
+        if(m.name_file!==name||await realpath(name)!==name)continue
+        const binding=await lstat(name)
+        if(!binding.isFile()||binding.uid!==process.getuid()||binding.size>128||(await readFile(name,'utf8')).trim()!==a.agent_id)continue
+        let cwd,conversation
         if(process.platform==='darwin'){
           const opt={timeout:1800,env:{...environment(),LC_ALL:'C'}}
           const listing=await run('/usr/sbin/lsof',['-a','-p',pid,'-d','cwd','-Fn'],opt)
           cwd=listing.match(/^n(\/[^\n]+)$/m)?.[1]
+          if(observe&&a.agent_type==='antigravity')
+            conversation=conversationId(await run('/bin/ps',['-ww','-p',pid,'-o','command='],opt))
           const stamp=await run('/bin/ps',['-p',pid,'-o','lstart='],opt)
           if(Date.parse(stamp.trim())!==Math.floor(m.birth/1e6)*1000)continue
         }else if(process.platform==='linux'){
@@ -812,7 +832,7 @@ export class Bridge {
           const proc=await readFile('/proc/'+pid+'/stat','utf8')
           if(Number(proc.slice(proc.lastIndexOf(')')+2).split(' ')[19])!==m.birth)continue
         }
-        if(cwd)matches.push({root:await realpath(cwd),instance:m.instance_id})
+        if(cwd&&(!legacy||conversation))matches.push({root:await realpath(cwd),instance:m.instance_id,...(conversation?{conversation}:{})})
       }catch{ /* Une présence périmée ne donne aucune autorité. */ }
     }
     return matches.length===1?matches[0]:null
@@ -830,15 +850,18 @@ export class Bridge {
     }
     const matches=[]
     for(const a of byId.values()){
-      if(a?.mode!=='cli'||['operator','desktop'].includes(a.agent_type)||!['busy','connected'].includes(a.state))continue
+      const legacy=legacyTerminal(a,localHost)
+      if((!legacy&&a?.mode!=='cli')||['operator','desktop'].includes(a.agent_type)||!['busy','connected'].includes(a.state))continue
       const name=cut(a.display_name,160)
       if(!fold(name).includes(q))continue
+      const local=legacy&&folders?await this.localTerminal(a,true):null
+      if(legacy&&folders&&!local)continue
       matches.push({address:a.agent_id,name,host:cut(a.host,80),busy:a.state==='busy',
         confirmed:!!(a.communication_project?.root&&a.communication_project.host),
         engine:cut(a.agent_type,48),model:cut(a.model,120),effort:cut(a.effort,32)})
       if(all&&folders){
         const reported=a.communication_project
-        const folder=reported?.host===localHost?reported.root:(await this.localTerminal(a))?.root
+        const folder=reported?.host===localHost?reported.root:(local||await this.localTerminal(a))?.root
         const choices=folder?projects.filter(row=>projectRoots(row).includes(folder)):[]
         matches.at(-1).project=choices.length===1?choices[0].id:null
       }else if(matches.length>=24)break
@@ -1065,7 +1088,25 @@ export class Bridge {
       }
     }
   }
-  async authorize(p,options){
+  async authorize(p,options,preview=null){
+    if(preview){
+      // La lecture de statut de cet envoi peut déjà porter le mandat complet.
+      // Aucun cache entre deux clics. Un poste lent garde le contrôle classique.
+      const {candidate,early,link}=preview
+      let timer,answer
+      try{
+        answer=await Promise.race([early,new Promise(resolve=>{timer=setTimeout(resolve,350)})])
+      }finally{clearTimeout(timer)}
+      const status=answer?.value,access=status?.desktop_access_v1
+      if(access?.operator_grant==='full'&&access.resume_task_id===true&&access.desktop_duration_v1===true&&
+        status.task_id===candidate.task&&status.child_agent_id===candidate.child&&
+        Number.isSafeInteger(status.round)&&status.round>0&&status.round===candidate.details.round&&
+        !this.stopping&&!link.closed&&this.links.get(p.identity)===link&&link.project.id===p.id&&
+        link.project.root===p.root&&this.store.pref('launch',null)){
+        this.assert(p)
+        return {full:true,resumable:true,desktopDuration:true,statusAccess:true}
+      }
+    }
     const rights=await this.patientRights(p)
     if(rights.full)return rights
     requireThat(!rights.pending,'Une autorisation reste à vérifier. Consultez le reçu. Le brouillon est conservé.')
@@ -1389,6 +1430,7 @@ export class Bridge {
     const gap=notices.some(n=>!String(n).startsWith('excerpt_limit:'))
     const turnObserved=result.entries.some(e=>e.message_id===ref&&
       (e.event==='turn_start'||e.event==='prompt_dispatched'))
+    if(!more&&!gap&&!probe)this.observeCollective?.(p.id,address,result.entries)
     const events=publicEvents(result.entries,ref)
     // Seuls les événements du tour concerné font avancer son horloge.
     let activityAt=0

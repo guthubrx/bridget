@@ -329,9 +329,26 @@ async function submitOffline({attempted,...params},station){
     throw error
   }
 }
-function invoke(name,params,station){
+// Seules ces consultations peuvent être refaites. Une écriture sans réponse
+// conserve la procédure de vérification du reçu, sans deuxième envoi.
+const peerOffline='Poste injoignable. La liaison avec le poste du fil a été interrompue.'
+export const lostPeer=error=>(error?.message??error)===peerOffline
+async function invoke(name,params,station){
+  try{return await invokeOnce(name,params,station)}
+  catch(error){
+    if(!lostPeer(error)||!['changes','tree','thread','subagents','agentDiscussions','stations'].includes(name)||loggingOut)throw error
+    await new Promise(resolve=>setTimeout(resolve,300))
+    if(loggingOut)throw error
+    try{return await invokeOnce(name,params,station)}
+    catch(second){
+      if(lostPeer(second))throw Object.assign(Error(peerOffline),{code:interruptedRead})
+      throw second
+    }
+  }
+}
+function invokeOnce(name,params,station){
   const retry=['stations','changes','tree','thread'].includes(name)
-  const reading=retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','readCode','diff','pieceThumb'].includes(name)||
+  const reading=retry||['overview','subagents','agentDiscussions','receipt','list','findMessages','steps','story','preview','previewAsset','readCode','diff','pieceThumb'].includes(name)||
     name==='gitCheckpoints'&&['list','diff'].includes(params?.action||'list')||
     name==='subscription'&&['refresh','details','policy','removable','removePreview'].includes(params.op)
   const timeoutMs=name==='receipt'&&params.submission?2000:['queueOffline','voiceFollow'].includes(name)?8000:0
@@ -817,7 +834,7 @@ export function adoptThread(row){
 }
 // Lecture des zones inactives. Ne pas alimenter les références d'écriture du poste courant.
 export function readOnStation(id,name,params={}){
-  if(!['thread','tree','markPicture','publicationInfo','receipt','preview','readCode','diff','codeReceipt','publication'].includes(name)&&
+  if(!['thread','tree','markPicture','publicationInfo','receipt','preview','previewAsset','readCode','diff','codeReceipt','publication'].includes(name)&&
     !(name==='gitCheckpoints'&&['list','diff'].includes(params?.action||'list')))throw Error('Cette zone est en lecture seule.')
   return onStation(id,name,params)
 }

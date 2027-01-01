@@ -576,6 +576,44 @@ mod native151_sql_trace_tests {
 /// suspendu à son réveil.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
 
+// Après une transition durable, demander au lecteur de relire son état.
+// Un seul signal en attente suffit pour toutes les missions. Le réveil ne
+// transporte aucun ordre et le contrôle périodique reste le filet de secours.
+fn notify_native_work(st: &DaemonState) {
+    if let Some(ready) = &st.result_slot_ready {
+        let _ = ready.try_send(());
+    }
+}
+
+fn wait_for_native_work(ready: &Receiver<()>, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !stop.load(Ordering::SeqCst) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match ready.recv_timeout(left.min(SHUTDOWN_POLL)) {
+            Ok(()) => return stop.load(Ordering::SeqCst),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    true
+}
+
+#[test]
+fn demarrage_notification_anticipates_poll_but_never_shutdown() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let stop = AtomicBool::new(false);
+    tx.try_send(()).unwrap();
+    let start = Instant::now();
+    assert!(!wait_for_native_work(&rx, &stop));
+    assert!(start.elapsed() < Duration::from_millis(500));
+    tx.try_send(()).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    assert!(wait_for_native_work(&rx, &stop));
+}
+
 /// Dort au plus `total`, en se réveillant pour voir si l'arrêt est demandé.
 ///
 /// Rend `true` quand l'arrêt est demandé : l'appelant doit alors SORTIR de sa
@@ -1402,6 +1440,7 @@ struct DaemonState {
     remote_start_reconciles: HashMap<String, (String, Receiver<()>)>,
     /// Rotation des réservations ; ne remplace aucune preuve de droits.
     dispatch_diagnostics: dispatch_diagnostics::Cache,
+    result_slot_ready: Option<mpsc::SyncSender<()>>,
     remote_result_reservation_last: Option<(String, Instant)>,
     /// Un seul travail réseau en vol ; résultat consommé sans attendre dans tick.
     remote_result_reservation: Option<Receiver<Result<Option<crate::delegation::Task>, String>>>,
@@ -6315,6 +6354,7 @@ impl DaemonState {
             remote_start_reconcile_last: None,
             remote_start_reconciles: HashMap::new(),
             dispatch_diagnostics: Default::default(),
+            result_slot_ready: None,
             remote_result_reservation_last: None,
             remote_result_reservation: None,
             worker_probe_connections: HashSet::new(),
@@ -8473,13 +8513,16 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
         })?;
 
     let st_reminder = state.clone();
+    let (ready, ready_rx) = mpsc::sync_channel(1);
+    st_reminder.lock().recover_poison().result_slot_ready = Some(ready);
     thread::spawn(move || {
+        let mut upkeep = native_delegation::DeferredCleanup::default();
         let mut long_turn_checked = Instant::now();
         loop {
             // Sortie sur arrêt : ce thread détient un clone de l'Arc d'état, et
             // l'état détient `managed_tx`. Tant qu'il boucle, le canal du
             // superviseur ne peut PAS se fermer et l'arrêt reste suspendu.
-            if sleep_until_shutdown(Duration::from_secs(1)) {
+            if wait_for_native_work(&ready_rx, &SHUTDOWN_REQUESTED) {
                 return;
             }
             let now = std::time::Instant::now();
@@ -8499,7 +8542,8 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
                 crate::usage_quotas::maybe_spawn_background_refresh(reg_path);
             }
             let tick_start = Instant::now();
-            let (stage, duration) = native_delegation::timed_tick(&st_reminder, tick_start);
+            let (stage, duration) =
+                native_delegation::timed_tick(&st_reminder, tick_start, Some(&mut upkeep));
             let tick_elapsed = tick_start.elapsed();
             get_metrics().record_native_tick_ms(tick_elapsed.as_millis() as u64);
             if tick_elapsed >= Duration::from_secs(5) {
@@ -12305,6 +12349,21 @@ fn provider_display_name(st: &DaemonState, sender: &str) -> Option<String> {
     }
 }
 
+// Même projection que l'annuaire pour une session de Bureau au nom générique.
+// L'instance et le projet doivent encore être ceux du demandeur.
+fn work_display_name(st: &DaemonState, sender: &str) -> Option<String> {
+    let name = provider_display_name(st, sender)?;
+    if name != "Agent" && !name.starts_with("Agent (") {
+        return Some(name);
+    }
+    let route = st.router.get_agent(sender)?;
+    let instance = st.conn_instances.get(&route.connection_id)?;
+    let scope =
+        crate::agent_profile::personal::project_scope(&agent_communication_project(st, sender)?)?;
+    desktop_address::session_label(st.store.connection(), sender, instance, &scope, &name)
+        .filter(|value| !claims_user_authority(value))
+}
+
 /// Projection de remise : l'appartenance est relue, aucun titre client ne fait
 /// autorité. Une erreur de lecture retire le titre sans bloquer la remise.
 /// O(log T + M), via thread_show existant ; M est borné à 16 membres.
@@ -12426,6 +12485,24 @@ fn dispatch_thread_wakes(
                 &candidate.thread_id,
                 &candidate.agent_id,
                 "capability_unavailable",
+                now_secs,
+            );
+            continue;
+        }
+        // Ces transports rangent les messages ordinaires jusqu'à la fin du
+        // tour. Ne pas consommer les deux minutes de remise dans leur file.
+        // Le prochain passage relit les membres et le dernier numéro demandé.
+        if st.presences.get(&instance).is_some_and(|p| {
+            p.state == "busy"
+                && matches!(
+                    p.transport.as_str(),
+                    "codex_app_server" | "claude_stream_json" | "acp"
+                )
+        }) {
+            let _ = st.store.thread_wake_defer(
+                &candidate.thread_id,
+                &candidate.agent_id,
+                "busy",
                 now_secs,
             );
             continue;
@@ -12597,7 +12674,9 @@ fn project_thread_wake(
     message.reply = false;
     message.origin = Some(bridget_core::MessageOrigin::System);
     message.intent = Some(bridget_core::MessageIntent::TriggerTurn);
-    message.deadline_at = Some(departure.expires_at.max(0) as u64);
+    // Les deux minutes limitent la remise (SendDelivery.expires_at).
+    // Laisser defer_idempotent_delivery fixer la durée normale du tour
+    // du destinataire, comme pour les autres messages sans échéance métier.
     message.thread_notice = Some(bridget_core::ThreadNotice {
         version: crate::threads::THREAD_NOTICE_VERSION,
         thread_id: departure.thread_id.clone(),
@@ -13116,9 +13195,15 @@ fn announce_communication_project_inner(
                         .get(conn_id)
                         .and_then(|id| st.presences.get(id))
                         .is_some_and(|p| {
-                            p.transport == "operator"
+                            (p.transport == "operator"
                                 && p.agent_type == "operator"
-                                && p.mode == Some(PresenceMode::Cli)
+                                && p.mode == Some(PresenceMode::Cli))
+                                || matches!(
+                                    p.mode,
+                                    Some(
+                                        PresenceMode::Cli | PresenceMode::Tmux | PresenceMode::Acp
+                                    )
+                                )
                         }))
                 || native_command.is_some())
             && owner
@@ -13256,7 +13341,9 @@ fn announce_communication_project_inner(
                 },
             );
         } else if foreign
-            && (source == CommunicationProjectSource::T3 || command_client(&st, conn_id, host))
+            && (source == CommunicationProjectSource::T3
+                || source == CommunicationProjectSource::Git
+                || command_client(&st, conn_id, host))
             && let Some(owner) = &owner
         {
             st.native_project_retries.insert(
@@ -13609,7 +13696,28 @@ fn advisor_project(
 /// « conseiller de l'utilisateur » ; un nom reçu du client est toujours remplacé.
 fn project_sender(st: &DaemonState, message: &mut bridget_core::BridgetMessage) {
     use bridget_core::MessageOrigin::{Human, System};
-    message.from_display_name = provider_display_name(st, &message.from);
+    // Une sollicitation peut attendre derrière un autre tour. Garder la
+    // séquence figée de la notification, jamais le dernier auteur du fil.
+    message.thread_requester = message.thread_notice.as_ref().and_then(|notice| {
+        if message.from != "bridget" || message.origin != Some(System) {
+            return None;
+        }
+        let author = st
+            .store
+            .connection()
+            .query_row(
+                "SELECT e.author_id FROM discussion_entries e
+             JOIN discussion_members m ON m.thread_id=e.thread_id AND m.agent_id=?3
+             WHERE e.thread_id=?1 AND e.seq=?2 AND e.author_id<>m.agent_id
+             AND EXISTS (SELECT 1 FROM json_each(e.notify_json, '$.targets') WHERE value=?3)",
+                rusqlite::params![notice.thread_id, notice.through_seq, message.to],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()?;
+        work_display_name(st, &author)
+    });
+    message.from_display_name =
+        work_display_name(st, &message.from).or_else(|| provider_display_name(st, &message.from));
     if message.origin.is_none() && sent_by_desktop_operator(st, message) {
         message.origin = Some(Human);
         message.from_display_name = Some("l’utilisateur".to_string());
@@ -15194,6 +15302,7 @@ fn handle_idempotent_send_with_result_authority(
     // une sollicitation.
     message.thread_notice = None;
     message.thread_display_title = None;
+    message.thread_requester = None;
     // Un client négocié sans identité propre parle comme humain, comme sur le
     // chemin de contrôle : l'étiquette humaine n'est pas une identité d'agent
     // que l'on emprunte. Toute autre attribution exige une preuve.
@@ -18236,6 +18345,8 @@ fn complete_remote_registration(st: &mut DaemonState, command_id: &str) {
             .register_connected(&record.lease, &record.lease.instance_id, unix_timestamp())
     {
         warn!("connexion worker natif non publiée: {error}");
+    } else {
+        notify_native_work(st);
     }
 }
 
@@ -20687,6 +20798,10 @@ fn handle_wrapper_message_with_peer(
 
         WrapperToDaemon::Domain { agent, domain } => {
             wrapper_dispatch::on_domain(agent, domain, conn_id, state)
+        }
+
+        WrapperToDaemon::AttachProject { agent, path, host } => {
+            wrapper_dispatch::on_attach_project(agent, path, host, conn_id, state)
         }
 
         WrapperToDaemon::Availability { agent, until_secs } => {

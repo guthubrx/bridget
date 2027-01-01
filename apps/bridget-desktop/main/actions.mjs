@@ -66,6 +66,17 @@ function routeChoice(options={}){
 function queuedChoice(options,after=null,context=null){
   return {after,context,model:modelChoice(options),route:routeChoice(options)}
 }
+// Seule la saisie peut reconnaître un arrêt en cours. La sortie de file
+// exige toujours le reçu concordant et la fin effective du tour.
+function stopForTurn(job,stop,pending=false){
+  if(!job?.task||!job.child||!Number.isSafeInteger(job.details?.round)||job.details.round<1)return false
+  if(!stop)return pending
+  if(stop.action!=='bridget_task_cancel'||stop.priority)return false
+  if(stop.stage==='emitted')return pending&&stop.payload?.task_id===job.task
+  const receipt=stop.value
+  return stop.stage==='received'&&receipt?.task_id===job.task&&receipt.child_agent_id===job.child&&
+    receipt.round===job.details.round&&['cancelling','cancelled'].includes(receipt.status)
+}
 function choiceMatches(choice,options){
   return !choice||(choice.route?choice.route===routeChoice(options):choice.model===modelChoice(options))
 }
@@ -543,11 +554,12 @@ export class Actions {
   async submit(q,wait=false){
     const start=performance.now()
     const queuedMs=q.held?Date.now()-q.held.created:undefined
+    const timings={}
     const trace=(state,error)=>this.tracer?.recordSubmission?.(q.key,state,{
       preparationMs:performance.now()-start,editorMs:q.editorMs,
-      queuedMs,error})
+      queuedMs,error,...timings})
     try{
-      const result=await this.send(q,wait)
+      const result=await this.send({...q,timings},wait)
       trace(result?.waiting?'queued':result?.pieceChoice?'choice':'submitted')
       return result
     }catch(error){
@@ -621,7 +633,7 @@ export class Actions {
     requireThat(text||files.length,'Écrivez un message ou ajoutez une pièce.')
     requireThat(held||delegating||q.inlineDraft===true||!f.draft.text||text===clean(f.draft.text),'Votre brouillon a changé. Vérifiez le message.')
     const followed=kind==='message'&&!held&&!q.scope&&enabled(store,project,'bridget')&&followedTurn(this.archive,f)
-    const currentJob=!held&&kind==='mission'&&store.one(`SELECT key,kind,payload FROM jobs
+    const currentJob=!held&&kind==='mission'&&store.one(`SELECT key,kind,payload,task,child,details FROM jobs
       WHERE thread=? AND kind='mission' AND json_extract(payload,'$.target')=?
       AND phase IN ('prepared','emitted','accepted','working','decision','paused') ORDER BY rowid DESC LIMIT 1`,f.id,f.target)
     const alternative=q.pieceChoice
@@ -630,6 +642,12 @@ export class Actions {
       q.version===f.version&&(q.reviewRoute===true||files.length&&q.reviewPieces===true)&&!opts.machine,staleChoice)
     const nextChoice=changesModel(currentJob,opts)?queuedChoice(opts,currentJob.key,f.handoff):null
     const immediate=q.immediate
+    // Dater la saisie avant la première attente. Une annulation ultérieure ne doit
+    // jamais autoriser d’anciens messages à partir.
+    const cancelKey=currentJob&&currentJob.key+':cancel'
+    const afterStop=currentJob&&!nextChoice&&!immediate&&!f.handoff&&!q.scope&&!store.waiting.has(f.id)&&
+      stopForTurn(currentJob,store.pref('action:'+cancelKey,null),this.decisions.has(cancelKey))
+      ?{key:currentJob.key,task:currentJob.task,child:currentJob.child,round:currentJob.details.round}:null
     const checkImmediate=()=>{
       const active=this.control(store.thread(f.id))
       requireThat(!held&&!delegating&&!beforeStop&&q.version===f.version&&
@@ -647,14 +665,19 @@ export class Actions {
     const supplement=q.supplement
     const checkSupplement=()=>{
       const active=this.control(store.thread(f.id))
+      // Le clic peut précéder la mise à jour du bouton Arrêter.
+      const stopping=afterStop&&active?.id===afterStop.key&&active.requested&&
+        supplement===JSON.stringify([afterStop.key,afterStop.task,afterStop.round,afterStop.child])
       requireThat(!immediate&&!held&&!delegating&&!beforeStop&&!q.scope&&f.handoff==null&&
-        q.version===store.getThread(f.id).version&&active?.supplement===supplement,
+        q.version===store.getThread(f.id).version&&(active?.supplement===supplement||stopping),
         'La réponse ou le brouillon a changé. Relisez le fil avant d’envoyer.')
       // Un ancien onglet peut encore proposer un guidage pour ce tour.
-      return active.queueOnly?null:active.id
+      // Un autre niveau d’effort ou dossier ne s’applique qu’au prochain tour.
+      if(active.queueOnly||currentJob&&routeChoice(currentJob.payload.options)!==routeChoice(opts))return null
+      return active.id
     }
     if(supplement)checkSupplement()
-    const enqueue=async pendingTask=>{
+    const enqueue=async (pendingTask,pendingTurn)=>{
       // La lecture peut rendre la main à une autre fenêtre. Revalider le
       // destinataire, les options et la saisie avant de les engager ensemble.
       const pending=this.queueCheck(project,f.id)
@@ -675,10 +698,11 @@ export class Actions {
             throw Error('Limite de '+n+' message'+(n>1?'s':'')+' en attente atteinte. Attendez une remise ou modifiez le seuil. Votre brouillon est conservé.')
           }
         }
-        if(supplement&&!pendingTask&&!files.length&&!nextChoice&&!store.waiting.has(f.id))
+        if(supplement&&!afterStop&&!pendingTask&&!files.length&&!nextChoice&&!store.waiting.has(f.id))
           guide=checkSupplement()
+        const choice=afterStop?{...queuedChoice(opts),afterStop}:nextChoice??(kind==='mission'?queuedChoice(opts):null)
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
-          deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask}:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
+          deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask,pendingTurn}:choice})
         // Une coupure avant l’ordre d’arrêt ne doit jamais convertir le geste en envoi ordinaire.
         if(immediate)store.waiting.mark(key,'held',immediateNote)
         if(nextChoice&&f.handoff!=null)store.run("UPDATE threads SET handoff='null' WHERE id=?",f.id)
@@ -895,12 +919,28 @@ export class Actions {
         }
         payload.args.body=rawBody
       }else{
-        const checks=this.bridge.authorize?.(project,opts)
-        // Ces trois lectures sont indépendantes. Un refus de droits passe d'abord.
-        const reads=Promise.all([this.bridge.catalogue(project,Boolean(attachment||alternative||beforeStop)),this.workspace.head(project)])
-        reads.catch(()=>{})
+        // Seule la lecture du tour de ce fil peut anticiper le contrôle des droits.
+        // Le service contrôle lui-même l'accès à la tâche. Aucune écriture anticipée.
+        const {timings={}}=q
+        const measure=async(field,read)=>{
+          const start=performance.now()
+          try{return await read()}
+          finally{timings[field]=(timings[field]??0)+performance.now()-start}
+        }
+        const candidate=kind==='mission'&&!wake&&!held&&!beforeStop&&!attachment&&!alternative&&
+          !retry&&!f.kairn?.share&&store.pref('reprise',false)&&lastTask(store,f,agent,opts,null)
+        const status=task=>measure('statusMs',()=>this.bridge.call(project,'bridget_task_status',{task_id:task},undefined,true))
+        const link=candidate&&this.bridge.links?.get(project.identity)
+        const early=candidate&&status(candidate.task).then(value=>({value,at:performance.now()}),()=>null)
+        const routes=()=>measure('routingMs',()=>Promise.all([
+          this.bridge.catalogue(project,Boolean(attachment||alternative||beforeStop)),this.workspace.head(project)]))
         const known=Boolean(store.pref('launch',null))
+        const checks=measure('rightsMs',()=>this.bridge.authorize?.(project,opts,
+          known&&link?{candidate,early,link}:null))
+        const reads=candidate?null:routes()
+        reads?.catch(()=>{})
         const rights=await checks
+        if(rights?.statusAccess)timings.statusAccess=true
         // L'accès du poste vient d'être appris : repartir des réglages à jour, une fois.
         if(!again&&Boolean(store.pref('launch',null))!==known)return this.#prepare(q,wait,true,beforeStop)
         const linked=f.kairn?.share&&enabled(store,project,'kairn')
@@ -926,21 +966,30 @@ export class Actions {
         // Éviter de toucher à une session encore ouverte si sa machine ne peut
         // de toute façon pas recevoir le fichier. Confirmer le choix au second clic.
         const unavailable=attachment&&original&&original!==localHost&&paired?.(original)!==true
-        const pendingTask=held?.next_choice?.pendingTask
+        const {pendingTask,pendingTurn}=held?.next_choice||{}
+        if(pendingTurn)requireThat(pendingTask&&pendingTurn.key===last?.key&&pendingTurn.child===last.child&&
+          pendingTurn.round===last.details.round,staleChoice)
         if(pendingTask)requireThat(last?.task===pendingTask&&!unavailable&&rights?.resumable===true,staleChoice)
-        const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true,Boolean(pendingTask)):null
+        const same=early&&rights?.resumable===true&&last?.key===candidate.key&&last.task===candidate.task&&last.child===candidate.child
+        const preview=same?await early:null
+        // Une réponse ancienne ou négative ne décide jamais d’une reprise ou d’un arrêt.
+        const fresh=preview?.value?.continuable===true&&performance.now()-preview.at<1000&&
+          preview.value.child_agent_id===last.child&&preview.value.round===last.details.round
+        const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true,
+          Boolean(pendingTask),pendingTurn,status,fresh?preview.value:null):null
         if(continuation?.route==='waiting'){
           requireThat(!immediate&&!alternative&&!q.scope&&!beforeStop&&!q.priority&&!wake&&!retry&&!f.handoff,
             'La session précédente reste active. Aucun départ. Vérifiez son activité avant de reprendre.')
-          if(!held)return enqueue(last.task)
+          if(!held)return enqueue(last.task,continuation.pendingTurn)
           requireThat(held.id===key&&permitted()&&lastTask(store,read(),agent,opts,payload.reference)?.task===last.task,staleChoice)
           store.waiting.mark(key,'held')
           this.waitForSession(held)
           return {waiting:key,thread:f.id}
         }
-        if(pendingTask)requireThat(['resume','isolate'].includes(continuation?.route),staleChoice)
+        if(pendingTask)requireThat(['resume','isolate'].includes(continuation?.route)||
+          pendingTurn&&continuation?.route==='continue',staleChoice)
         const route=continuation?.route
-        const [models,head]=route==='continue'?[[],null]:await reads
+        const [models,head]=route==='continue'?[[],null]:await (reads??routes())
         const plan=deliveryPlan(opts,models,head,{original,paired,attachment,resume:route==='resume',
           pieceHost:retry?originalJob.payload.pieceHost:undefined})
         if(alternative)requireThat(plan.blocked&&alternative.after===last?.key&&plan.destination&&
@@ -1108,17 +1157,18 @@ export class Actions {
   }
   // « continue » : l'agent est encore éveillé. « resume » : il dort, Bridget
   // rouvre sa conversation. Sinon, un nouvel agent reçoit un résumé.
-  async continuation(project,last,resumable,pending=false){
+  async continuation(project,last,resumable,pending=false,pendingTurn,status,preview){
     if(!resumable)return last.phase==='finished'&&last.details.available?{route:'continue'}:null
     const read=async()=>{
       const note='Impossible de confirmer l’état de la session précédente. Aucun nouveau départ. Le message reste dans le brouillon ou la file.'
       let value
-      try{value=await this.bridge.call(project,'bridget_task_status',{task_id:last.task})}
+      try{value=await status(last.task)}
       catch{throw Error(note)}
       requireThat(value?.task_id===last.task&&(!pending||last.child&&value.child_agent_id===last.child),note)
+      if(pendingTurn)requireThat(value.round===pendingTurn.round&&value.status==='result_available',note)
       return value
     }
-    const live=await read()
+    const live=preview?.task_id===last.task?preview:await read()
     if(live.continuable===true)return {route:'continue'}
     const stopped=v=>v.factual_summary?.stop_confirmed===true&&!v.idle_deadline_at
     const routeFor=value=>{
@@ -1141,6 +1191,14 @@ export class Actions {
         live.continuation?.code==='keep_alive_ended'&&live.continuation.status==='closed'&&
         last.phase==='finished'&&last.child&&live.child_agent_id===last.child)return {route:'waiting'}
       return {route:routeFor(await waitForStop(live))}
+    }
+    // Une présence incertaine ne vaut ni arrêt ni autorisation de relance.
+    // Conserver la clé et la ronde tant que le même poste ne répond pas.
+    if(last.phase==='finished'&&live.status==='result_available'&&live.continuable===false&&
+      last.child&&live.child_agent_id===last.child&&Number.isSafeInteger(live.round)&&
+      live.round>0&&live.round===last.details.round&&live.continuation?.status==='unconfirmed'&&
+      ['remote_execution_unconfirmed','local_child_unconfirmed','continuation_state_unavailable'].includes(live.continuation.code)){
+      return {route:'waiting',pendingTurn:{key:last.key,child:last.child,round:live.round}}
     }
     const releasable=v=>v.status==='result_available'&&v.continuable===false&&
       ['round_limit','idle_deadline_elapsed','remote_execution_ended'].includes(v.continuation?.code)
@@ -1312,7 +1370,7 @@ export class Actions {
     // Une réouverture locale ne prouve pas la réactivation du destinataire.
     // Conserver la file au repos, y compris si le poste redémarre entre les deux.
     if(!force&&this.bridge?.trackingPending?.(store.must('agents',f.target)))return
-    const last=store.one("SELECT key,phase,details,task FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
+    const last=store.one("SELECT key,phase,details,task,child FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
     if(!force&&reserved){
       if(last?.key!==localStop.id||last.phase!=='cancelled'||last.details.localInterruption!==true||row.note!==stoppingNote||
         localStop.priority.stamp!==this.priorityStamp(row)){
@@ -1335,7 +1393,17 @@ export class Actions {
       this.emit({type:'text',thread})
       return
     }
-    const transition=Boolean(last&&(choice?.after===last.key||stop?.priority))
+    const expected=choice?.afterStop
+    const sameStop=expected&&expected.key===last?.key&&expected.task===last.task&&expected.child===last.child&&
+      expected.round===last.details.round&&stopForTurn(last,stop)
+    // La fin peut arriver avant le reçu. intervene réexamine la file en sortant.
+    if(!force&&expected&&expected.key===last?.key&&this.decisions.has(last.key+':cancel'))return
+    if(!force&&expected&&!sameStop){
+      store.waiting.mark(row.id,'held','La session a changé. Vérifiez le message avant de l’envoyer.')
+      this.emit({type:'text',thread})
+      return
+    }
+    const transition=Boolean(last&&(sameStop||choice?.after===last.key||stop?.priority))
     const stopped=transition&&last.phase==='cancelled'&&stop?.stage==='received'&&stop.value?.task_id===last.task&&
       (!last.details.round||stop.value.round===last.details.round)&&
       ['cancelled','cancelling'].includes(stop.value?.status)

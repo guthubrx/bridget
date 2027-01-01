@@ -1094,3 +1094,274 @@ test('un rapport de branche ne force pas l’arrêt d’une session encore dispo
   assert.equal(call,'bridget_task_continue')
   assert.equal(args.task_id,s_task(b,first))
 })
+
+async function uncertainSession(t,code='remote_execution_unconfirmed',options){
+  const b=bench(t,options)
+  b.sim.extra={round:3}
+  const first=await b.send('Un')
+  await b.finish(first)
+  b.sim.guard=true
+  b.sim.extra={round:3,continuation:{status:'unconfirmed',code},factual_summary:{stop_confirmed:false}}
+  const key=randomUUID(),text='Suite après vérification'
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text,files:[]})
+  const request={key,thread:b.f.id,target:b.f.target,text,version:b.s.getThread(b.f.id).version}
+  const receipt=await b.actions.submit(request)
+  assert.equal(receipt.waiting,key)
+  assert.equal(b.s.waiting.first(b.f.id).text,text)
+  assert.equal(b.s.getThread(b.f.id).draft.text,'')
+  assert.equal(b.started().length,1)
+  return {...b,first,key}
+}
+for(const code of ['remote_execution_unconfirmed','local_child_unconfirmed','continuation_state_unavailable']){
+  test('présence tardive, la même ronde reçoit le message une seule fois '+code,async t=>{
+    const b=await uncertainSession(t,code)
+    await until(()=>b.calls.filter(([name])=>name==='bridget_task_status').length>5)
+    b.sim.awake=true
+    b.sim.extra={round:3,continuation:{status:'eligible',code:'continuation_requires_recheck'}}
+    b.actions.resumeWaiting()
+    await until(()=>b.started().length===2)
+    assert.equal(b.started()[1][0],'bridget_task_continue')
+    assert.equal(b.started()[1][1].request_id,b.key)
+    assert.equal(b.started()[1][1].task_id,b.first.task)
+    assert.equal(b.s.waiting.list(b.f.id).length,0)
+    assert.ok(!b.calls.some(([name])=>['desktop_release_idle','bridget_task_cancel'].includes(name)))
+  })
+}
+for(const change of [{round:4},{child_agent_id:randomUUID()}]){
+  test('présence tardive, la reprise refuse un changement de '+Object.keys(change)[0],async t=>{
+    const b=await uncertainSession(t)
+    b.sim.awake=true
+    b.sim.extra={round:3,...change}
+    await until(()=>b.s.waiting.first(b.f.id)?.note)
+    assert.equal(b.started().length,1)
+    assert.equal(b.s.waiting.first(b.f.id).id,b.key)
+  })
+}
+test('après redémarrage, attendre la preuve d’arrêt puis rouvrir une seule fois la conversation',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-garde-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const file=join(dir,'desktop.db')
+  const b=await uncertainSession(t,'remote_execution_unconfirmed',{file})
+  b.s.close()
+  const store=new Store(file)
+  t.after(()=>store.close())
+  const actions=new Actions({store,bridge:b.actions.bridge,workspace:b.actions.workspace,emit:()=>{}})
+  actions.pause=2
+  const before=b.calls.length
+  actions.resumeWaiting()
+  await until(()=>b.calls.slice(before).filter(([name])=>name==='bridget_task_status').length>=2)
+  assert.equal(b.started().length,1)
+  b.sim.guard=false
+  b.sim.extra={round:3,factual_summary:{stop_confirmed:true}}
+  actions.resumeWaiting()
+  actions.resumeWaiting()
+  await until(()=>store.job(b.key)?.phase==='working')
+  assert.equal(b.started().length,2)
+  assert.equal(b.started()[1][1].resume_task_id,b.first.task)
+  assert.equal(b.started()[1][1].request_id,b.key)
+  assert.equal(store.waiting.list(b.f.id).length,0)
+})
+
+test('départ direct : le contrôle du dernier tour passe avant le suivi et recouvre les droits',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.sim.awake=true
+  b.s.setPref('reprise',true)
+  const {bridge,workspace}=b.actions
+  const checks=[],calls=[]
+  const call=bridge.call
+  bridge.call=async(p,name,args,before,urgent)=>{
+    if(name==='bridget_task_status')checks.push([args.task_id,urgent])
+    return call(p,name,args,before)
+  }
+  bridge.catalogue=async()=>{calls.push('catalogue');return []}
+  workspace.head=async()=>{calls.push('head');return head}
+  let grant
+  bridge.authorize=()=>new Promise(resolve=>{grant=resolve})
+  const pending=b.send('Deux')
+  await until(()=>grant)
+  const before=checks.slice(),starts=b.started().length
+  grant({resumable:true})
+  await pending
+  assert.deepEqual(before,[[first.task,true]])
+  assert.equal(starts,1)
+  assert.deepEqual(calls,[])
+  assert.equal(checks.length,1)
+  assert.equal(b.started().at(-1)[0],'bridget_task_continue')
+})
+test('un refus de droits gagne même si la lecture du tour échoue',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.s.setPref('reprise',true)
+  b.actions.bridge.authorize=async()=>{throw Error('droits refusés')}
+  b.actions.bridge.call=async()=>{throw Error('lecture refusée')}
+  await assert.rejects(b.send('Deux'),/droits refusés/)
+  assert.equal(b.started().length,1)
+})
+test('une lecture anticipée d’un autre tour exige un contrôle frais avant de continuer',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.s.setPref('reprise',true)
+  const {bridge}=b.actions,call=bridge.call
+  let reads=0
+  bridge.call=async(p,name,args)=>{
+    const value=await call(p,name,args)
+    if(name==='bridget_task_status'&&++reads===1)return {...value,round:99,continuable:true}
+    return value
+  }
+  await b.send('Deux')
+  assert.equal(reads,2)
+  assert.equal(b.started().at(-1)[0],'bridget_auto_delegate')
+  assert.equal(b.started().at(-1)[1].resume_task_id,first.task)
+})
+
+for(const incident of ['aucun','avant arrêt','sans reçu','autre agent','autre tour','reçu remplacé']){
+  test('nouveau message pendant la confirmation de l’arrêt : '+incident,async t=>{
+    const b=bench(t)
+    b.sim.extra={round:1}
+    const first=await b.send('Un'),pref='action:'+first.key+':cancel'
+    const receipt={action:'bridget_task_cancel',stage:'received',value:{task_id:first.task,
+      child_agent_id:first.child,round:1,status:'cancelling'}}
+    const received=structuredClone(receipt)
+    if(incident==='sans reçu')received.stage='emitted'
+    if(incident==='autre agent')received.value.child_agent_id=randomUUID()
+    if(incident==='autre tour')received.value.round=2
+    if(incident!=='avant arrêt')b.s.setPref(pref,received)
+    await b.send('Deux')
+    const row=b.s.waiting.first(b.f.id)
+    assert.ok(row)
+    assert.equal(b.started().length,1)
+    if(incident==='reçu remplacé')receipt.value.child_agent_id=randomUUID()
+    b.s.setPref(pref,receipt)
+    b.sim.status='cancelled'
+    await b.actions.inspect(first.key)
+    await until(()=>b.s.job(first.key).phase==='cancelled')
+    await b.actions.releaseNext(b.f.id,false)
+    if(incident==='aucun'){
+      await until(()=>b.started().length===2)
+      assert.equal(b.started()[1][1].resume_task_id,first.task)
+      assert.equal(b.started()[1][1].request_id,row.id)
+      await b.actions.releaseNext(b.f.id,false)
+      assert.equal(b.started().length,2)
+      assert.equal(b.s.waiting.has(b.f.id),false)
+    }else{
+      assert.equal(b.started().length,1)
+      assert.equal(b.s.waiting.first(b.f.id).id,row.id)
+    }
+  })
+}
+test('arrêt confirmé pendant la lecture de la file, une seule reprise sans second clic',async t=>{
+  const b=bench(t)
+  b.sim.extra={round:1}
+  const first=await b.send('Un')
+  b.s.setPref('action:'+first.key+':cancel',{action:'bridget_task_cancel',stage:'received',
+    value:{task_id:first.task,child_agent_id:first.child,round:1,status:'cancelling'}})
+  let resume
+  b.actions.queueCheck=()=>new Promise(resolve=>{resume=resolve})
+  const pending=b.send('Deux')
+  await until(()=>resume)
+  b.sim.status='cancelled'
+  await b.actions.inspect(first.key)
+  await until(()=>b.s.job(first.key).phase==='cancelled')
+  resume(null)
+  await pending
+  await until(()=>b.started().length===2)
+  assert.equal(b.started()[1][1].resume_task_id,first.task)
+  assert.equal(b.s.waiting.has(b.f.id),false)
+})
+
+test('un arrêt en transit attend le reçu du même tour avant de libérer le nouvel envoi',async t=>{
+  const b=bench(t)
+  b.sim.extra={round:1}
+  const first=await b.send('Un')
+  const call=b.actions.bridge.call
+  let confirm
+  b.actions.bridge.call=(p,name,args)=>name==='bridget_task_cancel'?
+    new Promise(resolve=>{confirm=()=>resolve({task_id:first.task,child_agent_id:first.child,round:1,status:'cancelled'})}):
+    call(p,name,args)
+  const stop=b.actions.intervene(first.key,'cancel')
+  await until(()=>confirm)
+  await b.send('Deux')
+  const row=b.s.waiting.first(b.f.id)
+  b.sim.status='cancelled'
+  await b.actions.inspect(first.key)
+  await b.actions.releaseNext(b.f.id,false)
+  assert.equal(b.started().length,1)
+  assert.equal(b.s.waiting.first(b.f.id).note,'')
+  confirm()
+  await stop
+  await until(()=>b.started().length===2)
+  assert.equal(b.started()[1][1].request_id,row.id)
+  assert.equal(b.s.waiting.has(b.f.id),false)
+})
+
+test('une saisie pendant le contrôle initial de l’arrêt ne guide pas le travail abandonné',async t=>{
+  const b=bench(t)
+  b.sim.extra={round:1}
+  const first=await b.send('Un')
+  const call=b.actions.bridge.call
+  let proceed
+  b.actions.bridge.call=async(p,name,args)=>{
+    if(name==='bridget_task_cancel')return {task_id:first.task,child_agent_id:first.child,round:1,status:'cancelling'}
+    if(name==='bridget_task_status'&&!proceed)await new Promise(resolve=>{proceed=resolve})
+    return call(p,name,args)
+  }
+  const stop=b.actions.stop(b.f.id,first.key)
+  await until(()=>proceed)
+  const {supplement}=b.actions.control(b.s.thread(b.f.id))
+  const key=randomUUID()
+  const result=await b.actions.send({key,thread:b.f.id,target:b.f.target,version:b.s.getThread(b.f.id).version,text:'Deux',supplement})
+  assert.equal(result.waiting,key)
+  assert.equal(result.problem,undefined)
+  proceed()
+  await stop
+  await b.actions.inspect(first.key) // La lecture déclenchée par l’arrêt voit encore le travail en cours.
+  assert.equal(b.started().length,1)
+  b.sim.status='cancelled'
+  await b.actions.inspect(first.key)
+  await until(()=>b.started().length===2)
+  assert.equal(b.started()[1][1].request_id,key)
+})
+
+for(const incident of ['aucun','ancien service','autre tâche','autre tour','autre agent','droit retiré','liaison remplacée']){
+  test('le statut du tour renseigne le droit courant, sans le conserver : '+incident,async t=>{
+    const b=bench(t)
+    b.sim.extra={round:1}
+    const first=await b.send('Un')
+    await b.finish(first)
+    b.sim.awake=true
+    const s=b.s,p=s.must('projects',b.f.project)
+    s.setPref('reprise',true)
+    s.setPref('launch',{time:Date.now()})
+    const link={project:p,opened:Date.now()-10000},bridge=new Bridge({store:s,emit:()=>{}})
+    bridge.links.set(p.identity,link)
+    const calls=[]
+    const call=b.actions.bridge.call
+    bridge.call=async(project,name,args)=>{
+      calls.push(name)
+      if(name==='bridget_capabilities')return {operator_grant:'none'}
+      const result=await call(project,name,args)
+      if(name!=='bridget_task_status')return result
+      if(incident==='ancien service')return result
+      if(incident==='autre tâche')result.task_id=randomUUID()
+      if(incident==='autre tour')result.round++
+      if(incident==='autre agent')result.child_agent_id=randomUUID()
+      if(incident==='liaison remplacée')bridge.links.set(p.identity,{project:p})
+      result.desktop_access_v1={operator_grant:incident==='droit retiré'?'none':'full',resume_task_id:true,desktop_duration_v1:true}
+      return result
+    }
+    b.actions.bridge=bridge
+    if(incident==='aucun'){
+      await b.send('Deux')
+      assert.deepEqual(calls,['bridget_task_status','bridget_task_continue'])
+      assert.equal(b.started().length,2)
+      bridge.links.clear()
+      await assert.rejects(bridge.authorize(p,{access:'edit'}),/droit/)
+      assert.equal(calls.at(-1),'bridget_capabilities')
+    }else{
+      await assert.rejects(b.send('Deux'),/droit/)
+      assert.equal(b.started().length,1)
+      assert.equal(calls.at(-1),'bridget_capabilities')
+    }
+  })
+}

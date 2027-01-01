@@ -264,6 +264,20 @@ fn contexte_tmux_exige_pane_et_localisation() {
 }
 
 #[test]
+fn tmux_rejette_un_volet_ou_un_terminal_etranger() {
+    use std::os::unix::fs::MetadataExt;
+    let result = "%42\tatelier:1.2\t/dev/null\n";
+    let device = std::fs::metadata("/dev/null").unwrap().rdev();
+    assert!(verified_tmux_context(result, "%43", device).is_err());
+    assert!(verified_tmux_context(result, "%42", device + 1).is_err());
+    assert!(verified_tmux_context("%42\tatelier:1.2", "%42", device).is_err());
+    assert_eq!(
+        verified_tmux_context(result, "%42", device).unwrap().0,
+        "%42"
+    );
+}
+
+#[test]
 fn chemin_transcript_claude_suit_le_slug_du_cwd() {
     assert_eq!(
         claude_transcript_directory(
@@ -904,6 +918,7 @@ fn spec091_politique_mcp_reste_octet_pour_octet_stable() {
             "bridget_rename={approval_mode=\"approve\"},",
             "bridget_dnd={approval_mode=\"approve\"},",
             "bridget_domain={approval_mode=\"approve\"},",
+            "bridget_attach_project={approval_mode=\"approve\"},",
             "bridget_runtime={approval_mode=\"approve\"},",
             "bridget_status={approval_mode=\"approve\"},",
             "bridget_control_status={approval_mode=\"approve\"},",
@@ -971,6 +986,7 @@ fn spec094_codex_autorise_exactement_les_outils_de_communication_surs() {
         "bridget_rename",
         "bridget_dnd",
         "bridget_domain",
+        "bridget_attach_project",
         "bridget_runtime",
         "bridget_status",
         "bridget_control_status",
