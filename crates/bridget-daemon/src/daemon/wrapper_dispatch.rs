@@ -1929,6 +1929,7 @@ pub(super) fn on_send(
     // Session 102 : aucune notice de fil ne vient d'un client.
     bridge_msg.thread_notice = None;
     bridge_msg.thread_display_title = None;
+    bridge_msg.thread_requester = None;
     eprintln!(
         "[BRIDGET] Send de {}: to={}, body={}",
         conn_id,
