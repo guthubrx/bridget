@@ -421,3 +421,69 @@ test('363 - une pièce directe accompagne son profil par blocs uniquement sur un
   await dest.verifySource(file.id)
   assert.equal(dest.directSource(file.id).digest,w.directSource(file.id).digest)
 })
+
+test('382 - un résultat sans preuve d’arrêt du même tour bloque le changement de poste',async t=>{
+  const {a,b,plan,cut}=await setup(t)
+  const agent=a.store.agent(a.p.id,{kind:'auto',name:'Pilote'})
+  const f=a.store.newThread(agent.id)
+  plan.agent=agent.id
+  const key=randomUUID(),task=randomUUID(),child=randomUUID()
+  a.store.begin({key,kind:'mission',payload:{target:agent.id},thread:f.id,version:0,text:'Vérifier le quai'})
+  a.store.claim(key)
+  a.store.progress(key,'finished',{task,child,body:'Résultat conservé.',details:{round:2,available:true}})
+  b.store.editProject(b.p.id,{settings:{bridget:true}})
+  b.station.service.bridge.authorize=async()=>({})
+  const receipt={task_id:task,child_agent_id:child,round:2,status:'result_available',factual_summary:{stop_confirmed:false}}
+  a.station.service.bridge.call=async(_p,name,args)=>{
+    assert.equal(name,'bridget_task_status')
+    assert.deepEqual(args,{task_id:task})
+    return receipt
+  }
+  await assert.rejects(a.call('prepareTransfer',plan),/arrêt/)
+  receipt.factual_summary.stop_confirmed=true
+  assert.equal((await a.call('prepareTransfer',plan)).status,'ready')
+  receipt.round=3
+  await assert.rejects(a.call('commitTransfer',plan),/arrêt/)
+  assert.equal((await b.call('tree')).agents.length,0)
+  receipt.round=2
+  cut.lost='activate'
+  await assert.rejects(a.call('commitTransfer',plan),/réponse perdue/)
+  await assert.rejects(a.call('abortTransfer',plan),/déjà cédé/)
+  cut.lost=''
+  assert.equal((await a.call('resumeTransfer',plan)).status,'done')
+  assert.equal(b.store.thread(f.id).messages.at(-1).body,'Résultat conservé.')
+  assert.equal(b.store.job(key).payload.transferred,true)
+  assert.equal(b.store.one('SELECT generation FROM profile_address_changes WHERE profile=?',agent.id).generation,1)
+  assert.equal(b.store.pref('personalAddress:'+agent.id,null),null)
+  const back={...plan,id:randomUUID(),generation:1,station:a.id,destination:a.p.id}
+  a.store.editProject(a.p.id,{settings:{bridget:true}})
+  a.station.service.bridge.authorize=async()=>({})
+  b.station.service.bridge.call=async()=>assert.fail('Un reçu importé ne désigne pas une session sur ce poste.')
+  assert.equal((await b.call('prepareTransfer',back)).status,'ready')
+  assert.equal((await b.call('abortTransfer',back)).status,'aborted')
+  assert.equal(b.store.one('SELECT generation FROM profile_address_changes WHERE profile=?',agent.id).generation,2)
+  assert.equal(b.store.thread(f.id).messages.length,2)
+})
+
+test('382 - le contact de terminal sans projet reste vérifiable, une coupure ne vaut pas retrait',async t=>{
+  const {a,b,plan}=await setup(t)
+  const address=randomUUID(),agent=a.store.agent(a.p.id,{kind:'contact',name:'Terminal',address})
+  const f=a.store.newThread(agent.id)
+  plan.agent=agent.id
+  b.store.editProject(b.p.id,{settings:{bridget:true}})
+  b.station.service.bridge.directory=async()=>[{address,state:'connected'}]
+  const bridge=a.station.service.bridge
+  let connected=true
+  bridge.directory=async(_p,all,age,recipient)=>all&&age===0&&recipient===address&&connected?[{address,state:'connected'}]:[]
+  bridge.questions=async()=>[]
+  bridge.read=async()=>({total_active:0,items:[]})
+  assert.equal((await a.call('prepareTransfer',plan)).status,'ready')
+  connected=false
+  await assert.rejects(a.call('commitTransfer',plan),/occupé|disponibilité/)
+  assert.equal((await b.call('tree')).agents.length,0)
+  connected=true
+  assert.equal((await a.call('commitTransfer',plan)).status,'done')
+  assert.equal(b.store.getThread(f.id).agent,agent.id)
+  assert.equal(b.store.must('agents',agent.id).address,address)
+  assert.equal(b.store.one('SELECT count(*) n FROM jobs').n,0)
+})

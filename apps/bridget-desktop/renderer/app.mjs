@@ -286,7 +286,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
     }
   }
   if(!f&&id){
-    const reqParams={id,restoring,compactEvents:true,...(link||passage?{around:link?.message||passage||null}:panePage(id))}
+    const reqParams={id,restoring,compactEvents:true,terminal:true,...(link||passage?{around:link?.message||passage||null}:panePage(id))}
     try{f=await api.thread(reqParams)}
     catch(err){
       if(browser&&!link&&!passage&&stations?.outboxOwner&&current?.id){
@@ -532,6 +532,12 @@ function changed(e){
 }
 let lastStallToastAt=0
 async function incoming(e){
+  if(e?.type==='terminal-change'){
+    for(const panel of document.querySelectorAll('.contactHistory')){
+      if(panel.dataset.contact===e.contact||!e.contact&&e.station)panel.dispatchEvent(new Event('terminal-refresh'))
+    }
+    return
+  }
   if(e?.type==='vault-request')return vaultNotice()
   if(sharing()&&['shortcut','open-thread'].includes(e?.type))return
   tileEvent(e)

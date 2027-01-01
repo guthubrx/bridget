@@ -301,6 +301,9 @@ export function quotaRoute(options,models,source,head,selected=null){
   if(!['A','B','C','S'].includes(tier)||tier==='S'&&!samePremium||origin.some(m=>m.tier!==tier))return null
   const at=seconds()
   const empty=origin.filter(m=>m.empty&&!m.stale&&m.quotaGroup&&m.validUntil>at)
+  // Le quota peut se renouveler entre la mise en attente et la lecture du
+  // catalogue. Ne pas arrêter cette session sur la seule foi de l'ancien reçu.
+  if(!selected&&!empty.length)return null
   const {ready}=matchingModels(options,models)
   const choices=ready.filter(m=>{
     if(m.tier!==tier||!m.account||!m.machine||!m.model||!m.engine||
@@ -893,6 +896,7 @@ export class Bridge {
     const all=query===null
     if(!all&&q.length<3)return []
     const rows=await this.rosterRows(p,maxAge)
+    const observed=this.roster?.rows===rows?this.roster.time:Date.now()
     const projects=all&&folders?this.store.all('SELECT id,root,common,settings FROM projects').filter(row=>!isTerminalSpace(row)):[]
     const byId=new Map()
     for(const a of rows){
@@ -906,16 +910,26 @@ export class Bridge {
       if(!fold(name).includes(q))continue
       const local=legacy&&folders?await this.localTerminal(a,true):null
       if(legacy&&folders&&!local)continue
-      matches.push({address:a.agent_id,name,host:cut(a.host,80),busy:a.state==='busy',
+      // L’âge de capacité (last_seen_secs) n’atteste aucune progression.
+      // Ne publier que les faits utiles de cette exécution, jamais ses clés.
+      const age=a.execution?.progress_age_secs
+      const progressAt=Number.isSafeInteger(age)&&age>=0?observed-age*1000:0
+      const wait=a.execution?.wait_state||a.execution?.state
+      const waiting=['waiting_approval','waiting_user_input','waiting_for_children'].includes(wait)?wait:null
+      const served=a.model&&a.model_mismatch?.pinned===a.model&&cut(a.model_mismatch.served,120)
+      matches.push({address:a.agent_id,name,host:cut(a.host,80),busy:a.state==='busy'&&!waiting,
         confirmed:!!(a.communication_project?.root&&a.communication_project.host),
-        engine:cut(a.agent_type,48),model:cut(a.model,120),effort:cut(a.effort,32)})
+        engine:cut(a.agent_type,48),model:served||cut(a.model,120),effort:cut(a.effort,32),
+        ...(served?{chosenModel:cut(a.model,120)}:{}),...(waiting?{waiting}:{}),
+        ...(progressAt>0?{progressAt}:{})})
       if(all&&folders){
         const reported=a.communication_project
         const folder=reported?.host===localHost?reported.root:(local||await this.localTerminal(a))?.root
         const choices=folder?projects.filter(row=>projectRoots(row).includes(folder)):[]
         matches.at(-1).project=choices.length===1?choices[0].id:null
-      }else if(matches.length>=24)break
+      }else if(!all&&matches.length>=24)break
     }
+    this.assert(p)
     return matches
   }
   async rights(p){
@@ -1169,8 +1183,8 @@ export class Bridge {
   projectMember(p,hits){
     return projectAgents(hits,projectRoots(p),localHost)[0]
   }
-  async subagents(p,query={}){
-    if(query.contact!==undefined)return contactHistory(this,p,query,archivePage)
+  async subagents(p,query={},search=false){
+    if(query.contact!==undefined)return contactHistory(this,p,query,archivePage,search)
     this.assert(p)
     const isListOnly=!query.mission
     const cacheKey=p.id+':'+(p.identity||'')
@@ -1614,6 +1628,7 @@ export class Bridge {
   }
   close(){
     this.stopping=true
+    for(const view of this.terminalWatches?.values()||[])view.close()
     return this.closing??=releaseLinks([...this.links.values()])
   }
 }

@@ -1541,3 +1541,17 @@ for(const incident of ['aucun','ancien service','autre tâche','autre tour','aut
     }
   })
 }
+
+test('382 - renouvellement constaté avant le relais, la reprise native reste seule',async t=>{
+  const b=await quotaBench(t)
+  const origin=b.models[0]
+  Object.assign(origin,{empty:false,exhausted:false,windows:origin.windows.map(w=>({...w,percent:100}))})
+  await b.relay()
+  assert.equal(b.calls.some(([name])=>name==='bridget_task_cancel'),false)
+  b.sim.extra={status:'working',round:2}
+  await b.actions.inspect(b.job.key)
+  await b.actions.checkContinuity(b.s.job(b.job.key))
+  assert.equal(b.s.job(b.job.key).phase,'working')
+  assert.equal(b.started().length,2)
+  assert.equal(b.s.waiting.first(b.f.id),undefined)
+})

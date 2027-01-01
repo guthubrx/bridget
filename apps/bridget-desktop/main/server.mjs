@@ -569,6 +569,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         if(post===primary||!list().some(p=>p.id===post))continue
         const update=event=>{
           if(!PEER_SAFE_EVENTS.has(event.type))return
+          if(event.type==='terminal-change')return send({type:event.type,station:post})
           send({type:event.type==='peer-stream-down'?'peer-stream-down':'pane-change',station:post,
             ...(typeof event.thread==='string'?{thread:event.thread}:{})})
         }

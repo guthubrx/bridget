@@ -257,6 +257,10 @@ export async function deleteCachedThread(owner,station,threadId){
 }
 
 export async function writeCachedThread(owner,station,thread){
+  if(thread?.terminalPage){
+    thread={...thread}
+    delete thread.terminalPage
+  }
   const scope=scopeOf(owner,station)
   if(!scope||!thread?.id)return false
   if(!isCacheableThread(thread)){

@@ -131,6 +131,20 @@ export class Store {
       CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, groupId TEXT REFERENCES groups_local,
         name TEXT NOT NULL, kind TEXT NOT NULL, address TEXT, pilot INTEGER DEFAULT 0, favorite INTEGER DEFAULT 0,
         mandate TEXT DEFAULT '', options TEXT DEFAULT '{}', lifetime TEXT NOT NULL, UNIQUE(project,address));
+      CREATE TABLE IF NOT EXISTS terminal_heads(
+        contact TEXT PRIMARY KEY REFERENCES agents(id) ON UPDATE CASCADE ON DELETE CASCADE,
+        scope TEXT NOT NULL, manifest TEXT NOT NULL, cursor TEXT, position INTEGER, indexed TEXT);
+      CREATE TABLE IF NOT EXISTS terminal_turns(
+        contact TEXT NOT NULL REFERENCES agents(id) ON UPDATE CASCADE ON DELETE CASCADE,
+        scope TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL,
+        time INTEGER NOT NULL, PRIMARY KEY(contact,seq));
+      CREATE VIRTUAL TABLE IF NOT EXISTS terminal_search USING fts5(body,content='terminal_turns',content_rowid='rowid',tokenize='trigram');
+      CREATE TRIGGER IF NOT EXISTS terminal_search_add AFTER INSERT ON terminal_turns BEGIN
+        INSERT INTO terminal_search(rowid,body) VALUES(new.rowid,new.body);
+      END;
+      CREATE TRIGGER IF NOT EXISTS terminal_search_remove AFTER DELETE ON terminal_turns BEGIN
+        INSERT INTO terminal_search(terminal_search,rowid,body) VALUES('delete',old.rowid,old.body);
+      END;
       CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects, agent TEXT NOT NULL REFERENCES agents,
         target TEXT NOT NULL REFERENCES agents, title TEXT NOT NULL, manual INTEGER DEFAULT 0, favorite INTEGER DEFAULT 0,
         archived INTEGER DEFAULT 0, updated INTEGER NOT NULL, draft TEXT NOT NULL, version INTEGER DEFAULT 0, options TEXT DEFAULT '{}',
@@ -975,7 +989,18 @@ export class Store {
           (length(json_extract(d.draft,'$.text'))>0 OR json_array_length(d.draft,'$.files')>0)) AS hasDraft FROM agents a JOIN projects p ON p.id=a.project LEFT JOIN custody c ON c.agent=a.id
         LEFT JOIN threads f ON f.id=(SELECT id FROM threads t WHERE t.agent=a.id AND archived=0 ORDER BY (snoozed_until>?) ASC,updated DESC,rowid DESC LIMIT 1)
         LEFT JOIN t3_agent_projects ap ON ap.agent=a.id LEFT JOIN t3_project_groups t3 ON t3.group_id=ap.group_id ORDER BY a.pilot DESC,a.favorite DESC,a.rowid`,now),
-      alerts:this.all('SELECT * FROM alerts ORDER BY time DESC LIMIT 80'),
+      // Reconstituer le bilan depuis les alertes conservées, y compris après
+      // redémarrage. Ne publier ni question, ni commande, ni sortie du journal.
+      alerts:this.all(`WITH latest AS MATERIALIZED (SELECT * FROM alerts ORDER BY time DESC LIMIT 80)
+        SELECT a.*,CASE WHEN t.id IS NOT NULL AND coalesce(c.state,'active')='active'
+          AND (a.id=j.key||':silence' OR (a.id=j.key||':failed' AND j.kind='message'
+            AND json_extract(j.details,'$.receipt') IN ('orphelin','orphaned')))
+          THEN json_object('key',j.key,'owner',t.agent,'project',t.project,'thread',j.thread,
+            'phase',j.phase,'ended',j.ended,'kind',j.kind,'at',a.time) END AS incident
+        FROM latest a LEFT JOIN jobs j ON j.key=substr(a.id,1,instr(a.id,':')-1) AND j.thread=a.thread
+        LEFT JOIN threads t ON t.id=j.thread AND t.project=j.project AND t.archived=0
+        LEFT JOIN custody c ON c.agent=t.agent ORDER BY a.time DESC`)
+        .map(({incident,...a})=>incident?{...a,incident:JSON.parse(incident)}:a),
       jobs:this.pendingJobs(),recent:this.recentDelegations(),
       prefs:this.pref('prefs'),view:this.pref('view'),launch:Boolean(this.pref('launch',null))
     }
@@ -1000,6 +1025,17 @@ export class Store {
   }
   pendingJobs(){
     return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
+       CASE WHEN kind='mission' AND phase IN ('working','accepted') AND json_extract(details,'$.watch.alert')=1
+         AND NOT coalesce(json_extract(details,'$.waiting'),0)
+         THEN CASE WHEN json_extract(details,'$.watch.kind')='quiet'
+           AND json_extract(events,'$[#-1].kind') IN ('command','command_execution')
+           AND json_extract(events,'$[#-1].time')=json_extract(details,'$.watch.at')
+           THEN 'command' ELSE json_extract(details,'$.watch.kind') END END AS watchKind,
+       CASE WHEN kind='message' AND phase IN ('accepted','delivered') AND json_extract(payload,'$.args.reply')=1
+         THEN 1 END AS answerExpected,
+       CASE WHEN phase='decision' THEN (SELECT min(json_extract(value,'$.deadline_at'))
+         FROM json_each(jobs.details,'$.pending')) END AS deadline,
+       json_extract(details,'$.round') AS round,
        kind='mission' AND phase='working' AND json_extract(details,'$.receipt')='waiting_for_children' AS waitingForChildren,
        kind='message' AND phase IN ('accepted','delivered') AND json_extract(details,'$.turnEnded') IS NOT 1
          AND (json_extract(details,'$.turnObserved')=1 OR json_extract(details,'$.steps')>0) AS directActivity,
@@ -1009,7 +1045,13 @@ export class Store {
        substr(json_extract(payload,'$.question'),1,160) AS question,
        CASE WHEN phase='decision' THEN substr(json_extract(details,'$.pending[0].summary'),1,240) END AS summary FROM jobs
        WHERE phase NOT IN ('finished','cancelled','failed','refused')
-       ORDER BY phase IN ('decision','paused','unknown') DESC,started DESC LIMIT 200`)
+       ORDER BY phase IN ('decision','paused','unknown') DESC,watchKind IS NOT NULL DESC,
+         (answerExpected IS 1 AND storedOnly IS NOT 1 AND directActivity IS NOT 1 AND started<=?) DESC,
+         started DESC LIMIT 200`,Date.now()-600000)
+      .map(({watchKind,answerExpected,deadline,round,...row})=>({
+        ...row,...(watchKind?{watchKind}:{}),...(answerExpected?{answerExpected:true}:{}),
+        ...(deadline!=null?{deadline}:{}),...(round?{round}:{})
+      }))
   }
   newThread(agent,title='Nouvel échange') {
     const id=randomUUID(),a=this.must('agents',agent)

@@ -8,7 +8,8 @@ import {journalTime} from './contact-history.mjs'
 export function collectiveSignal(entry,address,now){
   if(!entry||!uuid(address)||entry.payload?.private||entry.payload?.expired)return
   const source=workSource(entry,address)
-  if(source?.receiptOnly)return
+  // Le format historique sans attribution ne corrige jamais une preuve contradictoire.
+  if(source?.receiptOnly||entry.workSource!=null&&!source)return
   const origin=source?{name:source.name,collective:source.collective}:{}
   const parts=typeof entry.message_id==='string'?entry.message_id.split(':'):[]
   if(!source&&(parts.length!==4||parts[0]!=='thread-notice'||!uuid(parts[1])||

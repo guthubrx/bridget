@@ -1,7 +1,39 @@
 import { suggestion } from './subscriptions.mjs'
 
+// Un signal de suivi n'établit ni un échec ni une autorisation de relance.
+export const deadlinePassed=(seconds,now=Date.now())=>seconds!=null&&
+  (!Number.isSafeInteger(seconds)||seconds>8640000000000||seconds<=Math.floor(now/1000))
+export function attentionReason(j,now=Date.now()){
+  if(j.phase==='decision')return deadlinePassed(j.deadline,now)?'expired':'decision'
+  if(j.phase==='paused'||j.phase==='unknown')return j.phase
+  if(j.kind==='mission'&&!j.waitingForChildren&&['working','accepted'].includes(j.phase)&&
+      ['receipt','journal','start','quiet','command'].includes(j.watchKind))return j.watchKind
+  if(j.kind==='message'&&j.answerExpected&&!j.storedOnly&&!j.directActivity&&j.started>0&&
+      ['accepted','delivered'].includes(j.phase)&&now-j.started>=600000)
+    return j.phase==='delivered'?'answer':'delivery'
+  return ''
+}
 const order=['decision','paused','unknown']
-export const attentionJobs=(jobs,now=Date.now())=>order.flatMap(phase=>jobs.filter(j=>j.phase===phase&&(phase==='decision'||!(Number(j.snoozedUntil||j.snoozed_until||0)>now))))
+export function attentionJobs(jobs,now=Date.now()){
+  const ready=jobs.filter(j=>attentionReason(j,now)&&
+    (j.phase==='decision'||!(Number(j.snoozedUntil||j.snoozed_until||0)>now)))
+  return [...order.flatMap(phase=>ready.filter(j=>j.phase===phase)),...ready.filter(j=>!order.includes(j.phase))]
+}
+export function reportConflict(j,m){
+  if(!j?.task||j.task!==m.id||j.key!==m.link?.job||m.retained||m.earlier)return false
+  if(j.round&&m.round&&j.round!==m.round)return true
+  return ['ended','error'].includes(stage(m))&&['working','accepted','paused','decision','unknown'].includes(j.phase)
+}
+
+export function incidentSummary(alerts){
+  return alerts.flatMap(({incident:j})=>{
+    if(!j)return []
+    if(j.kind==='message'&&j.phase==='failed')return [{...j,label:'Remise impossible',next:'Vérifiez le destinataire dans le reçu avant de le recontacter.'}]
+    if(j.kind!=='mission')return []
+    const label={finished:'Réponse disponible',cancelled:'Arrêt confirmé',failed:'Mission interrompue',refused:'Demande refusée'}[j.phase]
+    return label?[{...j,label,next:'Après une interruption du suivi'}]:[]
+  })
+}
 export const needsHelp=i=>i.human===true&&['open','in_progress'].includes(i.state)
 export const actionable=value=>['blocked','exhausted','incompatible'].includes(value.type)
 

@@ -1,11 +1,12 @@
 import {uuid} from './validation.mjs'
 
-const validDirectId=id=>typeof id==='string'&&id.length>0&&id.length<=160&&!/[\p{Cc}\p{Cf}\s]/u.test(id)
+const validDirectId=id=>typeof id==='string'&&id.length>0&&id.length<=160&&
+  !id.startsWith('thread-notice:')&&!/[\p{Cc}\p{Cf}\s]/u.test(id)
 
 // Seule la projection ajoutée par le relais est admise. Aucune lecture du texte.
 export function workSource(entry,address){
   const source=entry?.workSource
-  if(!uuid(address)||entry.payload?.private||entry.payload?.expired||
+  if(!entry||!uuid(address)||entry.payload?.private||entry.payload?.expired||
      typeof source?.name!=='string'||typeof source.collective!=='boolean'||typeof source.receiptOnly!=='boolean')return
   const name=source.name.trim()
   if(!name||name.length>128||uuid(name)||/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name))return

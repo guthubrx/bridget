@@ -228,9 +228,12 @@ function addProfile(s,p,meta,r){
   requireThat(r.kind===meta.kind&&r.address===meta.address,bad)
   const kind=meta.mode==='same'?r.kind:meta.mode
   const chosen=kind==='contact'?r.address:null
-  const a=s.agent(p,{name:r.name,kind,address:chosen,mandate:r.mandate,lifetime:r.lifetime,
+  // La réservation de l'adresse référence le profil dès son insertion.
+  // Dans la base de préparation, valider le profil sous son identité définitive.
+  s.run('INSERT INTO agents(id,project,name,kind,address,lifetime) VALUES(?,?,?,?,?,?)',
+    r.id,p,r.name,kind,chosen,r.lifetime)
+  s.agent(p,{id:r.id,name:r.name,kind,address:chosen,mandate:r.mandate,lifetime:r.lifetime,
     pilot:r.pilot,favorite:r.favorite,options:meta.mode==='same'?options(r.options):{}})
-  s.run('UPDATE agents SET id=? WHERE id=?',r.id,a.id)
   s.setPref('groups',r.groups.map(name=>line(name)))
 }
 async function addPiece(s,p,dir,r,statements){

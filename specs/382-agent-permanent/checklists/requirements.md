@@ -1,0 +1,3 @@
+- [x] Deux sens, droits et arrêt volontaire explicites.
+- [x] Mesures et parcours vérifiables, incident isolé.
+- [x] Interfaces, continuité et limites couvertes par FR01 à FR07.

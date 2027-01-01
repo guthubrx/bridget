@@ -1,3 +1,5 @@
+import {deadlinePassed} from './worklist.mjs'
+
 // Le temps écoulé depuis la demande ne prouve pas une activité du moteur.
 export const progressDelay=180000
 export function lastProgress(j,now){
@@ -46,6 +48,7 @@ export function pendingStart(j){
 export const waitingLabel=j=>j.details?.receipt==='waiting_for_children'?'Sous-agents en cours':'Finalisation de la mission'
 export function messageLabel(j){
   if(storedOnly(j))return 'Terminé'
+  if(j.phase==='paused'&&j.details?.stopPending)return 'Arrêt à confirmer'
   if(j.waitingForChildren)return 'Attend ses sous-agents'
   if(directActivity(j))return 'En cours'
   if(j.kind==='mission'&&j.phase==='working'&&j.details?.waiting)return waitingLabel(j)
@@ -61,7 +64,13 @@ export function messageCaption(j){
   const label=messageLabel(j)
   if(storedOnly(j))return label+' · Conservé sans réveiller l’agent'
   if(d.notWritten)return label+' · Message non transmis'
-  if(directActivity(j))return label
+  if(j.phase==='decision'&&d.pending?.length&&d.pending.every(r=>deadlinePassed(r.deadline_at)))return label+' · Délai à vérifier'
+  if(directActivity(j)||j.phase==='paused'&&d.stopPending)return label
+  if(j.kind==='message'){
+    if(j.phase==='prepared')return 'Enregistré sur ce poste'
+    if(j.phase==='emitted')return 'Transmission en cours'
+    if(j.phase==='accepted'&&['accepted','in_flight','en_vol'].includes(d.receipt)&&!String(d.mode||'').startsWith('queued')&&!d.turnEnded)return 'Pris en charge · Remise à confirmer'
+  }
   if(j.kind==='message'&&['accepted','delivered'].includes(j.phase)){
     if(d.turnEnded)return 'Tour terminé · Réponse attendue'
     if(j.phase==='delivered')return 'Remis · Réponse attendue'
@@ -73,7 +82,7 @@ export function messageCaption(j){
       at.toLocaleString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):'')
   }
   if(j.phase==='accepted'&&String(d.mode||'').startsWith('queued'))return label+' · En file'
-  if(j.kind==='mission'&&j.phase==='cancelled')return 'Arrêt confirmé'
+  if(j.kind==='mission'&&j.phase==='cancelled')return d.stopConfirmed===false?'Arrêt à confirmer':'Arrêt confirmé'
   if(j.kind==='mission'&&j.phase==='accepted')return 'Démarrage en attente'
   if(!Object.hasOwn(statusNames,j.phase))return label+' · État à vérifier'
   return reasons[j.phase]?label+' · '+reasons[j.phase]:label

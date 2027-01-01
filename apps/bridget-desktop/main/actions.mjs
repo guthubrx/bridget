@@ -1,6 +1,7 @@
 import {bodyBytes,checkTransport,directBodyBytes} from './text-transport.mjs'
 import {checkDraft,checkHandoff,checkLocalContext} from '../renderer/text-size.mjs'
 import {lastProgress,progressDelay} from '../renderer/message-state.mjs'
+import {deadlinePassed} from '../renderer/worklist.mjs'
 import {queuePolicy,workTarget} from './queue-policy.mjs'
 import {minimumPiecePath} from './piece-delivery.mjs'
 import {personalNotices,assertPersonalRequest,destination,noticeBody,restoreNotice} from './personal-inbox.mjs'
@@ -45,6 +46,11 @@ const stoppingNote='Arrêt à confirmer. Le message reste en pause.'
 const editingNote='Modification en pause. Reprenez le crayon pour terminer ou annuler.'
 const clean=text=>String(text||'').trim()
 const now=()=>Math.floor(Date.now()/1000)
+
+export function checkDeadline(request){
+  requireThat(!deadlinePassed(request?.deadline_at),
+    'L’échéance est passée ou invalide. Actualisez le reçu avant de décider. Aucune réponse transmise.')
+}
 
 function runtime(store,thread) {
   const agent=store.must('agents',thread.target)
@@ -98,14 +104,18 @@ async function ledgerReceipt(bridge,p,ledger,owner,{id,to,body},allowed){
   if(ledger.messages.length!==200||!uuid(id)||!uuid(to)||!allowed())return null
   return exactReceipt(bridge,p,owner,{id,to,body},allowed)
 }
-async function exactReceipt(bridge,p,owner,{id,to,body},allowed){
-  const digest=createHash('sha256').update(body).digest('hex')
+function bodyProof(body){
+  return {digest:createHash('sha256').update(body).digest('hex'),bytes:Buffer.byteLength(body)}
+}
+async function exactReceipt(bridge,p,owner,request,allowed){
+  const {id,to}=request
+  const {digest,bytes}=typeof request.body==='string'?bodyProof(request.body):request
   try{
     const r=await bridge.call(p,'bridget_ledger',{action:'read',id,target:to,digest},()=>{
       requireThat(allowed(),'Le profil du projet a changé.')
     })
     if(allowed()&&r?.status==='ok'&&r.sender===owner&&r.target===to&&r.id===id&&
-      r.digest===digest&&r.body_bytes===Buffer.byteLength(body))return r
+      r.digest===digest&&r.body_bytes===bytes)return r
   }catch{/* Une ancienne liaison peut ne pas connaître cette lecture. */}
   return null
 }
@@ -149,7 +159,8 @@ function interventionReceipt(operation,payload,value,j) {
   if(operation==='respond'&&value?.state==='answered'&&value.request_id===payload.request_id&&value.decision===payload.decision){
     return {text:'Décision enregistrée par Bridget.',decision:payload.decision}
   }
-  if(operation==='cancel'&&value?.task_id===j.task&&(!j.details.round||value.round===j.details.round)){
+  if(operation==='cancel'&&value?.task_id===j.task&&(!j.details.round||value.round===j.details.round)&&
+    (value.child_agent_id==null||value.child_agent_id===j.child)){
     if(value.status==='cancelling')return {text:'Arrêt demandé. Vérification du reçu en cours.'}
     if(value.status==='cancelled')return {text:'Annulation confirmée par Bridget.'}
     if(value.status==='result_available')return {text:'Le résultat était déjà disponible à la demande d’arrêt.'}
@@ -1742,7 +1753,10 @@ export class Actions {
       if(row.note===editingNote)waiting.mark(id,'held')
     }else if(operation==='edit'){guardText(text);result=waiting.edit(id,text)}
     else if(operation==='move')waiting.move(id,before||null)
-    else if(operation==='remove')waiting.remove(id)
+    else if(operation==='remove')this.store.transaction(()=>{
+      waiting.remove(id)
+      this.store.run('DELETE FROM prefs WHERE key=?','steer:'+id)
+    })
     // Le travail a pu finir pendant la tentative : ne pas laisser le message bloqué.
     else if(operation==='now')try{result=await this.pushHeld(row,expected)}finally{if(!result?.waitingForSession)this.release(thread)}
     else throw Error('Action inconnue pour ce message.')
@@ -1837,7 +1851,8 @@ export class Actions {
         JSON.stringify(store.waiting.one(row.id))===JSON.stringify(attempt)&&
         (live?followedTurn(this.archive,next)?.id===live.id&&store.pref('stop:'+f.id)?.id!==live.id:
           current?.phase==='working'&&current.task===active.task&&current.child===active.child&&
-          current.details.round===active.details.round&&!store.pref('action:'+active.key+':cancel',null)),
+          current.details.round===active.details.round&&!this.decisions.has(active.key+':cancel')&&
+          !store.pref('action:'+active.key+':cancel',null)),
         'Le travail, le message ou sa destination a changé. Vérifiez la conversation avant de poursuivre.')
     }
     checkTurn(row)
@@ -1845,18 +1860,37 @@ export class Actions {
     // est modifié ensuite. Seul un nouveau geste explicite peut la renouveler.
     const args={to:live?.address||active.child,id:row.steer_id?randomUUID():row.id,issued_at:now(),body:rawSteer,intent:'steer',reply:false}
     checkTransport(args.body)
-    store.run("UPDATE waiting SET state='sending',note='',steer_id=? WHERE id=?",args.id,row.id)
+    let owner=store.pref('owner:'+p.identity,null)
+    const saveProof=()=>{
+      if(uuid(owner))store.setPref('steer:'+row.id,{id:args.id,to:args.to,owner,project:p.id,identity:p.identity,
+        job:active?.key??null,task:active?.task,round:active?.details.round,stamp:this.priorityStamp(row),
+        when:Date.now(),next:Date.now()+1500,...bodyProof(args.body)})
+    }
+    // La clé de transport peut différer de la clé de saisie après un refus.
+    // Sauver leur lien avant l’écriture, sans recopier la consigne ni les pièces.
+    store.transaction(()=>{
+      const claimed=store.run("UPDATE waiting SET state='sending',note='',steer_id=? WHERE id=? AND state='held'",args.id,row.id)
+      requireThat(claimed.changes===1,'La remise est déjà en cours. Vérifiez le reçu.')
+      saveProof()
+    })
     let value
     const attempt=store.waiting.one(row.id)
-    const owner=store.pref('owner:'+p.identity,null)
-    try{value=await this.bridge.call(p,'bridget_send',args,()=>checkTurn(attempt))}
+    try{value=await this.bridge.call(p,'bridget_send',args,()=>{
+      checkTurn(attempt)
+      const sender=store.pref('owner:'+p.identity,null)
+      requireThat(!owner||owner===sender,'Le profil du projet a changé. Vérifiez le destinataire.')
+      // Le premier raccordement peut fournir l’identité juste avant l’écriture.
+      if(!owner&&uuid(sender)){owner=sender;saveProof()}
+    })}
     catch(error){
       const sure=error.notWritten===true
+      if(sure)store.run('DELETE FROM prefs WHERE key=?','steer:'+row.id)
       store.waiting.mark(row.id,sure?'held':'unknown',sure?(contact?'':'Envoi en pause. Vérifiez le fil avant de poursuivre.'):'La remise est incertaine. Vérifiez la conversation avant de renvoyer.')
       throw error
     }
     const {phase,details}=receipt(value,args)
     const duplicate=phase==='refused'&&details.receipt==='duplicate'
+    if(phase==='refused'||phase==='failed')store.run('DELETE FROM prefs WHERE key=?','steer:'+row.id)
     if(duplicate){
       // Deux gestes peuvent avoir le même texte. Une preuve portant sur la
       // première clé ne permet jamais de retirer la deuxième demande.
@@ -1889,12 +1923,55 @@ export class Actions {
       return {sent:false}
     }
     const later=['queued_next_turn','queued_peer_busy','queued_until_turn_end'].includes(value.delivery_mode)
-    store.transaction(()=>{
-      store.run('DELETE FROM waiting WHERE id=?',row.id)
-      store.message(f.id,'user',row.text,{job:active?.key||null,files:row.files,meta:{target:row.target,deposit:row.deposit,
-        ...(contact?{personal:true}:{}),...(duplicate?{during:'confirmed',confirmedCopy:1}:{during:later?'next':'now'}),receipt:args.id,...(args.id!==row.id?{submission:row.id}:{}),...(row.refs.length?{refs:row.refs}:{})}})
-    })
+    this.recordSteer(attempt,active?.key??null,duplicate,later)
     return duplicate?{sent:false,alreadyReceived:true}:{sent:true,later}
+  }
+  recordSteer(row,job,confirmed,later=false,time=Date.now()){
+    const s=this.store,id=row.steer_id
+    return s.transaction(()=>{
+      if(!s.run('DELETE FROM waiting WHERE id=? AND thread=? AND state=? AND steer_id=?',row.id,row.thread,row.state,id).changes)return false
+      s.run('DELETE FROM prefs WHERE key=?','steer:'+row.id)
+      s.message(row.thread,'user',row.text,{job,time,files:row.files,meta:{target:row.target,deposit:row.deposit,
+        ...(row.next_choice?.mail?{personal:true}:{}),...(confirmed?{during:'confirmed',confirmedCopy:1}:{during:later?'next':'now'}),
+        receipt:id,...(id!==row.id?{submission:row.id}:{}),...(row.refs.length?{refs:row.refs}:{})}})
+      return true
+    })
+  }
+  async checkSteerReceipts(projects,at){
+    const s=this.store
+    const rows=s.all(`SELECT w.id,w.thread,p.settings FROM waiting w JOIN prefs p ON p.key='steer:'||w.id
+      WHERE w.state='unknown' AND w.steer_id=json_extract(p.settings,'$.id')
+      AND json_extract(p.settings,'$.next')<=? ORDER BY json_extract(p.settings,'$.next') LIMIT 8`,at)
+    for(const {id,thread,settings:a} of rows){
+      if(this.bridge.stopping||!s.db.isOpen)return
+      const p=projects.find(v=>v.id===a.project)
+      const row=s.waiting.find(thread,id)
+      if(!row||row.state!=='unknown'||row.steer_id!==a.id)continue
+      const delay=Math.min(300000,Math.max(3000,Math.floor((at-a.when)/3)))
+      s.setPref('steer:'+id,{...a,next:at+delay})
+      if(!p||![a.owner,a.id,a.to].every(uuid)||!Number.isSafeInteger(a.bytes)||!/^[a-f0-9]{64}$/.test(a.digest))continue
+      const allowed=()=>{
+        if(this.bridge.stopping||!s.db.isOpen)return false
+        const current=s.waiting.find(thread,id),project=s.must('projects',p.id),f=s.getThread(thread)
+        if(current?.state!=='unknown'||current.steer_id!==a.id||f.archived||f.target!==row.target||
+          project.identity!==a.identity||project.root!==p.root||!enabled(s,project,'bridget')||
+          s.pref('owner:'+a.identity,null)!==a.owner||this.protection(thread).enabled||
+          this.priorityStamp(current)!==a.stamp)return false
+        if(!a.job){
+          const live=followedTurn(this.archive,f,row.wait_turn)
+          return live?.project===p.id&&live.address===a.to&&Boolean(live.previous)
+        }
+        const job=s.job(a.job)
+        return job?.thread===thread&&job.project===p.id&&job.task===a.task&&job.child===a.to&&job.details.round===a.round
+      }
+      try{
+        if(!allowed())continue
+        const proof=await exactReceipt(this.bridge,p,a.owner,a,allowed)
+        if(proof?.delivery_status!=='recu'||!allowed()||!this.recordSteer(row,a.job,true,false,a.when))continue
+        this.emit({type:'text',thread})
+        this.release(thread)
+      }catch{ /* Une pièce manquante ne donne jamais le droit de réémettre. */ }
+    }
   }
   sameAgentContext(f,room=60000) {
     return recoveryContext(this.store,f,room-64).text
@@ -2202,6 +2279,7 @@ export class Actions {
     if(this.readingNotices||this.bridge.stopping)return
     this.readingNotices=true
     try{
+      await this.checkSteerReceipts(projects,at)
       for(const p of projects){
         const rows=s.all(`SELECT id,thread,payload FROM incoming WHERE project=? AND id LIKE 'personal:%' AND
           json_extract(payload,'$.attempt.next')<=? ORDER BY json_extract(payload,'$.attempt.next') LIMIT 8`,p.id,at)
@@ -2366,6 +2444,15 @@ export class Actions {
     requireThat(status.task_id===j.task,'Bridget n’a pas confirmé le détail de cette mission.')
     requireThat(!j.details.round||status.round===j.details.round,'Le tour renvoyé diffère du reçu. Aucun résultat n’a été importé.')
     const progress=taskProgress(status)
+    // L’annulation administrative peut précéder la fin du processus.
+    // Continuer à lire ce reçu et retenir les messages du tour suivant.
+    if(progress.phase==='cancelled'&&j.child&&progress.child)requireThat(progress.child===j.child,
+      'Cet arrêt concerne un autre agent. Vérifiez le reçu du tour en cours.')
+    if(progress.phase==='cancelled'&&!j.details.relay&&(status.factual_summary?.stop_confirmed===false||
+        j.details.stopPending&&!progress.details.stopConfirmed)){
+      progress.phase='paused'
+      progress.details.stopPending=true
+    }else if(j.details.stopPending)progress.details.stopPending=false
     if(j.phase==='working'&&progress.phase==='working'&&progress.child===j.child&&
         ['running','working','started','in_progress'].includes(status.status||status.work_state)){
       try{await this.forwardNotice(p,j)}catch{ /* L’avis reste disponible au prochain tour ordinaire. */ }
@@ -2441,6 +2528,7 @@ export class Actions {
       if(operation==='respond'){
         action='bridget_task_respond'
         payload=respondArgs(live,args.id,args.decision,args.answer)
+        checkDeadline(live.details.pending.find(r=>r.request_id===args.id))
       }else if(operation==='cancel'){
         // Le parent peut avoir rendu sa réponse entre le clic et ce reçu.
         checkStopTree(j.kind==='mission'&&(j.details.receipt==='waiting_for_children'||live.details.receipt==='waiting_for_children'),args.stopTree)
@@ -2461,8 +2549,21 @@ export class Actions {
         this.store.setPref('action:'+lock,entry)
         return entry
       })
+      // Un arrêt ou une nouvelle demande peut arriver pendant le raccordement.
+      const beforeWrite=operation==='cancel'?undefined:()=>{
+        if(transmits)this.requireAgentAccess(j.thread)
+        const current=this.store.job(key)
+        requireThat(current&&current.task===j.task&&current.child===j.child&&current.details.round===j.details.round&&
+          !closed.has(current.phase),'La demande a changé. Actualisez le reçu avant de décider.')
+        requireThat(!this.decisions.has(key+':cancel')&&!this.store.pref('action:'+key+':cancel',null),
+          'Un arrêt a déjà été demandé. Vérifiez le reçu avant de poursuivre.')
+        if(operation==='respond'){
+          respondArgs(current,args.id,args.decision,args.answer)
+          checkDeadline(current.details.pending.find(r=>r.request_id===args.id))
+        }
+      }
       let value
-      try{value=await this.bridge.call(p,action,payload,transmits?()=>this.requireAgentAccess(j.thread):undefined)}
+      try{value=await this.bridge.call(p,action,payload,beforeWrite)}
       catch(error){
         const note=error.notWritten
           ?{problem:true,text:'Interruption avant transmission. Vérifiez la liaison puis réessayez cette action.'}
