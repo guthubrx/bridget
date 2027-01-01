@@ -2034,7 +2034,7 @@ fn notify_reconnected(transport: &mut Option<Box<dyn Transport>>, agent_name: &s
 }
 
 /// Fournisseur interactif : hérité du terminal (voie tmux) ou lancé dans le
-/// pseudo-terminal possédé par le wrapper (Claude).
+/// pseudo-terminal possédé par le wrapper.
 enum InteractiveChild {
     Inherited(std::process::Child),
     Pty(crate::claude_interactive::PtySession),
@@ -2104,20 +2104,61 @@ pub(crate) fn operating_system() -> String {
     }
 }
 
-/// Identité du pane courant et localisation humaine attestée par tmux.
+/// Hors tmux, display-message sans cible désigne un autre terminal.
 fn get_current_tmux_context() -> Result<(String, String), String> {
+    use std::io::IsTerminal;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    if !std::io::stdin().is_terminal() {
+        return Err("entrée sans terminal".into());
+    }
+    let pane = std::env::var("TMUX_PANE").map_err(|_| "TMUX_PANE absent")?;
+    if !pane
+        .strip_prefix('%')
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Err("identifiant de volet invalide".into());
+    }
     let output = Command::new("tmux")
         .args([
             "display-message",
             "-p",
-            "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}",
+            "-t",
+            &pane,
+            "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_tty}",
         ])
         .output()
-        .map_err(|e| format!("tmux exec: {}", e))?;
+        .map_err(|e| format!("tmux exec: {e}"))?;
     if !output.status.success() {
         return Err(format!("tmux: {}", String::from_utf8_lossy(&output.stderr)));
     }
-    parse_tmux_context(&String::from_utf8_lossy(&output.stdout))
+    let input = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .map_err(|e| e.to_string())?;
+    verified_tmux_context(
+        &String::from_utf8_lossy(&output.stdout),
+        &pane,
+        input.rdev(),
+    )
+}
+
+fn verified_tmux_context(value: &str, pane: &str, device: u64) -> Result<(String, String), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let (context, tty) = value
+        .trim_end()
+        .rsplit_once('\t')
+        .ok_or("terminal tmux absent")?;
+    let parsed = parse_tmux_context(context)?;
+    if parsed.0 != pane
+        || !tty.starts_with("/dev/")
+        || !std::fs::metadata(tty)
+            .is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == device)
+    {
+        return Err("ce volet ne correspond pas au terminal courant".into());
+    }
+    Ok(parsed)
 }
 
 fn parse_tmux_context(value: &str) -> Result<(String, String), String> {
@@ -3120,8 +3161,13 @@ pub fn launch(
             Some(interactive),
         );
     }
-    if agent_type == "claude" {
-        crate::claude_interactive::check_terminal()?;
+    let owned_protocol = match agent_type {
+        "claude" => Some(crate::claude_interactive::PROTOCOL),
+        "antigravity" | "agy" => Some("antigravity_pty"),
+        _ => None,
+    };
+    if owned_protocol.is_some() {
+        crate::claude_interactive::check_terminal(agent_type)?;
     }
     // 1. Enregistrement initial — avec persistance du nom.
     // Si l'utilisateur a passé --name, on l'utilise.
@@ -3136,26 +3182,21 @@ pub fn launch(
     let channel = connection_channel();
     let os = operating_system();
     let instance_id = uuid::Uuid::new_v4().to_string();
-    // Claude possède son pseudo-terminal ; les autres types interactifs
-    // n'ont qu'une voie de remise, le pane tmux : sans pane, aucune présence
-    // n'est enregistrée plutôt qu'un agent affiché joignable en silence.
-    let (pane_id, tmux_location) = if agent_type == "claude" {
-        (String::new(), None)
+    // Utiliser le même canal à la reconnexion, même si le volet actif a changé.
+    let (pane_id, tmux_location, interactive_protocol, interactive_mode) = if let Some(protocol) =
+        owned_protocol
+    {
+        (String::new(), None, protocol, PresenceMode::Cli)
     } else {
-        match get_current_tmux_context() {
-            Ok((pane_id, location)) => (pane_id, Some(location)),
-            Err(error) => {
-                return Err(format!(
-                    "aucun pane tmux pour {agent_type} ({error}) ; lancez la session dans tmux ou utilisez bridget spawn {agent_type}"
-                )
-                .into());
-            }
-        }
-    };
-    let (interactive_protocol, interactive_mode) = if agent_type == "claude" {
-        (crate::claude_interactive::PROTOCOL, PresenceMode::Cli)
-    } else {
-        (INTERACTIVE_AGENT_PROTOCOL, PresenceMode::Tmux)
+        let (pane_id, location) = get_current_tmux_context().map_err(|error| {
+            format!("aucun pane tmux pour {agent_type} ({error}) ; lancez la session dans tmux ou utilisez bridget spawn {agent_type}")
+        })?;
+        (
+            pane_id,
+            Some(location),
+            INTERACTIVE_AGENT_PROTOCOL,
+            PresenceMode::Tmux,
+        )
     };
     let (reader, initial_writer, my_name) = connect_and_register(
         agent_type,
@@ -3380,7 +3421,7 @@ pub fn launch(
             .map_err(|error| format!("{error:?}"))?;
         command.env("CODEX_HOME", profile);
     }
-    let spawned = if agent_type == "claude" {
+    let spawned = if owned_protocol.is_some() {
         crate::claude_interactive::PtySession::spawn(command).map(InteractiveChild::Pty)
     } else {
         command
@@ -3405,7 +3446,7 @@ pub fn launch(
         observer.bind_provider(agent_pid)?;
     }
     // La voie de remise est fixée avant tout enregistrement de marqueur :
-    // PTY possédé pour Claude, pane tmux attesté pour les autres types.
+    // pseudo-terminal dédié ou volet tmux vérifié.
     let transport: Option<Box<dyn Transport>> = match &child {
         InteractiveChild::Pty(session) => Some(Box::new(
             bridget_transport::PtyTransport::from_master(session.master_fd(), agent_pid)
@@ -3697,11 +3738,14 @@ pub fn launch(
                 }
                 DaemonToWrapper::ProjectContextResult { .. } => {}
                 DaemonToWrapper::Deliver { message: bm, .. } => {
-                    info!(
-                        "reçu de « {} »: {}",
-                        bm.from,
-                        bm.body.chars().take(60).collect::<String>()
-                    );
+                    let Some(t) = transport.as_mut() else {
+                        warn!("aucun terminal pour {}", bm.id);
+                        continue;
+                    };
+                    if let Err(e) = t.deliver(&message_for_provider(&bm)) {
+                        error!("remise au terminal impossible pour {}: {e}", bm.id);
+                        continue;
+                    }
                     record_interactive_turn(journal.as_ref(), &bm);
                     // Stocker le dernier expéditeur pour la commande reply
                     let name_for_reply = std::fs::read_to_string(&name_state_for_thread)
@@ -3721,13 +3765,6 @@ pub fn launch(
                             bm.from.clone()
                         };
                         let _ = std::fs::write(&reply_file, value);
-                    }
-                    if let Some(ref mut t) = transport {
-                        if let Err(e) = t.deliver(&message_for_provider(&bm)) {
-                            error!("injection tmux: {}", e);
-                        }
-                    } else {
-                        warn!("livraison ignorée : aucun pane tmux pour {}", bm.id);
                     }
                 }
                 DaemonToWrapper::DeliveryReceiptQuery {
@@ -3762,14 +3799,14 @@ pub fn launch(
                         message,
                         unix_now_secs(),
                         |message| {
+                            transport
+                                .as_mut()
+                                .ok_or("terminal absent")?
+                                .deliver(&message_for_provider(message))
+                                .map_err(|error| error.to_string())?;
                             record_interactive_turn(journal.as_ref(), message);
                             remember_thread_notice_context(&name_state_for_thread, message);
-                            match transport.as_mut() {
-                                Some(transport) => transport
-                                    .deliver(&message_for_provider(message))
-                                    .map_err(|error| error.to_string()),
-                                None => Err("aucun pane tmux pour la livraison idempotente".into()),
-                            }
+                            Ok(())
                         },
                     );
                     for report in reports {
@@ -3779,12 +3816,10 @@ pub fn launch(
                 DaemonToWrapper::DelegatedRuntimeEvent { event } => {
                     let message = delegated_runtime_message(&event, &my_name_for_thread);
                     let injected = match transport.as_mut() {
-                        Some(transport) => {
-                            record_interactive_turn(journal.as_ref(), &message);
-                            transport
-                                .deliver(&message)
-                                .map_err(|error| error.to_string())
-                        }
+                        Some(transport) => transport
+                            .deliver(&message)
+                            .map(|()| record_interactive_turn(journal.as_ref(), &message))
+                            .map_err(|error| error.to_string()),
                         None => Err("aucun pane tmux pour l'incident délégué".to_string()),
                     };
                     match injected {

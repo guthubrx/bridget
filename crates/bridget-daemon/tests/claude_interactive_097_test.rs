@@ -48,6 +48,11 @@ fn harness(mode: &str) {
 }
 
 #[test]
+fn agy_recoit_sur_son_terminal_meme_si_un_autre_volet_est_actif() {
+    harness("--agy");
+}
+
+#[test]
 fn session_pty_relaie_remet_et_restaure_le_terminal() {
     harness("--basic");
 }
