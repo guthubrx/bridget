@@ -220,6 +220,7 @@ pub struct EfficiencyFiltersAvailable {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EfficiencyReport {
+    pub coordination: Option<crate::coordination_metrics::Coordination>,
     pub version: u32,
     pub now: i64,
     pub window_days: u32,
@@ -296,6 +297,7 @@ pub struct PolicySimulationResult {
 
 #[derive(Debug, Clone)]
 struct TaskRow {
+    agent_id: String,
     created_at: i64,
     duration_secs: Option<u64>,
     state: String,
@@ -1015,6 +1017,7 @@ fn load_tasks_and_usage(
             let failure_category = classify_failure_category(&p, &state);
 
             tasks.push(TaskRow {
+                agent_id,
                 created_at: cts,
                 duration_secs,
                 state,
@@ -2055,7 +2058,18 @@ pub fn compute_efficiency_report(
         median_duration_secs,
     };
 
+    let selected =
+        (f_machine.is_some() || f_provider.is_some() || f_project.is_some()).then(|| {
+            filtered
+                .iter()
+                .map(|t| t.agent_id.as_str())
+                .filter(|id| !id.is_empty())
+                .collect()
+        });
     EfficiencyReport {
+        coordination: conn
+            .as_ref()
+            .and_then(|c| crate::coordination_metrics::report(c, start_ts, now, selected.as_ref())),
         version: 1,
         now,
         window_days,

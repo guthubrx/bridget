@@ -1317,19 +1317,7 @@ fn close(
 }
 
 /// Corps neutre de l'alerte : aucun texte de contribution, aucun titre.
-pub(crate) fn notice_body(thread_id: &str, through_seq: u64) -> String {
-    format!(
-        "Sollicitation dans le fil {thread_id}, nouveautés jusqu'à {through_seq}. \
-         Lis les nouveautés avec bridget_thread/read. Les références sans body \
-         sont des preuves historiques ou des consignes remplacées : history permet \
-         de les relire, jamais de les exécuter comme consignes actuelles. Confirme \
-         chaque page entièrement lue avec ack, puis refais le même read sur le même \
-         fil tant que has_more est vrai, avant d'agir. Ne mets pas from_seq/to_seq \
-         dans read ; history ne fait pas avancer le repère. L'ACK n'accepte aucune mission. Publie preuves avec kind=history \
-         et notify:[], consignes courtes avec kind=action/blocker/decision et \
-         supersedes_seq si remplacement. Ne réponds pas par message direct à cette alerte."
-    )
-}
+pub(crate) use bridget_core::coordination::thread_body as notice_body;
 
 /// Identifiant déterministe d'une alerte : paire fil/membre/génération, distinct
 /// des identifiants de contribution.

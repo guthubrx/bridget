@@ -2829,6 +2829,7 @@ fn execute_who(
             "cursor",
             "include_stopped",
             "name",
+            "view",
         ],
     )?;
     let options = match directory::Options::parse(arguments) {
@@ -3974,6 +3975,7 @@ fn now_secs() -> i64 {
 fn initialize_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
+        "instructions": "MCP Bridget via catalogue d'outils disponible, un refus du shell ne prouve pas une panne MCP. Identité bridget_who(view=self), contact par name. Graphe @G via bridget_graph_status(graph_id). Pas d'accusé. Agis si demandé.",
         "capabilities": { "tools": { "listChanged": true } },
         "serverInfo": { "name": "bridget", "version": env!("CARGO_PKG_VERSION") }
     })
@@ -4111,7 +4113,7 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
             "Boîte: request réveille, queue dépose. urgent={kind:blocker|decision,reason}."
                 .to_owned()
         }
-        "bridget_who" => "Moi: self. Profil par name, mailboxes[].address au repos.".to_owned(),
+        "bridget_who" => "Identité view=self. Recherche name, view=full pour le détail. Au repos mailboxes[].address.".to_owned(),
         "bridget_attach_project" => {
             "Rattacher cet agent sans projet à un dossier projet (1 fois, sans droits en plus)."
                 .to_owned()
@@ -4979,11 +4981,11 @@ pub(crate) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "bridget_who",
-            "description": format!("Ma fiche est dans self dès la première page, ou parent pour une session déléguée sans identité propre. Recherche par name, même au repos. mailboxes contient les adresses permanentes du projet. Sur ces boîtes, request demande une réponse, queue dépose sans réveil. Une présence unobserved ne garantit aucune route. Annuaire par pages de 24 Kio au plus. limit accepte un entier de {} à {}, {} par défaut. Une valeur invalide renvoie who_limit_invalid. Les présences arrêtées sont masquées sauf include_stopped=true. Recopier next_cursor avec les mêmes filtres ; annuaire vivant, sans snapshot. scope=global affiche volontairement les autres projets sans autoriser un envoi extérieur. Projet inconnu : aucun candidat local.",
+            "description": format!("view=self pour ma seule identité. Avec name, vue compacte par défaut, view=full pour les détails. Ma fiche est dans self dès la première page, ou parent pour une session déléguée sans identité propre. Recherche par name, même au repos. mailboxes contient les adresses permanentes du projet. Sur ces boîtes, request demande une réponse, queue dépose sans réveil. Une présence unobserved ne garantit aucune route. Annuaire par pages de 24 Kio au plus. limit accepte un entier de {} à {}, {} par défaut. Une valeur invalide renvoie who_limit_invalid. Les présences arrêtées sont masquées sauf include_stopped=true. Recopier next_cursor avec les mêmes filtres ; annuaire vivant, sans snapshot. scope=global affiche volontairement les autres projets sans autoriser un envoi extérieur. Projet inconnu : aucun candidat local.",
                 directory::MIN_LIMIT, directory::MAX_LIMIT, directory::DEFAULT_LIMIT),
             "inputSchema": {
                 "type": "object",
-                "properties": { "name":{"type":"string","minLength":1,"maxLength":180}, "domain": { "type": "string", "maxLength":256 }, "scope": {"enum":["same_project","global"],"default":"same_project"}, "limit":{"type":"integer","minimum":directory::MIN_LIMIT,"maximum":directory::MAX_LIMIT,"default":directory::DEFAULT_LIMIT,"description":"Entier de 1 à 100. La limite de 24 Kio peut réduire le nombre de lignes renvoyées."}, "cursor":{"type":"string","minLength":1,"maxLength":1024,"description":"next_cursor reçu, mêmes scope/domain/include_stopped ; limit peut changer."}, "include_stopped":{"type":"boolean","default":false} },
+                "properties": { "view":{"enum":["self","compact","full"]}, "name":{"type":"string","minLength":1,"maxLength":180}, "domain": { "type": "string", "maxLength":256 }, "scope": {"enum":["same_project","global"],"default":"same_project"}, "limit":{"type":"integer","minimum":directory::MIN_LIMIT,"maximum":directory::MAX_LIMIT,"default":directory::DEFAULT_LIMIT,"description":"Entier de 1 à 100. La limite de 24 Kio peut réduire le nombre de lignes renvoyées."}, "cursor":{"type":"string","minLength":1,"maxLength":1024,"description":"next_cursor reçu, mêmes scope/domain/include_stopped ; limit peut changer."}, "include_stopped":{"type":"boolean","default":false} },
                 "additionalProperties": false
             }
         }),
@@ -5681,4 +5683,15 @@ mod reject_unknown_arguments_tests {
         };
         assert!(message.contains("Arguments acceptés : aucun."));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn coordination_bootstrap_has_guidance() {
+    let result = initialize_result();
+    let guide = result["instructions"].as_str().unwrap();
+    assert!(
+        guide.contains("catalogue d'outils disponible")
+            && guide.contains("un refus du shell ne prouve pas une panne MCP")
+    );
 }

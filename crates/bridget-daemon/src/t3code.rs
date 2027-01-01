@@ -4665,7 +4665,9 @@ pub(crate) fn batch_envelope(messages: &[bridget_core::BridgetMessage]) -> Strin
                     "\n── {}/{total} (id {}) ──\n{}\n",
                     index + 1,
                     message.id,
-                    message.body
+                    bridget_core::coordination::notice(message)
+                        .as_deref()
+                        .unwrap_or(&message.body)
                 ));
             }
             rendered.push_str("\nPas d'accusé de réception à envoyer. Agis seulement si ces faits changent ce que tu dois faire ; informe l'utilisateur si utile.");
@@ -4679,7 +4681,9 @@ pub(crate) fn batch_envelope(messages: &[bridget_core::BridgetMessage]) -> Strin
                 index + 1,
                 message.sender_label(),
                 message.id,
-                message.body
+                bridget_core::coordination::notice(message)
+                    .as_deref()
+                    .unwrap_or(&message.body)
             ));
         }
         if messages
@@ -4819,6 +4823,9 @@ fn groupable(message: &bridget_core::BridgetMessage) -> bool {
 }
 
 pub(crate) fn envelope(message: &bridget_core::BridgetMessage) -> String {
+    if let Some(text) = bridget_core::coordination::notice(message) {
+        return text;
+    }
     let sender = message.sender_label();
     if let Some(notice) = &message.thread_notice {
         // Session 102 : sollicitation de fil. Aucun relais de la réponse finale,

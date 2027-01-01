@@ -380,3 +380,8 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 .missionFeed>.line{margin-bottom:20px}
 .missionFeed .answer{margin:12px 0;user-select:text}
 .actorRow[hidden]{display:none}
+
+.ovCoordination{font-size:.8rem;color:var(--muted);overflow-wrap:anywhere}
+.ovCoordination summary{cursor:pointer;line-height:1.55}
+.ovCoordination summary:hover,.ovCoordination[open] summary{color:var(--text)}
+.ovCoordination .ovQuiet{margin-top:5px;max-width:84ch}

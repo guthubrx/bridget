@@ -103,6 +103,7 @@ export async function measures(owner,relay,p,ids){
       }))
       const empty=efficiency.project==='studio'
       return {now,window_days:days,effective_window_days:days,step:efficiency.step,
+        coordination:empty?null:{deliveries:96,recipients:8,threads:24,graphs:5,original_bytes:18450,projected_bytes:7504},
         filters_available:{projects:['twinz','studio'],machines:['atelier'],providers:['codex']},series:empty?[]:series,
         kpis:empty?{total_tasks:0}:{total_tasks:140,completed_ok:126,failed:14,cancelled:0,useful_yield_pct:90,
           throughput_per_step:20,throughput_unit:'/j',median_duration_secs:90,waste_pct:8.75,wasted_api_usd:4.2,total_api_usd:48,
@@ -407,6 +408,10 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   assert.equal(bars.length,3)
   assert.ok(bars.every(([tasks,cost])=>tasks!==cost&&tasks===bars[0][0]&&cost===bars[0][1]))
   await save('efficacite')
+  await page.click('.ovCoordination summary')
+  assert.match(await page.innerText('.ovCoordination'),/29 avis au format court/)
+  assert.match(await page.innerText('.ovCoordination'),/Volume simulé/)
+  await page.click('.ovCoordination summary')
   await page.click('[data-ef-task-mode=outcome]')
   await page.click('[data-ef-cost-mode=unit]')
   await page.hover('#efMirrorHitbox')

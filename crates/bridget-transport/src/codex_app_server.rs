@@ -1762,21 +1762,19 @@ fn private_prompt(instructions: Option<&str>, body: &str) -> String {
 }
 
 fn communication_prompt(message: &BridgetMessage, interactive: bool) -> String {
+    if let Some(text) = bridget_core::coordination::notice(message) {
+        return text;
+    }
     let response = if !message.reply {
         bridget_core::envelope::no_reply_notice(message)
     } else if interactive {
         "Si reply=true, réponds une seule fois par l'outil bridget_send avec to=from et in_reply_to=id ci-dessus. La réponse finale à l'écran n'est pas envoyée à cet agent."
     } else {
-        "Si reply=true, le wrapper relaie automatiquement ta réponse finale à from avec in_reply_to=id ci-dessus. Utilise cette réponse finale pour terminer la demande ; pour un avancement distinct, utilise bridget_send avec to=from et reply=false, sans in_reply_to."
+        "reply=true : le wrapper relaie automatiquement ta réponse finale à from (in_reply_to=id). Ne double pas cet envoi."
     };
-    let mut metadata = json!({"from": message.from, "to": message.to, "id": message.id,
-        "reply": message.reply, "in_reply_to": message.in_reply_to});
-    if let Some(origin) = &message.delegated_origin {
-        metadata["delegated_origin"] = json!(origin);
-        metadata["sender_label"] = json!(message.sender_label());
-    }
+    let metadata = bridget_core::coordination::metadata(message);
     format!(
-        "[Message Bridget : {metadata}]\n{}\n\n[Réponse Bridget]\n{response}\nPour communiquer, utilise les outils MCP Bridget (bridget_send, bridget_who, bridget_ledger). S'ils ne sont pas affichés, cherche-les dans le catalogue d'outils disponible. L'accès à la socket depuis le shell restreint n'est pas requis ; un refus du shell ne prouve pas une panne MCP.",
+        "[Message Bridget : {metadata}]\n{}\n\n[Réponse Bridget]\n{response}",
         message.body
     )
 }
