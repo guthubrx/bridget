@@ -33486,6 +33486,11 @@ fn check_operator_revocation(duration: Option<u64>) {
     assert_eq!(edit["sandbox_policy"]["networkAccess"], false);
     assert_eq!(edit["sandbox_policy"]["writableRoots"], json!([]));
     let rights = ask("conn-1", NativeDelegationRequest::Catalogue);
+    assert!(!desktop_full_access(
+        &shared.lock().unwrap(),
+        OWNER,
+        "instance-1"
+    ));
     assert_eq!(rights["operator_grant"], "development");
     assert_eq!(rights["cwd_root"], cwd);
     auto.cwd = cwd.clone();
@@ -33797,6 +33802,8 @@ fn acces_complet_donne_par_une_personne_couvre_tous_les_projets_du_poste() {
     )
     .unwrap();
     announce();
+    let status_access = || desktop_full_access(&shared.lock().unwrap(), OWNER, "instance-1");
+    assert!(status_access());
     let fact = current().unwrap().unwrap();
     assert_eq!(fact.cwd, cwd);
     assert!(crate::native_permissions::unrestricted_source_scope(&fact));
@@ -33852,6 +33859,7 @@ fn acces_complet_donne_par_une_personne_couvre_tous_les_projets_du_poste() {
     assert_eq!(ask("human", access(false, None))["status"], "revoked");
     announce();
     assert!(current().unwrap().is_none());
+    assert!(!status_access());
     // Redonner l'accès sert aussitôt les clients déjà ouverts.
     assert_eq!(ask("human", access(true, Some(&key)))["status"], "granted");
     let served = (0..250).any(|_| {
