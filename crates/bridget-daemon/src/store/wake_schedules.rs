@@ -17,7 +17,13 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), StoreError> {
           generation INTEGER NOT NULL, revision INTEGER NOT NULL, due_at INTEGER NOT NULL,
           label_digest TEXT NOT NULL);
         CREATE TRIGGER IF NOT EXISTS wake_profile_gc AFTER DELETE ON wake_schedules
-          BEGIN DELETE FROM wake_profile_bindings WHERE schedule_id=OLD.schedule_id; END;",
+          BEGIN DELETE FROM wake_profile_bindings WHERE schedule_id=OLD.schedule_id; END;
+        CREATE TABLE IF NOT EXISTS wake_permanent_owners(
+          schedule_id TEXT PRIMARY KEY, address TEXT NOT NULL, profile TEXT NOT NULL,
+          operator_id TEXT NOT NULL, project_id TEXT NOT NULL,
+          generation INTEGER NOT NULL, revision INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS wake_permanent_owners_gc AFTER DELETE ON wake_schedules
+          BEGIN DELETE FROM wake_permanent_owners WHERE schedule_id=OLD.schedule_id; END;",
     )
     .map_err(StoreError::Sqlite)
 }
@@ -159,6 +165,16 @@ fn profile_current(db: &Connection, s: &WakeSchedule) -> Result<bool, StoreError
     .map_err(StoreError::Sqlite)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PermanentWakeOwner {
+    pub address: String,
+    pub profile: String,
+    pub operator_id: String,
+    pub project_id: String,
+    pub generation: i64,
+    pub revision: i64,
+}
+
 impl Store {
     pub(crate) fn wake_is_profile(&self, id: &str) -> Result<bool, StoreError> {
         profile_bound(&self.conn, id)
@@ -166,6 +182,59 @@ impl Store {
 
     pub(crate) fn wake_profile_current(&self, s: &WakeSchedule) -> Result<bool, StoreError> {
         profile_current(&self.conn, s)
+    }
+
+    pub(crate) fn wake_permanent_owner(
+        &self,
+        id: &str,
+    ) -> Result<Option<PermanentWakeOwner>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT address,profile,operator_id,project_id,generation,revision
+                 FROM wake_permanent_owners WHERE schedule_id=?1",
+                [id],
+                |r| {
+                    Ok(PermanentWakeOwner {
+                        address: r.get(0)?,
+                        profile: r.get(1)?,
+                        operator_id: r.get(2)?,
+                        project_id: r.get(3)?,
+                        generation: r.get(4)?,
+                        revision: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)
+    }
+
+    pub(crate) fn wake_permanent_owner_current(
+        &self,
+        id: &str,
+    ) -> Result<Option<PermanentWakeOwner>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT p.address,p.profile,p.operator_id,p.project_id,p.generation,p.revision
+                 FROM wake_permanent_owners p
+                 JOIN desktop_profile_addresses a ON a.address=p.address
+                 WHERE p.schedule_id=?1 AND a.archived=0
+                   AND a.operator_id=p.operator_id AND a.project_id=p.project_id
+                   AND a.profile_id=p.profile AND a.generation=p.generation
+                   AND a.revision=p.revision",
+                [id],
+                |r| {
+                    Ok(PermanentWakeOwner {
+                        address: r.get(0)?,
+                        profile: r.get(1)?,
+                        operator_id: r.get(2)?,
+                        project_id: r.get(3)?,
+                        generation: r.get(4)?,
+                        revision: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)
     }
 
     /// O(128+B), admission et retrait des seules annulées soldées dans une TX.
@@ -197,6 +266,25 @@ impl Store {
         schedule: &WakeSchedule,
         managed: Option<Option<i64>>,
         grant: Option<PersonalInbox<'_>>,
+        max_per_author: Option<i64>,
+        max_total: Option<i64>,
+    ) -> Result<(), StoreError> {
+        self.insert_bound_wake_with_limits_and_permanent(
+            schedule,
+            managed,
+            grant,
+            None,
+            max_per_author,
+            max_total,
+        )
+    }
+
+    pub(crate) fn insert_bound_wake_with_limits_and_permanent(
+        &self,
+        schedule: &WakeSchedule,
+        managed: Option<Option<i64>>,
+        grant: Option<PersonalInbox<'_>>,
+        permanent: Option<&PermanentWakeOwner>,
         max_per_author: Option<i64>,
         max_total: Option<i64>,
     ) -> Result<(), StoreError> {
@@ -240,6 +328,35 @@ impl Store {
             .map_err(|_| StoreError::Invariant("invalid_request"))?;
         tx.execute("INSERT INTO wake_schedules(schedule_id,owner,next_at,cancelled_at,payload) VALUES(?1,?2,?3,NULL,?4)",params![schedule.schedule_id,schedule.owner,schedule.next_at,payload]).map_err(StoreError::Sqlite)?;
         bind_profile(&tx, schedule, managed, grant)?;
+        if let Some(perm) = permanent {
+            let inbox = PersonalInbox {
+                binding: crate::agent_profile::personal::ProfileBinding {
+                    operator: &perm.operator_id,
+                    project: &perm.project_id,
+                    profile: &perm.profile,
+                    generation: perm.generation,
+                },
+                address: &perm.address,
+                revision: perm.revision,
+            };
+            if schedule.owner_native.is_some() || !inbox.current(&tx).map_err(StoreError::Sqlite)? {
+                return Err(StoreError::Invariant("wake_profile_unverified"));
+            }
+            tx.execute(
+                "INSERT INTO wake_permanent_owners(schedule_id,address,profile,operator_id,project_id,generation,revision)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    schedule.schedule_id,
+                    perm.address,
+                    perm.profile,
+                    perm.operator_id,
+                    perm.project_id,
+                    perm.generation,
+                    perm.revision,
+                ],
+            )
+            .map_err(StoreError::Sqlite)?;
+        }
         if let Some(once) = managed {
             super::wake_limits::admit(&tx, schedule, once)?;
         }

@@ -2397,3 +2397,34 @@ fn capabilities_and_oauth_recovery_document_local_pre_launch_fallback_scope() {
     assert!(recovery.contains("Aucun fallback automatique"));
     assert!(recovery.contains("autre moteur sain"));
 }
+
+#[test]
+fn task_view_never_shows_claude_oauth_message_for_remote_execution_ended_or_server_error() {
+    let (_st, config, mut task, _) = super::tests::remote162_capture_fixture();
+    task.state = "failed".into();
+
+    for (code, expected_substr) in [
+        ("remote_execution_ended", "processus de l’agent"),
+        ("api_error:server_error", "erreur serveur temporaire"),
+    ] {
+        task.error = Some(code.into());
+        let view = task_view(&task, None, true);
+        let msg = view["error_message"].as_str().unwrap();
+        let human = view["error_human_action"].as_str().unwrap();
+        assert!(msg.contains(expected_substr), "code={code} msg={msg}");
+        assert!(!msg.contains('_'), "code={code} msg={msg}");
+        assert!(!msg.contains("Claude"), "code={code} msg={msg}");
+        assert!(!msg.contains("OAuth"), "code={code} msg={msg}");
+        assert!(!human.contains("Claude"), "code={code} human={human}");
+    }
+
+    task.error = Some("api_error:oauth_session_expired".into());
+    let oauth_view = task_view(&task, None, true);
+    assert!(
+        oauth_view["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("session Claude")
+    );
+    super::tests::cleanup(&config);
+}

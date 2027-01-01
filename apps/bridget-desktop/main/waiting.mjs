@@ -132,7 +132,7 @@ export class Waiting {
     }
   }
   editable(row){
-    requireThat(!row.next_choice?.mail,'Cette demande vient d’un autre agent. Retirez-la pour annuler son départ.')
+    requireThat(!row.next_choice?.mail,row.next_choice?.mail?.self_wake?'Ce rappel programmé ne peut pas être modifié. Retirez-le pour annuler son départ.':'Cette demande vient d’un autre agent. Retirez-la pour annuler son départ.')
     requireThat(!row.next_choice?.wake,'Ce rappel est lié à une autorisation précise. Retirez-le pour annuler son départ.')
     writable(this.store,this.store.getThread(row.thread).agent)
     requireThat(row.state==='held','La remise de ce message est incertaine. Vérifiez la conversation avant de le modifier.')

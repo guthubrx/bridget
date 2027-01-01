@@ -334,10 +334,16 @@ pub(super) fn handle_with_clock(
                     return refuse(UNAVAILABLE);
                 };
 
+                let parsed_envelope =
+                    serde_json::from_slice::<serde_json::Value>(&row.message_bytes).ok();
                 Some(bridget_transport::protocol::PersonalPacket {
-                    return_address: serde_json::from_slice::<serde_json::Value>(&row.message_bytes)
-                        .ok()
+                    return_address: parsed_envelope
+                        .as_ref()
                         .and_then(|v| v["_desktop_return_address"].as_str().map(str::to_owned)),
+                    self_wake: parsed_envelope
+                        .as_ref()
+                        .and_then(|v| v["_desktop_self_wake"].as_bool())
+                        .unwrap_or(false),
                     delivery: row.delivery_id,
                     sender: m.from,
                     reference: m.id,
@@ -524,6 +530,91 @@ fn sender_mailbox(st: &DaemonState, conn: &str, operator: &str, scope: &str) -> 
         .current(st.store.connection())
         .ok()?
         .then_some(address)
+}
+
+/// Atteste qu'un agent connecté appartient à un profil permanent actif du Bureau
+/// via le reçu canonique `AutoDelegateV2.desktop_work`. Un sous-agent éphémère
+/// ne possède jamais ce rattachement et retourne `None`.
+pub(super) fn permanent_owner_for_agent(
+    st: &DaemonState,
+    agent: &str,
+) -> Option<crate::store::wake_schedules::PermanentWakeOwner> {
+    use bridget_transport::protocol::{DesktopLimitTarget, NativeDelegationRequest};
+    let route = st.router.get_agent(agent)?;
+    let (sender, instance) = live_connection_identity(st, &route.connection_id)?;
+    if sender != agent {
+        return None;
+    }
+    let task = st.delegation_store.for_child(agent).ok()??;
+    if task.child_instance.as_deref() != Some(&instance) || task.terminal() {
+        return None;
+    }
+    let NativeDelegationRequest::Delegate { request_id, .. } = &task.request else {
+        return None;
+    };
+    let receipt = st
+        .delegation_store
+        .auto_admission_receipt(&task.owner, request_id)
+        .ok()??;
+    if receipt.task_id.as_deref() != Some(&task.task_id) {
+        return None;
+    }
+    let NativeDelegationRequest::AutoDelegateV2(auto) =
+        serde_json::from_slice(&receipt.canonical).ok()?
+    else {
+        return None;
+    };
+    let DesktopLimitTarget::Profile {
+        profile,
+        address,
+        generation,
+        revision,
+        work: Some(_),
+    } = auto.desktop_work?
+    else {
+        return None;
+    };
+    let project = agent_communication_project(st, agent)?;
+    let scope = project_scope(&project)?;
+    let inbox = PersonalInbox {
+        binding: ProfileBinding {
+            operator: &task.owner,
+            project: &scope,
+            profile: &profile,
+            generation,
+        },
+        address: &address,
+        revision,
+    };
+    if !inbox.current(st.store.connection()).ok()? {
+        return None;
+    }
+    Some(crate::store::wake_schedules::PermanentWakeOwner {
+        address,
+        profile,
+        operator_id: task.owner,
+        project_id: scope,
+        generation,
+        revision,
+    })
+}
+
+pub(super) fn desktop_inbox_notify_conn(
+    st: &DaemonState,
+    operator: &str,
+    project_id: &str,
+) -> Option<String> {
+    st.router
+        .get_agent(operator)
+        .map(|a| &a.connection_id)
+        .filter(|primary| {
+            st.desktop_inboxes.get(*primary).map(String::as_str) == Some(project_id)
+                && !st.native_project_retries.contains_key(*primary)
+                && live_connection_identity(st, primary).is_some_and(|(id, instance)| {
+                    id == operator && desktop_operator(st, &id, &instance)
+                })
+        })
+        .cloned()
 }
 
 // La portée d'une connexion change à la reprise. Retrouver un dépôt déjà
