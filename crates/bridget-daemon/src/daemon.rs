@@ -576,6 +576,37 @@ mod native151_sql_trace_tests {
 /// suspendu à son réveil.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
 
+// Une réservation confirmée réveille le lecteur des preuves. La notification
+// ne contient aucun ordre et ne donne aucun droit de remise.
+fn wait_for_native_work(ready: &Receiver<()>, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !stop.load(Ordering::SeqCst) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match ready.recv_timeout(left.min(SHUTDOWN_POLL)) {
+            Ok(()) => return stop.load(Ordering::SeqCst),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    true
+}
+
+#[test]
+fn demarrage_notification_anticipates_poll_but_never_shutdown() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let stop = AtomicBool::new(false);
+    tx.try_send(()).unwrap();
+    let start = Instant::now();
+    assert!(!wait_for_native_work(&rx, &stop));
+    assert!(start.elapsed() < Duration::from_millis(500));
+    tx.try_send(()).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    assert!(wait_for_native_work(&rx, &stop));
+}
+
 /// Dort au plus `total`, en se réveillant pour voir si l'arrêt est demandé.
 ///
 /// Rend `true` quand l'arrêt est demandé : l'appelant doit alors SORTIR de sa
@@ -1402,6 +1433,7 @@ struct DaemonState {
     remote_start_reconciles: HashMap<String, (String, Receiver<()>)>,
     /// Rotation des réservations ; ne remplace aucune preuve de droits.
     dispatch_diagnostics: dispatch_diagnostics::Cache,
+    result_slot_ready: Option<mpsc::SyncSender<()>>,
     remote_result_reservation_last: Option<(String, Instant)>,
     /// Un seul travail réseau en vol ; résultat consommé sans attendre dans tick.
     remote_result_reservation: Option<Receiver<Result<Option<crate::delegation::Task>, String>>>,
@@ -6059,6 +6091,7 @@ impl DaemonState {
             remote_start_reconcile_last: None,
             remote_start_reconciles: HashMap::new(),
             dispatch_diagnostics: Default::default(),
+            result_slot_ready: None,
             remote_result_reservation_last: None,
             remote_result_reservation: None,
             worker_probe_connections: HashSet::new(),
@@ -8217,13 +8250,16 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
         })?;
 
     let st_reminder = state.clone();
+    let (ready, ready_rx) = mpsc::sync_channel(1);
+    st_reminder.lock().recover_poison().result_slot_ready = Some(ready);
     thread::spawn(move || {
+        let mut upkeep = native_delegation::DeferredCleanup::default();
         let mut long_turn_checked = Instant::now();
         loop {
             // Sortie sur arrêt : ce thread détient un clone de l'Arc d'état, et
             // l'état détient `managed_tx`. Tant qu'il boucle, le canal du
             // superviseur ne peut PAS se fermer et l'arrêt reste suspendu.
-            if sleep_until_shutdown(Duration::from_secs(1)) {
+            if wait_for_native_work(&ready_rx, &SHUTDOWN_REQUESTED) {
                 return;
             }
             let now = std::time::Instant::now();
@@ -8243,7 +8279,8 @@ pub fn run(config: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
                 crate::usage_quotas::maybe_spawn_background_refresh(reg_path);
             }
             let tick_start = Instant::now();
-            let (stage, duration) = native_delegation::timed_tick(&st_reminder, tick_start);
+            let (stage, duration) =
+                native_delegation::timed_tick(&st_reminder, tick_start, Some(&mut upkeep));
             let tick_elapsed = tick_start.elapsed();
             get_metrics().record_native_tick_ms(tick_elapsed.as_millis() as u64);
             if tick_elapsed >= Duration::from_secs(5) {

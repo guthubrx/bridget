@@ -247,6 +247,44 @@ fn spec272_admission_cancel_fences_creation_and_preserves_owner_and_terminal_sta
 }
 
 #[test]
+fn demarrage_only_defers_historical_confirmed_stops() {
+    let (state, config, mut task, _parent, _child) = native160_mission(false);
+    task.state = "cancelled".into();
+    task.cleanup_done = false;
+    task.workspace = None;
+    task.completed_at = Some(100);
+    task.cancel_stopped = vec![task.child.clone()];
+    assert!(!old_conservation(&task, 200));
+    task.commit_view_prepare = Some(crate::delegation::ViewBinding {
+        worker: bridget_transport::protocol::WorkerIdentity {
+            machine_id: "poste".into(),
+            worker_id: "worker".into(),
+            provisioning_revision: 1,
+        },
+        command: bridget_transport::protocol::WorkerCommandIdentity {
+            command_id: task.task_id.clone(),
+            task_id: task.task_id.clone(),
+            instance_id: String::new(),
+            generation: 1,
+        },
+        prepare_digest: "e".repeat(64),
+    });
+    assert!(!old_conservation(&task, 159));
+    assert!(old_conservation(&task, 160));
+    task.cancel_stopped.clear();
+    assert!(!old_conservation(&task, 161));
+    task.cancel_stopped.push(task.child.clone());
+    task.state = "cancelling".into();
+    assert!(!old_conservation(&task, 161));
+    task.state = "failed".into();
+    assert!(old_conservation(&task, 161));
+    task.cleanup_done = true;
+    assert!(!old_conservation(&task, 161));
+    drop(state);
+    cleanup(&config);
+}
+
+#[test]
 fn spec269_refus_avant_lease_conserve_sans_inventer_un_rapport_git() {
     for commit_view in [false, true] {
         let (state, config, mut task, _parent, _child) = native160_mission(false);
