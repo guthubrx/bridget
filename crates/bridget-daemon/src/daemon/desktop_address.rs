@@ -989,3 +989,79 @@ fn desktop362_personal_replay_across_instances_is_limited_to_the_sender_and_mail
         assert!(previous_scope(&db, from, to, key).unwrap().is_none());
     }
 }
+// Seul le nom d'une session déjà visible dans l'annuaire est complété.
+// L'adresse de la boîte reste privée au projet. La session conserve son UUID.
+pub(super) fn session_label(
+    db: &rusqlite::Connection,
+    child: &str,
+    instance: &str,
+    scope: &str,
+    display: &str,
+) -> Option<String> {
+    if display != "Agent"
+        && !display
+            .strip_prefix("Agent (")?
+            .strip_suffix(')')?
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0)
+    {
+        return None;
+    }
+    // Recherche indexée par enfant, puis par titulaire et demande.
+    db.prepare_cached(
+        "SELECT c.display_name FROM native_delegations n
+         JOIN auto_admission_receipts r ON r.owner=json_extract(n.payload,'$.owner')
+            AND r.request_id=n.request_id AND r.task_id=n.task_id AND r.state='admitted'
+         JOIN desktop_profile_addresses a
+            ON a.address=json_extract(CAST(r.canonical AS TEXT),'$.desktop_work.address')
+            AND a.operator_id=r.owner AND a.project_id=?3 AND a.archived=0
+            AND a.profile_id=json_extract(CAST(r.canonical AS TEXT),'$.desktop_work.profile')
+            AND a.generation=json_extract(CAST(r.canonical AS TEXT),'$.desktop_work.generation')
+            AND a.revision=json_extract(CAST(r.canonical AS TEXT),'$.desktop_work.revision')
+         JOIN desktop_contacts c ON c.address=a.address
+            AND c.generation=a.generation AND c.revision=a.revision
+         WHERE json_extract(n.payload,'$.child')=?1
+            AND json_extract(n.payload,'$.child_instance')=?2
+            AND coalesce(json_extract(n.payload,'$.cleanup_done'),0)=0
+            AND json_extract(CAST(r.canonical AS TEXT),'$.desktop_work.level')='profile'
+            AND json_extract(CAST(r.canonical AS TEXT),'$.desktop_work.work') IS NOT NULL",
+    )
+    .ok()?
+    .query_row([child, instance, scope], |r| r.get(0))
+    .ok()
+}
+
+#[test]
+fn nom_session_bureau_exige_le_recu_courant() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE native_delegations(task_id, request_id, payload);
+        CREATE TABLE auto_admission_receipts(owner,request_id,task_id,state,canonical);
+        CREATE TABLE desktop_profile_addresses(address,operator_id,project_id,archived,profile_id,generation,revision);
+        CREATE TABLE desktop_contacts(address,generation,revision,display_name);
+        INSERT INTO native_delegations VALUES('t','r','{"owner":"op","child":"c","child_instance":"i","state":"result_available"}');
+        INSERT INTO auto_admission_receipts VALUES('op','r','t','admitted','{"desktop_work":{"address":"a","profile":"p","generation":2,"revision":3,"level":"profile","work":"w"}}');
+        INSERT INTO desktop_profile_addresses VALUES('a','op','projet',0,'p',2,3);
+        INSERT INTO desktop_contacts VALUES('a',2,3,'Jack');
+    "#).unwrap();
+    let label = |instance, scope, name| session_label(&db, "c", instance, scope, name);
+    let read = || label("i", "projet", "Agent (42)");
+    assert_eq!(read().as_deref(), Some("Jack"));
+    assert_eq!(label("i", "autre", "Agent"), None);
+    assert_eq!(label("ancien", "projet", "Agent"), None);
+    assert_eq!(label("i", "projet", "Paul"), None);
+    for change in [
+        "UPDATE desktop_profile_addresses SET archived=1",
+        "UPDATE desktop_profile_addresses SET operator_id='autre'",
+        "UPDATE desktop_profile_addresses SET generation=3",
+        "UPDATE desktop_contacts SET revision=4",
+        "UPDATE auto_admission_receipts SET task_id='autre'",
+        "UPDATE native_delegations SET payload=json_set(payload,'$.cleanup_done',1)",
+    ] {
+        db.execute_batch("SAVEPOINT change").unwrap();
+        db.execute_batch(change).unwrap();
+        assert_eq!(read(), None, "{change}");
+        db.execute_batch("ROLLBACK TO change; RELEASE change")
+            .unwrap();
+    }
+}
