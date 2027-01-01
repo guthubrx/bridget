@@ -939,6 +939,69 @@ pub(crate) fn set_domain_with_lock(
     )
 }
 
+fn project_state_path(socket: &Path, identity: &str) -> Option<std::path::PathBuf> {
+    if bridget_core::router::validate_agent_id(identity).is_err() {
+        return None;
+    }
+    Some(socket.parent()?.join("agent-projects").join(identity))
+}
+
+pub(crate) fn read_project_override(socket: &Path, identity: &str) -> Option<String> {
+    let path = project_state_path(socket, identity)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.chars().any(char::is_control)
+        || !trimmed.starts_with('/')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn persist_project_override(socket: &Path, identity: &str, project_path: &str) {
+    if let Some(path) = project_state_path(socket, identity) {
+        let _ =
+            bridget_transport::fsutil::write_private_file_atomic(&path, project_path.as_bytes());
+    }
+}
+
+pub(crate) fn attach_project(
+    identity: &str,
+    instance_id: &str,
+    socket: &Path,
+    project_path: &str,
+) -> Result<DaemonToWrapper, ClientError> {
+    let trimmed = project_path.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.chars().any(char::is_control)
+        || !std::path::Path::new(trimmed).is_absolute()
+    {
+        return Err(ClientError::InvalidParams(
+            "indiquez un chemin absolu complet vers le dossier du projet".to_string(),
+        ));
+    }
+    let deadline = Instant::now() + DAEMON_BUDGET;
+    let mut connection = registered_connection_until(identity, instance_id, socket, deadline)?;
+    let response = connection.send_then_wait(&WrapperToDaemon::AttachProject {
+        agent: identity.to_string(),
+        path: trimmed.to_string(),
+        host: None,
+    })?;
+    match &response {
+        DaemonToWrapper::ProjectContextResult {
+            project: Some(_), ..
+        } => {
+            persist_project_override(socket, identity, trimmed);
+            Ok(response)
+        }
+        DaemonToWrapper::Nack { id, .. } if id == "attach-project" => Ok(response),
+        _ => unexpected_response(response),
+    }
+}
+
 pub(crate) fn declare_runtime(
     identity: &str,
     instance_id: &str,

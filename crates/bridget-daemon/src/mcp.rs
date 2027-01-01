@@ -1694,6 +1694,9 @@ fn execute_tool_at_with_identity_once(
         "bridget_rename" => execute_rename(principal, instance_id, arguments, socket),
         "bridget_dnd" => execute_dnd(principal, instance_id, arguments, socket),
         "bridget_domain" => execute_domain(principal, instance_id, arguments, socket),
+        "bridget_attach_project" => {
+            execute_attach_project(principal, instance_id, arguments, socket)
+        }
         "bridget_runtime" => execute_runtime(principal, instance_id, arguments, socket),
         "bridget_status" => execute_status(identity, arguments, socket),
         "bridget_navigateur" => browser::execute(principal, arguments, socket),
@@ -2637,6 +2640,48 @@ fn execute_domain(
             }))
         }
         DaemonToWrapper::Nack { reason, .. } => Ok(json!({"status": "rejected", "reason": reason})),
+        response => unexpected_response(response),
+    }
+}
+
+fn execute_attach_project(
+    identity: &str,
+    instance_id: &str,
+    arguments: &serde_json::Map<String, Value>,
+    socket: &Path,
+) -> Result<Value, ToolError> {
+    reject_unknown_arguments(arguments, &["path"])?;
+    let path = match arguments.get("path") {
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidParams("path doit être un chemin absolu non vide".to_string())
+            })?
+            .to_string(),
+        None => std::env::current_dir()
+            .map_err(|error| {
+                ToolError::InvalidParams(format!(
+                    "path requis (dossier courant indisponible : {error})"
+                ))
+            })?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    match crate::communication::client::attach_project(identity, instance_id, socket, &path)? {
+        DaemonToWrapper::ProjectContextResult {
+            project: Some(project),
+            ..
+        } => Ok(json!({
+            "status": "attached",
+            "agent": identity,
+            "communication_project": project,
+        })),
+        DaemonToWrapper::Nack { reason, .. } => Ok(json!({
+            "status": "rejected",
+            "reason": reason,
+        })),
         response => unexpected_response(response),
     }
 }
@@ -3952,6 +3997,7 @@ const COMPACT_MCP_TOOLS: &[&str] = &[
     "bridget_specialists",
     "bridget_who",
     "bridget_status",
+    "bridget_attach_project",
     "bridget_usage",
     "bridget_navigateur",
     "bridget_read_commit_file",
@@ -4066,6 +4112,10 @@ fn compact_tool_description(name: &str, raw: &str) -> String {
                 .to_owned()
         }
         "bridget_who" => "Moi: self. Profil par name, mailboxes[].address au repos.".to_owned(),
+        "bridget_attach_project" => {
+            "Rattacher cet agent sans projet à un dossier projet (1 fois, sans droits en plus)."
+                .to_owned()
+        }
         "bridget_cancel" => {
             "Avant création, annuler (kind=admission, id=request_id)."
                 .to_owned()
@@ -5005,6 +5055,17 @@ pub(crate) fn tools() -> Vec<Value> {
                     { "required": ["domain"] },
                     { "required": ["reset"] }
                 ],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "bridget_attach_project",
+            "description": "Rattacher cet agent actuellement sans projet à un dossier projet absolu sur son poste (une seule fois, idempotent, interdit aux sous-agents délégués, sans accorder de mandat de délégation).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1, "maxLength": 4096 }
+                },
                 "additionalProperties": false
             }
         }),

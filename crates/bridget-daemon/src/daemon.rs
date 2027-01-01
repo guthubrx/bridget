@@ -12921,9 +12921,15 @@ fn announce_communication_project_inner(
                         .get(conn_id)
                         .and_then(|id| st.presences.get(id))
                         .is_some_and(|p| {
-                            p.transport == "operator"
+                            (p.transport == "operator"
                                 && p.agent_type == "operator"
-                                && p.mode == Some(PresenceMode::Cli)
+                                && p.mode == Some(PresenceMode::Cli))
+                                || matches!(
+                                    p.mode,
+                                    Some(
+                                        PresenceMode::Cli | PresenceMode::Tmux | PresenceMode::Acp
+                                    )
+                                )
                         }))
                 || native_command.is_some())
             && owner
@@ -13061,7 +13067,9 @@ fn announce_communication_project_inner(
                 },
             );
         } else if foreign
-            && (source == CommunicationProjectSource::T3 || command_client(&st, conn_id, host))
+            && (source == CommunicationProjectSource::T3
+                || source == CommunicationProjectSource::Git
+                || command_client(&st, conn_id, host))
             && let Some(owner) = &owner
         {
             st.native_project_retries.insert(
@@ -20516,6 +20524,10 @@ fn handle_wrapper_message_with_peer(
 
         WrapperToDaemon::Domain { agent, domain } => {
             wrapper_dispatch::on_domain(agent, domain, conn_id, state)
+        }
+
+        WrapperToDaemon::AttachProject { agent, path, host } => {
+            wrapper_dispatch::on_attach_project(agent, path, host, conn_id, state)
         }
 
         WrapperToDaemon::Availability { agent, until_secs } => {

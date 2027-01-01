@@ -125,6 +125,12 @@ pub(crate) const TOOL_SCOPES: &[ToolScope] = &[
         own_state_actions: &[],
     },
     ToolScope {
+        tool: "bridget_attach_project",
+        base: Scope::WritesOwnState,
+        read_actions: &[],
+        own_state_actions: &[],
+    },
+    ToolScope {
         tool: "bridget_events",
         base: Scope::WritesOwnState,
         read_actions: &["types", "list", "missed"],

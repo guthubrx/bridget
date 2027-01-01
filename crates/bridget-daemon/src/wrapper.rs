@@ -2873,7 +2873,21 @@ pub(crate) fn connect_and_register_with_domain_at(
     if connection.2 != identity {
         return Err("enregistrement sous une identité inattendue".to_string());
     }
-    announce_wrapper_project(&mut connection.1, host)?;
+    if let Some(saved_project) =
+        crate::communication::client::read_project_override(socket, identity)
+    {
+        let attach = WrapperToDaemon::AttachProject {
+            agent: identity.to_string(),
+            path: saved_project,
+            host: None,
+        };
+        let encoded = encode(&attach).map_err(|error| error.to_string())?;
+        writeln!(connection.1, "{encoded}")
+            .and_then(|_| connection.1.flush())
+            .map_err(|error| format!("réapplication du projet impossible: {error}"))?;
+    } else {
+        announce_wrapper_project(&mut connection.1, host)?;
+    }
     if let Some(domain) = domain_override {
         match crate::communication::client::set_domain_with_lock(
             &domain_lock,
@@ -7746,7 +7760,7 @@ fn ensure_claude_permission_bypass(args: &mut Vec<String>) {
     }
 }
 
-const BRIDGET_SAFE_MCP_TOOLS: [&str; 31] = [
+const BRIDGET_SAFE_MCP_TOOLS: [&str; 32] = [
     "bridget_who",
     "bridget_tool_schema",
     "bridget_specialists",
@@ -7762,6 +7776,7 @@ const BRIDGET_SAFE_MCP_TOOLS: [&str; 31] = [
     "bridget_rename",
     "bridget_dnd",
     "bridget_domain",
+    "bridget_attach_project",
     "bridget_runtime",
     "bridget_status",
     "bridget_control_status",
