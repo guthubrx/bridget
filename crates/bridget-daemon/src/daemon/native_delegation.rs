@@ -10641,6 +10641,22 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "N’ajoutez pas cross_project_reason à bridget_task_status. Conservez la tâche, sa request_id et ses fichiers. Rejouer la demande ne la redémarre pas ; bridget_task_continue ne reprend pas une tâche failed. Après mise à jour de Bridget, vérifiez l’arrêt, le nettoyage et le rapport du dossier avant toute nouvelle demande. Aucun remplacement automatique."
         );
     }
+    if task.state == "failed"
+        && matches!(
+            task.error.as_deref(),
+            Some("mission_delivery_indeterminate" | "mission_delivery_orphaned")
+        )
+    {
+        let orphaned = task.error.as_deref() == Some("mission_delivery_orphaned");
+        view["error_message"] = json!(if orphaned {
+            "L’agent destinataire a été fermé avant de recevoir cette consigne. Aucun travail n’a démarré ; vous pouvez renvoyer votre message."
+        } else {
+            "La remise de cette consigne à l’agent n’a pas été confirmée après une coupure de liaison. L’agent n’a pas démarré ce message ; vous pouvez le renvoyer."
+        });
+        view["error_recovery"] = json!(
+            "La remise de cette ronde n’a jamais été confirmée et l’exécution n’a pas démarré. Aucun renvoi automatique n’a été effectué afin d’éviter une double exécution. Les travaux précédents, la session et les fichiers du dossier sont conservés. Portée : cette tâche uniquement ; les autres travaux autorisés suivent leur propre état. Pour poursuivre, renvoyez la consigne dans une nouvelle mission avec une nouvelle clé de requête."
+        );
+    }
     view["quota_wait"] = task.quota_waits.last().filter(|wait| task.state == "working" && wait.phase != QuotaWaitPhase::Done)
         .map(|wait| json!({"round":wait.round,"phase":wait.phase,"resumes_at":wait.reset_at.saturating_add(30)}))
         .unwrap_or(Value::Null);
@@ -21100,6 +21116,8 @@ fn close_lost_execution(st: &DaemonState, task: &Task, reason: &str) -> Result<(
     if reason.starts_with("native_cancelled")
         || reason == "daemon_restart"
         || reason == "request_unavailable"
+        || reason == "mission_delivery_indeterminate"
+        || reason == "mission_delivery_orphaned"
     {
         st.execution_store
             .abandon_pause_interruption(&execution_id, unix_timestamp())
@@ -23730,6 +23748,24 @@ fn tick_inner(
                     let _ = st.delegation_store.save(&task);
                 }
             }
+            if task.state == "working"
+                && task.result.is_none()
+                && !task
+                    .quota_waits
+                    .last()
+                    .is_some_and(|wait| wait.phase != QuotaWaitPhase::Done)
+            {
+                match reconcile_unconfirmed_mission_delivery(&mut st, &mut task, unix_timestamp()) {
+                    Ok(true) => {}
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(
+                            "vérification de remise non confirmée ignorée pour {}: {error}",
+                            task.task_id
+                        );
+                    }
+                }
+            }
             if task.state == "result_available" && !task.result_sent {
                 super::specialist_requests::capture_task(&st, &task);
                 if st
@@ -23882,7 +23918,32 @@ fn tick_inner(
         complete_workspace_report(state, job);
     }
     stage.next("controls", Instant::now());
-    let _ = execute_controls(controls);
+    let failed_controls = execute_controls(controls);
+    if !failed_controls.is_empty() {
+        let mut st = state.lock().recover_poison();
+        for control in failed_controls {
+            if let DaemonToWrapper::DeliverIdempotent {
+                delivery_id,
+                recipient_instance_id,
+                delivery_generation,
+                ..
+            } = control.message
+            {
+                match st.idempotency.mark_delivery_indeterminate(
+                    &delivery_id,
+                    &recipient_instance_id,
+                    delivery_generation,
+                ) {
+                    Ok(()) => warn!(
+                        "poussée de remise native {delivery_id} non confirmée : remise classée indeterminate"
+                    ),
+                    Err(error) => warn!(
+                        "poussée de remise native {delivery_id} non confirmée et quarantaine refusée : {error}"
+                    ),
+                }
+            }
+        }
+    }
     stage.next("cancellations", Instant::now());
     for task in cancellations {
         cancel_tree(state, &task);
@@ -25039,12 +25100,121 @@ fn align_request_deadline(st: &DaemonState, task: &Task) {
     }
 }
 
+/// Fenêtre de grâce minimale après émission avant de conclure qu'une remise
+/// passée `indeterminate` n'a jamais démarré lorsque le wrapper enfant est
+/// connecté et au repos (laisse le temps à un DeliverAcked ou une transition
+/// d'exécution déjà en vol sur la socket reconnectée).
+const UNCONFIRMED_DELIVERY_IDLE_GRACE_SECS: i64 = 15;
+/// Fenêtre de grâce lorsque l'instance enfant n'est plus connectée au routeur.
+const UNCONFIRMED_DELIVERY_OFFLINE_GRACE_SECS: i64 = 60;
+
+/// Réconcilie une mission native bloquée en `working` dont la remise
+/// `send_deliveries` est passée en phase terminale d'incertitude
+/// (`indeterminate`) ou orpheline (`orphaned`) sans jamais avoir démarré
+/// côté fournisseur.
+///
+/// Garde-fous contre tout faux positif :
+/// - n'agit jamais si la demande suivie (`tracked_requests`) est déjà répondue ;
+/// - n'agit jamais si l'exécution a dépassé `starting` révision 0 ou est sous pause ;
+/// - pour `indeterminate`, attend la fenêtre de grâce et exige une preuve factuelle
+///   que l'enfant n'exécute pas ce tour (wrapper connecté au repos, remise ultérieure
+///   déjà acquittée par la même instance, ou instance hors ligne au-delà de 60 s).
+/// - ne réinjecte jamais la remise (invariant d'idempotence `native149`).
+fn reconcile_unconfirmed_mission_delivery(
+    st: &mut DaemonState,
+    task: &mut Task,
+    now: i64,
+) -> Result<bool, String> {
+    let scope = crate::communication::issuer_scope(&task.task_id);
+    let key = IdempotencyKey::new(&scope, OperationKind::Send, &task.mission)
+        .map_err(|error| error.to_string())?;
+    let Some((phase, recipient_instance_id, later_acked)) = st
+        .idempotency
+        .send_delivery_unconfirmed_status(&key)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    if !matches!(phase.as_str(), "indeterminate" | "orphaned") {
+        return Ok(false);
+    }
+    if let Ok(Some(tracked)) = st.store.get_request(&task.mission)
+        && tracked.state == "answered"
+    {
+        return Ok(false);
+    }
+    if let Some(snapshot) = st
+        .execution_store
+        .latest_in_chain(&format!("execution-{}", task.mission))
+        .map_err(|error| error.to_string())?
+    {
+        if snapshot.state != "starting" || snapshot.revision != 0 {
+            return Ok(false);
+        }
+        if pause_covers(st, &snapshot.execution_id, false)? {
+            return Ok(false);
+        }
+    }
+    let reason = if phase == "orphaned" {
+        "mission_delivery_orphaned"
+    } else {
+        let issued_at = task.mission_issued_at.unwrap_or(task.created_at);
+        let elapsed = now.saturating_sub(issued_at);
+        if elapsed < UNCONFIRMED_DELIVERY_IDLE_GRACE_SECS {
+            return Ok(false);
+        }
+        let child_live = st
+            .router
+            .get_agent(&task.child)
+            .and_then(|route| st.conn_instances.get(&route.connection_id))
+            .is_some_and(|instance| instance == &recipient_instance_id);
+        let child_idle = child_live
+            && st
+                .presences
+                .get(&recipient_instance_id)
+                .is_some_and(|presence| {
+                    presence.state == "connected" && presence.busy_since.is_none()
+                });
+        let offline_expired = !child_live && elapsed >= UNCONFIRMED_DELIVERY_OFFLINE_GRACE_SECS;
+        if !later_acked && !child_idle && !offline_expired {
+            return Ok(false);
+        }
+        "mission_delivery_indeterminate"
+    };
+    task.state = "failed".into();
+    task.error = Some(reason.into());
+    task.completed_at = Some(now);
+    st.delegation_store.save(task)?;
+    if let Err(error) = close_lost_execution(st, task, reason) {
+        warn!(
+            "clôture d'exécution après remise non confirmée ignorée pour {}: {error}",
+            task.task_id
+        );
+    }
+    if let Err(error) = settle_terminal_tracked_request(st, task) {
+        warn!(
+            "clôture du suivi après remise non confirmée ignorée pour {}: {error}",
+            task.task_id
+        );
+    }
+    warn!(
+        "mission native {} clôturée ({reason}) : remise {} jamais confirmée et exécution non démarrée",
+        task.task_id, task.mission
+    );
+    Ok(true)
+}
+
 /// Une annulation ou expiration native confirmée clôt le suivi de la mission.
 /// La preuve d’arrêt, les fichiers et les accusés de livraison restent séparés.
 fn settle_terminal_tracked_request(st: &mut DaemonState, task: &Task) -> Result<bool, String> {
     let timed_out =
         task.state == "failed" && task.error.as_deref() == Some("mission_reply_timeout");
-    if task.state != "cancelled" && !timed_out {
+    let unconfirmed_delivery = task.state == "failed"
+        && matches!(
+            task.error.as_deref(),
+            Some("mission_delivery_indeterminate" | "mission_delivery_orphaned")
+        );
+    if task.state != "cancelled" && !timed_out && !unconfirmed_delivery {
         return Ok(false);
     }
     let Some(request) = st
@@ -25062,8 +25232,13 @@ fn settle_terminal_tracked_request(st: &mut DaemonState, task: &Task) -> Result<
             .mark_timed_out(&task.mission)
             .map_err(|e| e.to_string())?
     } else {
+        let cancel_reason = if unconfirmed_delivery {
+            task.error.as_deref()
+        } else {
+            Some("mission_native_cancelled")
+        };
         st.store
-            .cancel_request(&task.mission, &task.owner, Some("mission_native_cancelled"))
+            .cancel_request(&task.mission, &task.owner, cancel_reason)
             .map(|closed| closed.is_some_and(|r| r.state == "cancelled"))
             .map_err(|e| e.to_string())?
     };
