@@ -1214,3 +1214,58 @@ test('une lecture anticipée d’un autre tour exige un contrôle frais avant de
   assert.equal(b.started().at(-1)[0],'bridget_auto_delegate')
   assert.equal(b.started().at(-1)[1].resume_task_id,first.task)
 })
+
+for(const incident of ['aucun','avant arrêt','sans reçu','autre agent','autre tour','reçu remplacé']){
+  test('nouveau message pendant la confirmation de l’arrêt : '+incident,async t=>{
+    const b=bench(t)
+    b.sim.extra={round:1}
+    const first=await b.send('Un'),pref='action:'+first.key+':cancel'
+    const receipt={action:'bridget_task_cancel',stage:'received',value:{task_id:first.task,
+      child_agent_id:first.child,round:1,status:'cancelling'}}
+    const received=structuredClone(receipt)
+    if(incident==='sans reçu')received.stage='emitted'
+    if(incident==='autre agent')received.value.child_agent_id=randomUUID()
+    if(incident==='autre tour')received.value.round=2
+    if(incident!=='avant arrêt')b.s.setPref(pref,received)
+    await b.send('Deux')
+    const row=b.s.waiting.first(b.f.id)
+    assert.ok(row)
+    assert.equal(b.started().length,1)
+    if(incident==='reçu remplacé')receipt.value.child_agent_id=randomUUID()
+    b.s.setPref(pref,receipt)
+    b.sim.status='cancelled'
+    await b.actions.inspect(first.key)
+    await until(()=>b.s.job(first.key).phase==='cancelled')
+    await b.actions.releaseNext(b.f.id,false)
+    if(incident==='aucun'){
+      await until(()=>b.started().length===2)
+      assert.equal(b.started()[1][1].resume_task_id,first.task)
+      assert.equal(b.started()[1][1].request_id,row.id)
+      await b.actions.releaseNext(b.f.id,false)
+      assert.equal(b.started().length,2)
+      assert.equal(b.s.waiting.has(b.f.id),false)
+    }else{
+      assert.equal(b.started().length,1)
+      assert.equal(b.s.waiting.first(b.f.id).id,row.id)
+    }
+  })
+}
+test('arrêt confirmé pendant la lecture de la file, une seule reprise sans second clic',async t=>{
+  const b=bench(t)
+  b.sim.extra={round:1}
+  const first=await b.send('Un')
+  b.s.setPref('action:'+first.key+':cancel',{action:'bridget_task_cancel',stage:'received',
+    value:{task_id:first.task,child_agent_id:first.child,round:1,status:'cancelling'}})
+  let resume
+  b.actions.queueCheck=()=>new Promise(resolve=>{resume=resolve})
+  const pending=b.send('Deux')
+  await until(()=>resume)
+  b.sim.status='cancelled'
+  await b.actions.inspect(first.key)
+  await until(()=>b.s.job(first.key).phase==='cancelled')
+  resume(null)
+  await pending
+  await until(()=>b.started().length===2)
+  assert.equal(b.started()[1][1].resume_task_id,first.task)
+  assert.equal(b.s.waiting.has(b.f.id),false)
+})

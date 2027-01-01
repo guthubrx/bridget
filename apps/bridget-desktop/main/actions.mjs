@@ -66,6 +66,14 @@ function routeChoice(options={}){
 function queuedChoice(options,after=null,context=null){
   return {after,context,model:modelChoice(options),route:routeChoice(options)}
 }
+// L’accusé d’arrêt permet de dater une nouvelle consigne. Il ne prouve pas la fin du tour.
+function stopForTurn(job,stop){
+  const receipt=stop?.value
+  return job?.task&&job.child&&Number.isSafeInteger(job.details?.round)&&job.details.round>0&&
+    stop?.action==='bridget_task_cancel'&&!stop.priority&&stop.stage==='received'&&
+    receipt?.task_id===job.task&&receipt.child_agent_id===job.child&&receipt.round===job.details.round&&
+    ['cancelling','cancelled'].includes(receipt.status)
+}
 function choiceMatches(choice,options){
   return !choice||(choice.route?choice.route===routeChoice(options):choice.model===modelChoice(options))
 }
@@ -622,7 +630,7 @@ export class Actions {
     requireThat(text||files.length,'Écrivez un message ou ajoutez une pièce.')
     requireThat(held||delegating||q.inlineDraft===true||!f.draft.text||text===clean(f.draft.text),'Votre brouillon a changé. Vérifiez le message.')
     const followed=kind==='message'&&!held&&!q.scope&&enabled(store,project,'bridget')&&followedTurn(this.archive,f)
-    const currentJob=!held&&kind==='mission'&&store.one(`SELECT key,kind,payload FROM jobs
+    const currentJob=!held&&kind==='mission'&&store.one(`SELECT key,kind,payload,task,child,details FROM jobs
       WHERE thread=? AND kind='mission' AND json_extract(payload,'$.target')=?
       AND phase IN ('prepared','emitted','accepted','working','decision','paused') ORDER BY rowid DESC LIMIT 1`,f.id,f.target)
     const alternative=q.pieceChoice
@@ -631,6 +639,11 @@ export class Actions {
       q.version===f.version&&(q.reviewRoute===true||files.length&&q.reviewPieces===true)&&!opts.machine,staleChoice)
     const nextChoice=changesModel(currentJob,opts)?queuedChoice(opts,currentJob.key,f.handoff):null
     const immediate=q.immediate
+    // Capturer le reçu avant la première attente. Une annulation ultérieure ne doit
+    // jamais autoriser d’anciens messages à partir.
+    const afterStop=currentJob&&!nextChoice&&!immediate&&!f.handoff&&!q.scope&&!store.waiting.has(f.id)&&
+      stopForTurn(currentJob,store.pref('action:'+currentJob.key+':cancel',null))
+      ?{key:currentJob.key,task:currentJob.task,child:currentJob.child,round:currentJob.details.round}:null
     const checkImmediate=()=>{
       const active=this.control(store.thread(f.id))
       requireThat(!held&&!delegating&&!beforeStop&&q.version===f.version&&
@@ -676,10 +689,11 @@ export class Actions {
             throw Error('Limite de '+n+' message'+(n>1?'s':'')+' en attente atteinte. Attendez une remise ou modifiez le seuil. Votre brouillon est conservé.')
           }
         }
-        if(supplement&&!pendingTask&&!files.length&&!nextChoice&&!store.waiting.has(f.id))
+        if(supplement&&!afterStop&&!pendingTask&&!files.length&&!nextChoice&&!store.waiting.has(f.id))
           guide=checkSupplement()
+        const choice=afterStop?{...queuedChoice(opts),afterStop}:nextChoice??(kind==='mission'?queuedChoice(opts):null)
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
-          deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask,pendingTurn}:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
+          deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask,pendingTurn}:choice})
         // Une coupure avant l’ordre d’arrêt ne doit jamais convertir le geste en envoi ordinaire.
         if(immediate)store.waiting.mark(key,'held',immediateNote)
         if(nextChoice&&f.handoff!=null)store.run("UPDATE threads SET handoff='null' WHERE id=?",f.id)
@@ -1343,7 +1357,7 @@ export class Actions {
     // Une réouverture locale ne prouve pas la réactivation du destinataire.
     // Conserver la file au repos, y compris si le poste redémarre entre les deux.
     if(!force&&this.bridge?.trackingPending?.(store.must('agents',f.target)))return
-    const last=store.one("SELECT key,phase,details,task FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
+    const last=store.one("SELECT key,phase,details,task,child FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
     if(!force&&reserved){
       if(last?.key!==localStop.id||last.phase!=='cancelled'||last.details.localInterruption!==true||row.note!==stoppingNote||
         localStop.priority.stamp!==this.priorityStamp(row)){
@@ -1366,7 +1380,15 @@ export class Actions {
       this.emit({type:'text',thread})
       return
     }
-    const transition=Boolean(last&&(choice?.after===last.key||stop?.priority))
+    const expected=choice?.afterStop
+    const sameStop=expected&&expected.key===last?.key&&expected.task===last.task&&expected.child===last.child&&
+      expected.round===last.details.round&&stopForTurn(last,stop)
+    if(!force&&expected&&!sameStop){
+      store.waiting.mark(row.id,'held','La session a changé. Vérifiez le message avant de l’envoyer.')
+      this.emit({type:'text',thread})
+      return
+    }
+    const transition=Boolean(last&&(sameStop||choice?.after===last.key||stop?.priority))
     const stopped=transition&&last.phase==='cancelled'&&stop?.stage==='received'&&stop.value?.task_id===last.task&&
       (!last.details.round||stop.value.round===last.details.round)&&
       ['cancelled','cancelling'].includes(stop.value?.status)
