@@ -357,6 +357,8 @@ export class Actions {
     }):this.store.progress(key,phase,details)
     this.tracer?.markJobPhase?.(key,job.phase,Date.now(),{route:job.payload.route,receipt:job.details.receipt})
     this.emit({type:'job',key,thread:job.thread,phase:job.phase})
+    if(job.kind==='mission'&&job.phase==='working'&&job.details.receipt==='waiting_for_children'&&this.store.waiting.has(job.thread))
+      setImmediate(()=>this.release(job.thread))
     if(closed.has(job.phase)){
       if(job.kind!=='delegate')setImmediate(()=>this.release(job.thread))
       if(typeof this.bridge?.applyPendingFreezeForThread==='function'){
@@ -583,7 +585,7 @@ export class Actions {
   }
   // L'interruption passe par les mêmes contrôles que le départ. Ce mode privé
   // ne réserve rien, ne copie aucune pièce et n'écrit aucun ordre d'envoi.
-  async #prepare(q,wait,again,beforeStop){
+  async #prepare(q,wait,again,beforeStop,parent=null){
     const {store}=this
     // Seul l’extrait confié à cette ligne peut l’accompagner. Un extrait
     // préparé ensuite reste réservé au prochain message du brouillon.
@@ -596,7 +598,7 @@ export class Actions {
     if(delegating)checkHandoff(q.context??'')
     const opts=delegating?{...prefs.runtime,...project.settings.runtime,...q.options}:options
     if(project.settings.readOnly)opts.access='read'
-    const kind=delegating?'delegate':agent.kind==='contact'?'message':agent.kind==='auto'?'mission':'local'
+    const kind=delegating?'delegate':parent||agent.kind==='contact'?'message':agent.kind==='auto'?'mission':'local'
     if(beforeStop)requireThat(held&&held.id===q.key&&!held.next_choice?.wake&&!held.next_choice?.retryOf&&
       (kind==='message'||kind==='local'||kind==='mission')&&!f.archived,'La destination a changé. Aucun arrêt demandé.')
     const text=clean(q.text)
@@ -610,7 +612,7 @@ export class Actions {
     if(held)requireThat(held.recipient===recipient,changedRecipient)
     const mail=held?.next_choice?.mail
     if(mail){
-      requireThat(kind==='mission'&&!beforeStop&&!q.priority&&held.id===key&&held.text===text&&
+      requireThat((kind==='mission'||parent)&&!beforeStop&&!q.priority&&held.id===key&&held.text===text&&
         held.target===f.target&&held.thread===f.id&&!held.wait_turn&&!held.next_choice.context&&
         !held.next_choice.retryOf&&!held.next_choice.wake&&choiceMatches(held.next_choice,opts)&&
         !held.files.length&&!held.refs.length,'Vérifiez la demande reçue dans la boîte du profil.')
@@ -717,6 +719,10 @@ export class Actions {
         if(supplement&&!afterStop&&!pendingTask&&!files.length&&!nextChoice&&!store.waiting.has(f.id))
           guide=checkSupplement()
         const choice=afterStop?{...queuedChoice(opts),afterStop}:nextChoice??(kind==='mission'?queuedChoice(opts):null)
+        // Lier la question à cette mission. Une reprise, un rappel ou un changement
+        // de modèle ne doit jamais devenir un message adressé à une autre session.
+        if(currentJob&&choice&&!afterStop&&!nextChoice&&!pendingTask&&!immediate&&!f.handoff&&!q.scope)
+          choice.dialogue={key:currentJob.key,task:currentJob.task,child:currentJob.child,round:currentJob.details?.round}
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
           deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask,pendingTurn}:choice})
         // Une coupure avant l’ordre d’arrêt ne doit jamais convertir le geste en envoi ordinaire.
@@ -778,6 +784,10 @@ export class Actions {
       if(mail)assertPersonalRequest(this.bridge,project,held)
       const current=read()
       if(!committed&&!sameContext(current))return false
+      if(parent){
+        const live=this.dialogueParent(current,held)
+        if(!live||live.key!==parent.key||live.task!==parent.task||live.child!==parent.child||live.details.round!==parent.details.round)return false
+      }
       if(held&&q.priority&&kind==='local'){
         const last=store.one("SELECT key,phase,details FROM jobs WHERE thread=? AND kind IN ('mission','local') ORDER BY rowid DESC LIMIT 1",f.id)
         const proof=store.pref('stop:'+f.id)
@@ -872,15 +882,23 @@ export class Actions {
         requireThat(permitted(),staleChoice)
       }
       if(kind==='message'){
-        requireThat(uuid(agent.address),'Adresse complète requise.')
-        const find=async age=>(await this.bridge.directory(project,true,age,agent.address)).find(a=>a.address===agent.address)
+        const address=parent?.child||agent.address
+        payload.address=address
+        if(parent){
+          payload.parentJob=parent.key
+          if(mail)payload.personalRequest=true
+        }
+        requireThat(uuid(address),'Adresse complète requise.')
+        const find=async age=>(await this.bridge.directory(project,true,age,address)).find(a=>a.address===address)
         const freshRoute=Boolean(attachment||beforeStop||q.priority)
-        const recipient=await find(freshRoute?0:60000)||!freshRoute&&await find(0)
+        // Le reçu lie déjà le profil à sa session dans ce projet. L’annuaire
+        // ne publie pas toujours les sessions déléguées. Vérifier le poste pour les pièces.
+        const recipient=parent&&!freshRoute?{address}:await find(freshRoute?0:60000)||!freshRoute&&await find(0)
         requireThat(recipient,'Bridget ne confirme plus ce destinataire. Actualisez le répertoire. Votre message est conservé.')
         if(recipient.host&&recipient.host===recipient.projectHost&&['connected','busy'].includes(recipient.state))
           payload.route=recipient.host===localHost?'local':'remote'
         payload.call='bridget_send'
-        payload.args={to:agent.address,reply:true,reply_timeout:0,id:key}
+        payload.args={to:address,reply:true,reply_timeout:0,id:key}
         if(recipient.external&&desktop&&!q.scope&&(!held||held.business_project===desktop.business_project)){
           const {thread_id,group_id}=desktop
           payload.args.desktop_thread={thread_id,group_id}
@@ -898,7 +916,7 @@ export class Actions {
           recipient.host&&recipient.host===recipient.projectHost,'Vérifiez la connexion et le poste de cet agent. Le message reste en attente.')
         if(beforeStop&&payload.args.desktop_thread)requireThat(this.archive?.confirmsProject(desktop)!==false,
           'Le Bureau ne peut plus confirmer le projet du fil. Actualisez la conversation.')
-        const body=items=>compose(text,agent,f.handoff,items,refText)
+        const body=items=>mail?personalPrompt(mail,text):compose(text,parent?{}:agent,f.handoff,items,refText)
         let limit=bodyBytes
         const direct=attachment?null:body(parts)
         if(attachment){
@@ -1129,7 +1147,7 @@ export class Actions {
       // Revalider la liaison après une copie longue. La session active est réutilisée.
       if(this.bridge.session)await this.checkLink(project,Boolean(attachment))
       // Un fil synchronisé reçoit son récit par la synchronisation, pas par ce repère.
-      if(kind==='message'&&this.bridge.cursor&&!store.one('SELECT 1 FROM origins WHERE thread=?',f.id))payload.cursor=await journalPosition(this.bridge,project,agent.address)
+      if(kind==='message'&&this.bridge.cursor&&!store.one('SELECT 1 FROM origins WHERE thread=?',f.id))payload.cursor=await journalPosition(this.bridge,project,payload.address)
     }
     requireThat(!beforeStop,'Le départ doit attendre la confirmation de l’arrêt.')
     // Deux messages rapprochés partent dans l'ordre, sans refuser le second.
@@ -1159,7 +1177,7 @@ export class Actions {
     if(alternative)requireThat(payload.recap===(attachment?'piece':'route')&&lastTask(store,fresh,agent,opts,payload.reference)?.key===alternative.after&&
       !this.occupied(f.id)&&!store.waiting.has(f.id),staleChoice)
     requireThat(store.waiting.recipient(f.id,agent.id)===recipient,changedRecipient)
-    if(mail||wake||held&&q.priority)requireThat(permitted(),staleChoice)
+    if(parent||mail||wake||held&&q.priority)requireThat(permitted(),staleChoice)
     if(kind==='message'){
       payload.sender=store.pref('owner:'+project.identity,null)
       payload.projectIdentity=project.identity
@@ -1361,6 +1379,8 @@ export class Actions {
       const supplement=mission&&job.phase==='working'&&!requested&&uuid(job.child)?JSON.stringify([job.key,job.task,job.round,job.child]):null
       // Une remise ACP en plein tour quitte la file modifiable sans guider
       // le travail. Garder la consigne ici pour le chevron et le raccourci.
+      if(waiting&&supplement&&!f.handoff&&routeChoice(job.payload.options)===routeChoice(runtime(store,f).options))
+        return {id:job.key,requested,mission,waiting,dialogue:true,now:false,supplement:null,queueOnly:false}
       const queueOnly=waiting||mission&&deferredProtocol(job.protocol,job.engine,job.payload)
       return {id:job.key,requested,mission,now:!queueOnly&&!local&&job.phase==='working'&&!!job.child,supplement,queueOnly,...(waiting?{waiting}:{})}
     }
@@ -1389,6 +1409,48 @@ export class Actions {
   resumeWaiting(followedOnly=false){
     for(const {thread} of this.store.all("SELECT DISTINCT thread FROM waiting WHERE state='held'"+(followedOnly?" AND wait_turn IS NOT NULL":"")))this.release(thread)
   }
+  // Le résultat du parent est déjà enregistré. Les travaux délégués
+  // gardent leur mission et chaque échange reçoit son propre reçu de réponse.
+  dialogueParent(f,row){
+    const choice=row.next_choice
+    const mail=choice?.mail
+    if(!choice||(!choice.dialogue&&!mail)||choice.after||choice.afterStop||choice.context||choice.pendingTask||
+      choice.wake||choice.retryOf||row.steer_id||row.wait_turn||row.target!==f.target||f.archived)return null
+    if(mail&&(!uuid(mail.return_address)||mail.self_wake||row.files.length||row.refs.length))return null
+    const {agent,project,options}=runtime(this.store,f)
+    if(agent.kind!=='auto'||!choiceMatches(choice,options))return null
+    const job=this.store.one(`SELECT key,thread,project,kind,phase,child,task,
+      json_object('target',json_extract(payload,'$.target'),'projectIdentity',json_extract(payload,'$.projectIdentity'),
+        'mandate',json_extract(payload,'$.mandate'),'options',json_extract(payload,'$.options'),
+        'call',json_extract(payload,'$.call'),'scope',json_extract(payload,'$.args.desktop_work')) payload,
+      json_object('receipt',json_extract(details,'$.receipt'),'round',json_extract(details,'$.round'),
+        'pending',json_extract(details,'$.pending'),'admissionUncertain',json_extract(details,'$.admissionUncertain'),
+        'actionReceipt',json_extract(details,'$.actionReceipt')) details
+      FROM jobs WHERE thread=? AND kind='mission' ORDER BY rowid DESC LIMIT 1`,f.id)
+    if(!job)return null
+    if(!mail){
+      const {key,task,child,round}=choice.dialogue
+      if(job.key!==key||task&&task!==job.task||child&&child!==job.child||round&&round!==job.details.round)return null
+    }
+    if(mail){
+      // Une continuation conserve la session et la mission initiales.
+      // Seul le rattachement attesté pour ce même couple peut servir de preuve.
+      const scope=job.payload.scope||(job.payload.call==='bridget_task_continue'&&this.store.one(`
+        SELECT json_extract(payload,'$.args.desktop_work') payload FROM jobs
+        WHERE thread=? AND project=? AND task=? AND child=? AND kind='mission'
+          AND json_extract(payload,'$.args.desktop_work') IS NOT NULL ORDER BY rowid DESC LIMIT 1`,
+        f.id,project.id,job.task,job.child)?.payload)
+      if(scope?.level!=='profile'||scope.work!==f.id||scope.profile!==mail.profile||
+        scope.address!==mail.address||scope.generation!==mail.generation||scope.revision!==mail.revision)return null
+    }
+    if(job.project!==project.id||job.phase!=='working'||
+      job.details.receipt!=='waiting_for_children'||job.details.pending?.length||
+      job.details.admissionUncertain||job.details.actionReceipt?.uncertain||!uuid(job.task)||!uuid(job.child)||
+      job.payload.target!==agent.id||job.payload.projectIdentity!==project.identity||
+      (job.payload.mandate??'')!==(agent.mandate??'')||routeChoice(job.payload.options||{})!==routeChoice(options)||
+      this.decisions.has(job.key+':cancel')||this.store.pref('action:'+job.key+':cancel',null))return null
+    return job
+  }
   // Un seul message à la fois, dans l'ordre affiché. Une issue inconnue ou une
   // décision en attente retient la suite : aucun second agent ne démarre.
   release(thread,force=false){
@@ -1396,7 +1458,7 @@ export class Actions {
   }
   async releaseNext(thread,force){
     const {store}=this
-    if(this.releasing.has(thread)||!store.db.isOpen||this.occupied(thread,true))return
+    if(this.releasing.has(thread)||!store.db.isOpen||!store.waiting.has(thread))return
     if(store.one("SELECT 1 FROM jobs WHERE thread=? AND kind='message' AND phase='unknown' LIMIT 1",thread))
       return force?'uncertain':undefined
     // Une remise incertaine retient toute la suite, quel que soit son rang.
@@ -1404,6 +1466,12 @@ export class Actions {
     // Un rappel en attente du reçu du maître n'a encore aucun droit de départ.
     // Ne pas avancer un autre rappel ni changer la position des saisies.
     let row=store.waiting.first(thread)
+    const occupied=this.occupied(thread,true)
+    if(occupied&&(row?.next_choice?.wake||row?.next_choice?.mail?.self_wake)){
+      // Un rappel reste réservé à son propre départ. Il ne monopolise pas le dialogue.
+      row=store.waiting.first(thread,true,true)
+    }
+    if(occupied&&(!row||row.note))return
     if(row?.next_choice?.wake){
       const grant=store.one(`SELECT confirmed FROM profile_wake_grants WHERE schedule=? AND thread=?
         AND profile=? AND stamp=? AND used=1 AND revoked=0`,row.id,thread,row.target,row.next_choice.wake.stamp)
@@ -1416,6 +1484,8 @@ export class Actions {
     if(row.note&&!force&&!(reserved&&row.note===stoppingNote))return
     const f=store.getThread(thread)
     if(f.archived)return
+    const parent=occupied&&this.dialogueParent(f,row)
+    if(occupied&&!parent)return
     let priority
     if(row.wait_turn){
       const active=followedTurn(this.archive,f,row.wait_turn)
@@ -1448,6 +1518,7 @@ export class Actions {
     // Conserver la file au repos, y compris si le poste redémarre entre les deux.
     if(!force&&this.bridge?.trackingPending?.(store.must('agents',f.target)))return
     const last=store.one("SELECT key,phase,details,task,child FROM jobs WHERE thread=? AND kind IN ('local','mission') ORDER BY started DESC,rowid DESC LIMIT 1",thread)
+    if(parent&&last?.key!==parent.key)return
     if(!force&&reserved){
       if(last?.key!==localStop.id||last.phase!=='cancelled'||last.details.localInterruption!==true||row.note!==stoppingNote||
         localStop.priority.stamp!==this.priorityStamp(row)){
@@ -1485,7 +1556,7 @@ export class Actions {
       (!last.details.round||stop.value.round===last.details.round)&&
       ['cancelled','cancelling'].includes(stop.value?.status)
     if(!force&&transition&&last.phase==='cancelled'&&this.decisions.has(last.key+':cancel'))return
-    if(!force&&!priority&&!row.wait_turn&&last&&!last.details.replaced&&!stopped&&
+    if(!parent&&!force&&!priority&&!row.wait_turn&&last&&!last.details.replaced&&!stopped&&
       (last.phase!=='finished'||stop&&!transition)){
       store.waiting.mark(row.id,'held','Le travail précédent s’est arrêté avant la fin. Choisissez « Envoyer maintenant » pour poursuivre.')
       this.emit({type:'text',thread})
@@ -1499,7 +1570,8 @@ export class Actions {
     this.releasing.add(thread)
     try{
       store.waiting.mark(row.id,'sending')
-      const receipt=await this.submit({key:row.id,thread,target:f.target,text:row.text,held:row,priority},false)
+      const request={key:row.id,thread,target:f.target,text:row.text,held:row,priority}
+      const receipt=parent?await this.#prepare(request,false,false,false,parent):await this.submit(request,false)
       if(receipt?.waiting===row.id)return 'waitingForSession'
     }catch(error){
       // Une demande enregistrée a son propre reçu. Sinon le texte reste ici.
@@ -1509,7 +1581,11 @@ export class Actions {
       }
     }finally{
       this.releasing.delete(thread)
-      if(store.db.isOpen)this.emit({type:'text',thread})
+      if(store.db.isOpen){
+        this.emit({type:'text',thread})
+        // Un autre dépôt peut être arrivé pendant l'écriture du premier reçu.
+        if(parent&&store.job(row.id)?.phase==='finished')setImmediate(()=>this.release(thread))
+      }
     }
   }
   priorityStamp(row){

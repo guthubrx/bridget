@@ -40,8 +40,9 @@ export class Waiting {
   busy(thread,except=null){
     return !!this.store.one("SELECT 1 FROM waiting WHERE thread=? AND state!='held' AND id IS NOT ? LIMIT 1",thread,except)
   }
-  first(thread,skipWake=false){
-    const filter=skipWake?" AND json_extract(next_choice,'$.wake') IS NULL":''
+  first(thread,skipWake=false,skipSelfWake=false){
+    let filter=skipWake?" AND json_extract(next_choice,'$.wake') IS NULL":''
+    if(skipSelfWake)filter+=" AND json_extract(next_choice,'$.mail.self_wake') IS NOT 1"
     return parse(this.store.one('SELECT * FROM waiting WHERE thread=?'+filter+' ORDER BY position,rowid LIMIT 1',thread))
   }
   find(thread,id){
