@@ -167,9 +167,24 @@ pub(super) fn retain_classic_reply(
 pub(super) fn directory(st: &mut DaemonState) -> Result<Vec<ScopedAgentInfo>, &'static str> {
     let mut agents = crate::agent_tracking::retained(st.store.connection())
         .map_err(|_| "storage_unavailable")?;
-    for agent in st.agent_infos() {
+    for mut agent in st.agent_infos() {
         let id = agent.agent_id.clone();
         let communication_project = agent_communication_project(st, &id);
+        if matches!(agent.state.as_str(), "connected" | "busy")
+            && let Some(instance) = st.conn_instances.get(&agent.connection_id)
+            && let Some(scope) = communication_project
+                .as_ref()
+                .and_then(crate::agent_profile::personal::project_scope)
+            && let Some(label) = super::desktop_address::session_label(
+                st.store.connection(),
+                &id,
+                instance,
+                &scope,
+                &agent.display_name,
+            )
+        {
+            agent.display_name = label;
+        }
         let tracking = crate::agent_tracking::view(st.store.connection(), &id)
             .map_err(|_| "storage_unavailable")?;
         agents.insert(

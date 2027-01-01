@@ -518,15 +518,16 @@ function mountBubbles(host,thread){
   if(immediate.length)sizeBubbles(immediate)
 }
 // Le message partant reste affiché jusqu'à ce que le fil enregistré le contienne.
-let sending=null
+const sendingByThread=new Map()
 function outgoing(f){
-  if(sending?.thread!==f.id)return ''
+  const sending=sendingByThread.get(f.id)
+  if(!sending)return ''
   const {key,text,refs}=sending
   // Une précision garde la mission d'origine. Le reçu ou la clé de dépôt
   // identifie cet envoi, même si deux précisions ont le même texte.
   const saved=f.messages.some(m=>m.job===key||m.role==='user'&&m.meta?.during&&
     (m.meta.receipt===key||m.meta.submission===key))
-  if(saved||f.waiting?.some(w=>w.id===key)){sending=null;return ''}
+  if(saved||f.waiting?.some(w=>w.id===key)){sendingByThread.delete(f.id);return ''}
   return '<div class="mine isSending">'+refChips(refs)+(text.trim()?'<div class="mineText">'+userProse(text,sending.files)+'</div>':'')+files(sending.files)+'<div class="sentState" role="status">'+icon('Clock3',13)+'En cours d’acheminement…</div></div>'
 }
 let localSelection=null
@@ -1225,10 +1226,14 @@ export function startConversation(){
     },
     showSending(message){
       if(s.f?.hasNewer)return
-      sending=message
+      sendingByThread.set(message.thread,message)
       renderConversation()
     },
-    hideSending(){sending=null;renderConversation()},
+    hideSending({thread,key}){
+      if(sendingByThread.get(thread)?.key!==key)return
+      sendingByThread.delete(thread)
+      if(s.f?.id===thread)renderConversation()
+    },
     paintOutbox(){localSelection=null;renderConversation({end:true})},
     outboxPage(offset,el){
       if(!s.f||el?.disabled)return

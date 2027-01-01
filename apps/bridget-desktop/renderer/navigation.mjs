@@ -10,7 +10,7 @@ import { emblem,loadMarks } from './project-marks.mjs'
 import { follows } from './follow-voice.mjs'
 import { projectAt,peerTree,changeStation,beginView,viewEpoch } from './client.mjs'
 import { attentionJobs } from './worklist.mjs'
-import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, saveForView, doAction,
+import { $, all, api, state as s, storage, project, businessProject, group, label, agent, enabled, fold, esc, stamp, avatar, icon, button, menuAction as item, register, go, saveForView, finishSubmissions, doAction,
   popup,dismiss, askDialog,dialog, closeDialog, formDialog, select, input, area, check, submit, actForm, toast, note, errorHtml, waiting, empty, theme, fail, done } from './ui.mjs'
 import { fit,saveView } from './layout.mjs'
 import { browser,stations,current as stationNow,remote,streamLive } from './client.mjs'
@@ -1745,8 +1745,10 @@ export function startNavigation(){
     removeFilter:changeFilter,
     async visitPeer(value){
       const [id,aid]=JSON.parse(value)
-      if(s.sending||s.offline)throw Error('Changement de poste indisponible.')
+      if(s.offline)throw Error('Changement de poste indisponible.')
       const turn=beginView()
+      await finishSubmissions()
+      if(turn!==viewEpoch)return
       await saveView()
       const a=(await peerTree(id)).agents.find(row=>row.id===aid)
       if(!a?.latest)throw Error('Ce poste ne propose aucun fil actif pour cet agent.')

@@ -1,4 +1,4 @@
-import { $,all,state as s,api,agent,icon,esc,button,dialog,register,go,doAction,fail,closeDialog,toast,fold,select,input,submit } from './ui.mjs'
+import { finishSubmissions,$,all,state as s,api,agent,icon,esc,button,dialog,register,go,doAction,fail,closeDialog,toast,fold,select,input,submit } from './ui.mjs'
 import { startDocuments,attachDocuments,docSelector,documentRef,keepEdits } from './documents.mjs'
 import { stations,changeStation,readOnStation,beginView,viewEpoch } from './client.mjs'
 import { activeRef,activate,leaves,neighbour,parseBoard,place,remove,openThread,resize,same,selection,serializeBoard,single,token } from './board.mjs'
@@ -214,7 +214,6 @@ async function display(next,ready){
   const turn=beginView()
   keepEdits(next)
   const to=activeRef(next)
-  if(s.sending)throw Error('Attendez le reçu avant de changer de zone.')
   closeDialog()
   if(to.kind||same(to,opened())){
     remember(next);board=next;paint()
@@ -229,6 +228,8 @@ async function display(next,ready){
   const row=await readOnStation(to.post,'thread',{id:to.id})
   if(turn!==viewEpoch)return
   if(row?.id!==to.id||row.hostStation!==to.post||row.offline)throw Error('Impossible de joindre ce fil sur son poste. Votre saisie reste ici.')
+  await finishSubmissions()
+  if(turn!==viewEpoch)return
   await go('save')
   if(turn!==viewEpoch||s.sending)return
   keepEdits(null)

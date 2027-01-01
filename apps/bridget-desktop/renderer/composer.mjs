@@ -4,7 +4,7 @@ import {keyboardAction,shortcutHint} from './shortcuts.mjs'
 import {measureFrame} from './timings.mjs'
 import {scanSecrets,guardText} from './secret-text.mjs'
 import {preceding} from './passage.mjs'
-import { $,api,state as s,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
+import { $,api,state as s,pendingSends,agent,target,enabled,defaults,runtime,icon,esc,button,go,doAction,register,toast,
   area,actForm,submit,dialog,closeDialog,note,check,fail,clamp,popup,dismiss,waiting,errorHtml } from './ui.mjs'
 import { browser,stations,current,uploadSelection,remote } from './client.mjs'
 import { atBottom } from './feed.mjs'
@@ -357,7 +357,7 @@ async function save(){
 }
 async function persist(){
   const ed=editor
-  if(!ed||ed.saved===ed.count)return
+  if(!ed||ed.saved===ed.count||pendingSends.get(ed.id)?.dispatched)return
   if(s.offline)throw Error('Le brouillon ou une pièce attend encore sa sauvegarde. Gardez ce fil ouvert jusqu’au retour du poste.')
   // Une écriture antérieure peut être en cours. On attend aussi celle de la
   // dernière frappe avant toute navigation, fermeture ou émission.
@@ -372,6 +372,23 @@ async function persist(){
 export function mountComposer({initial=false}={}){
   if(initial)buildComposer(true)
   else resizeComposer(()=>buildComposer(false))
+}
+const returned=new Map()
+function restoreSubmission(ed,f){
+  const item=returned.get(f.id)
+  if(!item)return
+  if(item.target!==f.target||item.generation!==ed.generation||item.version!==ed.version){
+    if(f.version>item.version)returned.delete(f.id)
+    return
+  }
+  returned.delete(f.id)
+  const field=$('#msg')
+  if(field.value!==item.text){
+    field.value=item.text
+    ed.rich?.refreshTokens()
+    changed()
+  }
+  showIssue(ed,item.issue)
 }
 function buildComposer(initial=false){
   clearEditor()
@@ -392,6 +409,7 @@ function buildComposer(initial=false){
   const ed={id:f.id,attaching:0,files:f.draft.files.slice(),refs:(f.draft.refs||[]).slice(),version:f.version,generation:f.generation,saved:0,count:0,writing:Promise.resolve()}
   ed.local=outboxDraft(f.id)
   if(ed.local)field.value=ed.local.text
+  if(pendingSends.get(f.id)?.dispatched)field.value=''
   const lamp=window.DraftKit.creerIndicateurBrouillon(document)
   $('#draftLamp').append(lamp.element)
   ed.controller=window.DraftKit.creerControleurSauvegardeAuto({delaiMs:240,
@@ -482,11 +500,12 @@ function buildComposer(initial=false){
   }
   paintControls(initial)
   sizeField()
+  if(!s.sending)restoreSubmission(ed,f)
   if(ed.local&&!s.offline)reconcileDraft(f)
 }
 export function reconcileDraft(f){
   const ed=editor
-  if(!f||!ed||ed.id!==f.id||ed.sendingInline)return
+  if(!f||!ed||ed.id!==f.id||ed.sendingInline||pendingSends.get(f.id)?.dispatched)return
   if(ed.localError){
     if(f.offline||s.offline)return
     if(f.version!==ed.version||f.generation!==ed.generation||f.target!==s.f?.target)return conflict(ed,f)
@@ -686,9 +705,11 @@ async function send(pieceChoice=null,immediate=null){
   const ed=editor,f=s.f
   const supplement=!immediate&&!pieceChoice&&supplementFor(f)
   if(s.offline&&needsPreview(f))throw Error('Reconnectez ce poste pour vérifier le texte avec Silenio. Le brouillon reste ici.')
-  // Les changements de fil attendent la fin de l’enregistrement, jamais la réponse de l’agent.
-  let settled
-  s.sending=new Promise(resolve=>{settled=resolve})
+  const pending={}
+  pending.ready=new Promise(resolve=>{pending.release=resolve})
+  pending.done=new Promise(resolve=>{pending.finish=resolve})
+  pendingSends.set(f.id,pending)
+  const here=()=>s.f?.id===f.id&&s.f.target===f.target&&s.f.generation===f.generation
   try{
     if(ed.issue)showIssue(ed,null)
     updateButtons()
@@ -732,8 +753,11 @@ async function send(pieceChoice=null,immediate=null){
       const model=direct&&direct===directModel()?direct:await approveProtected(preview)
       if(!model)return
       if(s.f?.id!==ed.id||ed!==editor||field.value!==text)throw Error('Le brouillon a changé. Rien n’a été envoyé.')
-      await api.sendProtected({...q,model,ticket:preview.ticket})
-      if(s.f?.id===ed.id)await go('reload',{resetDraft:true})
+      const sent=api.sendProtected({...q,model,ticket:preview.ticket})
+      pending.dispatched=true
+      pending.release()
+      await sent
+      if(here())await go('reload',{resetDraft:true})
       return
     }
     const post=scope=>api.send({key,thread:f.id,target:f.target,expectedChoice,generation:ed.generation,version:ed.version,text,scope,
@@ -743,56 +767,71 @@ async function send(pieceChoice=null,immediate=null){
     field.value=''
     ed.rich?.refreshTokens()
     size()
-    const giveBack=async(resave=true)=>{
-      ed.sendingInline=false
-      if(s.f?.id===f.id&&field.isConnected&&!field.value){
-        field.value=text
-        ed.rich?.refreshTokens()
-        size()
-        if(resave&&inlineDraft&&ed.saved!==ed.count)changed()
+    const giveBack=async(issue)=>{
+      if(issue){
+        returned.set(f.id,{target:f.target,generation:ed.generation,version:ed.version,text,issue})
+        // Si le compositeur a disparu, conserver la frappe non sauvegardée
+        // sur ce poste, sans créer de demande ni remplacer une édition concurrente.
+        if(!here()&&inlineDraft&&ed.saved!==ed.count&&outboxReady()&&!outboxDraft(f.id)){
+          try{keepOutboxDraft({...f,version:ed.version,generation:ed.generation},text)}catch{/* copie en mémoire */}
+        }
       }
-      await go('hideSending')
+      ed.sendingInline=false
+      if(here()&&editor){
+        if(issue)restoreSubmission(editor,s.f)
+        else if(field.isConnected&&!field.value){
+          field.value=text
+          ed.rich?.refreshTokens()
+          size()
+          if(inlineDraft&&ed.saved!==ed.count)changed()
+        }
+      }
+      await go('hideSending',{thread:f.id,key})
     }
     try{
       const scope=await contactScope(agent(f.target),f.project)
       if(scope===null)return giveBack()
       if(s.f?.id!==ed.id||s.f.target!==f.target)throw Error('Le destinataire a changé. Vérifiez le brouillon.')
       let result
-      try{result=await post(scope)}
+      try{
+        const sent=post(scope)
+        pending.dispatched=true
+        pending.release()
+        result=await sent
+      }
       catch(error){
-        if(scope||!/autre projet/.test(error.message))throw error
+        if(!here()||ed!==editor||scope||!/autre projet/.test(error.message))throw error
         nearby.clear()
         const chosen=await contactScope(agent(f.target),f.project,true)
+        if(!here()||ed!==editor)throw error
         if(!chosen)return giveBack()
         result=await post(chosen)
+      }
+      if(result?.pieceChoice)return await giveBack({choice:result.pieceChoice,version:ed.version,expectedChoice})
+      if(!here()){
+        await go('hideSending',{thread:f.id,key})
+        return
       }
       if(result?.problem)toast(result.problem,true)
       else if(result?.requested)toast('Arrêt demandé. Envoi dès l’arrêt effectif.')
       else if(result?.paused)toast('Cette précision reste en pause. Vérifiez le message en attente.',true)
       else if(result?.sent===false)toast('Remise à vérifier. Aucun renvoi automatique.',true)
       else if(result?.queueWarning)toast('Seuil de la file dépassé. Message enregistré en attente.')
-      if(result?.pieceChoice){
-        await giveBack(false)
-        showIssue(ed,{choice:result.pieceChoice,version:ed.version,expectedChoice})
-        return
-      }
     }catch(error){
-      await giveBack()
-      if(ed!==editor||s.f?.id!==f.id)throw error
-      showIssue(ed,{error})
-      return
+      return await giveBack({error})
     }
-    if(s.f?.id===f.id){
-      await go('reload',{resetDraft:true})
-    }
+    if(here())await go('reload',{resetDraft:true})
   }finally{
     const wasInline=ed.sendingInline
     ed.sendingInline=false
     if(wasInline&&ed===editor&&s.f?.id===ed.id&&ed.saved!==ed.count&&$('#msg')?.value)changed()
-    s.sending=false
-    settled()
-    updateButtons()
-    $('#msg')?.focus()
+    pendingSends.delete(f.id)
+    pending.release()
+    pending.finish()
+    if(here()){
+      updateButtons()
+      if(ed===editor)$('#msg')?.focus()
+    }
   }
 }
 async function delegate(){

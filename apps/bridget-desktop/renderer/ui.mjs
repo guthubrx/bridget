@@ -26,7 +26,12 @@ export function duration(ms){
   if(!sec)return 'moins d’une seconde'
   return [sec>=3600?Math.floor(sec/3600)+' h':'',sec>=60?Math.floor(sec%3600/60)+' min':'',sec%60?sec%60+' s':''].filter(Boolean).join(' ')
 }
-export const state={projects:[],businessProjects:[],agents:[],groups:[],labels:[],agentLabels:[],jobs:[],recent:[],alerts:[],prefs:{},view:{},silenio:null,p:null,f:null,rail:null,
+// Un envoi appartient au fil du clic, même après démontage de sa zone.
+export const pendingSends=new Map()
+export async function finishSubmissions(){
+  while(pendingSends.size)await Promise.all([...pendingSends.values()].map(item=>item.done))
+}
+export const state={get sending(){return pendingSends.get(this.f?.id)?.done},projects:[],businessProjects:[],agents:[],groups:[],labels:[],agentLabels:[],jobs:[],recent:[],alerts:[],prefs:{},view:{},silenio:null,p:null,f:null,rail:null,
   trail:[],index:-1,panel:null,tabs:[],terminal:false,termFull:false,wide:false,compact:false,settings:null,
   children:new Map(),advisors:null,streams:new Map(),online:new Map()}
 export const project=id=>state.projects.find(p=>p.id===id)
@@ -136,14 +141,15 @@ export async function go(action,id='',el,event){
   if(!fn)throw Error('Commande indisponible ('+action+').')
   return fn(id,el,event)
 }
-// Le champ peut être vidé provisoirement pendant un envoi. Attendre sa
-// restauration ou sa confirmation avant de quitter le fil, même si l’envoi
-// commence pendant la sauvegarde. L’appelant vérifie encore son choix au retour.
+// Attendre uniquement la capture du destinataire et du brouillon. Une fois la
+// requête partie, le champ vide ne doit jamais écraser le texte en transit.
 export async function saveForView(ticket){
-  if(state.sending)await state.sending
+  const id=state.f?.id
+  const active=pendingSends.get(id)
+  if(active)return active.ready
   if(ticket!==viewEpoch)return
   await go('save')
-  if(state.sending)await state.sending
+  await pendingSends.get(id)?.ready
 }
 export function doAction(...args){go(...args).catch(fail)}
 function busy(form,fn){
