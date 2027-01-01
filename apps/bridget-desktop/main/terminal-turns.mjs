@@ -21,16 +21,28 @@ async function fingerprint(path,meta,previous){
       at+=size
       if(at===previous?.size)prefix=hash.copy().digest('hex')
     }
-    const last=await readBytes(file,Math.max(0,at-bound),Math.min(at,bound))
-    const lines=last.toString().split('\n')
-    lines.pop()
-    const session=lines.length?JSON.parse(lines.at(-1)).session_id:null
+    let size=Math.min(at,blockSize),session=null
+    while(size){
+      const last=await readBytes(file,at-size,size)
+      const end=last.lastIndexOf(10)
+      const start=end>0?last.lastIndexOf(10,end-1)+1:0
+      if(end>0&&(start||size===at)){
+        session=JSON.parse(last.toString('utf8',start,end)).session_id
+        break
+      }
+      if(size===at)break
+      requireThat(size<recordBound,changed)
+      size=Math.min(at,size*2,recordBound)
+    }
     return {hash:hash.digest('hex'),prefix,session}
   }finally{await file.close()}
 }
 const stamp=s=>[s.dev,s.ino,s.birthtimeMs].join('/')
 const blockSize=128*1024
 const bound=16*blockSize
+// Certains anciens messages comportent une image dans la même ligne.
+// Agrandir uniquement la lecture locale de cette ligne, jamais la page publiée.
+const recordBound=16*1024*1024
 export const sourceKey=(...parts)=>createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 
 function listen(bridge,contact,dir){
@@ -72,8 +84,8 @@ async function readBytes(file,at,size){
 
 async function recent(file,end,before,visible){
   let count=0,start=end,rest=Buffer.alloc(0),first
-  while(start&&end-start<bound){
-    const n=Math.min(start,blockSize)
+  while(start&&end-start<recordBound){
+    const n=Math.min(start,Math.max(blockSize,rest.length),recordBound-(end-start))
     start-=n
     const buf=Buffer.concat([await readBytes(file,start,n),rest])
     let stop=buf.length
@@ -86,7 +98,9 @@ async function recent(file,end,before,visible){
         try{e=JSON.parse(line.toString())}catch{return null}
         if(e.v===1&&Number.isSafeInteger(e.seq)&&e.seq>0&&e.seq<before&&
           ['turn_start','user_message'].includes(e.event)&&visible(e.payload)){
+          if(first&&end-start-offset>bound)return first
           first={at:start+offset,seq:e.seq}
+          if(end-first.at>bound)return first
           if(++count>=6||before!==Infinity)return first
         }
       }
@@ -122,8 +136,13 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
     const point=mark?{at:mark.at,seq:from}:await recent(file,stat.size,before,visible)
     if(!point)return null
     let at=point.at,next=point.seq
-    const end=Math.min(stat.size,at+bound)
-    const bytes=await readBytes(file,at,end-at)
+    let end=Math.min(stat.size,at+bound)
+    let bytes=await readBytes(file,at,end-at)
+    while(!bytes.includes(10)&&end<stat.size){
+      requireThat(end-at<recordBound,changed)
+      end=Math.min(stat.size,at+2*(end-at))
+      bytes=await readBytes(file,at,end-at)
+    }
     const entries=[]
     let pos=0,limit=false
     while(pos<bytes.length){
@@ -200,23 +219,29 @@ export async function indexJournal(root,address,manifest,project){
     try{
       const stat=await file.stat()
       requireThat(stamp(stat)===meta.id&&trusted(stat)&&stat.nlink===1&&stat.size>=meta.size,changed)
-      let pos=0,rest=Buffer.alloc(0)
+      let pos=0,parts=[],pending=0
       while(pos<meta.size){
         const buf=await readBytes(file,pos,Math.min(blockSize,meta.size-pos))
         pos+=buf.length
-        const bytes=Buffer.concat([rest,buf])
+        const bytes=buf
         let first=0
         const entries=[]
         for(let nl=bytes.indexOf(10);nl>=0;nl=bytes.indexOf(10,first)){
-          const line=bytes.toString('utf8',first,nl)
+          requireThat(pending+nl-first<=recordBound,changed)
+          const line=pending?Buffer.concat([...parts,bytes.subarray(first,nl)]).toString():bytes.toString('utf8',first,nl)
+          parts=[]
+          pending=0
           first=nl+1
           let e
           try{e=JSON.parse(line)}catch{throw Error(changed)}
           requireThat(e?.v===1&&Number.isSafeInteger(e.seq)&&e.seq>0&&typeof e.session_id==='string',changed)
           if(e.session_id===manifest.session)entries.push(e)
         }
-        rest=bytes.subarray(first)
-        requireThat(rest.length<=bound,changed)
+        if(first<bytes.length){
+          parts.push(bytes.subarray(first))
+          pending+=bytes.length-first
+          requireThat(pending<=recordBound,changed)
+        }
         if(!entries.length)continue
         const startBefore=start,wasHuman=!!human
         const result=project(entries,human,start,()=>undefined)
@@ -229,7 +254,7 @@ export async function indexJournal(root,address,manifest,project){
         }
         output.push(...result.events)
       }
-      if(rest.length){partial=true;human=null}
+      if(pending){partial=true;human=null}
     }finally{await file.close()}
   }
   const check=await inspectJournal(root,address,manifest)

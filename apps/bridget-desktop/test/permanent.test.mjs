@@ -141,3 +141,16 @@ test('382 le changement de session retire les anciens résultats et les ancienne
   store.run('UPDATE threads SET archived=1 WHERE id=?',f.id)
   await assert.rejects(read())
 })
+test('382 un ancien message avec image volumineuse ne bloque ni la vue ni la recherche',async t=>{
+  const {read,c,f,file,store}=await fixture(t)
+  const large=JSON.stringify({v:1,seq:9,session_id:'s',event:'user_message',
+    payload:{from:'human',body:'Comparer les fenêtres',input:['image-reservee'+'a'.repeat(8700000)]}})+'\n'
+  await appendFile(file,large)
+  const page=await read()
+  assert.equal(page.events.at(-1).text,'Comparer les fenêtres')
+  assert.ok(JSON.stringify(page).length<5000)
+  assert.equal((await c.findMessages({id:f.id,query:'vitrines'})).rows.length,1)
+  assert.equal((await c.findMessages({id:f.id,query:'fenêtres'})).rows.length,1)
+  assert.equal((await c.findMessages({id:f.id,query:'image-reservee'})).rows.length,0)
+  assert.ok(store.one('SELECT sum(length(body)) n FROM terminal_turns').n<5000)
+})
