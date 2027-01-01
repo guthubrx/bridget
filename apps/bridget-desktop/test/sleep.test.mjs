@@ -1094,3 +1094,70 @@ test('un rapport de branche ne force pas l’arrêt d’une session encore dispo
   assert.equal(call,'bridget_task_continue')
   assert.equal(args.task_id,s_task(b,first))
 })
+
+async function uncertainSession(t,code='remote_execution_unconfirmed',options){
+  const b=bench(t,options)
+  b.sim.extra={round:3}
+  const first=await b.send('Un')
+  await b.finish(first)
+  b.sim.guard=true
+  b.sim.extra={round:3,continuation:{status:'unconfirmed',code},factual_summary:{stop_confirmed:false}}
+  const key=randomUUID(),text='Suite après vérification'
+  b.s.draft(b.f.id,b.s.getThread(b.f.id).version,{text,files:[]})
+  const request={key,thread:b.f.id,target:b.f.target,text,version:b.s.getThread(b.f.id).version}
+  const receipt=await b.actions.submit(request)
+  assert.equal(receipt.waiting,key)
+  assert.equal(b.s.waiting.first(b.f.id).text,text)
+  assert.equal(b.s.getThread(b.f.id).draft.text,'')
+  assert.equal(b.started().length,1)
+  return {...b,first,key}
+}
+for(const code of ['remote_execution_unconfirmed','local_child_unconfirmed','continuation_state_unavailable']){
+  test('présence tardive, la même ronde reçoit le message une seule fois '+code,async t=>{
+    const b=await uncertainSession(t,code)
+    await until(()=>b.calls.filter(([name])=>name==='bridget_task_status').length>5)
+    b.sim.awake=true
+    b.sim.extra={round:3,continuation:{status:'eligible',code:'continuation_requires_recheck'}}
+    b.actions.resumeWaiting()
+    await until(()=>b.started().length===2)
+    assert.equal(b.started()[1][0],'bridget_task_continue')
+    assert.equal(b.started()[1][1].request_id,b.key)
+    assert.equal(b.started()[1][1].task_id,b.first.task)
+    assert.equal(b.s.waiting.list(b.f.id).length,0)
+    assert.ok(!b.calls.some(([name])=>['desktop_release_idle','bridget_task_cancel'].includes(name)))
+  })
+}
+for(const change of [{round:4},{child_agent_id:randomUUID()}]){
+  test('présence tardive, la reprise refuse un changement de '+Object.keys(change)[0],async t=>{
+    const b=await uncertainSession(t)
+    b.sim.awake=true
+    b.sim.extra={round:3,...change}
+    await until(()=>b.s.waiting.first(b.f.id)?.note)
+    assert.equal(b.started().length,1)
+    assert.equal(b.s.waiting.first(b.f.id).id,b.key)
+  })
+}
+test('après redémarrage, attendre la preuve d’arrêt puis rouvrir une seule fois la conversation',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'bridget-garde-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const file=join(dir,'desktop.db')
+  const b=await uncertainSession(t,'remote_execution_unconfirmed',{file})
+  b.s.close()
+  const store=new Store(file)
+  t.after(()=>store.close())
+  const actions=new Actions({store,bridge:b.actions.bridge,workspace:b.actions.workspace,emit:()=>{}})
+  actions.pause=2
+  const before=b.calls.length
+  actions.resumeWaiting()
+  await until(()=>b.calls.slice(before).filter(([name])=>name==='bridget_task_status').length>=2)
+  assert.equal(b.started().length,1)
+  b.sim.guard=false
+  b.sim.extra={round:3,factual_summary:{stop_confirmed:true}}
+  actions.resumeWaiting()
+  actions.resumeWaiting()
+  await until(()=>store.job(b.key)?.phase==='working')
+  assert.equal(b.started().length,2)
+  assert.equal(b.started()[1][1].resume_task_id,b.first.task)
+  assert.equal(b.started()[1][1].request_id,b.key)
+  assert.equal(store.waiting.list(b.f.id).length,0)
+})
