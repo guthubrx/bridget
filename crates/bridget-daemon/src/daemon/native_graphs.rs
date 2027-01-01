@@ -5262,7 +5262,7 @@ pub(super) fn handle_status(
             GRAPH_OWNER_ACCESS_NEXT_ACTION,
         );
     };
-    let mut graph = match st.delegation_store.get_graph(graph_id) {
+    let mut graph = match st.delegation_store.graph_for_status(&owner, graph_id) {
         Ok(Some(graph)) if graph.owner == owner => graph,
         _ => {
             return graph_failure(
@@ -14296,6 +14296,40 @@ mod tests {
         assert_eq!(
             handle_status("owner", &graph.graph_id, None, &state)["graph_id"],
             graph.graph_id
+        );
+        let mut alias_graph = graph.clone();
+        alias_graph.graph_id = "graph-0123456789abcdef0123456789abcdef".into();
+        alias_graph.request_id = "alias-one".into();
+        state
+            .lock()
+            .unwrap()
+            .delegation_store
+            .save_graph(&alias_graph)
+            .unwrap();
+        let short = "@G0123456789ab";
+        assert_eq!(
+            handle_status("owner", short, None, &state)["graph_id"],
+            alias_graph.graph_id
+        );
+        assert_eq!(
+            handle_status("peer", short, None, &state)["code"],
+            "graph_not_found"
+        );
+        assert_eq!(
+            handle_cancel("owner", short, None, &state)["code"],
+            "graph_not_found"
+        );
+        alias_graph.request_id = "alias-two".into();
+        alias_graph.graph_id = "graph-0123456789ab00000000000000000000".into();
+        state
+            .lock()
+            .unwrap()
+            .delegation_store
+            .save_graph(&alias_graph)
+            .unwrap();
+        assert_eq!(
+            handle_status("owner", short, None, &state)["code"],
+            "graph_not_found"
         );
         for operation in [handle_status, handle_cancel] {
             let peer = operation("peer", &graph.graph_id, None, &state);

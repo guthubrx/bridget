@@ -41,6 +41,9 @@ pub fn no_reply_notice(msg: &BridgetMessage) -> &'static str {
 }
 
 pub fn wrap_envelope(msg: &BridgetMessage) -> String {
+    if let Some(text) = crate::coordination::notice(msg) {
+        return text;
+    }
     let delim = message_delimiter(&msg.id);
     if !msg.reply && is_human_instruction(msg) {
         return format!(
@@ -82,7 +85,7 @@ pub fn wrap_envelope(msg: &BridgetMessage) -> String {
 /// Consigne d'un message sans réponse attendue (reply=no) pour les pilotes et
 /// missions natives. Session 127 : sépare l'accusé de réception de l'action.
 /// Spec 253 : préserve la remise finale automatique d'une mission native.
-pub const NO_REPLY_NOTICE: &str = "Pas d'accusé de réception (« bien reçu »). Agis si demandé. Pour une mission native en cours, rends ta réponse finale normalement (remise automatique, sans bridget_send). Répondre à l'auteur exige un nouvel envoi Bridget.";
+pub const NO_REPLY_NOTICE: &str = "Pas d'accusé de réception. Agis si demandé. Si mission native en cours, remise automatique du résultat final sans bridget_send. Sinon réponse explicite via bridget_send.";
 
 /// Variante compacte pour un fil interactif hors mission native (ex. T3).
 pub const NO_REPLY_INTERACTIVE_NOTICE: &str = "Pas d'accusé de réception (« bien reçu »). Agis si demandé. Pour répondre à l'expéditeur, fais un nouvel envoi Bridget.";

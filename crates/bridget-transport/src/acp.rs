@@ -3137,24 +3137,21 @@ fn prompt_for_with_private_instructions(
     message: &BridgetMessage,
     instructions: Option<&str>,
 ) -> String {
-    let response = if message.reply {
-        "Le wrapper relaie automatiquement ta réponse finale à l'expéditeur avec in_reply_to=id. Réponds avec le résultat utile ; ne double pas cette réponse par un envoi d'outil."
-    } else {
-        bridget_core::envelope::no_reply_notice(message)
-    };
-    let mut metadata = json!({"id": message.id, "from": message.from, "to": message.to,
-        "reply": message.reply, "in_reply_to": message.in_reply_to});
-    if let Some(origin) = &message.delegated_origin {
-        metadata["delegated_origin"] = json!(origin);
-        metadata["sender_label"] = json!(message.sender_label());
-    }
-    let prompt = format!(
-        "[message Bridget de {} — réponse attendue : {}]\n[Métadonnées : {}]\n{response}\n\n{}",
-        message.sender_label(),
-        if message.reply { "oui" } else { "non" },
-        metadata,
-        message.body
-    );
+    let prompt = bridget_core::coordination::notice(message).unwrap_or_else(|| {
+        let response = if message.reply {
+            "Bridget relaie automatiquement ta réponse finale. Aucun double envoi."
+        } else {
+            bridget_core::envelope::no_reply_notice(message)
+        };
+        let metadata = bridget_core::coordination::metadata(message);
+        format!(
+            "[message Bridget de {} — réponse attendue : {}]\n[Métadonnées : {}]\n{response}\n\n{}",
+            message.sender_label(),
+            if message.reply { "oui" } else { "non" },
+            metadata,
+            message.body
+        )
+    });
     let Some(instructions) = instructions
         .map(str::trim)
         .filter(|value| !value.is_empty())

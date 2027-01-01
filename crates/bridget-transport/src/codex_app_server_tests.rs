@@ -4757,7 +4757,7 @@ fn session_native_respecte_sequence_saturation_et_octets_sources() {
         .unwrap();
         assert_eq!(
             envelope,
-            json!({"from": sent.from, "to": sent.to, "id": sent.id, "reply": true, "in_reply_to": null})
+            json!({"from": sent.from, "id": sent.id, "reply": true})
         );
         assert_eq!(
             rest.split_once("\n\n[Réponse Bridget]\n")
@@ -4767,7 +4767,7 @@ fn session_native_respecte_sequence_saturation_et_octets_sources() {
             sent.body.as_bytes()
         );
         assert!(rest.contains("le wrapper relaie automatiquement ta réponse finale"));
-        assert!(rest.contains("catalogue d'outils disponible"));
+        assert!(!rest.contains("catalogue d'outils disponible"));
         assert!(!rest.contains("kind:html"));
     }
     transport.stop();
@@ -5324,7 +5324,7 @@ fn consigne_reponse_distingue_mcp_interactif_et_relais_gere() {
             prompt.contains("le wrapper relaie automatiquement"),
             !interactive
         );
-        assert!(prompt.contains("un refus du shell ne prouve pas une panne MCP"));
+        assert!(!prompt.contains("un refus du shell ne prouve pas une panne MCP"));
     }
 }
 

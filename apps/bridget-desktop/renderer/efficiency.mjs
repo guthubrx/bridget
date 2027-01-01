@@ -14,6 +14,24 @@ function windowName(key){
   if(found)return (found[1]==='primary'?'Principal':'Secondaire')+' · '+(found[2]==='300'?'5 h':'7 j')
   return windows.get(key)||key.replaceAll('_',' ')
 }
+function coordination(c){
+  if(!c||!Number.isSafeInteger(c.deliveries)||c.deliveries<1)return ''
+  const plural=(n,label)=>n.toLocaleString('fr-FR')+' '+label+(n>1?'s':'')
+  const compact=c.graphs+c.threads
+  const lines=[plural(c.deliveries,'remise')+' · '+plural(c.recipients,'destinataire')]
+  if(compact>0)lines.push(compact.toLocaleString('fr-FR')+' avis au format court')
+  const details=[c.filtered?'Échantillon des destinataires associés aux tâches sélectionnées.':'Échantillon des remises confirmées.']
+  if(compact>0){
+    const labels=[]
+    if(c.threads)labels.push(plural(c.threads,'alerte')+' de fil')
+    if(c.graphs)labels.push(plural(c.graphs,'bilan')+' de missions')
+    const bytes=n=>n.toLocaleString('fr-FR')+' octets'
+    details.push(labels.join(' et ')+'. Volume simulé des avis seuls, de '+bytes(c.original_bytes)+' à '+bytes(c.projected_bytes)+'.')
+  }
+  details.push('Sur les 4 096 derniers envois conservés, dans la période choisie. La remise ne garantit pas la lecture. Les jetons facturés ne sont pas connus par message.')
+  if(c.partial)details.push('Certains envois sont trop longs ou illisibles et restent hors du calcul.')
+  return '<details class="ovCoordination"><summary>Coordination · '+esc(lines.join(' · '))+'</summary><div class="ovQuiet">'+esc(details.join(' '))+'</div></details>'
+}
 function indicators(root,k,step){
   const format=new Intl.NumberFormat('fr-FR',{maximumFractionDigits:1})
   const percent=n=>Number.isFinite(n)?format.format(n)+' %':'Non mesuré'
@@ -75,7 +93,7 @@ export async function drawEfficiency({tabs,area,put,active,refresh}){
     if(Object.keys(preset()).some(key=>filter[key]!=='all'))controls.insertAdjacentHTML('beforeend',reset)
     const adjust=(selector,text)=>{const el=$(selector,root);if(el)el.textContent=text}
     const info='Relevé du '+stamp(data.now*1000)+' · Coûts estimés au tarif des modèles, hors prix des abonnements.'
-    $('.ef-controls-bar',root).insertAdjacentHTML('afterend','<div class="ovQuiet">'+esc(info)+'</div>')
+    $('.ef-controls-bar',root).insertAdjacentHTML('afterend','<div class="ovQuiet">'+esc(info)+'</div>'+coordination(data.coordination))
     if(!data.kpis.total_tasks){
       $('.ef-panel',root).innerHTML='<div class="ovEfficiencyEmpty">'+empty('Aucune tâche sur cette période',
         'Choisissez une autre période ou élargissez les filtres.')+'</div>'

@@ -4004,6 +4004,34 @@ CREATE TABLE IF NOT EXISTS native_delegation_graph_tasks(
             .transpose()
     }
 
+    /// Consultation uniquement. Ne jamais renvoyer de candidat d'un autre propriétaire.
+    pub(crate) fn graph_for_status(
+        &self,
+        owner: &str,
+        key: &str,
+    ) -> Result<Option<NativeGraphRecord>, String> {
+        let Some(short) = key.strip_prefix("@G") else {
+            return self.get_graph(key);
+        };
+        if short.len() != bridget_core::coordination::GRAPH_PREFIX_LEN
+            || !short.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        let mut stmt=self.conn.prepare("SELECT graph_id FROM native_delegation_graphs WHERE owner=?1 AND graph_id GLOB ?2 LIMIT 2").map_err(|e|e.to_string())?;
+        let ids = stmt
+            .query_map(params![owner, format!("graph-{short}*")], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        match ids.as_slice() {
+            [id] => self.get_graph(id),
+            _ => Ok(None),
+        }
+    }
+
     /// Recherche par préfixe d'identifiant de graphe (bornée, sans wildcard LIKE).
     pub fn find_graphs_by_prefix(
         &self,

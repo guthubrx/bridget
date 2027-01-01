@@ -18,6 +18,7 @@ pub mod communication;
 pub mod completions;
 mod connection_channel;
 pub mod convergence_metrics;
+mod coordination_metrics;
 pub mod daemon;
 pub(crate) mod daily_introspector;
 pub(crate) mod decision_service;

@@ -3,6 +3,7 @@
 //! Zéro I/O, zéro réseau. Tout est testable sans socket ni SQLite.
 
 pub mod circuit_breaker;
+pub mod coordination;
 pub mod dedup;
 pub mod envelope;
 pub mod execution;

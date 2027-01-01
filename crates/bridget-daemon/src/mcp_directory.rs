@@ -22,6 +22,7 @@ pub(super) struct Options {
     stopped: bool,
     name: Option<String>,
     cursor: Option<String>,
+    view: &'static str,
 }
 fn invalid(s: &str) -> ToolError {
     ToolError::InvalidParams(s.into())
@@ -71,7 +72,27 @@ impl Options {
             }
             None => None,
         };
+        let view = match a.get("view") {
+            None if name.is_some() => "compact",
+            None => "full",
+            Some(Value::String(v))
+                if v == "self"
+                    && name.is_none()
+                    && cursor.is_none()
+                    && !a.contains_key("domain") =>
+            {
+                "self"
+            }
+            Some(Value::String(v)) if v == "compact" => "compact",
+            Some(Value::String(v)) if v == "full" => "full",
+            _ => {
+                return Err(InvalidOption::Other(
+                    "view attend compact, full ou self seul, sans name, domain ni cursor.",
+                ));
+            }
+        };
         Ok(Self {
+            view,
             name,
             limit,
             stopped,
@@ -103,6 +124,13 @@ pub(super) fn page(
     scope: CommunicationDirectoryScope,
     mut base: Value,
 ) -> Result<Value, ToolError> {
+    if o.view == "self" {
+        if let Some(fields) = base.as_object_mut() {
+            fields.remove("mailboxes");
+        }
+        base["live"] = json!(true);
+        return Ok(base);
+    }
     let query = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(scope, domain, o.stopped, &o.name)).unwrap())
@@ -156,11 +184,15 @@ pub(super) fn page(
         .into_iter()
         .filter(|a| matches(&a.agent.display_name))
     {
-        entries.push((
-            format!("1:{}", a.agent.agent_id),
-            false,
-            serde_json::to_value(a).map_err(|_| invalid("who_entry_unavailable"))?,
-        ));
+        let id = format!("1:{}", a.agent.agent_id);
+        let entry = if o.view == "compact" {
+            json!({"agent_id":a.agent.agent_id,"display_name":a.agent.display_name,"state":a.agent.state,
+                "domain":a.agent.domain,"host":a.agent.host,"agent_type":a.agent.agent_type,
+                "communication_project":a.communication_project,"project_relation":a.project_relation})
+        } else {
+            serde_json::to_value(a).map_err(|_| invalid("who_entry_unavailable"))?
+        };
+        entries.push((id, false, entry));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     base["total_matching"] = json!(entries.len());
@@ -246,6 +278,31 @@ mod tests {
     }
     fn base() -> Value {
         json!({"scope":"global","project":null,"project_warnings":[]})
+    }
+    #[test]
+    fn coordination_identity_and_lookup_preserve_ambiguity() {
+        let read = |args: Value| {
+            page(
+                agents(2, "connected", 4),
+                &Options::parse(args.as_object().unwrap()).unwrap(),
+                None,
+                CommunicationDirectoryScope::Global,
+                json!({"parent":{"agent_id":"p"},"mailboxes":[]}),
+            )
+            .unwrap()
+        };
+        let own = read(json!({"view":"self"}));
+        assert_eq!(own["parent"]["agent_id"], "p");
+        assert!(own.get("agents").is_none() && own.get("mailboxes").is_none());
+        let brief = read(json!({"name":"xxx"}));
+        let full = read(json!({"name":"xxx","view":"full"}));
+        assert_eq!(brief["total_matching"], 2);
+        assert_eq!(
+            brief["agents"][1]["agent_id"],
+            full["agents"][1]["agent_id"]
+        );
+        assert!(brief.to_string().len() < full.to_string().len());
+        assert!(Options::parse(json!({"view":"self","name":"x"}).as_object().unwrap()).is_err());
     }
     #[test]
     fn spec211_who_permanent_profiles_keep_distinct_addresses() {
