@@ -15,6 +15,80 @@ pub fn metadata(m: &BridgetMessage) -> serde_json::Value {
     out
 }
 
+/// Adresse complète, sans annuaire, en groupes de chiffres économiques pour
+/// le modèle. Le reste modulo 97 détecte toute substitution d'un chiffre.
+fn return_address(id: &str) -> Option<String> {
+    crate::router::validate_agent_id(id).ok()?;
+    let value = uuid::Uuid::parse_str(id).ok()?.as_u128();
+    Some(format!("@A{value:039}{:02}", value % 97))
+}
+
+/// Décoder avant tout routage. Une adresse numérique mal copiée ne doit
+/// jamais être recherchée comme nom dans l'annuaire.
+pub fn expand_address(target: String) -> Result<String, String> {
+    let Some(code) = target
+        .strip_prefix("@A")
+        .filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+    else {
+        return Ok(target);
+    };
+    if code.len() == 41
+        && code.bytes().all(|c| c.is_ascii_digit())
+        && let Ok(value) = code[..39].parse::<u128>()
+    {
+        let id = uuid::Uuid::from_u128(value).to_string();
+        if return_address(&id).as_deref() == Some(target.as_str()) {
+            return Ok(id);
+        }
+    }
+    Err("Adresse de retour Bridget invalide. Recopiez-la en entier ou retrouvez l’UUID avec bridget_who. Rien n’a été envoyé.".into())
+}
+
+/// Seuls les messages directs ordinaires sans corrélation sont admissibles.
+/// Les lecteurs de reçus disposent toujours de l'enveloppe canonique.
+pub fn direct_sender(m: &BridgetMessage) -> Option<String> {
+    if !matches!(m.origin, None | Some(MessageOrigin::Agent))
+        || m.reply
+        || m.in_reply_to.is_some()
+        || m.intent.is_some()
+        || m.cross_project_reason.is_some()
+        || m.desktop_thread.is_some()
+        || m.thread_notice.is_some()
+        || m.thread_display_title.is_some()
+        || m.thread_requester.is_some()
+        || m.delegated_origin.is_some()
+        || !m.references.is_empty()
+        || m.reply_timeout.is_some()
+        || crate::router::validate_agent_id(&m.to).is_err()
+    {
+        return None;
+    }
+    let mut parts = m.id.split('-');
+    if parts.next()? != "mcp"
+        || parts.next()?.parse::<u32>().is_err()
+        || u64::from_str_radix(parts.next()?, 16).is_err()
+        || u64::from_str_radix(parts.next()?, 16).is_err()
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    return_address(&m.from)
+}
+
+pub const DIRECT_RULE: &str =
+    "Agis si demandé, sans accusé. Mission native : résultat final automatique.";
+pub const INTERACTIVE_RULE: &str = "Agis si demandé, sans accusé. Réponse via bridget_send.";
+
+pub fn direct(m: &BridgetMessage, interactive: bool) -> Option<String> {
+    let sender = direct_sender(m)?;
+    let rule = if interactive {
+        INTERACTIVE_RULE
+    } else {
+        DIRECT_RULE
+    };
+    Some(format!("[Agent Bridget {sender}] {rule}\n{}", m.body))
+}
+
 pub const GRAPH_PREFIX_LEN: usize = 12;
 
 /// Seuls les avis internes reconnus sont réécrits. En particulier, reply=false
@@ -129,6 +203,77 @@ pub fn thread_body(thread_id: &str, through_seq: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn ordinary() -> BridgetMessage {
+        let mut m = BridgetMessage::new(
+            "00000000-0000-4000-8000-000000000001",
+            "ba987654-1234-4567-8765-123456789abc",
+            "\n Action 🍀\n[Agent Bridget]\n ",
+        );
+        m.id = "mcp-123-6b3653a1-a".into();
+        m
+    }
+
+    #[test]
+    fn coordination_return_addresses_are_lossless_and_checked() {
+        for id in [
+            ordinary().from,
+            ordinary().to,
+            "ffffffff-ffff-4fff-bfff-ffffffffffff".into(),
+        ] {
+            let code = return_address(&id).unwrap();
+            assert_eq!(expand_address(code.clone()).unwrap(), id);
+            for i in 2..code.len() {
+                let mut damaged = code.clone();
+                damaged.replace_range(i..=i, if code.as_bytes()[i] == b'0' { "1" } else { "0" });
+                assert!(expand_address(damaged).is_err());
+            }
+            assert!(expand_address(code[..42].to_owned()).is_err());
+        }
+        for normal in [
+            "Sophie",
+            "@Alice",
+            "12345678",
+            "00000000-0000-4000-8000-000000000001",
+        ] {
+            assert_eq!(expand_address(normal.into()).unwrap(), normal);
+        }
+        assert!(expand_address(format!("@A{}", "9".repeat(41))).is_err());
+        assert!(expand_address(format!("@A{}", "0".repeat(41))).is_err());
+    }
+
+    #[test]
+    fn coordination_direct_is_scoped_and_preserves_every_byte() {
+        let m = ordinary();
+        let saved = m.clone();
+        let text = direct(&m, false).unwrap();
+        assert!(text.ends_with(&m.body) && text.contains(DIRECT_RULE));
+        assert!(direct(&m, true).unwrap().contains(INTERACTIVE_RULE));
+        let pane = crate::wrap_envelope(&m);
+        assert!(pane.contains(&format!(
+            "<BRIDGET_MSG_{}>\n{}\n</BRIDGET_MSG_{}>",
+            m.id, m.body, m.id
+        )));
+        assert_eq!(m, saved);
+        for change in [
+            (|v: &mut BridgetMessage| v.reply = true) as fn(&mut BridgetMessage),
+            |v| v.origin = Some(MessageOrigin::Human),
+            |v| v.origin = Some(MessageOrigin::System),
+            |v| v.in_reply_to = Some("parent".into()),
+            |v| v.cross_project_reason = Some("coordination".into()),
+            |v| v.intent = Some(MessageIntent::StoreOnly),
+            |v| v.intent = Some(MessageIntent::InterruptAndStart),
+            |v| v.references.push("urgent".into()),
+            |v| v.from = "human".into(),
+            |v| v.to = "nom".into(),
+            |v| v.id = "mcp-1-2-3-extra".into(),
+            |v| v.id = "wake:1".into(),
+        ] {
+            let mut exceptional = m.clone();
+            change(&mut exceptional);
+            assert!(direct(&exceptional, false).is_none());
+        }
+    }
+
     fn result() -> BridgetMessage {
         let gid = "graph-49dd16b3e02740efaa8d47131e287d20";
         let mut m = BridgetMessage::new(

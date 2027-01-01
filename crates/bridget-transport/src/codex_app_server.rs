@@ -1762,6 +1762,9 @@ fn private_prompt(instructions: Option<&str>, body: &str) -> String {
 }
 
 fn communication_prompt(message: &BridgetMessage, interactive: bool) -> String {
+    if let Some(text) = bridget_core::coordination::direct(message, interactive) {
+        return text;
+    }
     if let Some(text) = bridget_core::coordination::notice(message) {
         return text;
     }

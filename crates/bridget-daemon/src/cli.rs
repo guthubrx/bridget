@@ -5508,6 +5508,10 @@ fn cmd_send(args: &[String]) {
         }
     };
 
+    let to = bridget_core::coordination::expand_address(to).unwrap_or_else(|error| {
+        eprintln!("erreur: {error}");
+        crate::cli_table::exit(2);
+    });
     // Le transport ne connaît que les principaux opaques : un nom exact ou un
     // début d'UUID unique est résolu ici par l'annuaire, jamais deviné.
     let to = if validate_agent_id(&to).is_ok() {

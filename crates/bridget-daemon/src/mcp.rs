@@ -1978,7 +1978,9 @@ fn execute_send_with_context(
     }
     let urgent = parse_urgent(arguments, reply, requested_intent)?;
     let cross_project_reason = project_reason(arguments)?;
-    let mut to = required_non_empty_string(arguments, "to")?;
+    let mut to =
+        bridget_core::coordination::expand_address(required_non_empty_string(arguments, "to")?)
+            .map_err(ToolError::InvalidParams)?;
     let body = required_non_empty_string(arguments, "body").map_err(|_| {
         ToolError::InvalidParams(
             "body doit être une chaîne non vide. Pour vérifier le reçu sans renvoyer, utilisez bridget_ledger action=read avec id et target.".into(),
@@ -3975,7 +3977,7 @@ fn now_secs() -> i64 {
 fn initialize_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "instructions": "MCP Bridget via catalogue d'outils disponible, un refus du shell ne prouve pas une panne MCP. Identité bridget_who(view=self), contact par name. Graphe @G via bridget_graph_status(graph_id). Pas d'accusé. Agis si demandé.",
+        "instructions": "MCP Bridget via catalogue d'outils disponible, un refus du shell ne prouve pas une panne MCP. Identité bridget_who(view=self), contact par name. Adresse @A entière dans bridget_send(to). Hors mission, répondre par bridget_send. Graphe @G via bridget_graph_status(graph_id). Pas d'accusé. Agis si demandé.",
         "capabilities": { "tools": { "listChanged": true } },
         "serverInfo": { "name": "bridget", "version": env!("CARGO_PKG_VERSION") }
     })
