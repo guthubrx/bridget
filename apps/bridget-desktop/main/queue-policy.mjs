@@ -1,3 +1,4 @@
+import {setTimeout as delay} from 'node:timers/promises'
 import {personalThread} from './profile-addresses.mjs'
 import {writable} from './custody.mjs'
 import {requireThat,uuid} from './validation.mjs'
@@ -24,7 +25,7 @@ export function queueSelection(store,thread){
     requireThat(uuid(saved.receipt?.address)&&saved.receipt.generation===generation,unavailable)
     Object.assign(query,{level:'work',profile:a.id,generation,work:f.id})
   }
-  return {query,project:p,revision:saved?.receipt?.revision,recipient:store.waiting.recipient(thread,a.id)}
+  return {query,project:p,address:saved?.receipt?.address,owner:saved?.owner,revision:saved?.receipt?.revision,recipient:store.waiting.recipient(thread,a.id)}
 }
 
 // Garder la preuve originale dans la demande. Seul le maître choisit la
@@ -41,20 +42,51 @@ export function workTarget(store,thread,target){
   return {level:'profile',profile:target,generation:query.generation,address:receipt.address,revision,work:thread}
 }
 
+// Le relais peut encore avoir la preuve de la connexion précédente pendant
+// la reconnexion. Refaire uniquement la lecture, jamais le dépôt ou l’arrêt.
+const reconnectErrors=new Set([
+  'Vérifiez la liaison du projet et le profil avant de consulter les limites.',
+  'La liaison du projet a changé. Actualisez ses limites.',
+  'Vérifiez la version de la liaison et le projet. Le projet reste à vérifier. Aucune limite confirmée.',
+  'Liaison Bridget fermée. Vérifiez le reçu sans renvoyer la demande.',
+  'Session Bridget interrompue.'
+])
+async function readQueueLimit(bridge,initial,check){
+  const waits=[150,450,1000,1800]
+  const until=performance.now()+4000
+  for(let i=0;;i++){
+    try{return await bridge.limitInfo(initial.project,initial.query)}
+    catch(error){
+      if(!reconnectErrors.has(error?.message))throw error
+      if(i===waits.length||performance.now()+waits[i]>until)
+        throw Error('Envoi impossible pour le moment. Votre brouillon est conservé. Réessayez quand le projet sera reconnecté.',{cause:error})
+      await delay(waits[i])
+      check()
+    }
+  }
+}
+
 // Le comptage a lieu dans la transaction d’insertion, après la lecture distante.
 // Le seuil concerne les nouveaux messages. Un reçu, une reprise ou un rappel
 // déjà accepté ne doivent jamais être refusés à cause d'un nouveau plafond.
 export async function queuePolicy(store,bridge,thread){
-  const {query,project,revision,recipient}=queueSelection(store,thread)
-  const result=await bridge.limitInfo(project,query)
+  const initial=queueSelection(store,thread)
+  const {query,project,revision,recipient,address,owner}=initial
+  const check=()=>{
+    const current=queueSelection(store,thread)
+    requireThat(current.recipient===recipient&&current.query.level===query.level&&current.revision===revision&&
+      current.address===address&&current.owner===owner&&current.query.profile===query.profile&&
+      current.query.generation===query.generation&&current.project.id===project.id&&
+      current.project.identity===project.identity&&current.project.root===project.root,changed)
+  }
+  const result=await readQueueLimit(bridge,initial,check)
   const choice=result?.effective?.choice
   requireThat(result?.rule===query.rule&&result.level===query.level&&result.project===query.project&&
     result.profile===query.profile&&result.generation===query.generation&&result.work===query.work&&
     (choice?.mode==='off'||['warn','limit'].includes(choice?.mode)&&Number.isSafeInteger(choice.value)&&choice.value>0),unavailable)
   return ()=>{
-    const current=queueSelection(store,thread)
-    requireThat(current.recipient===recipient&&current.query.level===query.level&&current.revision===revision&&
-      (query.level!=='work'||store.pref('personalAddress:'+query.profile,null)?.receipt?.address===result.scope?.agent),changed)
+    check()
+    requireThat(query.level!=='work'||address===result.scope?.agent,changed)
     if(choice.mode==='off')return {}
     const reached=!!store.one('SELECT 1 FROM waiting WHERE thread=? LIMIT 1 OFFSET ?',thread,choice.value-1)
     if(!reached)return {}

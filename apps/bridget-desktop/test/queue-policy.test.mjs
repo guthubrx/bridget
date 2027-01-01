@@ -147,3 +147,58 @@ test('la mission porte uniquement la preuve du fil et refuse une adresse périm�
     assert.throws(read)
   }
 })
+
+const reconnect='Vérifiez la liaison du projet et le profil avant de consulter les limites.'
+
+test('reconnexion pendant Entrée : seule la lecture reprend et un seul dépôt est créé',async t=>{
+  const {s,f,bridge,set,send,first}=posting(t)
+  s.draft(f.id,f.version,{text:'Complément en cours',files:[]})
+  set({mode:'off'})
+  const read=bridge.limitInfo
+  let attempts=0
+  bridge.limitInfo=async(...args)=>{
+    if(++attempts===1)throw Error(reconnect)
+    return read(...args)
+  }
+  const reply=await send()
+  assert.equal(attempts,2)
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),[first.id,reply.waiting])
+  assert.equal(s.getThread(f.id).draft.text,'')
+})
+
+test('après reconnexion la limite actuelle reste opposable et le texte reste disponible',async t=>{
+  const {s,f,bridge,send,first}=posting(t)
+  s.draft(f.id,f.version,{text:'Question',files:[]})
+  const read=bridge.limitInfo
+  let attempts=0
+  bridge.limitInfo=async(...args)=>++attempts===1?Promise.reject(Error(reconnect)):read(...args)
+  await assert.rejects(send(),/Limite de 1 message/)
+  assert.equal(attempts,2)
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),[first.id])
+  assert.equal(s.getThread(f.id).draft.text,'Question')
+})
+
+test('aucune reprise sur une adresse remplacée, même de révision identique',async t=>{
+  const {s,bridge,bind,key,read}=sample(t)
+  bind()
+  let attempts=0
+  bridge.limitInfo=async()=>{
+    attempts++
+    const {receipt}=s.pref(key)
+    s.setPref(key,{receipt:{...receipt,address:randomUUID()}})
+    throw Error(reconnect)
+  }
+  await assert.rejects(read(),/changé/)
+  assert.equal(attempts,1)
+})
+
+test('refus persistant : vérifications bornées et aucun dépôt, brouillon intact',async t=>{
+  const {s,f,bridge,send,first}=posting(t)
+  s.draft(f.id,f.version,{text:'À conserver',files:[]})
+  let attempts=0
+  bridge.limitInfo=async()=>{attempts++;throw Error(reconnect)}
+  await assert.rejects(send(),/brouillon.*conservé/)
+  assert.ok(attempts>1&&attempts<=5)
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),[first.id])
+  assert.equal(s.getThread(f.id).draft.text,'À conserver')
+})
