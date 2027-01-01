@@ -74,6 +74,32 @@ pub struct ReceiptStore {
 }
 
 impl ReceiptStore {
+    /// Le service contrôle tout le namespace au démarrage. Chaque nouvelle
+    /// session revalide ses propres chemins avant la première écriture.
+    pub(crate) fn validate_instance(state: &Path, instance: &str) -> Result<(), String> {
+        use crate::environment::{
+            validate_existing_tree, validate_private_directory_if_present, validate_state_file,
+        };
+        validate_token(instance).map_err(|_| "invalid_instance_id".to_string())?;
+        let root = state.join("bridget");
+        let receipts = root.join("receipts");
+        for dir in [state, &root, &receipts, &state.join("native-replies244")] {
+            validate_private_directory_if_present(dir)?;
+        }
+        for suffix in ["lock", "enrolled"] {
+            validate_state_file(
+                &receipts.join(format!(".instance-{instance}.{suffix}")),
+                false,
+            )?;
+        }
+        // Les connexions SQLite contrôlent aussi leurs fichiers annexes à l’ouverture.
+        validate_state_file(
+            &state.join(format!("native-inbox-{instance}.sqlite")),
+            false,
+        )?;
+        validate_existing_tree(&receipts.join(instance))
+    }
+
     /// Ouvre l'état sous `<state_home>/bridget/receipts/<instance_id>/`.
     pub fn open(
         state_home: &Path,

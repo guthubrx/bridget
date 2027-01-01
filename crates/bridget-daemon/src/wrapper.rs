@@ -1663,7 +1663,7 @@ impl IdempotentDeliveryTracker {
     }
     pub(crate) fn open(home: &std::path::Path, instance_id: &str) -> Result<Self, String> {
         let state_home = crate::environment::root_for_home(home)?.join("state");
-        crate::environment::validate_existing_tree(&state_home)?;
+        ReceiptStore::validate_instance(&state_home, instance_id)?;
         Self::open_at(&state_home, instance_id)
     }
 
