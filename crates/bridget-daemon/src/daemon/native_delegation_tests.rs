@@ -35543,3 +35543,272 @@ fn depart_reactif_attend_la_connexion_et_ne_reveille_qu_aux_transitions() {
     assert!(ready.try_recv().is_err());
     cleanup(&config);
 }
+
+fn setup_working_mission_with_delivery(
+    label: &str,
+    issued_ago_secs: i64,
+    child_busy: bool,
+) -> (DaemonState, DaemonConfig, Task, String, String) {
+    let (mut st, config, _rx, _reader) = fixture(label);
+    let mut task = tache_151(&mut st, label);
+    let now = unix_timestamp();
+    let child_instance = format!("inst-child-{label}");
+    let child_conn = format!("conn-child-{label}");
+    task.state = "working".into();
+    task.child_instance = Some(child_instance.clone());
+    task.mission_issued_at = Some(now - issued_ago_secs);
+    task.mission_deadline_at = Some(crate::delegation::NO_DEADLINE);
+    task.reply_timeout = Some(crate::delegation::NO_DEADLINE);
+    st.delegation_store.save(&task).unwrap();
+
+    st.router
+        .register(
+            &task.child,
+            &bridget_core::AgentType::Custom("codex".into()),
+            &child_conn,
+        )
+        .unwrap();
+    st.conn_names.insert(child_conn.clone(), task.child.clone());
+    st.conn_instances
+        .insert(child_conn.clone(), child_instance.clone());
+    let mut presence = st.presences["instance-1"].clone();
+    presence.name = task.child.clone();
+    presence.agent_type = "codex".into();
+    presence.host = "monordinateur".into();
+    presence.state = if child_busy { "busy" } else { "connected" }.into();
+    presence.busy_since = child_busy.then(Instant::now);
+    st.presences.insert(child_instance.clone(), presence);
+
+    let mut message = bridget_core::BridgetMessage::new(&task.owner, &task.child, "consigne");
+    message.id = task.mission.clone();
+    message.reply = true;
+    message.intent = Some(bridget_core::MessageIntent::TriggerTurn);
+    let execution_id = format!("execution-{}", task.mission);
+    st.execution_store
+        .admit_starting_message_for_project(&message, &execution_id, None, now - issued_ago_secs)
+        .unwrap();
+    st.store
+        .create_request(
+            &task.mission,
+            &task.owner,
+            &task.child,
+            crate::delegation::NO_DEADLINE as u64,
+        )
+        .unwrap();
+
+    let scope = crate::communication::issuer_scope(&task.task_id);
+    let key = IdempotencyKey::new(&scope, OperationKind::Send, &task.mission).unwrap();
+    st.idempotency
+        .reserve(
+            &key,
+            task.mission.as_bytes(),
+            now - issued_ago_secs,
+            CLIENT_IDEMPOTENCY_HORIZON_SECS,
+            now - issued_ago_secs,
+            CLIENT_ISSUED_AT_TOLERANCE_SECS,
+        )
+        .unwrap();
+    let delivery_id = format!("delivery-{}", task.mission);
+    let delivery = SendDelivery {
+        delivery_id: delivery_id.clone(),
+        recipient_instance_id: child_instance.clone(),
+        delivery_generation: 1,
+        expires_at: now + CLIENT_IDEMPOTENCY_HORIZON_SECS,
+        message_bytes: serde_json::to_vec(&message).unwrap(),
+    };
+    st.idempotency.begin_send_delivery(&key, &delivery).unwrap();
+    (st, config, task, child_instance, delivery_id)
+}
+
+#[test]
+fn mission_remise_indeterminee_enfant_oisif_cloture_tache_execution_suivi_et_guidage() {
+    let (mut st, config, mut task, child_instance, delivery_id) =
+        setup_working_mission_with_delivery("indet-idle", 30, false);
+    st.idempotency
+        .mark_delivery_indeterminate(&delivery_id, &child_instance, 1)
+        .unwrap();
+
+    let closed =
+        reconcile_unconfirmed_mission_delivery(&mut st, &mut task, unix_timestamp()).unwrap();
+    assert!(
+        closed,
+        "une remise indeterminate sur enfant oisif doit clore la mission"
+    );
+    assert_eq!(task.state, "failed");
+    assert_eq!(
+        task.error.as_deref(),
+        Some("mission_delivery_indeterminate")
+    );
+    assert!(task.completed_at.is_some());
+
+    let saved = st.delegation_store.get(&task.task_id).unwrap().unwrap();
+    assert_eq!(saved.state, "failed");
+    assert_eq!(
+        saved.error.as_deref(),
+        Some("mission_delivery_indeterminate")
+    );
+
+    let exec = st
+        .execution_store
+        .execution_snapshot(&format!("execution-{}", task.mission))
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec.state, "unreachable");
+    assert_eq!(exec.revision, 1);
+
+    let tracked = st.store.get_request(&task.mission).unwrap().unwrap();
+    assert_eq!(tracked.state, "cancelled");
+    assert_eq!(
+        tracked.cancel_reason.as_deref(),
+        Some("mission_delivery_indeterminate")
+    );
+
+    let view = task_view(&saved, None, false);
+    let error_message = view["error_message"].as_str().unwrap();
+    assert!(error_message.contains("coupure de liaison"));
+    assert!(
+        !error_message.contains('_')
+            && !error_message.contains('{')
+            && !error_message.contains('['),
+        "error_message doit rester lisible par bridgeProblem sans jargon technique : {error_message}"
+    );
+    assert!(
+        view["error_recovery"]
+            .as_str()
+            .is_some_and(|text| text.contains("Aucun renvoi automatique")),
+        "guidage de reprise manquant : {view}"
+    );
+    cleanup(&config);
+}
+
+#[test]
+fn mission_remise_indeterminee_enfant_occupe_preserve_puis_cloture_apres_remise_ulterieure_acquittee()
+ {
+    let (mut st, config, mut task, child_instance, delivery_id) =
+        setup_working_mission_with_delivery("indet-busy", 30, true);
+    st.idempotency
+        .mark_delivery_indeterminate(&delivery_id, &child_instance, 1)
+        .unwrap();
+
+    // Tant que l'enfant est occupé sans autre remise acquittée après celle-ci,
+    // il peut être en train d'exécuter ce tour : ne jamais conclure à tort.
+    let closed_while_busy =
+        reconcile_unconfirmed_mission_delivery(&mut st, &mut task, unix_timestamp()).unwrap();
+    assert!(!closed_while_busy);
+    assert_eq!(task.state, "working");
+
+    // Une remise ultérieure acquittée par la même instance prouve que le
+    // wrapper traite désormais d'autres messages sans avoir démarré cette mission.
+    let now = unix_timestamp();
+    let later_scope = crate::communication::issuer_scope("peer-later");
+    let later_key = IdempotencyKey::new(&later_scope, OperationKind::Send, "msg-later").unwrap();
+    st.idempotency
+        .reserve(
+            &later_key,
+            b"later",
+            now,
+            CLIENT_IDEMPOTENCY_HORIZON_SECS,
+            now,
+            CLIENT_ISSUED_AT_TOLERANCE_SECS,
+        )
+        .unwrap();
+    let mut later_msg = bridget_core::BridgetMessage::new("peer", &task.child, "autre");
+    later_msg.id = "msg-later".into();
+    let later_delivery = SendDelivery {
+        delivery_id: "delivery-later".into(),
+        recipient_instance_id: child_instance.clone(),
+        delivery_generation: 2,
+        expires_at: now + CLIENT_IDEMPOTENCY_HORIZON_SECS,
+        message_bytes: serde_json::to_vec(&later_msg).unwrap(),
+    };
+    st.idempotency
+        .begin_send_delivery(&later_key, &later_delivery)
+        .unwrap();
+    st.idempotency
+        .acknowledge_send_delivery("delivery-later", &child_instance, 2)
+        .unwrap();
+
+    let closed_after_later_ack =
+        reconcile_unconfirmed_mission_delivery(&mut st, &mut task, unix_timestamp()).unwrap();
+    assert!(closed_after_later_ack);
+    assert_eq!(task.state, "failed");
+    assert_eq!(
+        task.error.as_deref(),
+        Some("mission_delivery_indeterminate")
+    );
+    cleanup(&config);
+}
+
+#[test]
+fn mission_remise_indeterminee_execution_running_preserve_tache() {
+    let (mut st, config, mut task, child_instance, delivery_id) =
+        setup_working_mission_with_delivery("indet-running", 30, false);
+    st.idempotency
+        .mark_delivery_indeterminate(&delivery_id, &child_instance, 1)
+        .unwrap();
+    st.execution_store
+        .transition_if_current(
+            &format!("execution-{}", task.mission),
+            "starting",
+            0,
+            1,
+            "running",
+            "turn_started",
+            unix_timestamp(),
+        )
+        .unwrap();
+
+    let closed =
+        reconcile_unconfirmed_mission_delivery(&mut st, &mut task, unix_timestamp()).unwrap();
+    assert!(
+        !closed,
+        "une exécution déjà passée running ne doit pas être clôturée"
+    );
+    assert_eq!(task.state, "working");
+    cleanup(&config);
+}
+
+#[test]
+fn mission_remise_indeterminee_dans_fenetre_de_grace_preserve_tache() {
+    let (mut st, config, mut task, child_instance, delivery_id) =
+        setup_working_mission_with_delivery("indet-grace", 5, false);
+    st.idempotency
+        .mark_delivery_indeterminate(&delivery_id, &child_instance, 1)
+        .unwrap();
+
+    let closed =
+        reconcile_unconfirmed_mission_delivery(&mut st, &mut task, unix_timestamp()).unwrap();
+    assert!(
+        !closed,
+        "dans la fenêtre de grâce de 15 s, un DeliverAcked en vol peut encore arriver"
+    );
+    assert_eq!(task.state, "working");
+    cleanup(&config);
+}
+
+#[test]
+fn mission_remise_orpheline_cloture_immediatement_avec_guidage() {
+    let (mut st, config, mut task, child_instance, _delivery_id) =
+        setup_working_mission_with_delivery("orphaned-mission", 1, true);
+    st.idempotency
+        .orphan_dispatching_for_instance(&child_instance, "instance_purged")
+        .unwrap();
+
+    let closed =
+        reconcile_unconfirmed_mission_delivery(&mut st, &mut task, unix_timestamp()).unwrap();
+    assert!(
+        closed,
+        "une remise orphaned doit clore la mission immédiatement"
+    );
+    assert_eq!(task.state, "failed");
+    assert_eq!(task.error.as_deref(), Some("mission_delivery_orphaned"));
+    let view = task_view(&task, None, false);
+    let error_message = view["error_message"].as_str().unwrap();
+    assert!(error_message.contains("fermé avant de recevoir"));
+    assert!(
+        !error_message.contains('_')
+            && !error_message.contains('{')
+            && !error_message.contains('[')
+    );
+    cleanup(&config);
+}

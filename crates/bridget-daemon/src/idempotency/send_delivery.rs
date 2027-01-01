@@ -1237,6 +1237,50 @@ impl IdempotencyStore {
             .map_err(Into::into)
     }
 
+    /// Phase d'une remise et preuve éventuelle d'une remise ultérieure acquittée
+    /// par la même instance destinataire.
+    /// Complexité : O(log N) via idx_send_deliveries_operation puis (uniquement si
+    /// phase = 'indeterminate') idx_send_deliveries_recipient_phase.
+    pub(crate) fn send_delivery_unconfirmed_status(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<Option<(String, String, bool)>, IdempotencyError> {
+        let Some((queue_rank, recipient_instance_id, phase)) = self
+            .conn
+            .query_row(
+                "SELECT queue_rank, recipient_instance_id, phase
+                 FROM send_deliveries
+                 WHERE issuer_scope = ?1 AND operation_kind = 'send' AND idempotency_key = ?2",
+                params![key.issuer_scope, key.idempotency_key],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let later_acked = if phase == "indeterminate" {
+            self.conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM send_deliveries
+                     WHERE recipient_instance_id = ?1
+                       AND phase = 'acked'
+                       AND queue_rank > ?2
+                 )",
+                params![recipient_instance_id, queue_rank],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        Ok(Some((phase, recipient_instance_id, later_acked)))
+    }
+
     /// O(log n+c log c+c log r+B), c candidats de cette instance, r reçus, B octets lus.
     /// Lecture seule par rang durable ; au plus 200 résultats, sans limiter les candidats examinés.
     /// Les files éphémères et le Send historique ne sont pas représentés ici.
