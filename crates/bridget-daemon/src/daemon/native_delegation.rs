@@ -12217,6 +12217,34 @@ fn preserved_journal(
     Ok((excerpt, observed_command))
 }
 
+// La même lecture autorisée fournit la seule route nécessaire à cette fiche.
+// Ne pas charger les fiches dormantes ni les missions des autres agents.
+pub(super) fn contact_presence(st: &DaemonState, child: &str) -> Option<serde_json::Value> {
+    let route = st.router.get_agent(child)?;
+    let (name, instance) = live_connection_identity(st, &route.connection_id)?;
+    let presence = st.presences.get(&instance)?;
+    if name != child || !presence_within_retention(presence) || presence.is_dnd() {
+        return None;
+    }
+    let wait = if presence.state == "busy" {
+        st.execution_store
+            .agent_execution_summaries()
+            .ok()?
+            .remove(child)
+            .and_then(|row| row.state)
+            .filter(|s| matches!(s.as_str(), "waiting_approval" | "waiting_user_input"))
+    } else {
+        None
+    };
+    Some(serde_json::json!({
+        "agent_id":child,"agent_type":route.agent_type.to_string(),
+        "host":presence.host,"transport":presence.transport,"mode":presence.mode,
+        "state":presence.state,"execution":{"wait_state":wait},
+        "connection_id":route.connection_id,
+        "communication_project":attested_agent_communication_project(st, child)
+    }))
+}
+
 /// Ne lit ni chemin fourni par le client ni journal d'un agent homonyme.
 /// Un journal expiré ne doit pas faire disparaître le résultat durable.
 pub(super) fn closed_journal(
@@ -12286,10 +12314,17 @@ pub(super) fn closed_journal(
         }
         Ok(Some(task))
     };
-    let Some(task) = snapshot(&state.lock().recover_poison())? else {
-        return Ok(DaemonToWrapper::NativeDelegationResult {
-            result: serde_json::json!({"unassigned":true,"agent":child}),
-        });
+    let task = {
+        let st = state.lock().recover_poison();
+        let Some(task) = snapshot(&st)? else {
+            return Ok(DaemonToWrapper::NativeDelegationResult {
+                result: serde_json::json!({
+                    "unassigned":true, "agent":child,
+                    "terminal_presence":contact_presence(&st, &child)
+                }),
+            });
+        };
+        task
     };
     let task_id = task.task_id.clone();
     let owner = task.owner.clone();
