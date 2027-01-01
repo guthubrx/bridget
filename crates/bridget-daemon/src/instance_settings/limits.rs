@@ -73,7 +73,7 @@ impl Rule {
             Self::GraphBudgetRounds => Choice::Limit { value: 4_096 },
             Self::WakesPerAuthor => Choice::Limit { value: 16 },
             Self::WakesTotal => Choice::Limit { value: 128 },
-            Self::WakePreparations24h => Choice::Limit { value: 24 },
+            Self::WakePreparations24h => Choice::Limit { value: 10_000 },
             Self::ThreadMembers => Choice::Limit { value: 256 },
             Self::PieceRetentionDays => Choice::Limit { value: 30 },
             Self::OutputRetentionDays => Choice::Limit { value: 7 },

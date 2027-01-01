@@ -451,12 +451,19 @@ fn wake361_expiration_compatibility_and_owner_budget() {
     store
         .manage_wakes(ids, WakeManagement::Permanent, 70)
         .unwrap();
-    for i in 1..24 {
-        assert!(
-            super::super::wake_limits::reserve(store.connection(), &s, &format!("key-{i}"), 70)
-                .unwrap()
-        );
-    }
+    let limit_cap = super::super::wake_limits::LIMIT;
+    assert_eq!(limit_cap, 10_000);
+    // 1 départ déjà enregistré à t=60 ; pré-remplir jusqu'à LIMIT-1 puis réserver le dernier.
+    store
+        .connection()
+        .execute(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ?2)
+             INSERT INTO wake_departures(occurrence, owner, issued_at)
+             SELECT 'seed-' || x, ?1, 70 FROM cnt",
+            rusqlite::params![&s.owner, limit_cap - 2],
+        )
+        .unwrap();
+    assert!(super::super::wake_limits::reserve(store.connection(), &s, "key-last", 70).unwrap());
     assert!(!super::super::wake_limits::reserve(store.connection(), &s, "over", 80).unwrap());
     assert_eq!(
         store.wake_limit(&s, 80).unwrap().unwrap().resume_at,
@@ -840,9 +847,27 @@ fn desktop362_silent_probes_and_unknown_outcomes_keep_separate_budgets() {
     let limits = store.wake_limits(1560).unwrap();
     let limit = &limits[id];
     assert_eq!(
-        (limit.prepared, limit.confirmed, limit.owner_prepared_24h),
-        (24, 23, 24)
+        (
+            limit.prepared,
+            limit.confirmed,
+            limit.owner_prepared_24h,
+            limit.owner_limit_24h
+        ),
+        (24, 23, 24, super::super::wake_limits::LIMIT)
     );
+    assert_eq!(limits[&other.schedule_id].resume_at, None);
+    // Compléter jusqu'au plafond 24 h (10 000) pour vérifier le blocage et resume_at.
+    let remaining = super::super::wake_limits::LIMIT - 24;
+    store
+        .connection()
+        .execute(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ?2)
+             INSERT INTO wake_departures(occurrence, owner, issued_at)
+             SELECT 'seed-cap-' || x, ?1, 1500 FROM cnt",
+            rusqlite::params![&s.owner, remaining],
+        )
+        .unwrap();
+    let limits = store.wake_limits(1560).unwrap();
     assert_eq!(
         store
             .wake_schedule(id)

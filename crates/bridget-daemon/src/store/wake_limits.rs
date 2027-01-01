@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 pub(crate) const DAY: i64 = 86_400;
-pub(crate) const LIMIT: i64 = 24;
+pub(crate) const LIMIT: i64 = 10_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct WakeLimit {
