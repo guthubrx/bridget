@@ -138,26 +138,26 @@ function updateButtons(){
   const disabled=editor.attaching>0||locked()&&!offlineText||s.sending||edConflict()||target()?.kind!=='local'&&!enabled('bridget')||(!$('#msg').value.trim()&&!editor.files.length)
   const send=$('#send'),work=!locked()&&f.control
   send.disabled=disabled
-  send.hidden=!!work&&!$('#msg').value.trim()&&!editor.files.length
-  const queued=(work||f.waiting?.length)&&(!f.handoff||work?.modelChange)&&!s.offline
+  send.hidden=!!work&&!work.dialogue&&!$('#msg').value.trim()&&!editor.files.length
+  const queued=(work&&!work.dialogue||f.waiting?.length)&&(!f.handoff||work?.modelChange)&&!s.offline
   const review=needsPreview(f)
   const keys=s.prefs?.shortcuts
   const hint=shortcutHint('send',keys)
   const supplement=supplementFor(f)
   const label=review?'Vérifier le texte avec Silenio avant envoi':supplement?'Compléter la consigne en cours':
     queued?'Mettre le message en attente':'Envoyer le message et les pièces au destinataire choisi'
-  const now=work&&!review&&!work.requested&&f.immediateSend&&(work.mission||work.local||work.followed)&&shortcutHint('sendNow',keys)
+  const now=work&&!work.dialogue&&!review&&!work.requested&&f.immediateSend&&(work.mission||work.local||work.followed)&&shortcutHint('sendNow',keys)
   send.dataset.tip=label+'.'+hint+(now?' Interrompre et envoyer.'+now:'')
   send.setAttribute('aria-label',label)
   const pending=work&&(work.requested||stopping.has(work.id))
   const waiting=work?.waiting&&!pending
   paintBlock($('.turnStop'),work?button('stopTurn',pending||waiting?'Clock3':'Square','',
     pending?'Arrêt demandé. La fin de la réponse reste à confirmer.':
-      waiting?'Réponse terminée. Un arrêt annulera aussi les sous-agents encore actifs. Envoyez normalement pour laisser votre message en file.':
+      waiting?'Arrêter la mission et ses sous-agents. Vous pouvez aussi écrire à l’agent sans les interrompre.':
       (f.waitingPage?f.waitingPage.after:f.waiting?.[0]?.next_choice?.after)===work.id?'Arrêter cette réponse puis envoyer le message au nouveau modèle.':
       'Arrêter cette réponse. La suite restera en attente et votre brouillon sera conservé.',
     'stopTurn'+(pending?' stopping':waiting?' waitingChildren':''),work.id,'',
-    pending?'Arrêt demandé':waiting?'Attente des sous-agents. Arrêter la mission et ses sous-agents':'Arrêter la réponse en cours'):'')
+    pending?'Arrêt demandé':waiting?'Arrêter la mission et ses sous-agents':'Arrêter la réponse en cours'):'')
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
   for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
     const act=el.dataset.act
@@ -698,6 +698,7 @@ async function sendNow(){
   const c=f.control
   if(c&&(c.requested||!(c.mission||c.followed||c.local)))
     throw Error('Interruption indisponible pour ce travail. Votre brouillon est conservé.')
+  if(c?.dialogue&&!f.waiting?.length)return send()
   if(c?.waiting&&!await confirmTreeSend(f))return
   return send(null,{control:c?.id??null,stopMission:!!c?.mission,recipient:f.offlineRecipient,...(c?.waiting?{stopTree:true}:{})})
 }

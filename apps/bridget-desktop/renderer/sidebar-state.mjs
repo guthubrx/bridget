@@ -46,7 +46,7 @@ export function threadActivity(agent,jobs=[],offline=false){
   if(offline||agent.custody&&agent.custody!=='active')return null
   if(agent.terminal?.busy)return progress.working
   if(!agent.latest)return null
-  const relevant=jobs.filter(j=>j.owner===agent.id&&j.kind!=='delegate'&&j.thread===agent.latest&&!storedOnly(j))
+  const relevant=jobs.filter(j=>j.owner===agent.id&&j.kind!=='delegate'&&j.thread===agent.latest&&!j.waitingForChildren&&!storedOnly(j))
   const pending=relevant.find(j=>j.phase==='decision')||relevant[0]
   const m=agent.lastActivity
   if(pending&&!['delivered','accepted'].includes(pending.phase))return progress[pending.phase]||null

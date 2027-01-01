@@ -335,7 +335,8 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 @container(max-width:360px){
   .transcript .liveStatus{letter-spacing:-.02em;gap:4px}
 }
-.storyNow:not(.isThinking)>span{font-family:var(--mono);font-size:.75rem}
+.storyNow.isBackground>i{animation:none;background:var(--muted)}
+.storyNow:not(.isThinking,.isBackground)>span{font-family:var(--mono);font-size:.75rem}
 .transcript .liveStatus.isQuiet>span{font:inherit;white-space:normal;overflow-wrap:anywhere}
 .transcript .liveStatus.isQuiet>i{animation:none;background:var(--muted)}
 .storyThumbs{margin:8px 0 2px;gap:9px}

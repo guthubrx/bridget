@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Bridge,localHost } from '../main/bridge.mjs'
+import { threadActivity } from '../renderer/sidebar-state.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
 import { branchContext,missionDialogue,missionProof } from '../main/branches.mjs'
@@ -1999,16 +2000,32 @@ function parentEnAttente(t){
   }
   return {...e,s,f,stops:()=>e.calls.filter(([name])=>name==='bridget_task_cancel').length}
 }
-test('Réponse rendue et enfants actifs, arrêt distinct et consigne ordinaire en file',async t=>{
+test('Réponse rendue, dialogue direct avec le parent sans arrêter les enfants',async t=>{
   const e=parentEnAttente(t),{actions,s,f}=e
   const {key}=await e.send(f,'Délègue les contrôles')
   e.state.waiting=true
   await actions.inspect(key)
   const control=actions.control(s.thread(f.id))
   assert.equal(control.waiting,true)
-  assert.equal(control.queueOnly,true)
-  const row=await e.send(f,'Après les contrôles')
-  assert.equal(s.waiting.first(f.id).id,row.waiting)
+  assert.equal(control.dialogue,true)
+  const activity=()=>{const tree=s.tree();return threadActivity(tree.agents[0],tree.jobs)}
+  assert.equal(activity(),null)
+  const {waiting:id}=await e.send(f,'Où en es-tu ?')
+  await until(()=>s.job(id)?.phase==='accepted')
+  const msg=s.job(id)
+  assert.equal(msg.kind,'message')
+  assert.equal(msg.payload.address,e.state.child)
+  assert.equal(msg.payload.args.to,e.state.child)
+  assert.equal(msg.payload.args.reply,true)
+  assert.equal(msg.payload.args.reply_timeout,0)
+  assert.equal(msg.payload.args.body,'Où en es-tu ?')
+  assert.equal(s.waiting.first(f.id),undefined)
+  assert.equal(s.receive(msg.project,{id:randomUUID(),text:'Deux contrôles sur quatre.',from:e.state.child,replyTo:id}),f.id)
+  assert.equal(s.job(id).phase,'finished')
+  assert.equal(s.job(key).phase,'working')
+  assert.equal(s.job(key).details.receipt,'waiting_for_children')
+  assert.equal(e.calls.filter(([name])=>name==='bridget_send').length,1)
+  assert.equal(e.calls.filter(([name])=>name==='bridget_auto_delegate').length,1)
   await assert.rejects(actions.stop(f.id,key),/sous-agents/)
   assert.equal(e.stops(),0)
   await actions.stop(f.id,key,undefined,true)
@@ -2041,7 +2058,9 @@ test('Le chevron conserve la file et exige un accord pour arrêter aussi les sou
   e.state.waiting=true
   await actions.inspect(key)
   const text='Question urgente'
-  const {waiting:id}=await e.send(f,text)
+  // Une ancienne ligne sans destination de dialogue ne part pas spontanément.
+  const id=randomUUID()
+  s.waiting.add({id,thread:f.id,target:f.target,text,files:[],refs:[]})
   const expected={thread:f.id,target:f.target,text,control:key,stopMission:true,recipient:actions.deliveryChoice(f.id)}
   const interrupt=()=>actions.held({operation:'interrupt',id,expected},{fromClient:true})
   await assert.rejects(interrupt(),/sous-agents/)
@@ -2051,4 +2070,86 @@ test('Le chevron conserve la file et exige un accord pour arrêter aussi les sou
   assert.equal((await interrupt()).requested,true)
   await assert.rejects(interrupt())
   assert.equal(e.stops(),1)
+})
+
+test('La question en file part dès la fin du tour, résultats et réponse restent indépendants',async t=>{
+  const e=parentEnAttente(t),{actions,s,f}=e
+  const {key}=await e.send(f,'Délègue')
+  const {waiting:id}=await e.send(f,'Combien ?')
+  assert.ok(s.waiting.first(f.id))
+  e.state.waiting=true
+  await actions.inspect(key)
+  await until(()=>s.job(id)?.phase==='accepted')
+  e.state.waiting=false
+  e.state.status='result_available'
+  await actions.inspect(key)
+  assert.equal(s.job(key).phase,'finished')
+  const msg=s.job(id)
+  assert.equal(s.receive(msg.project,{id:randomUUID(),text:'Quatre.',from:e.state.child,replyTo:id}),f.id)
+  assert.equal(s.job(id).phase,'finished')
+  const bodies=s.thread(f.id).messages.map(m=>m.body)
+  for(const body of ['Combien ?','Quatre.','Fini'])assert.equal(bodies.filter(b=>b===body).length,1)
+  assert.equal(e.stops(),0)
+})
+test('Un réveil en attente ne retarde pas le dialogue direct et reste en file',async t=>{
+  const e=parentEnAttente(t),{actions,s,f}=e
+  const {key}=await e.send(f,'Délègue')
+  e.state.waiting=true
+  await actions.inspect(key)
+  const wake=randomUUID()
+  s.waiting.add({id:wake,thread:f.id,target:f.target,text:'Point prévu',files:[],refs:[],nextChoice:{wake:{schedule:wake}}})
+  const {waiting:id}=await e.send(f,'Où en es-tu ?')
+  await until(()=>s.job(id)?.phase==='accepted')
+  assert.equal(s.job(id).payload.args.to,e.state.child)
+  assert.deepEqual(s.waiting.list(f.id).map(r=>r.id),[wake])
+  assert.equal(e.stops(),0)
+})
+
+test('Si la session change pendant la préparation, aucune question ne part vers un autre agent',async t=>{
+  const e=parentEnAttente(t),{actions,s,f}=e
+  const {key}=await e.send(f,'Délègue')
+  e.state.waiting=true
+  await actions.inspect(key)
+  actions.workspace.content=async()=>{s.run('UPDATE jobs SET child=? WHERE key=?',randomUUID(),key);return []}
+  await e.send(f,'Où en es-tu ?')
+  await until(()=>s.waiting.first(f.id)?.note)
+  assert.equal(s.waiting.first(f.id).text,'Où en es-tu ?')
+  assert.equal(e.calls.filter(([name])=>name==='bridget_send').length,0)
+  assert.equal(e.stops(),0)
+})
+
+test('Une demande vérifiée du pilote rejoint le parent disponible sans délai ni interruption',async t=>{
+  const {s,f,job,actions,packet,calls,bridge,p,a}=await waitingContact(t)
+  s.setPref('prefs',{contactDelay:0})
+  s.run('UPDATE waiting SET created=? WHERE id=?',Date.now(),packet.delivery)
+  s.draft(f.id,s.getThread(f.id).version,{text:'Mon brouillon',files:[]})
+  s.progress(job.key,'working',{details:{...job.details,protocol:'acp',receipt:'waiting_for_children',waiting:true}})
+  await Promise.all([actions.release(f.id),actions.release(f.id)])
+  await until(()=>calls.length===2)
+  const [name,args]=calls[1]
+  assert.equal(name,'bridget_send')
+  assert.equal(args.to,job.child)
+  assert.equal(args.id,packet.delivery)
+  assert.equal(args.reply,true)
+  assert.ok(args.body.includes('intent=queue, reply=false et to='+packet.return_address))
+  assert.match(args.body,/Aucune autorisation humaine/)
+  assert.equal(s.job(packet.delivery).payload.personalRequest,true)
+  assert.equal(s.thread(f.id).messages.at(-1).agentMail.copy,false)
+  assert.equal(s.getThread(f.id).draft.text,'Mon brouillon')
+  await bridge.collectPersonal(p,a.id)
+  await actions.release(f.id)
+  assert.equal(calls.length,2)
+  assert.equal(s.job(job.key).phase,'working')
+})
+
+test('Un avis simple ne réveille pas un parent disponible et une adresse périmée ne reçoit rien',async t=>{
+  const {s,f,job,actions,packet,calls,bridge,p,a,receipt}=await waitingContact(t)
+  s.progress(job.key,'working',{details:{...job.details,protocol:'acp',receipt:'waiting_for_children',waiting:true}})
+  const info={...packet,...receipt,delivery:randomUUID(),return_address:undefined}
+  bridge.receivePersonal(p,info)
+  assert.equal(s.waiting.list(f.id).length,1)
+  s.setPref('personalAddress:'+a.id,null)
+  await actions.release(f.id)
+  assert.equal(calls.length,1)
+  assert.ok(s.waiting.first(f.id))
 })

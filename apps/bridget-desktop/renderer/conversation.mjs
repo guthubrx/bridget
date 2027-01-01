@@ -252,9 +252,10 @@ export function liveStatus(j,count=0){
   const first=j.details.turnObserved&&!j.details.steps&&!count&&!j.events?.length
   const step=!j.details.journalUnavailable&&!j.details.journalPending&&j.details.planStep?.title
   const text=(state||(j.details.waiting?waitingLabel(j):step||(first?'Demande reçue':'Réflexion en cours')))+(info?' ('+info+')':'')
-  const clock=!watch&&!pendingStart(j)&&Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
+  const background=j.details.receipt==='waiting_for_children'
+  const clock=!background&&!watch&&!pendingStart(j)&&Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
   const tag=count?'summary':'div'
-  return '<'+tag+' class="storyNow '+(watch?'isQuiet ':state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
+  return '<'+tag+' class="storyNow '+(background?'isBackground ':watch?'isQuiet ':state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
     '<i></i><span>'+sourceLabel(j,text)+'</span>'+clock+(count?icon('ChevronRight',13):'')+'</'+tag+'>'
 }
 // Les phrases coupent le journal en groupes. Les bornes sont les numéros
@@ -424,7 +425,7 @@ export function bubbleStatus(j){
   if(!j)return ''
   const problem=messageLabel(j)==='Bloqué'
   const symbol=problem?'CircleAlert':j.phase==='cancelled'?'CircleStop':storedOnly(j)?'Archive':
-    done(j)?'CircleCheck':j.phase==='working'?'CircleDashed':j.phase==='delivered'?'CheckCheck':'Clock3'
+    done(j)?'CircleCheck':j.details?.receipt==='waiting_for_children'?'Users':j.phase==='working'?'CircleDashed':j.phase==='delivered'?'CheckCheck':'Clock3'
   const label=(j.kind==='delegate'?'Sous-agent · ':'')+messageCaption(j)
   return '<span class="jobLine'+(problem?' issue':j.phase==='finished'?' complete':'')+'" role="status">'+
     icon(symbol,13)+'<strong>'+esc(label)+'</strong></span>'
