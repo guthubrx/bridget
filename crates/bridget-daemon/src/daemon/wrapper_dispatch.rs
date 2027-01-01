@@ -4237,6 +4237,7 @@ pub(super) fn service_refusal(
                 | WrapperToDaemon::Usage { .. }
                 | WrapperToDaemon::UsageWindow { .. }
                 | WrapperToDaemon::Domain { .. }
+                | WrapperToDaemon::AttachProject { .. }
                 | WrapperToDaemon::Availability { .. }
                 | WrapperToDaemon::ControlStateRead { .. }
                 | WrapperToDaemon::DelegationOverviewRead { .. }
@@ -4562,6 +4563,7 @@ pub(super) fn client_refusal(
                 | WrapperToDaemon::Usage { .. }
                 | WrapperToDaemon::UsageWindow { .. }
                 | WrapperToDaemon::Domain { .. }
+                | WrapperToDaemon::AttachProject { .. }
                 | WrapperToDaemon::Availability { .. }
                 | WrapperToDaemon::ControlFocusPublish { .. }
                 | WrapperToDaemon::HumanInboxDeposit { .. }
@@ -5390,6 +5392,212 @@ pub(super) fn on_domain(
         Some(&instance_id),
         &mut st,
     ))
+}
+
+/// Rattache un agent actuellement sans projet à un dossier projet vérifié sur son poste.
+/// Monotone (une seule fois), interdit aux sous-agents délégués, zéro élévation de droits.
+pub(super) fn on_attach_project(
+    agent: String,
+    path: String,
+    requested_host: Option<String>,
+    conn_id: &str,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Option<DaemonToWrapper> {
+    let nack = |reason: String| {
+        Some(DaemonToWrapper::Nack {
+            id: "attach-project".to_string(),
+            reason,
+        })
+    };
+    let clean_path = path.trim();
+    if clean_path.is_empty()
+        || clean_path.len() > 4096
+        || clean_path.chars().any(char::is_control)
+        || !std::path::Path::new(clean_path).is_absolute()
+        || std::path::Path::new(clean_path).parent().is_none()
+    {
+        return nack(
+            "attach_project_invalid_path : indiquez un chemin absolu complet vers le dossier du projet."
+                .into(),
+        );
+    }
+    if crate::communication::is_sensitive_project_path(clean_path) {
+        return nack(
+            "attach_project_forbidden_path : ce dossier système ou sensible ne peut pas servir de projet."
+                .into(),
+        );
+    }
+    let (instance_id, primary_conn, agent_host, local, generation) = {
+        let st = state.lock().recover_poison();
+        let instance_id = match self_mutation_instance(&st, conn_id, &agent, "attach-project") {
+            Ok(instance_id) => instance_id,
+            Err(response) => return Some(*response),
+        };
+        let Some(route) = st.router.get_agent(&agent) else {
+            return nack("attach_project_agent_unavailable : agent non connecté.".into());
+        };
+        let primary_conn = route.connection_id.clone();
+        if st.auxiliary_connections.contains(&primary_conn)
+            || live_connection_identity(&st, &primary_conn).as_ref()
+                != Some(&(agent.clone(), instance_id.clone()))
+        {
+            return nack(
+                "attach_project_primary_unavailable : session principale de l’agent introuvable."
+                    .into(),
+            );
+        }
+        if !matches!(st.delegation_store.for_child(&agent), Ok(None)) {
+            return nack(
+                "delegated_child_cannot_attach_project : un sous-agent délégué hérite strictement du projet de son parent."
+                    .into(),
+            );
+        }
+        let Some(presence) = st.presences.get(&instance_id) else {
+            return nack("attach_project_agent_unavailable : présence introuvable.".into());
+        };
+        let agent_host = presence.host.clone();
+        if !bridget_core::host_is_attested(&agent_host) {
+            return nack("attach_project_host_unattested : poste de l’agent non attesté.".into());
+        }
+        if let Some(ref wanted) = requested_host
+            && wanted != &agent_host
+        {
+            return nack(format!(
+                "attach_project_host_mismatch : cet agent tourne sur « {agent_host} » et ne peut pas se rattacher sur « {wanted} »."
+            ));
+        }
+        let previous = st
+            .communication_projects
+            .get(&primary_conn)
+            .cloned()
+            .unwrap_or_default();
+        if previous.2 {
+            return nack(
+                "attach_project_conflict : conflit de projet déjà constaté sur cette session."
+                    .into(),
+            );
+        }
+        let local = agent_host == st.host;
+        (
+            instance_id,
+            primary_conn,
+            agent_host,
+            local,
+            st.instance_id.clone(),
+        )
+    };
+
+    // Résolution canonique hors verrou sur le poste de l’agent : dépôt Git d’abord,
+    // puis dossier projet simple si le répertoire existe sans Git.
+    let resolved = if local {
+        crate::communication::resolve_communication_project(
+            clean_path,
+            &agent_host,
+            CommunicationProjectSource::Git,
+            None,
+        )
+        .or_else(|| {
+            crate::communication::resolve_communication_project(
+                clean_path,
+                &agent_host,
+                CommunicationProjectSource::T3,
+                None,
+            )
+        })
+    } else {
+        match origin_proof::communication_project(
+            state,
+            &agent_host,
+            clean_path,
+            CommunicationProjectSource::Git,
+            None,
+        ) {
+            Ok(Some(project)) => Some(project),
+            Ok(None) => match origin_proof::communication_project(
+                state,
+                &agent_host,
+                clean_path,
+                CommunicationProjectSource::T3,
+                None,
+            ) {
+                Ok(project) => project,
+                Err(code) => {
+                    return nack(format!(
+                        "attach_project_host_unreachable : vérification impossible sur « {agent_host} » ({code})."
+                    ));
+                }
+            },
+            Err(code) => {
+                return nack(format!(
+                    "attach_project_host_unreachable : vérification impossible sur « {agent_host} » ({code})."
+                ));
+            }
+        }
+    };
+
+    let Some(project) = resolved else {
+        return nack(format!(
+            "attach_project_not_found : dossier « {clean_path} » introuvable sur le poste « {agent_host} »."
+        ));
+    };
+    if crate::communication::is_sensitive_project_path(&project.root) {
+        return nack(
+            "attach_project_forbidden_path : la racine résolue pointe vers un dossier système ou sensible."
+                .into(),
+        );
+    }
+
+    let mut st = state.lock().recover_poison();
+    if st.instance_id != generation
+        || live_connection_identity(&st, &primary_conn).as_ref()
+            != Some(&(agent.clone(), instance_id.clone()))
+        || !matches!(st.delegation_store.for_child(&agent), Ok(None))
+    {
+        return nack(
+            "attach_project_session_changed : la session de l’agent a changé pendant la vérification."
+                .into(),
+        );
+    }
+    let previous = st
+        .communication_projects
+        .get(&primary_conn)
+        .cloned()
+        .unwrap_or_default();
+    if previous.2 {
+        return nack(
+            "attach_project_conflict : conflit de projet déjà constaté sur cette session.".into(),
+        );
+    }
+    if let Some(existing) = previous.0.as_ref().or(previous.1.as_ref()) {
+        if existing == &project {
+            // Idempotent : déjà rattaché exactement à ce projet.
+            st.communication_projects.insert(
+                primary_conn.clone(),
+                (Some(project.clone()), Some(project.clone()), false),
+            );
+            return Some(DaemonToWrapper::ProjectContextResult {
+                project: Some(project),
+                project_warnings: Vec::new(),
+            });
+        }
+        return nack(format!(
+            "project_already_attached : cet agent est déjà rattaché au projet « {} ». Un agent ne peut pas changer de projet en cours de session ; ouvrez un nouvel agent dans l’autre projet.",
+            existing.root
+        ));
+    }
+    st.native_project_retries.remove(&primary_conn);
+    st.communication_projects.insert(
+        primary_conn,
+        (Some(project.clone()), Some(project.clone()), false),
+    );
+    info!(
+        "communication_project action=attach agent={agent} host={} root={}",
+        project.host, project.root
+    );
+    Some(DaemonToWrapper::ProjectContextResult {
+        project: Some(project),
+        project_warnings: Vec::new(),
+    })
 }
 
 pub(super) fn on_communication_project_fact(

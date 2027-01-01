@@ -398,6 +398,7 @@ fn spec094_claude_recoit_la_liste_fermee_des_outils_bridget_autorises() {
         "bridget_rename",
         "bridget_dnd",
         "bridget_domain",
+        "bridget_attach_project",
         "bridget_runtime",
         "bridget_status",
         "bridget_control_status",

@@ -626,6 +626,7 @@ fn run_with_args(args: Vec<String>) {
         "runtime" => cmd_runtime(&args[2..]),
         "identity" => cmd_identity(&args[2..]),
         "domain" => cmd_domain(&args[2..]),
+        "project" => cmd_project(&args[2..]),
         "control" => cmd_control(&args[2..]),
         "inbox" => cmd_inbox(&args[2..]),
         "dnd" => cmd_dnd(&args[2..]),
@@ -1242,6 +1243,7 @@ fn print_usage() {
            questions <OP>         Questions humaines : list [AGENT] | show UUID | answer UUID (--help)\n  \
            runtime --model <M>    Déclare le modèle courant [--effort <E>]\n  \
            domain <N> | --reset   Change le domaine de l'agent courant\n  \
+           project attach [CHEMIN] Rattache cet agent sans projet à un dossier projet (--json)\n  \
            dnd [off]              Ne pas déranger [--duration 30m]\n  \
            install-hooks          Installe la détection auto du modèle (Claude)\n  \
            whoami [--json]        Nom actuel et identifiant de ma session Bridget\n  \
@@ -7547,6 +7549,140 @@ fn cmd_domain(args: &[String]) {
         Err(error) => {
             eprintln!("daemon inaccessible: {}", error);
             crate::cli_table::exit(1);
+        }
+    }
+}
+
+fn parse_project_attach_args(args: &[String]) -> Result<(Option<String>, bool), String> {
+    let mut path: Option<String> = None;
+    let mut json_mode = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--path" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "project attach : --path requiert un chemin".to_string())?;
+                if path.is_some() {
+                    return Err("project attach : indiquez un seul chemin de projet".to_string());
+                }
+                path = Some(value.clone());
+                i += 2;
+            }
+            arg if arg.starts_with('-') => return Err(unknown_argument("project attach", arg)),
+            arg => {
+                if path.is_some() {
+                    return Err("project attach : indiquez un seul chemin de projet".to_string());
+                }
+                path = Some(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    Ok((path, json_mode))
+}
+
+fn cmd_project(args: &[String]) {
+    let usage = "usage: bridget project attach [<CHEMIN> | --path <CHEMIN>] [--json]";
+    match args.first().map(String::as_str) {
+        Some("attach") => {
+            let (raw_path, json_mode) =
+                parse_project_attach_args(&args[1..]).unwrap_or_else(|error| {
+                    eprintln!("bridget {error}");
+                    eprintln!("{usage}");
+                    crate::cli_table::exit(2);
+                });
+            let resolved_path = match raw_path {
+                Some(value) => {
+                    let candidate = Path::new(&value);
+                    let absolute = if candidate.is_absolute() {
+                        candidate.to_path_buf()
+                    } else {
+                        std::env::current_dir()
+                            .unwrap_or_else(|error| {
+                                eprintln!(
+                                    "bridget project attach : dossier courant indisponible : {error}"
+                                );
+                                crate::cli_table::exit(1);
+                            })
+                            .join(candidate)
+                    };
+                    std::fs::canonicalize(&absolute)
+                        .unwrap_or(absolute)
+                        .to_string_lossy()
+                        .into_owned()
+                }
+                None => std::env::current_dir()
+                    .unwrap_or_else(|error| {
+                        eprintln!(
+                            "bridget project attach : dossier courant indisponible : {error}"
+                        );
+                        crate::cli_table::exit(1);
+                    })
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            let identity = resolve_command_identity("project");
+            match crate::communication::client::attach_project(
+                &identity.name,
+                &identity.instance_id,
+                &socket_path(),
+                &resolved_path,
+            ) {
+                Ok(DaemonToWrapper::ProjectContextResult {
+                    project: Some(project),
+                    ..
+                }) => {
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "attached",
+                                "agent": identity.name,
+                                "communication_project": project,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "Projet rattaché pour « {} » : {} (poste {}).",
+                            identity.name, project.root, project.host
+                        );
+                    }
+                }
+                Ok(DaemonToWrapper::Nack { reason, .. }) => {
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "rejected",
+                                "reason": reason,
+                            })
+                        );
+                    } else {
+                        eprintln!("REJET: {reason}");
+                    }
+                    crate::cli_table::exit(1);
+                }
+                Ok(_) => {
+                    eprintln!("réponse inattendue du daemon");
+                    crate::cli_table::exit(1);
+                }
+                Err(error) => {
+                    eprintln!("bridget project attach : {error}");
+                    crate::cli_table::exit(1);
+                }
+            }
+        }
+        Some("--help" | "-h") => {
+            println!("{usage}");
+        }
+        _ => {
+            eprintln!("{usage}");
+            crate::cli_table::exit(2);
         }
     }
 }

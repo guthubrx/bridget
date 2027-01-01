@@ -7460,6 +7460,16 @@ pub enum WrapperToDaemon {
         #[serde(default)]
         domain: Option<String>,
     },
+    /// Rattacher un agent sans projet à un dossier projet vérifié sur son poste.
+    ///
+    /// Monotone : autorisé uniquement si l'agent n'a aucun projet attesté (ou
+    /// idempotent pour le même projet). Ne confère aucun mandat de délégation.
+    AttachProject {
+        agent: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
     /// Déclarer la disponibilité d'un agent.
     ///
     /// `until_secs` est un horodatage Unix jusqu'auquel l'agent refuse d'être
