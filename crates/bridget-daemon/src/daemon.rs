@@ -12385,7 +12385,9 @@ fn project_thread_wake(
     message.reply = false;
     message.origin = Some(bridget_core::MessageOrigin::System);
     message.intent = Some(bridget_core::MessageIntent::TriggerTurn);
-    message.deadline_at = Some(departure.expires_at.max(0) as u64);
+    // Les deux minutes limitent la remise (SendDelivery.expires_at).
+    // Laisser defer_idempotent_delivery fixer la durée normale du tour
+    // du destinataire, comme pour les autres messages sans échéance métier.
     message.thread_notice = Some(bridget_core::ThreadNotice {
         version: crate::threads::THREAD_NOTICE_VERSION,
         thread_id: departure.thread_id.clone(),

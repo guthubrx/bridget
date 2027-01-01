@@ -1429,6 +1429,7 @@ export class Bridge {
     const gap=notices.some(n=>!String(n).startsWith('excerpt_limit:'))
     const turnObserved=result.entries.some(e=>e.message_id===ref&&
       (e.event==='turn_start'||e.event==='prompt_dispatched'))
+    if(!more&&!gap&&!probe)this.observeCollective?.(p.id,address,result.entries)
     const events=publicEvents(result.entries,ref)
     // Seuls les événements du tour concerné font avancer son horloge.
     let activityAt=0

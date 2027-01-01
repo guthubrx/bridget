@@ -34,10 +34,13 @@ export function pendingStart(j){
   if(j.kind!=='mission'||j.phase!=='working'||j.details?.waiting)return ''
   if(j.details?.journalUnavailable)return 'Suivi indisponible'
   if(j.details?.turnObserved||j.details?.steps||j.events?.length)return ''
+  if(j.details?.collective?.state==='active')return 'Échange entre agents en cours'
   return 'Démarrage à confirmer'
 }
 export function messageLabel(j){
   if(storedOnly(j))return 'Terminé'
+  if(j.details?.collective?.state==='active'&&pendingStart(j)&&!j.details.journalUnavailable&&
+    (!watchLabel(j)||j.details.watch?.kind==='start'))return 'En file'
   const pending=watchLabel(j)||pendingStart(j)
   if(pending)return pending
   if(j.details?.notWritten)return 'Bloqué'
