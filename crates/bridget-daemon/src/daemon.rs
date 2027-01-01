@@ -14989,48 +14989,62 @@ fn prepare_dispatch(
         ));
     }
     let mut mailbox = None;
-    let target_conn = match st.router.resolve(
-        &routing_from,
-        &routing_to,
-        if store_only { 1 } else { message.hops },
-        conn_id,
-    ) {
-        RouterAction::Deliver { target_conn } => target_conn,
-        RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(target))
-            if bridget_core::router::validate_agent_id(&target).is_err() =>
-        {
-            return Err(("routing", display_name_recipient_refusal(st, &target)));
+    let target_conn = if !native_task_exchange
+        && !store_only
+        && routing_to == message.to
+        && let Some((canonical_to, route)) =
+            desktop_address::redirect_session_to_mailbox(st, conn_id, message)?
+    {
+        if route.same_project {
+            project_warnings.retain(|w| w.code != "project_unknown");
         }
-        // Un avis sans réveil pour un agent connu sans route active à cet instant
-        // (enfant en démarrage, reconnexion après redémarrage de Bridget ou
-        // propriétaire d'une mission active) se conserve en base durable : il lui
-        // sera montré à sa prochaine réponse d'outil, sans réveil.
-        RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(_))
-            if store_only && recipient_known_without_route(st, &routing_to) =>
-        {
-            String::new()
-        }
-        // Une mission terminée ne reçoit plus les envois destinés à sa génération.
-        RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(target)) => {
-            if !native_task_exchange
-                && target == message.to
-                && let Some(route) = desktop_address::route(st, conn_id, message)?
+        message.to = canonical_to;
+        mailbox = Some(route);
+        String::new()
+    } else {
+        match st.router.resolve(
+            &routing_from,
+            &routing_to,
+            if store_only { 1 } else { message.hops },
+            conn_id,
+        ) {
+            RouterAction::Deliver { target_conn } => target_conn,
+            RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(target))
+                if bridget_core::router::validate_agent_id(&target).is_err() =>
             {
-                if route.same_project {
-                    project_warnings.retain(|w| w.code != "project_unknown");
-                }
-                mailbox = Some(route);
-                String::new()
-            } else {
-                return Err((
-                    "routing",
-                    ended_mission_child_refusal(st, &target).unwrap_or_else(|| {
-                        bridget_core::router::RouterError::AgentNotFound(target).to_string()
-                    }),
-                ));
+                return Err(("routing", display_name_recipient_refusal(st, &target)));
             }
+            // Un avis sans réveil pour un agent connu sans route active à cet instant
+            // (enfant en démarrage, reconnexion après redémarrage de Bridget ou
+            // propriétaire d'une mission active) se conserve en base durable : il lui
+            // sera montré à sa prochaine réponse d'outil, sans réveil.
+            RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(_))
+                if store_only && recipient_known_without_route(st, &routing_to) =>
+            {
+                String::new()
+            }
+            // Une mission terminée ne reçoit plus les envois destinés à sa génération.
+            RouterAction::Reject(bridget_core::router::RouterError::AgentNotFound(target)) => {
+                if !native_task_exchange
+                    && target == message.to
+                    && let Some(route) = desktop_address::route(st, conn_id, message)?
+                {
+                    if route.same_project {
+                        project_warnings.retain(|w| w.code != "project_unknown");
+                    }
+                    mailbox = Some(route);
+                    String::new()
+                } else {
+                    return Err((
+                        "routing",
+                        ended_mission_child_refusal(st, &target).unwrap_or_else(|| {
+                            bridget_core::router::RouterError::AgentNotFound(target).to_string()
+                        }),
+                    ));
+                }
+            }
+            RouterAction::Reject(error) => return Err(("routing", error.to_string())),
         }
-        RouterAction::Reject(error) => return Err(("routing", error.to_string())),
     };
     if message.references.as_slice() == [crate::communication::PROFILE_REQUEST] && mailbox.is_none()
     {
@@ -16027,7 +16041,7 @@ fn handle_idempotent_send_with_result_authority(
             }
         },
     };
-    let reply_tracking = message.reply.then(|| ReplyTracking {
+    let reply_tracking = (message.reply && prepared.mailbox.is_none()).then(|| ReplyTracking {
         request_id: message.id.clone(),
         sender: message.from.clone(),
         target: message.to.clone(),
@@ -16184,12 +16198,14 @@ fn handle_idempotent_send_with_result_authority(
         st.held_ids.insert(message.id.clone());
     }
     touch_message_sender_activity(st, &message.from);
-    remember_reply_cycle(
-        st,
-        &message,
-        prepared.reply_sender_conn.clone(),
-        prepared.target_conn.clone(),
-    );
+    if prepared.mailbox.is_none() {
+        remember_reply_cycle(
+            st,
+            &message,
+            prepared.reply_sender_conn.clone(),
+            prepared.target_conn.clone(),
+        );
+    }
     prepared.source.record(st, &message.to);
     st.deduplicator
         .mark_sent(&prepared.content_key, &message.to);

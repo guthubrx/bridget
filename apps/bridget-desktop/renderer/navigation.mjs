@@ -1,4 +1,4 @@
-import {discussionList,startDiscussions} from './agent-discussions.mjs'
+import {discussionList,pinnedDiscussionsList,startDiscussions} from './agent-discussions.mjs'
 import {projectDialog} from './project-dialog.mjs'
 import {checkInstructions} from './text-size.mjs'
 import {messageLabel} from './message-state.mjs'
@@ -775,6 +775,8 @@ export function navigation(){
       button('undoArchive','Undo2','Annuler','Rouvrir ce fil.', 'small outlined',undoArchiveState.threadId)+'</div>':''
 
     const bodyParts=[]
+    const pinnedDisc=pinnedDiscussionsList()
+    if(pinnedDisc)bodyParts.push(['pinned-discussions',pinnedDisc])
     const discussions=discussionList()
     if(discussions)bodyParts.push(['agent-discussions',discussions])
     if(mode==='labels'){

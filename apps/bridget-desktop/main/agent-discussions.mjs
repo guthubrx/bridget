@@ -7,13 +7,16 @@ const name=value=>clean(value)&&!uuid(clean(value))?clean(value):'Participant'
 // La clé de mission désigne une conversation locale. L'adresse du membre
 // vient du reçu de cette conversation, jamais du navigateur.
 export async function agentDiscussions(store,bridge,project,{thread,key,channel,before,after}){
-  const job=store.job(key)
+  const latestKey=()=>store.one("SELECT key FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",thread)?.key
+  const activeKey=key||latestKey()
+  const resolvedKey=store.job(activeKey)?.thread===thread?activeKey:latestKey()
+  const job=store.job(resolvedKey)
   const p=project(job?.project)
   const check=()=>{
-    const row=store.getThread(thread),current=store.job(key)
+    const row=store.getThread(thread),current=store.job(resolvedKey)
     requireThat(!row.archived&&row.project===p.id&&job?.thread===thread&&job.kind==='mission'&&
       uuid(job.child)&&current?.child===job.child&&current.task===job.task&&
-      store.one("SELECT key FROM jobs WHERE thread=? AND kind='mission' ORDER BY started DESC,rowid DESC LIMIT 1",thread)?.key===key,unavailable)
+      latestKey()===resolvedKey,unavailable)
     bridge.assert(p)
   }
   async function read(request,status){

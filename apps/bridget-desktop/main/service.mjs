@@ -99,6 +99,17 @@ function safeSettings(value={}) {
         thread:typeof v.thread==='string'?v.thread.slice(0,64):''
       }))
   }
+  if(Array.isArray(value.pinnedDiscussions)){
+    o.pinnedDiscussions=value.pinnedDiscussions
+      .filter(v=>v&&typeof v==='object'&&uuid(v.channel)&&uuid(v.thread))
+      .slice(0,32)
+      .map(v=>({
+        channel:v.channel,
+        thread:v.thread,
+        title:typeof v.title==='string'?v.title.trim().replace(/[\p{Cc}\p{Cf}]/gu,' ').slice(0,120)||'Fil de groupe':'Fil de groupe',
+        project:typeof v.project==='string'?v.project.trim().slice(0,120):''
+      }))
+  }
   return o
 }
 
@@ -772,7 +783,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
         retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays,
         stepDeleteDays:prefs.stepDeleteDays===undefined?previous.stepDeleteDays:prefs.stepDeleteDays,
         autoSettleDays:prefs.autoSettleDays===undefined?previous.autoSettleDays:prefs.autoSettleDays,
-        savedViews:prefs.savedViews===undefined?previous.savedViews:prefs.savedViews}))
+        savedViews:prefs.savedViews===undefined?previous.savedViews:prefs.savedViews,
+        pinnedDiscussions:prefs.pinnedDiscussions===undefined?previous.pinnedDiscussions:prefs.pinnedDiscussions}))
       disconnect()
       if(String(saved.voice||'').trim()!==prevVoice){
         const inherited=s.all("SELECT id FROM agents WHERE COALESCE(voice,'')=''").map(r=>r.id)

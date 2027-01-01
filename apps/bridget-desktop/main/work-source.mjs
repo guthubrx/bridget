@@ -1,5 +1,7 @@
 import {uuid} from './validation.mjs'
 
+const validDirectId=id=>typeof id==='string'&&id.length>0&&id.length<=160&&!/[\p{Cc}\p{Cf}\s]/u.test(id)
+
 // Seule la projection ajoutée par le relais est admise. Aucune lecture du texte.
 export function workSource(entry,address){
   const source=entry?.workSource
@@ -10,7 +12,7 @@ export function workSource(entry,address){
   if(source.collective){
     const [prefix,thread,agent,round,...extra]=String(entry.message_id).split(':')
     if(prefix!=='thread-notice'||!uuid(thread)||agent!==address||!/^[1-9]\d*$/.test(round)||extra.length)return
-  }else if(!uuid(entry.message_id))return
+  }else if(!validDirectId(entry.message_id))return
   return {name,collective:source.collective,receiptOnly:source.receiptOnly}
 }
 

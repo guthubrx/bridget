@@ -29168,3 +29168,241 @@ fn remote_cli_wrapper_triggers_origin_proof_instead_of_authority_refusal() {
     drop(st);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+#[test]
+fn automatic_session_to_personal_mailbox_redirection_for_peer_agents() {
+    use crate::delegation::{AutoAdmissionMode, AutoAdmissionReceipt, AutoAdmissionState};
+    use bridget_transport::protocol::{
+        AutoDelegateV2, CommunicationProject, DesktopAddressOperation, DesktopAddressRequest,
+        DesktopLimitTarget, NativeDelegationRequest,
+    };
+
+    let (template, template_config, tasks) = control158_state_with_tasks("redirect-tpl");
+    let mut task = tasks[1].clone();
+    drop(template);
+    let _ = std::fs::remove_file(template_config.db_path);
+
+    let (mut st, config) = state_with_registered_agent("redirect-mailbox");
+    let _primary_peer = spec094_live_test_connection(&mut st, "conn-1");
+    let operator = st.conn_names["conn-1"].clone();
+    let op_instance = st.conn_instances["conn-1"].clone();
+    st.conn_names.insert("bureau-aux".into(), operator.clone());
+    st.conn_instances
+        .insert("bureau-aux".into(), op_instance.clone());
+    st.auxiliary_connections.insert("bureau-aux".into());
+
+    let project = CommunicationProject {
+        host: "essai".into(),
+        root: "/projet/.git".into(),
+    };
+    {
+        let p = st.presences.get_mut(&op_instance).unwrap();
+        p.host = "essai".into();
+        p.transport = "operator".into();
+        p.agent_type = "operator".into();
+        p.mode = Some(PresenceMode::Cli);
+    }
+    st.client_negotiations.insert(
+        "bureau-aux".into(),
+        NegotiatedClient {
+            version: CLIENT_CONTRACT_VERSION,
+            issuer_scope: crate::communication::issuer_scope(&op_instance),
+            capabilities: vec![ClientCapability::DesktopAddressV1],
+        },
+    );
+    st.communication_projects.insert(
+        "conn-1".into(),
+        (Some(project.clone()), Some(project.clone()), false),
+    );
+
+    // Créer un agent pair Sophie dans le même projet.
+    let sophie_id = uuid::Uuid::new_v4().to_string();
+    let sophie_instance = uuid::Uuid::new_v4().to_string();
+    let _sophie_peer = spec094_live_test_connection(&mut st, "conn-sophie");
+    st.conn_names
+        .insert("conn-sophie".into(), sophie_id.clone());
+    st.conn_instances
+        .insert("conn-sophie".into(), sophie_instance.clone());
+    st.router
+        .register(&sophie_id, &bridget_core::AgentType::Claude, "conn-sophie")
+        .unwrap();
+    let mut sophie_presence = st.presences.get(&op_instance).unwrap().clone();
+    sophie_presence.name = sophie_id.clone();
+    sophie_presence.agent_type = "claude".into();
+    sophie_presence.transport = "claude".into();
+    sophie_presence.host = "essai".into();
+    st.presences.insert(sophie_instance, sophie_presence);
+    st.communication_projects.insert(
+        "conn-sophie".into(),
+        (Some(project.clone()), Some(project.clone()), false),
+    );
+
+    let shared = Arc::new(Mutex::new(st));
+
+    // Réserver l'adresse permanente Bureau de Joe.
+    let joe_profile = uuid::Uuid::new_v4().to_string();
+    let DaemonToWrapper::DesktopAddressResult {
+        address: joe_address,
+        revision: 1,
+        ..
+    } = desktop_address::handle(
+        "bureau-aux",
+        &shared,
+        DesktopAddressRequest {
+            profile: joe_profile.clone(),
+            generation: 0,
+            operation: DesktopAddressOperation::Reserve,
+        },
+    )
+    else {
+        panic!("adresse permanente Joe attendue")
+    };
+    // Le Bureau ouvre sa veille sur les boîtes du projet (comme au démarrage réel).
+    assert!(matches!(
+        desktop_address::handle(
+            "bureau-aux",
+            &shared,
+            DesktopAddressRequest {
+                profile: operator.clone(),
+                generation: 0,
+                operation: DesktopAddressOperation::Pending { after: None },
+            },
+        ),
+        DaemonToWrapper::DesktopInboxProfiles { .. }
+    ));
+
+    // Associer une session technique `joe_session` au profil permanent Joe via une tâche + reçu auto.
+    let joe_session = uuid::Uuid::new_v4().to_string();
+    let task_id = "task-joe-permanent".to_string();
+    let req_id = "req-joe-permanent".to_string();
+    let auto_req = NativeDelegationRequest::AutoDelegateV2(AutoDelegateV2 {
+        desktop_work: Some(DesktopLimitTarget::Profile {
+            profile: joe_profile.clone(),
+            generation: 0,
+            address: joe_address.clone(),
+            revision: 1,
+            work: Some(joe_session.clone()),
+        }),
+        request_id: req_id.clone(),
+        quota_fallback_authorized: None,
+        resume_on_limit: None,
+        machine_id: None,
+        project_id: None,
+        engine: None,
+        connection_id: None,
+        agent_type: None,
+        model: None,
+        effort: None,
+        service_tier: None,
+        workload: Default::default(),
+        expected_base_commit: None,
+        task: "Session Bureau Joe".into(),
+        cwd: "/projet".into(),
+        posture: None,
+        context: None,
+        reply_timeout: None,
+        workspace: None,
+        resume_task_id: None,
+        keep_alive_secs: None,
+        brief: None,
+        child_requests: None,
+        urgent: None,
+        deliverable: None,
+        roadmap_ref: None,
+        tier: None,
+        pin: None,
+    });
+    task.task_id = task_id.clone();
+    task.owner = operator.clone();
+    task.owner_instance = op_instance.clone();
+    task.child = joe_session.clone();
+    task.child_instance = None;
+    task.state = "working".into();
+    if let NativeDelegationRequest::Delegate { request_id, .. } = &mut task.request {
+        *request_id = req_id.clone();
+    }
+    let delegate_canonical = serde_json::to_vec(&task.request).unwrap();
+    let receipt = AutoAdmissionReceipt {
+        owner: operator.clone(),
+        request_id: req_id.clone(),
+        canonical: serde_json::to_vec(&auto_req).unwrap(),
+        metadata: b"{}".to_vec(),
+        metadata_version: 2,
+        state: AutoAdmissionState::Admitted,
+        coordinator_epoch: 1,
+        revision: 1,
+        policy_revision: 1,
+        policy_digest: "a".repeat(64),
+        candidate_id: Some("c001".into()),
+        delegate_canonical: Some(delegate_canonical.clone()),
+        mode: Some(AutoAdmissionMode::Automatic),
+        reason: None,
+        task_id: Some(task_id.clone()),
+        refusal_code: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    {
+        let st = shared.lock().unwrap();
+        st.delegation_store
+            .insert_auto_admission_receipt(&receipt)
+            .unwrap();
+        st.delegation_store
+            .insert(&task, &req_id, &delegate_canonical)
+            .unwrap();
+    }
+
+    let st = shared.lock().unwrap();
+
+    // 1. Sophie écrit à l'UUID de session technique de Joe (même quand Joe est endormi / hors ligne) :
+    //    Bridget redirige automatiquement vers la boîte permanente Bureau de Joe.
+    let mut msg = bridget_core::BridgetMessage::new(
+        sophie_id.clone(),
+        joe_session.clone(),
+        "Salut Joe, peux-tu vérifier le rendu ?",
+    );
+    msg.reply = true;
+    let redirected = desktop_address::redirect_session_to_mailbox(&st, "conn-sophie", &msg)
+        .unwrap()
+        .expect("redirection attendue vers la boîte permanente");
+    assert_eq!(redirected.0, joe_address);
+    assert_eq!(redirected.1.notify.as_deref(), Some("conn-1"));
+    assert_eq!(
+        redirected.1.return_address.as_deref(),
+        Some(sophie_id.as_str())
+    );
+
+    // 2. Sophie écrit directement à l'adresse permanente de Joe avec reply=true :
+    //    desktop_address::route l'accepte et renseigne return_address.
+    let mut direct = bridget_core::BridgetMessage::new(
+        sophie_id.clone(),
+        joe_address.clone(),
+        "Question directe sur la boîte permanente",
+    );
+    direct.reply = true;
+    let routed = desktop_address::route(&st, "conn-sophie", &direct)
+        .unwrap()
+        .expect("route boîte permanente attendue");
+    assert_eq!(routed.notify.as_deref(), Some("conn-1"));
+    assert_eq!(routed.return_address.as_deref(), Some(sophie_id.as_str()));
+
+    // 3. L'opérateur (Bureau) écrivant à sa propre session enfant n'est PAS redirigé en boucle.
+    let op_msg = bridget_core::BridgetMessage::new(operator.clone(), joe_session.clone(), "Ping");
+    assert!(
+        desktop_address::redirect_session_to_mailbox(&st, "conn-1", &op_msg)
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Un avis StoreOnly (intent=information) n'est PAS redirigé vers la boîte permanente.
+    let mut info = bridget_core::BridgetMessage::new(sophie_id.clone(), joe_session.clone(), "FYI");
+    info.intent = Some(bridget_core::MessageIntent::StoreOnly);
+    assert!(
+        desktop_address::redirect_session_to_mailbox(&st, "conn-sophie", &info)
+            .unwrap()
+            .is_none()
+    );
+
+    drop(st);
+    let _ = std::fs::remove_file(config.db_path);
+}

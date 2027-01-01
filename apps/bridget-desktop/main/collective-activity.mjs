@@ -80,6 +80,7 @@ export function collectiveTracker(bridge,store,emit,protectedThread=()=>false){
       const signal=view.signal
       if(!signal||Date.now()-signal.at>1800000)return
       if(job.ended?signal.at>=job.ended:
+        job.details.waiting?(signal.state==='active'||signal.at>=job.started):
         signal.state==='active'&&!job.details.turnObserved&&!job.details.steps&&!job.events?.length)
         job.details.collective=signal
     },

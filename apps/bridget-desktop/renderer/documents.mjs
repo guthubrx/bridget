@@ -5,6 +5,7 @@ import { here,opened,checkTile,destination,caption } from './tiles.mjs'
 import { same,token,leaves,selection,lookup } from './board.mjs'
 import { citedDocument,safeRelative,visualPath,reportTarget,isVisual,formatted } from './code-text.mjs'
 import { createBrowser } from './browser-tile.mjs'
+import { createDiscussion,discussionTileRef } from './agent-discussions.mjs'
 import { createReader } from './code-reader.mjs'
 import { createPreview,watchFiles } from './code-preview.mjs'
 
@@ -41,6 +42,7 @@ export function attachDocuments(root,b){
       items.set(key,entry)
       if(['file','diff'].includes(ref.kind))createReader(entry,updated)
       else if(ref.kind==='browser')createBrowser(entry)
+      else if(ref.kind==='discussion')createDiscussion(entry)
       else createPreview(entry)
     }
     const entry=items.get(key)
@@ -59,6 +61,11 @@ export function attachDocuments(root,b){
 }
 export function documentRef(el){
   const action=el.dataset.act
+  if(['seeDiscussion','openPinnedDiscussion','activeDiscussion'].includes(action)){
+    const dref=discussionTileRef(el,here())
+    if(!dref)throw Error('Ce fil entre agents n’est plus disponible.')
+    return dref
+  }
   if(!s.f||!s.p)throw Error('Ouvrez une conversation pour placer ce document à côté.')
   const base={post:here(),id:s.p.id,thread:s.f.id}
   if(el.dataset.heldImage){
@@ -97,7 +104,7 @@ export function documentRef(el){
   if(!doc)throw Error('Chemin non reconnu. Vérifiez le lien dans le message.')
   return {post:base.post,...doc,...(doc.kind==='visual'?{thread:base.thread}:{})}
 }
-export const docSelector='[data-act=showBrowser],[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true]'
+export const docSelector='[data-act=showBrowser],[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true],[data-act=seeDiscussion][draggable=true],[data-act=openPinnedDiscussion][draggable=true]'
 function docEntry(el){return [...items.values()].find(d=>d.node.contains(el))}
 export function startDocuments(root,layout,display,open){
   watchFiles(root,documentRef)
@@ -145,6 +152,7 @@ export function startDocuments(root,layout,display,open){
     openLinkedFile:click,
     link:(url,el)=>el?click(url,el):go('webPanel',url),
     showBrowser:(id,el)=>el.dataset.url?click(id,el):show(id,el),sourcePath:click,showFile:click,showDiff:show,showRender:show,
+    seeDiscussion:show,openPinnedDiscussion:show,activeDiscussion:show,
     codeAction:(id,el)=>docEntry(el)?.action?.(id),
     citeHere:text=>cite(text,opened())
   })
