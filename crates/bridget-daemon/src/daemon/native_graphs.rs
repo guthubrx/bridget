@@ -3825,6 +3825,74 @@ fn format_graph_handoff_message(
     out
 }
 
+const HANDOFF_UNCONFIRMED: &str = "Consultez le reçu de cette passation dans le statut du graphe. La remise reste à vérifier. Ne renvoyez pas le message.";
+
+/// Une coupure peut avoir laissé une remise durable avant la sauvegarde du graphe.
+/// Seule l'absence de reçu et de remise autorise le premier envoi.
+fn reconcile_graph_handoff(st: &DaemonState, graph: &mut NativeGraphRecord, now: i64) -> bool {
+    let Some(handoff) = graph.on_complete_handoff.as_ref() else {
+        return false;
+    };
+    let msg_id = format!("native-graph-handoff-{}", graph.graph_id);
+    let previous = graph.handoff_receipt.as_ref();
+    if previous.is_some_and(|r| {
+        r.status != "outcome_unknown"
+            || r.role_id != handoff.role_id
+            || r.message_id.as_deref() != Some(msg_id.as_str())
+    }) {
+        return false;
+    }
+    let mut specialist = previous.and_then(|r| r.specialist_agent_id.clone());
+    let observed = (|| {
+        let key = IdempotencyKey::new(
+            crate::communication::issuer_scope(&graph.graph_id),
+            OperationKind::Send,
+            &msg_id,
+        )?;
+        let issue = st.idempotency.lookup(&key, now)?;
+        let message = st.idempotency.stored_send_message(&key)?;
+        Ok::<_, crate::idempotency::IdempotencyError>((issue, message))
+    })();
+    let mut status = "outcome_unknown";
+    let mut reason = Some(HANDOFF_UNCONFIRMED.into());
+    match observed {
+        Ok((LookupResult::IdempotencyExpired, None)) if previous.is_none() => return false,
+        Ok((
+            LookupResult::Rejected { reason: why, .. } | LookupResult::Orphaned { reason: why, .. },
+            _,
+        )) => {
+            status = "refused";
+            reason = Some(why);
+        }
+        Ok((issue, Some(message))) => {
+            if message["id"].as_str() == Some(msg_id.as_str())
+                && message["from"].as_str() == Some(graph.owner.as_str())
+                && let Some(target) = message["to"].as_str().filter(|s| !s.is_empty())
+                && specialist.as_deref().is_none_or(|id| id == target)
+            {
+                specialist = Some(target.to_owned());
+                if matches!(issue, LookupResult::Accepted { .. }) {
+                    status = "delivered";
+                    reason = None;
+                }
+            }
+        }
+        _ => {}
+    }
+    if previous.is_some_and(|r| r.status == status && r.specialist_agent_id == specialist) {
+        return false;
+    }
+    graph.handoff_receipt = Some(NativeGraphHandoffReceipt {
+        role_id: handoff.role_id.clone(),
+        status: status.into(),
+        specialist_agent_id: specialist,
+        message_id: Some(msg_id),
+        reason,
+        recorded_at: now,
+    });
+    true
+}
+
 /// Exécute au plus une fois la passation automatique en fin de graphe vers un spécialiste
 /// persistant résolu par `role_id`, puis persiste le reçu factuel sur `graph.handoff_receipt`.
 fn maybe_dispatch_graph_handoff(
@@ -3833,8 +3901,11 @@ fn maybe_dispatch_graph_handoff(
     now: i64,
     controls: &mut Vec<DeferredControl>,
 ) -> bool {
-    if graph.state == "running" || graph.handoff_receipt.is_some() {
+    if graph.state == "running" {
         return false;
+    }
+    if graph.handoff_receipt.is_some() {
+        return reconcile_graph_handoff(st, graph, now);
     }
     let Some(handoff) = graph.on_complete_handoff.clone() else {
         return false;
@@ -3850,6 +3921,9 @@ fn maybe_dispatch_graph_handoff(
         });
         return true;
     }
+    if reconcile_graph_handoff(st, graph, now) {
+        return true;
+    }
     let project_hint = handoff.project_id.as_deref().or_else(|| {
         graph.communication_project.as_ref().and_then(|p| {
             std::path::Path::new(&p.root)
@@ -3857,18 +3931,13 @@ fn maybe_dispatch_graph_handoff(
                 .and_then(|n| n.to_str())
         })
     });
+    // Un refus de périmètre ou l'absence de spécialiste dans le projet
+    // n'autorise pas une seconde recherche sans le projet de la mission.
     let resolved = super::specialist_requests::resolve_live_specialist_for_role(
         st,
         &handoff.role_id,
         project_hint,
-    )
-    .or_else(|err| {
-        if project_hint.is_some() && matches!(err, "role_not_found" | "role_scope_denied") {
-            super::specialist_requests::resolve_live_specialist_for_role(st, &handoff.role_id, None)
-        } else {
-            Err(err)
-        }
-    });
+    );
     match resolved {
         Ok(specialist_agent_id) => {
             let msg_id = format!("native-graph-handoff-{}", graph.graph_id);
@@ -3890,40 +3959,32 @@ fn maybe_dispatch_graph_handoff(
                 now,
                 controls,
             );
-            if matches!(
-                outcome,
+            let (status, reason) = match outcome {
                 DaemonToWrapper::IdempotencyResult {
-                    issue: IdempotencyIssue::Accepted { .. }
-                        | IdempotencyIssue::OutcomeUnknown { .. },
+                    issue:
+                        IdempotencyIssue::Accepted {
+                            retained_reason: None,
+                            ..
+                        },
                     ..
-                }
-            ) {
-                graph.handoff_receipt = Some(NativeGraphHandoffReceipt {
-                    role_id: handoff.role_id,
-                    status: "delivered".into(),
-                    specialist_agent_id: Some(specialist_agent_id),
-                    message_id: Some(msg_id),
-                    reason: None,
-                    recorded_at: now,
-                });
-            } else {
-                let reason = match outcome {
-                    DaemonToWrapper::Nack { reason, .. } => reason,
-                    DaemonToWrapper::IdempotencyResult {
-                        issue: IdempotencyIssue::Rejected { reason, .. },
-                        ..
-                    } => reason,
-                    _ => "handoff_delivery_refused".into(),
-                };
-                graph.handoff_receipt = Some(NativeGraphHandoffReceipt {
-                    role_id: handoff.role_id,
-                    status: "refused".into(),
-                    specialist_agent_id: Some(specialist_agent_id),
-                    message_id: None,
-                    reason: Some(reason),
-                    recorded_at: now,
-                });
-            }
+                } => ("delivered", None),
+                DaemonToWrapper::Nack { reason, .. }
+                | DaemonToWrapper::IdempotencyResult {
+                    issue:
+                        IdempotencyIssue::Rejected { reason, .. }
+                        | IdempotencyIssue::Orphaned { reason, .. },
+                    ..
+                } => ("refused", Some(reason)),
+                _ => ("outcome_unknown", Some(HANDOFF_UNCONFIRMED.into())),
+            };
+            graph.handoff_receipt = Some(NativeGraphHandoffReceipt {
+                role_id: handoff.role_id,
+                status: status.into(),
+                specialist_agent_id: Some(specialist_agent_id),
+                message_id: Some(msg_id),
+                reason,
+                recorded_at: now,
+            });
             true
         }
         Err(reason) => {
@@ -4714,6 +4775,7 @@ fn adopt_convergence_next_produce_task_locked(
     tier: u8,
     iteration: u8,
     new_tid: &str,
+    round: u32,
     suppress_step_notices: bool,
     st: &DaemonState,
     now: i64,
@@ -4736,7 +4798,7 @@ fn adopt_convergence_next_produce_task_locked(
     if let Some(cs) = graph.steps[idx].convergence_state.as_mut() {
         cs.phase = "producing".into();
         cs.producer_task_id = Some(new_tid.to_string());
-        cs.producer_expected_round = 1;
+        cs.producer_expected_round = round;
         cs.verifier_task_id = None;
         let needs_push = cs
             .iterations
@@ -4747,7 +4809,7 @@ fn adopt_convergence_next_produce_task_locked(
                 iteration,
                 tier: cs.escalation_tier,
                 producer_task_id: Some(new_tid.to_string()),
-                producer_round: 1,
+                producer_round: round,
                 producer_commit: None,
                 producer_engine: prod_engine,
                 producer_model: prod_model,
@@ -4769,6 +4831,7 @@ fn adopt_convergence_next_produce_task_locked(
             });
         } else if let Some(iter_rec) = cs.iterations.last_mut() {
             iter_rec.producer_task_id = Some(new_tid.to_string());
+            iter_rec.producer_round = round;
         }
     }
     let _ = st.delegation_store.bind_graph_step_task(
@@ -5272,6 +5335,15 @@ pub(super) fn handle_status(
         }
     };
     let now = unix_timestamp();
+    if graph.handoff_receipt.is_some() && reconcile_graph_handoff(&st, &mut graph, now) {
+        graph.updated_at = now;
+        if let Err(error) = st.delegation_store.save_graph(&graph) {
+            log::warn!(
+                "Reçu de passation non enregistré pour {} : {error}",
+                graph.graph_id
+            );
+        }
+    }
     let mut pending = PendingDeliveries::default();
     let _ = sync_steps_observed(&st, &mut graph, now, Some(&mut pending));
     let _ = propagate_graph_state(&mut graph, now);
@@ -8136,6 +8208,46 @@ fn task_produced_no_commit(task: &crate::delegation::Task) -> bool {
         .is_none_or(|h| h == ws.base_commit.as_str())
 }
 
+/// Un dossier Git propre ne permet pas d'exclure un effet externe après émission.
+/// Si un dossier a été créé, seul le rapport complet de cette mission fait foi.
+fn task_untouched_before_reroute(task: &crate::delegation::Task) -> bool {
+    task.mission_issued_at.is_none()
+        && task.mission_deadline_at.is_none()
+        && (task.child_instance.is_none() && task.started_at.is_none() || task.cleanup_done)
+        && task.result.is_none()
+        && task.remote_result_receipts.is_empty()
+        && task.workspace_salvage.is_none()
+        && task.cancel_stopped.is_empty()
+        && task.start_recovery.as_ref().is_none_or(|plan| {
+            !plan.in_progress() && plan.phase != crate::delegation::StartRecoveryPhase::Relaunched
+        })
+        && task.workspace.as_ref().is_none_or(|ws| {
+            super::native_delegation::workspace_report_ready(task)
+                && is_valid_git_sha40(&ws.base_commit)
+                && ws.head_commit.as_deref() == Some(ws.base_commit.as_str())
+                && ws
+                    .branch_commit
+                    .as_ref()
+                    .is_none_or(|sha| sha == &ws.base_commit)
+                && ws.commit_count == Some(0)
+                && ws.commits.is_empty()
+                && !ws.truncated
+                && ws.dirty == Some(false)
+        })
+}
+
+/// Une ancienne enveloppe admise peut ne pas avoir de date d'émission dans la tâche.
+/// Une lecture impossible ne vaut jamais absence.
+fn no_prior_graph_mission(st: &DaemonState, task: &crate::delegation::Task) -> bool {
+    matches!(st.store.get_request(&task.mission), Ok(None))
+        && IdempotencyKey::new(
+            crate::communication::issuer_scope(&task.task_id),
+            OperationKind::Send,
+            &task.mission,
+        )
+        .is_ok_and(|key| matches!(st.idempotency.send_delivery_phase(&key), Ok(None)))
+}
+
 fn current_quota_failover_count(request_id: &str) -> u8 {
     split_failover_suffix(request_id).map_or(0, |(_, attempt)| attempt)
 }
@@ -8159,19 +8271,18 @@ fn next_quota_failover_request_id(request_id: &str, attempt: u8) -> String {
     format!("{}{suffix}", &base[..boundary])
 }
 
-/// Si une etape simple en mode flexible (`tier` sans `pin` ni fournisseur/modele fige)
-/// echoue sur quota epuise (`usage_limit`) sans avoir produit de commit, la replace en
-/// `waiting_dependencies` (au plus 2 fois) avec un nouveau `request_id` afin que le
-/// routeur choisisse un autre fournisseur sain de la meme classe.
+/// Après un refus de quota avant émission, remettre au plus deux fois l'étape
+/// en attente. La clé change uniquement après validation du repli autorisé.
 fn try_schedule_flex_step_quota_failover(
     step: &mut NativeGraphStepRecord,
     task: &crate::delegation::Task,
 ) -> bool {
     // Un pin souple (`strict=false`) autorise lui aussi un autre fournisseur sain.
     let soft_pinned = step.delegation.pin.as_ref().is_some_and(|p| !p.strict);
-    if !is_quota_exhausted_verifier_failure(task.error.as_deref())
+    if task.state != "failed"
+        || !is_quota_exhausted_verifier_failure(task.error.as_deref())
         || !(is_flex_tier_step(&step.delegation) || soft_pinned)
-        || !task_produced_no_commit(task)
+        || !task_untouched_before_reroute(task)
     {
         return false;
     }
@@ -8184,9 +8295,18 @@ fn try_schedule_flex_step_quota_failover(
     if count >= MAX_STEP_QUOTA_FAILOVERS {
         return false;
     }
-    let next_attempt = count.saturating_add(1);
-    step.delegation.request_id = next_quota_failover_request_id(base_req, next_attempt);
     if soft_pinned {
+        // Une préférence de modèle n'autorise pas le déplacement d'un poste imposé.
+        if step.delegation.machine_id.is_some()
+            && step
+                .delegation
+                .pin
+                .as_ref()
+                .and_then(|pin| pin.machine_id.as_ref())
+                != step.delegation.machine_id.as_ref()
+        {
+            return false;
+        }
         let has_model_or_engine = step.delegation.engine.is_some()
             || step.delegation.model.is_some()
             || step
@@ -8218,6 +8338,7 @@ fn try_schedule_flex_step_quota_failover(
             return false;
         } else {
             // Toute la flotte a deja ete essayee pour ce modele et la bascule est autorisee.
+            step.delegation.machine_id = None;
             step.delegation.engine = None;
             step.delegation.model = None;
             step.delegation.effort = None;
@@ -8226,6 +8347,7 @@ fn try_schedule_flex_step_quota_failover(
             step.delegation.pin = None;
         }
     }
+    step.delegation.request_id = next_quota_failover_request_id(base_req, count + 1);
     step.task_id = None;
     step.error = None;
     step.error_detail = None;
@@ -8322,15 +8444,6 @@ fn try_requeue_free_step_before_work(
             task.error.as_deref().unwrap_or_default(),
         );
     let exhausted = is_quota_exhausted_verifier_failure(task.error.as_deref());
-    // Mission jamais remise, ou dossier isolé prouvé intact. Un dossier partagé ou un
-    // rapport absent ne prouve rien : garder l'échec visible.
-    let untouched = task.mission_issued_at.is_none()
-        || (exhausted
-            && task_produced_no_commit(&task)
-            && task
-                .workspace
-                .as_ref()
-                .is_some_and(|ws| ws.commit_count == Some(0) && ws.dirty == Some(false)));
     // Une branche nommée existe peut-être déjà : garder alors l'échec visible.
     let interrupted = is_interrupted_start_failure(task.error.as_deref())
         && task.mission_issued_at.is_none()
@@ -8357,7 +8470,8 @@ fn try_requeue_free_step_before_work(
         || !(task.state == "failed" || stalled)
         || (interrupted && !stalled && !task.cleanup_done)
         || !(refused || exhausted || interrupted)
-        || !untouched
+        || !task_untouched_before_reroute(&task)
+        || !no_prior_graph_mission(st, &task)
         || !(stalled || terminal_workspace_report_ready_or_expired(&task, now))
     {
         return BeforeWork::Unchanged;
@@ -8565,7 +8679,10 @@ fn sync_steps_observed(
                 changed = true;
             }
             "failed" if terminal_workspace_report_ready_or_expired(&task, now) => {
-                if try_schedule_flex_step_quota_failover(&mut graph.steps[idx], &task) {
+                if is_quota_exhausted_verifier_failure(task.error.as_deref())
+                    && no_prior_graph_mission(st, &task)
+                    && try_schedule_flex_step_quota_failover(&mut graph.steps[idx], &task)
+                {
                     changed = true;
                 } else {
                     graph.steps[idx].state = "failed".into();
@@ -10374,54 +10491,211 @@ fn admit_graph_delegation_with_retry(
     (response, false)
 }
 
-/// Rejeu borné sur `Continue` quand l'admission précédente est encore en transition
-/// (`admission_pending`), pour éviter de jeter un worker chaud inutilement.
+#[derive(Debug, PartialEq, Eq)]
+enum GraphContinue {
+    Recorded(u32),
+    Absent,
+    Cancelled,
+    Unknown,
+}
+
+// begin_round écrit la ronde et la nouvelle mission dans une seule transaction.
+// La vue renvoyée ensuite peut échouer ou décrire une autre ronde.
+fn graph_continue_status(
+    st: &DaemonState,
+    graph: &NativeGraphRecord,
+    idx: usize,
+    task_id: &str,
+    previous_round: u32,
+    request_id: &str,
+    task: &str,
+) -> GraphContinue {
+    let store = &st.delegation_store;
+    let Ok(Some(origin)) = store.get(task_id) else {
+        return GraphContinue::Unknown;
+    };
+    if origin.owner != graph.owner
+        || origin.task_id != task_id
+        || previous_round == 0
+        || origin.rounds.iter().any(|r| r.round > origin.round_no())
+        || !matches!(store.task_graph_link(task_id),
+            Ok(Some((g, s))) if g == graph.graph_id && s == graph.steps[idx].step_id)
+    {
+        return GraphContinue::Unknown;
+    }
+    let mut receipts = origin.rounds.iter().filter(|r| r.request_id == request_id);
+    if let Some(record) = receipts.next() {
+        let Ok(bytes) = serde_json::to_vec(&NativeDelegationRequest::Continue {
+            desktop_default_request: None,
+            task_id: task_id.into(),
+            request_id: request_id.into(),
+            task: task.into(),
+            brief: None,
+        }) else {
+            return GraphContinue::Unknown;
+        };
+        if receipts.next().is_none()
+            && origin
+                .rounds
+                .iter()
+                .filter(|r| r.round == record.round)
+                .count()
+                == 1
+            && previous_round.checked_add(1) == Some(record.round)
+            && record.round == origin.round_no()
+            && record.desktop_default_request.is_none()
+            && record.digest == format!("{:x}", Sha256::digest(bytes))
+        {
+            return GraphContinue::Recorded(record.round);
+        }
+        return GraphContinue::Unknown;
+    }
+    if matches!(origin.state.as_str(), "cancelled" | "cancelling")
+        || store.has_human_cancel_receipt(task_id)
+    {
+        return GraphContinue::Cancelled;
+    }
+    if origin.round_no() == previous_round && origin.state == "result_available" {
+        return GraphContinue::Absent;
+    }
+    GraphContinue::Unknown
+}
+
+fn continue_allows_replacement(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "keep_alive_ended"
+                | "keep_alive_not_enabled"
+                | "round_limit"
+                | "remote_execution_ended"
+        )
+    )
+}
+
+fn adopt_map_continue(ms: &mut NativeGraphMapState, index: usize, task_id: String, round: u32) {
+    let item = &mut ms.items[index];
+    item.state = "running".into();
+    item.task_id = Some(task_id);
+    item.expected_round = round;
+    item.reused_worker = true;
+    item.error = None;
+    item.retry_after = None;
+    ms.reused_worker_hits = ms.reused_worker_hits.saturating_add(1);
+}
+
+// Le verrou du planificateur est relâché avant les appels. Relire le tour
+// réservé et la tâche avant la remise, puis après chaque réponse, même un refus.
 fn continue_graph_task_with_retry(
     conn: &str,
-    task_id: String,
+    graph: &NativeGraphRecord,
+    idx: usize,
+    map_item: Option<(usize, u8)>,
+    task_id: &str,
     request_id: String,
     task: String,
-    fact: Option<bridget_transport::protocol::ProviderPermissions>,
     state: &Arc<Mutex<DaemonState>>,
-) -> DaemonToWrapper {
-    const DELAYS_MS: &[u64] = &[400, 800, 1200];
-    let mut resp = super::native_delegation::handle_with_fact_pub(
-        conn,
-        NativeDelegationRequest::Continue {
-            desktop_default_request: None,
-            task_id: task_id.clone(),
-            request_id: request_id.clone(),
-            task: task.clone(),
-            brief: None,
-        },
-        fact.clone(),
-        None,
-        None,
-        state,
-        None,
-    );
-    for &delay_ms in DELAYS_MS {
-        if refusal_code(&resp) != Some("admission_pending") {
-            break;
+) -> GraphContinue {
+    let check = || {
+        let st = state.lock().recover_poison();
+        let Ok(Some(current)) = st.delegation_store.get_graph(&graph.graph_id) else {
+            return GraphContinue::Unknown;
+        };
+        let Some(step) = current.steps.get(idx) else {
+            return GraphContinue::Unknown;
+        };
+        if current.owner != graph.owner
+            || current.graph_id != graph.graph_id
+            || current.request_id != graph.request_id
+            || step.step_id != graph.steps[idx].step_id
+        {
+            return GraphContinue::Unknown;
         }
-        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        resp = super::native_delegation::handle_with_fact_pub(
+        let previous_round =
+            if let Some((index, slot_id)) = map_item {
+                let Some(ms) = graph.steps[idx].map_state.as_ref() else {
+                    return GraphContinue::Unknown;
+                };
+                if !ms.items.get(index).is_some_and(|item| {
+                    item.state == "launching" && item.worker_slot == Some(slot_id)
+                }) {
+                    return GraphContinue::Unknown;
+                }
+                let Some(slot) = ms.worker_slots.iter().find(|s| {
+                    s.slot_id == slot_id && s.busy && s.task_id.as_deref() == Some(task_id)
+                }) else {
+                    return GraphContinue::Unknown;
+                };
+                slot.rounds_completed
+            } else {
+                let Some(cs) = graph.steps[idx].convergence_state.as_ref() else {
+                    return GraphContinue::Unknown;
+                };
+                cs.producer_expected_round
+            };
+        let status = graph_continue_status(
+            &st,
+            &current,
+            idx,
+            task_id,
+            previous_round,
+            &request_id,
+            &task,
+        );
+        // Une annulation concurrente doit encore pouvoir arrêter la ronde acceptée.
+        if status != GraphContinue::Absent {
+            return status;
+        }
+        let reserved = if let Some((index, slot_id)) = map_item {
+            match (&step.map_state, &graph.steps[idx].map_state) {
+                (Some(now), Some(then)) => {
+                    now.items.get(index) == then.items.get(index)
+                        && now.worker_slots.iter().find(|s| s.slot_id == slot_id)
+                            == then.worker_slots.iter().find(|s| s.slot_id == slot_id)
+                }
+                _ => false,
+            }
+        } else {
+            step.convergence_state == graph.steps[idx].convergence_state
+        };
+        if current.state == "running" && step.state == "running" && reserved {
+            GraphContinue::Absent
+        } else {
+            GraphContinue::Unknown
+        }
+    };
+    for delay in [0, 400, 800, 1200] {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        let before = check();
+        if before != GraphContinue::Absent {
+            return before;
+        }
+        let response = super::native_delegation::handle_with_fact_pub(
             conn,
             NativeDelegationRequest::Continue {
                 desktop_default_request: None,
-                task_id: task_id.clone(),
+                task_id: task_id.into(),
                 request_id: request_id.clone(),
                 task: task.clone(),
                 brief: None,
             },
-            fact.clone(),
+            graph.attested_permissions.clone(),
             None,
             None,
             state,
             None,
         );
+        let after = check();
+        if after != GraphContinue::Absent || continue_allows_replacement(refusal_code(&response)) {
+            return after;
+        }
+        if refusal_code(&response) != Some("admission_pending") {
+            break;
+        }
     }
-    resp
+    GraphContinue::Unknown
 }
 
 fn cancel_task_for_graph(
@@ -11121,28 +11395,39 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         continue;
                     }
                     let step_id = graph.steps[idx].step_id.clone();
-                    // Reprise après redémarrage ou échec de spawn : tout item resté en `launching`
-                    // sans clé active dans `graph_launching_steps` repasse `pending` et libère son slot.
-                    if let Some(ms) = graph.steps[idx].map_state.as_mut() {
-                        let mut freed_slots = Vec::new();
-                        for it in &mut ms.items {
-                            if it.state == "launching" {
-                                let key =
-                                    format!("{}:{}:map:item:{}", graph.graph_id, step_id, it.index);
-                                if !st.graph_launching_steps.contains(&key) {
-                                    it.state = "pending".into();
-                                    if let Some(sid) = it.worker_slot.take() {
-                                        freed_slots.push(sid);
-                                    }
-                                    dirty = true;
-                                }
+
+                    // Une perte de réponse laisse la ronde débitée et le poste réservé.
+                    // Conserver cette paire, même si un autre poste est libre.
+                    let mut orphans = VecDeque::new();
+                    let mut unavailable = HashSet::new();
+                    if let Some(ms) = graph.steps[idx].map_state.as_ref() {
+                        for item in &ms.items {
+                            if item.state != "launching" {
+                                continue;
                             }
-                        }
-                        for sid in freed_slots {
-                            if let Some(slot) =
-                                ms.worker_slots.iter_mut().find(|s| s.slot_id == sid)
+                            let key =
+                                format!("{}:{}:map:item:{}", graph.graph_id, step_id, item.index);
+                            if st.graph_launching_steps.contains(&key) {
+                                continue;
+                            }
+                            if let Some(slot) = ms
+                                .worker_slots
+                                .iter()
+                                .find(|slot| slot.busy && Some(slot.slot_id) == item.worker_slot)
                             {
-                                slot.busy = false;
+                                if ms.reuse_workers
+                                    && slot.rounds_completed > 0
+                                    && !ms.items.iter().any(|previous| {
+                                        previous.state == "completed"
+                                            && previous.worker_slot == item.worker_slot
+                                            && previous.expected_round == slot.rounds_completed
+                                            && previous.task_id.is_some()
+                                            && previous.task_id == slot.task_id
+                                    })
+                                {
+                                    continue;
+                                }
+                                orphans.push_back((slot.slot_id, item.index));
                             }
                         }
                     }
@@ -11156,11 +11441,21 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         &graph.steps[idx].delegation,
                     );
                     loop {
+                        let orphan = orphans.pop_front();
                         let next_pair = graph.steps[idx].map_state.as_ref().and_then(|ms| {
-                            let slot = ms.worker_slots.iter().find(|s| !s.busy)?;
-                            let item = ms.items.iter().find(|it| {
-                                it.state == "pending" && it.retry_after.is_none_or(|t| t <= now)
-                            })?;
+                            let (slot, item) = if let Some((id, index)) = orphan {
+                                let slot = ms.worker_slots.iter().find(|s| s.slot_id == id)?;
+                                (slot, ms.items.get(index)?)
+                            } else {
+                                let slot = ms
+                                    .worker_slots
+                                    .iter()
+                                    .find(|s| !s.busy && !unavailable.contains(&s.slot_id))?;
+                                let item = ms.items.iter().find(|it| {
+                                    it.state == "pending" && it.retry_after.is_none_or(|t| t <= now)
+                                })?;
+                                (slot, item)
+                            };
                             Some((
                                 slot.slot_id,
                                 if ms.reuse_workers {
@@ -11168,6 +11463,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 } else {
                                     None
                                 },
+                                slot.rounds_completed,
                                 item.index,
                                 item.item.clone(),
                                 ms.reuse_workers,
@@ -11177,6 +11473,7 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         let Some((
                             slot_id,
                             continue_task_id,
+                            previous_round,
                             item_index,
                             item_text,
                             reuse_workers,
@@ -11190,12 +11487,89 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         if !st.graph_launching_steps.insert(launch_key.clone()) {
                             break;
                         }
+                        let continue_request_id =
+                            map_item_request_id(&graph.request_id, &step_id, item_index, "cont");
+                        let continue_task = build_map_item_task(
+                            &graph.steps[idx].delegation.task,
+                            &item_text,
+                            item_index,
+                            total_items,
+                            true,
+                        );
+                        if let Some(tid) = continue_task_id.as_deref() {
+                            match graph_continue_status(
+                                &st,
+                                &graph,
+                                idx,
+                                tid,
+                                previous_round,
+                                &continue_request_id,
+                                &continue_task,
+                            ) {
+                                GraphContinue::Recorded(round) => {
+                                    st.graph_launching_steps.remove(&launch_key);
+                                    if let Some(ms) = graph.steps[idx].map_state.as_mut() {
+                                        if let Some(slot) = ms
+                                            .worker_slots
+                                            .iter_mut()
+                                            .find(|s| s.slot_id == slot_id)
+                                        {
+                                            slot.busy = true;
+                                        }
+                                        ms.items[item_index].worker_slot = Some(slot_id);
+                                        adopt_map_continue(ms, item_index, tid.to_owned(), round);
+                                    }
+                                    dirty = true;
+                                    continue;
+                                }
+                                GraphContinue::Cancelled => {
+                                    st.graph_launching_steps.remove(&launch_key);
+                                    if orphan.is_some() {
+                                        apply_map_item_failed(
+                                            &mut graph,
+                                            idx,
+                                            item_index,
+                                            true,
+                                            Some(cancelled_task_error(
+                                                &st.delegation_store,
+                                                tid,
+                                                "task_cancelled",
+                                            )),
+                                            now,
+                                        );
+                                    } else if let Some(ms) = graph.steps[idx].map_state.as_mut()
+                                        && let Some(slot) = ms
+                                            .worker_slots
+                                            .iter_mut()
+                                            .find(|s| s.slot_id == slot_id)
+                                    {
+                                        // Cet élément indépendant n'a encore jamais été demandé.
+                                        slot.task_id = None;
+                                    }
+                                    dirty = true;
+                                    continue;
+                                }
+                                GraphContinue::Unknown => {
+                                    st.graph_launching_steps.remove(&launch_key);
+                                    unavailable.insert(slot_id);
+                                    continue;
+                                }
+                                GraphContinue::Absent => {}
+                            }
+                        }
                         let fallback_req_id =
                             map_item_request_id(&graph.request_id, &step_id, item_index, &new_mode);
-                        if let Ok(Some(tid)) = st
+                        let Ok(fallback) = st
                             .delegation_store
                             .find_task_id_by_owner_and_request_id(&graph.owner, &fallback_req_id)
-                        {
+                        else {
+                            st.graph_launching_steps.remove(&launch_key);
+                            if orphan.is_some() {
+                                continue;
+                            }
+                            break;
+                        };
+                        if let Some(tid) = fallback {
                             st.graph_launching_steps.remove(&launch_key);
                             let suppress =
                                 graph.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
@@ -11225,39 +11599,32 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             dirty = true;
                             continue;
                         }
-                        if let Err(reason) = check_graph_budget(&graph, is_frontier, now) {
-                            st.graph_launching_steps.remove(&launch_key);
-                            if let Some(ms) = graph.steps[idx].map_state.as_mut() {
-                                for it in &mut ms.items {
-                                    if it.state == "pending" {
-                                        it.state = "failed".into();
-                                        it.finished_at = Some(now);
-                                        it.error = Some(format!("budget_exhausted:{reason}"));
+                        if orphan.is_none() {
+                            if let Err(reason) = check_graph_budget(&graph, is_frontier, now) {
+                                st.graph_launching_steps.remove(&launch_key);
+                                if let Some(ms) = graph.steps[idx].map_state.as_mut() {
+                                    for it in &mut ms.items {
+                                        if it.state == "pending" {
+                                            it.state = "failed".into();
+                                            it.finished_at = Some(now);
+                                            it.error = Some(format!("budget_exhausted:{reason}"));
+                                        }
                                     }
                                 }
+                                let any_active =
+                                    graph.steps[idx].map_state.as_ref().is_some_and(|ms| {
+                                        ms.items.iter().any(|it| {
+                                            matches!(it.state.as_str(), "launching" | "running")
+                                        })
+                                    });
+                                if !any_active {
+                                    fail_step_budget_exhausted(&mut graph, idx, reason, now);
+                                }
+                                dirty = true;
+                                break;
                             }
-                            let any_active =
-                                graph.steps[idx].map_state.as_ref().is_some_and(|ms| {
-                                    ms.items.iter().any(|it| {
-                                        matches!(it.state.as_str(), "launching" | "running")
-                                    })
-                                });
-                            if !any_active {
-                                fail_step_budget_exhausted(&mut graph, idx, reason, now);
-                            }
-                            dirty = true;
-                            break;
+                            consume_graph_budget(&mut graph, is_frontier);
                         }
-                        consume_graph_budget(&mut graph, is_frontier);
-                        let continue_request_id =
-                            map_item_request_id(&graph.request_id, &step_id, item_index, "cont");
-                        let continue_task = build_map_item_task(
-                            &graph.steps[idx].delegation.task,
-                            &item_text,
-                            item_index,
-                            total_items,
-                            true,
-                        );
                         let mut fallback_del = graph.steps[idx].delegation.clone();
                         fallback_del.request_id =
                             map_item_request_id(&graph.request_id, &step_id, item_index, &new_mode);
@@ -11284,11 +11651,14 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                                 ms.worker_slots.iter_mut().find(|s| s.slot_id == slot_id)
                             {
                                 slot.busy = true;
+                                if continue_task_id.is_none() {
+                                    slot.rounds_completed = 0;
+                                }
                             }
                             if let Some(item) = ms.items.get_mut(item_index) {
                                 item.state = "launching".into();
                                 item.worker_slot = Some(slot_id);
-                                item.started_at = Some(now);
+                                item.started_at.get_or_insert(now);
                             }
                         }
                         dirty = true;
@@ -11787,46 +12157,6 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                         if !st.graph_launching_steps.insert(launch_key.clone()) {
                             continue;
                         }
-                        let fallback_req_id = convergence_step_request_id(
-                            &graph.request_id,
-                            &step_id,
-                            cs.escalation_tier,
-                            cs.current_iteration,
-                            "produce-new",
-                        );
-                        if let Ok(Some(tid)) = st
-                            .delegation_store
-                            .find_task_id_by_owner_and_request_id(&graph.owner, &fallback_req_id)
-                        {
-                            st.graph_launching_steps.remove(&launch_key);
-                            let suppress =
-                                graph.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
-                            adopt_convergence_next_produce_task_locked(
-                                &mut graph,
-                                idx,
-                                &step_id,
-                                cs.escalation_tier,
-                                cs.current_iteration,
-                                &tid,
-                                suppress,
-                                &st,
-                                now,
-                            );
-                            dirty = true;
-                            continue;
-                        }
-                        let produce_is_frontier = step_is_frontier_launch(
-                            graph.steps[idx].model_tier,
-                            cs.escalation_tier,
-                            &graph.steps[idx].delegation,
-                        );
-                        if let Err(reason) = check_graph_budget(&graph, produce_is_frontier, now) {
-                            st.graph_launching_steps.remove(&launch_key);
-                            fail_step_budget_exhausted(&mut graph, idx, reason, now);
-                            dirty = true;
-                            continue;
-                        }
-                        consume_graph_budget(&mut graph, produce_is_frontier);
                         let (last_reason, last_points, from_gate) = cs
                             .iterations
                             .last()
@@ -11859,6 +12189,116 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
                             false,
                             from_gate,
                         );
+                        if let Some(tid) = cs.producer_task_id.as_deref() {
+                            match graph_continue_status(
+                                &st,
+                                &graph,
+                                idx,
+                                tid,
+                                cs.producer_expected_round,
+                                &continue_request_id,
+                                &continue_task,
+                            ) {
+                                GraphContinue::Recorded(round) => {
+                                    st.graph_launching_steps.remove(&launch_key);
+                                    let suppress = graph.notify_policy
+                                        == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                                    adopt_convergence_next_produce_task_locked(
+                                        &mut graph,
+                                        idx,
+                                        &step_id,
+                                        cs.escalation_tier,
+                                        cs.current_iteration,
+                                        tid,
+                                        round,
+                                        suppress,
+                                        &st,
+                                        now,
+                                    );
+                                    dirty = true;
+                                    continue;
+                                }
+                                GraphContinue::Cancelled => {
+                                    st.graph_launching_steps.remove(&launch_key);
+                                    let step = &mut graph.steps[idx];
+                                    step.state = "cancelled".into();
+                                    step.finished_at = Some(now);
+                                    step.error = Some(cancelled_task_error(
+                                        &st.delegation_store,
+                                        tid,
+                                        "task_cancelled",
+                                    ));
+                                    if let Some(current) = step.convergence_state.as_mut() {
+                                        current.phase = "done".into();
+                                        current.outcome = Some("cancelled".into());
+                                    }
+                                    dirty = true;
+                                    continue;
+                                }
+                                GraphContinue::Unknown => {
+                                    st.graph_launching_steps.remove(&launch_key);
+                                    continue;
+                                }
+                                GraphContinue::Absent => {}
+                            }
+                        } else if !cs.iterations.last().is_some_and(|previous| {
+                            (cs.tier_escalated && previous.tier < cs.escalation_tier)
+                                || (graph.steps[idx].git_join_only
+                                    && previous.producer_task_id.is_none())
+                        }) {
+                            // Hors escalade ou jonction, l'absence du producteur est inexpliquée.
+                            st.graph_launching_steps.remove(&launch_key);
+                            continue;
+                        }
+                        let fallback_req_id = convergence_step_request_id(
+                            &graph.request_id,
+                            &step_id,
+                            cs.escalation_tier,
+                            cs.current_iteration,
+                            "produce-new",
+                        );
+                        let Ok(fallback) = st
+                            .delegation_store
+                            .find_task_id_by_owner_and_request_id(&graph.owner, &fallback_req_id)
+                        else {
+                            st.graph_launching_steps.remove(&launch_key);
+                            continue;
+                        };
+                        if let Some(tid) = fallback {
+                            st.graph_launching_steps.remove(&launch_key);
+                            let suppress =
+                                graph.notify_policy == GraphNotifyPolicy::OnGraphDoneOrFailure;
+                            adopt_convergence_next_produce_task_locked(
+                                &mut graph,
+                                idx,
+                                &step_id,
+                                cs.escalation_tier,
+                                cs.current_iteration,
+                                &tid,
+                                1,
+                                suppress,
+                                &st,
+                                now,
+                            );
+                            dirty = true;
+                            continue;
+                        }
+                        if cs.phase == "pending_produce" {
+                            let produce_is_frontier = step_is_frontier_launch(
+                                graph.steps[idx].model_tier,
+                                cs.escalation_tier,
+                                &graph.steps[idx].delegation,
+                            );
+                            if let Err(reason) =
+                                check_graph_budget(&graph, produce_is_frontier, now)
+                            {
+                                st.graph_launching_steps.remove(&launch_key);
+                                fail_step_budget_exhausted(&mut graph, idx, reason, now);
+                                dirty = true;
+                                continue;
+                            }
+                            consume_graph_budget(&mut graph, produce_is_frontier);
+                        }
                         let mut fallback_del = graph.steps[idx].delegation.clone();
                         // Appliquer les surcharges d'escalade sur tout lancement neuf du palier 1.
                         if cs.escalation_tier > 0
@@ -12486,7 +12926,10 @@ pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
             if graph.state != "running"
                 && !land_pending
                 && graph.on_complete_handoff.is_some()
-                && graph.handoff_receipt.is_none()
+                && graph.handoff_receipt.as_ref().is_none_or(|receipt| {
+                    receipt.status == "outcome_unknown"
+                        && now.saturating_sub(receipt.recorded_at) < 60
+                })
                 && maybe_dispatch_graph_handoff(&mut st, &mut graph, now, &mut controls)
             {
                 dirty = true;
@@ -13256,23 +13699,21 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                         Ok((exec_conn, guard)) => {
                             if let Some(ptid) = continue_task_id.as_deref() {
-                                let cont_resp = continue_graph_task_with_retry(
+                                match continue_graph_task_with_retry(
                                     &exec_conn,
-                                    ptid.to_string(),
+                                    &graph_snapshot,
+                                    idx,
+                                    None,
+                                    ptid,
                                     continue_request_id,
                                     continue_task,
-                                    graph_snapshot.attested_permissions.clone(),
                                     &state_bg,
-                                );
-                                if let DaemonToWrapper::NativeDelegationResult { result } =
-                                    cont_resp
-                                    && result["status"] != "refused"
-                                {
-                                    let round = result["round"]
-                                        .as_u64()
-                                        .map(|r| r as u32)
-                                        .unwrap_or(iteration as u32);
-                                    continued = Some((ptid.to_string(), round));
+                                ) {
+                                    GraphContinue::Recorded(round) => {
+                                        continued = Some((ptid.to_owned(), round));
+                                    }
+                                    GraphContinue::Absent => {}
+                                    GraphContinue::Cancelled | GraphContinue::Unknown => return,
                                 }
                             }
                             if continued.is_none() {
@@ -13309,43 +13750,27 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                         && current.steps[pos]
                             .convergence_state
                             .as_ref()
-                            .is_some_and(|cs| cs.phase == "launching_produce")
+                            .is_some_and(|cs| {
+                                cs.phase == "launching_produce"
+                                    && cs.current_iteration == iteration
+                                    && cs.escalation_tier == tier
+                                    && cs.producer_task_id == continue_task_id
+                            })
                     {
                         let now = unix_timestamp();
                         if let Some((ptid, expected_round)) = continued {
-                            current.steps[pos].task_id = Some(ptid.clone());
-                            let prod_engine = current.steps[pos].delegation.engine.clone();
-                            let prod_model = current.steps[pos].delegation.model.clone();
-                            if let Some(cs) = current.steps[pos].convergence_state.as_mut() {
-                                cs.phase = "producing".into();
-                                cs.producer_task_id = Some(ptid.clone());
-                                cs.producer_expected_round = expected_round;
-                                cs.verifier_task_id = None;
-                                cs.iterations.push(NativeGraphConvergenceIteration {
-                                    iteration,
-                                    tier: cs.escalation_tier,
-                                    producer_task_id: Some(ptid),
-                                    producer_round: expected_round,
-                                    producer_commit: None,
-                                    producer_engine: prod_engine,
-                                    producer_model: prod_model,
-                                    gate_passed: None,
-                                    gate_exit_code: None,
-                                    gate_timed_out: false,
-                                    gate_duration_ms: None,
-                                    gate_output_excerpt: None,
-                                    verifier_task_id: None,
-                                    verifier_engine: None,
-                                    verifier_model: None,
-                                    verifier_orthogonal: None,
-                                    verdict: None,
-                                    reason: None,
-                                    blocking_points: Vec::new(),
-                                    blocking_fingerprint: None,
-                                    started_at: Some(now),
-                                    finished_at: None,
-                                });
-                            }
+                            adopt_convergence_next_produce_task_locked(
+                                &mut current,
+                                pos,
+                                &step_id,
+                                tier,
+                                iteration,
+                                &ptid,
+                                expected_round,
+                                suppress,
+                                &st,
+                                now,
+                            );
                         } else if let Some(response) = fallback_response {
                             match response {
                                 DaemonToWrapper::NativeDelegationResult { result }
@@ -13360,6 +13785,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                         tier,
                                         iteration,
                                         &new_tid,
+                                        1,
                                         suppress,
                                         &st,
                                         now,
@@ -13391,6 +13817,7 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                                             tier,
                                             iteration,
                                             &existing_tid,
+                                            1,
                                             suppress,
                                             &st,
                                             now,
@@ -13482,21 +13909,21 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                     match prepare_exec_conn(&graph_snapshot, &exec_tag, &state_bg) {
                         Ok((exec_conn, guard)) => {
                             if let Some(tid) = continue_task_id.as_deref() {
-                                let cont_resp = continue_graph_task_with_retry(
+                                match continue_graph_task_with_retry(
                                     &exec_conn,
-                                    tid.to_string(),
+                                    &graph_snapshot,
+                                    idx,
+                                    Some((item_index, slot_id)),
+                                    tid,
                                     continue_request_id,
                                     continue_task,
-                                    graph_snapshot.attested_permissions.clone(),
                                     &state_bg,
-                                );
-                                if let DaemonToWrapper::NativeDelegationResult { result } =
-                                    cont_resp
-                                    && result["status"] != "refused"
-                                {
-                                    let round =
-                                        result["round"].as_u64().map(|r| r as u32).unwrap_or(2);
-                                    continued = Some((tid.to_string(), round));
+                                ) {
+                                    GraphContinue::Recorded(round) => {
+                                        continued = Some((tid.to_owned(), round));
+                                    }
+                                    GraphContinue::Absent => {}
+                                    GraphContinue::Cancelled | GraphContinue::Unknown => return,
                                 }
                             }
                             if continued.is_none() {
@@ -13534,23 +13961,14 @@ fn dispatch_graph_job(state: &Arc<Mutex<DaemonState>>, job: GraphLaunchJob) {
                             .map_state
                             .as_ref()
                             .and_then(|ms| ms.items.get(item_index))
-                            .is_some_and(|it| it.state == "launching")
+                            .is_some_and(|it| {
+                                it.state == "launching" && it.worker_slot == Some(slot_id)
+                            })
                     {
                         let now = unix_timestamp();
                         if let Some((tid, expected_round)) = continued {
                             if let Some(ms) = current.steps[pos].map_state.as_mut() {
-                                if let Some(it) = ms.items.get_mut(item_index) {
-                                    it.state = "running".into();
-                                    it.task_id = Some(tid.clone());
-                                    it.expected_round = expected_round;
-                                    it.reused_worker = true;
-                                }
-                                if let Some(slot) =
-                                    ms.worker_slots.iter_mut().find(|s| s.slot_id == slot_id)
-                                {
-                                    slot.task_id = Some(tid);
-                                }
-                                ms.reused_worker_hits = ms.reused_worker_hits.saturating_add(1);
+                                adopt_map_continue(ms, item_index, tid, expected_round);
                             }
                         } else if let Some(response) = fallback_response {
                             match response {
@@ -18828,6 +19246,101 @@ mod tests {
     }
 
     #[test]
+    fn continuite380_handoff_reconciles_original_delivery_after_restart_without_resending() {
+        let (mut st, _config) =
+            super::super::presence_tests::state_with_registered_agent("graph-handoff-380");
+        let mut graph = graph332(vec![]);
+        graph.state = "completed".into();
+        graph.notice_sent = true;
+        graph.on_complete_handoff = Some(GraphSpecialistHandoff {
+            role_id: "specialiste".into(),
+            project_id: None,
+            message: None,
+            include_blackboard: false,
+            include_commits: false,
+            on_states: vec!["completed".into()],
+        });
+        let now = unix_timestamp();
+        let mut msg = bridget_core::BridgetMessage::new(&graph.owner, "dest", "bilan");
+        msg.id = format!("native-graph-handoff-{}", graph.graph_id);
+        msg.reply = false;
+        let key = IdempotencyKey::new(
+            crate::communication::issuer_scope(&graph.graph_id),
+            OperationKind::Send,
+            &msg.id,
+        )
+        .unwrap();
+        let message_bytes = serde_json::to_vec(&msg).unwrap();
+        st.idempotency
+            .reserve(&key, &message_bytes, now, 300, now, 0)
+            .unwrap();
+        st.idempotency
+            .begin_send_delivery(
+                &key,
+                &SendDelivery {
+                    delivery_id: "remise-380".into(),
+                    recipient_instance_id: "instance-380".into(),
+                    delivery_generation: 1,
+                    expires_at: now + 300,
+                    message_bytes,
+                },
+            )
+            .unwrap();
+        // Coupure juste avant l'enregistrement du reçu dans le graphe.
+        let mut controls = vec![];
+        assert!(maybe_dispatch_graph_handoff(
+            &mut st,
+            &mut graph,
+            now,
+            &mut controls
+        ));
+        let receipt = graph.handoff_receipt.as_ref().unwrap();
+        assert_eq!(receipt.status, "outcome_unknown");
+        assert_eq!(receipt.message_id.as_deref(), Some(msg.id.as_str()));
+        assert_eq!(receipt.specialist_agent_id.as_deref(), Some("dest"));
+        assert!(!maybe_dispatch_graph_handoff(
+            &mut st,
+            &mut graph,
+            now,
+            &mut controls
+        ));
+        assert!(controls.is_empty());
+        st.delegation_store.save_graph(&graph).unwrap();
+        st.idempotency
+            .acknowledge_send_delivery("remise-380", "instance-380", 1)
+            .unwrap();
+        let mut restored = st
+            .delegation_store
+            .get_graph(&graph.graph_id)
+            .unwrap()
+            .unwrap();
+        assert!(maybe_dispatch_graph_handoff(
+            &mut st,
+            &mut restored,
+            now + 1,
+            &mut controls
+        ));
+        assert_eq!(restored.handoff_receipt.unwrap().status, "delivered");
+        assert!(controls.is_empty());
+        st.graph_exec_identities.insert(
+            "owner".into(),
+            (graph.owner.clone(), graph.owner_instance.clone(), None),
+        );
+        let state = Arc::new(Mutex::new(st));
+        assert_eq!(
+            handle_status("owner", &graph.graph_id, None, &state)["handoff_receipt"]["status"],
+            "delivered"
+        );
+        let st = state.lock().unwrap();
+        let saved = st
+            .delegation_store
+            .get_graph(&graph.graph_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.handoff_receipt.unwrap().status, "delivered");
+    }
+
+    #[test]
     fn pre_timeout_lead_and_compact_parent_notice_and_graph_handoff() {
         // 1) Fenêtre de pré-alerte douce avant timeout (Priorité 1)
         assert_eq!(crate::delegation::pre_timeout_warning_lead_secs(120), None);
@@ -20556,6 +21069,283 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    fn lost_continue_receipt(map: bool) -> (Arc<Mutex<DaemonState>>, NativeGraphRecord) {
+        let (st, _config) =
+            super::super::presence_tests::state_with_registered_agent("graph-380-continue");
+        let mut graph = admission_graph("running", (!map).then_some("origine"));
+        graph.state = "running".into();
+        graph.budget = Some(GraphBudget {
+            max_total_rounds: Some(2),
+            max_frontier_rounds: None,
+            max_duration_secs: None,
+        });
+        graph.budget_usage.total_rounds_used = 2;
+        let step = &mut graph.steps[0];
+        step.finished_at = None;
+        let (request_id, task) = if map {
+            let spec = GraphMapSpec {
+                items: vec!["a".into(), "b".into()],
+                max_concurrency: 2,
+                reuse_workers: true,
+                fail_fast: false,
+            };
+            let mut ms = init_map_state(&spec);
+            // Le premier poste libre n'est pas celui qui a accepté la suite.
+            ms.worker_slots[1].task_id = Some("origine".into());
+            ms.worker_slots[1].rounds_completed = 1;
+            ms.worker_slots[1].busy = true;
+            ms.items[0].state = "completed".into();
+            ms.items[0].task_id = Some("origine".into());
+            ms.items[0].worker_slot = Some(1);
+            ms.items[1].state = "launching".into();
+            ms.items[1].worker_slot = Some(1);
+            step.map_state = Some(ms);
+            step.map = Some(spec);
+            (
+                map_item_request_id(&graph.request_id, &step.step_id, 1, "cont"),
+                build_map_item_task(&step.delegation.task, "b", 1, 2, true),
+            )
+        } else {
+            step.convergence = serde_json::from_value(json!({
+                "max_iterations": 3,
+                "verify": {"request_id": "", "task": "relire", "cwd": "/tmp/demo"}
+            }))
+            .unwrap();
+            step.convergence_state = serde_json::from_value(json!({
+                "current_iteration": 2, "max_iterations": 3, "stop_on_stagnation": true,
+                "phase": "launching_produce", "producer_task_id": "origine",
+                "producer_expected_round": 1,
+                "iterations": [{"iteration": 1, "producer_task_id": "origine", "reason": "revoir"}]
+            }))
+            .unwrap();
+            (
+                convergence_step_request_id(&graph.request_id, &step.step_id, 0, 2, "produce"),
+                build_producer_revision_task(
+                    &step.step_id,
+                    0,
+                    2,
+                    3,
+                    "revoir",
+                    &[],
+                    &step.delegation.task,
+                    false,
+                    false,
+                ),
+            )
+        };
+        let mut origin = crate::delegation::lineage_test_task(
+            "origine",
+            &graph.owner,
+            "inst-g",
+            "inst-g",
+            "enfant",
+            None,
+            "result_available",
+            10,
+        );
+        origin.guarded = true;
+        origin.result_sent = true;
+        origin.idle_deadline_at = Some(100);
+        let store = &st.delegation_store;
+        store.insert(&origin, "req-origine", b"c").unwrap();
+        store
+            .bind_graph_step_task("origine", &graph.graph_id, &step.step_id, true)
+            .unwrap();
+        store.save_graph(&graph).unwrap();
+        let canonical = serde_json::to_vec(&NativeDelegationRequest::Continue {
+            task_id: "origine".into(),
+            request_id: request_id.clone(),
+            task: task.clone(),
+            brief: None,
+            desktop_default_request: None,
+        })
+        .unwrap();
+        store
+            .begin_round(
+                "origine",
+                1,
+                || 20,
+                crate::delegation::RoundRecord {
+                    request_id,
+                    desktop_default_request: None,
+                    round: 2,
+                    digest: format!("{:x}", Sha256::digest(canonical)),
+                },
+                "suite",
+                &task,
+            )
+            .unwrap();
+        (Arc::new(Mutex::new(st)), graph)
+    }
+
+    #[test]
+    fn spec380_map_recovers_continue_on_original_slot_once() {
+        let (state, graph) = lost_continue_receipt(true);
+        for _ in 0..2 {
+            tick(&state);
+            let st = state.lock().unwrap();
+            let saved = st
+                .delegation_store
+                .get_graph(&graph.graph_id)
+                .unwrap()
+                .unwrap();
+            let ms = saved.steps[0].map_state.as_ref().unwrap();
+            assert_eq!(ms.items[1].state, "running");
+            assert_eq!(ms.items[1].task_id.as_deref(), Some("origine"));
+            assert_eq!(ms.items[1].worker_slot, Some(1));
+            assert_eq!(ms.items[1].expected_round, 2);
+            assert!(ms.items[1].reused_worker && ms.worker_slots[1].busy);
+            assert!(!ms.worker_slots[0].busy);
+            assert_eq!(ms.reused_worker_hits, 1);
+            assert_eq!(saved.budget_usage.total_rounds_used, 2);
+        }
+    }
+
+    #[test]
+    fn spec380_convergence_recovers_continue_once() {
+        let (state, graph) = lost_continue_receipt(false);
+        for _ in 0..2 {
+            tick(&state);
+            let st = state.lock().unwrap();
+            let saved = st
+                .delegation_store
+                .get_graph(&graph.graph_id)
+                .unwrap()
+                .unwrap();
+            let cs = saved.steps[0].convergence_state.as_ref().unwrap();
+            assert_eq!(cs.phase, "producing");
+            assert_eq!(cs.producer_task_id.as_deref(), Some("origine"));
+            assert_eq!(cs.producer_expected_round, 2);
+            assert_eq!(cs.iterations.len(), 2);
+            assert_eq!(cs.iterations[1].producer_round, 2);
+            assert_eq!(saved.budget_usage.total_rounds_used, 2);
+        }
+    }
+
+    #[test]
+    fn spec380_map_unverified_continue_keeps_its_slot_and_budget() {
+        for defect in ["task", "owner", "graph", "step", "key", "digest", "round"] {
+            let (state, graph) = lost_continue_receipt(true);
+            {
+                let st = state.lock().unwrap();
+                let store = &st.delegation_store;
+                let mut task = store.get("origine").unwrap().unwrap();
+                match defect {
+                    "task" => {
+                        let mut saved = graph.clone();
+                        saved.steps[0].map_state.as_mut().unwrap().worker_slots[1].task_id =
+                            Some("absent".into());
+                        store.save_graph(&saved).unwrap();
+                    }
+                    "owner" => {
+                        let mut saved = graph.clone();
+                        saved.owner = "autre".into();
+                        store.save_graph(&saved).unwrap();
+                    }
+                    "graph" => store
+                        .bind_graph_step_task("origine", "autre", &graph.steps[0].step_id, true)
+                        .unwrap(),
+                    "step" => store
+                        .bind_graph_step_task("origine", &graph.graph_id, "autre", true)
+                        .unwrap(),
+                    "key" => task.rounds[0].request_id.push('x'),
+                    "digest" => task.rounds[0].digest.push('x'),
+                    _ => task.rounds[0].round = 3,
+                }
+                store.save(&task).unwrap();
+            }
+            tick(&state);
+            let st = state.lock().unwrap();
+            let saved = st
+                .delegation_store
+                .get_graph(&graph.graph_id)
+                .unwrap()
+                .unwrap();
+            let ms = saved.steps[0].map_state.as_ref().unwrap();
+            assert_eq!(ms.items[1].state, "launching", "{defect}");
+            assert!(ms.worker_slots[1].busy);
+            assert_eq!(ms.reused_worker_hits, 0);
+            assert_eq!(saved.budget_usage.total_rounds_used, 2);
+        }
+    }
+
+    #[test]
+    fn spec380_cancelled_origin_never_starts_a_replacement() {
+        for map in [true, false] {
+            let (state, graph) = lost_continue_receipt(map);
+            {
+                let st = state.lock().unwrap();
+                let store = &st.delegation_store;
+                let mut origin = store.get("origine").unwrap().unwrap();
+                origin.rounds.clear();
+                origin.round = 1;
+                origin.state = "cancelled".into();
+                store.save(&origin).unwrap();
+            }
+            tick(&state);
+            let st = state.lock().unwrap();
+            let saved = st
+                .delegation_store
+                .get_graph(&graph.graph_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.budget_usage.total_rounds_used, 2);
+            if map {
+                assert_eq!(
+                    saved.steps[0].map_state.as_ref().unwrap().items[1].state,
+                    "cancelled"
+                );
+            } else {
+                assert_eq!(saved.steps[0].state, "cancelled");
+            }
+        }
+    }
+
+    #[test]
+    fn spec380_continue_needs_proof_before_replacement() {
+        let (state, graph) = lost_continue_receipt(false);
+        let st = state.lock().unwrap();
+        let store = &st.delegation_store;
+        let mut origin = store.get("origine").unwrap().unwrap();
+        let request_id = origin.rounds[0].request_id.clone();
+        let task = origin.round_body.clone().unwrap();
+        let read = || graph_continue_status(&st, &graph, 0, "origine", 1, &request_id, &task);
+        // Une erreur de vue après l'écriture ne permet pas de lancer un remplaçant.
+        assert_eq!(read(), GraphContinue::Recorded(2));
+        origin.rounds.clear();
+        origin.round = 1;
+        for (state, expected) in [
+            ("working", GraphContinue::Unknown),
+            ("failed", GraphContinue::Unknown),
+            ("cancelling", GraphContinue::Cancelled),
+            ("cancelled", GraphContinue::Cancelled),
+            ("result_available", GraphContinue::Absent),
+        ] {
+            origin.state = state.into();
+            store.save(&origin).unwrap();
+            assert_eq!(read(), expected);
+        }
+        for code in [
+            "admission_pending",
+            "round_in_progress",
+            "envelope_mismatch",
+            "task_unavailable",
+            "storage_unavailable",
+            "referent_paused",
+        ] {
+            assert!(!continue_allows_replacement(Some(code)));
+        }
+        assert!(!continue_allows_replacement(None));
+        assert!(continue_allows_replacement(Some("keep_alive_ended")));
+        assert!(continue_allows_replacement(Some("round_limit")));
+        // Un arrêt humain demandé après la première réponse ne modifie pas
+        // nécessairement l'état result_available de la tâche.
+        store
+            .human_cancel(&graph.owner, "origine", "stop-380")
+            .unwrap();
+        assert_eq!(read(), GraphContinue::Cancelled);
     }
 
     #[test]
@@ -23456,6 +24246,90 @@ mod tests {
     }
 
     #[test]
+    fn continuite380_legacy_admission_blocks_quota_reroute_without_timestamp() {
+        let (st, _config) =
+            super::super::presence_tests::state_with_registered_agent("graph-legacy-380");
+        let mut graph = admission_graph("running", Some("controle"));
+        let mut task = crate::delegation::lineage_test_task(
+            "controle",
+            &graph.owner,
+            "inst-g",
+            "inst-g",
+            "child",
+            None,
+            "failed",
+            10,
+        );
+        task.error = Some("usage_limit".into());
+        graph.steps[0].delegation.engine = None;
+        graph.steps[0].delegation.tier = Some(bridget_transport::protocol::CapabilityClass::A);
+        let original = graph.steps[0].delegation.request_id.clone();
+        st.delegation_store.insert(&task, &original, b"c").unwrap();
+        st.store
+            .create_request(&task.mission, &task.owner, &task.child, 120)
+            .unwrap();
+        let (changed, cancels) = sync_steps_from_tasks(&st, &mut graph, 200);
+        assert!(changed && cancels.is_empty());
+        assert_eq!(graph.steps[0].state, "failed");
+        assert_eq!(graph.steps[0].delegation.request_id, original);
+        assert_eq!(graph.steps[0].task_id.as_deref(), Some("controle"));
+    }
+
+    #[test]
+    fn continuite380_quota_preserves_route_when_work_cannot_be_excluded() {
+        let mut step = item332("controle");
+        step.delegation.tier = Some(bridget_transport::protocol::CapabilityClass::A);
+        step.delegation.engine = None;
+        step.task_id = Some("controle".into());
+        step.state = "running".into();
+        let mut task = crate::delegation::lineage_test_task(
+            "controle", "owner", "inst", "inst", "child", None, "failed", 10,
+        );
+        task.error = Some("usage_limit".into());
+        task.cleanup_done = true;
+        let check = |task: &crate::delegation::Task| {
+            let mut candidate = step.clone();
+            assert!(!try_schedule_flex_step_quota_failover(&mut candidate, task));
+            assert_eq!(candidate.delegation.request_id, step.delegation.request_id);
+            assert_eq!(candidate.task_id, step.task_id);
+        };
+        task.mission_issued_at = Some(11);
+        check(&task);
+        task.workspace = Some(crate::delegation::WorkspaceRecord {
+            strategy: crate::delegation::WorkspaceStrategy::Worktree,
+            commit_view: None,
+            state: crate::delegation::WorkspaceState::Kept,
+            toplevel: "/tmp".into(),
+            path: "/tmp/controle".into(),
+            branch: "controle".into(),
+            base_commit: "1".repeat(40),
+            head_commit: None,
+            branch_commit: None,
+            head_on_branch: Some(true),
+            commit_count: Some(0),
+            commits: vec![],
+            truncated: false,
+            dirty: Some(false),
+        });
+        task.workspace_report_mission = Some(task.mission.clone());
+        check(&task);
+        task.workspace.as_mut().unwrap().head_commit = Some("1".repeat(40));
+        // Un arbre propre n'exclut pas un effet externe de la mission émise.
+        check(&task);
+        task.mission_issued_at = None;
+        task.workspace.as_mut().unwrap().dirty = Some(true);
+        check(&task);
+        task.workspace.as_mut().unwrap().dirty = Some(false);
+        task.workspace_report_mission = Some("mission-ancienne".into());
+        check(&task);
+        task.workspace_report_mission = Some(task.mission.clone());
+        task.result = Some("déjà fait".into());
+        check(&task);
+        task.result = None;
+        assert!(try_schedule_flex_step_quota_failover(&mut step, &task));
+    }
+
+    #[test]
     fn spec497_soft_pinned_step_fails_over_to_another_engine_on_usage_limit() {
         let mut task = crate::delegation::lineage_test_task(
             "t-497", "o", "i", "i", "c-497", None, "failed", 10,
@@ -23508,10 +24382,19 @@ mod tests {
         // Depuis 6bc410b7 : un pin souple moteur/modele ne change jamais de fournisseur
         // sans `quota_fallback_authorized=true`.
         let mut unauthorized = mk(&d);
+        unauthorized.delegation.request_id = "lot-497".into();
         assert!(!try_schedule_flex_step_quota_failover(
             &mut unauthorized,
             &task
         ));
+        assert_eq!(unauthorized.delegation.request_id, "lot-497");
+        let mut fixed_host = mk(&d);
+        fixed_host.delegation.machine_id = Some("cartae".into());
+        assert!(!try_schedule_flex_step_quota_failover(
+            &mut fixed_host,
+            &task
+        ));
+        assert_eq!(fixed_host.delegation.machine_id.as_deref(), Some("cartae"));
         d.quota_fallback_authorized = Some(true);
         let mut step = mk(&d);
         assert!(try_schedule_flex_step_quota_failover(&mut step, &task));
@@ -23567,6 +24450,10 @@ mod tests {
             &mut hosted_unauthorized,
             &task
         ));
+        assert_eq!(
+            hosted_unauthorized.delegation.request_id,
+            hosted_step.delegation.request_id
+        );
         hosted_step.delegation.quota_fallback_authorized = Some(true);
         assert!(try_schedule_flex_step_quota_failover(
             &mut hosted_step,

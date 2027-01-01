@@ -7,7 +7,8 @@ import { homedir } from 'node:os'
 import { vaultHost } from './vault-host.mjs'
 import { BrowserHub } from './browser.mjs'
 import { allowPilots } from './browser-agent.mjs'
-import { randomUUID } from 'node:crypto'
+import { createHash,randomUUID } from 'node:crypto'
+import { checkPieceSize,downloadSize } from '../renderer/piece-limits.mjs'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { lstatSync, readFileSync, rmSync, chmodSync } from 'node:fs'
 import { once } from 'node:events'
@@ -638,15 +639,28 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
         requireThat(bytes.length===row.size&&bytes.length<35*1024,'Aperçu incomplet.')
         return {name:row.name,mime:row.mime,size:bytes.length,digest:row.digest,thumb:Boolean(row.thumb),width:row.width||0,bytes}
       }
-      const parts=[]
+      const parts=[],hash=createHash('sha256')
+      const changed='Original incomplet ou modifié. Vérifiez la pièce sur le poste du fil.'
       let offset=0,size=null,meta=null
       do{
         const row=await mesh.call(wanted,{name:'pieceData',params:{id:projectId,file,offset,_expectedStation:wanted}},device||'desktop')
+        requireThat(typeof row?.data==='string'&&typeof row.name==='string'&&typeof row.mime==='string',changed)
+        if(!meta){
+          meta=row
+          size=row.size??Buffer.byteLength(row.data,'base64')
+          checkPieceSize(row.name,size,row.mime)
+          requireThat(!row.mime.startsWith('image/')||/^[a-f0-9]{64}$/.test(row.digest),changed)
+        }
+        const length=row.offset===undefined?size:Math.min(size-offset,downloadSize)
+        requireThat((row.offset??0)===offset&&(row.size??size)===size&&row.name===meta.name&&
+          row.mime===meta.mime&&row.digest===meta.digest&&row.data.length===4*Math.ceil(length/3),changed)
         const chunk=Buffer.from(row.data,'base64')
-        if(!meta){meta=row;size=row.size??chunk.length}
+        requireThat(chunk.length===length&&chunk.toString('base64')===row.data,changed)
+        hash.update(chunk)
         parts.push(chunk)
         offset+=chunk.length
       }while(offset<size)
+      requireThat(offset===size&&(meta.digest==null||hash.digest('hex')===meta.digest),changed)
       const bytes=Buffer.concat(parts)
       return {name:meta.name,mime:meta.mime,size:bytes.length,digest:meta.digest||'',thumb:false,width:0,bytes}
     }

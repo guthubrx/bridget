@@ -60,3 +60,12 @@ test('la prise en charge et le départ de la mission ont des états distincts',(
   assert.equal(messageCaption({kind:'mission',phase:'cancelled'}),'Arrêt confirmé')
   assert.equal(messageCaption({kind:'mission',phase:'working',details:{turnObserved:true}}),'En cours')
 })
+
+test('continuité 380 : le motif d’attente et les dates confirmées restent visibles',()=>{
+  const job={phase:'paused',details:{quotaWait:true,resumesAt:Math.floor(Date.now()/1000)+3600}}
+  assert.match(messageCaption(job),/Reprise prévue/)
+  job.details.resumesAt=0
+  assert.doesNotMatch(messageCaption(job),/Reprise prévue/)
+  assert.match(heldCaption({agentMail:{}},{queueOnly:true}),/fin du tour/)
+  assert.match(heldCaption({agentMail:{},steer_id:'tentative'},{}),/Rappel non transmis/)
+})

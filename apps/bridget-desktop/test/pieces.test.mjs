@@ -6,7 +6,7 @@ import {readFileSync,mkdtempSync,rmSync,statSync,existsSync,writeFileSync,chmodS
 import {tmpdir} from 'node:os'
 import {Actions} from '../main/actions.mjs'
 import {localHost} from '../main/bridge.mjs'
-import {Workspace} from '../main/workspace.mjs'
+import {Workspace,exportPiece} from '../main/workspace.mjs'
 import {Store} from '../main/store.mjs'
 import {join} from 'node:path'
 import {PieceUploads} from '../main/piece-uploads.mjs'
@@ -110,6 +110,54 @@ function sample(t,options={}){
   return {actions,workspace,store,target,bridge,p,a,f,calls,message}
 }
 const references=body=>JSON.parse(body.split('\n').at(-1))
+
+test('380 - la remise conserve les noms et le lien Kairn, une seule copie privée vérifiée sans synchronisation',async t=>{
+  const {workspace:w,p,actions,calls,message,store}=sample(t)
+  const bytes=Buffer.alloc(partSize+31,18)
+  bytes.writeUInt32BE(0x89504e47)
+  const [first,again]=await Promise.all(['t3:a','t3:b'].map(key=>w.saveBytes(p,'Vue.png',bytes,key)))
+  assert.equal(first.id,again.id)
+  const other=store.project(join(p.root,'autre'))
+  const isolated=await w.saveBytes(other,'Vue.png',bytes)
+  assert.notEqual(first.id,isolated.id)
+  await assert.rejects(w.pieceBinary(p,isolated.id),/autre projet/)
+  const alias=await w.saveBytes(p,'Vue détaillée.png',bytes)
+  const link='https://roadmap.cartae.app/#exemple/connaissances/piece:'+sha(bytes)
+  w.delivery.availableBytes=async()=>bytes.length
+  await actions.send(message([first,alias],link))
+  assert.equal(calls.length,1)
+  const body=calls[0].args.body
+  assert.ok(body.includes(link)&&Buffer.byteLength(body)<2048)
+  const refs=references(body)
+  assert.deepEqual(refs.map(r=>r.nom),[first.name,alias.name])
+  assert.equal(refs[0].chemin,refs[1].chemin)
+  assert.equal(refs[0].sha256,sha(bytes))
+  assert.equal(refs[1].sha256,sha(bytes))
+  assert.equal(refs[0].octets,bytes.length)
+  assert.deepEqual(readFileSync(refs[0].chemin),bytes)
+  assert.equal(readdirSync(w.delivery.dir).length,1)
+  const [next]=await w.content(p,[first],false)
+  await w.deliverParts([next],w.delivery.host,()=>true)
+  assert.notEqual(next.reference.chemin,refs[0].chemin)
+})
+
+test('380 - la seconde référence contrôle encore l’autorisation et l’intégrité avant utilisation',async t=>{
+  const {workspace:w,p}=sample(t)
+  const bytes=Buffer.alloc(256,77)
+  const file=await w.saveBytes(p,'Vue.png',bytes)
+  const alias=await w.saveBytes(p,'Autre.png',bytes)
+  const parts=await w.content(p,[file,alias],false)
+  await assert.rejects(w.deliverParts(parts,w.delivery.host,()=>!parts[0].reference),/changé/)
+  assert.ok(parts[0].reference&&!parts[1].reference)
+  const info=await w.piece(p,alias.id,true)
+  assert.equal(info.digest,sha(bytes))
+  const dest=join(w.dir,'copie.png')
+  writeFileSync(join(w.dir,alias.id),Buffer.alloc(bytes.length))
+  await assert.rejects(exportPiece(w.dir,alias.id,alias.size,dest,info.digest))
+  assert.equal(existsSync(dest),false)
+  await assert.rejects(w.deliverParts(parts,w.delivery.host,()=>true),/modifiée/)
+  assert.ok(!parts[1].reference)
+})
 
 test('photographie de 32 Mio et grand texte envoyés une seule fois à un contact, jamais dans le corps limité à 64 Kio',async t=>{
   const {actions,workspace:w,store,p,a,f,calls,message}=sample(t)

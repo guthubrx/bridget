@@ -306,6 +306,7 @@ export function terminalCache(owner,station,thread){
   if(!owner||!station||!isCacheableThread(thread))return null
   const key=source=>'terminal-v1:'+JSON.stringify([thread.id,source])
   return {
+    scope:JSON.stringify([owner,station,thread.id]),
     async read(source){
       const row=await readCachedThread(owner,station,key(source))
       if(row?.id===key(source)&&typeof row.cursor==='string'&&row.cursor&&
@@ -316,7 +317,10 @@ export function terminalCache(owner,station,thread){
     save(source,data){
       const id=key(source)
       if(JSON.stringify(data).length>2*1024*1024)return deleteCachedThread(owner,station,id)
-      return writeCachedThread(owner,station,{id,...data})
+      // Figer la dernière ligne avant que la page suivante complète un fragment.
+      const events=data.events.slice()
+      if(events.length)events[events.length-1]={...events.at(-1)}
+      return writeCachedThread(owner,station,{id,...data,events})
     },
     clear:source=>deleteCachedThread(owner,station,key(source))
   }

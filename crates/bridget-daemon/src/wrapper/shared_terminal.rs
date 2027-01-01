@@ -3,7 +3,7 @@ use super::{managed_adapter_environment, socket_path};
 use crate::codex_interactive::{Launch, NativeTui};
 use crate::environment::{ensure_private_directory, validate_state_file};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
@@ -65,6 +65,40 @@ struct Binding {
     name: Option<String>,
     instance: String,
     state: PathBuf,
+}
+
+// Le service réserve le fil avant de démarrer le moteur. Une seconde fenêtre
+// peut donc trouver le verrou alors que l'inscription est encore vide.
+fn await_binding(file: &mut File, limit: Duration) -> Result<Binding, Error> {
+    let start = std::time::Instant::now();
+    let mut bytes = Vec::new();
+    let mut announced = false;
+    loop {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => (),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+            Ok(()) => return Err("le service de ce fil est arrêté".into()),
+        }
+        file.rewind()?;
+        bytes.clear();
+        file.take(65537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65536 {
+            return Err("inscription du terminal trop volumineuse".into());
+        }
+        match serde_json::from_slice(&bytes) {
+            Ok(binding) => return Ok(binding),
+            Err(e) if e.is_eof() => (),
+            Err(_) => return Err("inscription du terminal invalide".into()),
+        }
+        if start.elapsed() >= limit {
+            return Err("le fil est encore réservé mais sa connexion reste à confirmer. Aucune autre session lancée".into());
+        }
+        if !announced {
+            announced = true;
+            eprintln!("Ouverture déjà en cours. Connexion au même fil…");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub(super) struct Service {
@@ -180,15 +214,7 @@ pub(super) fn open(launch: &Launch, explicit: Option<&str>, binary: &str) -> Res
     let thread = line.trim();
     let _ = child.try_wait();
     let mut file = record(thread)?;
-    match file.try_lock() {
-        Err(TryLockError::WouldBlock) => (),
-        Err(TryLockError::Error(e)) => return Err(e.into()),
-        Ok(()) => return Err("le service de ce fil est arrêté".into()),
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let binding: Binding = serde_json::from_slice(&bytes)
-        .map_err(|_| "ouverture du fil déjà en cours, reprenez-le après son inscription")?;
+    let binding = await_binding(&mut file, Duration::from_secs(35))?;
     if explicit.is_some_and(|id| id != binding.agent)
         || launch
             .display_name
@@ -244,4 +270,48 @@ pub(super) fn open(launch: &Launch, explicit: Option<&str>, binary: &str) -> Res
     }
     let _ = child.try_wait();
     result.map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reservation() -> (File, File) {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let host = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let reader = File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        host.try_lock().unwrap();
+        (host, reader)
+    }
+
+    #[test]
+    fn terminal_joins_during_publication() {
+        let (mut host, mut reader) = reservation();
+        host.write_all(b"{").unwrap();
+        let publisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(75));
+            host.write_all(br#""socket":"s","agent":"a","instance":"i","state":"d"}"#)
+                .unwrap();
+            host
+        });
+        let binding = await_binding(&mut reader, Duration::from_secs(2)).unwrap();
+        assert_eq!(binding.agent, "a");
+        drop(publisher.join().unwrap());
+        assert!(await_binding(&mut reader, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn terminal_never_steals_a_slow_or_invalid_reservation() {
+        let (mut host, mut reader) = reservation();
+        assert!(await_binding(&mut reader, Duration::ZERO).is_err());
+        host.write_all(b"invalid").unwrap();
+        assert!(await_binding(&mut reader, Duration::ZERO).is_err());
+        assert!(matches!(reader.try_lock(), Err(TryLockError::WouldBlock)));
+    }
 }

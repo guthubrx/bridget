@@ -64,7 +64,7 @@ test('aucune ouverture par nom, adresse fournie ou réponse ambiguë',async()=>{
 })
 test('un terminal du projet expose le texte des échanges, jamais les sorties ni la réflexion privée',async()=>{
   const {b,read,p,a}=fixture()
-  const present={agent_id:a.address,communication_project:{root:p.root,host:localHost},mode:'cli',state:'busy',host:localHost,transport:'unix'}
+  const present={agent_id:a.address,communication_project:{root:p.root,host:localHost},mode:'cli',state:'busy',host:localHost,transport:'unix',connection_id:'active'}
   b.rosterRows=async()=>[present]
   b.read=async(_,args)=>args[1]==='history'?{agent:a.address,unassigned:true}:{agent:a.address,complete:true,entries:[
     {seq:1,event:'turn_start',payload:{from:'human',body:'Bonjour'}},
@@ -112,7 +112,7 @@ test('un refus ne permet ni recherche globale ni accès au journal brut',async()
 test('les heures et le tour humain suivent la pagination sans lire une autre session du terminal',async()=>{
   const {b,read,p,a}=fixture()
   b.rosterRows=async()=>[{agent_id:a.address,communication_project:{root:p.root,host:localHost},
-    mode:'cli',state:'busy',host:localHost,transport:'unix'}]
+    mode:'cli',state:'busy',host:localHost,transport:'unix',connection_id:'active'}]
   b.read=async(_,args)=>{
     if(args[1]==='history')return {agent:a.address,unassigned:true}
     if(args[3]==='1')return {agent:a.address,next_seq:2,notices:['excerpt_limit: suite'],entries:[
@@ -174,7 +174,7 @@ test('un terminal repris remonte le tour précédent sans bloquer la suite ni ex
     update(7,{kind:'text',content:'Après'})]
   await writeFile(join(dir,'2026-12-31.jsonl'),rows.map(v=>JSON.stringify(v)+'\n').join(''))
   b.rosterRows=async()=>[{agent_id:a.address,communication_project:{root:p.root,host:localHost},
-    mode:'cli',state:'busy',host:localHost,transport:'unix'}]
+    mode:'cli',state:'busy',host:localHost,transport:'unix',connection_id:'active'}]
   b.read=async(_,args)=>{
     if(args[1]==='history')return {agent:a.address,unassigned:true}
     const from=Number(args[3]),entries=rows.filter(v=>v.seq>=from).slice(0,1)
@@ -201,7 +201,7 @@ test('un terminal repris remonte le tour précédent sans bloquer la suite ni ex
 test('réponse du terminal lisible, opérations confirmées et reprise du même extrait après une coupure',async()=>{
   const {b,read,a,p}=fixture()
   b.rosterRows=async()=>[{agent_id:a.address,communication_project:{root:p.root,host:localHost},
-    mode:'cli',state:'busy',host:localHost,transport:'unix'}]
+    mode:'cli',state:'busy',host:localHost,transport:'unix',connection_id:'active'}]
   const reply=JSON.stringify([{question:'Quelle variante ?',answer:'La seconde.',questionItemId:'privé'}])
   const entries=[
     {seq:1,event:'user_message',payload:{from:'human',body:'<send_user_message_question_reply>\n'+reply+'\n</send_user_message_question_reply>'}},
@@ -227,7 +227,7 @@ test('réponse du terminal lisible, opérations confirmées et reprise du même 
 test('une opération en cours décrit son objet sans publier la commande, puis laisse sa place au résultat',async()=>{
   const {b,read,a,p}=fixture()
   const row={agent_id:a.address,communication_project:{root:p.root,host:localHost},
-    mode:'cli',state:'busy',host:localHost,transport:'unix'}
+    mode:'cli',state:'busy',host:localHost,transport:'unix',connection_id:'active'}
   b.rosterRows=async()=>[row]
   const entries=[{seq:1,event:'user_message',payload:{from:'human',body:'Continue'}},
     {seq:2,event:'update',payload:{kind:'command',detail:'item/started',text:"/opt/homebrew/bin/zsh -lc 'cd /privé; npm test --token=secret'"}}]
@@ -427,4 +427,75 @@ test('présence du terminal liée à la conversation, au poste et au dossier, sa
     db.exec("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE'")
     assert.equal(await terminalProgress(key,'/projet'),undefined)
   }finally{db.close()}
+})
+
+function liveFixture(){
+  const f=fixture()
+  const member={agent_id:f.a.address,communication_project:{root:f.p.root,host:localHost},
+    connection_id:id(),mode:'cli',state:'busy',host:localHost}
+  let checks=0
+  f.b.rosterRows=async(_,age)=>{assert.equal(age,0);checks++;return [member]}
+  const entry=seq=>({seq,session_id:'s',...(seq===1?
+    {event:'turn_start',payload:{from:'human',body:'Question'}}:
+    {event:'update',payload:{kind:'commentary',text:'Note '+seq}})})
+  f.b.read=async(_,args)=>{
+    if(args[1]==='history')return {agent:f.a.address,unassigned:true}
+    const from=Number(args[3])
+    f.calls.push(from)
+    return {agent:f.a.address,entries:[entry(from)],next_seq:from+1,
+      complete:from>=5,notices:from<5?['excerpt_limit: suite']:[]}
+  }
+  return {...f,member,entry,checks:()=>checks,load:page=>f.read({compact:true,...(page?{from:page.next,cursor:page.cursor}:{})})}
+}
+
+test('première page immédiate, puis suite groupée sous contrôle du poste avant et après lecture',async()=>{
+  const {load,calls,checks}=liveFixture()
+  const first=await load()
+  assert.equal(first.state,'catchingUp')
+  assert.deepEqual(calls,[1])
+  assert.equal(checks(),2)
+  const next=await load(first)
+  assert.deepEqual(next.events.map(e=>e.seq),[2,3,4,5])
+  assert.equal(next.state,'working')
+  assert.equal(next.more,false)
+  assert.equal(checks(),4)
+  assert.deepEqual(calls,[1,2,3,4,5])
+})
+
+test('révocation en cours de rattrapage, page répétée ou hors ordre et coupure persistante ne valident aucun repère',async()=>{
+  for(const reason of ['révocation','répétition','désordre','position','instantané','coupure']){
+    const {b,load,member,entry}=liveFixture()
+    const first=await load()
+    const read=b.read
+    b.read=async(...args)=>{
+      const page=await read(...args)
+      if(reason==='révocation')member.connection_id=id()
+      if(reason==='répétition')page.entries.push(entry(2))
+      if(reason==='désordre')page.entries=[entry(3),entry(2)]
+      if(reason==='position')page.next_seq=2
+      if(reason==='instantané')page.through_seq=0
+      if(reason==='coupure')page.notices=['fragment_missing']
+      return page
+    }
+    await assert.rejects(load(first),undefined,reason)
+    if(reason!=='révocation'){
+      b.read=read
+      assert.equal((await load(first)).events[0].seq,2)
+    }
+  }
+})
+
+test('le suivi distingue une autorisation, une réponse attendue et une connexion non attestée',async()=>{
+  for(const [wait_state,word] of [['waiting_approval','autorisation'],['waiting_user_input','réponse']]){
+    const {load,member}=liveFixture()
+    member.execution={wait_state}
+    const first=await load()
+    assert.equal(first.state,'catchingUp')
+    const last=await load(first)
+    assert.equal(last.state,'waiting')
+    assert.ok(last.activity.includes(word))
+    assert.equal(last.started,undefined)
+    delete member.connection_id
+    assert.deepEqual(await load(last),{unavailable:true,events:[]})
+  }
 })

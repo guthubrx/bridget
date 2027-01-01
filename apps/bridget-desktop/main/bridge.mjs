@@ -290,6 +290,36 @@ function matchingModels(options,models){
   return {filters,matching,ready}
 }
 
+// Les numéros de groupe ne valent que pour un catalogue. Le reçu conserve
+// uniquement les axes du choix, revérifiés dans le catalogue suivant.
+export function quotaRoute(options,models,source,head,selected=null){
+  const {engine,model,machine,base,workspace,pieceHost}=source
+  if(!engine||!model||!machine||options.account||base!==head||workspace==='worktree'&&!base)return null
+  const origin=models.filter(m=>m.engine===engine&&m.model===model&&m.machine===machine)
+  const tier=origin[0]?.tier
+  const samePremium=source.confirmedModel===model&&options.model===model
+  if(!['A','B','C','S'].includes(tier)||tier==='S'&&!samePremium||origin.some(m=>m.tier!==tier))return null
+  const at=seconds()
+  const empty=origin.filter(m=>m.empty&&!m.stale&&m.quotaGroup&&m.validUntil>at)
+  const {ready}=matchingModels(options,models)
+  const choices=ready.filter(m=>{
+    if(m.tier!==tier||!m.account||!m.machine||!m.model||!m.engine||
+      (tier==='S'||/opus|fable|astra/i.test(m.model))&&(!samePremium||m.engine!==engine||m.model!==model)||
+      !m.fresh||m.stale||!(m.validUntil>at&&m.serviceUntil>at&&m.observed<=at)||!m.recommended||!m.quotaGroup||m.empty||
+      !m.windows?.some(w=>!w.passed&&!w.blocked&&w.percent>0&&w.observed&&w.observed<=at&&(!w.resets||w.resets>at)))return false
+    if(selected&&['machine','account','engine','model','tier'].some(k=>selected[k]!==m[k]))return false
+    if(m.machine!==machine&&(!head||options.workspace==='shared'||workspace==='shared'&&options.access==='edit'))return false
+    if(pieceHost&&pieceHost!==m.machine)return false
+    if(m.engine!==engine)return !options.engine&&!options.model
+    // Le service ne publie pas l’identité du titulaire dans le reçu.
+    // Exiger une autre enveloppe de quota, même sur un poste différent.
+    return empty.length&&empty.every(o=>o.quotaGroup!==m.quotaGroup&&o.account!==m.account)
+  })
+  const order=m=>4*Number(m.engine!==engine)+2*Number(m.model!==model)+Number(m.machine!==machine)
+  const next=choices.sort((a,b)=>order(a)-order(b))[0]
+  return next?{engine:next.engine,model:next.model,account:next.account,machine:next.machine,tier}:null
+}
+
 // La préparation des pièces et celle du départ utilisent la même combinaison.
 // Le maître conserve le dernier mot sur la disponibilité réelle.
 export function deliveryPlan(options,models,head,{original,paired,attachment,resume,pieceHost}){
@@ -449,6 +479,15 @@ export function taskProgress(v) {
     receipt:state,summary:cut(v.summary,1200),reason:cut(v.error?.message||v.error||v.detail?.message||v.detail||v.reason||v.message,1600),
     quota:cut(v.quota_wait?.message||v.quota_wait?.reason,450),quotaWait:Boolean(v.quota_wait),resumesAt:Number(v.quota_wait?.resumes_at)||0,fallback:f.fallback?.used===true,
     lines:list(f.lines).map(l=>cut(l,400)),duration:f.duration_secs}
+  if(v.quota_wait){
+    details.quotaPhase=v.quota_wait.phase
+    details.quotaRound=v.quota_wait.round
+  }
+  if(phase==='cancelled'){
+    details.stopConfirmed=f.stop_confirmed===true
+    details.cleanBase=f.git?.report_status==='observed'&&f.git.uncommitted_changes===false&&
+      f.git.base_commit===f.git.head_commit?f.git.base_commit:null
+  }
   const rule=v.work_duration_rule,threshold=rule?.choice?.value
   details.durationWarning=phase==='working'&&!waiting&&!incomplete&&rule?.choice?.mode==='warn'&&
     typeof rule.warning==='string'&&rule.warning.trim()&&Number.isSafeInteger(threshold)&&threshold>0?threshold:null

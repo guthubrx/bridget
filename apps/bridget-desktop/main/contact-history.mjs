@@ -15,6 +15,8 @@ import {requireThat,uuid} from './store.mjs'
 // choisit ni dossier, ni adresse, ni propriétaire, ni position arbitraire.
 const changed='La source de cet historique a changé. Rouvrez la fiche.'
 const unavailable={unavailable:true,events:[]}
+const malformed='La suite du journal est incohérente. Actualisez cet historique.'
+const interrupted=page=>page.notices?.some(n=>/^(journal_ended_before_snapshot|fragment_missing|journal_read_error)(:|$)/.test(n))
 const closed=new Set(['result_available','failed','cancelled'])
 const cursors=new WeakMap()
 function remember(bridge,context){
@@ -51,12 +53,14 @@ function humanSource(p){
   return !p?.private&&!p?.expired&&(p?.from==='human'||p?.from==='humain')
 }
 
-function terminalText(entries,prior,register){
+function terminalText(entries,prior,start,register){
+  if(!entries.length)return {events:[],human:prior}
   const events=[]
   let human=prior&&{...prior,operations:new Map(prior.operations)}
   for(const {event,payload:p,session_id:session,ts,seq} of entries){
     const time=journalTime(ts)
-    if(human&&human.session!==session)human=null
+    if(seq!==start||human?.session!==session)human=null
+    start=seq+1
     if(event==='prompt_dispatched'&&p?.from&&!humanSource(p))human=null
     if(event==='turn_start'||event==='user_message'){
       human=humanSource(p)?{session,turn:p.provider_turn_id,start:time,operations:new Map()}:null
@@ -219,19 +223,21 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       data=await missionPage(bridge,key,{},()=>data,route)
     }
   }else{
-    let busy=false,localTitles=false,conversation
+    let busy=false,localTitles=false,conversation,wait
     const live=async()=>{
       const rows=await bridge.rosterRows(p,0)
       const hits=rows.filter(r=>r.agent_id===address)
       if(hits.length!==1||(hits[0].mode!=='cli'&&!legacyTerminal(hits[0],hostname().split('.')[0]))||!['busy','connected'].includes(hits[0].state))return null
       const row=hits[0],member=bridge.projectMember(p,hits)
+      if(typeof row.connection_id!=='string'||!row.connection_id)return null
       busy=row.state==='busy'
+      wait=row.execution?.wait_state
       localTitles=row.agent_type==='codex'&&row.host===hostname().split('.')[0]
-      if(member&&row.mode==='cli')return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id])
+      if(member&&row.mode==='cli')return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id,row.agent_type,row.transport])
       if(row.communication_project||context.task)return null
       const local=await bridge.localTerminal(row,true)
       conversation=local?.conversation
-      return local?.root===p.root?JSON.stringify([local.instance,p.root,row.connection_id,conversation]):null
+      return local?.root===p.root?JSON.stringify([local.instance,p.root,row.connection_id,conversation,row.agent_type,row.transport]):null
     }
     const identity=await live()
     if(!identity)return unavailable
@@ -242,45 +248,71 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       const page=await bridge.read(p,['journal',address,'--from-seq',String(seq)],8000)
       requireThat(page.agent===address&&await live()===identity&&check()===address,changed)
       const entry=page.entries?.find(e=>e.seq===seq&&e.session_id===session&&e.event==='update')
-      return readReference(found,publishedFields(entry?.payload?.public_step),offset)
+      return readReference(found,entry&&!entry.payload?.private&&!entry.payload?.expired&&publishedFields(entry.payload?.public_step),offset)
     }
     const stop=context.stop
     const start=from===1&&!context.identity||context.earlier
       ?await recentStart(bridge.cacheRoot,address,stop??Infinity):from
-    const readPage=async()=>{
-      const page=await bridge.read(p,['journal',address,'--from-seq',String(start)],8000)
-      requireThat(page.agent===address&&Array.isArray(page.entries)&&await live()===identity&&check()===address,changed)
-      return page
+    // La première page part tout de suite. Pour rattraper un retard connu,
+    // borner chaque lot à quatre extraits du service (60 Kio chacun).
+    // L'annuaire encadre la lecture entière. Rien n'est publié entre les deux
+    // contrôles et aucune réponse refusée ne fait avancer le curseur.
+    const entries=[]
+    let next=start,more=false,partial=false
+    const limit=compact&&context.more?4:1
+    const deadline=performance.now()+100
+    for(let i=0;i<limit;i++){
+      const readPage=async()=>{
+        const page=await bridge.read(p,['journal',address,'--from-seq',String(next)],8000)
+        requireThat(check()===address&&page.agent===address&&Array.isArray(page.entries),changed)
+        return page
+      }
+      let page=await readPage()
+      if(interrupted(page)){
+        requireThat(await live()===identity&&check()===address,changed)
+        page=await readPage()
+        requireThat(!interrupted(page),'Lecture du journal interrompue. Réessayez au même endroit.')
+      }
+      const limited=page.notices?.some(n=>String(n).startsWith('excerpt_limit:'))===true
+      let position=next
+      for(const row of page.entries){
+        requireThat(Number.isSafeInteger(row?.seq)&&row.seq>=position,malformed)
+        if(row.seq>position)partial=true
+        position=row.seq+1
+        if(!stop||row.seq<stop)entries.push(row)
+      }
+      requireThat(Number.isSafeInteger(position)&&(!limited||position>next)&&
+        (page.next_seq==null||page.next_seq===position)&&
+        (page.through_seq==null||Number.isSafeInteger(page.through_seq)&&page.through_seq===position-1),malformed)
+      next=position
+      partial||=(!limited&&page.complete!==true)||page.notices?.some(n=>!String(n).startsWith('excerpt_limit:'))===true
+      more=limited&&(!stop||next<stop)
+      if(!more||partial||performance.now()>=deadline)break
     }
-    // Une coupure en pleine lecture ne doit ni perdre ni dupliquer le début de page.
-    let page=await readPage()
-    if(page.notices?.some(n=>/^(journal_ended_before_snapshot|fragment_missing|journal_read_error)(:|$)/.test(n)))
-      page=await readPage()
-    const next=page.next_seq??(page.entries.length?page.entries.at(-1).seq+1:start)
-    requireThat(Number.isSafeInteger(next)&&next>=start&&(!page.entries.length||next>start),changed)
-    const limited=page.notices?.some(n=>String(n).startsWith('excerpt_limit:'))===true
-    const more=(!stop||next<stop)&&next>start&&limited
-    const entries=stop?page.entries.filter(e=>e.seq<stop):page.entries
-    const {events,human}=terminalText(entries.filter(e=>e.seq===undefined||e.seq>=start),context.human,
+    requireThat(await live()===identity&&check()===address,changed)
+    const {events,human}=terminalText(entries,context.human,start,
       (seq,session,fields)=>reference(bridge,key,{seq,session,identity},fields))
-    data={events,next,more,partial:(!limited&&page.complete!==true)||
-      page.notices?.some(n=>!String(n).startsWith('excerpt_limit:'))===true}
+    data={events,next,more,partial}
     if((!context.identity||context.earlier)&&start>1){
       data.earlier=remember(bridge,{key,identity,next:1,stop:start,earlier:true})
     }
     const last=entries.at(-1)
     const source=last?terminalSource(last,address,Date.now(),journalTime(last.ts)):context.source
-    context={...context,identity,human,earlier:false,source}
+    context={...context,identity,human,more,earlier:false,source}
     if(!stop){
       data.live=true
       data.state=more?'catchingUp':busy&&human?'working':busy?'starting':'idle'
+      if(!more&&busy&&['waiting_approval','waiting_user_input'].includes(wait)){
+        data.state='waiting'
+        data.activity=wait==='waiting_approval'?'En attente d’une autorisation':'En attente de votre réponse'
+      }
       if(data.state==='working')data.started=human.start
-      if(!more&&!human&&conversation&&!data.partial){
+      if(!more&&!human&&conversation&&!data.partial&&!data.activity){
         const progress=await terminalProgress(conversation,p.root)
         requireThat(check()===address,changed)
         if(progress)Object.assign(data,progress)
       }
-      if(!more&&busy&&human&&!data.partial){
+      if(human&&data.state==='working'&&!data.partial){
         if(localTitles&&human.turn){
           context.caption=await terminalTitle(human,p.root,context.caption)
           requireThat(check()===address,changed)
@@ -288,7 +320,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
         }
         if(!data.activity)data.activity=human.activity||human.plan||undefined
       }
-      if(!more&&!data.partial&&source?.until>Date.now()&&!human)data.activity=source.text
+      if(!more&&!data.partial&&!data.activity&&source?.until>Date.now()&&!human)data.activity=source.text
     }
   }
   // Un contrôle sans nouveauté ne doit pas épuiser le cache des autres

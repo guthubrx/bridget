@@ -69,7 +69,7 @@ function runtimeFields(data={}){
 }
 function safeSettings(value={}) {
   const o={}
-  for(const k of ['bridget','kairn','iris','readOnly','autoSummary','autoTitle','brief','hints','notify','externalLinks','desktopNotifications','confirmStop','spokenBriefDisabled']){
+  for(const k of ['bridget','kairn','iris','readOnly','autoSummary','autoTitle','brief','hints','notify','externalLinks','desktopNotifications','confirmStop','quotaRelay','spokenBriefDisabled']){
     if(typeof value[k]==='boolean')o[k]=value[k]
   }
   for(const k of ['writer','voice','summaryInstructions','titleInstructions','kairnProject','kairnUrl','consoleUrl']){
@@ -78,6 +78,7 @@ function safeSettings(value={}) {
   if(typeof value.briefLevel==='string')o.briefLevel=normalizeBriefLevel(value.briefLevel)
   if(typeof value.briefModel==='string')o.briefModel=normalizeBriefModel(value.briefModel)
   if(['transfer','also'].includes(value.voiceFollowDefault))o.voiceFollowDefault=value.voiceFollowDefault
+  if([0,10,20,30,40,50].includes(value.contactDelay))o.contactDelay=value.contactDelay
   if(value.speed)o.speed=Math.min(260,Math.max(100,Number(value.speed)||175))
   if(value.retentionDays!==undefined)o.retentionDays=normalizeRetentionDays(value.retentionDays)
   if(value.stepDeleteDays!==undefined)o.stepDeleteDays=normalizeStepDeleteDays(value.stepDeleteDays)
@@ -765,6 +766,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       // explicite peut raccourcir la protection des résultats techniques.
       const saved=s.setPref('prefs',safeSettings({...prefs,
         shortcuts:prefs.shortcuts===undefined?previous.shortcuts:prefs.shortcuts,
+        quotaRelay:typeof prefs.quotaRelay==='boolean'?prefs.quotaRelay:previous.quotaRelay,
+        contactDelay:prefs.contactDelay===undefined?previous.contactDelay:prefs.contactDelay,
         confirmStop:typeof prefs.confirmStop==='boolean'?prefs.confirmStop:previous.confirmStop,
         retentionDays:prefs.retentionDays===undefined?previous.retentionDays:prefs.retentionDays,
         stepDeleteDays:prefs.stepDeleteDays===undefined?previous.stepDeleteDays:prefs.stepDeleteDays,

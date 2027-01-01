@@ -1,0 +1,3 @@
+# Vérification en environnement isolé
+
+Depuis le dossier de travail, lancer les tests ciblés avec python3 scripts/build.py cargo test -p bridget-daemon, puis npm run lint et npm test dans le Bureau. Ouvrir le même fil dans deux vues, fermer le terminal, lire les nouveautés, rouvrir deux fois et révoquer le lecteur. Couper un coordinateur avant la remise puis après la remise, vérifier les reçus et la sortie effective. Épuiser le compte factice puis le fournisseur, simuler un poste absent et un quota rétabli. Vérifier la passation unique. Intercaler une réponse et un arrêt juste avant le délai de rappel. Contrôler une coupe détaillée sur la pièce originale puis refuser une pièce modifiée. Ne pas interrompre de travaux réels.

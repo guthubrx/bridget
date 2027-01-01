@@ -342,6 +342,44 @@ test('une passation ne peut pas faire disparaître la protection Silenio',async 
   assert.equal(b.store.one('SELECT id FROM threads WHERE id=?',f.id),undefined)
 })
 
+test('380 - les images d’étapes suivent le profil une seule fois et un poste ancien refuse avant envoi',async t=>{
+  const {a,b,f,plan,key}=await setup(t)
+  const manage=a.mesh.manage
+  a.mesh.manage=async(to,q)=>{
+    const result=await manage(to,q)
+    if(q.action==='check')delete result.stepImagesV1
+    return result
+  }
+  const bytes=Buffer.from('89504e470d0a1a0a0000000d49484452','hex')
+  const image=await a.station.service.workspace.saveBytes(a.p,'Plan.png',bytes)
+  a.store.history.saveImage(f.id,key,'étape',image.id)
+  a.store.history.saveStep(f.id,key,{ref:'suite',position:2,time:43,kind:'tool',label:'Comparer',detail:{output:'Lu.'}})
+  a.store.history.saveImage(f.id,key,'suite',image.id)
+  assert.equal((await a.call('transferInfo',plan)).files,2)
+  await assert.rejects(a.call('prepareTransfer',plan),/images des étapes/)
+  assert.equal(a.store.one('SELECT count(*) n FROM movements').n,0)
+  a.mesh.manage=manage
+  for(const [src,dest,q] of [[a,b,plan],[b,a,{...plan,station:a.id,destination:a.p.id,id:randomUUID(),generation:1}]]){
+    await src.call('prepareTransfer',q)
+    await src.call('commitTransfer',q)
+    assert.equal(dest.store.one('SELECT count(*) n FROM step_images WHERE thread=? AND file=?',f.id,image.id).n,2)
+    assert.equal(dest.store.one('SELECT count(*) n FROM files').n,2)
+    assert.deepEqual((await dest.station.service.workspace.pieceBinary(dest.p,image.id)).bytes,bytes)
+  }
+})
+
+test('380 - les profils sans images d’étapes restent compatibles avec les postes anciens',async t=>{
+  const {a,plan}=await setup(t)
+  const manage=a.mesh.manage
+  a.mesh.manage=async(to,q)=>{
+    const result=await manage(to,q)
+    if(q.action==='check')delete result.stepImagesV1
+    return result
+  }
+  assert.equal((await a.call('prepareTransfer',plan)).status,'ready')
+  await a.call('abortTransfer',plan)
+})
+
 test('un original de 50 Mio reste au départ si le poste ancien ne sait pas le lire, puis passe intact',async t=>{
   const {a,b,f,plan}=await setup(t)
   const data=Buffer.alloc(50*1024*1024,27)

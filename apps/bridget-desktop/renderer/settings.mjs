@@ -90,6 +90,16 @@ function keyboardSettings(host){
 }
 function general(host){
   switcher(host,'Confirmer l’arrêt d’une réponse','Demander confirmation quand vous cliquez sur le bouton Arrêter dans la zone de saisie.',s.prefs.confirmStop===true,v=>write({confirmStop:v}))
+  switcher(host,'Relais en cas de quota épuisé','Autoriser un autre compte disponible, en priorité chez le même fournisseur, puis un fournisseur compatible. Les choix imposés restent prioritaires.',s.prefs.quotaRelay===true,v=>write({quotaRelay:v}))
+  host.insertAdjacentHTML('beforeend','<label class="prefBlock"><span class="line wrap"><strong>Rappel des demandes entre agents</strong><select name="contactDelay">'+
+    options([['0','Désactivé'],...[10,20,30,40,50].map(n=>[String(n),'Après '+n+' min'])],String(s.prefs.contactDelay||0))+
+    '</select></span>'+note('Si une demande attend en tête de file, inviter l’agent à répondre puis à reprendre son travail. Les moteurs sans interruption sûre attendent la fin du tour.')+'</label>')
+  const delay=$('select[name=contactDelay]',host)
+  delay.onchange=async()=>{
+    delay.disabled=true
+    try{await write({contactDelay:Number(delay.value)})}catch(e){delay.value=String(s.prefs.contactDelay||0);fail(e)}
+    finally{delay.disabled=false}
+  }
   switcher(host,'Aide au survol','Afficher la source et l’effet des commandes lorsque la souris s’arrête dessus.',s.prefs.hints!==false,v=>write({hints:v}))
   host.insertAdjacentHTML('beforeend',head('Ouvrir dans le navigateur système','Sur cet appareil, les catégories désactivées restent dans le volet de droite. Maj et clic droit permettent de modifier ce choix depuis un lien.'))
   for(const [type,label] of Object.entries(families))switcher(host,label,'',preferred(storage,type,s.prefs.externalLinks)==='system',v=>rememberLink(storage,type,v?'system':'pane'))

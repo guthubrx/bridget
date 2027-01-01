@@ -52,7 +52,12 @@ export function messageCaption(j){
   const label=messageLabel(j)
   if(storedOnly(j))return label+' · Conservé sans réveiller l’agent'
   if(d.notWritten)return label+' · Message non transmis'
-  if(j.phase==='paused'&&d.quotaWait)return label+(d.replaced?' · Changement de compte':' · Quota épuisé')
+  if(j.phase==='paused'&&d.quotaWait){
+    if(d.replaced)return label+' · Changement de compte'
+    const at=new Date(d.resumesAt*1000)
+    return label+' · Quota épuisé'+(at.getTime()>Date.now()?' · Reprise prévue le '+
+      at.toLocaleString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):'')
+  }
   if(j.phase==='accepted'&&String(d.mode||'').startsWith('queued'))return label+' · En file'
   if(j.kind==='mission'&&j.phase==='cancelled')return 'Arrêt confirmé'
   if(j.kind==='mission'&&j.phase==='accepted')return 'Démarrage en attente'
@@ -65,6 +70,8 @@ export function heldCaption(row,control){
   if(row.next_choice?.pendingTask)return row.state==='sending'?'Vérification de la session':'En file · Envoi automatique à la fin de la session précédente'
   if(row.state==='sending')return 'Envoi'
   if(control?.requested)return 'Envoi · Arrêt demandé'
+  if(row.agentMail&&control?.queueOnly)return 'En file · Ce moteur recevra la demande à la fin du tour'
+  if(row.agentMail&&row.steer_id)return 'En file · Rappel non transmis, envoi à la fin du tour'
   if(control&&row.next_choice?.after===control.id)return 'Envoi · Nouveau modèle après la réponse'
   if(control&&!control.mission&&!control.local&&!control.followed&&!row.next_choice?.after)
     return 'Envoi · Après la réponse, interruption indisponible'

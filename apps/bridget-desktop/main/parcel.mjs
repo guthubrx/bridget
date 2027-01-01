@@ -31,14 +31,16 @@ const columns={
   outputs:'hash,bytes',
   steps:'thread,turn,ref,position,time,kind,status,label,detail',
   files:'id,project,name,mime,size,digest',
-  file_sources:'project,source,file'
+  file_sources:'project,source,file',
+  step_images:'thread,turn,ref,file'
 }
 const selected='(SELECT id FROM threads WHERE agent=?)'
 const queries={
   threads:'agent=?',messages:'thread IN '+selected,jobs:'thread IN '+selected,
   origins:'thread IN '+selected,turns:'thread IN '+selected,
   outputs:'hash IN (SELECT detail FROM steps WHERE thread IN '+selected+')',
-  steps:'thread IN '+selected
+  steps:'thread IN '+selected,
+  step_images:'thread IN '+selected
 }
 function options(value){
   const keep=['model','engine','effort','service','localModel']
@@ -72,6 +74,10 @@ function attachments(store,agent){
       files.add(id)
     }
   }
+  for(const {file} of store.all('SELECT DISTINCT file FROM step_images WHERE thread IN '+selected,agent)){
+    requireThat(uuid(file),missing)
+    files.add(file)
+  }
   return files
 }
 export async function inspectFiles(service,agent){
@@ -84,7 +90,8 @@ export async function inspectFiles(service,agent){
     size+=file.size
     largest=Math.max(largest,file.size)
   }
-  return {files:ids.size,size,largest}
+  const stepImages=!!service.store.one('SELECT 1 FROM step_images WHERE thread IN '+selected+' LIMIT 1',agent.id)
+  return {files:ids.size,size,largest,stepImages}
 }
 function groupNames(store,agent){
   const path=[]
@@ -135,7 +142,8 @@ async function *records(service,meta,local){
     yield ['piece',{id,name:file.name,size:file.size,mime:file.mime,source,data:buf.toString('base64')}]
   }
   for(const [table,where] of Object.entries(queries)){
-    const statement=s.db.prepare('SELECT '+columns[table]+' FROM '+table+' WHERE '+where+' ORDER BY '+(table==='outputs'?'hash':'rowid'))
+    const order=table==='outputs'?'hash':table==='step_images'?'thread,turn,ref':'rowid'
+    const statement=s.db.prepare('SELECT '+columns[table]+' FROM '+table+' WHERE '+where+' ORDER BY '+order)
     for(const row of statement.iterate(a.id))yield [table,local&&table!=='outputs'?row:portable(table,row)]
   }
 }
@@ -299,6 +307,9 @@ export async function stageParcel(meta,file,dir){
         parse(r.meta)
         remember.run(r.id,++messages)
         r.id=messages
+      }else if(kind==='step_images'){
+        requireThat(s.one('SELECT 1 FROM steps WHERE thread=? AND turn=? AND ref=?',r.thread,r.turn,r.ref)&&
+          s.must('files',r.file).mime.startsWith('image/'),bad)
       }else if(kind==='outputs'){
         r.bytes=Buffer.from(r.bytes,'base64')
         const raw=inflateRawSync(r.bytes,{maxOutputLength:128*1024*1024})
@@ -387,7 +398,7 @@ export function importParcel(s,meta,dir,commit){
       requireThat(prior.project===p&&!s.one('SELECT 1 FROM threads WHERE agent=? AND id NOT IN (SELECT id FROM received.threads)',id),bad)
       keepRetired(dir,id)
       requireThat(s.run("UPDATE custody SET state='active' WHERE agent=? AND state='retired'",id).changes===1,bad)
-      for(const table of ['jobs','messages','origins','turns','steps'])
+      for(const table of ['jobs','messages','origins','turns','step_images','steps'])
         s.run('DELETE FROM '+table+' WHERE thread IN '+selected,id)
     }
     s.run(`INSERT INTO agents(id,project,name,kind,address,groupId,pilot,favorite,mandate,options,lifetime)

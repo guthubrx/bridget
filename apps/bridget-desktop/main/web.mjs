@@ -333,7 +333,8 @@ export function createPortal({origin,label,devices,invoke,subscribe=null,readPie
       requireThat(!thumb||bin.bytes.length<35*1024,'Aperçu trop volumineux.')
       const pieceDigest=bin.digest||createHash('sha256').update(bin.bytes).digest('hex')
       const etag='"'+(bin.thumb?'thumb-'+bin.width+'-':'')+pieceDigest.slice(0,24)+'"'
-      res.setHeader('Cache-Control','private, max-age=31536000, immutable')
+      // Revalider les droits du lecteur et la pièce avant de réutiliser même une miniature.
+      res.setHeader('Cache-Control','private, no-cache, must-revalidate')
       res.setHeader('ETag',etag)
       res.setHeader('Accept-Ranges','bytes')
       res.setHeader('X-Content-Type-Options','nosniff')

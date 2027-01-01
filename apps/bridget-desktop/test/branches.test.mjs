@@ -1902,3 +1902,87 @@ test('Entrée avec un autre effort conserve la suite sans alerte ni remise au to
   assert.equal(s.waiting.has(f.id),false)
   assert.equal(e.calls.filter(([name])=>name==='bridget_send').length,0)
 })
+
+async function waitingContact(t){
+  const box=await mailbox(t),{s,f,p,a,bridge,receipt,packet,send}=box
+  const job=await send(f,'Prépare le plan')
+  packet.return_address=randomUUID()
+  bridge.call=async(_p,name,{operation})=>operation.action==='collect'?{...receipt,packet}:{...receipt,confirmed:packet.delivery}
+  await bridge.collectPersonal(p,a.id)
+  s.run('UPDATE waiting SET created=? WHERE id=?',Date.now()-11*60000,packet.delivery)
+  return {...box,job:s.job(job.key)}
+}
+
+test('continuité 380 : le rappel attend le délai et transmet une seule fois sans arrêter la mission',async t=>{
+  const {s,f,job,actions,packet,calls}=await waitingContact(t)
+  for(const contactDelay of [0,1,20]){
+    s.setPref('prefs',{contactDelay})
+    await actions.checkContinuity(job).catch(()=>{})
+    assert.equal(calls.length,1)
+  }
+  s.setPref('prefs',{contactDelay:10})
+  await Promise.all([actions.checkContinuity(job),actions.checkContinuity(job)])
+  assert.equal(calls.length,2)
+  const [tool,args]=calls[1]
+  assert.equal(tool,'bridget_send')
+  assert.equal(args.intent,'steer')
+  assert.equal(args.id,packet.delivery)
+  assert.equal(args.to,job.child)
+  assert.ok(args.body.includes(packet.return_address))
+  assert.match(args.body,/11 min.*reprends le travail/)
+  assert.equal(s.waiting.has(f.id),false)
+  assert.equal(s.thread(f.id).messages.at(-1).agentMail.copy,false)
+  assert.equal(s.job(job.key).phase,'working')
+})
+
+test('continuité 380 : contrôle juste avant le rappel et conservation de la demande en cas de doute',async t=>{
+  const {s,f,job,actions,packet}=await waitingContact(t)
+  s.setPref('prefs',{contactDelay:10})
+  const stop='action:'+job.key+':cancel'
+  s.setPref(stop,{stage:'emitted'})
+  await assert.rejects(actions.checkContinuity(job))
+  s.setPref(stop,null)
+  let attempts=0
+  actions.bridge.call=async(_p,name,args,check)=>{
+    check()
+    attempts++
+    throw Error('Reçu perdu')
+  }
+  await assert.rejects(actions.checkContinuity(job),/Reçu perdu/)
+  await actions.checkContinuity(job)
+  assert.equal(s.waiting.first(f.id).state,'unknown')
+  assert.equal(s.waiting.first(f.id).steer_id,packet.delivery)
+  assert.equal(attempts,1)
+})
+
+for(const [engine,protocol,now] of [['codex','app-server',true],['claude','sdk',true],['antigravity','acp',false]]){
+  test('continuité 380 : respecter le mode de remise du moteur '+engine,async t=>{
+    const {s,f,job,actions,packet,calls}=await waitingContact(t)
+    s.setPref('prefs',{contactDelay:10})
+    s.progress(job.key,'working',{details:{engine,protocol}})
+    const current=s.job(job.key)
+    if(now)await actions.checkContinuity(current)
+    else await assert.rejects(actions.checkContinuity(current),/file du profil/)
+    assert.equal(calls.filter(([tool])=>tool==='bridget_send').length,Number(now))
+    assert.equal(s.waiting.has(f.id),!now)
+    assert.equal(s.job(job.key).phase,'working')
+    if(!now)assert.equal(s.waiting.first(f.id).id,packet.delivery)
+  })
+}
+
+test('continuité 380 : un refus certain du rappel garde la remise ordinaire',async t=>{
+  const {s,f,job,actions,packet}=await waitingContact(t)
+  s.setPref('prefs',{contactDelay:10})
+  let attempts=0
+  actions.bridge.call=async()=>{
+    attempts++
+    throw Object.assign(Error('Hors ligne'),{notWritten:true})
+  }
+  await assert.rejects(actions.checkContinuity(job),/Hors ligne/)
+  await actions.checkContinuity(job)
+  const row=s.waiting.first(f.id)
+  assert.equal(row.state,'held')
+  assert.equal(row.steer_id,packet.delivery)
+  assert.equal(row.note,'')
+  assert.equal(attempts,1)
+})

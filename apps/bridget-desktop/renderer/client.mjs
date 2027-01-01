@@ -133,7 +133,7 @@ function rememberImage(key,blob){
   return src
 }
 export function pieceUrl(id,file,{thumb=false,w=384}={}){
-  const params=new URLSearchParams({project:id,file})
+  const params=new URLSearchParams({project:id,file,v:2})
   if(current&&!current.local)params.set('station',current.id)
   if(thumb){params.set('thumb','1');params.set('w',String(w))}
   return './piece?'+params.toString()
@@ -628,6 +628,9 @@ export function observePosts(posts){
   }else native.displayPosts({posts:selected}).catch(()=>{stationList=''})
 }
 function handleUnauthorizedWeb(){
+  for(const entry of previews.values())URL.revokeObjectURL(entry.src)
+  previews.clear()
+  previewBytes=0
   if(loggingOut)return
   void associated().then(valid=>{
     if(valid!==false)return

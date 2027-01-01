@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { Waiting } from '../main/waiting.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
-import { Bridge,missionArgs,taskProgress,localHost } from '../main/bridge.mjs'
+import { Bridge,missionArgs,taskProgress,localHost,catalogue,quotaRoute } from '../main/bridge.mjs'
 
 const head='b'.repeat(40)
 const until=async f=>{for(let i=0;i<400&&!f();i++)await new Promise(r=>setTimeout(r,5));assert.ok(f(),'état attendu non atteint')}
@@ -143,6 +143,182 @@ test('quota épuisé : attendre la recharge, ou refaire la demande sur un autre 
   assert.equal(b.s.waiting.list(b.f.id).length,0)
   assert.equal(b.s.job(first.key).phase,'cancelled')
   assert.equal(b.started().length,2,'une seule nouvelle demande')
+})
+function quotaModels(){
+  const at=Math.floor(Date.now()/1000)
+  const options=[['compte1','codex','modèle1',localHost],['compte3','claude','modèle3',localHost],
+    ['compte2','codex','modèle1','atelier']].map(([connection_id,engine,model,machine_id])=>
+    ({connection_id,engine,model,machine_id,tier:'A'}))
+  const connection_catalogues=options.map(m=>({...m,auth:'reported_present',age_secs:2,ttl_secs:300}))
+  const subscriptions=options.map(({engine,connection_id,machine_id},i)=>({engine,connection_ids:[connection_id],machines:[machine_id],
+    logged_in:true,source_state:'live_probe',observed_at:at,windows:[{window:'five_hour',remaining_percent:i?75:0,resets_at:at+900}]}))
+  const arbitrage=options.slice(1).map(({engine,connection_id,machine_id})=>({engine,pool:'default',mode:'auto',
+    recommended_account_key:connection_id,ranking:[{account_key:connection_id,eligible:true,enabled:true,logged_in:true,
+      is_recommended:true,connection_ids:[connection_id],machines:[machine_id]}]}))
+  return catalogue({options,connection_catalogues},{subscriptions,arbitrage})
+}
+async function quotaBench(t,{runtime={},active=true,confirmed=true,git}={}){
+  const b=bench(t)
+  b.s.setPref('prefs',{...b.s.pref('prefs'),quotaRelay:active,runtime})
+  b.models=quotaModels()
+  b.actions.bridge.catalogue=async()=>b.models
+  const previous=await b.send('Décision du quai')
+  await b.finish(previous)
+  const job=await b.send('Contrôle la voie')
+  const child=b.s.job(job.key).child
+  b.sim.extra={status:'working',round:2,quota_wait:{round:1,phase:'waiting',resumes_at:Math.floor(Date.now()/1000)+900},
+    factual_summary:{machine_id:localHost,agent_type:'codex',model:'modèle1'}}
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,name,args)=>{
+    const value=await call(p,name,args)
+    if(name==='bridget_task_cancel'){
+      b.sim.extra={round:2,factual_summary:{stop_confirmed:confirmed,git,agent_type:'codex',machine_id:localHost,model:'modèle1'}}
+      return {...value,child_agent_id:child,round:2}
+    }
+    return value
+  }
+  await b.actions.inspect(job.key)
+  b.relay=()=>b.actions.switchAccount(job.key,{automatic:true})
+  b.job=job
+  return b
+}
+test('quota automatique, le même fournisseur passe avant un autre et le contexte ne part qu’une fois',async t=>{
+  const b=await quotaBench(t)
+  await Promise.all([b.relay(),b.relay()])
+  await until(()=>b.started().length===3)
+  const args=b.started()[2][1]
+  assert.deepEqual([args.engine,args.model,args.machine_id,args.connection_id],['codex','modèle1','atelier','compte2'])
+  assert.deepEqual([args.pin.strict,args.posture,args.resume_task_id,args.quota_fallback_authorized],[true,'discovery',undefined,false])
+  assert.equal(args.task.split('Décision du quai').length,2)
+  assert.equal(args.task.split('Contrôle la voie').length,2)
+  assert.equal(b.calls.filter(([name])=>name==='bridget_task_cancel').length,1)
+  assert.equal(b.s.job(b.job.key).details.replacementKey,args.request_id)
+  await b.finish(b.s.job(args.request_id))
+  await b.send('Suite du contrôle')
+  assert.doesNotMatch(b.started()[3][1].task,/Décision du quai|annulée pour changement/)
+})
+test('quota automatique, un autre fournisseur de la même classe prend le relais en dernier recours',async t=>{
+  const b=await quotaBench(t)
+  b.models.pop()
+  await b.relay()
+  await until(()=>b.started().length===3)
+  const args=b.started()[2][1]
+  assert.deepEqual([args.engine,args.model,args.connection_id,args.machine_id],['claude','modèle3','compte3',localHost])
+})
+test('quota automatique, un modèle supérieur exige le même modèle explicitement choisi et le même fournisseur',()=>{
+  const models=quotaModels().map(m=>({...m,tier:'S',model:'astra'}))
+  const [origin,other,same]=models
+  const source={engine:origin.engine,model:'astra',machine:origin.machine,base:head,workspace:'shared'}
+  const pinned={...source,confirmedModel:'astra'}
+  assert.equal(quotaRoute({},models,pinned,head),null)
+  assert.equal(quotaRoute({model:'astra'},models,source,head),null)
+  assert.equal(quotaRoute({model:'astra'},[origin,other],pinned,head),null)
+  assert.equal(quotaRoute({model:'astra'},models,pinned,head).account,same.account)
+})
+
+test('quota automatique, les contraintes et la capacité priment sur la disponibilité apparente',()=>{
+  const [origin,other,same]=quotaModels()
+  const source={engine:origin.engine,model:origin.model,machine:origin.machine,base:head,workspace:'shared'}
+  const route=(row,options={},extra={})=>quotaRoute(options,[origin,row],{...source,...extra},head)
+  for(const patch of [{stale:true},{fresh:false},{recommended:false},{tier:'S'},{tier:'B'},{disabled:true},{windows:[]},
+    {quotaGroup:origin.quotaGroup},{empty:true},{validUntil:1}])assert.equal(route({...same,...patch}),null)
+  for(const opts of [{account:origin.account},{machine:localHost},{workspace:'shared'},{access:'edit'},{effort:'high'}])
+    assert.equal(route(same,opts),null)
+  for(const opts of [{engine:origin.engine},{model:origin.model}])assert.equal(route(other,opts),null)
+  assert.equal(route(same,{},{pieceHost:localHost}),null)
+  assert.equal(route(same,{},{base:'a'.repeat(40)}),null)
+})
+test('quota automatique, garder la recharge native si le départ est incertain ou non autorisé',async t=>{
+  for(const scenario of ['off','pin','relaunching','receipt','empty','expired']){
+    const b=await quotaBench(t,{active:scenario!=='off',runtime:scenario==='pin'?{engine:'codex'}:{}})
+    if(scenario==='pin')b.models.pop()
+    if(scenario==='relaunching')b.sim.extra.quota_wait.phase='relaunching'
+    if(scenario==='receipt')b.s.setPref('action:'+b.job.key+':guide',{stage:'emitted'})
+    if(scenario==='empty')b.models=[]
+    if(scenario==='expired')b.sim.extra.quota_wait.resumes_at=1
+    await b.relay()
+    assert.equal(b.s.job(b.job.key).phase,'paused',scenario)
+    assert.equal(b.calls.some(([name])=>name==='bridget_task_cancel'),false,scenario)
+    assert.equal(b.s.waiting.list(b.f.id).length,0,scenario)
+  }
+})
+test('quota automatique, après annulation, ni un arrêt incertain ni une autre route ne libèrent la file',async t=>{
+  for(const confirmed of [false,true]){
+    const b=await quotaBench(t,{confirmed})
+    let reads=0
+    b.actions.bridge.catalogue=async()=>++reads===1?b.models:b.models.slice(0,2)
+    await b.relay()
+    await until(()=>b.s.waiting.first(b.f.id)?.note)
+    assert.equal(b.started().length,2)
+    assert.match(b.s.waiting.first(b.f.id).note,confirmed?/plus disponible/:/arrêt.*confirmer/)
+  }
+})
+test('quota automatique, le contrôle du Bureau déclenche un seul relais après le reçu',async t=>{
+  const b=await quotaBench(t)
+  await until(()=>b.started().length===3)
+  assert.equal(b.started()[2][1].connection_id,'compte2')
+  assert.equal(b.calls.filter(([name])=>name==='bridget_task_cancel').length,1)
+  await b.actions.checkContinuity(b.s.job(b.job.key))
+  assert.equal(b.started().length,3)
+})
+test('quota automatique, reprise native pendant la lecture du catalogue',async t=>{
+  const b=await quotaBench(t)
+  b.actions.bridge.catalogue=async()=>{
+    b.sim.extra.quota_wait.phase='relaunching'
+    return b.models
+  }
+  await assert.rejects(b.relay(),/Aucun arrêt automatique/)
+  assert.equal(b.calls.some(([name])=>name==='bridget_task_cancel'),false)
+  assert.equal(b.s.waiting.first(b.f.id),undefined)
+  assert.equal(b.s.job(b.job.key).details.replacementKey,null)
+})
+test('quota automatique, une fin observée avant le reçu d’arrêt ne déclenche pas de départ anticipé',async t=>{
+  const b=await quotaBench(t)
+  const call=b.actions.bridge.call
+  let before
+  b.actions.bridge.call=async(p,name,args)=>{
+    const value=await call(p,name,args)
+    if(name==='bridget_task_cancel'){
+      await b.actions.inspect(b.job.key)
+      await b.actions.release(b.f.id)
+      before=b.started().length
+    }
+    return value
+  }
+  await b.relay()
+  await until(()=>b.started().length===3)
+  assert.equal(before,2)
+  assert.equal(b.s.waiting.first(b.f.id),undefined)
+})
+test('quota automatique, une perte du reçu d’arrêt bloque toute nouvelle tentative',async t=>{
+  const b=await quotaBench(t)
+  const call=b.actions.bridge.call
+  b.actions.bridge.call=async(p,name,args)=>{
+    const value=await call(p,name,args)
+    if(name==='bridget_task_cancel')throw Error('Réponse perdue')
+    return value
+  }
+  await assert.rejects(b.relay(),/incertaine/)
+  await b.relay()
+  await b.actions.release(b.f.id)
+  assert.equal(b.calls.filter(([name])=>name==='bridget_task_cancel').length,1)
+  assert.equal(b.started().length,2)
+  assert.equal(b.s.pref('action:'+b.job.key+':cancel').stage,'emitted')
+})
+test('quota automatique, un dossier isolé ne change de poste qu’après rapport propre sur la même base',async t=>{
+  for(const dirty of [true,false]){
+    const git={report_status:'observed',uncommitted_changes:dirty,base_commit:head,head_commit:head}
+    const b=await quotaBench(t,{runtime:{access:'edit',workspace:'worktree'},git})
+    await b.relay()
+    if(dirty){
+      await until(()=>b.s.waiting.first(b.f.id)?.note)
+      assert.equal(b.started().length,2)
+    }else{
+      await until(()=>b.started().length===3)
+      const args=b.started()[2][1]
+      assert.deepEqual([args.workspace.strategy,args.expected_base_commit,args.machine_id],['worktree',head,'atelier'])
+    }
+  }
 })
 test('un agent permanent attend la recharge par défaut, sauf choix contraire',()=>{
   const args=(lifetime,options={})=>missionArgs({root:'/p',text:'x',head,key:randomUUID(),lifetime},options,[]).resume_on_limit
