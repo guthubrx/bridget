@@ -309,7 +309,7 @@ function person(a,short=false,opts={}){
   if(tasks.length){
     const open=!(remote()?folded:s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
-      '" data-tip="Missions déléguées dans les conversations de cet agent. Cliquez sur le nom pour ouvrir la conversation ou sur les détails pour consulter la mission."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>!done(j)).length||'')+'</button></div>'+
+      '" data-tip="Missions déléguées dans les conversations de cet agent. Cliquez sur le nom pour ouvrir la conversation ou sur les détails pour consulter la mission."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>j.phase==='working'&&!j.waitingForChildren).length||'')+'</button></div>'+
       (open?'<div class="branch">'+tasks.map(j=>{
         const child=j.key?'job:'+j.key:'child:'+a.id+':'+j.id
         const name=j.key?j.question||'Mission':j.name

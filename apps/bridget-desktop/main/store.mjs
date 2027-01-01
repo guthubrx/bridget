@@ -963,6 +963,8 @@ export class Store {
   pendingJobs(){
     return this.all(`SELECT key,thread,project,kind,phase,child,task,started,
        kind='mission' AND phase='working' AND json_extract(details,'$.receipt')='waiting_for_children' AS waitingForChildren,
+       kind='message' AND phase IN ('accepted','delivered') AND json_extract(details,'$.turnEnded') IS NOT 1
+         AND (json_extract(details,'$.turnObserved')=1 OR json_extract(details,'$.steps')>0) AS directActivity,
        phase='delivered' AND json_extract(details,'$.receipt')='stored' AS storedOnly,
        (SELECT agent FROM threads t WHERE t.id=jobs.thread) AS owner,
        (SELECT snoozed_until FROM threads t WHERE t.id=jobs.thread) AS snoozed_until,
@@ -1280,6 +1282,7 @@ export class Store {
     let events=j.events
     if(page){
       if(page.turnObserved)details.turnObserved=true
+      if(j.kind==='message'&&page.turnEnded)details.turnEnded=true
       if(page.activityAt>Math.max(j.started,details.lastActivity||0)&&page.activityAt<=Date.now())
         details.lastActivity=page.activityAt
       details.next=Math.max(details.next||0,page.next)
@@ -1311,7 +1314,7 @@ export class Store {
     const changed=json(events)!==json(j.events)
     if(!changed&&json(details)===json(j.details))return false
     this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json(details),j.key)
-    return this.conclude(j.key)||changed||details.planStep!==j.details.planStep||details.turnObserved!==j.details.turnObserved||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
+    return this.conclude(j.key)||changed||details.planStep!==j.details.planStep||details.turnEnded!==j.details.turnEnded||details.turnObserved!==j.details.turnObserved||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
   }
   // Un état de suivi est réversible. Ne jamais en déduire une annulation,
   // une remise ou une fin de travail. Un seul avis par demande, même après reprise.

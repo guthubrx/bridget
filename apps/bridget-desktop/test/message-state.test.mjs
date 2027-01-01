@@ -78,3 +78,26 @@ test('Une mission peut attendre ses sous-agents ou seulement le rapport du poste
   j.phase='finished'
   assert.equal(messageLabel(j),'Terminé')
 })
+
+test('Le dialogue direct distingue remise, activité, fin du tour et réception de la réponse',()=>{
+  const j={kind:'message',phase:'delivered',details:{receipt:'recu'}}
+  assert.equal(messageCaption(j),'Remis · Réponse attendue')
+  j.details.turnObserved=true
+  assert.equal(messageCaption(j),'En cours')
+  j.details.turnEnded=true
+  assert.equal(messageCaption(j),'Tour terminé · Réponse attendue')
+  j.phase='finished'
+  assert.equal(messageCaption(j),'Terminé')
+  assert.equal(messageCaption({...j,phase:'delivered',details:{receipt:'stored',turnObserved:true}}),'Terminé · Conservé sans réveiller l’agent')
+  assert.equal(messageCaption({...j,phase:'accepted',details:{steps:3}}),'En cours')
+  assert.equal(messageCaption({...j,phase:'accepted',details:{},events:[{type:'note',text:'Information du poste'}]}),'Envoi')
+})
+
+test('Le compteur des missions sépare activité, attente et historique',async()=>{
+  const {branchSummary}=await import('../renderer/contact-history.mjs')
+  const rows=Array.from({length:37},(_,i)=>({phase:i<4?'working':i<27?'finished':i<36?'cancelled':'failed'}))
+  assert.equal(branchSummary(rows),'Sous-agents · 4 missions en cours · 33 dans l’historique')
+  assert.equal(branchSummary(rows.slice(4)),'Sous-agents · 33 missions dans l’historique')
+  assert.equal(branchSummary([{phase:'working'},{phase:'accepted'},{phase:'paused'},{phase:'unknown'}]),
+    'Sous-agents · 1 mission en cours · 1 en attente · 1 en pause · 1 à vérifier')
+})

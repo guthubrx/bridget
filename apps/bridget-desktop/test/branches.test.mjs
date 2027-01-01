@@ -6,7 +6,7 @@ import { mkdtempSync,rmSync,writeFileSync,truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { Bridge,localHost } from '../main/bridge.mjs'
+import { Bridge,localHost,childLinks } from '../main/bridge.mjs'
 import { threadActivity } from '../renderer/sidebar-state.mjs'
 import { Store } from '../main/store.mjs'
 import { Actions } from '../main/actions.mjs'
@@ -2152,4 +2152,41 @@ test('Un avis simple ne réveille pas un parent disponible et une adresse périm
   await actions.release(f.id)
   assert.equal(calls.length,1)
   assert.ok(s.waiting.first(f.id))
+})
+
+test('Le suivi du dialogue direct distingue le tour de la session de la réponse encore en transit',async t=>{
+  const {s,f}=setup(t),p=s.must('projects',f.project),address=randomUUID(),key=randomUUID()
+  const b=new Bridge({store:s,emit:()=>{}})
+  const actions=new Actions({store:s,bridge:b,emit:()=>{}})
+  s.begin({key,thread:f.id,kind:'message',payload:{target:f.target,address},text:'Combien de dossiers ?',version:0})
+  s.claim(key)
+  s.progress(key,'delivered',{remoteId:key,details:{receipt:'recu'}})
+  const activity=()=>{const tree=s.tree();return threadActivity(tree.agents[0],tree.jobs)}
+  const read=async entries=>{
+    b.read=async()=>({agent:address,entries,complete:true,next_seq:entries.at(-1).seq+1})
+    await actions.activity(s.job(key))
+  }
+  assert.notEqual(activity()?.[1],'En cours')
+  await read([{seq:1,event:'turn_start',message_id:key},
+    {seq:2,event:'command',message_id:key,payload:{text:'Contrôle des dossiers'}},
+    {seq:3,event:'turn_end',message_id:randomUUID()}])
+  assert.equal(activity()[1],'En cours')
+  assert.equal(s.job(key).details.steps,1)
+  await read([{seq:4,event:'turn_end',message_id:key}])
+  assert.notEqual(activity()?.[1],'En cours')
+  assert.equal(s.job(key).details.turnEnded,true)
+  assert.equal(s.job(key).phase,'delivered')
+  b.incoming(p,{id:randomUUID(),in_reply_to:key,from:address,body:'Quatre.'})
+  assert.equal(s.job(key).phase,'finished')
+})
+
+test('Une mission qui attend ses propres sous-agents reste visible sans gonfler les travaux actifs',async()=>{
+  const {branchSummary}=await import('../renderer/contact-history.mjs')
+  const {messageLabel}=await import('../renderer/message-state.mjs')
+  const owner=randomUUID(),task=randomUUID()
+  const rows=childLinks(['working','waiting_for_children','result_available'].map(state=>({
+    task_id:randomUUID(),parent_task_id:task,child:randomUUID(),owner,state,age_secs:5
+  })),[],[{owner:randomUUID(),task,child:owner}],[])
+  assert.equal(branchSummary(rows),'Sous-agents · 1 mission en cours · 1 en attente · 1 dans l’historique')
+  assert.equal(messageLabel(rows[1]),'Attend ses sous-agents')
 })

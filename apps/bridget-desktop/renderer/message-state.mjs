@@ -29,6 +29,11 @@ const reasons={
   cancelled:'Annulé'
 }
 export const storedOnly=j=>j.phase==='delivered'&&Boolean(j.storedOnly||j.details?.receipt==='stored')
+// Un reçu de transport ne suffit pas pour annoncer le début du travail.
+export function directActivity(j){
+  return j.kind==='message'&&['accepted','delivered'].includes(j.phase)&&!storedOnly(j)&&
+    !j.details?.notWritten&&!j.details?.turnEnded&&Boolean(j.details?.turnObserved||j.details?.steps)
+}
 // Le reçu de la mission peut précéder la première trace du tour.
 export function pendingStart(j){
   if(j.kind!=='mission'||j.phase!=='working'||j.details?.waiting)return ''
@@ -41,6 +46,8 @@ export function pendingStart(j){
 export const waitingLabel=j=>j.details?.receipt==='waiting_for_children'?'Sous-agents en cours':'Finalisation de la mission'
 export function messageLabel(j){
   if(storedOnly(j))return 'Terminé'
+  if(j.waitingForChildren)return 'Attend ses sous-agents'
+  if(directActivity(j))return 'En cours'
   if(j.kind==='mission'&&j.phase==='working'&&j.details?.waiting)return waitingLabel(j)
   if(j.details?.collective?.state==='active'&&pendingStart(j)&&!j.details.journalUnavailable&&
     (!watchLabel(j)||j.details.watch?.kind==='start'))return 'En file'
@@ -54,6 +61,11 @@ export function messageCaption(j){
   const label=messageLabel(j)
   if(storedOnly(j))return label+' · Conservé sans réveiller l’agent'
   if(d.notWritten)return label+' · Message non transmis'
+  if(directActivity(j))return label
+  if(j.kind==='message'&&['accepted','delivered'].includes(j.phase)){
+    if(d.turnEnded)return 'Tour terminé · Réponse attendue'
+    if(j.phase==='delivered')return 'Remis · Réponse attendue'
+  }
   if(j.phase==='paused'&&d.quotaWait){
     if(d.replaced)return label+' · Changement de compte'
     const at=new Date(d.resumesAt*1000)
