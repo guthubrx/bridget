@@ -332,7 +332,7 @@ function files(list=[]){
   const others=list.filter(f=>f.missing||!String(f.mime||'').startsWith('image/'))
   const thumbs=images.length?'<div class="msgThumbs">'+images.map(f=>
     '<div class="msgThumb" role="button" tabindex="0" data-img-file="'+esc(f.id)+'" data-img-name="'+esc(f.name)+
-    '" data-tip="Agrandir '+esc(f.name)+'" aria-label="Agrandir '+esc(f.name)+'"><span class="thumbFallback">'+icon('Image',18)+'</span></div>'
+    '" data-tip="Aperçu. Ouvrir l’original de '+esc(f.name)+'" aria-label="Ouvrir l’original de '+esc(f.name)+'"><span class="thumbFallback">'+icon('Image',18)+'</span></div>'
   ).join('')+'</div>':''
   const rest=others.length?'<div class="line wrap filesInMessage">'+others.map(file=>file.missing?'<small class="sourceStatus">'+esc(file.name)+' · pièce indisponible</small>':button('attachment','FileText',file.name,'Copie conservée avec ce message. Consulter dans le volet droit.','small outlined',file.id)).join('')+'</div>':''
   return thumbs+rest

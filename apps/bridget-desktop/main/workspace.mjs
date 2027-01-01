@@ -87,9 +87,11 @@ export async function exportPiece(dir,id,size,destination,expected){
       return
     }
     const data=await bounded(join(dir,id),storedLimit)
-    requireThat(data.length===size,'Cette pièce est incomplète.')
+    if(data.length!==size||expected&&digest(data)!==expected)
+      throw Object.assign(Error('La pièce est incomplète ou modifiée. Vérifiez l’original avant de l’enregistrer.'),{code:'piece_changed'})
     await writeFile(destination,data,{flag:'wx',mode:0o600,flush:true})
   }catch(error){
+    if(error.code==='piece_changed')throw error
     if(error.code==='EEXIST')throw Error('Ce fichier existe déjà. Choisissez un autre nom pour la copie.')
     throw Error('Copie impossible. Vérifiez le dossier de destination et l’espace disponible.')
   }
@@ -368,14 +370,47 @@ export class Workspace {
     return this.uploadReceipts.handle(device,p.id,q,()=>
       this.uploads.receive(device,p.id,q,(name,bytes)=>this.saveBytes(p,name,bytes)))
   }
+  #savingImages=new Map()
   async saveBytes(p,name,bytes,source){
     checkFilename(name)
     requireThat(Buffer.isBuffer(bytes),'Contenu de la pièce invalide.')
     checkContent(name,bytes.length,bytes)
-    const id=randomUUID(),size=bytes.length
+    const size=bytes.length
     const mime=imageTypes[extname(name).toLowerCase()]||(asText(bytes)===null?'application/octet-stream':'text/plain')
-    await mkdir(this.dir,{recursive:true,mode:0o700})
     const fingerprint=digest(bytes)
+    if(!mime.startsWith('image/'))return this.#saveFile(p,name,bytes,source,mime,fingerprint)
+    // Deux imports concurrents ne doivent ni effacer un nom de pièce jointe,
+    // ni conserver deux originaux pour la même image vue dans le projet.
+    const key=p.id+':'+fingerprint
+    const previous=this.#savingImages.get(key)
+    const save=async()=>{
+      const bySource=source&&this.store.one(`SELECT f.id,f.name,f.mime,f.size FROM files f JOIN file_sources x ON x.file=f.id
+        WHERE x.project=? AND x.source=? AND f.project=x.project AND f.digest=? AND f.mime=? AND f.size=?`,p.id,source,fingerprint,mime,size)
+      const found=bySource||this.store.one(`SELECT id,name,mime,size FROM files
+        WHERE project=? AND digest=? AND size=? AND mime=? AND (name=? OR ?) ORDER BY rowid DESC LIMIT 1`,
+        p.id,fingerprint,size,mime,name,Number(source==='image:'+fingerprint))
+      if(!found)return this.#saveFile(p,name,bytes,source,mime,fingerprint)
+      try{await this.verifiedBytes(found.id)}
+      catch(error){
+        // Une nouvelle sélection explicite reste possible, sans remplacer la pièce altérée.
+        if(source)throw error
+        return this.#saveFile(p,name,bytes,source,mime,fingerprint)
+      }
+      if(source){
+        this.store.run('INSERT OR IGNORE INTO file_sources(project,source,file) VALUES(?,?,?)',p.id,source,found.id)
+        requireThat(this.store.one('SELECT file FROM file_sources WHERE project=? AND source=?',p.id,source)?.file===found.id,
+          'Cette référence désigne déjà une autre pièce.')
+      }
+      return {...found}
+    }
+    const pending=previous?previous.then(save,save):save()
+    this.#savingImages.set(key,pending)
+    try{return await pending}
+    finally{if(this.#savingImages.get(key)===pending)this.#savingImages.delete(key)}
+  }
+  async #saveFile(p,name,bytes,source,mime,fingerprint){
+    const id=randomUUID(),size=bytes.length
+    await mkdir(this.dir,{recursive:true,mode:0o700})
     await writeFile(join(this.dir,id),bytes,{flag:'wx',mode:0o600,flush:true})
     try{
       this.store.transaction(()=>{
@@ -410,15 +445,22 @@ export class Workspace {
     const file=this.store.must('files',id)
     const bytes=await bounded(join(this.dir,id),Math.min(limit,pieceLimit(file.name,file.mime)))
     requireThat(bytes.length===file.size,'Cette pièce est incomplète. Joignez de nouveau la pièce.')
-    // Une ancienne installation ne conservait que la taille.
+    const current=this.store.must('files',id)
+    requireThat(current.project===file.project&&current.digest===file.digest,'L’accès à cette pièce a changé.')
+    // Une ancienne installation ne conservait que la taille. La taille
+    // seule ne permet pas de présenter une image comme l'original vérifié.
+    requireThat(!file.mime.startsWith('image/')||file.digest!=null,'Image sans empreinte. Joignez de nouveau l’original.')
     requireThat(file.digest==null||digest(bytes)===file.digest,
       'La pièce a été modifiée depuis son ajout. Vérifiez le fichier et joignez-le de nouveau.')
     return bytes
   }
   async piece(p,id,infoOnly=false) {
     const file=this.file(p,id)
-    if(infoOnly)return {name:file.name,size:file.size,mime:file.mime,
-      ...(file.size>storedLimit?{digest:this.directSource(id).digest}:{})}
+    if(infoOnly){
+      const hash=file.size>storedLimit?this.directSource(id).digest:this.store.must('files',id).digest
+      requireThat(!file.mime.startsWith('image/')||hash,'Image sans empreinte. Joignez de nouveau l’original.')
+      return {name:file.name,size:file.size,mime:file.mime,...(hash?{digest:hash}:{})}
+    }
     if(file.size>fileLimit){
       if(file.mime!=='text/plain')return {name:file.name,size:file.size,mime:file.mime,large:true}
       const bytes=await this.verifiedBytes(id)
@@ -434,7 +476,9 @@ export class Workspace {
     requireThat(file.size<=storedLimit,'Pour enregistrer cette pièce de plus de 50 Mio, ouvrez le Bureau sur le poste du fil. La copie y est conservée.')
     if(offset!==undefined){
       const bytes=await bounded(join(this.dir,id),storedLimit,{at:offset,total:file.size})
+      this.file(p,id)
       const {digest:fileDigest}=this.store.must('files',id)
+      requireThat(!file.mime.startsWith('image/')||fileDigest,'Image sans empreinte. Joignez de nouveau l’original.')
       return {offset,size:file.size,name:file.name,mime:file.mime,digest:fileDigest,data:bytes.toString('base64')}
     }
     const bytes=await this.verifiedBytes(id)
@@ -501,6 +545,7 @@ im.save(sys.argv[2], format='JPEG', quality=int(sys.argv[4]), optimize=True)`
     const dim=Math.min(768,Math.max(64,Math.round(Number(maxDim)||384)))
     if(thumb&&['image/png','image/jpeg','image/webp'].includes(file.mime)&&raw.length>32*1024){
       const resized=await this.buildThumbnail(join(this.dir,id),fileDigest,dim)
+      this.file(p,id)
       if(resized&&resized.length<35*1024&&resized.length<raw.length){
         return {name:file.name,mime:'image/jpeg',size:resized.length,digest:fileDigest,thumb:true,width:dim,bytes:resized}
       }
@@ -598,16 +643,35 @@ im.save(sys.argv[2], format='JPEG', quality=int(sys.argv[4]), optimize=True)`
   async deliverParts(parts,host,permitted) {
     // Le premier contrôle du poste doit aussi couvrir la dernière pièce du lot.
     const largest=parts.reduce((max,item)=>Math.max(max,item.source?.size??0),0)
-    let remaining=parts.reduce((sum,item)=>sum+(item.source?.size??0),0)
+    // Une seule copie privée par image et par remise. Aucun chemin réutilisé
+    // pour une autre conversation, destination ou autorisation.
+    const images=new Map(),keys=new Map()
+    let remaining=0
+    for(const {source:f} of parts){
+      if(!f)continue
+      if(f.mime.startsWith('image/')){
+        const key=this.#imageKey(f)
+        keys.set(f.id,key)
+        if(images.has(key))continue
+        images.set(key,null)
+      }
+      remaining+=f.size
+    }
     for(const piece of parts){
       if(!piece.source)continue
       const f=piece.source
       try{
-        const {path}=f.size>storedLimit?
-          await this.delivery.deliverFile(host,f.name,this.directSource(f.id),permitted,largest,remaining):
-          await this.delivery.deliver(host,f.name,await this.verifiedBytes(f.id),permitted,largest,remaining)
-        remaining-=f.size
-        piece.reference={nom:f.name,chemin:path,octets:f.size}
+        const bytes=f.size<=storedLimit?await this.verifiedBytes(f.id):null
+        const key=keys.get(f.id)
+        requireThat(!key||this.#imageKey(f)===key&&permitted(),'La destination ou la protection de la conversation a changé.')
+        let copy=images.get(key)
+        if(!copy){
+          copy=bytes?await this.delivery.deliver(host,f.name,bytes,permitted,largest,remaining):
+            await this.delivery.deliverFile(host,f.name,this.directSource(f.id),permitted,largest,remaining)
+          remaining-=f.size
+          if(key)images.set(key,copy)
+        }
+        piece.reference={nom:f.name,chemin:copy.path,octets:f.size,...(key?{sha256:copy.digest}:{})}
       }catch(error){
         const reason=error.syscall?'Vérifiez la copie et l’espace libre sur le poste.':error.message
         if(error.code==='piece_peer_unpaired'){
@@ -617,6 +681,12 @@ im.save(sys.argv[2], format='JPEG', quality=int(sys.argv[4]), optimize=True)`
         throw Object.assign(Error('« '+f.name+' » reste dans le fil. '+reason+' Aucun message envoyé.'),{code:'piece_delivery_failed'})
       }
     }
+  }
+  #imageKey(f){
+    const {project,digest:hash,mime,size,name}=this.store.must('files',f.id)
+    requireThat(hash&&name===f.name&&mime===f.mime&&size===f.size&&(!f.project||project===f.project),
+      'Original de l’image non vérifié. Joignez de nouveau la pièce.')
+    return JSON.stringify([project,mime,hash])
   }
   async imageData(files) {
     return Promise.all(files.filter(f=>f.mime.startsWith('image/')).map(async f=>{

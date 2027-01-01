@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
 import { Store } from '../main/store.mjs'
 import { Workspace } from '../main/workspace.mjs'
 import { Archive } from '../main/archive.mjs'
+import { digest } from '../main/history.mjs'
 
 import {prefix,archiveSample} from './archive-sample.mjs'
 
@@ -18,6 +19,51 @@ function sample(t){
   t.after(()=>{db.close();s.close();rmSync(dir,{recursive:true,force:true})})
   return {s,p,db,archive,ids,path,wk,file,thread,turn,user,final}
 }
+
+test('380 - seul le doublon exact d’un original conservé laisse place à une référence dans les étapes',async t=>{
+  const {s,p,archive,ids,db,wk,turn,path,final}=sample(t)
+  const image=path+'.png'
+  const bytes=Buffer.alloc(64000,37)
+  bytes.writeUInt32BE(0x89504e47)
+  writeFileSync(image,bytes)
+  const raw=bytes.toString('base64')
+  const uri='data:image/png;base64,'+raw
+  const other='data:image/png;base64,'+Buffer.alloc(bytes.length,5).toString('base64')
+  const link='https://roadmap.cartae.app/#exemple/connaissances/piece:'+digest(bytes)
+  const view={type:'dynamic_tool',toolName:'view_image',viewedImagePath:image}
+  turn('a',3,[{...view,output:{content:[{type:'image',data:raw},{type:'text',text:link}]}},
+    {...view,output:uri},{...view,output:other},{...view,viewedImagePath:image+'.absente.png',output:uri},final])
+  db.prepare('UPDATE '+prefix+'runs SET completed_at=? WHERE run_id=?').run(new Date().toISOString(),'a3')
+  const {threads:[{id}]}=await archive.import({project:p.id,addresses:[ids.a]})
+  const rows=s.history.steps({id,turn:'t3:a3'}).rows
+  const outputs=rows.map(({id:event})=>s.history.detail({id,event}).output)
+  assert.ok(outputs[0].length<512&&outputs[0].includes(link)&&outputs[0].includes(digest(bytes)))
+  assert.ok(outputs[1].length<200&&outputs[1].includes(digest(bytes)))
+  assert.equal(outputs[2],other)
+  assert.equal(outputs[3],uri)
+  assert.ok(db.prepare('SELECT payload_json FROM '+prefix+'turn_items WHERE turn_item_id=?').get('a3-0').payload_json.includes(raw))
+  const files=s.all('SELECT DISTINCT file FROM step_images WHERE thread=?',id)
+  assert.equal(files.length,1)
+  rmSync(image)
+  assert.deepEqual((await wk.pieceBinary(p,files[0].file)).bytes,bytes)
+  writeFileSync(join(wk.dir,files[0].file),Buffer.alloc(bytes.length))
+  await assert.rejects(wk.pieceBinary(p,files[0].file),/modifiée/)
+})
+
+test('380 - une référence importée vérifie la taille, l’empreinte et le fichier du projet à chaque réemploi',async t=>{
+  const {p,wk,archive,path,file}=sample(t)
+  const bytes=Buffer.from('89504e470d0a1a0a0000000d49484452','hex')
+  writeFileSync(path,bytes)
+  const ref={...file,name:'Image.png',mimeType:'image/png',sizeBytes:bytes.length,sha256:digest(bytes)}
+  const wrong={...ref,sha256:'0'.repeat(64)}
+  assert.equal((await archive.piece(p,wrong)).missing,true)
+  const saved=await archive.piece(p,ref)
+  assert.ok(saved.id)
+  assert.equal((await archive.piece(p,wrong)).missing,true)
+  assert.equal((await archive.piece(p,{...ref,sizeBytes:1})).missing,true)
+  writeFileSync(join(wk.dir,saved.id),Buffer.alloc(bytes.length))
+  assert.equal((await archive.piece(p,ref)).missing,true)
+})
 
 test('même nom, autre projet, bifurcation, brouillon et rejeu',async t=>{
   const {s,p,archive,ids,wk}=sample(t)

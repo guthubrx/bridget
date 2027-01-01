@@ -40,7 +40,7 @@ export async function openLightbox({file,name='Image',load,pdf=false,thread=s.f?
   hideHint()
   const host=document.createElement('dialog')
   host.className='lightbox'
-  host.setAttribute('aria-label',pdf?'Aperçu du PDF':'Image agrandie')
+  host.setAttribute('aria-label',pdf?'Aperçu du PDF':'Image originale')
   host.innerHTML='<div class="lbBar"><span class="lbName" aria-live="polite"></span><button type="button" class="bt small lbPair" hidden>Comparer</button><button type="button" class="bt ico lbClose" aria-label="Fermer">'+icon('X',18)+'</button></div>'+
     '<button type="button" class="bt ico lbNav prev" aria-label="Image précédente" hidden>'+icon('ChevronLeft',22)+'</button><div class="lbStage"></div>'+
     '<button type="button" class="bt ico lbNav next" aria-label="Image suivante" hidden>'+icon('ChevronRight',22)+'</button>'

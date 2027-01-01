@@ -1,6 +1,6 @@
 // La source est ouverte en lecture seule, sur demande ou suivi activé. Les fils
 // restent lisibles avec la seule base du bureau, même si la source disparaît.
-import { unpack } from './history.mjs'
+import { digest,unpack } from './history.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
@@ -35,6 +35,29 @@ const detailFields={
 }
 const viewable=/\.(?:png|jpe?g|webp|gif)$/i
 const viewLimit=8*1024*1024
+// Le texte libre, les liens externes et les images sans original confirmé
+// restent intacts. Seuls les octets déjà conservés dans cette étape sont retirés.
+function referenceOutput(output,file){
+  if(typeof output!=='string'||!file.digest||output.length<4*Math.ceil(file.size/3))return output
+  const marker='Image jointe à cette étape ('+file.size+' octets, SHA-256 '+file.digest+')'
+  let replaced=false
+  function replace(key,value){
+    if(typeof value!=='string')return value
+    const prefix=/^data:image\/(?:png|jpeg|webp|gif);base64,/i.exec(value)
+    if(!prefix&&!(key==='data'&&this?.type==='image'))return value
+    const encoded=prefix?value.slice(prefix[0].length):value
+    if(encoded.length!==4*Math.ceil(file.size/3))return value
+    const bytes=Buffer.from(encoded,'base64')
+    if(bytes.length!==file.size||digest(bytes)!==file.digest||bytes.toString('base64')!==encoded)return value
+    replaced=true
+    return marker
+  }
+  if(!/^\s*[[{]/.test(output))return replace('',output)
+  try{
+    const compact=JSON.stringify(JSON.parse(output),replace,2)
+    return replaced?compact:output
+  }catch{return output}
+}
 export {isImage} from './piece-uploads.mjs'
 const forbidden=/^(?:thoughts?|thinking|reasoning|private[_-]?reasoning|encrypted[_-]?content|access[_-]?token|authorization|cookie|password|secret|api[_-]?key)$/i
 function printable(v){
@@ -462,8 +485,13 @@ export class Archive {
     const missing={name:label,missing:true,size:Number(a?.sizeBytes)||0}
     if(!a||typeof a.id!=='string'||!/^[\w.-]{1,250}$/.test(a.id))return missing
     const key=origin+':'+a.id
-    const found=this.s.one('SELECT f.id,f.name,f.mime,f.size FROM files f JOIN file_sources x ON x.file=f.id AND f.project=x.project WHERE x.project=? AND x.source=?',project.id,key)
-    if(found)return found
+    const found=this.s.one('SELECT f.id,f.name,f.mime,f.size,f.digest FROM files f JOIN file_sources x ON x.file=f.id AND f.project=x.project WHERE x.project=? AND x.source=?',project.id,key)
+    if(found){
+      const {digest:hash,...file}=found
+      if(Number.isInteger(a.sizeBytes)&&a.sizeBytes!==file.size||a.sha256!=null&&a.sha256!==hash)return missing
+      if(file.mime.startsWith('image/')&&!await this.workspace.verifiedBytes(file.id).catch(()=>null))return missing
+      return file
+    }
     const dir=join(dirname(this.source),'attachments')
     if(!this.paths){
       this.paths=new Map()
@@ -476,7 +504,7 @@ export class Archive {
     const file=this.paths.get(a.id)
     if(!file)return missing
     const data=await bounded(join(dir,file),pieceLimit(label,a.mimeType)).catch(()=>null)
-    if(!data||(Number.isInteger(a.sizeBytes)&&a.sizeBytes!==data.length))return missing
+    if(!data||(Number.isInteger(a.sizeBytes)&&a.sizeBytes!==data.length)||a.sha256!=null&&a.sha256!==digest(data))return missing
     return this.workspace.saveBytes(project,label,data,key)
   }
   // Garder l'image telle que l'agent l'a vue : un fichier d'essai est souvent
@@ -490,9 +518,9 @@ export class Archive {
     const data=await bounded(real,viewLimit).catch(()=>null)
     // Un nom en .png ne suffit pas : seul un vrai contenu d'image est copié.
     if(!data||!isImage(data))return null
-    const key='image:'+createHash('sha256').update(data).digest('hex')
-    const found=this.s.one('SELECT file AS id FROM file_sources WHERE project=? AND source=?',project.id,key)
-    return found||this.workspace.saveBytes(project,name(basename(path),'Image'),data,key).catch(()=>null)
+    const hash=digest(data)
+    const saved=await this.workspace.saveBytes(project,name(basename(path),'Image'),data,'image:'+hash).catch(()=>null)
+    return saved&&{...saved,digest:hash}
   }
   // Plusieurs branches peuvent reprendre des milliers de tours communs.
   // Vérifier leur version avant de prendre le verrou, puis regrouper les
@@ -569,11 +597,18 @@ export class Archive {
       const assistant=p.type==='assistant_message'
       const final=assistant&&(p.phase==='final_answer'||!p.phase&&!explicit&&last===p&&r.status!=='running')
       if(p.type!=='user_message'&&!final&&!list(p.attachments).length){
-        steps.push(step(p,r))
-        if(recent&&p.viewedImagePath&&p.status==='completed'&&views.length<60&&
-          !s.one('SELECT 1 FROM step_images WHERE thread=? AND turn=? AND ref=?',f.id,turn,p.id)){
-          const image=await this.viewed(project,p.viewedImagePath)
-          if(image)views.push([p.id,image.id])
+        const entry=step(p,r)
+        steps.push(entry)
+        if(p.viewedImagePath&&p.status==='completed'&&views.length<60){
+          const known=s.one(`SELECT f.id,f.size,f.digest FROM step_images i JOIN files f ON f.id=i.file
+            WHERE i.thread=? AND i.turn=? AND i.ref=? AND f.project=?`,f.id,turn,p.id,project.id)
+          const image=known||recent&&await this.viewed(project,p.viewedImagePath)
+          if(image&&!known)views.push([p.id,image.id])
+          if(image&&p.type==='dynamic_tool'&&entry.detail.output&&p.toolName!=='t3-code.html_render'){
+            const compact=referenceOutput(entry.detail.output,image)
+            if(compact!==entry.detail.output&&(!known||await this.workspace.verifiedBytes(known.id).catch(()=>null)))
+              entry.detail.output=compact
+          }
         }
         if(assistant)notes.push(origin+':'+(p.messageId||p.id))
         continue

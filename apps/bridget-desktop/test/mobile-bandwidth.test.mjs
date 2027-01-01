@@ -14,6 +14,7 @@ import { chromium } from 'playwright-core'
 import WebSocket from '../main/vendor/ws/wrapper.mjs'
 import { makeTlsCert, pairBrowser } from './portal-fixture.mjs'
 import { startStation } from '../main/server.mjs'
+import { downloadSize } from '../renderer/piece-limits.mjs'
 import { allowedRemote, negotiateEncoding } from '../main/network.mjs'
 import { createEventCoalescer } from '../main/sync-delta.mjs'
 import { applyChunkDelta, applyThreadResponse, applyTreeResponse, isCacheableThread } from '../renderer/read-cache.mjs'
@@ -75,10 +76,10 @@ function makeLargePng(width=1024,height=768){
   ])
 }
 
-async function startPortalFixture(t,extraConfig={}){
+async function startPortalFixture(t,extraConfig={},network){
   const dir=tempDir(t)
   const station=await startStation({
-    dir,
+    dir,network,
     config:{id:'mobile',label:'Mobile',autoRetention:false,portal:{port:0,origin,requireSSO:false},...extraConfig}
   })
   t.after(()=>station.stop())
@@ -211,7 +212,7 @@ test('SC-007 : GET /bureau/piece binaire, miniature < 40 Ko, ETag/304, Range/206
   // Miniature binaire cachée
   const thumbRes=await fetch(`${base}piece?project=${proj.id}&file=${saved.id}&thumb=1&w=384`,{headers:{cookie}})
   assert.equal(thumbRes.status,200)
-  assert.equal(thumbRes.headers.get('cache-control'),'private, max-age=31536000, immutable')
+  assert.equal(thumbRes.headers.get('cache-control'),'private, no-cache, must-revalidate')
   assert.equal(thumbRes.headers.get('accept-ranges'),'bytes')
   const thumbEtag=thumbRes.headers.get('etag')
   assert.ok(thumbEtag)
@@ -225,6 +226,8 @@ test('SC-007 : GET /bureau/piece binaire, miniature < 40 Ko, ETag/304, Range/206
   // Original binaire avec Range: bytes=0-1023 -> 206 Partial Content
   const rangeRes=await fetch(`${base}piece?project=${proj.id}&file=${saved.id}`,{headers:{cookie,range:'bytes=0-1023'}})
   assert.equal(rangeRes.status,206)
+  assert.equal(rangeRes.headers.get('cache-control'),'private, no-cache, must-revalidate')
+  assert.notEqual(rangeRes.headers.get('etag'),thumbEtag)
   assert.equal(rangeRes.headers.get('content-range'),`bytes 0-1023/${pngBuf.length}`)
   const slice=Buffer.from(await rangeRes.arrayBuffer())
   assert.equal(slice.length,1024)
@@ -233,6 +236,34 @@ test('SC-007 : GET /bureau/piece binaire, miniature < 40 Ko, ETag/304, Range/206
   // Range invalide -> 416
   const badRange=await fetch(`${base}piece?project=${proj.id}&file=${saved.id}`,{headers:{cookie,range:'bytes=99999999-999999999'}})
   assert.equal(badRange.status,416)
+  const revoked=await fetch(base+'piece?project='+proj.id+'&file='+saved.id+'&thumb=1',{headers:{'if-none-match':thumbEtag}})
+  assert.equal(revoked.status,401)
+})
+
+test('380 - le portail vérifie chaque bloc distant puis l’empreinte de l’image avant de servir un extrait',async t=>{
+  const bytes=Buffer.alloc(downloadSize+31,17)
+  bytes.writeUInt32BE(0x89504e47)
+  const digest=createHash('sha256').update(bytes).digest('hex')
+  let fault=''
+  const {base,cookie}=await startPortalFixture(t,{},async()=>({
+    list:()=>[{id:'source'}],close:async()=>{},
+    async call(_to,{params:{offset}}){
+      const chunk=Buffer.from(bytes.subarray(offset,offset+downloadSize))
+      if(offset&&fault==='contenu')chunk[0]++
+      return {offset:offset&&fault==='position'?0:offset,name:'Plan.png',mime:'image/png',size:bytes.length,
+        digest:fault==='absente'?null:digest,data:chunk.toString('base64')}
+    }
+  }))
+  const url=base+'piece?station=source&project='+randomUUID()+'&file='+randomUUID()
+  const headers={cookie,range:'bytes=0-8'}
+  const ok=await fetch(url,{headers})
+  assert.equal(ok.status,206)
+  assert.deepEqual(Buffer.from(await ok.arrayBuffer()),bytes.subarray(0,9))
+  for(fault of ['position','contenu','absente']){
+    const response=await fetch(url,{headers:{...headers,'if-none-match':ok.headers.get('etag')}})
+    assert.ok(response.status>=400)
+    assert.equal(response.headers.get('content-range'),null)
+  }
 })
 
 test('SC-004/005 : treeDiff < 5%, threadDelta < 15%, élagage output + stepDetail à la demande et coalescence 55 ms',async t=>{

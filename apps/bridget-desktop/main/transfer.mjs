@@ -216,6 +216,8 @@ export class Transfer {
     const checked=await this.mesh.manage(meta.target,{action:'check',meta})
     requireThat(checked?.status==='allowed'&&typeof checked.root==='string'&&checked.root&&
       (q.destinationRoot===undefined||checked.root===q.destinationRoot),'Le dossier d’arrivée ne correspond pas au choix affiché. Actualisez la liste.')
+    requireThat(!counts.stepImages||checked.stepImagesV1===true,
+      'Mettez à jour le poste de destination pour conserver les images des étapes.')
     if(counts.largest>storedLimit)requireThat(Number.isSafeInteger(checked.directParcelV1)&&checked.directParcelV1>=counts.largest,
       'Mettez à jour le poste de destination avant de transférer ce profil avec une pièce de plus de 50 Mio.')
     else requireThat(counts.largest<=imageLimit||Number.isSafeInteger(checked.fileBytes)&&checked.fileBytes>=counts.largest,
@@ -226,6 +228,7 @@ export class Transfer {
       this.movable(a)
       requireThat(json(this.localModels(this.s.must('agents',a.id)))===json(meta.models),bad)
       requireThat(this.s.one('SELECT count(*) n FROM threads WHERE agent=?',a.id).n===counts.threads,bad)
+      requireThat(checked.stepImagesV1===true||!this.s.one('SELECT 1 FROM step_images i JOIN threads t ON t.id=i.thread WHERE t.agent=? LIMIT 1',a.id),bad)
       meta.inboxCursor=this.s.one('SELECT coalesce(max(rowid),0) n FROM incoming').n
       this.save(meta,'out','frozen')
       this.hold(meta,'frozen')
@@ -351,7 +354,7 @@ export class Transfer {
           (token.kind==='contact'?uuid(token.address):!token.address)&&
           (token.mode==='same'||token.kind==='contact'&&['auto','local'].includes(token.mode)),bad)
         const project=await this.destination(token)
-        if(check)return {status:'allowed',root:project.root,fileBytes:storedLimit,directParcelV1:directLimit}
+        if(check)return {status:'allowed',root:project.root,fileBytes:storedLimit,directParcelV1:directLimit,stepImagesV1:true}
       }
       requireThat(isHash(token.hash)&&Number.isSafeInteger(token.size)&&token.size>0&&token.size<=parcelLimit,bad)
       const file=this.path(token.id,'.in'),stage=this.path(token.id,'.stage')

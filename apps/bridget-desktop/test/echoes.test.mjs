@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { echoes,sameAnswer } from '../renderer/echoes.mjs'
-import { withoutRelay } from '../renderer/envelope.mjs'
+import { withoutRelay,attachmentNotice } from '../renderer/envelope.mjs'
 
 const min=n=>1798103673000+n*60000
 const head='↪ Réponse à 5c93a22b-fdb2-4806-ad29-44ed37869e5f (relayée par Bridget) :\n\n'
@@ -146,6 +146,10 @@ test('un envoi en file reste distinct de la capture immédiate et prend l’heur
     JSON.stringify([{nom:'plan.png',octets:631,chemin:'/copie/plan.png'}])+'\n</message>'
   const relay={id:13,role:'integration',time:min(3.1),meta:{},body}
   const f={messages:[ask,capture,relay],jobs:[{...j,phase:'accepted',result:null}]}
+  const current=body.replace(intro+'\n',attachmentNotice).replace('631,','631,"sha256":"'+('f'.repeat(64))+'",')
+  for(const [text,hidden] of [[current,true],[current.replace('f'.repeat(64),'invalide'),false]]){
+    assert.equal(echoes({...f,messages:[ask,capture,{...relay,body:text}]}).silent.has(relay.id),hidden)
+  }
   const queue=echoes(f)
   assert.ok(queue.silent.has(relay.id))
   assert.deepEqual(queue.order.filter(m=>!queue.silent.has(m.id)).map(m=>m.id),[12,3])

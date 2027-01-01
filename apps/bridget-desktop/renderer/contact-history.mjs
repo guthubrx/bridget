@@ -1,3 +1,16 @@
+// Le journal privé peut occuper des positions absentes de la vue publique.
+// Seuls des événements publics ordonnés et antérieurs au repère sont repris.
+function orderedTerminalEvents(events,from,next){
+  if(!Array.isArray(events)||!Number.isSafeInteger(next)||next<from)return false
+  let position=from
+  for(const event of events){
+    if(!Number.isSafeInteger(event?.seq)||event.seq<position||event.seq>=next||
+      event.private||event.expired||typeof event.text!=='string'||!['question','tool','file','note'].includes(event.type))return false
+    position=event.seq+1
+  }
+  return true
+}
+
 function append(target,entries,terminal){
   for(const e of entries){
     const last=target.at(-1)
@@ -37,15 +50,18 @@ export function mountContactHistory(panel,a,empty,valid,tools){
   const question=(text,time)=>'<div class="mine"><div class="mineText" dir="auto">'+userProse(text)+'</div>'+messageTime(time)+'</div>'
 
   if(!panel)return
-  const resume=mounted.get(panel)
-  if(resume)return resume()
   const station=post()?.id,source=JSON.stringify([station,a.project,a.id,a.address])
+  const scope=JSON.stringify([terminalCache?.scope,source])
+  const resume=mounted.get(panel)
+  if(resume?.scope===scope)return resume.read()
   const query={id:a.project,contact:a.id,compact:true}
-  const read=q=>readOnce(api,source,q)
-  let away=marks.get(source),marker,lastState,lastTitle
+  const read=q=>readOnce(api,scope,q)
+  let away=marks.get(scope),marker,lastState,lastTitle
   const body=panel.querySelector('.contactBody')
-  let pending=false,loaded=false,failures=0,savedAt=0
-  const current=()=>panel.isConnected&&station===post()?.id&&valid()&&panel.dataset.contact===a.id
+  if(resume)body.replaceChildren()
+  let pending=false,loaded=false,failures=0,savedAt=0,revision=0
+  const current=()=>mounted.get(panel)?.read===resumeReading&&panel.isConnected&&
+    station===post()?.id&&valid()&&panel.dataset.contact===a.id
   const again=()=>{
     const b=document.createElement('button')
     b.type='button'
@@ -66,7 +82,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     else if(!earlier.isConnected)body.querySelector('.historyOrigin')?.after(earlier)
   }
   const observer=new IntersectionObserver(entries=>{
-    if(!panel.isConnected){observer.disconnect();return}
+    if(!panel.isConnected){body.hidden=true;observer.disconnect();return}
     if(entries.some(entry=>entry.isIntersecting))resumeReading()
   })
   observer.observe(panel)
@@ -80,7 +96,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     refresh:()=>{if(follow&&!pending)load('follow')}
   }
   function schedule(){
-    if(current()&&panel.open&&follow&&!pending)subscribe(source,reader)
+    if(current()&&panel.open&&follow&&!pending)subscribe(scope,reader)
   }
   function replace(host,html){
     const keep=new Map([...host.querySelectorAll('details[open][data-public-ref]')].map(d=>[d.dataset.publicRef,d]))
@@ -144,11 +160,25 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     flush()
     return blocks.join('')
   }
+  function inaccessible(){
+    revision++
+    marks.delete(scope)
+    void terminalCache?.clear(source)
+    follow=previous=latest=marker=null
+    events=[]
+    body.hidden=false
+    body.innerHTML=empty?'<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1>'+
+      '<p>Aucun échange accessible dans ce projet. Vérifiez le dossier de la session.</p>'+
+      button('findTerminal','Search','Retrouver cet agent','Vérifier le poste et le projet.','outlined',a.address)+'</div>':
+      note('Aucun historique accessible pour cette fiche dans ce projet.')
+    loaded=true
+    again()
+  }
   // Une seule question antérieure à la fois. Montrer sa première page
   // immédiatement, sans suspendre le suivi du tour en cours.
   async function loadEarlier(){
     if(!previous||readingPast||!current())return
-    const host=document.createElement('div'),rows=[],key=previous
+    const host=document.createElement('div'),rows=[],key=previous,version=revision
     let cursor=previous,from=1,prior,missing=false,failed=false
     host.className='terminalTurn'
     readingPast=true
@@ -157,8 +187,9 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     try{
       for(;;){
         const page=await read({...query,cursor,from})
-        if(!current()||!panel.open||!host.isConnected){host.remove();return}
-        if(page.unavailable||page.live||!Array.isArray(page.events)||
+        if(!current()||!panel.open||!host.isConnected||version!==revision){host.remove();return}
+        if(page.unavailable)return inaccessible()
+        if(page.live||!orderedTerminalEvents(page.events,from,page.next)||
           page.more&&(!page.cursor||!Number.isSafeInteger(page.next)||page.next<=from))throw Error()
         if(from===1)prior=page.earlier
         append(rows,page.events,true)
@@ -170,8 +201,9 @@ export function mountContactHistory(panel,a,empty,valid,tools){
         from=page.next
       }
       previous=prior
-    }catch{
+    }catch(error){
       host.remove()
+      if(current()&&version===revision&&/La source de cet historique a changé/.test(error.message))return inaccessible()
       failed=true
     }finally{
       readingPast=false
@@ -181,7 +213,16 @@ export function mountContactHistory(panel,a,empty,valid,tools){
   function disconnected(){
     away=follow.from
     const title=latest?.querySelector('.storyNow')
-    if(title)title.textContent='Reconnexion…'
+    const message=navigator.onLine?'Reconnexion au terminal…':'Hors connexion. La lecture reprendra au retour du réseau.'
+    if(title&&!body.hidden)title.textContent=message
+    else{
+      const status=document.createElement('p')
+      status.setAttribute('role','status')
+      status.className='storyNow'
+      status.textContent=message
+      if(latest&&!body.hidden)latest.append(status)
+      else{latest=null;body.replaceChildren(status);body.hidden=false}
+    }
     lastState=null
   }
   async function load(mode='initial'){
@@ -194,18 +235,22 @@ export function mountContactHistory(panel,a,empty,valid,tools){
       return
     }
     pending=true
+    const version=revision
     let cursor=mode==='follow'?follow:null
-    const reconnect=mode==='follow'&&failures>=2
-    if(reconnect)cursor=null
-    if(!cursor&&!reconnect){
+    if(!cursor){
+      body.hidden=false
       body.innerHTML='<p role="status">Lecture de l’historique…</p>'
-      events=[];partial=false;follow=previous=latest=null;failures=0;savedAt=0
+      events=[];partial=false;follow=previous=latest=marker=null;failures=0;savedAt=0;loaded=false
     }
-    let page,saved
+    let page,saved,lastPaint=0,dirty=false,restarted=false
     try{
       if(!cursor&&terminalCache){
         saved=await terminalCache.read(source)
-        if(!current()||!panel.open)return
+        if(!current()||!panel.open||version!==revision)return
+        if(saved&&!orderedTerminalEvents(saved.events,1,saved.from)){
+          void terminalCache.clear(source)
+          saved=null
+        }
         if(saved)cursor={cursor:saved.cursor,from:saved.from}
       }
       do{
@@ -213,29 +258,23 @@ export function mountContactHistory(panel,a,empty,valid,tools){
           page=await read({...query,...cursor})
         }catch(error){
           // Un redémarrage du service peut avoir invalidé le repère.
-          if(!saved||!current()||!panel.open||!navigator.onLine)throw error
-          void terminalCache.clear(source)
-          saved=null
-          cursor=null
+          if(restarted||!cursor||!current()||version!==revision||!panel.open||!navigator.onLine||
+            !/La source de cet historique a changé/.test(error.message))throw error
+          restarted=true
+          void terminalCache?.clear(source)
+          saved=cursor=follow=previous=latest=marker=null
+          events=[];partial=false;loaded=false;savedAt=0
+          body.hidden=false
+          body.innerHTML='<p role="status">Vérification de la session et de l’historique…</p>'
           page=await read(query)
         }
-        if(!current()||!panel.open)return
-        if(page.unavailable){
-          void terminalCache?.clear(source)
-          follow=null
-          body.innerHTML=empty?'<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1>'+
-            '<p>Aucun échange accessible dans ce projet. Vérifiez le dossier de la session.</p>'+
-            button('findTerminal','Search','Retrouver cet agent','Vérifier le poste et le projet.','outlined',a.address)+'</div>':
-            note('Aucun historique accessible pour cette fiche dans ce projet.')
-          loaded=true
-          again()
-          return
-        }
-        if(reconnect&&!cursor){
-          savedAt=0
-          events=[];partial=false;follow=previous=latest=null;loaded=false
-        }
-        if(!Array.isArray(page.events)||(page.live||page.more)&&(!page.cursor||!Number.isSafeInteger(page.next)))throw Error()
+        if(!current()||!panel.open||version!==revision)return
+        if(page.unavailable)return inaccessible()
+        body.hidden=false
+        const from=cursor?.from??1
+        if(!Array.isArray(page.events)||(page.live||page.more)&&(!page.cursor||!Number.isSafeInteger(page.next))||
+          page.more&&page.next<=from||page.live&&!orderedTerminalEvents(page.events,from,page.next)||
+          follow&&!page.live)throw Error()
         if(saved){
           if(!page.live||page.next<saved.from)throw Error()
           events=saved.events
@@ -256,19 +295,26 @@ export function mountContactHistory(panel,a,empty,valid,tools){
             marker=events.slice(oldLength).find(e=>e.seq>=away)
             if(marker)away=null
           }
-          marks.set(source,page.next)
+          marks.set(scope,page.next)
           if(marks.size>256)marks.delete(marks.keys().next().value)
         }
+        const wasPartial=partial
         partial||=page.partial||page.events.some(e=>e.partial)
         if(page.live){
           follow=cursor
-          // Point de reprise pendant le rattrapage, puis une seule écriture
-          // par changement. Aucun résultat de commande ou média ouvert.
-          if(terminalCache&&page.next!==savedAt){
-            savedAt=page.next
-            void terminalCache.save(source,{...cursor,events,partial,more:page.more,earlier:page.earlier||previous})
+          // Première page, puis au plus une reconstruction par dixième de
+          // seconde pendant une rafale. La dernière page est toujours intégrée.
+          dirty||=page.events.length>0||wasPartial!==partial
+          const now=performance.now()
+          if(!loaded||!page.more||now-lastPaint>=100){
+            if(terminalCache&&(page.next!==savedAt||wasPartial!==partial)){
+              savedAt=page.next
+              void terminalCache.save(source,{...cursor,events,partial,more:page.more,earlier:page.earlier||previous})
+            }
+            if(!loaded||!latest||dirty||page.state!==lastState||page.activity!==lastTitle)render(page)
+            lastPaint=now
+            dirty=false
           }
-          if(!loaded||mode==='initial'||page.events.length||page.state!==lastState||page.activity!==lastTitle)render(page)
         }else if(page.more&&!body.querySelector('.contactProgress')){
           body.innerHTML=(page.question?question(page.question,page.questionTime):'')+
             '<p class="contactProgress" role="status">Lecture des étapes suivantes…</p>'+
@@ -280,38 +326,38 @@ export function mountContactHistory(panel,a,empty,valid,tools){
         if(page.answer&&events.at(-1)?.text?.trim()!==page.answer.trim())events.push({type:'note',text:page.answer,time:page.answerTime})
         render(page)
       }
-    }catch{
-      // Lors d'une bascule du service, réessayer la lecture seule puis
-      // redemander une page autorisée si le repère précédent a expiré.
-      if(follow&&current()&&(!navigator.onLine||!reconnect&&++failures<=2)){
+    }catch(error){
+      if(!current()||version!==revision)return
+      // Une panne de transport ne périme pas le repère. Un refus ou une
+      // réponse incohérente retire immédiatement les échanges de la vue.
+      if(follow&&(!navigator.onLine||error.code==='desktop_read_unavailable'&&++failures<=2)){
         disconnected()
         return
       }
-      follow=null
-      if(current()){
-        if(reconnect){events=[];latest=null;body.replaceChildren()}
-        const msg=note('Lecture interrompue. Les échanges directs restent disponibles.')
-        const progress=body.querySelector('.contactProgress')
-        if(progress)progress.outerHTML=msg
-        else if(events.length)body.insertAdjacentHTML('beforeend',msg)
-        else body.innerHTML=msg
-        again()
-      }
+      if(error.status===401||error.status===403)void terminalCache?.clear(source)
+      follow=previous=latest=marker=null
+      events=[]
+      body.hidden=false
+      body.innerHTML=note('Lecture interrompue. Vérifiez la connexion et l’accès à cette session.')
+      loaded=true
+      again()
     }finally{
       pending=false
-      schedule()
+      if(version!==revision&&body.hidden)resumeReading()
+      else schedule()
     }
   }
   function resumeReading(){
     if(!current()||!panel.open||pending)return
     if(previous&&!readingPast&&earlier.disabled)previousButton()
-    if(!loaded)load()
+    if(!loaded||body.hidden&&!follow)load()
+    else if(body.hidden)load('follow')
     else if(follow)schedule()
   }
-  mounted.set(panel,resumeReading)
+  mounted.set(panel,{scope,read:resumeReading})
   panel.ontoggle=()=>{
     if(panel.open)resumeReading()
-    else away=follow?.from
+    else{revision++;away=follow?.from;body.hidden=true}
   }
   resumeReading()
 }

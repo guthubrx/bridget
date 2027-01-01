@@ -136,7 +136,7 @@ export function identifyMail(s,f,messages,waiting){
         const p=receipt(m.meta.receipt)
         if(p&&m.meta.sender===p.from&&m.body===p.text)mark(m,p)
       }else if(m.role==='user'&&m.job){
-        const p=receipt('personal:'+m.job)
+        const p=receipt('personal:'+(m.meta.during?m.meta.receipt:m.job))
         if(p?.return_address&&p.profile===m.meta.target&&m.body===requestText(p.text))mark(m,p)
       }
     }else if(m.role==='assistant'&&m.meta?.sender&&m.meta.receipt){
