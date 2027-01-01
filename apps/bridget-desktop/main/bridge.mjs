@@ -1064,7 +1064,25 @@ export class Bridge {
       }
     }
   }
-  async authorize(p,options){
+  async authorize(p,options,preview=null){
+    if(preview){
+      // La lecture de statut de cet envoi peut déjà porter le mandat complet.
+      // Aucun cache entre deux clics. Un poste lent garde le contrôle classique.
+      const {candidate,early,link}=preview
+      let timer,answer
+      try{
+        answer=await Promise.race([early,new Promise(resolve=>{timer=setTimeout(resolve,350)})])
+      }finally{clearTimeout(timer)}
+      const status=answer?.value,access=status?.desktop_access_v1
+      if(access?.operator_grant==='full'&&access.resume_task_id===true&&access.desktop_duration_v1===true&&
+        status.task_id===candidate.task&&status.child_agent_id===candidate.child&&
+        Number.isSafeInteger(status.round)&&status.round>0&&status.round===candidate.details.round&&
+        !this.stopping&&!link.closed&&this.links.get(p.identity)===link&&link.project.id===p.id&&
+        link.project.root===p.root&&this.store.pref('launch',null)){
+        this.assert(p)
+        return {full:true,resumable:true,desktopDuration:true,statusAccess:true}
+      }
+    }
     const rights=await this.patientRights(p)
     if(rights.full)return rights
     requireThat(!rights.pending,'Une autorisation reste à vérifier. Consultez le reçu. Le brouillon est conservé.')

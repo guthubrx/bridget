@@ -929,14 +929,17 @@ export class Actions {
         const candidate=kind==='mission'&&!wake&&!held&&!beforeStop&&!attachment&&!alternative&&
           !retry&&!f.kairn?.share&&store.pref('reprise',false)&&lastTask(store,f,agent,opts,null)
         const status=task=>measure('statusMs',()=>this.bridge.call(project,'bridget_task_status',{task_id:task},undefined,true))
+        const link=candidate&&this.bridge.links?.get(project.identity)
         const early=candidate&&status(candidate.task).then(value=>({value,at:performance.now()}),()=>null)
         const routes=()=>measure('routingMs',()=>Promise.all([
           this.bridge.catalogue(project,Boolean(attachment||alternative||beforeStop)),this.workspace.head(project)]))
         const known=Boolean(store.pref('launch',null))
-        const checks=measure('rightsMs',()=>this.bridge.authorize?.(project,opts))
+        const checks=measure('rightsMs',()=>this.bridge.authorize?.(project,opts,
+          known&&link?{candidate,early,link}:null))
         const reads=candidate?null:routes()
         reads?.catch(()=>{})
         const rights=await checks
+        if(rights?.statusAccess)timings.statusAccess=true
         // L'accès du poste vient d'être appris : repartir des réglages à jour, une fois.
         if(!again&&Boolean(store.pref('launch',null))!==known)return this.#prepare(q,wait,true,beforeStop)
         const linked=f.kairn?.share&&enabled(store,project,'kairn')
