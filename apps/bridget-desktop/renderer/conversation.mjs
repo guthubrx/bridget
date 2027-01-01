@@ -11,7 +11,7 @@ export function mountContactHistory(panel,a,empty,valid,thread){
   }).catch(()=>{if(panel.isConnected)panel.querySelector('.contactBody').textContent='Historique indisponible.'})
 }
 import {secondsLabel} from './limit-values.mjs'
-import {watchLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
+import {watchLabel,waitingLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
@@ -251,7 +251,7 @@ export function liveStatus(j,count=0){
     watch||(count?'':pendingStart(j))
   const first=j.details.turnObserved&&!j.details.steps&&!count&&!j.events?.length
   const step=!j.details.journalUnavailable&&!j.details.journalPending&&j.details.planStep?.title
-  const text=(state||(j.details.waiting?'Attente des sous-agents':step||(first?'Demande reçue':'Réflexion en cours')))+(info?' ('+info+')':'')
+  const text=(state||(j.details.waiting?waitingLabel(j):step||(first?'Demande reçue':'Réflexion en cours')))+(info?' ('+info+')':'')
   const clock=!watch&&!pendingStart(j)&&Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
   const tag=count?'summary':'div'
   return '<'+tag+' class="storyNow '+(watch?'isQuiet ':state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+
@@ -1200,6 +1200,7 @@ async function withWriter(id,b,listen,{full=false}={}){
   }finally{if(b.isConnected){b.innerHTML=before;b.disabled=false}}
 }
 async function intervene(key,operation,args){
+  if(operation==='cancel'&&(s.f?.control?.id===key&&s.f.control.waiting||s.f?.jobs?.find(j=>j.key===key)?.details?.receipt==='waiting_for_children'))args={stopTree:true}
   const j=await api.intervene({key,operation,args})
   if(j?.details.actionReceipt?.text)toast(j.details.actionReceipt.text)
   await go('reload')

@@ -36,6 +36,8 @@ async function journalPosition(bridge,project,address){
   }catch{return null}
   finally{clearTimeout(timer)}
 }
+const checkStopTree=(waiting,approved)=>requireThat(!waiting||approved===true,
+  'La réponse a pris fin. Vérifiez les sous-agents avant de confirmer l’arrêt de la mission. Aucun arrêt transmis.')
 const changedRecipient='Vérifiez le destinataire, son mandat et les réglages avant de confirmer l’envoi. Le message est conservé.'
 const changedChoice='Le modèle ou les réglages ont changé. Vérifiez votre choix avant d’envoyer.'
 const immediateNote='Envoi immédiat à vérifier. Aucun départ automatique.'
@@ -668,6 +670,7 @@ export class Actions {
         immediate.recipient===this.deliveryChoice(f.id),'Le fil ou le modèle a changé. Aucun arrêt demandé.')
       requireThat(!this.releasing.has(f.id)&&!store.waiting.busy(f.id),
         'Une remise reste à vérifier. Aucun arrêt demandé.')
+      checkStopTree(active?.waiting,immediate.stopTree)
       requireThat(active?((active.mission&&immediate.stopMission===true||active.local||active.followed)&&
         !q.scope&&(f.handoff==null||nextChoice)):!this.occupied(f.id,true)&&!followed?.id,
         'Impossible d’interrompre ce travail. Votre brouillon est conservé.')
@@ -1339,7 +1342,8 @@ export class Actions {
     if(f.archived||f.custody!=='active')return null
     const {store}=this
     const [job,other]=store.all(`SELECT key,kind,phase,task,child,payload,json_extract(details,'$.round') AS round,
-      json_extract(details,'$.protocol') AS protocol,json_extract(details,'$.engine') AS engine FROM jobs
+      json_extract(details,'$.protocol') AS protocol,json_extract(details,'$.engine') AS engine,
+      json_extract(details,'$.receipt') AS receipt FROM jobs
       WHERE thread=? AND kind IN ('mission','local') AND phase IN ('working','decision','accepted','emitted')
       AND json_extract(payload,'$.target')=? LIMIT 2`,f.id,f.target)
     if(other)return null
@@ -1350,14 +1354,15 @@ export class Actions {
       // Dès le reçu de mission, l’arrêt peut cibler cette tâche. Une
       // précision adressée au moteur exige en plus un tour déjà lancé.
       const mission=job.kind==='mission'&&['accepted','working'].includes(job.phase)&&uuid(job.task)
-      if(changesModel(job,runtime(store,f).options))return {id:job.key,requested,now:false,modelChange:true,mission}
+      const waiting=mission&&job.phase==='working'&&job.receipt==='waiting_for_children'
+      if(changesModel(job,runtime(store,f).options))return {id:job.key,requested,now:false,modelChange:true,mission,...(waiting?{waiting}:{})}
       if(local&&!job.payload.protectedReply)return {id:job.key,requested,now:true,local:true}
       // L'adresse peut changer pendant une reprise de la même conversation.
       const supplement=mission&&job.phase==='working'&&!requested&&uuid(job.child)?JSON.stringify([job.key,job.task,job.round,job.child]):null
       // Une remise ACP en plein tour quitte la file modifiable sans guider
       // le travail. Garder la consigne ici pour le chevron et le raccourci.
-      const queueOnly=mission&&deferredProtocol(job.protocol,job.engine,job.payload)
-      return {id:job.key,requested,mission,now:!queueOnly&&!local&&job.phase==='working'&&!!job.child,supplement,queueOnly}
+      const queueOnly=waiting||mission&&deferredProtocol(job.protocol,job.engine,job.payload)
+      return {id:job.key,requested,mission,now:!queueOnly&&!local&&job.phase==='working'&&!!job.child,supplement,queueOnly,...(waiting?{waiting}:{})}
     }
     if(!f.origin||!enabled(store,store.must('projects',f.project),'bridget'))return null
     const live=followedTurn(this.archive,f)
@@ -1365,11 +1370,11 @@ export class Actions {
     const requested=store.pref('stop:'+f.id)?.id===live.id
     return {id:live.id,followed:true,now:true,requested,supplement:requested?null:live.id}
   }
-  async stop(thread,id,reserve){
+  async stop(thread,id,reserve,stopTree=false){
     const f=this.store.thread(thread)
     requireThat(typeof id==='string'&&this.control(f)?.id===id,'La réponse a changé ou elle est terminée. Aucun arrêt transmis.')
     if(!uuid(id))return stopFollowed(this,thread,id,undefined,reserve)
-    await this.intervene(id,'cancel')
+    await this.intervene(id,'cancel',{stopTree})
     return {requested:true}
   }
   waitForSession({thread,id}){
@@ -1536,6 +1541,7 @@ export class Actions {
     const local=control.local&&!row.wait_turn&&!row.next_choice?.retryOf
     const mission=control.mission&&expected.stopMission===true&&!row.wait_turn&&!row.next_choice?.retryOf
     if(mission){
+      checkStopTree(control.waiting,expected.stopTree)
       requireThat(expected.recipient===this.deliveryChoice(thread)&&choiceMatches(row.next_choice,runtime(store,f).options)&&
         (control.modelChange?row.next_choice?.after===control.id:!row.next_choice?.after),
         'Le modèle ou la destination a changé. Aucun arrêt demandé.')
@@ -1584,7 +1590,7 @@ export class Actions {
     if(mission){
       // L'inspection peut prendre du temps. Réserver la ligne uniquement
       // au dernier contrôle, dans la transaction de l'ordre d'arrêt.
-      await this.intervene(control.id,'cancel',{},()=>{
+      await this.intervene(control.id,'cancel',{stopTree:expected.stopTree},()=>{
         const current=waiting.one(row.id),active=this.control(store.thread(thread))
         waiting.editable(current)
         this.requireAgentAccess(thread)
@@ -2360,6 +2366,8 @@ export class Actions {
         action='bridget_task_respond'
         payload=respondArgs(live,args.id,args.decision,args.answer)
       }else if(operation==='cancel'){
+        // Le parent peut avoir rendu sa réponse entre le clic et ce reçu.
+        checkStopTree(j.kind==='mission'&&(j.details.receipt==='waiting_for_children'||live.details.receipt==='waiting_for_children'),args.stopTree)
         action='bridget_task_cancel';payload={task_id:j.task}
       }else if(operation==='guide'){
         action='bridget_send'

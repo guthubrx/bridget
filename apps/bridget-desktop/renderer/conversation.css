@@ -277,7 +277,9 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 }
 .footbar .bt.stopTurn{flex:none;width:34px;height:34px;border-radius:50%;background:#c5373c;color:white}
 .footbar .bt.stopTurn:hover{background:#a92127;color:white}
-.footbar .bt.stopTurn:not(.stopping) svg{width:15px;height:15px;fill:currentColor}
+.footbar .bt.stopTurn.waitingChildren{background:var(--hover);color:var(--muted)}
+.footbar .bt.stopTurn.waitingChildren:hover{color:var(--text)}
+.footbar .bt.stopTurn:not(.stopping):not(.waitingChildren) svg{width:15px;height:15px;fill:currentColor}
 .footbar .bt.stopTurn.stopping:disabled{background:var(--hover);color:var(--muted);opacity:1}
 .footbar #send[hidden]{display:none}
 @media(max-width:700px){.footbar .bt.stopTurn{width:36px;height:36px;margin-left:auto}.browser #desktop .turnStop:not(:empty)~#send{margin-left:0}}

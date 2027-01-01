@@ -69,3 +69,12 @@ test('continuité 380 : le motif d’attente et les dates confirmées restent vi
   assert.match(heldCaption({agentMail:{}},{queueOnly:true}),/fin du tour/)
   assert.match(heldCaption({agentMail:{},steer_id:'tentative'},{}),/Rappel non transmis/)
 })
+
+test('Une mission peut attendre ses sous-agents ou seulement le rapport du poste',()=>{
+  const j={kind:'mission',phase:'working',details:{waiting:true,receipt:'waiting_for_children'}}
+  assert.equal(messageLabel(j),'Attente des sous-agents')
+  j.details.receipt='result_available'
+  assert.equal(messageLabel(j),'Finalisation de la mission')
+  j.phase='finished'
+  assert.equal(messageLabel(j),'Terminé')
+})

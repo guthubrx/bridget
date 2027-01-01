@@ -25,3 +25,9 @@ export function shortcutHint(action,value){
 }
 export const immediateGesture=(name,p)=>name==='held'&&p.operation==='interrupt'&&!!p.expected?.control||
   name==='send'&&!!p.immediate
+
+export function stopQuestion(args){
+  return args?.stopTree===true?
+    ['Arrêter aussi les sous-agents ?','L’agent a répondu. Si vous arrêtez la mission, ses sous-agents s’arrêteront aussi.','Tout arrêter']:
+    ['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']
+}

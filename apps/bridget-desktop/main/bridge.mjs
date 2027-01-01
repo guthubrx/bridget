@@ -462,7 +462,7 @@ export function taskProgress(v) {
   const pending=list(v.pending_requests)
   const state=v.status||v.work_state
   let phase='accepted'
-  const waiting=v.work_state==='waiting_for_children'
+  const waiting=state==='waiting_for_children'||v.work_state==='waiting_for_children'
   const incomplete=state==='result_available'&&!v.result&&(v.summary_truncated||v.result_bytes>0&&!v.summary)
   if(waiting||incomplete)phase='working'
   else if(['result_available','completed','succeeded'].includes(state))phase='finished'

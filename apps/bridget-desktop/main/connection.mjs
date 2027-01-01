@@ -1,4 +1,4 @@
-import {immediateGesture} from '../renderer/shortcuts.mjs'
+import {immediateGesture,stopQuestion} from '../renderer/shortcuts.mjs'
 import {wakeConfirmation} from './wake-confirmation.mjs'
 import { request } from 'node:http'
 import { join,resolve } from 'node:path'
@@ -69,7 +69,7 @@ export function connectWindow({dir,emit,pick,confirm}){
     if(name==='project'||name==='openFiles')meta.files=await pick(name==='project'?'directory':'files')
     const question=name==='spawn'?['Lancer cet agent dans Bridget ?',params.data.name+' travaillera en lecture dans le projet choisi.','Lancer']:
       name==='profileWake'?wakeConfirmation(params):
-      name==='intervene'&&params.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt',!!params.control]:
+      name==='intervene'&&params.operation==='cancel'?[...stopQuestion(params.args),!!params.control&&!params.args?.stopTree]:
       name==='intervene'&&params.operation==='respond'&&params.args?.decision==='accept'?
         ['Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser']:null
     if(immediateGesture(name,params))meta.confirmed=true

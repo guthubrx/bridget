@@ -149,6 +149,13 @@ export function queuePages(page,action){
     button(action,'ChevronRight','','Messages suivants.','small',offset+size,offset+size<total?'':'disabled')+
     '</div>'
 }
+export async function confirmTreeSend(f){
+  const id=f.control.id
+  const yes=await askDialog('Interrompre les sous-agents ?',
+    'L’envoi immédiat arrêtera les sous-agents. Avec un envoi normal, votre message attendra la fin de leur travail.',
+    'Interrompre et envoyer',true)
+  return yes&&s.f?.id===f.id&&s.f.generation===f.generation&&s.f.control?.id===id&&!s.f.control.requested
+}
 function sendHeldButton(f,row){
   const c=f.control
   if(row.state!=='held'||row.next_choice?.mail||c?.requested)return ''
@@ -327,6 +334,10 @@ export function startBranches(){
         const expected={thread:f.id,target:f.target,control:f.control?.id??null,text:row.text,recipient:f.offlineRecipient,note:row.note}
         if(el?.dataset.stopMission){
           if(!f.control?.mission||el.dataset.stopMission!==f.control.id)throw Error('La mission a changé. Vérifiez le fil.')
+          if(f.control.waiting){
+            if(!await confirmTreeSend(f))return
+            expected.stopTree=true
+          }
           expected.stopMission=true
         }
         if(row.target!==f.target&&!await askDialog('Confirmer le nouveau destinataire ?',
