@@ -235,7 +235,8 @@ export function liveStatus(j,count=0){
   const watch=watchLabel(j)
   const state=watch==='Sans nouvelle'?'Dernière activité à '+hour(j.details.watch.at):
     watch||(count?'':pendingStart(j))
-  const text=(state||(j.details.waiting?'Attente des sous-agents':'Réflexion en cours'))+(info?' ('+info+')':'')
+  const step=!j.details.journalUnavailable&&!j.details.journalPending&&j.details.planStep?.title
+  const text=(state||(j.details.waiting?'Attente des sous-agents':step||'Réflexion en cours'))+(info?' ('+info+')':'')
   const clock=!watch&&Number.isFinite(j.started)?'<time data-since="'+j.started+'" data-compact>'+liveDuration(Date.now()-j.started)+'</time>':''
   const tag=count?'summary':'div'
   return '<'+tag+' class="storyNow '+(watch?'isQuiet ':state?'':'isThinking ')+'liveStatus"'+(count?' data-tip="Afficher ou replier les opérations de ce passage."':'')+'>'+

@@ -1204,6 +1204,9 @@ export class Store {
         this.waiting.withdrawReplacement(old)
         details={...details,replaced:null,replacementKey:null}
       }
+      if(old.details.planStep&&(terminal.has(phase)||remoteId&&remoteId!==old.remoteId||
+        child&&child!==old.child||details.round!=null&&details.round!==old.details.round))
+        details={...details,planStep:undefined}
       let result=old.result
       if(phase==='finished'&&old.kind==='mission')for(const id of old.payload.personalNotices||[]){
         this.run("UPDATE incoming SET payload=json_set(json_remove(payload,'$.pendingNotice','$.liveJob'),'$.confirmed',json('true')) WHERE project=? AND thread=? AND id=? AND json_extract(payload,'$.pendingNotice')=1",old.project,old.thread,id)
@@ -1290,6 +1293,8 @@ export class Store {
       const additions=[]
       for(const e of page.events){
         if(!Number.isSafeInteger(e.seq)||e.type==='note'&&e.text.trim()===body)continue
+        if(typeof e.step==='string'&&!j.ended&&j.details.round===source.details?.round&&e.seq>(details.planStep?.seq??-1))
+          details.planStep={seq:e.seq,title:e.step}
         this.history.saveStep(j.thread,j.key,{ref:String(e.seq),position:e.seq,time:e.time||j.started,kind:e.type,
           status:e.failed?'failed':'completed',label:e.text,detail:{text:e.text,input:e.input,output:e.output,
             notice:e.partial?'Bridget a conservé une partie du résultat de cette opération.':undefined}})
@@ -1305,7 +1310,7 @@ export class Store {
     const changed=json(events)!==json(j.events)
     if(!changed&&json(details)===json(j.details))return false
     this.run('UPDATE jobs SET events=?,details=? WHERE key=?',json(events),json(details),j.key)
-    return this.conclude(j.key)||changed||details.turnObserved!==j.details.turnObserved||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
+    return this.conclude(j.key)||changed||details.planStep!==j.details.planStep||details.turnObserved!==j.details.turnObserved||details.journalUnavailable!==j.details.journalUnavailable||details.journalPartial!==j.details.journalPartial
   }
   // Un état de suivi est réversible. Ne jamais en déduire une annulation,
   // une remise ou une fin de travail. Un seul avis par demande, même après reprise.

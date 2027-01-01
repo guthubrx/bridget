@@ -290,6 +290,10 @@ test('le titre public du terminal suit le tour même sans nouvelle commande',asy
   }
   await appendFile(file,line('response_item',{output:'x'.repeat(2*1024*1024)}))
   await refresh('Réglage des ombres')
+  // Un résumé du contexte republie le même repère sans commencer un tour.
+  await appendFile(file,start+start)
+  await refresh('Réglage des ombres')
+  assert.equal((await read()).activity,'Réglage des ombres')
   const split=title('**Contrôle des façades**')
   await appendFile(file,split.slice(0,-4))
   await refresh('Réglage des ombres')

@@ -277,3 +277,35 @@ test('362 - un écran lent ou une mesure absente ne valide pas les délais',asyn
   }
   assert.throws(()=>checkDelays(frames,screenLimits,101),/incomplet/)
 })
+
+test('une seule étape publique du plan suit la mission, même après rotation et relecture',t=>{
+  const s=new Store(':memory:'),p=s.project('/projet')
+  t.after(()=>s.close())
+  const a=s.agent(p.id,{kind:'auto',name:'Contrôle'}),f=s.newThread(a.id)
+  const key=randomUUID(),ref=randomUUID()
+  s.begin({key,thread:f.id,kind:'mission',payload:{target:a.id},version:0,text:'Lire'})
+  s.claim(key)
+  const job=s.progress(key,'working',{remoteId:ref,child:randomUUID(),details:{round:1}})
+  const step={status:'in_progress',title:'Vérifier les ombres'}
+  const entry=(seq,steps,extra={})=>({event:'update',seq,message_id:ref,payload:{
+    kind:'tool',name:'update_steps',text:'Run update_steps',detail:JSON.stringify({steps,other:'Privé'}),...extra}})
+  const read=(...rows)=>s.recordJournal(job,{events:publicEvents(rows,ref),next:rows.at(-1).seq+1})
+  const title=()=>s.job(key).details.planStep?.title
+  read(entry(1,[step,{status:'pending',title:'Privé'}]))
+  assert.equal(title(),step.title)
+  assert.doesNotMatch(JSON.stringify(s.job(key)),/Privé/)
+  read(...Array.from({length:122},(_,i)=>entry(i+2,[step],{name:'read',text:'Lecture'})))
+  assert.equal(title(),step.title)
+  read(entry(124,[{...step,status:'completed'}]))
+  read(entry(1,[step]))
+  assert.equal(title(),'')
+  for(const [i,row] of [entry(125,[step,step]),entry(126,[step],{detail:'{'}),entry(127,[{...step,title:'Privé\ntexte'}]),
+    entry(128,[step],{kind:'thinking'}),{...entry(129,[step]),message_id:randomUUID()}].entries()){
+    read(row)
+    assert.equal(title(),'',String(i))
+  }
+  read(entry(130,[step]))
+  assert.equal(title(),step.title)
+  s.progress(key,'working',{details:{round:2}})
+  assert.equal(title(),undefined)
+})

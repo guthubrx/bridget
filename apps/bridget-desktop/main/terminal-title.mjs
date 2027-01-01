@@ -26,7 +26,7 @@ const blockSize=1024*1024,limit=128*blockSize,lineLimit=65536
 // octets ajoutés. Ne conserver ni sortie de commande ni ligne incomplète.
 async function scan(file,size,previous,turn,root){
   const base=previous?.end??0
-  let pos=size,end,rest=Buffer.alloc(0),title,seen=false
+  let pos=size,end,rest=Buffer.alloc(0),title,seen=false,verified=false
   const buf=Buffer.allocUnsafe(blockSize)
   while(pos>base&&size-pos<limit){
     const len=Math.min(pos-base,blockSize)
@@ -53,10 +53,16 @@ async function scan(file,size,previous,turn,root){
       const {type,payload:p}=JSON.parse(line.toString())
       if(type==='turn_context'){
         if(p.turn_id!==turn||p.cwd!==root)return
-        return {end,title:seen?title:previous?.title}
+        // Un même tour peut republier son contexte après un résumé.
+        // À froid, chercher le titre avant ce repère, sans franchir le
+        // début du tour ni le plafond de lecture. À chaud, garder le cache.
+        if(seen||previous)return {end,title:seen?title:previous.title}
+        verified=true
+        continue
       }
       if(type!=='event_msg')continue
-      if(['task_complete','turn_aborted','task_started'].includes(p.type))return
+      if(p.type==='task_started')return verified&&p.turn_id===turn?{end}:undefined
+      if(['task_complete','turn_aborted'].includes(p.type))return
       if(!seen&&p.type==='agent_reasoning'){
         title=caption(p.text)
         seen=true
@@ -64,6 +70,7 @@ async function scan(file,size,previous,turn,root){
     }
     rest=Buffer.from(bytes.subarray(0,Math.min(right,lineLimit+1)))
   }
+  if(verified&&!previous)return {end}
   if(pos===base&&previous)return {end:end??base,title:seen?title:previous.title}
 }
 
