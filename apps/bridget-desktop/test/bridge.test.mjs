@@ -1700,6 +1700,8 @@ test('une notification collective reste distincte de la demande, y compris au re
   const notice={message_id,ts:stamp,seq:7,event:'prompt_dispatched',payload:{from:'bridget',body:'privé'}}
   const active={state:'active',at:stamp}
   assert.deepEqual(collectiveSignal(notice,address,stamp),active)
+  assert.equal(collectiveSignal({...notice,event:'turn_start'},address,stamp),undefined)
+  assert.deepEqual(collectiveSignal({...notice,event:'reasoning'},address,stamp),active)
   assert.equal(collectiveSignal(notice,randomUUID(),stamp),undefined)
   assert.equal(collectiveSignal({...notice,payload:{from:'human'}},address,stamp),undefined)
   assert.equal(collectiveSignal({...notice,payload:{private:true}},address,stamp),undefined)

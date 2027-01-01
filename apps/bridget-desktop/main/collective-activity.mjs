@@ -10,8 +10,9 @@ export function collectiveSignal(entry,address,now){
       parts[2]!==address||!/^[1-9]\d*$/.test(parts[3]))return
   const at=journalTime(entry.ts)
   if(!at||at>now+5000||now-at>1800000)return
-  if(['turn_start','prompt_dispatched'].includes(entry.event)&&entry.payload?.from!=='bridget')return
-  if(['turn_start','prompt_dispatched','update'].includes(entry.event))return {state:'active',at}
+  // Le lanceur écrit turn_start avant la remise, même si celle-ci échoue.
+  if(entry.event==='prompt_dispatched'&&entry.payload?.from!=='bridget')return
+  if(['prompt_dispatched','update','reasoning'].includes(entry.event))return {state:'active',at}
   if(entry.event==='turn_end')return {state:'ended',at}
   if(entry.event==='error')return {state:'stopped',at}
 }
