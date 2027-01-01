@@ -44,6 +44,7 @@ function subscribe(key,reader){
   group.readers.add(reader)
 }
 const marks=new Map()
+const expiredCursor=error=>/La source de cet historique a changé|Le journal local a changé/.test(error.message)
 
 export function mountContactHistory(panel,a,empty,valid,tools){
   const {terminalCache,post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration}=tools
@@ -53,12 +54,25 @@ export function mountContactHistory(panel,a,empty,valid,tools){
   const station=post()?.id,source=JSON.stringify([station,a.project,a.id,a.address])
   const scope=JSON.stringify([terminalCache?.scope,source])
   const resume=mounted.get(panel)
-  if(resume?.scope===scope)return resume.read()
-  const query={id:a.project,contact:a.id,compact:true}
+  let initial=tools.terminalPage
+  if(resume?.scope===scope&&(!initial||initial===resume.page))return resume.read()
+  resume?.dispose()
+  const opened=()=>panel.tagName!=='DETAILS'||panel.open
+  const feed=panel.closest('.feed,.tileHistory')
+  const slots=()=>Array.from(panel.parentElement?.querySelectorAll(':scope > .terminalSlot')||[])
+  const listeners=new AbortController()
+  let past=[],lastPage,sourceId,positions=[],refreshRequested=false
+  function clearTimeline(){
+    past=[];lastPage=null;sourceId=null
+    panel.querySelector('.terminalSearch')?.remove()
+    for(const node of slots())node.replaceChildren()
+  }
+  const query={id:a.project,contact:a.id,compact:true,...(tools.threadId?{threadId:tools.threadId}:{})}
   const read=q=>readOnce(api,scope,q)
-  let away=marks.get(scope),marker,lastState,lastTitle
+  const mark=marks.get(scope)
+  let away=mark?.next,marker,lastState,lastTitle
   const body=panel.querySelector('.contactBody')
-  if(resume)body.replaceChildren()
+  if(resume){body.replaceChildren();clearTimeline()}
   let pending=false,loaded=false,failures=0,savedAt=0,revision=0
   const current=()=>mounted.get(panel)?.read===resumeReading&&panel.isConnected&&
     station===post()?.id&&valid()&&panel.dataset.contact===a.id
@@ -79,28 +93,45 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     earlier.disabled=readingPast
     earlier.textContent=failed?'Réessayer les échanges précédents':readingPast?'Lecture des échanges précédents…':'Échanges précédents'
     if(!previous)earlier.remove()
-    else if(!earlier.isConnected)body.querySelector('.historyOrigin')?.after(earlier)
+    else if(!earlier.isConnected)body.prepend(earlier)
   }
+  let lastScroll=feed?.scrollTop||0
+  function readAtTop(){
+    const top=feed.scrollTop
+    const upwards=top<lastScroll
+    lastScroll=top
+    if(upwards&&top<=32&&earlier.isConnected&&!panel.querySelector('.terminalSearch'))loadEarlier(true)
+  }
+  function detached(){
+    if(panel.isConnected)return
+    revision++
+    feed?.removeEventListener('scroll',readAtTop)
+    body.hidden=true
+    for(const node of positions)node.hidden=true
+    panel.querySelector('.terminalSearch')?.remove()
+    observer.disconnect()
+    changes.disconnect()
+  }
+  const changes=new MutationObserver(detached)
   const observer=new IntersectionObserver(entries=>{
-    if(!panel.isConnected){body.hidden=true;observer.disconnect();return}
+    if(!panel.isConnected)return detached()
     if(entries.some(entry=>entry.isIntersecting))resumeReading()
   })
-  observer.observe(panel)
   const reader={
     visible:()=>{
-      const shown=current()&&panel.open&&panel.getClientRects().length>0
-      if(!panel.isConnected)observer.disconnect()
+      const shown=current()&&opened()&&panel.getClientRects().length>0
+      if(!panel.isConnected)detached()
       if(!shown||document.hidden)away=follow?.from
       return shown
     },
     refresh:()=>{if(follow&&!pending)load('follow')}
   }
   function schedule(){
-    if(current()&&panel.open&&follow&&!pending)subscribe(scope,reader)
+    if(current()&&opened()&&follow&&!pending)subscribe(scope,reader)
   }
   function replace(host,html){
     const keep=new Map([...host.querySelectorAll('details[open][data-public-ref]')].map(d=>[d.dataset.publicRef,d]))
-    const positions=new Map([...host.querySelectorAll('.storyOps[open]')].map(d=>[d.dataset.collapse,d.querySelector('.storyDetail')?.scrollTop]))
+    const scrollPositions=new Map([...host.querySelectorAll('.storyOps[open]')].map(d=>[d.dataset.collapse,d.querySelector('.storyDetail')?.scrollTop]))
     const focus=document.activeElement
     const tpl=document.createElement('template')
     tpl.innerHTML=html
@@ -111,36 +142,57 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     host.replaceChildren(tpl.content)
     for(const d of host.querySelectorAll('.storyOps[open]')){
       const list=d.querySelector('.storyDetail')
-      if(list)list.scrollTop=positions.get(d.dataset.collapse)||0
+      if(list)list.scrollTop=scrollPositions.get(d.dataset.collapse)||0
     }
     if(host.contains(focus))focus.focus({preventScroll:true})
     wirePublic(host,query,read)
   }
   function render(page){
-    const feed=panel.closest('.feed')
     const height=feed?.scrollHeight,atEnd=feed&&height-feed.clientHeight-feed.scrollTop<48
-    const origin=page.closed===true?'Mission terminée':page.closed===false?'Mission en cours':'Échanges du terminal'
-    const header='<div class="historyOrigin">'+esc(origin+(page.machine?' · '+displayMachine(page.machine):'')+' · Lecture seule')+'</div>'
+    const origin=page.closed===true?'Mission terminée':'Mission en cours'
+    const header=page.live?'':'<div class="historyOrigin">'+esc(origin+(page.machine?' · '+displayMachine(page.machine):'')+' · Lecture seule')+'</div>'
     if(page.live&&!latest){
       latest=document.createElement('div')
       latest.className='terminalTurn'
-      body.innerHTML=header
+      body.replaceChildren()
       body.append(latest)
       previous=page.earlier
       previousButton()
     }
     const blocks=page.live?[]:[header]
     if(page.question)blocks.push(question(page.question,page.questionTime))
-    const host=page.live?latest:body
-    const story=transcript(host,events,a.id+'-history',page.live)
     lastState=page.state
     lastTitle=page.activity
     activity=page.activity||({starting:'Démarrage…',catchingUp:'Mise à jour…',working:'En cours',waiting:'En attente'})[page.state]
     const clock=page.started?'<time data-since="'+Number(page.started)+'" data-compact>'+liveDuration(Math.max(0,Date.now()-page.started))+'</time>':''
     const now=activity?'<div class="storyNow" role="status"><i></i><span>'+esc(activity)+'</span>'+clock+'</div>':''
-    replace(host,blocks.join('')+story+now+(!story&&!now&&!page.question?note('Aucun échange publié pour le moment.'):'')+
-      (partial?note('Certaines étapes du journal ne sont pas disponibles.'):'') )
-    if(atEnd&&page.live&&!readingPast)feed.scrollTop=feed.scrollHeight
+    const missing=partial?note('Certaines étapes du journal ne sont pas disponibles.'):''
+    if(page.live){
+      lastPage=page
+      positions=slots()
+      const hosts=[latest,...positions]
+      const times=positions.map(node=>Number(node.dataset.terminalAfter))
+      const groups=hosts.map(()=>[])
+      let index=0
+      // Les dates placent les échanges entre les messages directs. La
+      // séquence du journal prime si deux horloges ne sont pas d'accord.
+      for(const event of past.concat(events)){
+        while(index<times.length&&times[index]<=event.time)index++
+        groups[index].push(event)
+      }
+      hosts.forEach((host,i)=>{
+        host.hidden=false
+        const rows=groups[i],tail=i===hosts.length-1
+        const status=tail?now+missing:''
+        const blank=tail&&empty&&!rows.length&&!status&&!past.length&&!events.length
+        if(rows.length||status||blank||host.hasChildNodes())replace(host,
+          transcript(host,rows,a.id+'-history-'+i)+status+(blank?note('Aucun échange publié pour le moment.'):''))
+      })
+      if(atEnd&&!readingPast&&!panel.querySelector('.terminalSearch'))feed.scrollTop=feed.scrollHeight
+    }else{
+      const story=transcript(body,events,a.id+'-history',false)
+      replace(body,blocks.join('')+story+now+(!story&&!now&&!page.question?note('Aucun échange publié pour le moment.'):'')+missing)
+    }
     loaded=true
     if(!follow)again()
   }
@@ -149,7 +201,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     const blocks=[]
     let group=[]
     function flush(){
-      if(group.length)blocks.push(publishedSteps(group,{key:key+'-'+blocks.length,openStates,terminal}))
+      if(group.length)blocks.push(publishedSteps(group,{key:key+'-'+(group[0].seq??blocks.length),openStates,terminal}))
       group=[]
     }
     for(const event of rows){
@@ -162,6 +214,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
   }
   function inaccessible(){
     revision++
+    clearTimeline()
     marks.delete(scope)
     void terminalCache?.clear(source)
     follow=previous=latest=marker=null
@@ -174,36 +227,39 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     loaded=true
     again()
   }
-  // Une seule question antérieure à la fois. Montrer sa première page
-  // immédiatement, sans suspendre le suivi du tour en cours.
-  async function loadEarlier(){
-    if(!previous||readingPast||!current())return
-    const host=document.createElement('div'),rows=[],key=previous,version=revision
+  // L'historique antérieur suit le même ordre que le fil courant. La
+  // position de lecture reste ancrée sur le premier échange déjà visible.
+  async function loadEarlier(scrolled=false){
+    if(!previous||readingPast||!current()||!opened()||!lastPage)return
+    const rows=[],version=revision
     let cursor=previous,from=1,prior,missing=false,failed=false
-    host.className='terminalTurn'
+    const before=(past[0]||events[0])?.seq??follow.from
     readingPast=true
     previousButton()
-    earlier.after(host)
     try{
       for(;;){
         const page=await read({...query,cursor,from})
-        if(!current()||!panel.open||!host.isConnected||version!==revision){host.remove();return}
+        if(!current()||!opened()||version!==revision||!lastPage)return
         if(page.unavailable)return inaccessible()
+        if(page.sourceId&&sourceId&&page.sourceId!==sourceId)return inaccessible()
         if(page.live||!orderedTerminalEvents(page.events,from,page.next)||
-          page.more&&(!page.cursor||!Number.isSafeInteger(page.next)||page.next<=from))throw Error()
+          page.events.some(e=>e.seq>=before)||page.more&&(!page.cursor||page.next<=from))throw Error()
         if(from===1)prior=page.earlier
         append(rows,page.events,true)
         missing||=page.partial
-        if(page.events.length||!page.more)replace(host,transcript(host,rows,key)+
-          (missing?note('Certaines étapes du journal ne sont pas disponibles.'):'') )
         if(!page.more)break
         cursor=page.cursor
         from=page.next
       }
+      const top=feed?.scrollTop,height=feed?.scrollHeight
+      past=rows.concat(past)
+      partial||=missing
       previous=prior
+      previousButton()
+      render(lastPage)
+      if(feed&&scrolled)feed.scrollTop=top+feed.scrollHeight-height
     }catch(error){
-      host.remove()
-      if(current()&&version===revision&&/La source de cet historique a changé/.test(error.message))return inaccessible()
+      if(current()&&version===revision&&expiredCursor(error))return inaccessible()
       failed=true
     }finally{
       readingPast=false
@@ -212,7 +268,8 @@ export function mountContactHistory(panel,a,empty,valid,tools){
   }
   function disconnected(){
     away=follow.from
-    const title=latest?.querySelector('.storyNow')
+    const tail=positions.at(-1)||latest
+    const title=tail?.querySelector('.storyNow')
     const message=navigator.onLine?'Reconnexion au terminal…':'Hors connexion. La lecture reprendra au retour du réseau.'
     if(title&&!body.hidden)title.textContent=message
     else{
@@ -220,13 +277,13 @@ export function mountContactHistory(panel,a,empty,valid,tools){
       status.setAttribute('role','status')
       status.className='storyNow'
       status.textContent=message
-      if(latest&&!body.hidden)latest.append(status)
+      if(tail&&!body.hidden)tail.append(status)
       else{latest=null;body.replaceChildren(status);body.hidden=false}
     }
     lastState=null
   }
   async function load(mode='initial'){
-    if(pending||!current()||!panel.open||!panel.getClientRects().length)return
+    if(pending||!current()||!opened()||!panel.getClientRects().length)return
     if(mode==='follow'&&document.hidden)return schedule()
     // Une coupure du navigateur ne périme pas le curseur du poste.
     // Ne consommer aucun essai tant que la liaison est indisponible.
@@ -239,14 +296,15 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     let cursor=mode==='follow'?follow:null
     if(!cursor){
       body.hidden=false
+      clearTimeline()
       body.innerHTML='<p role="status">Lecture de l’historique…</p>'
       events=[];partial=false;follow=previous=latest=marker=null;failures=0;savedAt=0;loaded=false
     }
     let page,saved,lastPaint=0,dirty=false,restarted=false
     try{
-      if(!cursor&&terminalCache){
+      if(!initial&&!cursor&&terminalCache){
         saved=await terminalCache.read(source)
-        if(!current()||!panel.open||version!==revision)return
+        if(!current()||!opened()||version!==revision)return
         if(saved&&!orderedTerminalEvents(saved.events,1,saved.from)){
           void terminalCache.clear(source)
           saved=null
@@ -255,12 +313,17 @@ export function mountContactHistory(panel,a,empty,valid,tools){
       }
       do{
         try{
-          page=await read({...query,...cursor})
+          if(initial){
+            page=initial
+            initial=null
+            if(!page.live&&!page.unavailable&&typeof page.closed!=='boolean')throw Error()
+          }else page=await read({...query,...cursor})
         }catch(error){
           // Un redémarrage du service peut avoir invalidé le repère.
-          if(restarted||!cursor||!current()||version!==revision||!panel.open||!navigator.onLine||
-            !/La source de cet historique a changé/.test(error.message))throw error
+          if(restarted||!cursor||!current()||version!==revision||!opened()||!navigator.onLine||
+            !expiredCursor(error))throw error
           restarted=true
+          clearTimeline()
           void terminalCache?.clear(source)
           saved=cursor=follow=previous=latest=marker=null
           events=[];partial=false;loaded=false;savedAt=0
@@ -268,8 +331,15 @@ export function mountContactHistory(panel,a,empty,valid,tools){
           body.innerHTML='<p role="status">Vérification de la session et de l’historique…</p>'
           page=await read(query)
         }
-        if(!current()||!panel.open||version!==revision)return
+        if(!current()||!opened()||version!==revision)return
         if(page.unavailable)return inaccessible()
+        if(page.live){
+          const expected=saved?.sourceId||sourceId
+          if(expected&&expected!==page.sourceId)return inaccessible()
+          if(!sourceId&&mark?.sourceId!==page.sourceId)away=null
+          sourceId=page.sourceId
+          for(const node of positions)node.hidden=false
+        }
         body.hidden=false
         const from=cursor?.from??1
         if(!Array.isArray(page.events)||(page.live||page.more)&&(!page.cursor||!Number.isSafeInteger(page.next))||
@@ -295,7 +365,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
             marker=events.slice(oldLength).find(e=>e.seq>=away)
             if(marker)away=null
           }
-          marks.set(scope,page.next)
+          marks.set(scope,{next:page.next,sourceId})
           if(marks.size>256)marks.delete(marks.keys().next().value)
         }
         const wasPartial=partial
@@ -309,7 +379,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
           if(!loaded||!page.more||now-lastPaint>=100){
             if(terminalCache&&(page.next!==savedAt||wasPartial!==partial)){
               savedAt=page.next
-              void terminalCache.save(source,{...cursor,events,partial,more:page.more,earlier:page.earlier||previous})
+              void terminalCache.save(source,{...cursor,sourceId,events,partial,more:page.more,earlier:page.earlier||previous})
             }
             if(!loaded||!latest||dirty||page.state!==lastState||page.activity!==lastTitle)render(page)
             lastPaint=now
@@ -320,7 +390,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
             '<p class="contactProgress" role="status">Lecture des étapes suivantes…</p>'+
             (page.answer?publishedSteps([{type:'note',text:page.answer,time:page.answerTime}],{key:a.id+'-final'}):'')
         }
-        if(!panel.open){if(!page.live)loaded=false;return}
+        if(!opened()){if(!page.live)loaded=false;return}
       }while(page.more)
       if(!page.live){
         if(page.answer&&events.at(-1)?.text?.trim()!==page.answer.trim())events.push({type:'note',text:page.answer,time:page.answerTime})
@@ -334,6 +404,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
         disconnected()
         return
       }
+      clearTimeline()
       if(error.status===401||error.status===403)void terminalCache?.clear(source)
       follow=previous=latest=marker=null
       events=[]
@@ -344,19 +415,67 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     }finally{
       pending=false
       if(version!==revision&&body.hidden)resumeReading()
-      else schedule()
+      else if(refreshRequested&&follow){
+        refreshRequested=false
+        load('follow')
+      }else schedule()
     }
   }
   function resumeReading(){
-    if(!current()||!panel.open||pending)return
+    if(!current()||!opened()||pending)return
+    observer.observe(panel)
+    if(feed)changes.observe(feed,{childList:true})
+    feed?.addEventListener('scroll',readAtTop,{passive:true,signal:listeners.signal})
     if(previous&&!readingPast&&earlier.disabled)previousButton()
     if(!loaded||body.hidden&&!follow)load()
     else if(body.hidden)load('follow')
-    else if(follow)schedule()
+    else if(follow){
+      const currentSlots=slots()
+      if(lastPage&&(currentSlots.length!==positions.length||currentSlots.some((n,i)=>n!==positions[i])))render(lastPage)
+      schedule()
+    }
   }
-  mounted.set(panel,{scope,read:resumeReading})
+  mounted.set(panel,{scope,page:initial,read:resumeReading,
+    dispose(){listeners.abort();observer.disconnect();changes.disconnect()}
+  })
+  panel.addEventListener('terminal-refresh',()=>{
+    if(!current()||!opened())return
+    if(pending)refreshRequested=true
+    else if(follow)load('follow')
+  },{signal:listeners.signal})
+  panel.addEventListener('terminal-search',event=>{
+    if(!current()||!opened())return
+    const {page,seq}=event.detail||{}
+    if(page?.unavailable)return inaccessible()
+    if(!follow||!page?.live||sourceId!==page.sourceId||!orderedTerminalEvents(page.events,1,page.next))return
+    const index=page.events.findIndex(e=>e.seq===seq)
+    if(index<0)return
+    const old=panel.querySelector('.terminalSearch')
+    const top=old?.originalTop??feed?.scrollTop
+    old?.remove()
+    const result=document.createElement('div')
+    result.className='terminalSearch'
+    result.originalTop=top
+    const back=document.createElement('button')
+    back.type='button'
+    back.className='bt outlined small'
+    back.textContent='Revenir au fil'
+    back.onclick=()=>{
+      result.remove()
+      if(feed)feed.scrollTop=top
+    }
+    const key=a.id+'-passage-'+seq
+    replace(result,transcript(result,page.events.slice(0,index),key+'-before')+
+      '<div class="terminalPassage" tabindex="-1">'+transcript(result,[page.events[index]],key)+'</div>'+
+      transcript(result,page.events.slice(index+1),key+'-after'))
+    result.prepend(back)
+    panel.append(result)
+    const passage=result.querySelector('.terminalPassage')
+    passage.focus({preventScroll:true})
+    passage.scrollIntoView({block:'center'})
+  },{signal:listeners.signal})
   panel.ontoggle=()=>{
-    if(panel.open)resumeReading()
+    if(opened())resumeReading()
     else{revision++;away=follow?.from;body.hidden=true}
   }
   resumeReading()

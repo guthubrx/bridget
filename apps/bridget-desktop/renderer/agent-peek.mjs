@@ -9,11 +9,56 @@ const cache=new Map()
 const line=(symbol,title,value)=>value?'<div>'+icon(symbol,15)+'<span>'+esc(title)+'</span><strong>'+esc(value)+'</strong></div>':''
 const safe=r=>Number.isSafeInteger(r?.number)&&r.number>0&&['Iris','GitHub'].includes(r.via)&&
   typeof r.url==='string'&&/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(r.url)&&r.url.endsWith('/'+r.number)
+function currentMission(tree,a){
+  if(tree!==s||s.offline||!s.f||s.f.id!==a.latest||s.f.target!==a.id||a.custody&&a.custody!=='active')return
+  return s.f.jobs?.findLast(j=>j.payload?.target===a.id&&j.kind==='mission'&&!j.ended&&j.phase==='working')
+}
 function runtime(tree,a){
   if(a.terminal)return a.terminal
   const p=tree.projects.find(x=>x.id===a.project)
   const selected=tree===s&&s.f?.id===a.latest&&s.f?.target===a.id?s.f.options:null
+  const live=currentMission(tree,a)
+  if(live?.details?.model)return {...live.details,observed:true}
   return {...tree.prefs?.runtime,...p?.settings?.runtime,...a.options,...a.lastChoice,...selected}
+}
+const waits={
+  waiting_approval:['CircleHelp','Attend une autorisation','warn'],
+  waiting_user_input:['CircleHelp','Attend une réponse','warn'],
+  waiting_for_children:['Clock3','Attend ses sous-agents','idle']
+}
+export function agentState(tree,a){
+  if(s.offline||tree.offline||a.custody&&a.custody!=='active')return null
+  const state=threadActivity(a,tree.jobs)
+  if(a.terminal?.waiting&&Object.hasOwn(waits,a.terminal.waiting)&&state?.[2]!=='work')return waits[a.terminal.waiting]
+  if(!state&&tree.jobs?.some(j=>j.owner===a.id&&j.thread===a.latest&&j.kind==='mission'&&j.waitingForChildren))
+    return waits.waiting_for_children
+  return state
+}
+function missionFacts(tree,a){
+  if(s.offline||tree.offline||a.custody&&a.custody!=='active')return ''
+  const active=(tree===s&&s.p?.id===a.project?tree.children?.get(a.project)||[]:[]).filter(r=>!r.ended)
+  const requests=new Set()
+  const supervised=new Set()
+  for(const row of active){
+    if(row.agent===a.id)supervised.add(row.id)
+    if(row.by===undefined&&(row.linked===a.id||a.address&&row.address===a.address))requests.add(row.agent)
+  }
+  for(const j of tree.jobs||[]){
+    if(j.project!==a.project||j.kind!=='delegate')continue
+    if(j.owner===a.id)supervised.add(j.task||j.key)
+    if(a.address&&j.child===a.address)requests.add(j.owner)
+  }
+  const [owner]=requests
+  const requester=requests.size===1&&owner!==a.id&&tree.agents.find(r=>r.id===owner&&r.project===a.project)
+  const n=supervised.size
+  const available=a.terminal?.confirmed&&a.terminal.project===a.project&&!a.terminal.busy&&
+    (!a.terminal.waiting||a.terminal.waiting==='waiting_for_children')
+  const when=ms=>ms>0&&Number.isSafeInteger(ms)?new Date(ms).toLocaleString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',second:'2-digit'}):''
+  return line('UserRound','Demandeur',requester?.name)+
+    line('Network','Supervision',n?n+(n===1?' mission':' missions'):'')+
+    line('Send','Disponibilité',available?'Joignable':'')+
+    line('Clock3','Progression',when(a.terminal?.progressAt??currentMission(tree,a)?.details?.lastActivity))+
+    line('Activity','État relevé',when(a.terminal?.observedAt))
 }
 function linked(tree,p){
   return p&&!s.offline&&(p.settings?.iris??tree.prefs?.iris)===true
@@ -32,12 +77,13 @@ export function agentBody(tree,post,a,flags,when=''){
   const p=tree.projects.find(r=>r.id===a.project)
   const pub=linked(tree,p)&&active(post?.id,p.id)?.value?.links[0]
   const machine=a.terminal?.host?displayMachine(a.terminal.host):post?.label||'Ce poste'
-  const caption=a.terminal?.model?machine+' · '+modelLabel(a.terminal.model):machine
-  const state=threadActivity(a,tree.jobs,s.offline||tree.offline)
+  const opts=runtime(tree,a)
+  const caption=(a.terminal||opts.observed)&&opts.model?machine+' · '+modelLabel(opts.model):machine
+  const state=agentState(tree,a)
   const activity=state?'<span class="threadState '+state[2]+'" role="img" aria-label="'+esc(state[1])+'" data-tip="'+esc(state[1])+'">'+icon(state[0],16)+'</span>':''
   return '<span class="agentLines"><span class="agentFirst"><span class="nm">'+esc(a.name)+'</span><span class="agentFlags">'+flags+'</span>'+activity+'</span>'+
     '<span class="agentLast"><span class="machine">'+icon(post?.local?'Laptop':'Monitor',12)+'<span>'+esc(caption)+esc(when)+'</span></span>'+
-    '<span class="prPlace">'+(pub?chip(pub):'')+'</span>'+meta(runtime(tree,a))+'</span></span>'
+    '<span class="prPlace">'+(pub?chip(pub):'')+'</span>'+meta(opts)+'</span></span>'
 }
 export function rowData(post,a){
   return ' data-actor="'+esc(a.id)+'" data-origin="'+esc(post?.id||'')+'" data-directory="'+esc(a.project)+'"'+
@@ -132,8 +178,10 @@ export function previewAgents(nav,peer,withTerminal){
     box.setAttribute('aria-label','Aperçu de '+a.name)
     box.innerHTML='<header><strong>'+esc(a.name)+'</strong>'+button('closeAgentPreview','X','','Fermer l’aperçu')+'</header>'+
       line('Layers','Projet',projectOf(tree,a))+line('Folder','Dossier',p?.root||p?.name)+
-      line('Activity','Activité',threadActivity(a,tree.jobs,s.offline||tree.offline)?.[1])+
-      line('Monitor','Poste du fil',post?.label||'Ce poste')+line('Cpu','Modèle choisi',model)+
+      line('Activity','Activité',agentState(tree,a)?.[1])+missionFacts(tree,a)+
+      line('Monitor','Poste du fil',post?.label||'Ce poste')+
+      line('Cpu',a.terminal?.model||runtimeOpts.observed?'Modèle observé':a.terminal?'Moteur':'Modèle choisi',model)+
+      line('Cpu','Modèle choisi',a.terminal?.chosenModel&&modelLabel(a.terminal.chosenModel))+
       line('ListChecks','Kairn',task)+'<div class="pubDetails"></div>'
     el.querySelector('.person')?.setAttribute('aria-describedby',box.id)
     box.onpointerenter=()=>clearTimeout(closeTimer)

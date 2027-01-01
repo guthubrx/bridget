@@ -7,7 +7,7 @@ import { accountName } from './subscriptions.mjs'
 import { missionStatus } from './mission.mjs'
 import { compact,dimensionLabel,groupButtons,labelOfAgent,labelOfEngine,labelOfMachine,periods,plural,promptTools,reach,stepLabel } from './metrics.mjs'
 import { totals } from './stats.mjs'
-import { attentionJobs,blockedDrafts,missionGroups,needsHelp,recent,stage } from './worklist.mjs'
+import { attentionJobs,attentionReason,incidentSummary,reportConflict,blockedDrafts,missionGroups,needsHelp,recent,stage } from './worklist.mjs'
 
 const tabLabels={missions:'Missions',machines:'Machines',incidents:'Incidents'}
 const stages={working:'En cours ou en attente',pause:'En pause',ended:'Résultat ou fin signalée',error:'Interrompues',other:'Autres états'}
@@ -34,8 +34,19 @@ function activityFilters(){
   formDialog('Filtrer les missions',fields,'Appliquer',values=>
     apply(Object.fromEntries(Object.entries(values).filter(([k,v])=>v&&Object.hasOwn(axes,k)))))
 }
+const followUp={
+  expired:['Autorisation à vérifier','Le délai est dépassé ou sa date est illisible. Vérifiez le reçu avant de décider.'],
+  command:['Commande sans nouvelle','Aucune activité observée depuis au moins dix minutes. Vérifiez la dernière commande dans le fil.'],
+  quiet:['Sans nouvelle','Aucune activité observée depuis au moins dix minutes. Consultez le journal de la mission.'],
+  start:['Démarrage à confirmer','Aucun début de travail observé depuis dix minutes. Vérifiez le reçu avant toute relance.'],
+  receipt:['État à confirmer','Le dernier contrôle du reçu a échoué. Vérifiez la liaison avec le poste.'],
+  journal:['Suivi incomplet','La lecture du journal a été interrompue. Vérifiez le reçu avant toute relance.'],
+  answer:['Réponse attendue','Message remis. La demande date d’au moins dix minutes. Consultez le fil avant de relancer.'],
+  delivery:['Remise à confirmer','Le destinataire n’a pas confirmé la réception. Vérifiez le reçu avant de renvoyer le message.']
+}
 function jobRow(j,attention=false){
   const owner=agent(j.owner)
+  const warning=followUp[attentionReason(j)]
   const actions={decision:'Examiner la demande',unknown:'Vérifier le reçu',paused:'Voir la reprise'}
   const summary=j.summary||j.question||'Travail confié'
   const source=[owner?.name,project(j.project)?.name,stamp(j.started)]
@@ -43,17 +54,31 @@ function jobRow(j,attention=false){
     j.phase==='paused'?'Le travail est conservé. Vérifiez le motif de la pause avant d’intervenir.':
     ''
   return '<article class="ovJob"><div class="ovTop"><div class="ovFlex">'+avatar(owner)+'<span class="ovQuiet">'+line(source)+
-    '</span></div>'+badge(messageLabel(j),j.phase)+'</div><h3>'+esc(summary)+'</h3>'+
-    (j.summary&&j.question?note(j.question):'')+(info?note(info):'')+
-    '<div class="ovButtons">'+button('jobSource',attention?'ListChecks':'ReceiptText',actions[j.phase]||'Voir le reçu',
+    '</span></div>'+(warning?badge(warning[0],'paused'):badge(messageLabel(j),j.phase))+'</div><h3>'+esc(summary)+'</h3>'+
+    (j.summary&&j.question?note(j.question):'')+(warning?note(warning[1]):info?note(info):'')+
+    '<div class="ovButtons">'+button('jobSource',attention?'ListChecks':'ReceiptText',warning?'Consulter le reçu':actions[j.phase]||'Voir le reçu',
       'Ouvrir la conversation et son reçu sur le poste qui conserve la demande. Aucune réponse ne sera envoyée.',
-      'small '+(j.phase==='decision'?'primary':'outlined'),j.key)+'</div></article>'
+      'small outlined',j.key)+'</div></article>'
+}
+function incidentHistory(){
+  const recent=incidentSummary(s.alerts).filter(j=>{
+    const owner=agent(j.owner)
+    return owner?.custody==='active'&&owner.project===j.project
+  })
+  if(!recent.length||s.offline||s.noTree)return ''
+  return '<section class="ovSection"><h3>Bilan des alertes récentes</h3>'+recent.map(j=>
+    '<div class="ovStep"><div class="grow"><div class="ovFlex"><strong>'+esc(agent(j.owner).name)+'</strong>'+
+    badge(j.label,j.phase==='finished'?'finished':j.phase==='cancelled'?'':'paused')+'</div>'+
+    '<div class="ovQuiet">'+line([project(j.project)?.name,stamp(j.ended||j.at),j.next])+'</div></div>'+
+    button('jobSource','ReceiptText','Voir le reçu','Consulter le résultat et les faits conservés dans le fil.','small outlined',j.key)+'</div>'
+  ).join('')+'</section>'
 }
 async function jobSource(key){
-  const j=s.jobs.find(job=>job.key===key),owner=agent(j?.owner)
+  const j=s.jobs.find(job=>job.key===key)||incidentSummary(s.alerts).find(job=>job.key===key),owner=agent(j?.owner)
   if(!j||!owner||owner.custody!=='active'||owner.project!==j.project)throw Error('La demande a changé. Actualisez le suivi de ce poste.')
   const record=await api.receipt({key})
-  if(record?.thread!==j.thread||record?.project!==j.project||record.key!==key)
+  if(record?.thread!==j.thread||record?.project!==j.project||record.key!==key||
+    agent(j.owner)?.generation!==owner.generation||agent(j.owner)?.custody!=='active')
     throw Error('Ce reçu ne désigne plus cet échange. Actualisez le suivi.')
   return go('visit',{link:{thread:j.thread,agent:j.owner,generation:owner.generation},receipt:{type:'receipts',id:key}})
 }
@@ -64,14 +89,17 @@ function missionRow(m,linked,solo){
   const subtitle=[m.earlier?'Essai précédent':'',m.machine&&labelOfMachine(m.machine),step&&m.model&&modelLabel(m.model),
     n.count&&compact(n.tokens)+' jetons',point(m.started||m.created||m.measured)]
   const job=linked.get(m.link?.job)
-  const state=job&&['decision','unknown','paused'].includes(job.phase)?job:null
+  const conflict=reportConflict(job,m)
+  const state=job&&(conflict||attentionReason(job))?job:null
+  const warning=state&&followUp[attentionReason(state)]
   const type=stage(m)
-  const tag=state?badge(messageLabel(state),state.phase):badge(missionStatus(m),
+  const tag=conflict?badge('États différents','paused'):warning?badge(warning[0],'paused'):state?badge(messageLabel(state),state.phase):badge(missionStatus(m),
     ({pause:'paused',working:'working',ended:'finished',error:'failed'})[type])
   const action=state?button('jobSource','ListChecks',state.phase==='decision'?'Examiner':'Vérifier',
     'Lire la demande et les effets avant toute intervention.','outlined small',state.key):''
   return '<div class="ovStep"><div class="ovDetail">'+provider(m.engine,18)+'<div class="grow">'+
     '<div class="ovFlex"><strong>'+esc(name)+'</strong>'+tag+'</div><div class="ovQuiet">'+line(subtitle)+'</div>'+
+    (conflict?note('Le relevé du service et le reçu du poste diffèrent. Actualisez les deux avant toute intervention.'):warning?note(warning[1]):'')+
     (m.depends?.length?'<div class="ovDependency">'+icon('GitMerge',13)+'<span>Après '+esc(m.depends.map(n=>stepLabel(n)||'une autre étape').join(', '))+'</span></div>':'')+'</div></div>'+
     '<div class="ovButtons">'+action+button('missionDetails','ReceiptText','Reçu',
       'Retrouver l’admission, le résultat, les étapes nécessaires et les mesures de ce travail.','small outlined',m.id)+
@@ -244,7 +272,8 @@ function mountTriage(area){
     triageBound=true
     document.addEventListener('keydown',e=>{
       if(e.defaultPrevented||e.isComposing||s.screen!=='attention'||s.settingsOpen||$('#modal')||$('#popup'))return
-      if(e.target?.closest?.('input,textarea,select,[contenteditable=true]'))return
+      if(e.target?.closest?.('input,textarea,select,[contenteditable=true]')||
+        e.key==='Enter'&&e.target?.closest?.('button,a,summary'))return
       const host=$('#overview')
       const liveCards=host?all('.ovJob',host):[]
       if(!liveCards.length)return
@@ -293,7 +322,7 @@ async function drawAttention({refresh,active,put,area}){
   const warning=s.noTree||s.offline?errorHtml('Poste des conversations indisponible. Les demandes en cours ne peuvent pas être vérifiées.'):
     s.jobs.length>=200?note('Aperçu limité aux demandes prioritaires puis aux plus récentes. Vérifiez aussi le journal complet.'):''
   put(frame(intro+triageBar+warning+queue.map(j=>jobRow(j,true)).join('')+'<div class="ovSection pendingChecks">'+
-    waiting('Vérification des blocages…')+'</div>'+projects,'ovAttention'))
+    waiting('Vérification des blocages…')+'</div>'+projects+incidentHistory(),'ovAttention'))
   mountTriage(area)
   const results=await Promise.allSettled([
     !s.offline&&!s.noTree?draftChecks({refresh,active}):null,

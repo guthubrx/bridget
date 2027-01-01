@@ -93,7 +93,7 @@ function general(host){
   switcher(host,'Relais en cas de quota épuisé','Autoriser un autre compte disponible, en priorité chez le même fournisseur, puis un fournisseur compatible. Les choix imposés restent prioritaires.',s.prefs.quotaRelay===true,v=>write({quotaRelay:v}))
   host.insertAdjacentHTML('beforeend','<label class="prefBlock"><span class="line wrap"><strong>Rappel des demandes entre agents</strong><select name="contactDelay">'+
     options([['0','Désactivé'],...[10,20,30,40,50].map(n=>[String(n),'Après '+n+' min'])],String(s.prefs.contactDelay||0))+
-    '</select></span>'+note('Si une demande attend en tête de file, inviter l’agent à répondre puis à reprendre son travail. Les moteurs sans interruption sûre attendent la fin du tour.')+'</label>')
+    '</select></span>'+note('Une seule invitation à répondre pour la demande en tête de file. Si une autorisation est attendue ou si la remise est incertaine, le rappel reste suspendu. Les moteurs sans interruption sûre attendent la fin du tour.')+'</label>')
   const delay=$('select[name=contactDelay]',host)
   delay.onchange=async()=>{
     delay.disabled=true

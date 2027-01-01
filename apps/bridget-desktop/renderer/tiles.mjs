@@ -11,7 +11,7 @@ import { readEnvelope,withoutRelay } from './envelope.mjs'
 import { prose,userProse } from './prose.mjs'
 import { readingPage,rememberReading,restoreReading,followEndOnResize } from './reading.mjs'
 import { showPaneDraft } from './pane-draft.mjs'
-import { bubbleStatus,liveStatus,deferredStatus,contactSection,mountContactHistory } from './conversation.mjs'
+import { bubbleStatus,liveStatus,deferredStatus,contactSection,terminalSlot,mountContactHistory } from './conversation.mjs'
 import { mailSender,requestBody } from './branches.mjs'
 import { publishedSteps,storyParts } from './story.mjs'
 import { wholeNotes } from './narration.mjs'
@@ -51,8 +51,8 @@ function conversation(row,name,key){
   const jobs=new Map(row.jobs.map(j=>[j.key,j]))
   const lines=[]
   const a=agent(row.agent)
-  if(a?.kind==='contact'&&a.address&&!row.origin&&row.project===a.project&&enabled('bridget',project(a.project))&&panels.get(key)?.r.post===here())
-    lines.push(['contact-history',contactSection(a,!row.messages.length)])
+  const contact=a?.kind==='contact'&&a.address&&!row.origin&&row.project===a.project&&enabled('bridget',project(a.project))&&panels.get(key)?.r.post===here()
+  if(contact)lines.push(['contact-history',contactSection(a)])
   const steps=(j,events,part,tail)=>publishedSteps(wholeNotes(events),{key:key+'-'+j.key+'-'+part,tail,passive:true})
   for(const m of order){
     if(silent.has(m.id)||hidden.has(m.id))continue
@@ -93,9 +93,10 @@ function conversation(row,name,key){
         (reason?'<p class="note">'+esc(reason)+'</p>':'')+detail+'</div>'])
       if(partial)lines.push(['partial-'+job.key,'<div class="partial gk-prose">'+prose(partial)+'</div>'])
     }
+    if(contact)lines.push(['terminal-'+m.id,terminalSlot(m)])
   }
   if(!lines.length)lines.push(['empty','<p class="note">Aucun message dans ce fil.</p>'])
-  return {lines}
+  return {lines,terminalPage:contact?row.terminalPage:undefined}
 }
 function passive(content){
   // Ne jamais laisser une commande du texte d'un autre poste atteindre le
@@ -149,17 +150,20 @@ export function rememberTiles(){
     entry.positions=history&&stepPositions(history)
   }
 }
+function mountTileHistory(entry){
+  const panel=$('.contactHistory',entry.host),a=agent(entry.row?.agent)
+  if(panel&&a)mountContactHistory(panel,a,!entry.row.messages.length,()=>panels.get(entry.key)===entry&&
+    entry.r.post===here()&&entry.row.agent===a.id&&agent(a.id)?.address===a.address&&enabled('bridget',project(a.project)),entry.row)
+}
 function paint(entry,html){
   const host=entry.host
   if(!host?.isConnected||entry.html===html)return
   const previous=entry.html
-  if(html.lines&&previous?.lines&&previous.lines.length===html.lines.length&&
+  if(html.lines&&previous?.lines&&previous.terminalPage===html.terminalPage&&previous.lines.length===html.lines.length&&
     html.lines.every(([id,text],i)=>previous.lines[i][0]===id&&previous.lines[i][1]===text))return
   rememberReading(entry.key,$('.tileHistory',host),entry.earlier)
   install(host,html)
-  const panel=$('.contactHistory',host),a=agent(entry.row?.agent)
-  if(panel&&a)mountContactHistory(panel,a,!entry.row.messages.length,()=>panels.get(entry.key)===entry&&
-    entry.r.post===here()&&entry.row.agent===a.id&&agent(a.id)?.address===a.address&&enabled('bridget',project(a.project)),entry.row)
+  mountTileHistory(entry)
   entry.html=html
   restoreReading(entry.key,$('.tileHistory',host))
 }
@@ -176,8 +180,12 @@ async function read(entry){
   try{
     const paging=readingPage(key)
     const canDelta=entry.ok&&entry.row?.deltaDigests&&!paging.around&&!paging.before
-    const rawRow=await readOnStation(r.post,'thread',{id:r.id,waitingOffset:0,compactEvents:true,...paging,...(canDelta?{deltaFrom:entry.row.deltaDigests}:{})})
-    const row=applyThreadResponse(entry.row,rawRow)||await readOnStation(r.post,'thread',{id:r.id,waitingOffset:0,compactEvents:true,...paging})
+    const terminal=r.post===here()&&!paging.around&&!paging.before&&
+      (agent(entry.row?.agent)||s.agents.find(a=>a.latest===r.id))?.kind==='contact'
+    const request={id:r.id,waitingOffset:0,compactEvents:true,...paging}
+    const full=terminal?{...request,terminal:true}:request
+    const rawRow=await readOnStation(r.post,'thread',canDelta?{...request,deltaFrom:entry.row.deltaDigests}:full)
+    const row=applyThreadResponse(entry.row,rawRow)||await readOnStation(r.post,'thread',full)
     // Un événement en cours de lecture programme la lecture suivante. Seule
     // la perte du poste invalide la réponse déjà en route.
     if(panels.get(key)!==entry||epoch!==entry.epoch)return
@@ -244,7 +252,7 @@ export function rememberThread(row){
   const key=token({post:here(),id:row.id})
   recent.delete(key)
   if(row.offline||row.archived||row.hasNewer||row.messages.length>120||row.waitingPage?.offset)return
-  recent.set(key,{row,readAt:performance.now()})
+  recent.set(key,{row:row.terminalPage?{...row,terminalPage:undefined}:row,readAt:performance.now()})
   if(recent.size>12)recent.delete(recent.keys().next().value)
 }
 export function visibleThread(id){
@@ -349,6 +357,7 @@ export function mountTiles(root,board,previous){
       item.html=conversation(item.row,item.label,key)
       showPaneDraft(host,item.row,item.label,r.post===here())
       install(host,item.html,previous.body,cached)
+      mountTileHistory(item)
       restoreReading(key,$('.tileHistory',host))
     })
     panels.set(key,item)

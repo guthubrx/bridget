@@ -1213,7 +1213,7 @@ fn print_usage() {
            federate <OP>          Gère les liaisons SSH persistantes (--help)\n  \
            t3 <OP>                Expose les fils t3code comme agents (install|status|uninstall|serve)\n  \
            mcp                    Lance le serveur MCP sur stdio\n  \
-           attach <UUID>          Observe et écrit à un équipier [--from-seq N | --date AAAA-MM-JJ]\n  \
+           attach <UUID> | --name <nom>  Rejoint un agent actif [--from-seq N | --date AAAA-MM-JJ]\n  \
            journal <UUID>         Extrait [--tail N | --from-seq N] [--to UUID] [--reply]\n  \
            events <OP>            types | sub EVENEMENT [--agent UUID] [--file MOTIF] [--once] [--ttl S] | list | unsub ID\n  \
            wake <CIBLE>           Réveil local [--label T] [--id K] ; list [--all] ; cancel UUID ; pause|resume|permanent UUID...\n  \
@@ -2702,7 +2702,9 @@ fn cmd_attach(args: &[String]) {
     let (agent, window) = match parse_attach_args(args) {
         Ok(parsed) => parsed,
         Err(error) => {
-            eprintln!("usage: bridget attach <UUID> [--from-seq N | --date AAAA-MM-JJ]");
+            eprintln!(
+                "usage: bridget attach (<UUID> | --name <nom>) [--from-seq N | --date AAAA-MM-JJ]"
+            );
             eprintln!("erreur: {error}");
             crate::cli_table::exit(2);
         }
@@ -5213,6 +5215,20 @@ fn unix_timestamp() -> i64 {
 }
 
 fn parse_attach_args(args: &[String]) -> Result<(String, AttachWindow), String> {
+    if args.first().is_some_and(|arg| arg == "--name") {
+        let name = args
+            .get(1)
+            .ok_or("Indiquez le nom de l’agent à rejoindre.")?;
+        let Some((id, true)) = crate::wrapper::resolve_display_name(name, &socket_path())? else {
+            return Err(
+                "Aucun agent actif ne porte ce nom. Vérifiez le Bureau. Aucune session lancée."
+                    .into(),
+            );
+        };
+        let mut resolved = vec![id];
+        resolved.extend_from_slice(&args[2..]);
+        return parse_attach_args(&resolved);
+    }
     let Some(agent) = args.first() else {
         return Err("agent_id d'équipier manquant".to_string());
     };

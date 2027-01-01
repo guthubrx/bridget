@@ -21,7 +21,7 @@ import { custody,writable } from './custody.mjs'
 import { Workspace,humanTerminal } from './workspace.mjs'
 import { Local } from './local.mjs'
 import { normalizeBriefLevel, normalizeBriefModel } from './spoken-brief.mjs'
-import { Actions, recentContext, offlineDigest } from './actions.mjs'
+import { Actions, checkDeadline, recentContext, offlineDigest } from './actions.mjs'
 import { Links,suggest } from './links.mjs'
 import { SilenioClient, sanitizeScopeConfig, validateScopeKey } from './silenio.mjs'
 import { normalizeRetentionDays, normalizeStepDeleteDays, normalizeAutoSettleDays, optimizeFts, runRetention, storageStatus } from './retention.mjs'
@@ -134,6 +134,7 @@ export function permission(job,id,choice,shown) {
     ['accept','decline'].includes(choice)&&h.options.includes(choice)&&
     job.details.pending?.some(r=>r.request_id===h.request&&r.verdict==='human'),
     'La décision a changé. Relisez le reçu.')
+  checkDeadline(job.details.pending.find(r=>r.request_id===h.request&&r.verdict==='human'))
   if(choice==='accept'){
     requireThat(sufficientFacts(h.facts),'Commande ou effets incomplets. Ouvrez la demande dans Bridget.')
     requireThat(isDeepStrictEqual(shown.facts,h.facts),'Les effets de la demande ont changé. Vérifiez le reçu.')
@@ -236,6 +237,23 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       return m
     }):row.messages
     return {...row,messages,immediateSend:true,offlineRecipient,control:actions.control(row),choice:choiceOf(row),jobs,silenioProtected:isSilenioProtected(id),asleep:asleep(row),unread:before||around?[]:s.unread(id)}
+  }
+  bridge.terminalAllowed=(contact,threadId)=>{
+    const row=s.one('SELECT id FROM threads WHERE agent=? AND archived=0 ORDER BY updated DESC,rowid DESC LIMIT 1',contact)
+    return !!row&&(!threadId||threadId===row.id)&&custody(s,contact).state==='active'&&
+      !isSilenioProtected(row.id)&&!s.one('SELECT 1 FROM silenio_threads WHERE thread=? AND handle IS NOT NULL',row.id)
+  }
+  function terminalView(row,search=false){
+    if(row.archived||custody(s,row.agent).state!=='active'||row.silenioProtected||row.silenioActiveHandle||isSilenioProtected(row.id))return
+    const a=s.must('agents',row.agent)
+    if(a.kind!=='contact'||!uuid(a.address)||a.project!==row.project)return
+    const p=project(row.project)
+    return bridge.subagents(p,{id:p.id,contact:a.id,threadId:row.id,compact:true},search).then(page=>{
+      const current=s.getThread(row.id)
+      requireThat(current.agent===row.agent&&current.project===row.project&&!current.archived&&
+        custody(s,current.agent).state==='active'&&!isSilenioProtected(row.id),'Ce fil a changé. Rouvrez la conversation.')
+      return page
+    })
   }
   const disconnect=()=>{
     for(const p of s.all('SELECT * FROM projects')){
@@ -626,7 +644,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     queueOffline:q=>submit(q,'queueOffline',()=>actions.queueOffline(q)),
     list:query=>s.list(query),
-    thread:({id,before,around,restoring,forRemoval,waitingOffset,compactEvents})=>{
+    thread:({id,before,around,restoring,forRemoval,waitingOffset,compactEvents,terminal})=>{
       if(restoring&&!s.one('SELECT 1 FROM threads WHERE id=?',id))return {id,missing:true}
       if(forRemoval){
         const {agent,title,project,version,updated}=s.getThread(id)
@@ -634,9 +652,15 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       }
       // Les fenêtres antérieures ne savent pas demander la page suivante.
       requireThat(waitingOffset!==null,'Vérifiez la page des messages en attente.')
-      return thread(id,before,around,waitingOffset===undefined?null:waitingOffset,{compactEvents:compactEvents===true})
+      const row=thread(id,before,around,waitingOffset===undefined?null:waitingOffset,{compactEvents:compactEvents===true})
+      const read=terminal===true&&!before&&!around&&terminalView(row)
+      return read?read.then(terminalPage=>({...row,terminalPage}),()=>row):row
     },
-    findMessages:q=>s.history.find(q),
+    findMessages:q=>{
+      const row=s.getThread(q.id),read=terminalView(row,true)
+      return read?read.then(page=>s.history.find(q,page.live&&page.sourceId?{contact:row.agent,scope:page.sourceId}:null),
+        ()=>({...s.history.find(q),terminalIncomplete:true})):s.history.find(q)
+    },
     messageBody:({thread:threadId,id})=>{
       requireThat(uuid(threadId)&&Number.isSafeInteger(Number(id)),'Message introuvable.')
       const row=s.one('SELECT id,thread,body FROM messages WHERE thread=? AND id=?',threadId,Number(id))

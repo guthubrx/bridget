@@ -1,0 +1,3 @@
+# Recette
+Lancer les tests du Bureau par node --test et le contrôle de style par npm run lint depuis le dossier de l’application. Pour le moteur, utiliser python3 scripts/build.py cargo test depuis le dépôt avec le filtre du lot.
+Créer une session isolée, travailler, l’ouvrir dans la seconde fenêtre, répondre et fermer la première. Détacher les deux, rouvrir dans l’ordre inverse, vérifier identité, contenu, activité et unicité. Couper la liaison puis le service isolé, simuler un quota et une révocation. Contrôler reçus, reprise et refus. Refaire en créant d’abord la session depuis le Bureau. Mesurer de l’action au contenu peint, à froid et à chaud.

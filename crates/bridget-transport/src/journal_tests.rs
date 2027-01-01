@@ -824,6 +824,175 @@ fn spec307_incremental_reader_from_offset_skips_prefix_and_resets_on_truncation(
 }
 
 #[test]
+fn spec382_seq_first_window_uses_writer_index_and_keeps_absolute_lines() {
+    let dir = root("seq-writer-index");
+    let agent = dir.join("agent");
+    create_private_dir(&agent).unwrap();
+    let path = agent.join(format!("{}.jsonl", current_host_date()));
+    let mut file = File::create(&path).unwrap();
+    let payload = "x".repeat(4096);
+    for seq in 1..=1024 {
+        writeln!(file, r#"{{"v":1,"seq":{seq},"data":"{payload}"}}"#).unwrap();
+    }
+    drop(file);
+    let feed = JournalLiveFeed::default();
+    let writer = JournalWriter::start_with_live_feed(
+        &dir,
+        "agent",
+        "session",
+        Arc::new(Mutex::new(AcpEventQueue::default())),
+        Some(feed.clone()),
+    )
+    .unwrap();
+    writer
+        .enqueue("turn_end", None, json!({"stop_reason":"completed"}))
+        .unwrap();
+    writer.stop();
+    let index = feed.sequence_index();
+    let mut reader = IncrementalJournalReader::new(&path);
+    let (items, _) = reader
+        .read_indexed_chunk(&index, Some(1025), 128 * 1024)
+        .unwrap();
+    assert!(
+        matches!(items.last(), Some(JournalReadItem::Event(e)) if e.seq == 1025 && e.line == 1025)
+    );
+    assert!(matches!(items.first(), Some(JournalReadItem::Event(e)) if e.offset > 3 * 1024 * 1024));
+    // Même fichier et même séquence, hors transport et rendu. La preuve
+    // bloquante est le nombre de lectures, pas la charge ponctuelle du poste.
+    for indexed in [false, true] {
+        let mut times = Vec::new();
+        let mut chunks = 0;
+        for _ in 0..20 {
+            let start = Instant::now();
+            let mut reader = IncrementalJournalReader::new(&path);
+            let mut delivered = Vec::new();
+            loop {
+                chunks += 1;
+                let (items, source) = if indexed {
+                    reader.read_indexed_chunk(&index, Some(1025), 128 * 1024)
+                } else {
+                    reader.read_chunk_with_source(128 * 1024)
+                }
+                .unwrap();
+                for item in items {
+                    if let JournalReadItem::Event(event) = item
+                        && event.seq >= 1025
+                    {
+                        delivered.push(event.seq);
+                    }
+                }
+                if reader.next_offset() >= source.unwrap().len {
+                    break;
+                }
+            }
+            times.push(start.elapsed().as_micros());
+            assert_eq!(delivered, [1025]);
+        }
+        times.sort_unstable();
+        eprintln!(
+            "spec382 index={indexed} lectures={chunks}/20 médiane={} µs p95={} µs",
+            (times[9] + times[10]) / 2,
+            times[18]
+        );
+        if indexed {
+            assert!(chunks <= 40);
+        } else {
+            assert!(chunks >= 640);
+        }
+    }
+    let mut earlier = IncrementalJournalReader::new(&path);
+    let (items, _) = earlier
+        .read_indexed_chunk(&index, Some(2), 128 * 1024)
+        .unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, JournalReadItem::Event(e) if e.seq == 2))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spec382_seq_checkpoints_reject_rotation_rewrites_and_links() {
+    let dir = root("seq-rotation");
+    create_private_dir(&dir).unwrap();
+    let path = dir.join("2027-01-01.jsonl");
+    let index = JournalSequenceIndex::default();
+    let read = || IncrementalJournalReader::new(&path).read_indexed_chunk(&index, Some(6), 4096);
+    fs::write(&path, b"{\"v\":1,\"seq\":5}\n").unwrap();
+    assert_eq!(read().unwrap().0.len(), 1);
+    assert!(read().unwrap().0.is_empty());
+    fs::rename(&path, dir.join("archive")).unwrap();
+    fs::write(&path, b"{\"v\":1,\"seq\":6}\n").unwrap();
+    assert!(
+        matches!(&read().unwrap().0[..], [JournalReadItem::Event(e)] if e.seq == 6 && e.offset == 0)
+    );
+    fs::write(&path, b"{\"v\":1,\"seq\":4}\n").unwrap();
+    assert_eq!(read().unwrap().0.len(), 1);
+    assert!(read().unwrap().0.is_empty());
+    fs::write(&path, b"{\"v\":1,\"seq\":7}\n{\"v\":1,\"seq\":8}\n").unwrap();
+    assert_eq!(read().unwrap().0.len(), 2);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(dir.join("archive"), &path).unwrap();
+    assert!(read().is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spec382_rotated_partial_line_cannot_seed_a_checkpoint() {
+    let dir = root("seq-rotated-partial");
+    create_private_dir(&dir).unwrap();
+    let path = dir.join("2027-01-01.jsonl");
+    let index = JournalSequenceIndex::default();
+    let mut old = IncrementalJournalReader::new(&path);
+    fs::write(&path, b"{\"v\":1,\"seq\":").unwrap();
+    let (items, source) = old.read_indexed_chunk(&index, Some(6), 4096).unwrap();
+    assert!(items.is_empty());
+    fs::rename(&path, dir.join("old")).unwrap();
+    fs::write(&path, b"{\"v\":1,\"seq\":8}\n").unwrap();
+    let (items, replacement) = old.read_indexed_chunk(&index, Some(6), 4096).unwrap();
+    assert!(!source.unwrap().same_file(replacement.unwrap()));
+    assert!(items.is_empty());
+    let mut fresh = IncrementalJournalReader::new(&path);
+    let (items, _) = fresh.read_indexed_chunk(&index, Some(6), 4096).unwrap();
+    assert!(matches!(&items[..], [JournalReadItem::Event(e)] if e.seq == 8 && e.offset == 0));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spec382_seq_does_not_skip_diagnostics_or_partial_lines() {
+    let dir = root("seq-lines");
+    create_private_dir(&dir).unwrap();
+    let path = dir.join("2027-01-01.jsonl");
+    fs::write(
+        &path,
+        b"{\"v\":1,\"seq\":1}\nbroken\n{\"v\":1,\"seq\":2}\n{\"v\":1,\"seq\":",
+    )
+    .unwrap();
+    let index = JournalSequenceIndex::default();
+    for _ in 0..2 {
+        let mut reader = IncrementalJournalReader::new(&path);
+        let (items, _) = reader.read_indexed_chunk(&index, Some(3), 4096).unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, JournalReadItem::Unreadable(e) if e.line == 2))
+        );
+    }
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"3}\n")
+        .unwrap();
+    let (items, _) = IncrementalJournalReader::new(&path)
+        .read_indexed_chunk(&index, Some(3), 4096)
+        .unwrap();
+    assert!(matches!(items.last(), Some(JournalReadItem::Event(e)) if e.seq == 3 && e.line == 4));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn plans_publics_uniques_et_descriptions_sans_arguments() {
     use super::{active_plan_title, tool_caption};
     use serde_json::json;

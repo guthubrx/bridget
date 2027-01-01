@@ -1,4 +1,5 @@
 import {storedOnly} from './message-state.mjs'
+import {deadlinePassed} from './worklist.mjs'
 import { $,all,state as s,api,agent,project,esc,icon,button,go,register,toast,formDialog,dialog,closeDialog,actForm,enabled,
   note,row,waiting,errorHtml,empty,fail,stamp,done,submit,fold,duration } from './ui.mjs'
 import {openMission,drawMission} from './mission-thread.mjs'
@@ -109,12 +110,13 @@ function facts(h){
 function permissions(j){
   return list(j.details.pending).map((r,i)=>{
     const h=list(j.details.human).find(v=>v.request===r.request_id)
-    const buttons=[]
-    if(h?.canAccept&&h.options.includes('accept'))buttons.push(cmd('allow','Autoriser une fois',i))
-    if(h?h.options.includes('decline'):r.verdict==='parent')buttons.push(cmd('decline','Refuser',i,'X'))
+    const buttons=[],expired=deadlinePassed(r.deadline_at)
+    if(!expired&&h?.canAccept&&h.options.includes('accept'))buttons.push(cmd('allow','Autoriser une fois',i))
+    if(!expired&&(h?h.options.includes('decline'):r.verdict==='parent'))buttons.push(cmd('decline','Refuser',i,'X'))
     return '<section class="askSection"><h3>'+esc(r.summary||'Demande de permission')+'</h3>'+
-      (r.deadline_at?note('Avant le '+stamp(r.deadline_at*1000)):'')+
-      (h?facts(h):note(j.details.attentionWarning||'Le reçu ne précise pas tous les effets. Consultez la demande complète dans le journal avant tout accord.'))+
+      (expired?note('Délai dépassé ou non vérifiable. Cliquez sur Vérifier pour consulter la décision en cours.'):
+        r.deadline_at?note('Avant le '+stamp(r.deadline_at*1000)):'')+
+      (expired?'':h?facts(h):note(j.details.attentionWarning||'Le reçu ne précise pas tous les effets. Consultez la demande complète dans le journal avant tout accord.'))+
       '<div class="line wrap">'+buttons.join('')+(remote()?'':button('serviceView','List','Journal','Ouvrir les missions et les demandes dans le journal Bridget.','small','activity'))+'</div></section>'
   }).join('')
 }
@@ -174,8 +176,10 @@ function details(j){
   const {details:d,payload:b}=j
   const who=j.kind==='delegate'?'Sous-agent':b.name
   const direct=j.kind==='message'&&j.phase==='finished'
-  const state=storedOnly(j)?'Conservé sans réveil':direct?'Réponse reçue':d.notWritten?'Non transmis':verdicts[j.phase]||'État à vérifier'
-  const explanation=storedOnly(j)?'Ce message a été conservé sans réveiller l’agent. La lecture reste à confirmer.':direct?'Ce reçu confirme une réponse au message. Seul le reçu d’une mission atteste sa fin.':explain[j.phase]
+  const expired=j.phase==='decision'&&d.pending?.length&&d.pending.every(r=>deadlinePassed(r.deadline_at))
+  const orphan=j.kind==='message'&&j.phase==='failed'&&['orphelin','orphaned'].includes(d.receipt)
+  const state=expired?'Décision à vérifier':orphan?'Remise impossible':storedOnly(j)?'Conservé sans réveil':direct?'Réponse reçue':d.notWritten?'Non transmis':verdicts[j.phase]||'État à vérifier'
+  const explanation=expired?'':orphan?'Vérifiez le destinataire dans le répertoire avant de le recontacter.':storedOnly(j)?'Ce message a été conservé sans réveiller l’agent. La lecture reste à confirmer.':direct?'Ce reçu confirme une réponse au message. Seul le reçu d’une mission atteste sa fin.':explain[j.phase]
   return '<div class="receiptState"><span class="status '+esc(j.phase)+'">'+esc(state)+'</span>'+
     (explanation?note(explanation):'')+(d.reason||d.error?errorHtml(d.reason||d.error):'')+'</div>'+
     '<div class="summaryBox"><h3>Demande</h3><p class="verbatim">'+esc(b.question||'Pièce jointe')+'</p></div>'+
@@ -249,6 +253,7 @@ async function receipts({host,t,p,f}){
   })
   const permission=async el=>{
     const r=j.details.pending[Number(el.dataset.id)]
+    if(!r||deadlinePassed(r.deadline_at))throw Error('Cette demande a expiré. Vérifiez le reçu avant de décider.')
     const h=list(j.details.human).find(v=>v.request===r.request_id)
     const choice=el.dataset.act==='allow'?'accept':'decline'
     if(h){

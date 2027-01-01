@@ -2947,6 +2947,103 @@ fn relais_marque_une_fenetre_vide_sans_through_seq() {
 }
 
 #[test]
+fn spec382_live_gap_respects_each_window_floor() {
+    let root = relay_root("seq-gap-window");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut early = RelaySubscription::new(
+        "première".into(),
+        AttachWindow::Seq(10),
+        &root,
+        "2027-01-01",
+        Some(15),
+    )
+    .unwrap();
+    let later = RelaySubscription::new(
+        "suivante".into(),
+        AttachWindow::Seq(24),
+        &root,
+        "2027-01-01",
+        Some(16),
+    )
+    .unwrap();
+    early.through_seq = Some(19);
+    assert_eq!(early.resume_after_gap(18), 20);
+    assert_eq!(later.resume_after_gap(18), 24);
+    assert_eq!(later.resume_after_gap(29), 29);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn spec382_seq_reuses_offsets_across_windows_without_hiding_gaps() {
+    let root = relay_root("seq-windows");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut file = std::fs::File::create(root.join("2027-01-01.jsonl")).unwrap();
+    let payload = "x".repeat(4096);
+    for seq in 1..=1024 {
+        writeln!(file, r#"{{"v":1,"seq":{seq},"data":"{payload}"}}"#).unwrap();
+    }
+    drop(file);
+    std::fs::write(root.join("2027-01-02.jsonl"), b"{\"v\":1,\"seq\":1026}\n").unwrap();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reads.clone();
+    let hooks = AttachRelayHooks {
+        before_read: Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }),
+        ..AttachRelayHooks::default()
+    };
+    let (events, emitter) = relay_emitter();
+    let mut worker = AttachRelayWorker::start_with_live(
+        root.clone(),
+        "2027-01-02".into(),
+        4,
+        JournalLiveFeed::default(),
+        emitter,
+        hooks,
+    );
+    for (id, from, expected) in [
+        ("initial", 1024, vec![1024, 1026]),
+        ("suite", 1025, vec![1026]),
+        ("retour", 1023, vec![1023, 1024, 1026]),
+    ] {
+        let before = reads.load(Ordering::SeqCst);
+        worker
+            .subscribe(id.into(), AttachWindow::Seq(from))
+            .unwrap();
+        wait_for(|| {
+            events.lock().unwrap().iter().any(|message| matches!(
+            message, WrapperToDaemon::SnapshotCaughtUp { subscription_id, through_seq: Some(1026) } if subscription_id == id
+        ))
+        });
+        let messages = events.lock().unwrap();
+        let delivered: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                WrapperToDaemon::JournalFragment {
+                    subscription_id,
+                    seq,
+                    final_fragment: true,
+                    ..
+                } if subscription_id == id => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delivered, expected);
+        assert!(messages.iter().any(|message| matches!(message,
+            WrapperToDaemon::Gap {subscription_id, from_seq: 1025, to_seq: 1025, ..} if subscription_id == id
+        )));
+        let chunks = reads.load(Ordering::SeqCst) - before;
+        if id == "initial" {
+            assert!(chunks >= 32);
+        } else {
+            assert!(chunks <= 4, "{id} : {chunks} tranches");
+        }
+    }
+    worker.shutdown();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn relais_rejoue_la_rotation_par_tranches_et_conserve_la_continuite() {
     let root = relay_root("rotation");
     std::fs::create_dir_all(&root).unwrap();

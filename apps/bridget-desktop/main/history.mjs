@@ -230,7 +230,7 @@ export class History {
   }
   // Réutiliser la recherche plein texte du bureau, puis ouvrir le passage
   // au lieu de renvoyer le dernier message du fil pour chaque occurrence.
-  find({id,query='',offset,humans=false}){
+  find({id,query='',offset,humans=false},terminal){
     const q=query.trim().slice(0,140)
     requireThat(humans||q.length>=3,'Saisissez au moins trois caractères.')
     const args=[id]
@@ -242,8 +242,19 @@ export class History {
       args.push('"'+q.replaceAll('"','""')+'"')
     }
     const start=offsetOf(offset)
-    const rows=this.s.all(`SELECT m.id,m.role,m.time,substr(m.body,max(1,instr(fold(m.body),fold(?))-45),180) AS snippet
-      FROM messages m WHERE m.thread=?`+filter+' ORDER BY m.time DESC,m.id DESC LIMIT 26 OFFSET ?',q,...args,start)
+    let sql=`SELECT m.id,m.role,m.time,substr(m.body,max(1,instr(fold(m.body),fold(?))-45),180) AS snippet
+      FROM messages m WHERE m.thread=?`+filter
+    if(terminal){
+      sql=`SELECT *,NULL AS terminalSeq FROM (${sql}) UNION ALL
+        SELECT NULL,role,time,substr(body,max(1,instr(fold(body),fold(?))-45),180),seq
+        FROM terminal_turns WHERE contact=? AND scope=?`+(humans?" AND role='user'":'')
+      args.push(q,terminal.contact,terminal.scope)
+      if(q.length>=3){
+        sql+=' AND rowid IN (SELECT rowid FROM terminal_search WHERE terminal_search MATCH ?)'
+        args.push('"'+q.replaceAll('"','""')+'"')
+      }
+    }
+    const rows=this.s.all(sql+' ORDER BY time DESC,id DESC'+(terminal?',terminalSeq DESC':'')+' LIMIT 26 OFFSET ?',q,...args,start)
     return {rows:rows.slice(0,25),next:rows.length>25?start+25:null}
   }
 }

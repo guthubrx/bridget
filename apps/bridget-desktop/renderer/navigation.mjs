@@ -5,7 +5,7 @@ import {messageLabel} from './message-state.mjs'
 import {inlineNames} from './inline-name.mjs'
 import {destination,anticipate} from './tiles.mjs'
 import {vaultButtons} from './vault-ui.mjs'
-import { agentBody,rowData,previewAgents } from './agent-peek.mjs'
+import { agentBody,rowData,previewAgents,agentState } from './agent-peek.mjs'
 import { ancestry, projectOf } from './identity.mjs'
 import { emblem,loadMarks } from './project-marks.mjs'
 import { follows } from './follow-voice.mjs'
@@ -102,7 +102,10 @@ const posts=()=>stations?.stations?.length?stations.stations:[{id:stationNow?.id
 const allowed=(tree,post,a)=>(!selectedStation||selectedStation===post?.id)&&(!selectedProject||selectedProject===projectOf(tree,a))&&(!listening||post===stationNow&&follows(a.latest))&&(!onlyPinned||a.favorite)&&matchesState(tree,a)
 function matchesState(tree,a){
   if(!states.size)return true
-  const activity=threadActivity(withTerminal(tree,a),tree.jobs,s.offline||tree.offline)
+  const current=withTerminal(tree,a)
+  const activity=agentState(tree,current)
+  if(states.has('decision')&&['waiting_approval','waiting_user_input'].includes(current.terminal?.waiting))
+    return !states.has('working')&&(!states.has('unread')||a.markedUnread)
   return matchesActivity(states,activity,a.markedUnread)
 }
 let preview
@@ -114,7 +117,7 @@ function agentTools(a,label){
   return '<span class="agentTools">'+(!s.offline&&!moving(a)?pin+(a.latest?snooze+archive:''):'')+contextButton('agent',a.id,a.name,label||'')+'</span>'
 }
 function describeState(tree,a){
-  const state=threadActivity(a,tree.jobs,s.offline||tree.offline)
+  const state=agentState(tree,a)
   return state?' aria-description="'+esc(state[1])+'"':''
 }
 function federated(query,others=false,terminals=new Map()){
@@ -335,7 +338,7 @@ function isSettled(a){
   if(!Number.isFinite(days)||days<=0)return false
   if(!a||!a.latest||a.id===s.f?.agent)return false
   if(a.lifetime==='persistent'||a.pilot||a.favorite||a.quick_access||a.hasDraft||a.markedUnread||isSnoozed(a)||shelved(a))return false
-  if(threadActivity(a,s.jobs,s.offline))return false
+  if(agentState(s,withTerminal(s,a)))return false
   const ended=Math.max(Number(a.lastActivity?.ended||0),Number(a.latestUpdated||0))
   return ended>0&&Date.now()-ended>days*86400*1000
 }
@@ -441,14 +444,17 @@ function hit(f,quiet=false){
 // Une recherche ne crée aucune fiche. Seul un geste explicite classe
 // une session sans fiche, après vérification de son identité par le service.
 let terminalCards=new Map(),liveTerminals=new Map(),readingTerminals,lastScan=0
-let terminalPost,presences=new Map(),readingPresence=false
+let terminalPost,presences=new Map(),readingPresence=false,observedAt=0
 function withTerminal(tree,a){
-  if(tree!==s||s.offline||terminalPost!==stationNow?.id||a.terminal||a.kind!=='contact')return a
-  const terminal=presences.get(a.address)
+  if(tree!==s||s.offline||terminalPost!==stationNow?.id||a.terminal||a.kind!=='contact'||
+    a.custody&&a.custody!=='active'||!enabled('bridget',project(a.project)))return a
+  const row=presences.get(a.address)
+  const terminal=row&&{...row,observedAt,project:liveTerminals.get(a.address)?.project}
   return terminal?{...a,terminal}:a
 }
 function updatePresences(post,rows){
   terminalPost=post
+  observedAt=Date.now()
   presences=new Map(rows.map(r=>[r.address,r]))
 }
 // Les agents classés ont déjà leur dossier. Ne pas redemander les chemins des
@@ -460,14 +466,26 @@ async function refreshPresence(){
   if(post!==terminalPost||Date.now()-lastScan>20000){
     return scanTerminals().catch(()=>{})
   }
-  if(!s.agents.some(a=>a.kind==='contact'&&a.address))return
+  if(!liveTerminals.size&&!s.agents.some(a=>a.kind==='contact'&&a.address))return
   const scan=lastScan
   readingPresence=true
   const rows=await api.directory({id:p.id,terminalList:'presence'}).catch(()=>[]).finally(()=>{readingPresence=false})
-  if(post!==stationNow?.id||s.offline||!project(p.id)||scan!==lastScan)return
+  if(post!==stationNow?.id||s.offline||!project(p.id)||!enabled('bridget',project(p.id))||scan!==lastScan)return
   const before=presences
   updatePresences(post,rows)
-  if(s.agents.some(a=>a.kind==='contact'&&JSON.stringify(before.get(a.address))!==JSON.stringify(presences.get(a.address))))navigation()
+  // Le relevé léger ne recherche aucun dossier. Garder la correspondance
+  // uniquement sur le même poste, sans figer le modèle ou le voyant.
+  for(const [address,previous] of liveTerminals){
+    const row=presences.get(address)
+    if(row&&row.host===previous.host)liveTerminals.set(address,{...row,project:previous.project})
+    else liveTerminals.delete(address)
+  }
+  // La date de progression n’apparaît que dans l’aperçu au survol.
+  if(before.size!==presences.size||rows.some(row=>{
+    const previous=before.get(row.address)
+    return !previous||row.host!==previous.host||row.name!==previous.name||row.busy!==previous.busy||
+      row.waiting!==previous.waiting||row.model!==previous.model||row.engine!==previous.engine||row.effort!==previous.effort
+  }))navigation()
 }
 function terminalSource(){
   return s.projects.find(p=>p.id===s.p?.id&&enabled('bridget',p))||s.projects.find(p=>enabled('bridget',p))
@@ -478,7 +496,7 @@ async function scanTerminals(){
   if(!p||s.offline)return []
   lastScan=Date.now()
   readingTerminals=api.directory({id:p.id,terminalList:true}).then(rows=>{
-    if(post!==stationNow?.id||!project(p.id)||s.offline)return []
+    if(post!==stationNow?.id||!project(p.id)||!enabled('bridget',project(p.id))||s.offline)return []
     updatePresences(post,rows)
     liveTerminals=new Map(rows.map(r=>[r.address,r]))
     navigation()

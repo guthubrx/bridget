@@ -169,10 +169,22 @@ function findMessages(){
         '<button class="hit" data-row="'+i+'">'+icon('MessageSquareText')+'<span class="grow"><strong>'+esc(m.snippet||'Pièce jointe')+
         '</strong><small>'+byline(m)+' · '+esc(stamp(m.time))+'</small></span>'+icon('ChevronRight')+'</button>').join('')+
         pages(offset,data.next,25):empty('Aucun message trouvé',toggle.checked?'Décochez « Mes messages » pour inclure les réponses et les notifications.':'Essayez un autre mot.')
+      if(data.terminalIncomplete)host.insertAdjacentHTML('afterbegin',note('Recherche partielle. Le journal du terminal reste à vérifier.'))
       paginate(host,show)
       for(const b of all('[data-row]',host))b.onclick=async()=>{
         try{
-          const around=data.rows[Number(b.dataset.row)].id
+          const {terminalSeq,id:around}=data.rows[Number(b.dataset.row)]
+          if(terminalSeq){
+            const contact=s.f?.agent
+            if(s.f?.id!==id)return
+            const page=await api.subagents({id:s.f.project,contact,threadId:id,compact:true,aroundSeq:terminalSeq})
+            if(!d.isConnected||token!==epoch||s.f?.id!==id||s.f.agent!==contact)return
+            const panel=all('.contactHistory').find(el=>el.dataset.contact===contact&&el.getClientRects().length)
+            if(!panel||!page.events?.some(e=>e.seq===terminalSeq))throw Error('Ce passage n’est plus disponible. Actualisez le fil.')
+            closeDialog()
+            panel.dispatchEvent(new CustomEvent('terminal-search',{detail:{page,seq:terminalSeq}}))
+            return
+          }
           const page=await api.thread({id,around})
           if(!d.isConnected||token!==epoch||s.f?.id!==id)return
           closeDialog()

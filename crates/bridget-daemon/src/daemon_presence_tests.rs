@@ -29491,3 +29491,19 @@ fn automatic_session_to_personal_mailbox_redirection_for_peer_agents() {
     drop(st);
     let _ = std::fs::remove_file(config.db_path);
 }
+
+#[test]
+fn spec382_contact_read_only_publishes_the_current_route() {
+    let (mut state, _config) = state_with_registered_agent("382-contact");
+    let child = "89000000-0000-4000-8000-000000000102";
+    assert!(native_delegation::contact_presence(&state, child).is_none());
+    let (writer, _reader) = control_socket("382-contact");
+    state.connections.insert("conn-1".into(), writer);
+    let view = native_delegation::contact_presence(&state, child).unwrap();
+    assert_eq!(view["agent_id"], child);
+    assert_eq!(view["connection_id"], "conn-1");
+    assert!(view.get("location").is_none());
+    assert!(native_delegation::contact_presence(&state, "autre").is_none());
+    state.conn_instances.remove("conn-1");
+    assert!(native_delegation::contact_presence(&state, child).is_none());
+}

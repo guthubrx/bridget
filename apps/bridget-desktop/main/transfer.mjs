@@ -8,7 +8,7 @@ import { open,rm,stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { custody,writable } from './custody.mjs'
 import { requireThat,uuid } from './store.mjs'
-import { enabled } from './bridge.mjs'
+import { enabled,taskProgress } from './bridge.mjs'
 import { buildParcel,stageParcel,importParcel,verifyParcel,inspectFiles,parcelLimit,saveRetired } from './parcel.mjs'
 
 import {storedLimit,imageLimit} from '../renderer/piece-limits.mjs'
@@ -71,6 +71,13 @@ export class Transfer {
     this.s.run(`INSERT INTO custody(agent,generation,state,peer,move) VALUES(?,?,?,?,?) ON CONFLICT(agent) DO UPDATE SET
       generation=excluded.generation,state=excluded.state,peer=excluded.peer,move=excluded.move`,
       m.agent,m.generation,state,m.target,m.id)
+    if(state==='active')this.refreshAddressRequest(m.agent,m.generation)
+  }
+  refreshAddressRequest(agent,generation){
+    // La création du profil précède sa prise en charge. Actualiser uniquement
+    // la demande locale en attente, jamais un reçu d'adresse ni une autorisation.
+    this.s.run(`UPDATE profile_address_changes SET generation=?,stamp=hex(randomblob(16)),retry=0,attempt=NULL
+      WHERE profile=? AND generation<?`,generation,agent,generation)
   }
   recover(){
     // Cette preuve, séparée des sauvegardes SQLite, interdit qu'une
@@ -128,10 +135,29 @@ export class Transfer {
     requireThat(!this.service.importing(),'La récupération en cours doit finir avant le départ.')
   }
   async external(a){
-    if(a.kind!=='contact')return
     const p=this.s.must('projects',a.project)
     const b=this.service.bridge
-    const row=(await b.directory(p,true)).find(v=>v.address===a.address)
+    if(a.kind==='auto'){
+      // Un résultat ne clôt pas forcément la session. Vérifier la dernière
+      // mission du profil sur chaque fil, y compris les fils classés. Les
+      // reçus importés ne désignent pas une exécution de ce poste.
+      const missions=this.s.all(`SELECT j.task,j.child,j.phase,json_extract(j.details,'$.round') AS round
+        FROM threads t JOIN jobs j ON j.rowid=(
+          SELECT max(rowid) FROM jobs WHERE thread=t.id AND kind='mission' AND task IS NOT NULL
+            AND json_extract(payload,'$.target')=t.agent AND json_extract(payload,'$.transferred') IS NOT 1)
+        WHERE t.agent=?`,a.id)
+      for(const m of missions){
+        const stopped='L’arrêt de la dernière mission de ce fil reste à confirmer. Vérifiez son reçu avant de transférer cet agent.'
+        requireThat(uuid(m.task)&&uuid(m.child)&&Number.isSafeInteger(m.round)&&m.round>0,stopped)
+        const live=await b.call(p,'bridget_task_status',{task_id:m.task},undefined,true)
+        requireThat(live?.task_id===m.task&&live.child_agent_id===m.child&&live.round===m.round&&
+          live.factual_summary?.stop_confirmed===true&&!live.continuable&&!live.idle_deadline_at&&
+          !live.quota_wait&&!live.pending_requests?.length&&taskProgress(live).phase===m.phase,stopped)
+      }
+      return
+    }
+    if(a.kind!=='contact')return
+    const row=(await b.directory(p,true,0,a.address)).find(v=>v.address===a.address)
     requireThat(row?.state==='connected','L’agent extérieur est occupé ou sa disponibilité reste à vérifier.')
     const questions=await b.questions(p,a.address,{unresolved:true})
     requireThat(!questions.length,waiting)
@@ -300,6 +326,7 @@ export class Transfer {
       const released=this.s.run("UPDATE custody SET state='active',generation=generation+1 WHERE agent=? AND move=? AND state='frozen' AND generation=?",
         m.agent,m.id,m.generation)
       requireThat(released.changes===1,bad)
+      this.refreshAddressRequest(m.agent,m.generation+1)
       this.s.resolveWaiting(agent.project,m.inboxCursor??0)
     })
     await this.clean(m.id)

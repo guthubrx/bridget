@@ -15,7 +15,7 @@ import { requireThat } from './validation.mjs'
 import { bytes, readRequest, json, replyFailure, whileListening } from './network.mjs'
 
 export const stationId=id=>id!=='cle'&&typeof id==='string'&&/^[a-z0-9][a-z0-9-]{0,47}$/.test(id)
-export const PEER_SAFE_EVENTS=new Set(['service-ready','peer-stream-down','changed','remote-change','incoming','job','chunk','text','confirmed','issue'])
+export const PEER_SAFE_EVENTS=new Set(['terminal-change','service-ready','peer-stream-down','changed','remote-change','incoming','job','chunk','text','confirmed','issue'])
 const dns=id=>id+'.bridget.invalid'
 const personal=path=>{
   const st=lstatSync(path)

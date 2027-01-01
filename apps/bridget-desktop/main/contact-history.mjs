@@ -1,3 +1,4 @@
+import {windowOf,sourceKey,projectTurns,inspectJournal,indexJournal} from './terminal-turns.mjs'
 import {terminalSource} from './work-source.mjs'
 import {legacyTerminal,terminalProgress} from './terminal-presence.mjs'
 import {publicActivity} from './public-activity.mjs'
@@ -19,6 +20,9 @@ const malformed='La suite du journal est incohérente. Actualisez cet historique
 const interrupted=page=>page.notices?.some(n=>/^(journal_ended_before_snapshot|fragment_missing|journal_read_error)(:|$)/.test(n))
 const closed=new Set(['result_available','failed','cancelled'])
 const cursors=new WeakMap()
+// Une preuve de non-délégation ne sert que pour la connexion qui l'a
+// obtenue. La présence et le projet restent contrôlés à chaque lecture.
+const active=new WeakMap()
 function remember(bridge,context){
   let pages=cursors.get(bridge)
   if(!pages)cursors.set(bridge,pages=new Map())
@@ -53,7 +57,7 @@ function humanSource(p){
   return !p?.private&&!p?.expired&&(p?.from==='human'||p?.from==='humain')
 }
 
-function terminalText(entries,prior,start,register){
+function terminalText(entries,prior,start,register,boundary){
   if(!entries.length)return {events:[],human:prior}
   const events=[]
   let human=prior&&{...prior,operations:new Map(prior.operations)}
@@ -107,7 +111,7 @@ function terminalText(entries,prior,start,register){
       const text=p?.content??p?.text
       if(typeof text!=='string'||!text)continue
       const last=events.at(-1),fragment=p.kind==='text'
-      if(fragment&&last?.fragment)last.text+=text
+      if(fragment&&last?.fragment&&seq!==boundary)last.text+=text
       else events.push({type:'note',text,time,seq,fragment})
     }
   }
@@ -115,7 +119,7 @@ function terminalText(entries,prior,start,register){
 }
 
 // Repérer les questions depuis la fin, sans exposer de ligne du fichier.
-// Le texte vient exclusivement du service, après validation du projet.
+// Repli pour les anciennes versions du service ou les journaux distants.
 async function recentStart(root,address,before){
   if(!root)return 1
   const dir=join(root,'sessions',address)
@@ -151,15 +155,17 @@ async function recentStart(root,address,before){
   return 1
 }
 
-export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offset,compact},archivePage){
+export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offset,compact,aroundSeq,threadId},archivePage,search=false){
   const check=()=>{
     bridge.assert(p)
+    requireThat(!bridge.terminalAllowed||bridge.terminalAllowed(contact,threadId),changed)
     const project=bridge.store.must('projects',p.id)
     const a=bridge.store.must('agents',contact)
     requireThat(project.root===p.root&&project.identity===p.identity&&a.project===p.id&&a.kind==='contact'&&uuid(a.address),changed)
     return a.address
   }
   const address=check()
+  if(aroundSeq!==undefined)requireThat(!cursor&&!detail&&compact===true&&Number.isSafeInteger(aroundSeq)&&aroundSeq>0,changed)
   const key=JSON.stringify([p.id,p.identity,p.root,contact,address])
   const found=detail!==undefined?lookup(bridge,key,detail):null
   if(found?.route.archive){
@@ -172,15 +178,31 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     return missionPage(bridge,key,{detail,offset},async()=>page)
   }
   let context=cursors.get(bridge)?.get(cursor)
-  requireThat(cursor===undefined?from===1:context?.key===key&&context.next===from,changed)
-  let verified
+  const localRead=compact===true&&bridge.store.db&&bridge.cacheRoot
+  const head=localRead&&bridge.store.one('SELECT * FROM terminal_heads WHERE contact=?',contact)
+  const resume=cursor!==undefined&&!context&&head?.cursor===sourceKey(key,cursor)&&head.position===from
+  requireThat(cursor===undefined?from===1:resume||context?.key===key&&context.next===from,changed)
+  const views=active.get(bridge)??new Map()
+  active.set(bridge,views)
+  const known=localRead&&views.get(key)
+  if(!context&&known?.directPresence&&head?.scope===known.scope&&known.until>Date.now())context={key,directPresence:true}
+  let localHead,projection
+  const forget=()=>{
+    views.delete(key)
+    if(bridge.store.db&&head&&bridge.store.one('SELECT cursor FROM terminal_heads WHERE contact=?',contact)?.cursor===head.cursor){
+      bridge.store.run('DELETE FROM terminal_heads WHERE contact=?',contact)
+      bridge.store.run('DELETE FROM terminal_turns WHERE contact=?',contact)
+    }
+  }
+  let verified,presence
   if(!context||context.direct){
     try{
-      verified=await bridge.read(p,['task','history',address,String(from),'--json'],8000)
+      verified=await bridge.read(p,['task','history',address,String(resume?1:from),'--json'],8000)
       requireThat(check()===address&&verified?.agent===address,changed)
       if(verified.unassigned===true){
         requireThat(!context,changed)
-        context={key}
+        if(Object.hasOwn(verified,'terminal_presence'))presence=verified.terminal_presence
+        context={key,unassigned:true,directPresence:presence!==undefined}
         verified=null
       }else{
         requireThat(uuid(verified.task_id)&&uuid(verified.owner)&&typeof verified.closed==='boolean',changed)
@@ -205,6 +227,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     }else context={key}
   }
   let data
+  if(resume)requireThat(!context.task,changed)
   if(verified||context.closed){
     requireThat(!found,changed)
     // Le service revalide le dossier d’origine, les deux agents et la fin
@@ -223,15 +246,25 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       data=await missionPage(bridge,key,{},()=>data,route)
     }
   }else{
-    let busy=false,localTitles=false,conversation,wait
+    let busy=false,localJournal=false,localTitles=false,conversation,wait
     const live=async()=>{
-      const rows=await bridge.rosterRows(p,0)
+      let rows
+      if(context.directPresence||known?.directPresence){
+        if(presence===undefined){
+          const proof=await bridge.read(p,['task','history',address,'1','--json'],8000)
+          requireThat(proof?.agent===address&&proof.unassigned===true&&check()===address,changed)
+          presence=proof.terminal_presence
+        }
+        rows=presence?[presence]:[]
+        presence=undefined
+      }else rows=await bridge.rosterRows(p,0)
       const hits=rows.filter(r=>r.agent_id===address)
       if(hits.length!==1||(hits[0].mode!=='cli'&&!legacyTerminal(hits[0],hostname().split('.')[0]))||!['busy','connected'].includes(hits[0].state))return null
       const row=hits[0],member=bridge.projectMember(p,hits)
       if(typeof row.connection_id!=='string'||!row.connection_id)return null
       busy=row.state==='busy'
       wait=row.execution?.wait_state
+      localJournal=row.host===hostname().split('.')[0]&&row.mode==='cli'
       localTitles=row.agent_type==='codex'&&row.host===hostname().split('.')[0]
       if(isTerminalSpace(p)){
         if(['operator','desktop'].includes(row.agent_type)||row.transport==='t3code')return null
@@ -248,26 +281,53 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       return local?.root===p.root?JSON.stringify([local.instance,p.root,row.connection_id,conversation,row.agent_type,row.transport]):null
     }
     const identity=await live()
-    if(!identity)return unavailable
+    if(!identity){forget();return unavailable}
+    if(known&&known.identity!==identity){
+      forget()
+      if(!cursor&&!detail)return contactHistory(bridge,p,{contact,compact,aroundSeq,threadId},archivePage,search)
+      throw Error(changed)
+    }
     requireThat(check()===address&&(!context.identity||identity===context.identity),changed)
+    const stop=context.stop
+    const previous=head?JSON.parse(head.manifest):undefined
+    const manifest=localJournal&&localRead&&!context.task?await inspectJournal(bridge.cacheRoot,address,previous):null
+    if(previous&&previous.generation!==manifest?.generation){
+      forget()
+      requireThat(!cursor,changed)
+    }
+    const sourceId=sourceKey(key,identity,manifest?.generation)
+    if(manifest&&head&&head.scope!==sourceId&&!cursor)forget()
+    if(resume||context.sourceId)requireThat(sourceId===(context.sourceId||head.scope),changed)
     if(found){
       const {seq,session}=found.route
-      requireThat(found.route.identity===identity&&!context.task,changed)
+      requireThat(found.route.identity===identity&&!context.task&&found.route.sourceId===sourceId&&(!manifest||session===manifest.session),changed)
       const page=await bridge.read(p,['journal',address,'--from-seq',String(seq)],8000)
       requireThat(page.agent===address&&await live()===identity&&check()===address,changed)
+      if(manifest)requireThat((await inspectJournal(bridge.cacheRoot,address,manifest))?.generation===manifest.generation&&check()===address,changed)
       const entry=page.entries?.find(e=>e.seq===seq&&e.session_id===session&&e.event==='update')
       return readReference(found,entry&&!entry.payload?.private&&!entry.payload?.expired&&publishedFields(entry.payload?.public_step),offset)
     }
-    const stop=context.stop
-    const start=from===1&&!context.identity||context.earlier
-      ?await recentStart(bridge.cacheRoot,address,stop??Infinity):from
+    if(aroundSeq!==undefined){
+      const matches=manifest&&bridge.store.all('SELECT seq,role,time,body FROM terminal_turns WHERE contact=? AND scope=? AND seq BETWEEN ? AND ? ORDER BY seq',contact,sourceId,aroundSeq-3,aroundSeq+3)
+      requireThat(matches?.some(e=>e.seq===aroundSeq)&&await live()===identity&&check()===address&&
+        (await inspectJournal(bridge.cacheRoot,address,manifest))?.generation===manifest.generation,changed)
+      return {live:true,sourceId,next:matches.at(-1).seq+1,events:matches.map(e=>({
+        seq:e.seq,time:e.time,text:e.body,type:e.role==='user'?'question':'note'
+      }))}
+    }
+    if(resume)context={...context,resumeAt:from}
+    const slice=manifest&&
+      (!context.identity||context.earlier||context.mark||aroundSeq!==undefined)
+      ?await windowOf(bridge,contact,address,context,from,humanSource,aroundSeq):null
+    const start=slice?.start??((from===1||resume)&&!context.identity||context.earlier
+      ?await recentStart(bridge.cacheRoot,address,aroundSeq===undefined?stop??Infinity:aroundSeq+1):from)
     // La première page part tout de suite. Pour rattraper un retard connu,
     // borner chaque lot à quatre extraits du service (60 Kio chacun).
     // L'annuaire encadre la lecture entière. Rien n'est publié entre les deux
     // contrôles et aucune réponse refusée ne fait avancer le curseur.
-    const entries=[]
-    let next=start,more=false,partial=false
-    const limit=compact&&context.more?4:1
+    const entries=slice?.entries||[]
+    let next=slice?.next??start,more=!!slice?.more,partial=false
+    const limit=slice?0:compact&&context.more?4:1
     const deadline=performance.now()+100
     for(let i=0;i<limit;i++){
       const readPage=async()=>{
@@ -297,16 +357,45 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       more=limited&&(!stop||next<stop)
       if(!more||partial||performance.now()>=deadline)break
     }
-    requireThat(await live()===identity&&check()===address,changed)
-    const {events,human}=terminalText(entries,context.human,start,
-      (seq,session,fields)=>reference(bridge,key,{seq,session,identity},fields))
-    data={events,next,more,partial}
-    if((!context.identity||context.earlier)&&start>1){
-      data.earlier=remember(bridge,{key,identity,next:1,stop:start,earlier:true})
+    const version=manifest&&sourceKey(manifest.files)
+    const indexed=search&&manifest&&(head?.scope!==sourceId||head.indexed!==version)
+      ?await indexJournal(bridge.cacheRoot,address,manifest,terminalText):null
+    // Sans ajout, aucun contenu n'a été extrait après le contrôle initial.
+    const emptyFollow=slice&&context.identity&&from===next&&!search&&!resume&&!entries.length
+    if((!emptyFollow&&await live()!==identity)||check()!==address){forget();throw Error(changed)}
+    if(manifest)requireThat((await inspectJournal(bridge.cacheRoot,address,manifest))?.generation===manifest.generation,changed)
+    const visible=manifest?entries.filter(e=>e.session_id===manifest.session):entries
+    const {events,human}=terminalText(visible,context.human,start,
+      (seq,session,fields)=>reference(bridge,key,{seq,session,identity,sourceId},fields),resume?from:undefined)
+    if(resume)requireThat(start<=from&&from<=next&&!partial,changed)
+    data={events:resume?events.filter(e=>e.seq>=from):events,next,more,partial,sourceId}
+    context={...context,sourceId,mark:slice?.mark}
+    if(manifest&&!partial){
+      const store=bridge.store
+      projection=()=>{
+        if(indexed)projectTurns(store,contact,sourceId,indexed.output,1,Number.MAX_SAFE_INTEGER)
+        else if(next>start)projectTurns(store,contact,sourceId,events,start,next)
+        if(search&&indexed&&!indexed.partial&&head?.scope===sourceId){
+          store.run('UPDATE terminal_heads SET indexed=? WHERE contact=? AND scope=?',version,contact,sourceId)
+        }
+      }
+      if(context.directPresence){
+        if(views.size>=128)views.delete(views.keys().next().value)
+        views.set(key,{identity,scope:sourceId,directPresence:context.directPresence||known?.directPresence,
+          until:context.unassigned?Date.now()+60000:known.until})
+      }
+      if(!stop&&!aroundSeq&&(!search||head?.scope!==sourceId)){
+        const complete=indexed&&!indexed.partial||!partial&&!more&&head?.scope===sourceId&&head.position===start&&
+          head.indexed===sourceKey(previous.files)&&slice?.mark&&context.identity
+        localHead={store,manifest:JSON.stringify(manifest),indexed:complete?version:head?.scope===sourceId?head.indexed:null}
+      }
     }
-    const last=entries.at(-1)
+    if((!context.identity||context.earlier)&&start>1){
+      data.earlier=remember(bridge,{key,identity,sourceId,next:1,stop:start,earlier:true})
+    }
+    const last=visible.at(-1)
     const source=last?terminalSource(last,address,Date.now(),journalTime(last.ts)):context.source
-    context={...context,identity,human,more,earlier:false,source}
+    context={...context,identity,human,more,earlier:false,source,directPresence:context.directPresence||known?.directPresence}
     if(!stop){
       data.live=true
       data.state=more?'catchingUp':busy&&human?'working':busy?'starting':'idle'
@@ -333,11 +422,30 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
   }
   // Un contrôle sans nouveauté ne doit pas épuiser le cache des autres
   // onglets. Conserver le repère actif tant que la position ne change pas.
-  if(data.live&&cursor&&data.next===from){
+  if(data.live&&cursor&&!resume&&data.next===from){
     const pages=cursors.get(bridge)
     pages.delete(cursor)
     pages.set(cursor,context)
     data.cursor=cursor
   }else if(data.more||data.live)data.cursor=remember(bridge,{...context,next:data.next})
+  if(projection){
+    requireThat(check()===address,changed)
+    const store=bridge.store
+    store.transaction(()=>{
+      const latest=store.one('SELECT cursor,scope,position,manifest FROM terminal_heads WHERE contact=?',contact)
+      if(latest&&latest.cursor!==head?.cursor){
+        requireThat(latest.scope===data.sourceId,changed)
+        if(!search&&latest.position>=data.next)return
+      }
+      if(head&&!latest&&data.sourceId===head.scope)throw Error(changed)
+      if(latest?.scope===data.sourceId&&latest.position>data.next)localHead=null
+      projection()
+      if(localHead&&data.live&&(!latest||latest.manifest!==localHead.manifest||head?.indexed!==localHead.indexed||
+        latest.cursor!==sourceKey(key,data.cursor))){
+        store.run('INSERT OR REPLACE INTO terminal_heads(contact,scope,manifest,cursor,position,indexed) VALUES(?,?,?,?,?,?)',
+          contact,data.sourceId,localHead.manifest,sourceKey(key,data.cursor),data.next,localHead.indexed)
+      }
+    })
+  }
   return data
 }

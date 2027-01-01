@@ -1,14 +1,25 @@
-export function contactSection(a,empty){
-  return '<details class="contactHistory" data-contact="'+esc(a.id)+'"'+(empty?' open':'')+'>'+
-    '<summary>'+icon('ChevronRight',15)+'Historique de l’agent</summary><div class="contactBody"></div></details>'
+import {mountContactHistory as mountTimeline} from './contact-history.mjs'
+
+export function contactSection(a){
+  return '<section class="contactHistory" data-contact="'+esc(a.id)+'"><div class="contactBody"></div></section>'
+}
+// Les messages du Bureau gardent leurs propres nœuds, actions et reçus.
+// Intercaler les événements publiés sans réécrire ces messages au suivi.
+export function terminalSlot(m){
+  return '<div class="terminalTurn terminalSlot" data-terminal-after="'+Number(m.time)+'"></div>'
 }
 
+const openedPages=new WeakSet()
 export function mountContactHistory(panel,a,empty,valid,thread){
-  if(panel)import('./contact-history.mjs').then(m=>{
-    if(panel.isConnected&&valid())m.mountContactHistory(panel,a,empty,valid,{
-      terminalCache:terminalCache(browser?stations?.outboxOwner:'local',post?.id,thread),
-      post:()=>post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration})
-  }).catch(()=>{if(panel.isConnected)panel.querySelector('.contactBody').textContent='Historique indisponible.'})
+  if(!panel?.isConnected||!valid())return
+  const page=thread.terminalPage
+  const fresh=page&&typeof page==='object'&&!openedPages.has(page)&&!thread.offline&&!thread.archived&&
+    !thread.silenioProtected&&!thread.silenioActiveHandle&&(!thread.hostStation||thread.hostStation===post?.id)
+  if(fresh)openedPages.add(page)
+  mountTimeline(panel,a,empty,valid,{
+    threadId:thread.id,terminalPage:fresh?page:undefined,
+    terminalCache:terminalCache(browser?stations?.outboxOwner:'local',post?.id,thread),
+    post:()=>post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration})
 }
 import {secondsLabel} from './limit-values.mjs'
 import {directActivity,watchLabel,waitingLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
@@ -593,9 +604,12 @@ export function renderConversation({end=false,earlier=false,keepScroll=false}={}
   if(contact||!empty){
     for(const mark of all('.transcript > .workMark',host))mark.remove()
     updateFeed(host,f.id,[
-      ['contact-history',contact?contactSection(a,empty):''],
+      ['contact-history',contact?contactSection(a):''],
       ['older',(f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')],
-      ...echo.order.map(m=>[m.id,display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')]),
+      ...echo.order.map(m=>{
+        const html=display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')
+        return [m.id,contact&&html?html+terminalSlot(m):html]
+      }),
       ['collective',collectiveLine(f)],
       ['branches','<div class="turnBranches"></div>'],
       ['sending',leaving],

@@ -101,3 +101,95 @@ test('les conversations protégées et les postes sans propriétaire ne conserve
     assert.equal(terminalCache('lecteur','Mac',{id:'fil',[key]:true}),null)
   }
 })
+
+test('le terminal et les messages du Bureau partagent le fil, les rappels et le retour depuis un passage',async t=>{
+  const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
+  t.after(()=>browser.close())
+  const page=await browser.newPage()
+  await page.setContent('<main class="feed"><div class="transcript">'+
+    '<section class="contactHistory" data-contact="a"><div class="contactBody"></div></section>'+
+    '<article data-message="56">Message direct</article><div class="terminalTurn terminalSlot" data-terminal-after="300"></div>'+
+    '</div></main>')
+  await page.addStyleTag({content:readFileSync(new URL('../renderer/conversation.css',import.meta.url),'utf8')})
+  const src=readFileSync(new URL('../renderer/contact-history.mjs',import.meta.url)).toString('base64')
+  await page.evaluate(async src=>{
+    const {mountContactHistory}=await import('data:text/javascript;base64,'+src)
+    const panel=document.querySelector('section')
+    const evt=(type,seq,text)=>({type,seq,time:100*seq,text})
+    const first={live:true,next:6,cursor:'six',earlier:'début',state:'working',sourceId:'session',
+      events:[evt('question',2,'Même question'),evt('note',4,'Après la demande'),
+        {...evt('tool',5,'Vérifier le plan'),detailRef:'opération'}]}
+    window.requests=[]
+    window.saved=[]
+    window.follow=()=>panel.dispatchEvent(new Event('terminal-refresh'))
+    window.search=(sourceId='session')=>panel.dispatchEvent(new CustomEvent('terminal-search',{detail:{
+      page:{live:true,next:2,sourceId,events:[evt('question',1,'Résultat de recherche')]},seq:1}}))
+    window.mount=(initial=first)=>mountContactHistory(panel,{id:'a',address:'session',project:'p'},false,()=>true,{
+      terminalPage:initial,
+      terminalCache:{scope:'ici',async read(){window.requests.push('cache')},save(source,row){window.saved.push(row.from)},clear(){window.cleared=true}},
+      api:{subagents:async q=>{
+        window.requests.push(q.cursor)
+        if(window.denied)return {unavailable:true,events:[]}
+        if(q.cursor==='début')return {next:2,events:[evt('question',1,'Même question')]}
+        return {live:true,state:'idle',sourceId:'session',cursor:'sept',next:7,events:[evt('note',6,'Résultat confirmé')]}
+      }},
+      post:()=>({id:'Mac'}),esc:s=>s,note:s=>s,userProse:s=>s,messageTime:()=>'',wirePublic(){},
+      publishedSteps:rows=>rows.map(r=>r.detailRef?'<details data-public-ref="opération"><summary>'+r.text+'</summary>Fichier</details>':'<p>'+r.text+'</p>').join('')
+    })
+    window.mount()
+    window.mount()
+    window.immediate=panel.innerText
+  },src)
+  const feed=page.locator('.feed')
+  assert.match(await page.evaluate(()=>window.immediate),/Même question/)
+  assert.deepEqual(await page.evaluate(()=>window.requests),[])
+  assert.match(await feed.innerText(),/Même question[\s\S]*Message direct[\s\S]*Après la demande[\s\S]*Vérifier le plan[\s\S]*En cours/)
+  assert.doesNotMatch(await feed.innerText(),/Lecture seule|Historique de l’agent/)
+  await feed.locator('summary').click()
+  await feed.getByText('Échanges précédents').click()
+  assert.equal((await feed.innerText()).match(/Même question/g)?.length,2)
+  await page.evaluate(()=>window.follow())
+  await feed.getByText('Résultat confirmé').waitFor({timeout:2000})
+  assert.equal(await feed.locator('details[open]').count(),1)
+  assert.equal((await feed.innerText()).match(/Après la demande/g)?.length,1)
+  assert.deepEqual(await page.evaluate(()=>window.requests),['début','six'])
+  await page.evaluate(()=>window.search('autre'))
+  assert.equal(await feed.locator('.terminalSearch').count(),0)
+  await page.evaluate(()=>window.search())
+  assert.match(await feed.innerText(),/Résultat de recherche/)
+  assert.doesNotMatch(await feed.innerText(),/Même question|Message direct/)
+  await feed.getByText('Revenir au fil').click()
+  assert.deepEqual(await page.evaluate(()=>window.saved),[6,7])
+  assert.match(await feed.innerText(),/Résultat confirmé/)
+  await page.evaluate(()=>{window.denied=true;window.follow()})
+  await feed.getByText('Aucun historique',{exact:false}).waitFor({timeout:2000})
+  assert.equal(await page.evaluate(()=>window.cleared),true)
+  await page.evaluate(()=>window.search())
+  assert.equal(await feed.locator('.terminalSearch').count(),0)
+  assert.doesNotMatch(await feed.innerText(),/Même question|Après la demande|Résultat confirmé|Vérifier le plan/)
+  assert.match(await feed.innerText(),/Message direct/)
+  // Le défilement vers le haut ne charge qu'une question antérieure et ne
+  // dépend ni du suivi de l'activité ni d'un clic.
+  await page.evaluate(async()=>{
+    window.denied=false
+    const host=document.querySelector('.feed')
+    host.style.cssText='height:72px;overflow:auto'
+    window.mount({live:true,sourceId:'session',state:'idle',cursor:'six',next:6,earlier:'début',events:[
+      {type:'question',text:'Question récente',seq:4,time:400},
+      {type:'note',text:'Résultat '.repeat(400),seq:5,time:500}]})
+    host.scrollTop=host.scrollHeight
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+    host.scrollTop=0
+  })
+  await feed.getByText('Même question').waitFor({timeout:2000})
+  assert.deepEqual(await page.evaluate(()=>window.requests),['début','six','sept','début'])
+  await page.evaluate(()=>window.mount({live:true,sourceId:'nouvelle',cursor:'autre',next:2,events:[
+    {type:'question',text:'Autre session',seq:1,time:100}]}))
+  assert.doesNotMatch(await feed.innerText(),/Question récente|Même question|Résultat/)
+  assert.match(await feed.innerText(),/Autre session/)
+  await page.evaluate(()=>window.follow())
+  await feed.getByText('Aucun historique',{exact:false}).waitFor({timeout:2000})
+  assert.doesNotMatch(await feed.innerText(),/Autre session|Résultat confirmé/)
+  await page.evaluate(()=>window.mount({closed:true,question:'Mission vérifiée',events:[],answer:'Travail achevé'}))
+  assert.match(await feed.innerText(),/Mission terminée[\s\S]*Mission vérifiée[\s\S]*Travail achevé/)
+})
