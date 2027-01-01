@@ -28785,6 +28785,134 @@ fn limites363_lecture_du_bureau_exige_projet_actif_et_capacite_distincte() {
 }
 
 #[test]
+fn option_a_permanent_agent_wake_delivers_to_personal_inbox_when_asleep_and_cancels_on_archive() {
+    use crate::agent_profile::{AgentProfileStore, personal::ProfileBinding};
+    use crate::store::wake_schedules::PermanentWakeOwner;
+    use crate::wake_schedules::{WakePhase, WakeSchedule, timezone_fingerprint};
+    use bridget_transport::protocol::{CommunicationProject, WakeCadence, WakeTarget};
+
+    let (st, config) = state_with_registered_agent("perm-wake-opt-a");
+    let operator = st.conn_names["conn-1"].clone();
+    let project = CommunicationProject {
+        host: "monordinateur".into(),
+        root: "/tmp/proj-perm-wake".into(),
+    };
+    let scope = crate::agent_profile::personal::project_scope(&project).unwrap();
+    let mut profiles = AgentProfileStore::open(&config.db_path).unwrap();
+    profiles.ensure_agent_ids([&operator]).unwrap();
+    let profile_id = uuid::Uuid::new_v4().to_string();
+    let binding = ProfileBinding {
+        operator: &operator,
+        project: &scope,
+        profile: &profile_id,
+        generation: 0,
+    };
+    let addr = profiles.reserve_personal_address(binding).unwrap();
+    let owner_agent = uuid::Uuid::new_v4().to_string();
+    let now = unix_timestamp();
+    let due = now + 120;
+    let schedule_id = uuid::Uuid::new_v4().to_string();
+    let schedule = WakeSchedule {
+        schedule_id: schedule_id.clone(),
+        owner: owner_agent.clone(),
+        owner_project: Some(project.clone()),
+        owner_native: None,
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval { seconds: 120 },
+        label: "Poursuivre la boucle apres sommeil".into(),
+        anchor_at: now,
+        next_at: due,
+        timezone: timezone_fingerprint(now).unwrap(),
+        next_calendar_date: None,
+        previous_calendar_date: None,
+        occurrence: None,
+        cancelled_at: None,
+        probe: None,
+        watch: None,
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: Some(now),
+        last_path_digest: None,
+        probe_suppressed_count: 0,
+    };
+    let perm = PermanentWakeOwner {
+        address: addr.address.clone(),
+        profile: profile_id.clone(),
+        operator_id: operator.clone(),
+        project_id: scope.clone(),
+        generation: 0,
+        revision: addr.revision,
+    };
+    st.store
+        .insert_bound_wake_with_limits_and_permanent(
+            &schedule,
+            Some(None),
+            None,
+            Some(&perm),
+            Some(16),
+            Some(128),
+        )
+        .unwrap();
+    // L'agent permanent n'est PAS connecté dans st.router (endormi entre deux tours).
+    assert!(st.router.get_agent(&owner_agent).is_none());
+    let state = Arc::new(Mutex::new(st));
+
+    // À l'échéance, le réveil survit et est déposé dans la boîte personnelle avec _desktop_self_wake=true.
+    scheduled_wakes_tick(&state, due, Instant::now());
+    {
+        let st = state.lock().unwrap();
+        let saved = st.store.wake_schedule(&schedule_id).unwrap().unwrap();
+        assert!(saved.cancelled_at.is_none(), "réveil annulé à tort");
+        assert_eq!(
+            saved.occurrence.as_ref().map(|w| &w.phase),
+            Some(&WakePhase::Confirmed)
+        );
+        let row: (String, Vec<u8>) = st
+            .store
+            .connection()
+            .query_row(
+                "SELECT recipient_instance_id, message_bytes FROM send_deliveries
+                 WHERE recipient_agent = ?1 AND phase = 'held'",
+                [&addr.address],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row.0,
+            format!("desktop-inbox:{}:0:{}", addr.address, addr.revision)
+        );
+        let envelope: serde_json::Value = serde_json::from_slice(&row.1).unwrap();
+        assert_eq!(envelope["_desktop_self_wake"], true);
+        assert!(
+            envelope["body"]
+                .as_str()
+                .unwrap()
+                .contains("Poursuivre la boucle apres sommeil")
+        );
+    }
+
+    // Archivage du profil : au tick suivant, le réveil permanent est automatiquement annulé.
+    profiles.set_personal_archive(binding, &addr, true).unwrap();
+    scheduled_wakes_tick(&state, due + 5, Instant::now());
+    {
+        let st = state.lock().unwrap();
+        let saved = st.store.wake_schedule(&schedule_id).unwrap().unwrap();
+        assert!(
+            saved.cancelled_at.is_some(),
+            "le réveil doit être annulé à l'archivage du profil"
+        );
+    }
+
+    drop(profiles);
+    drop(state);
+    if let Some(dir) = config.db_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn attach_project_monotone_git_plain_auxiliary_and_security_guards() {
     let (mut st, config) = state_with_registered_agent("attach-agent");
     let agent = st.conn_names["conn-1"].clone();

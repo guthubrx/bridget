@@ -1168,7 +1168,7 @@ export class Store {
       requireThat(!f.archived,'Rouvrez cet échange avant d’écrire.')
       requireThat(!consume || (version===f.version && f.target===payload.target),'La saisie ou le destinataire a changé. Vérifiez le message.')
       requireThat(!(consume||held) || !this.one(`SELECT key FROM jobs WHERE thread=? AND kind<>'delegate' AND phase IN ('prepared','emitted','unknown') LIMIT 1`,thread),'Vérifiez d’abord le reçu de la demande en attente.')
-      if(kind!=='delegate'&&!payload.personalWake&&!payload.personalRequest)nameBranch(this,thread,text)
+      if(kind!=='delegate'&&!payload.personalWake&&!payload.personalSelfWake&&!payload.personalRequest)nameBranch(this,thread,text)
       // Deux fenêtres peuvent écrire au même instant. Sans changement explicite
       // de contexte, un seul travail à la fois pour le même agent.
       if((consume&&f.handoff==null||held)&&['local','mission'].includes(kind))requireThat(!this.one(`SELECT 1 FROM jobs WHERE thread=? AND kind IN ('local','mission')
@@ -1182,7 +1182,7 @@ export class Store {
         // Le modèle, l'effort et le compte choisis valent pour toute la conversation.
         this.run("UPDATE threads SET handoff='null' WHERE id=?",thread)
       }
-      if(!payload.personalRequest&&!payload.personalWake&&!f.manual && f.title==='Nouvel échange') {
+      if(!payload.personalRequest&&!payload.personalWake&&!payload.personalSelfWake&&!f.manual && f.title==='Nouvel échange') {
         const title=text.replace(/\p{Cc}+/gu,' ').trim().slice(0,86) || files[0]?.name
         if(title) this.editThread(thread,{title,manual:false})
       }

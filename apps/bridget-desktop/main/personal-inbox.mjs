@@ -85,11 +85,19 @@ export function assertPersonalRequest(bridge,p,row){
   const mail=row.next_choice.mail
   const saved=bridge.store.one("SELECT payload FROM incoming WHERE project=? AND id=? AND thread=?",p.id,'personal:'+row.id,row.thread)?.payload
   requireThat(destination(bridge,p,mail)===row.thread&&saved?.profile===row.target&&
-    saved.address===mail.address&&saved.generation===mail.generation&&saved.revision===mail.revision&&
-    uuid(saved.return_address)&&saved.return_address===mail.return_address&&row.text===requestText(saved.text),refused)
+    saved.address===mail.address&&saved.generation===mail.generation&&saved.revision===mail.revision,refused)
+  if(mail.self_wake===true){
+    requireThat(saved.self_wake===true&&!saved.return_address&&!mail.return_address&&row.text===selfWakeText(saved.text),refused)
+  }else{
+    requireThat(uuid(saved.return_address)&&saved.return_address===mail.return_address&&row.text===requestText(saved.text),refused)
+  }
 }
 
 const requestText=body=>'Demande d’un agent du projet\n'+body.trim()
+const selfWakeText=body=>{
+  const trimmed=body.trim()
+  return /^Réveil programmé\b/.test(trimmed)?trimmed:'Rappel programmé\n'+trimmed
+}
 
 // Le nom est celui du contact ou du profil qui a porté l'adresse d'envoi
 // dans ce projet. Une adresse de réponse n'est pas une preuve d'identité.
@@ -147,14 +155,17 @@ export function receivePersonal(bridge,p,packet,enqueue){
   const s=bridge.store
   requireThat(!s.db.isTransaction&&packet&&typeof packet==='object',refused)
   const {profile,address,generation,revision,archived,delivery,sender,reference,body,return_address}=packet
+  const selfWake=packet.self_wake===true
+  requireThat(!(selfWake&&return_address!==undefined),refused)
   requireThat(return_address===undefined||uuid(return_address)&&return_address!==address&&body?.trim(),refused)
+  requireThat(!selfWake||body?.trim(),refused)
   requireThat([profile,address,delivery,sender].every(uuid)&&archived===false&&
     Number.isSafeInteger(generation)&&generation>=0&&Number.isSafeInteger(revision)&&revision>0&&
     typeof reference==='string'&&reference.length>0&&typeof body==='string',refused)
   return s.transaction(()=>{
     const thread=destination(bridge,p,packet),id='personal:'+delivery
     requireThat(!s.one('SELECT 1 FROM deleted_receipts WHERE project=? AND id=?',p.id,id),refused)
-    const payload={id,from:sender,text:body,reference,profile,address,generation,revision,notice:true,return_address}
+    const payload={id,from:sender,text:body,reference,profile,address,generation,revision,notice:true,return_address,...(selfWake?{self_wake:true}:{})}
     const prior=s.one('SELECT thread,payload FROM incoming WHERE project=? AND id=?',p.id,id)
     if(prior){
       requireThat(prior.thread===thread&&Object.keys(payload).every(k=>payload[k]===prior.payload[k]),refused)
@@ -163,6 +174,9 @@ export function receivePersonal(bridge,p,packet,enqueue){
     if(return_address){
       requireThat(typeof enqueue==='function',refused)
       enqueue(requestText(body))
+    }else if(selfWake){
+      requireThat(typeof enqueue==='function',refused)
+      enqueue(selfWakeText(body))
     }else{
       payload.pendingNotice=true
       const live=s.all(`SELECT key FROM jobs WHERE thread=? AND project=? AND kind='mission'
@@ -171,7 +185,7 @@ export function receivePersonal(bridge,p,packet,enqueue){
       if(live.length===1)payload.liveJob=live[0].key
     }
     s.run('INSERT INTO incoming(project,id,payload,thread,time) VALUES(?,?,?,?,?)',p.id,id,JSON.stringify(payload),thread,Date.now())
-    if(!return_address)s.message(thread,'assistant',body,{meta:{sender,receipt:id,personal:true}})
+    if(!return_address&&!selfWake)s.message(thread,'assistant',body,{meta:{sender,receipt:id,personal:true}})
     return {thread,inserted:true}
   })
 }
@@ -195,13 +209,14 @@ export async function collectPersonal(bridge,p,profile){
   const {packet}=await call({action:'collect'})
   if(packet===null)return false
   requireThat(packet&&uuid(packet.delivery),refused)
+  const wakesThread=Boolean(packet.return_address||packet.self_wake===true)
   let enqueue
-  if(packet.return_address&&!bridge.store.one('SELECT 1 FROM incoming WHERE project=? AND id=?',p.id,'personal:'+packet.delivery)){
-    enqueue=await bridge.preparePersonalRequest(p,initial,packet.delivery,{...receipt,return_address:packet.return_address})
+  if(wakesThread&&!bridge.store.one('SELECT 1 FROM incoming WHERE project=? AND id=?',p.id,'personal:'+packet.delivery)){
+    enqueue=await bridge.preparePersonalRequest(p,initial,packet.delivery,{...receipt,...(packet.return_address?{return_address:packet.return_address}:{self_wake:true})})
     current()
   }
   const {thread,inserted}=receivePersonal(bridge,p,{...packet,...receipt},enqueue)
-  if(inserted)bridge.emit({type:'incoming',project:p.id,thread,...(packet.return_address?{personalRequest:true}:{})})
+  if(inserted)bridge.emit({type:'incoming',project:p.id,thread,...(wakesThread?{personalRequest:true}:{})})
   const result=await call({action:'confirm',delivery:packet.delivery})
   requireThat(result.confirmed===packet.delivery,refused)
   return true

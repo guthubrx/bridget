@@ -204,6 +204,8 @@ pub struct ProfileContact {
 pub struct PersonalPacket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_address: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_wake: bool,
     pub delivery: String,
     pub sender: String,
     pub reference: String,
