@@ -1726,6 +1726,23 @@ fn spawn_reader(
                             },
                             raw_line.clone(),
                         );
+                    } else if value
+                        .pointer("/params/update/sessionUpdate")
+                        .and_then(Value::as_str)
+                        == Some("plan")
+                        && let Some(entries) = value
+                            .pointer("/params/update/entries")
+                            .filter(|v| v.is_array())
+                        && let Some(id) = active_message_id(&queue)
+                    {
+                        mark_active_turn_frame_observed(&queue);
+                        record_or_terminal(
+                            &journal,
+                            &events,
+                            "update",
+                            Some(&id),
+                            json!({"kind":"plan","text":"Mise à jour du plan","active_step":crate::journal::active_plan_title(entries,"content")}),
+                        );
                     } else if let Some(text) = update_text(&value, session_id.as_deref()) {
                         mark_active_turn_frame_observed(&queue);
                         let message_id = active_message_id(&queue);
@@ -1765,7 +1782,13 @@ fn spawn_reader(
                     ) {
                         mark_active_turn_frame_observed(&queue);
                         let message_id = active_message_id(&queue);
-                        let payload = tool_call_journal_payload(&value, &mut tool_memory);
+                        let mut payload = tool_call_journal_payload(&value, &mut tool_memory);
+                        if let Some(name) = payload["name"].as_str()
+                            && let Some(input) = value.pointer("/params/update/rawInput")
+                            && let Some(title) = crate::journal::tool_caption(name, input)
+                        {
+                            payload["public_title"] = json!(title);
+                        }
                         if let Some(path) =
                             payload.get("write_completed_path").and_then(Value::as_str)
                             && let Ok(cwd) = std::env::current_dir()

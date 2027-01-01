@@ -1,3 +1,5 @@
+import {legacyTerminal,terminalProgress} from './terminal-presence.mjs'
+import {publicActivity} from './public-activity.mjs'
 import {missionPage,reference,lookup,readReference,publishedFields,changeInfo} from './public-step.mjs'
 import {terminalTitle} from './terminal-title.mjs'
 import {hostname} from 'node:os'
@@ -55,13 +57,19 @@ function terminalText(entries,prior,register){
       human=p?.from==='human'?{session,turn:p.provider_turn_id,start:time,operations:new Map()}:null
       if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time,seq})
     }else if(event==='turn_end')human=null
-    else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)){
+    else if(p?.private||p?.expired)continue
+    else if(human&&event==='update'&&p?.kind==='plan'&&Object.hasOwn(p,'active_step')){
+      human.plan=publicActivity(p).step
+      events.push({type:'tool',kind:'plan',text:human.plan||'Mise à jour du plan',time,seq})
+    }else if(human&&event==='update'&&['command','tool','file'].includes(p?.kind)){
       const id=p.item_id&&JSON.stringify([p.kind,p.item_id])
       const previous=id&&human.operations.get(id)
       if(previous?.done)continue
       const failed=p.status==='failed'||p.state==='failed'||p.status==='declined'||Number.isInteger(p.exit_code)&&p.exit_code!==0
       const done=failed||p.status==='completed'||p.state==='completed'||p.kind==='file'&&p.write_confirmed===true
-      const text=terminalActivity(p)
+      const {step,caption}=publicActivity(p)
+      if(step!==undefined)human.plan=step
+      const text=caption||step||previous?.text||terminalActivity(p)
       if(!done){
         if(p.detail==='item/started'||['started','running','in_progress'].includes(p.status)){
           if(id&&!previous)human.operations.set(id,{time,text})
@@ -206,18 +214,19 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       data=await missionPage(bridge,key,{},()=>data,route)
     }
   }else{
-    let busy=false,localTitles=false
+    let busy=false,localTitles=false,conversation
     const live=async()=>{
       const rows=await bridge.rosterRows(p,0)
       const hits=rows.filter(r=>r.agent_id===address)
-      if(hits.length!==1||hits[0].mode!=='cli'||!['busy','connected'].includes(hits[0].state))return null
+      if(hits.length!==1||(hits[0].mode!=='cli'&&!legacyTerminal(hits[0],hostname().split('.')[0]))||!['busy','connected'].includes(hits[0].state))return null
       const row=hits[0],member=bridge.projectMember(p,hits)
       busy=row.state==='busy'
       localTitles=row.agent_type==='codex'&&row.host===hostname().split('.')[0]
-      if(member)return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id])
+      if(member&&row.mode==='cli')return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id])
       if(row.communication_project||context.task)return null
-      const local=await bridge.localTerminal(row)
-      return local?.root===p.root?JSON.stringify([local.instance,p.root,row.connection_id]):null
+      const local=await bridge.localTerminal(row,true)
+      conversation=local?.conversation
+      return local?.root===p.root?JSON.stringify([local.instance,p.root,row.connection_id,conversation]):null
     }
     const identity=await live()
     if(!identity)return unavailable
@@ -259,13 +268,18 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       data.live=true
       data.state=more?'catchingUp':busy&&human?'working':busy?'starting':'idle'
       if(data.state==='working')data.started=human.start
+      if(!more&&!human&&conversation&&!data.partial){
+        const progress=await terminalProgress(conversation,p.root)
+        requireThat(check()===address,changed)
+        if(progress)Object.assign(data,progress)
+      }
       if(!more&&busy&&human&&!data.partial){
         if(localTitles&&human.turn){
           context.caption=await terminalTitle(human,p.root,context.caption)
           requireThat(check()===address,changed)
           if(context.caption?.title)data.activity=context.caption.title
         }
-        if(!data.activity&&human.activity)data.activity=human.activity
+        if(!data.activity)data.activity=human.activity||human.plan||undefined
       }
     }
   }
