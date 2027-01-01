@@ -1,3 +1,4 @@
+import {collectiveTracker} from './collective-activity.mjs'
 import {missionPage} from './public-step.mjs'
 import {missionDialogue,missionProof} from './branches.mjs'
 import {checkFileCount} from '../renderer/piece-limits.mjs'
@@ -183,6 +184,8 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       safeEmit(msg)
     }else safeEmit(msg)
   }})
+  const collective=collectiveTracker(bridge,s,safeEmit)
+  bridge.observeCollective=collective.journal
   const actions=new Actions({store:s,bridge,workspace,archive,local,silenio,tracer,emit:safeEmit,stationLabel})
   bridge.preparePersonalRequest=(...args)=>actions.preparePersonalRequest(...args)
   setTimeout(()=>{if(!stopping&&s.db.isOpen)actions.resumeWaiting()},4000).unref()
@@ -207,6 +210,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       try{offlineRecipient=actions.deliveryChoice(id)}catch{ /* pas de remise automatique */ }
     }
     const mapped=row.jobs.map(publicJob)
+    if(!before&&!around&&!stopping)collective.observe(row,mapped)
     const jobs=compactEvents?compactJobEvents(mapped):mapped
     for(const job of jobs){
       const partial=partials.get(job.key)
@@ -982,6 +986,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     async close(){
       await closeTerminals()
       stopping=true
+      collective.close()
       clearTimeout(wakeTimer)
       await workspace.delivery.close()
       workspace.uploads.close()

@@ -1691,3 +1691,51 @@ test('un fil rattaché peut écrire au terminal local occupé dont le dossier es
   await actions.send(q)
   assert.deepEqual(calls.map(c=>[c.name,c.args.to]),[['bridget_send',address]])
 })
+
+test('une notification collective reste distincte de la demande, y compris au repos et après une page tardive',async t=>{
+  const {collectiveTracker,collectiveSignal}=await import('../main/collective-activity.mjs')
+  const {messageLabel,pendingStart}=await import('../renderer/message-state.mjs')
+  const address=randomUUID(),thread=randomUUID(),project=randomUUID(),task=randomUUID(),stamp=Date.now()
+  const message_id='thread-notice:'+randomUUID()+':'+address+':1'
+  const notice={message_id,ts:stamp,seq:7,event:'prompt_dispatched',payload:{from:'bridget',body:'privé'}}
+  const active={state:'active',at:stamp}
+  assert.deepEqual(collectiveSignal(notice,address,stamp),active)
+  assert.equal(collectiveSignal(notice,randomUUID(),stamp),undefined)
+  assert.equal(collectiveSignal({...notice,payload:{from:'human'}},address,stamp),undefined)
+  assert.equal(collectiveSignal({...notice,payload:{private:true}},address,stamp),undefined)
+  assert.equal(collectiveSignal(notice,address,stamp+1800001),undefined)
+  const job={child:address,kind:'mission',thread,project,phase:'finished',task,ended:stamp-2000,details:{}}
+  const row={id:thread,project,custody:'active'}
+  const store={db:{isOpen:true},one:()=>job,must:()=>({id:project})}
+  const bridge={assert(){},read:async(p,args)=>{
+    assert.deepEqual(args,['journal',address,'--tail','1'])
+    return {agent:address,entries:[notice]}
+  }}
+  let notify
+  const emitted=new Promise(resolve=>{notify=resolve})
+  const tracker=collectiveTracker(bridge,store,notify)
+  t.after(()=>tracker.close())
+  const read=(patch={})=>{
+    const j={...job,...patch,details:{...patch.details}}
+    tracker.observe(row,[j])
+    return j
+  }
+  assert.equal(read().details.collective,undefined)
+  const timeout=setTimeout(()=>notify(null),2000)
+  assert.deepEqual(await emitted,{thread,type:'text'})
+  clearTimeout(timeout)
+  assert.deepEqual(read().details.collective,active)
+  const waiting={phase:'working',ended:null,started:stamp+1000}
+  const j=read(waiting)
+  assert.equal(pendingStart(j),'Échange entre agents en cours')
+  assert.equal(messageLabel(j),'En file')
+  assert.equal(j.details.turnObserved,undefined)
+  assert.equal(read({...waiting,details:{turnObserved:true}}).details.collective,undefined)
+  tracker.journal(randomUUID(),address,[{...notice,event:'turn_end',seq:8}])
+  assert.deepEqual(read().details.collective,active)
+  tracker.journal(project,address,[{...notice,event:'turn_end',seq:8}])
+  tracker.journal(project,address,[notice])
+  assert.equal(read().details.collective.state,'ended')
+  tracker.journal(project,address,[{...notice,seq:9,message_id:randomUUID()}])
+  assert.equal(read().details.collective,undefined)
+})

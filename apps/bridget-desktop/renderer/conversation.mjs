@@ -228,11 +228,19 @@ function liveDuration(ms){
   return (seconds>=3600?Math.floor(seconds/3600)+' h ':'')+
     (seconds>=60?minutes+' min ':'')+seconds%60+'s'
 }
+export function collectiveLine(f){
+  const j=f.jobs?.findLast(job=>job.kind==='mission')
+  const signal=j?.ended&&j.details?.collective
+  if(!signal||f.hasNewer)return ''
+  const active=signal.state==='active'
+  const label=active?'Échange entre agents en cours':signal.state==='ended'?'Échange entre agents terminé':'Échange entre agents interrompu'
+  return '<div class="storyNow'+(active?' isThinking':' isQuiet')+'" role="status"><i></i><span>'+label+'</span><time>'+hour(signal.at)+'</time></div>'
+}
 export function liveStatus(j,count=0){
   const machine=j.details.machine
   const station=machine==='monordinateur'?'Mac':machine&&displayMachine(machine)
   const info=[station,count&&count+(count===1?' opération':' opérations')].filter(Boolean).join(' - ')
-  const watch=watchLabel(j)
+  const watch=j.details?.collective?.state==='active'&&j.details.watch?.kind==='start'?'':watchLabel(j)
   const state=watch==='Sans nouvelle'?'Dernière activité à '+hour(j.details.watch.at):
     watch||(count?'':pendingStart(j))
   const first=j.details.turnObserved&&!j.details.steps&&!count&&!j.events?.length
@@ -580,6 +588,7 @@ export function renderConversation({end=false,earlier=false,keepScroll=false}={}
       ['contact-history',contact?contactSection(a,empty):''],
       ['older',(f.hasOlder?'<div class="day">'+button('earlier','History','Messages précédents','Charger les messages plus anciens de ce fil depuis le poste du fil.','textlink')+'</div>':'')],
       ...echo.order.map(m=>[m.id,display(m)+(m.id===f.forkedFrom?.last?forkMark(f):'')]),
+      ['collective',collectiveLine(f)],
       ['branches','<div class="turnBranches"></div>'],
       ['sending',leaving],
       ...local,
