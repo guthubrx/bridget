@@ -22464,20 +22464,73 @@ impl TickStage {
     }
 }
 
+// Le chemin synchrone des envois ne doit pas rejouer une conservation
+// distante datant d'une ancienne session. Seuls les arrêts déjà attestés
+// sont concernés. Les annulations en cours gardent leur priorité.
+fn old_conservation(task: &Task, now: i64) -> bool {
+    task.terminal()
+        && !task.cleanup_done
+        && task.cancel_stopped.contains(&task.child)
+        && task.commit_view_binding().is_some()
+        && task
+            .completed_at
+            .is_some_and(|at| now.saturating_sub(at) >= 60)
+}
+
+#[derive(Default)]
+pub(super) struct DeferredCleanup {
+    running: Option<thread::JoinHandle<()>>,
+    last: Option<String>,
+}
+
+impl DeferredCleanup {
+    fn schedule(&mut self, state: &Arc<Mutex<DaemonState>>, pending: Vec<Task>) {
+        if self.running.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        // Tourniquet indépendant de l'ordre des réponses et des erreurs.
+        let Some(task) = pending.into_iter().min_by(|a, b| {
+            let rank = |id: &str| self.last.as_deref().is_some_and(|last| id <= last);
+            rank(&a.task_id)
+                .cmp(&rank(&b.task_id))
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        }) else {
+            return;
+        };
+        let id = task.task_id.clone();
+        let state = Arc::clone(state);
+        match thread::Builder::new()
+            .name("bridget-conservation".into())
+            .spawn(move || {
+                let Some(_activity) = update_activity(&state) else {
+                    return;
+                };
+                cancel_tree(&state, &task);
+            }) {
+            Ok(handle) => {
+                self.running = Some(handle);
+                self.last = Some(id);
+            }
+            Err(error) => warn!("conservation différée : {error}"),
+        }
+    }
+}
+
 pub(super) fn tick(state: &Arc<Mutex<DaemonState>>) {
-    timed_tick(state, Instant::now());
+    timed_tick(state, Instant::now(), None);
 }
 
 pub(super) fn timed_tick(
     state: &Arc<Mutex<DaemonState>>,
     start: Instant,
+    upkeep: Option<&mut DeferredCleanup>,
 ) -> (&'static str, Duration) {
     let mut stage = TickStage {
         start,
         name: "resources_wait",
         longest: ("resources_wait", Duration::ZERO),
     };
-    tick_inner(state, &mut stage);
+    tick_inner(state, &mut stage, upkeep);
     // Fermer aussi la dernière phase en cas de sortie anticipée, après libération des verrous.
     stage.next("done", Instant::now());
     stage.longest
@@ -22499,7 +22552,11 @@ fn slow_tick_distinguishes_lock_wait_work_and_last_phase() {
     assert_eq!(stage.longest, ("cleanup", ms(30000)));
 }
 
-fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
+fn tick_inner(
+    state: &Arc<Mutex<DaemonState>>,
+    stage: &mut TickStage,
+    upkeep: Option<&mut DeferredCleanup>,
+) {
     {
         let mut st = state.lock().recover_poison();
         stage.next("resources", Instant::now());
@@ -22564,6 +22621,7 @@ fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
     let mut remote_proofs = HashMap::new();
     let remote_pending = remote_pending(state, &mut remote_proofs);
     if let Some((task_id, sender)) = remote_pending {
+        let ready = state.lock().recover_poison().result_slot_ready.clone();
         let state = Arc::clone(state);
         if let Err(error) = thread::Builder::new()
             .name("bridget-result-slot".into())
@@ -22575,7 +22633,13 @@ fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
                 {
                     warn!("reprise de pause distante différée: {error}");
                 }
-                let _ = sender.send(result);
+                let reserved = matches!(result, Ok(Some(_)));
+                if sender.send(result).is_ok()
+                    && reserved
+                    && let Some(ready) = ready
+                {
+                    let _ = ready.try_send(());
+                }
             })
         {
             // Le sender est détruit : le prochain tick constate Disconnected et libère le créneau.
@@ -23782,8 +23846,14 @@ fn tick_inner(state: &Arc<Mutex<DaemonState>>, stage: &mut TickStage) {
         cancel_tree(state, &task);
     }
     stage.next("cleanup", Instant::now());
-    for task in cleanups {
+    let now = unix_timestamp();
+    let (deferred, immediate): (Vec<_>, Vec<_>) =
+        cleanups.into_iter().partition(|t| old_conservation(t, now));
+    for task in immediate {
         cancel_tree(state, &task);
+    }
+    if let Some(upkeep) = upkeep {
+        upkeep.schedule(state, deferred);
     }
     // Après la réconciliation des tâches 152/160 de cette cadence, reprendre
     // seulement les reçus auto de l'incarnation précédente. Aucun appel de
@@ -24307,6 +24377,15 @@ fn cancel_tree(state: &Arc<Mutex<DaemonState>>, task: &Task) {
         let Ok(Some(mut root)) = st.delegation_store.get(&task.task_id) else {
             return;
         };
+        // Ne pas arrêter une nouvelle ronde apparue après la sélection.
+        if task.terminal()
+            && (!root.terminal()
+                || root.mission != task.mission
+                || root.round_no() != task.round_no()
+                || root.child_instance != task.child_instance)
+        {
+            return;
+        }
         if root.terminal() && root.cleanup_done {
             return;
         }
