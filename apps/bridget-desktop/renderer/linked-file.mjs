@@ -1,5 +1,29 @@
-import {readOnStation} from './client.mjs'
+import {readOnStation,browser} from './client.mjs'
 import {linkType,documentLimit} from './link-choice.mjs'
+
+function preferredAssetDim(){
+  if(!browser)return 0
+  const conn=typeof navigator!=='undefined'?navigator.connection:null
+  const slow=Boolean(conn?.saveData||['slow-2g','2g','3g'].includes(conn?.effectiveType))
+  return slow||typeof window!=='undefined'&&window.innerWidth<=900?1600:0
+}
+export function assetFetcherFor(r){
+  if(!r||r.kind!=='visual'||typeof r.path!=='string'||!/\.html?$/i.test(r.path))return null
+  const cache=new Map()
+  return (asset,maxDim=preferredAssetDim())=>{
+    const key=String(maxDim||0)+'\0'+asset
+    if(cache.has(key))return cache.get(key)
+    const promise=readOnStation(r.post,'previewAsset',{
+      id:r.id,path:r.path,
+      ...(r.thread?{thread:r.thread}:{}),
+      ...(r.parent?{parent:r.parent}:{}),
+      asset,
+      ...(maxDim?{maxDim}:{})
+    }).catch(()=>null)
+    cache.set(key,promise)
+    return promise
+  }
+}
 
 // Une copie choisie ici reste sur cet appareil jusqu'au rechargement du Bureau.
 const selected=new Map()

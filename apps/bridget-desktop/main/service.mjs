@@ -713,6 +713,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     attach:({id,path})=>workspace.attach(project(id),path,true),
     preview:({id,path,thread,parent})=>workspace.preview(project(id),path,thread,parent),
+    previewAsset:({id,path,thread,parent,asset,maxDim})=>workspace.previewAsset(project(id),path,thread,parent,asset,{maxDim}),
     readCode:async({id,path,thread,variant})=>{
       const data=await workspace.readCode(project(id),path,variant)
       const row=uuid(thread)&&s.getThread(thread)
