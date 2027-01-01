@@ -654,7 +654,7 @@ export class Actions {
       return active.queueOnly?null:active.id
     }
     if(supplement)checkSupplement()
-    const enqueue=async pendingTask=>{
+    const enqueue=async (pendingTask,pendingTurn)=>{
       // La lecture peut rendre la main à une autre fenêtre. Revalider le
       // destinataire, les options et la saisie avant de les engager ensemble.
       const pending=this.queueCheck(project,f.id)
@@ -678,7 +678,7 @@ export class Actions {
         if(supplement&&!pendingTask&&!files.length&&!nextChoice&&!store.waiting.has(f.id))
           guide=checkSupplement()
         const added=store.waiting.add({id:key,thread:f.id,target:f.target,text,files,refs,
-          deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask}:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
+          deposit:q.deposit,waitTurn:followed?.run||null,businessProject:desktop?.business_project,nextChoice:pendingTask?{...queuedChoice(opts),pendingTask,pendingTurn}:nextChoice??(kind==='mission'?queuedChoice(opts):null)})
         // Une coupure avant l’ordre d’arrêt ne doit jamais convertir le geste en envoi ordinaire.
         if(immediate)store.waiting.mark(key,'held',immediateNote)
         if(nextChoice&&f.handoff!=null)store.run("UPDATE threads SET handoff='null' WHERE id=?",f.id)
@@ -925,19 +925,22 @@ export class Actions {
         // Éviter de toucher à une session encore ouverte si sa machine ne peut
         // de toute façon pas recevoir le fichier. Confirmer le choix au second clic.
         const unavailable=attachment&&original&&original!==localHost&&paired?.(original)!==true
-        const pendingTask=held?.next_choice?.pendingTask
+        const {pendingTask,pendingTurn}=held?.next_choice||{}
+        if(pendingTurn)requireThat(pendingTask&&pendingTurn.key===last?.key&&pendingTurn.child===last.child&&
+          pendingTurn.round===last.details.round,staleChoice)
         if(pendingTask)requireThat(last?.task===pendingTask&&!unavailable&&rights?.resumable===true,staleChoice)
-        const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true,Boolean(pendingTask)):null
+        const continuation=last&&!unavailable?await this.continuation(project,last,rights?.resumable===true,Boolean(pendingTask),pendingTurn):null
         if(continuation?.route==='waiting'){
           requireThat(!immediate&&!alternative&&!q.scope&&!beforeStop&&!q.priority&&!wake&&!retry&&!f.handoff,
             'La session précédente reste active. Aucun départ. Vérifiez son activité avant de reprendre.')
-          if(!held)return enqueue(last.task)
+          if(!held)return enqueue(last.task,continuation.pendingTurn)
           requireThat(held.id===key&&permitted()&&lastTask(store,read(),agent,opts,payload.reference)?.task===last.task,staleChoice)
           store.waiting.mark(key,'held')
           this.waitForSession(held)
           return {waiting:key,thread:f.id}
         }
-        if(pendingTask)requireThat(['resume','isolate'].includes(continuation?.route),staleChoice)
+        if(pendingTask)requireThat(['resume','isolate'].includes(continuation?.route)||
+          pendingTurn&&continuation?.route==='continue',staleChoice)
         const route=continuation?.route
         const [models,head]=route==='continue'?[[],null]:await reads
         const plan=deliveryPlan(opts,models,head,{original,paired,attachment,resume:route==='resume',
@@ -1107,7 +1110,7 @@ export class Actions {
   }
   // « continue » : l'agent est encore éveillé. « resume » : il dort, Bridget
   // rouvre sa conversation. Sinon, un nouvel agent reçoit un résumé.
-  async continuation(project,last,resumable,pending=false){
+  async continuation(project,last,resumable,pending=false,pendingTurn){
     if(!resumable)return last.phase==='finished'&&last.details.available?{route:'continue'}:null
     const read=async()=>{
       const note='Impossible de confirmer l’état de la session précédente. Aucun nouveau départ. Le message reste dans le brouillon ou la file.'
@@ -1115,6 +1118,7 @@ export class Actions {
       try{value=await this.bridge.call(project,'bridget_task_status',{task_id:last.task})}
       catch{throw Error(note)}
       requireThat(value?.task_id===last.task&&(!pending||last.child&&value.child_agent_id===last.child),note)
+      if(pendingTurn)requireThat(value.round===pendingTurn.round&&value.status==='result_available',note)
       return value
     }
     const live=await read()
@@ -1140,6 +1144,14 @@ export class Actions {
         live.continuation?.code==='keep_alive_ended'&&live.continuation.status==='closed'&&
         last.phase==='finished'&&last.child&&live.child_agent_id===last.child)return {route:'waiting'}
       return {route:routeFor(await waitForStop(live))}
+    }
+    // Une présence incertaine ne vaut ni arrêt ni autorisation de relance.
+    // Conserver la clé et la ronde tant que le même poste ne répond pas.
+    if(last.phase==='finished'&&live.status==='result_available'&&live.continuable===false&&
+      last.child&&live.child_agent_id===last.child&&Number.isSafeInteger(live.round)&&
+      live.round>0&&live.round===last.details.round&&live.continuation?.status==='unconfirmed'&&
+      ['remote_execution_unconfirmed','local_child_unconfirmed','continuation_state_unavailable'].includes(live.continuation.code)){
+      return {route:'waiting',pendingTurn:{key:last.key,child:last.child,round:live.round}}
     }
     const releasable=v=>v.status==='result_available'&&v.continuable===false&&
       ['round_limit','idle_deadline_elapsed','remote_execution_ended'].includes(v.continuation?.code)
