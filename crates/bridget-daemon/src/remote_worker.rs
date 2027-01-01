@@ -6061,6 +6061,22 @@ fn remove_readonly_tree(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Un statut ou une fermeture du canal invite à vérifier le démarrage.
+// Ne rien consommer ici : seul reconcile interprète les trames et la sortie.
+fn startup_status_available(reader: &BufReader<UnixStream>) -> bool {
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    let mut fd = libc::pollfd {
+        fd: reader.get_ref().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: un seul pollfd local, descripteur emprunté au lecteur vivant.
+    let count = unsafe { libc::poll(&mut fd, 1, 0) };
+    count > 0 && fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+}
+
 struct WorkerRuntime {
     config: WorkerRuntimeConfig,
     identity: WorkerIdentity,
@@ -6070,7 +6086,7 @@ struct WorkerRuntime {
     source: crate::lifecycle::SourceEnvironment,
     prepared: BTreeMap<String, PreparedRuntime>,
     held: BTreeMap<String, HeldRuntime>,
-    running: BTreeMap<String, RunningManagedChild>,
+    running: BTreeMap<String, (WorkerCommandIdentity, RunningManagedChild)>,
     released_sources: BTreeMap<String, String>,
     abandoned: BTreeMap<String, std::process::Child>,
     view_sources: BTreeMap<String, ViewSourceProcess>,
@@ -10049,8 +10065,9 @@ impl WorkerRuntime {
             self.released_sources
                 .insert(command.command_id.clone(), source.child_id);
         }
-        self.running.insert(command.command_id.clone(), child);
-        let child = self.running.get_mut(&command.command_id).unwrap();
+        self.running
+            .insert(command.command_id.clone(), (command.clone(), child));
+        let (_, child) = self.running.get_mut(&command.command_id).unwrap();
         let error = release_error.or_else(|| child.set_status_nonblocking().err().map(Into::into));
         if let Some(error) = error {
             // Le canal porte un échec transitoire persistant en mémoire : sa
@@ -10171,7 +10188,7 @@ impl WorkerRuntime {
                 None,
             ));
         }
-        if let Some(child) = self.running.get_mut(&command.command_id) {
+        if let Some((_, child)) = self.running.get_mut(&command.command_id) {
             let exit = child.try_wait().map_err(unavailable)?;
             let status = child.try_status();
             use bridget_transport::protocol::WorkerStartupFailure as Failure;
@@ -10586,6 +10603,28 @@ impl WorkerRuntime {
             self.abandoned.insert(command, held.child.abandon().0);
         }
     }
+    fn observe_startups(&mut self) -> Result<(), WorkerRefusal> {
+        let mut changed = Vec::new();
+        for (identity, child) in self.running.values_mut() {
+            if child.status_is_open() && startup_status_available(child.status_reader()) {
+                changed.push(identity.clone());
+            }
+        }
+        for identity in changed {
+            let key = json_digest(&identity).map_err(unavailable)?;
+            // Une annulation reste prioritaire et suit le circuit habituel.
+            if self.cancelled.lock().map_err(unavailable)?.contains(&key)
+                || self.cancel_signal_issued.contains(&key)
+            {
+                continue;
+            }
+            if let Err(reason) = self.reconcile(&identity) {
+                log::warn!("worker_startup_pending reason={reason:?}");
+            }
+        }
+        Ok(())
+    }
+
     fn tick(&mut self) -> Result<(), WorkerRefusal> {
         self.collect_view_sources();
         self.prepared
@@ -10615,6 +10654,10 @@ impl WorkerRuntime {
         if self.last_maintenance.elapsed() >= reconcile_interval {
             self.reconcile_all()?;
             self.last_maintenance = Instant::now();
+        } else {
+            // Le canal n’est ouvert que jusqu’au démarrage. Aucun balayage
+            // des archives ici et aucun report du contrôle général.
+            self.observe_startups()?;
         }
         // Les preuves restent conservées ; seul le nettoyage peut attendre dix
         // secondes en activité et soixante secondes au repos sans mutation du store.
@@ -11032,7 +11075,7 @@ impl WorkerRuntime {
             let running = &mut self.running;
             let markers = &self.markers;
             worker_stop_once(&mut self.cancel_signal_issued, &cancel_key, || {
-                if let Some(child) = running.get_mut(&command.command_id) {
+                if let Some((_, child)) = running.get_mut(&command.command_id) {
                     child.request_group_termination().map_err(unavailable)?;
                 } else {
                     markers
