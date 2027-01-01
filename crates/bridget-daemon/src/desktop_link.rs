@@ -476,6 +476,14 @@ fn desktop_address(
     }
     let expected = request.clone();
     match connection.send_then_wait(&WrapperToDaemon::DesktopAddress { request })? {
+        DaemonToWrapper::HumanThreadViewResult { result }
+            if matches!(
+                expected.operation,
+                bridget_transport::protocol::DesktopAddressOperation::Discussion { .. }
+            ) =>
+        {
+            Ok(json!(result.result))
+        }
         DaemonToWrapper::DesktopWakeResult {
             profile,
             generation,

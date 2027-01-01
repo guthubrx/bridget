@@ -192,6 +192,50 @@ pub(super) fn handle_with_clock(
     const UNVERIFIED: &str =
         "Vérifiez la liaison du Bureau avec le projet. L’adresse de ce profil reste inchangée.";
     const UNAVAILABLE: &str = "Consultez à nouveau le registre du projet avant de modifier cette adresse. Le registre est indisponible.";
+    if let DesktopAddressOperation::Discussion { request: action } = &request.operation {
+        use bridget_transport::protocol::{DesktopLimitTarget, HumanThreadViewAction as A};
+        const DENIED: &str =
+            "Ouvrez le fil depuis la conversation active du projet qui a lancé cet agent.";
+        let st = state.lock().recover_poison();
+        let Some(owner) = authority(&st, conn)
+            .and_then(|owner| check_target(&st, owner, &DesktopLimitTarget::Project {}))
+        else {
+            return refuse(DENIED);
+        };
+        let agent = &request.profile;
+        if request.generation != 0
+            || !matches!(
+                action,
+                A::ListRecent { .. } | A::HistoryRecent { .. } | A::Show { .. }
+            )
+            || uuid::Uuid::parse_str(agent).is_err()
+        {
+            return refuse(DENIED);
+        }
+        let Some((_, instance)) = thread_wake_recipient(&st, agent) else {
+            return refuse(DENIED);
+        };
+        let Some((_, operator)) =
+            current_session(st.store.connection(), agent, &instance, &owner.scope)
+        else {
+            return refuse(DENIED);
+        };
+        if operator != owner.operator {
+            return refuse(DENIED);
+        }
+        // La lecture humaine revérifie l'appartenance. Elle ne modifie ni le
+        // curseur du membre ni la remise de ses sollicitations.
+        let mut result = crate::threads::human_view(&st.store, agent, action);
+        use bridget_transport::protocol::HumanThreadViewOutcome as O;
+        if let O::Shown { members, .. } = &mut result.result {
+            for member in members {
+                if let Some(name) = work_display_name(&st, &member.agent_id) {
+                    member.name = Some(name);
+                }
+            }
+        }
+        return DaemonToWrapper::HumanThreadViewResult { result };
+    }
     let (before, path) = {
         let st = state.lock().recover_poison();
         let Some(proof) = authority(&st, conn) else {
@@ -335,6 +379,7 @@ pub(super) fn handle_with_clock(
         | DesktopAddressOperation::CancelWake { .. }
         | DesktopAddressOperation::CollectWake { .. }
         | DesktopAddressOperation::ConfirmWake { .. }
+        | DesktopAddressOperation::Discussion { .. }
         | DesktopAddressOperation::Pending { .. }
         | DesktopAddressOperation::Collect { .. }
         | DesktopAddressOperation::Confirm { .. } => {
@@ -1007,9 +1052,20 @@ pub(super) fn session_label(
     {
         return None;
     }
+    current_session(db, child, instance, scope).map(|row| row.0)
+}
+
+// Une adresse de profil seule ne permet jamais de lire les fils d'un autre
+// agent. Le reçu de la session doit encore appartenir à la liaison du projet.
+fn current_session(
+    db: &rusqlite::Connection,
+    child: &str,
+    instance: &str,
+    scope: &str,
+) -> Option<(String, String)> {
     // Recherche indexée par enfant, puis par titulaire et demande.
     db.prepare_cached(
-        "SELECT c.display_name FROM native_delegations n
+        "SELECT c.display_name, r.owner FROM native_delegations n
          JOIN auto_admission_receipts r ON r.owner=json_extract(n.payload,'$.owner')
             AND r.request_id=n.request_id AND r.task_id=n.task_id AND r.state='admitted'
          JOIN desktop_profile_addresses a
@@ -1027,7 +1083,7 @@ pub(super) fn session_label(
             AND json_extract(CAST(r.canonical AS TEXT),'$.desktop_work.work') IS NOT NULL",
     )
     .ok()?
-    .query_row([child, instance, scope], |r| r.get(0))
+    .query_row([child, instance, scope], |r| Ok((r.get(0)?, r.get(1)?)))
     .ok()
 }
 
@@ -1046,6 +1102,11 @@ fn nom_session_bureau_exige_le_recu_courant() {
     "#).unwrap();
     let label = |instance, scope, name| session_label(&db, "c", instance, scope, name);
     let read = || label("i", "projet", "Agent (42)");
+    assert_eq!(
+        current_session(&db, "c", "i", "projet"),
+        Some(("Jack".into(), "op".into()))
+    );
+    assert_eq!(current_session(&db, "c", "ancienne", "projet"), None);
     assert_eq!(read().as_deref(), Some("Jack"));
     assert_eq!(label("i", "autre", "Agent"), None);
     assert_eq!(label("ancien", "projet", "Agent"), None);

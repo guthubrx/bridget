@@ -257,6 +257,9 @@ pub struct DesktopAddressRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopAddressOperation {
+    Discussion {
+        request: HumanThreadViewAction,
+    },
     PublishContact {
         address: String,
         revision: i64,
