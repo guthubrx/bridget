@@ -576,8 +576,15 @@ mod native151_sql_trace_tests {
 /// suspendu à son réveil.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
 
-// Une réservation confirmée réveille le lecteur des preuves. La notification
-// ne contient aucun ordre et ne donne aucun droit de remise.
+// Après une transition durable, demander au lecteur de relire son état.
+// Un seul signal en attente suffit pour toutes les missions. Le réveil ne
+// transporte aucun ordre et le contrôle périodique reste le filet de secours.
+fn notify_native_work(st: &DaemonState) {
+    if let Some(ready) = &st.result_slot_ready {
+        let _ = ready.try_send(());
+    }
+}
+
 fn wait_for_native_work(ready: &Receiver<()>, stop: &AtomicBool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(1);
     while !stop.load(Ordering::SeqCst) {
@@ -18017,6 +18024,8 @@ fn complete_remote_registration(st: &mut DaemonState, command_id: &str) {
             .register_connected(&record.lease, &record.lease.instance_id, unix_timestamp())
     {
         warn!("connexion worker natif non publiée: {error}");
+    } else {
+        notify_native_work(st);
     }
 }
 
