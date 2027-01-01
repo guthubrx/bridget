@@ -1161,3 +1161,56 @@ test('après redémarrage, attendre la preuve d’arrêt puis rouvrir une seule 
   assert.equal(b.started()[1][1].request_id,b.key)
   assert.equal(store.waiting.list(b.f.id).length,0)
 })
+
+test('départ direct : le contrôle du dernier tour passe avant le suivi et recouvre les droits',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.sim.awake=true
+  b.s.setPref('reprise',true)
+  const {bridge,workspace}=b.actions
+  const checks=[],calls=[]
+  const call=bridge.call
+  bridge.call=async(p,name,args,before,urgent)=>{
+    if(name==='bridget_task_status')checks.push([args.task_id,urgent])
+    return call(p,name,args,before)
+  }
+  bridge.catalogue=async()=>{calls.push('catalogue');return []}
+  workspace.head=async()=>{calls.push('head');return head}
+  let grant
+  bridge.authorize=()=>new Promise(resolve=>{grant=resolve})
+  const pending=b.send('Deux')
+  await until(()=>grant)
+  const before=checks.slice(),starts=b.started().length
+  grant({resumable:true})
+  await pending
+  assert.deepEqual(before,[[first.task,true]])
+  assert.equal(starts,1)
+  assert.deepEqual(calls,[])
+  assert.equal(checks.length,1)
+  assert.equal(b.started().at(-1)[0],'bridget_task_continue')
+})
+test('un refus de droits gagne même si la lecture du tour échoue',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.s.setPref('reprise',true)
+  b.actions.bridge.authorize=async()=>{throw Error('droits refusés')}
+  b.actions.bridge.call=async()=>{throw Error('lecture refusée')}
+  await assert.rejects(b.send('Deux'),/droits refusés/)
+  assert.equal(b.started().length,1)
+})
+test('une lecture anticipée d’un autre tour exige un contrôle frais avant de continuer',async t=>{
+  const b=bench(t),first=await b.send('Un')
+  await b.finish(first)
+  b.s.setPref('reprise',true)
+  const {bridge}=b.actions,call=bridge.call
+  let reads=0
+  bridge.call=async(p,name,args)=>{
+    const value=await call(p,name,args)
+    if(name==='bridget_task_status'&&++reads===1)return {...value,round:99,continuable:true}
+    return value
+  }
+  await b.send('Deux')
+  assert.equal(reads,2)
+  assert.equal(b.started().at(-1)[0],'bridget_auto_delegate')
+  assert.equal(b.started().at(-1)[1].resume_task_id,first.task)
+})
