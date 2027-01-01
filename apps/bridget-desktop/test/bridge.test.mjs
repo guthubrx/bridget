@@ -1726,7 +1726,7 @@ test('une notification collective reste distincte de la demande, y compris au re
   const timeout=setTimeout(()=>notify(null),2000)
   assert.deepEqual(await emitted,{thread,type:'text'})
   clearTimeout(timeout)
-  assert.deepEqual(read().details.collective,active)
+  assert.deepEqual(read().details.collective,{...active,channel:message_id.split(':')[1]})
   const waiting={phase:'working',ended:null,started:stamp+1000}
   const j=read(waiting)
   assert.equal(pendingStart(j),'Échange entre agents en cours')
@@ -1734,7 +1734,7 @@ test('une notification collective reste distincte de la demande, y compris au re
   assert.equal(j.details.turnObserved,undefined)
   assert.equal(read({...waiting,details:{turnObserved:true}}).details.collective,undefined)
   tracker.journal(randomUUID(),address,[{...notice,event:'turn_end',seq:8}])
-  assert.deepEqual(read().details.collective,active)
+  assert.deepEqual(read().details.collective,{...active,channel:message_id.split(':')[1]})
   tracker.journal(project,address,[{...notice,event:'turn_end',seq:8}])
   tracker.journal(project,address,[notice])
   assert.equal(read().details.collective.state,'ended')
@@ -1767,4 +1767,26 @@ test('origine du travail, réception seule et séparation de la consigne humaine
   assert.equal(terminalSource(direct,address,at,at).text,'Travaille pour Michel')
   assert.equal(terminalSource({...direct,event:'turn_end'},address,at,at),undefined)
   assert.equal(workSource({...direct,message_id},address),undefined)
+})
+
+test('les fils du Bureau utilisent le reçu de la session et ne font jamais avancer sa lecture',async()=>{
+  const {agentDiscussions}=await import('../main/agent-discussions.mjs')
+  const thread=randomUUID(),key=randomUUID(),child=randomUUID(),channel=randomUUID(),task=randomUUID(),project=randomUUID()
+  const job={child,key,thread,kind:'mission',task,project}
+  let current=key
+  const store={job:()=>job,getThread:()=>({project}),one:()=>({key:current})}
+  const actions=[]
+  const bridge={assert(){},call:async(p,action,q,check)=>{
+    assert.equal(q.profile,child)
+    check()
+    actions.push(q.operation.request.action)
+    assert.equal(q.operation.request.thread_id,channel)
+    if(q.operation.request.action==='show')return {thread_id:channel,status:'shown',members:[{agent_id:child,name:'Jack'}]}
+    return {thread_id:channel,status:'history_recent',entries:[{seq:5,created_at:7,body:'Accord',author_id:child}]}
+  }}
+  const open=()=>agentDiscussions(store,bridge,id=>({id}),{thread,key,channel,child:randomUUID()})
+  assert.deepEqual((await open()).entries,[{seq:5,body:'Accord',author:'Jack',at:7000}])
+  current=randomUUID()
+  await assert.rejects(open)
+  assert.deepEqual(actions,['show','history_recent'])
 })

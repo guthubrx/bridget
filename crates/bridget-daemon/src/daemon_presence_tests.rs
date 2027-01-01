@@ -15493,7 +15493,43 @@ fn held159_hold_alerte_fil() {
         profiles
             .rename_display_name(peer, "Michel", |_| false)
             .unwrap();
+        let earlier = now - crate::threads::WAKE_INJECTION_DEADLINE_SECS - 60;
+        for (index, protocol) in ["codex_app_server", "claude_stream_json", "acp"]
+            .iter()
+            .enumerate()
+        {
+            st.presences.get_mut("instance-1").unwrap().transport = (*protocol).into();
+            dispatch_thread_wakes(
+                &mut st,
+                earlier + index as i64,
+                Instant::now(),
+                &mut controls,
+            );
+            assert!(controls.is_empty());
+            let waiting: bool = st.store.connection().query_row(
+                "SELECT state='pending' AND reason='busy' AND generation=0 AND expires_at IS NULL
+                 FROM thread_wakes WHERE agent_id=?1 AND thread_id=?2",
+                [owner, thread], |r| r.get(0)).unwrap();
+            assert!(waiting);
+        }
+        let next = serde_json::from_value(serde_json::json!({"version":1,"request":{
+            "action":"post","thread_id":thread,"body":"seconde demande","notify":[owner],
+            "operation_id":Uuid::new_v4().to_string()
+        }}))
+        .unwrap();
+        let (second, _) = crate::threads::handle_with_change(
+            &st.store,
+            &DaemonDirectory { state: &st },
+            peer,
+            next,
+            now,
+        );
+        assert_eq!(second.result["status"], "posted");
         dispatch_thread_wakes(&mut st, now, Instant::now(), &mut controls);
+        assert!(controls.is_empty());
+        st.presences.get_mut("instance-1").unwrap().state = "connected".into();
+        dispatch_thread_wakes(&mut st, now, Instant::now(), &mut controls);
+        assert_eq!(controls.len(), 1);
     }
     assert!(execute_controls(controls).is_empty());
     let id = match read_control(&mut reader) {
@@ -15514,6 +15550,7 @@ fn held159_hold_alerte_fil() {
             let deadline = message.deadline_at.expect("échéance du tour");
             assert!((now as u64 + budget..=unix_now_secs() as u64 + budget).contains(&deadline));
             assert_eq!(message.thread_requester.as_deref(), Some("Michel"));
+            assert_eq!(message.thread_notice.as_ref().unwrap().through_seq, 2);
             assert!(message.thread_notice.is_some());
             assert_eq!(message.origin, Some(bridget_core::MessageOrigin::System));
             delivery_id

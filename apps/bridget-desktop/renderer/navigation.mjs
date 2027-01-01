@@ -1,3 +1,4 @@
+import {discussionList,startDiscussions} from './agent-discussions.mjs'
 import {projectDialog} from './project-dialog.mjs'
 import {checkInstructions} from './text-size.mjs'
 import {messageLabel} from './message-state.mjs'
@@ -774,6 +775,8 @@ export function navigation(){
       button('undoArchive','Undo2','Annuler','Rouvrir ce fil.', 'small outlined',undoArchiveState.threadId)+'</div>':''
 
     const bodyParts=[]
+    const discussions=discussionList()
+    if(discussions)bodyParts.push(['agent-discussions',discussions])
     if(mode==='labels'){
       const primary=primaryGroups(s.labels,s.agentLabels)
       const roots=topAgents()
@@ -1666,6 +1669,7 @@ export function peerAgentsForPalette(){
   return out
 }
 export function startNavigation(){
+  startDiscussions(navigation)
   readFolds()
   preview=previewAgents(nav(),id=>peers.get(id),withTerminal)
   inlineNames(nav(),{

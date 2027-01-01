@@ -12233,6 +12233,24 @@ fn dispatch_thread_wakes(
             );
             continue;
         }
+        // Ces transports rangent les messages ordinaires jusqu'à la fin du
+        // tour. Ne pas consommer les deux minutes de remise dans leur file.
+        // Le prochain passage relit les membres et le dernier numéro demandé.
+        if st.presences.get(&instance).is_some_and(|p| {
+            p.state == "busy"
+                && matches!(
+                    p.transport.as_str(),
+                    "codex_app_server" | "claude_stream_json" | "acp"
+                )
+        }) {
+            let _ = st.store.thread_wake_defer(
+                &candidate.thread_id,
+                &candidate.agent_id,
+                "busy",
+                now_secs,
+            );
+            continue;
+        }
         let generation = candidate.generation + 1;
         let departure = ThreadWakeDeparture {
             delivery_id: Uuid::new_v4().to_string(),

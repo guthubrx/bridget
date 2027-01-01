@@ -9,7 +9,7 @@ import { requireThat,uuid } from './validation.mjs'
 // Un pair n'offre aucun deuxième saut.
 const remote=new Set([
   'tree','archivedAgents','thread','messageBody','list','findMessages','steps','story','shownImages','publication','resultCatalogue','stepDetail','receipt','inspect','context','piece',
-  'inbox','questions','catalogue','directory','subagents','items','knowledge','searchKnowledge','source','suggest','iris',
+  'inbox','questions','catalogue','directory','subagents','agentDiscussions','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','missionDialogue','migrationPreview','limitInfo','profileMailbox','startConversation','fork','held','queueOffline','editThread','removeThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','uploadPart','changes','view','syncStatus',
   'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess',

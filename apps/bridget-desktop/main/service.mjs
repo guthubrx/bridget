@@ -1,3 +1,4 @@
+import {agentDiscussions} from './agent-discussions.mjs'
 import {collectiveTracker} from './collective-activity.mjs'
 import {missionPage} from './public-step.mjs'
 import {missionDialogue,missionProof} from './branches.mjs'
@@ -801,6 +802,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       requireThat(enabled(s,project(q.id),'bridget'),'Activez Bridget dans ce projet avant de reprendre la discussion.')
       return syncProfile(missionDialogue(s,q))
     },
+    agentDiscussions:q=>agentDiscussions(s,bridge,project,q),
     subagents:q=>{
       const read=q=>{
         if(!q.job)return bridge.subagents(project(q.id),q)
