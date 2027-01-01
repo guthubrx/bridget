@@ -3583,3 +3583,22 @@ for line in sys.stdin:
     assert!(path.exists());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn coordination_direct_preserves_private_instructions_and_tracked_messages() {
+    let mut m = BridgetMessage::new(
+        "00000000-0000-4000-8000-000000000001",
+        "ba987654-1234-4567-8765-123456789abc",
+        "  action\n",
+    );
+    m.id = "mcp-13-6b3653a1-1".into();
+    let rendered = super::prompt_for_with_private_instructions(&m, Some("individuel"));
+    assert!(
+        rendered.contains("individuel")
+            && rendered.contains("[Agent Bridget @A")
+            && rendered.ends_with(&m.body)
+    );
+    m.reply = true;
+    let tracked = super::prompt_for_with_private_instructions(&m, None);
+    assert!(tracked.contains(&m.id) && tracked.contains("automatiquement"));
+}

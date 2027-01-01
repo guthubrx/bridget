@@ -3137,7 +3137,7 @@ fn prompt_for_with_private_instructions(
     message: &BridgetMessage,
     instructions: Option<&str>,
 ) -> String {
-    let prompt = bridget_core::coordination::notice(message).unwrap_or_else(|| {
+    let prompt = bridget_core::coordination::notice(message).or_else(|| bridget_core::coordination::direct(message,false)).unwrap_or_else(|| {
         let response = if message.reply {
             "Bridget relaie automatiquement ta réponse finale. Aucun double envoi."
         } else {
