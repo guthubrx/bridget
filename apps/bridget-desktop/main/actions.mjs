@@ -66,13 +66,16 @@ function routeChoice(options={}){
 function queuedChoice(options,after=null,context=null){
   return {after,context,model:modelChoice(options),route:routeChoice(options)}
 }
-// L’accusé d’arrêt permet de dater une nouvelle consigne. Il ne prouve pas la fin du tour.
-function stopForTurn(job,stop){
-  const receipt=stop?.value
-  return job?.task&&job.child&&Number.isSafeInteger(job.details?.round)&&job.details.round>0&&
-    stop?.action==='bridget_task_cancel'&&!stop.priority&&stop.stage==='received'&&
-    receipt?.task_id===job.task&&receipt.child_agent_id===job.child&&receipt.round===job.details.round&&
-    ['cancelling','cancelled'].includes(receipt.status)
+// Seule la saisie peut reconnaître un arrêt en cours. La sortie de file
+// exige toujours le reçu concordant et la fin effective du tour.
+function stopForTurn(job,stop,pending=false){
+  if(!job?.task||!job.child||!Number.isSafeInteger(job.details?.round)||job.details.round<1)return false
+  if(!stop)return pending
+  if(stop.action!=='bridget_task_cancel'||stop.priority)return false
+  if(stop.stage==='emitted')return pending&&stop.payload?.task_id===job.task
+  const receipt=stop.value
+  return stop.stage==='received'&&receipt?.task_id===job.task&&receipt.child_agent_id===job.child&&
+    receipt.round===job.details.round&&['cancelling','cancelled'].includes(receipt.status)
 }
 function choiceMatches(choice,options){
   return !choice||(choice.route?choice.route===routeChoice(options):choice.model===modelChoice(options))
@@ -639,10 +642,11 @@ export class Actions {
       q.version===f.version&&(q.reviewRoute===true||files.length&&q.reviewPieces===true)&&!opts.machine,staleChoice)
     const nextChoice=changesModel(currentJob,opts)?queuedChoice(opts,currentJob.key,f.handoff):null
     const immediate=q.immediate
-    // Capturer le reçu avant la première attente. Une annulation ultérieure ne doit
+    // Dater la saisie avant la première attente. Une annulation ultérieure ne doit
     // jamais autoriser d’anciens messages à partir.
+    const cancelKey=currentJob&&currentJob.key+':cancel'
     const afterStop=currentJob&&!nextChoice&&!immediate&&!f.handoff&&!q.scope&&!store.waiting.has(f.id)&&
-      stopForTurn(currentJob,store.pref('action:'+currentJob.key+':cancel',null))
+      stopForTurn(currentJob,store.pref('action:'+cancelKey,null),this.decisions.has(cancelKey))
       ?{key:currentJob.key,task:currentJob.task,child:currentJob.child,round:currentJob.details.round}:null
     const checkImmediate=()=>{
       const active=this.control(store.thread(f.id))
@@ -661,11 +665,16 @@ export class Actions {
     const supplement=q.supplement
     const checkSupplement=()=>{
       const active=this.control(store.thread(f.id))
+      // Le clic peut précéder la mise à jour du bouton Arrêter.
+      const stopping=afterStop&&active?.id===afterStop.key&&active.requested&&
+        supplement===JSON.stringify([afterStop.key,afterStop.task,afterStop.round,afterStop.child])
       requireThat(!immediate&&!held&&!delegating&&!beforeStop&&!q.scope&&f.handoff==null&&
-        q.version===store.getThread(f.id).version&&active?.supplement===supplement,
+        q.version===store.getThread(f.id).version&&(active?.supplement===supplement||stopping),
         'La réponse ou le brouillon a changé. Relisez le fil avant d’envoyer.')
       // Un ancien onglet peut encore proposer un guidage pour ce tour.
-      return active.queueOnly?null:active.id
+      // Un autre niveau d’effort ou dossier ne s’applique qu’au prochain tour.
+      if(active.queueOnly||currentJob&&routeChoice(currentJob.payload.options)!==routeChoice(opts))return null
+      return active.id
     }
     if(supplement)checkSupplement()
     const enqueue=async (pendingTask,pendingTurn)=>{
@@ -1383,6 +1392,8 @@ export class Actions {
     const expected=choice?.afterStop
     const sameStop=expected&&expected.key===last?.key&&expected.task===last.task&&expected.child===last.child&&
       expected.round===last.details.round&&stopForTurn(last,stop)
+    // La fin peut arriver avant le reçu. intervene réexamine la file en sortant.
+    if(!force&&expected&&expected.key===last?.key&&this.decisions.has(last.key+':cancel'))return
     if(!force&&expected&&!sameStop){
       store.waiting.mark(row.id,'held','La session a changé. Vérifiez le message avant de l’envoyer.')
       this.emit({type:'text',thread})
