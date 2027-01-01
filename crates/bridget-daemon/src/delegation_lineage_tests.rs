@@ -1360,6 +1360,28 @@ fn delegation149_cancel_rejeu_mismatch_etats_et_plafond() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn descendants_index_applique_a_chaque_niveau() {
+    let dir = temp_dir("descendants-index");
+    let store = open_store(&dir.join("store.sqlite"));
+    let plan = store
+        .test_connection()
+        .prepare(&format!("EXPLAIN QUERY PLAN {DESCENDANTS_SQL}"))
+        .unwrap()
+        .query_map(["racine"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    // L'ancrage et la descente doivent tous deux chercher le parent par clé.
+    let lookups = plan
+        .iter()
+        .filter(|line| line.contains("SEARCH ") && line.contains("native_delegations_parent"))
+        .count();
+    assert!(lookups >= 2, "{plan:?}");
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn delegation149_parent_lineage_profondeur_et_descendants() {
     let dir = temp_dir("profondeur-parent");
     let path = dir.join("store.sqlite");
