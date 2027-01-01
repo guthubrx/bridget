@@ -1,3 +1,4 @@
+import {terminalSource} from './work-source.mjs'
 import {legacyTerminal,terminalProgress} from './terminal-presence.mjs'
 import {publicActivity} from './public-activity.mjs'
 import {missionPage,reference,lookup,readReference,publishedFields,changeInfo} from './public-step.mjs'
@@ -263,7 +264,9 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     if((!context.identity||context.earlier)&&start>1){
       data.earlier=remember(bridge,{key,identity,next:1,stop:start,earlier:true})
     }
-    context={...context,identity,human,earlier:false}
+    const last=entries.at(-1)
+    const source=last?terminalSource(last,address,Date.now(),journalTime(last.ts)):context.source
+    context={...context,identity,human,earlier:false,source}
     if(!stop){
       data.live=true
       data.state=more?'catchingUp':busy&&human?'working':busy?'starting':'idle'
@@ -281,6 +284,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
         }
         if(!data.activity)data.activity=human.activity||human.plan||undefined
       }
+      if(!more&&!data.partial&&source?.until>Date.now()&&!human)data.activity=source.text
     }
   }
   // Un contrôle sans nouveauté ne doit pas épuiser le cache des autres

@@ -1,20 +1,24 @@
+import {workSource} from './work-source.mjs'
 import {uuid} from './validation.mjs'
 import {journalTime} from './contact-history.mjs'
 
 // Une notification de fil n'est jamais un reçu de la demande humaine.
-// Seuls l'état et l'heure peuvent quitter le service. Aucun texte du groupe.
+// Seuls le nom vérifié, l'état et l'heure peuvent quitter le service. Aucun texte du groupe.
 export function collectiveSignal(entry,address,now){
   if(!entry||!uuid(address)||entry.payload?.private||entry.payload?.expired)return
+  const source=workSource(entry,address)
+  if(source?.receiptOnly)return
+  const origin=source?{name:source.name,collective:source.collective}:{}
   const parts=typeof entry.message_id==='string'?entry.message_id.split(':'):[]
-  if(parts.length!==4||parts[0]!=='thread-notice'||!uuid(parts[1])||
-      parts[2]!==address||!/^[1-9]\d*$/.test(parts[3]))return
+  if(!source&&(parts.length!==4||parts[0]!=='thread-notice'||!uuid(parts[1])||
+      parts[2]!==address||!/^[1-9]\d*$/.test(parts[3])))return
   const at=journalTime(entry.ts)
   if(!at||at>now+5000||now-at>1800000)return
   // Le lanceur écrit turn_start avant la remise, même si celle-ci échoue.
-  if(entry.event==='prompt_dispatched'&&entry.payload?.from!=='bridget')return
-  if(['prompt_dispatched','update','reasoning'].includes(entry.event))return {state:'active',at}
-  if(entry.event==='turn_end')return {state:'ended',at}
-  if(entry.event==='error')return {state:'stopped',at}
+  if(!source&&entry.event==='prompt_dispatched'&&entry.payload?.from!=='bridget')return
+  if(['prompt_dispatched','update','reasoning'].includes(entry.event))return {state:'active',at,...origin}
+  if(entry.event==='turn_end')return {state:'ended',at,...origin}
+  if(entry.event==='error')return {state:'stopped',at,...origin}
 }
 
 // Les journaux lus pour la demande suffisent pendant un tour. Au repos,
@@ -27,7 +31,7 @@ export function collectiveTracker(bridge,store,emit){
     if(entry&&(!Number.isSafeInteger(entry.seq)||entry.seq<view.seq))return
     if(entry)view.seq=entry.seq
     const signal=collectiveSignal(entry,view.address,Date.now())
-    if(view.signal?.state===signal?.state){view.signal=signal;return}
+    if(view.signal?.state===signal?.state&&view.signal?.name===signal?.name&&view.signal?.collective===signal?.collective){view.signal=signal;return}
     view.signal=signal
     emit({type:'text',thread:view.thread})
   }
