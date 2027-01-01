@@ -12408,6 +12408,19 @@ fn task_journal_with_worker_observation(
     serde_json::to_value(&excerpt).map_err(|_| "store_unavailable".into())
 }
 
+// Lecture du mandat courant sans reconstruire le catalogue des fournisseurs.
+// Ce renseignement ne vaut pas autorisation de mutation : Continue et Delegate
+// vérifient à nouveau le mandat au moment de leur admission.
+fn desktop_full_access(st: &DaemonState, owner: &str, instance: &str) -> bool {
+    st.presences
+        .get(instance)
+        .is_some_and(|p| p.transport == "operator")
+        && matches!(
+            parent_fact(st, owner, instance, None, None),
+            Ok(Some(fact)) if bridget_transport::protocol::operator_has_full_access(&fact)
+        )
+}
+
 fn status_with_worker_observation(
     conn: &str,
     request: &NativeDelegationRequest,
@@ -17824,7 +17837,16 @@ fn handle_locked_with_remote_proof(
             if !can_own_task(st, &task, &owner, &instance)? {
                 return Err("task_unavailable".into());
             }
-            current_task_view(st, &task, true)
+            let mut view = current_task_view(st, &task, true)?;
+            if task.owner == owner
+                && task.owner_instance == instance
+                && desktop_full_access(st, &owner, &instance)
+            {
+                view["desktop_access_v1"] = json!({
+                    "operator_grant":"full", "resume_task_id":true, "desktop_duration_v1":true
+                });
+            }
+            Ok(view)
         }
         NativeDelegationRequest::TaskJournal { .. } => Err("invalid_request".into()),
         NativeDelegationRequest::ReleaseIdle {

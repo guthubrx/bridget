@@ -13307,3 +13307,13 @@ fn inc551a7f3c_exact_confinement_diagnostic_survives_projection() {
         "unknown"
     );
 }
+
+#[test]
+fn disponibilite_native_signalee_sans_attendre_la_releve() {
+    for idle in [false, true] {
+        assert_eq!(relay_interval(true, false, idle), Duration::ZERO);
+        assert_eq!(relay_interval(false, true, idle), Duration::ZERO);
+    }
+    assert_eq!(relay_interval(false, false, false), Duration::from_secs(2));
+    assert_eq!(relay_interval(false, false, true), Duration::from_secs(30));
+}

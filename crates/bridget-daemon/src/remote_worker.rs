@@ -6080,6 +6080,7 @@ struct WorkerRuntime {
     view_files: BTreeMap<String, PendingViewFile>,
     view_file_audits: BTreeMap<String, ViewFileAudit>,
     deterministic_gates: BTreeMap<String, PendingDeterministicGate>,
+    native_ready_pending: bool,
     last_maintenance: Instant,
     last_collection: Instant,
     last_session_collection: Option<Instant>,
@@ -8598,6 +8599,7 @@ impl WorkerRuntime {
             view_files: BTreeMap::new(),
             view_file_audits: BTreeMap::new(),
             deterministic_gates: BTreeMap::new(),
+            native_ready_pending: false,
             last_maintenance: Instant::now() - Duration::from_secs(1),
             last_session_collection: None,
             last_collection: Instant::now() - Duration::from_secs(10),
@@ -10227,6 +10229,8 @@ impl WorkerRuntime {
                 persisted.map_err(refuse)?;
             } else if native_ready && !receipt.native_ready {
                 self.store.native_status(command, false).map_err(refuse)?;
+                // Le maître attend cette preuve pour terminer l’inscription.
+                self.native_ready_pending = true;
             }
             return Ok(Self::observation_native(
                 receipt.phase,
@@ -11665,6 +11669,16 @@ fn unexpected_frame_diagnostic235(
         "epoch_matches":epoch_matches,"shape_valid":shape_valid,"refusal":refusal})
 }
 
+fn relay_interval(ready: bool, blob_published: bool, idle: bool) -> Duration {
+    if ready || blob_published {
+        Duration::ZERO
+    } else if idle {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
 /// Client technique supervisé par l'unité existante. Une reconnexion ne détruit
 /// ni processus relâché ni reçu ; seuls les permis en mémoire sont abandonnés.
 pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
@@ -12023,17 +12037,13 @@ pub fn run_worker(config: WorkerRuntimeConfig) -> Result<(), String> {
                 idle.last_blob_probe = Instant::now();
                 blob_published = idle.open_blob_paths.iter().any(|path| path.exists());
             }
-            let relay_interval = match &relay_idle_state {
-                _ if blob_published => Duration::ZERO,
-                Some(idle)
-                    if idle.mutation_seq == relay_seq
-                        && idle.next_retry.is_none_or(|at| relay_now < at) =>
-                {
-                    Duration::from_secs(30)
-                }
-                _ => Duration::from_secs(2),
-            };
-            if last_relay.elapsed() >= relay_interval {
+            // Une seule relève anticipée par groupe de nouveaux démarrages.
+            // Garder les mêmes reçus, la déduplication et la cadence au repos.
+            let ready = std::mem::take(&mut runtime.native_ready_pending);
+            let idle = relay_idle_state.as_ref().is_some_and(|idle| {
+                idle.mutation_seq == relay_seq && idle.next_retry.is_none_or(|at| relay_now < at)
+            });
+            if last_relay.elapsed() >= relay_interval(ready, blob_published, idle) {
                 let mut sent_any = false;
                 let next_retry_after;
                 let open_blob_paths;

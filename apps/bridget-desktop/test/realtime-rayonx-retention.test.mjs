@@ -407,7 +407,8 @@ test('les délais de préparation et de file ont la même clé, sans texte ni ch
   const tracer=new Tracer({dir:':memory:'}),key=randomUUID()
   const details={editorMs:40,preparationMs:10,text:'Ne jamais conserver ce texte',path:'/privé/image.png'}
   tracer.recordSubmission(key,'queued',details)
-  tracer.recordSubmission(key,'submitted',{preparationMs:80,queuedMs:700,rightsMs:33,statusMs:20,routingMs:'privé'})
+  tracer.recordSubmission(key,'submitted',{preparationMs:80,queuedMs:700,rightsMs:33,statusMs:20,routingMs:'privé',statusAccess:true})
+  assert.equal(tracer.spans.at(-1).statusAccess,true)
   const {rightsMs,statusMs,routingMs}=tracer.spans.at(-1)
   assert.deepEqual([rightsMs,statusMs,routingMs],[33,20,undefined])
   tracer.recordSubmission('clé invalide','submitted',details)

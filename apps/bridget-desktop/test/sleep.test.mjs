@@ -1322,3 +1322,46 @@ test('une saisie pendant le contrôle initial de l’arrêt ne guide pas le trav
   await until(()=>b.started().length===2)
   assert.equal(b.started()[1][1].request_id,key)
 })
+
+for(const incident of ['aucun','ancien service','autre tâche','autre tour','autre agent','droit retiré','liaison remplacée']){
+  test('le statut du tour renseigne le droit courant, sans le conserver : '+incident,async t=>{
+    const b=bench(t)
+    b.sim.extra={round:1}
+    const first=await b.send('Un')
+    await b.finish(first)
+    b.sim.awake=true
+    const s=b.s,p=s.must('projects',b.f.project)
+    s.setPref('reprise',true)
+    s.setPref('launch',{time:Date.now()})
+    const link={project:p,opened:Date.now()-10000},bridge=new Bridge({store:s,emit:()=>{}})
+    bridge.links.set(p.identity,link)
+    const calls=[]
+    const call=b.actions.bridge.call
+    bridge.call=async(project,name,args)=>{
+      calls.push(name)
+      if(name==='bridget_capabilities')return {operator_grant:'none'}
+      const result=await call(project,name,args)
+      if(name!=='bridget_task_status')return result
+      if(incident==='ancien service')return result
+      if(incident==='autre tâche')result.task_id=randomUUID()
+      if(incident==='autre tour')result.round++
+      if(incident==='autre agent')result.child_agent_id=randomUUID()
+      if(incident==='liaison remplacée')bridge.links.set(p.identity,{project:p})
+      result.desktop_access_v1={operator_grant:incident==='droit retiré'?'none':'full',resume_task_id:true,desktop_duration_v1:true}
+      return result
+    }
+    b.actions.bridge=bridge
+    if(incident==='aucun'){
+      await b.send('Deux')
+      assert.deepEqual(calls,['bridget_task_status','bridget_task_continue'])
+      assert.equal(b.started().length,2)
+      bridge.links.clear()
+      await assert.rejects(bridge.authorize(p,{access:'edit'}),/droit/)
+      assert.equal(calls.at(-1),'bridget_capabilities')
+    }else{
+      await assert.rejects(b.send('Deux'),/droit/)
+      assert.equal(b.started().length,1)
+      assert.equal(calls.at(-1),'bridget_capabilities')
+    }
+  })
+}
