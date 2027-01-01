@@ -29507,3 +29507,61 @@ fn spec382_contact_read_only_publishes_the_current_route() {
     state.conn_instances.remove("conn-1");
     assert!(native_delegation::contact_presence(&state, child).is_none());
 }
+
+#[test]
+fn refus_agent_id_deja_connecte_sans_doublon_et_avec_guidage() {
+    let (mut st, config) = state_with_registered_agent("refus_agent_id_pris");
+    let existing_id = st.presences["instance-1"].name.clone();
+    st.presences.get_mut("instance-1").unwrap().host = "monordinateur".into();
+    st.presences.get_mut("instance-1").unwrap().mode = Some(PresenceMode::Cli);
+
+    let reply = handle_register(
+        "conn-2",
+        "antigravity".into(),
+        Some(existing_id.clone()),
+        Some("monordinateur".into()),
+        Some("claude_pty".into()),
+        Some(PresenceMode::Cli),
+        None,
+        Some("macOS".into()),
+        Some("instance-2".into()),
+        Some("82.GS3D".into()),
+        false,
+        None,
+        &mut st,
+    );
+
+    let DaemonToWrapper::Nack { reason, .. } = reply else {
+        panic!("Nack attendu sur agent_id déjà connecté, reçu : {reply:?}");
+    };
+    assert!(
+        reason.contains(&format!("agent_id déjà connecté: {existing_id}")),
+        "motif machine manquant : {reason}"
+    );
+    assert!(
+        reason.contains("monordinateur"),
+        "hôte détenteur manquant : {reason}"
+    );
+    assert!(
+        reason.contains("cette demande d'enregistrement"),
+        "portée manquante : {reason}"
+    );
+    assert!(
+        reason.contains("les autres sessions restent disponibles"),
+        "travaux indépendants manquants : {reason}"
+    );
+
+    // Le wrapper ne doit pas doubler le préfixe « enregistrement refusé: ».
+    let formatted = crate::wrapper::format_register_nack(reason);
+    assert!(
+        !formatted.contains("enregistrement refusé: enregistrement refusé:"),
+        "préfixe en double détecté : {formatted}"
+    );
+    assert_eq!(
+        crate::wrapper::format_register_nack("cause brute".into()),
+        "enregistrement refusé: cause brute"
+    );
+
+    drop(st);
+    let _ = std::fs::remove_file(config.db_path);
+}

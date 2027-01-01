@@ -3024,8 +3024,16 @@ pub(crate) fn connect_and_register_at(
             send_thread_notice_capability(&mut writer);
             Ok((reader, writer, agent_id))
         }
-        DaemonToWrapper::Nack { reason, .. } => Err(format!("enregistrement refusé: {}", reason)),
+        DaemonToWrapper::Nack { reason, .. } => Err(format_register_nack(reason)),
         other => Err(format!("réponse inattendue: {:?}", other)),
+    }
+}
+
+pub(crate) fn format_register_nack(reason: String) -> String {
+    if reason.starts_with("enregistrement refusé:") {
+        reason
+    } else {
+        format!("enregistrement refusé: {reason}")
     }
 }
 
