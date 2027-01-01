@@ -4511,6 +4511,25 @@ fn spawn_reader(lines: SourceLines, context: ReaderContext) -> thread::JoinHandl
                         },
                     );
                 }
+                Some("turn/plan/updated") => {
+                    let message = active_detail
+                        .lock()
+                        .recover_poison()
+                        .as_ref()
+                        .filter(|a| a.turn_id.is_some() && source_matches_active_turn(a, &value))
+                        .map(|a| a.message_id.clone());
+                    if let Some(message) = message
+                        && let Some(rows) = value.pointer("/params/plan").filter(|v| v.is_array())
+                    {
+                        record_or_terminal(
+                            &journal,
+                            &observations,
+                            "update",
+                            Some(&message),
+                            json!({"kind":"plan","text":"Mise à jour du plan","active_step":crate::journal::active_plan_title(rows,"step")}),
+                        );
+                    }
+                }
                 Some("item/plan/delta") => {
                     if let Some(delta) = value
                         .pointer("/params/delta")

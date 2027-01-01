@@ -3344,6 +3344,7 @@ fn record_tool_uses_from_assistant(
                 "kind": crate::act_kind::pilot_kind_str(crate::JournalUpdateKind::Tool),
                 "text": name,
                 "tool": name,
+                "public_title": crate::journal::tool_caption(name,&input),
                 "detail": detail,
             }),
         );

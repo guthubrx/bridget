@@ -2476,12 +2476,37 @@ fn bounded_transcript_text(text: &str) -> String {
     text.chars().take(INJECTED_BODY_MAX_CHARS).collect()
 }
 
+// Lier le début et la fin par identifiant, sans publier ni paramètres,
+// ni sorties privées. La fin ne constitue jamais une saisie humaine.
+fn transcript_tool(block: &serde_json::Value, start: bool) -> Option<serde_json::Value> {
+    use bridget_transport::journal::{public_label, tool_caption};
+    let (kind, key) = if start {
+        ("tool_use", "id")
+    } else {
+        ("tool_result", "tool_use_id")
+    };
+    if block["type"] != kind {
+        return None;
+    }
+    let id = public_label(&block[key])?;
+    if start {
+        let name = public_label(&block["name"])?;
+        let caption = tool_caption(name, &block["input"]);
+        Some(
+            serde_json::json!({"kind":"tool","status":"started","item_id":id,"tool":name,"text":name,"public_title":caption}),
+        )
+    } else {
+        Some(
+            serde_json::json!({"kind":"tool","item_id":id,"status":if block["is_error"]==true{"failed"}else{"completed"}}),
+        )
+    }
+}
+
 /// Traduit une ligne du transcript Claude dans le vocabulaire déjà rendu par
 /// attach : `turn_start {from:"human"}` pour une saisie humaine, `update
 /// {kind:"text"}` pour le texte assistant, `turn_end` à la fin du tour. Les
-/// messages remis par Bridget (corps commençant par 💬) et les résultats
-/// d'outils ne sont pas rejoués : les premiers sont déjà journalisés à la
-/// remise, les seconds ne sont pas des tours. O(taille de la ligne).
+/// messages remis par Bridget sont déjà journalisés à la remise. Les
+/// résultats d'outils ferment une opération sans ouvrir de tour.
 fn claude_transcript_journal_events(line: &str) -> Vec<TranscriptJournalEvent> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return Vec::new();
@@ -2505,7 +2530,16 @@ fn claude_transcript_journal_events(line: &str) -> Vec<TranscriptJournalEvent> {
         Some("user") => {
             let text = transcript_text_blocks(content).join("\n");
             let text = text.trim();
-            if text.is_empty() || text.starts_with('💬') {
+            if text.is_empty() {
+                return content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| transcript_tool(b, false))
+                    .map(|payload| ("update", message_id.clone(), payload))
+                    .collect();
+            }
+            if text.starts_with('💬') {
                 return Vec::new();
             }
             vec![(
@@ -2515,17 +2549,27 @@ fn claude_transcript_journal_events(line: &str) -> Vec<TranscriptJournalEvent> {
             )]
         }
         Some("assistant") => {
-            let mut events: Vec<TranscriptJournalEvent> = transcript_text_blocks(content)
-                .into_iter()
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| {
-                    (
+            let mut events = Vec::new();
+            for block in content
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(content))
+            {
+                if let Some(payload) = transcript_tool(block, true) {
+                    events.push(("update", message_id.clone(), payload));
+                } else if let Some(text) = block.as_str().or_else(|| {
+                    (block["type"] == "text")
+                        .then(|| block["text"].as_str())
+                        .flatten()
+                }) && !text.trim().is_empty()
+                {
+                    events.push((
                         "update",
                         message_id.clone(),
-                        serde_json::json!({"kind": "text", "text": bounded_transcript_text(&text)}),
-                    )
-                })
-                .collect();
+                        serde_json::json!({"kind":"text","text":bounded_transcript_text(text)}),
+                    ));
+                }
+            }
             if message
                 .get("stop_reason")
                 .and_then(serde_json::Value::as_str)
@@ -8849,16 +8893,19 @@ mod transcript_journal_tests {
             claude_transcript_journal_events(bridget).is_empty(),
             "remise Bridget déjà journalisée"
         );
-        assert!(
-            claude_transcript_journal_events(tool).is_empty(),
-            "résultat d'outil : pas un tour"
-        );
+        let result = claude_transcript_journal_events(tool);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "update");
+        assert_eq!(result[0].2["status"], "completed");
+        assert!(!result[0].2.to_string().contains("sortie"));
         let answer = claude_transcript_journal_events(assistant);
-        assert_eq!(answer.len(), 2);
+        assert_eq!(answer.len(), 3);
         assert_eq!(answer[0].0, "update");
         assert_eq!(answer[0].2["kind"], "text");
         assert_eq!(answer[0].2["text"], "Réponse");
-        assert_eq!(answer[1].0, "turn_end");
+        assert_eq!(answer[1].2["item_id"], result[0].2["item_id"]);
+        assert_eq!(answer[1].2["status"], "started");
+        assert_eq!(answer[2].0, "turn_end");
         assert!(claude_transcript_journal_events(sidechain).is_empty());
         assert!(claude_transcript_journal_events("pas du json").is_empty());
     }

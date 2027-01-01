@@ -1088,6 +1088,50 @@ fn civil_time(seconds: i64) -> (i64, u32, u32, i64, i64, i64) {
     )
 }
 
+// Le journal transporte uniquement le libellé public prévu par le client.
+// Ni le texte libre du tour, ni les sorties, ni les arguments de commande.
+pub fn public_label(value: &Value) -> Option<&str> {
+    use bridget_core::secret_filter::{SecretFilterMode, SecretFilterOutcome, filter_secrets};
+    let label = value.as_str()?.trim();
+    (!label.is_empty()
+        && label.len() <= 640
+        && label.chars().count() <= 160
+        && !label.chars().any(char::is_control)
+        && matches!(
+            filter_secrets(label, SecretFilterMode::Reject),
+            SecretFilterOutcome::Clean
+        ))
+    .then_some(label)
+}
+
+pub fn active_plan_title<'a>(rows: &'a Value, field: &str) -> Option<&'a str> {
+    let mut active = rows
+        .as_array()?
+        .iter()
+        .filter(|row| matches!(row["status"].as_str(), Some("in_progress" | "inProgress")));
+    let entry = active.next()?;
+    if active.next().is_some() {
+        return None;
+    }
+    public_label(&entry[field])
+}
+
+pub fn tool_caption(name: &str, input: &Value) -> Option<String> {
+    let label = match name {
+        "Bash" | "Agent" | "Task" => public_label(&input["description"]),
+        "TaskCreate" | "TaskUpdate" => {
+            public_label(&input["activeForm"]).or_else(|| public_label(&input["subject"]))
+        }
+        "TodoWrite" => active_plan_title(&input["todos"], "activeForm")
+            .or_else(|| active_plan_title(&input["todos"], "content")),
+        "run_command" | "read_file" | "edit_file" | "write_file" | "call_mcp_tool"
+        | "invoke_subagent" => public_label(&input["toolSummary"]),
+        "update_steps" => active_plan_title(&input["steps"], "title"),
+        _ => None,
+    };
+    label.map(str::to_owned)
+}
+
 #[cfg(test)]
 #[path = "journal_tests.rs"]
 mod tests;
