@@ -13730,6 +13730,7 @@ fn project_sender(st: &DaemonState, message: &mut bridget_core::BridgetMessage) 
             _ => "un conseiller de l’utilisateur".to_string(),
         });
     }
+    bridget_core::coordination::project_rules(message);
 }
 
 /// Un agent choisit son nom ; il ne peut pas y prendre l'autorité de l'utilisateur.
@@ -15303,6 +15304,7 @@ fn handle_idempotent_send_with_result_authority(
     message.thread_notice = None;
     message.thread_display_title = None;
     message.thread_requester = None;
+    message.direct_rules = None;
     // Un client négocié sans identité propre parle comme humain, comme sur le
     // chemin de contrôle : l'étiquette humaine n'est pas une identité d'agent
     // que l'on emprunte. Toute autre attribution exige une preuve.

@@ -51,7 +51,8 @@ pub fn direct_sender(m: &BridgetMessage) -> Option<String> {
         || m.reply
         || m.in_reply_to.is_some()
         || m.intent.is_some()
-        || m.cross_project_reason.is_some()
+        // Le motif interprojets reste sur le message canonique. Le contrôle
+        // d'accès et les avertissements sont traités avant la présentation.
         || m.desktop_thread.is_some()
         || m.thread_notice.is_some()
         || m.thread_display_title.is_some()
@@ -79,14 +80,64 @@ pub const DIRECT_RULE: &str =
     "Agis si demandé, sans accusé. Mission native : résultat final automatique.";
 pub const INTERACTIVE_RULE: &str = "Agis si demandé, sans accusé. Réponse via bridget_send.";
 
-pub fn direct(m: &BridgetMessage, interactive: bool) -> Option<String> {
+/// Le serveur choisit les consignes à chaque remise, y compris pour un
+/// terminal déjà lancé. L'adresse est toujours reconstruite localement.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectRules {
+    version: u8,
+    managed: String,
+    interactive: String,
+}
+
+pub fn project_rules(m: &mut BridgetMessage) {
+    m.direct_rules = direct_sender(m).map(|_| {
+        Box::new(DirectRules {
+            version: 1,
+            managed: DIRECT_RULE.into(),
+            interactive: INTERACTIVE_RULE.into(),
+        })
+    });
+}
+
+pub fn direct_header(m: &BridgetMessage, interactive: bool) -> Option<String> {
     let sender = direct_sender(m)?;
-    let rule = if interactive {
-        INTERACTIVE_RULE
-    } else {
-        DIRECT_RULE
+    let rule = m
+        .direct_rules
+        .as_deref()
+        .filter(|rules| rules.version == 1)
+        .map(|rules| {
+            if interactive {
+                rules.interactive.as_str()
+            } else {
+                rules.managed.as_str()
+            }
+        })
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+        .unwrap_or(if interactive {
+            INTERACTIVE_RULE
+        } else {
+            DIRECT_RULE
+        });
+    Some(format!("[Agent Bridget {sender}] {rule}"))
+}
+
+pub fn direct(m: &BridgetMessage, interactive: bool) -> Option<String> {
+    let header = direct_header(m, interactive)?;
+    Some(format!("{header}\n{}", m.body))
+}
+
+/// Ne pas réattribuer au clavier une remise déjà inscrite dans le journal.
+pub fn is_direct_prompt(text: &str) -> bool {
+    let Some((code, _)) = text
+        .strip_prefix("[Agent Bridget ")
+        .and_then(|s| s.split_once("] "))
+    else {
+        return false;
     };
-    Some(format!("[Agent Bridget {sender}] {rule}\n{}", m.body))
+    code.len() == 43
+        && code.starts_with("@A")
+        && code.as_bytes()[2].is_ascii_digit()
+        && expand_address(code.to_owned()).is_ok()
 }
 
 pub const GRAPH_PREFIX_LEN: usize = 12;
@@ -242,6 +293,40 @@ mod tests {
     }
 
     #[test]
+    fn coordination_direct_interprojet_suit_le_serveur_sans_changer_le_recu() {
+        let mut original = ordinary();
+        original.cross_project_reason = Some("Motif réservé au contrôle".into());
+        let canonical = serde_json::to_value(&original).unwrap();
+        assert!(canonical.get("direct_rules").is_none());
+        let mut delivered = original.clone();
+        project_rules(&mut delivered);
+        let mut wire = serde_json::to_value(&delivered).unwrap();
+        wire["direct_rules"]["interactive"] = serde_json::json!("Nouvelle consigne de remise.");
+        let changed: BridgetMessage = serde_json::from_value(wire.clone()).unwrap();
+        let text = direct(&changed, true).unwrap();
+        assert!(text.contains("Nouvelle consigne") && text.ends_with(&original.body));
+        assert!(is_direct_prompt(&text));
+        assert!(!is_direct_prompt("[Agent Bridget @A123] texte"));
+        assert!(!text.contains("Motif réservé"));
+        assert!(direct(&changed, false).unwrap().contains(DIRECT_RULE));
+        assert!(crate::wrap_envelope(&changed).contains("Nouvelle consigne"));
+        for (field, invalid) in [
+            ("version", serde_json::json!(2)),
+            ("interactive", serde_json::json!("x\ny")),
+        ] {
+            let mut bad = wire.clone();
+            bad["direct_rules"][field] = invalid;
+            let bad: BridgetMessage = serde_json::from_value(bad).unwrap();
+            assert!(direct(&bad, true).unwrap().contains(INTERACTIVE_RULE));
+        }
+        delivered.direct_rules = None;
+        assert_eq!(serde_json::to_value(&delivered).unwrap(), canonical);
+        delivered.reply = true;
+        project_rules(&mut delivered);
+        assert!(delivered.direct_rules.is_none());
+    }
+
+    #[test]
     fn coordination_direct_is_scoped_and_preserves_every_byte() {
         let m = ordinary();
         let saved = m.clone();
@@ -259,7 +344,6 @@ mod tests {
             |v| v.origin = Some(MessageOrigin::Human),
             |v| v.origin = Some(MessageOrigin::System),
             |v| v.in_reply_to = Some("parent".into()),
-            |v| v.cross_project_reason = Some("coordination".into()),
             |v| v.intent = Some(MessageIntent::StoreOnly),
             |v| v.intent = Some(MessageIntent::InterruptAndStart),
             |v| v.references.push("urgent".into()),
