@@ -10520,9 +10520,45 @@ fn handle_register_with_channel(
             log::warn!("enregistrement refusé pour {}: {}", conn_id, e);
             DaemonToWrapper::Nack {
                 id: "register".to_string(),
-                reason: format!("enregistrement refusé: {}", e),
+                reason: format_register_refusal(state, &e),
             }
         }
+    }
+}
+
+fn format_register_refusal(
+    state: &DaemonState,
+    error: &bridget_core::router::RouterError,
+) -> String {
+    match error {
+        bridget_core::router::RouterError::AgentIdTaken(taken_id) => {
+            if let Some(presence) = state.presences.values().find(|p| p.name == *taken_id) {
+                let host = if presence.host.is_empty() {
+                    "hôte inconnu"
+                } else {
+                    presence.host.as_str()
+                };
+                let mode = presence
+                    .mode
+                    .map(|m| format!(", mode={}", m.as_str()))
+                    .unwrap_or_default();
+                let location = presence
+                    .location
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(|value| format!(", emplacement={value}"))
+                    .unwrap_or_default();
+                format!(
+                    "enregistrement refusé: {error} (portée : cette demande d'enregistrement ; session déjà active sur {host}, type={}, état={}{mode}{location}). Vérifiez si un ancien terminal ou wrapper tourne encore sur {host} et fermez-le avant de relancer ; les autres sessions restent disponibles.",
+                    presence.agent_type, presence.state
+                )
+            } else {
+                format!(
+                    "enregistrement refusé: {error} (portée : cette demande d'enregistrement ; détails de présence indisponibles). Vérifiez les sessions actives avec « bridget who --all » avant de relancer ; les autres sessions restent disponibles."
+                )
+            }
+        }
+        _ => format!("enregistrement refusé: {error}"),
     }
 }
 

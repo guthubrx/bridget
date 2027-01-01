@@ -11,18 +11,28 @@
 use std::io::{self, IsTerminal};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Protocole publié dans la présence : nomme le canal réel, jamais tmux.
 pub(crate) const PROTOCOL: &str = "claude_pty";
 
 /// Période de la boucle de signaux (taille de fenêtre, arrêt demandé).
 const SIGNAL_TICK: Duration = Duration::from_millis(50);
+
+/// Délais bornés après perte du terminal (`SIGHUP`/EOF) ou `SIGTERM` reçu sur le wrapper :
+/// évite qu'un fournisseur bloqué en fin d'arrêt ne fige le wrapper et ne verrouille `agent_id`.
+const HANGUP_TERM_AFTER: Duration = Duration::from_secs(5);
+const HANGUP_DETACH_AFTER: Duration = Duration::from_secs(10);
+const TERM_DETACH_AFTER: Duration = Duration::from_secs(3);
+
+const SHUTDOWN_NONE: u8 = 0;
+const SHUTDOWN_HANGUP: u8 = 1;
+const SHUTDOWN_TERM: u8 = 2;
 
 /// Tranche de relais entre les deux terminaux.
 const RELAY_CHUNK: usize = 16 * 1024;
@@ -138,9 +148,46 @@ fn wait_ready(fd: RawFd, events: libc::c_short) {
     unsafe { libc::poll(&mut poll, 1, SIGNAL_TICK.as_millis() as libc::c_int) };
 }
 
+fn signal_child_group(child_pid: libc::pid_t, signal: libc::c_int) {
+    if child_pid <= 0 {
+        return;
+    }
+    // Le fournisseur a démarré son propre groupe de processus via `setsid()`.
+    // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
+    if unsafe { libc::kill(-child_pid, signal) } != 0 {
+        // SAFETY: repli sur le PID direct si le groupe n'existe déjà plus.
+        let _ = unsafe { libc::kill(child_pid, signal) };
+    }
+}
+
 fn relay(from: RawFd, to: RawFd, stopping: Arc<AtomicBool>) {
     let mut buffer = vec![0u8; RELAY_CHUNK];
     loop {
+        if stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut pfd = libc::pollfd {
+            fd: from,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` est une structure pollfd locale valide ; le nombre d'éléments vaut 1.
+        let ready = unsafe { libc::poll(&mut pfd, 1, SIGNAL_TICK.as_millis() as libc::c_int) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return;
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
+            continue;
+        }
         let read =
             // SAFETY: le tampon `buffer` est valide pour sa longueur pendant l'appel read.
             unsafe { libc::read(from, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
@@ -209,6 +256,7 @@ pub(crate) struct PtySession {
     child: Child,
     terminal: RawTerminal,
     stopping: Arc<AtomicBool>,
+    shutdown_reason: Arc<AtomicU8>,
     output_relay: Option<JoinHandle<()>>,
     signal_loop: Option<JoinHandle<()>>,
     _signals: Signals,
@@ -259,18 +307,25 @@ impl PtySession {
         let terminal = RawTerminal::enable(stdin)?;
 
         let stopping = Arc::new(AtomicBool::new(false));
+        let shutdown_reason = Arc::new(AtomicU8::new(SHUTDOWN_NONE));
         let master_fd = master.as_raw_fd();
         let input_stop = stopping.clone();
+        let input_shutdown = shutdown_reason.clone();
         let child_pid = child.id() as libc::pid_t;
         thread::Builder::new()
             .name("claude-pty-input".into())
             .spawn(move || {
                 relay(stdin, master_fd, input_stop.clone());
-                // Le terminal de l'humain s'est fermé : le fournisseur reçoit
-                // le même signal qu'avec une fenêtre refermée.
+                // Le terminal de l'humain s'est fermé ou a été révoqué : le fournisseur
+                // reçoit SIGHUP et le wrapper borne ensuite l'attente pour ne pas verrouiller agent_id.
                 if !input_stop.load(Ordering::SeqCst) {
-                    // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
-                    unsafe { libc::kill(child_pid, libc::SIGHUP) };
+                    let _ = input_shutdown.compare_exchange(
+                        SHUTDOWN_NONE,
+                        SHUTDOWN_HANGUP,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    signal_child_group(child_pid, libc::SIGHUP);
                 }
             })
             .map_err(|error| format!("relais de saisie: {error}"))?;
@@ -281,13 +336,14 @@ impl PtySession {
             .map_err(|error| format!("relais d'affichage: {error}"))?;
 
         let resized = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::new(AtomicBool::new(false));
         let terminate = Arc::new(AtomicBool::new(false));
         let hangup = Arc::new(AtomicBool::new(false));
         let mut ids = Vec::new();
         for (signal, flag) in [
             (libc::SIGWINCH, &resized),
+            (libc::SIGINT, &interrupt),
             (libc::SIGTERM, &terminate),
-            (libc::SIGINT, &terminate),
             (libc::SIGHUP, &hangup),
         ] {
             let id = signal_hook::flag::register(signal, flag.clone())
@@ -295,6 +351,7 @@ impl PtySession {
             ids.push(id);
         }
         let signal_stop = stopping.clone();
+        let signal_shutdown = shutdown_reason.clone();
         let signal_loop = thread::Builder::new()
             .name("claude-pty-signals".into())
             .spawn(move || {
@@ -304,13 +361,21 @@ impl PtySession {
                     {
                         set_window_size(master_fd, rows as u16, columns as u16);
                     }
+                    if interrupt.swap(false, Ordering::SeqCst) {
+                        signal_child_group(child_pid, libc::SIGINT);
+                    }
                     if terminate.swap(false, Ordering::SeqCst) {
-                        // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
-                        unsafe { libc::kill(child_pid, libc::SIGTERM) };
+                        signal_shutdown.store(SHUTDOWN_TERM, Ordering::SeqCst);
+                        signal_child_group(child_pid, libc::SIGTERM);
                     }
                     if hangup.swap(false, Ordering::SeqCst) {
-                        // SAFETY: kill ne déréférence aucun pointeur ; ses arguments sont des entiers.
-                        unsafe { libc::kill(child_pid, libc::SIGHUP) };
+                        let _ = signal_shutdown.compare_exchange(
+                            SHUTDOWN_NONE,
+                            SHUTDOWN_HANGUP,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        signal_child_group(child_pid, libc::SIGHUP);
                     }
                     thread::sleep(SIGNAL_TICK);
                 }
@@ -322,6 +387,7 @@ impl PtySession {
             child,
             terminal,
             stopping,
+            shutdown_reason,
             output_relay: Some(output_relay),
             signal_loop: Some(signal_loop),
             _signals: Signals(ids),
@@ -337,9 +403,17 @@ impl PtySession {
     }
 
     /// Attend la fin du fournisseur, vide l'affichage restant, restaure le
-    /// terminal et retourne le code de sortie à relayer.
+    /// terminal et retourne le code de sortie à relayer. Après fermeture du
+    /// terminal (`SIGHUP`/EOF) ou `SIGTERM`, l'attente reste bornée pour
+    /// libérer la présence Bridget sans jamais envoyer `SIGKILL` au fournisseur.
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = self.child.wait();
+        let status = wait_child_bounded(
+            &mut self.child,
+            &self.shutdown_reason,
+            HANGUP_TERM_AFTER,
+            HANGUP_DETACH_AFTER,
+            TERM_DETACH_AFTER,
+        );
         self.stopping.store(true, Ordering::SeqCst);
         if let Some(relay) = self.output_relay.take() {
             let _ = relay.join();
@@ -349,6 +423,53 @@ impl PtySession {
         }
         self.terminal.restore();
         status
+    }
+}
+
+fn wait_child_bounded(
+    child: &mut Child,
+    shutdown_reason: &AtomicU8,
+    hangup_term_after: Duration,
+    hangup_detach_after: Duration,
+    term_detach_after: Duration,
+) -> io::Result<ExitStatus> {
+    let child_pid = child.id() as libc::pid_t;
+    let mut hangup_since: Option<Instant> = None;
+    let mut hangup_term_sent = false;
+    let mut term_since: Option<Instant> = None;
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        match shutdown_reason.load(Ordering::SeqCst) {
+            SHUTDOWN_TERM => {
+                let started = *term_since.get_or_insert_with(Instant::now);
+                if started.elapsed() >= term_detach_after {
+                    log::warn!(
+                        "fournisseur PTY (pid {}) encore actif après SIGTERM ; détachement propre du wrapper pour libérer la présence Bridget",
+                        child_pid
+                    );
+                    return Ok(ExitStatus::from_raw(libc::SIGTERM));
+                }
+            }
+            SHUTDOWN_HANGUP => {
+                let started = *hangup_since.get_or_insert_with(Instant::now);
+                if !hangup_term_sent && started.elapsed() >= hangup_term_after {
+                    signal_child_group(child_pid, libc::SIGTERM);
+                    hangup_term_sent = true;
+                }
+                if started.elapsed() >= hangup_detach_after {
+                    log::warn!(
+                        "fournisseur PTY (pid {}) encore actif après fermeture du terminal ; détachement propre du wrapper pour libérer la présence Bridget",
+                        child_pid
+                    );
+                    return Ok(ExitStatus::from_raw(libc::SIGHUP));
+                }
+            }
+            _ => {}
+        }
+        thread::sleep(SIGNAL_TICK);
     }
 }
 
@@ -400,6 +521,87 @@ mod tests {
         assert_eq!(
             crate::attach::terminal_geometry(master.as_raw_fd()),
             Some((99, 41))
+        );
+    }
+
+    #[test]
+    fn wait_child_bounded_detache_apres_sigterm_si_enfant_bloque() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; sleep 10"])
+            .spawn()
+            .expect("spawn sh");
+        let reason = AtomicU8::new(SHUTDOWN_TERM);
+        let started = Instant::now();
+        let status = wait_child_bounded(
+            &mut child,
+            &reason,
+            Duration::from_millis(80),
+            Duration::from_millis(160),
+            Duration::from_millis(120),
+        )
+        .expect("wait_child_bounded");
+        let elapsed = started.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "détachement SIGTERM trop lent: {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn wait_child_bounded_escalade_sighup_vers_sigterm_puis_detache() {
+        // Enfant qui ignore SIGHUP mais accepte SIGTERM : doit sortir proprement
+        // dès l'escalade sans atteindre la borne de détachement.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' HUP; sleep 10"])
+            .spawn()
+            .expect("spawn sh");
+        let reason = AtomicU8::new(SHUTDOWN_HANGUP);
+        let started = Instant::now();
+        let status = wait_child_bounded(
+            &mut child,
+            &reason,
+            Duration::from_millis(80),
+            Duration::from_millis(1500),
+            Duration::from_millis(120),
+        )
+        .expect("wait_child_bounded");
+        let elapsed = started.elapsed();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "escalade SIGHUP -> SIGTERM trop lente: {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn wait_child_bounded_detache_apres_sighup_si_enfant_ignore_tout() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' HUP TERM; sleep 10"])
+            .spawn()
+            .expect("spawn sh");
+        let reason = AtomicU8::new(SHUTDOWN_HANGUP);
+        let started = Instant::now();
+        let status = wait_child_bounded(
+            &mut child,
+            &reason,
+            Duration::from_millis(60),
+            Duration::from_millis(140),
+            Duration::from_millis(120),
+        )
+        .expect("wait_child_bounded");
+        let elapsed = started.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(status.signal(), Some(libc::SIGHUP));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "détachement SIGHUP trop lent: {:?}",
+            elapsed
         );
     }
 }
