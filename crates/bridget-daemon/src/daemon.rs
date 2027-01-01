@@ -2180,6 +2180,42 @@ fn wake_native_origin(
     }))
 }
 
+/// Pour un réveil rattaché au profil permanent d'un agent du Bureau
+/// (`wake_permanent_owners`), vérifie que ce profil est toujours actif, non
+/// archivé et non révoqué. Retourne `Ok(None)` pour un réveil ordinaire.
+fn wake_permanent_owner_active(
+    st: &DaemonState,
+    schedule_id: &str,
+    owner: &str,
+) -> Result<Option<crate::store::wake_schedules::PermanentWakeOwner>, &'static str> {
+    let stored = st
+        .store
+        .wake_permanent_owner(schedule_id)
+        .map_err(|_| "storage_unavailable")?;
+    if stored.is_none() {
+        return Ok(None);
+    }
+    let Some(perm) = st
+        .store
+        .wake_permanent_owner_current(schedule_id)
+        .map_err(|_| "storage_unavailable")?
+    else {
+        return Err("owner_unavailable");
+    };
+    if st
+        .delegation_store
+        .revoked_agent(owner)
+        .map_err(|_| "storage_unavailable")?
+        || st
+            .delegation_store
+            .revoked_agent(&perm.operator_id)
+            .map_err(|_| "storage_unavailable")?
+    {
+        return Err("owner_unavailable");
+    }
+    Ok(Some(perm))
+}
+
 // Trois puits réels : admission, gel et dernière vérification avant émission.
 fn wake_target_guard(
     st: &DaemonState,
@@ -2442,7 +2478,18 @@ fn handle_wake_request(
                 {
                     return Err("identity_unavailable");
                 }
-                wake_native_origin(&st, &owner, schedule.owner_native.as_ref())?;
+                let self_targeted = matches!(&schedule.target, WakeTarget::SelfTarget {})
+                    || matches!(&schedule.target, WakeTarget::Agent { id } if id == &owner);
+                let permanent_owner = if self_targeted && schedule.owner_native.is_some() {
+                    desktop_address::permanent_owner_for_agent(&st, &owner)
+                } else {
+                    None
+                };
+                if permanent_owner.is_some() {
+                    schedule.owner_native = None;
+                } else {
+                    wake_native_origin(&st, &owner, schedule.owner_native.as_ref())?;
+                }
                 wake_target_guard(&st, &owner, &schedule.target)?;
                 if current_timezone != calculated.fingerprint {
                     return Err("calendar_unavailable");
@@ -2476,10 +2523,11 @@ fn handle_wake_request(
                         Err(_) => (Some(16), Some(128)),
                     };
                 st.store
-                    .insert_bound_wake_with_limits(
+                    .insert_bound_wake_with_limits_and_permanent(
                         &stored,
                         Some(once),
                         None,
+                        permanent_owner.as_ref(),
                         max_per_author,
                         max_total,
                     )
@@ -2493,7 +2541,11 @@ fn handle_wake_request(
                         .wake_limit(&stored, now)
                         .map_err(|_| "storage_unavailable")?
                 );
-                if schedule.owner_native.is_some() {
+                if permanent_owner.is_some() {
+                    scheduled["lifecycle"] = serde_json::json!(
+                        "Ce rappel est rattaché à votre profil permanent : il survit entre deux tours et vous réveillera même si la session est en sommeil (annulé automatiquement si le profil est archivé ou révoqué)."
+                    );
+                } else if schedule.owner_native.is_some() {
                     // Cycle de vie souvent mal compris (inc-20261211-7319c06d).
                     scheduled["lifecycle"] = serde_json::json!(
                         "Ce rappel est rattaché à votre mission en cours : Bridget l'annule automatiquement à la fin de cette mission ou de sa ronde. Pour un rappel qui doit survivre à la mission, demandez à votre parent de le programmer."
@@ -2990,10 +3042,24 @@ fn deliver_frozen_wake(
                 return Ok(WakePhase::OwnerUnavailable);
             }
         }
-        if agent_communication_project(&st, &wake.owner) != wake.owner_project {
-            return Err("project_scope_unavailable");
+        let permanent_owner = match scheduled_id {
+            Some(id) => wake_permanent_owner_active(&st, id, &wake.owner)?,
+            None => None,
+        };
+        if permanent_owner.is_none() {
+            if agent_communication_project(&st, &wake.owner) != wake.owner_project {
+                return Err("project_scope_unavailable");
+            }
+            wake_native_origin(&st, &wake.owner, wake.owner_native.as_ref())?;
+        } else if let Some(ref perm) = permanent_owner {
+            let expected_scope = wake
+                .owner_project
+                .as_ref()
+                .and_then(crate::agent_profile::personal::project_scope);
+            if expected_scope.as_deref() != Some(perm.project_id.as_str()) {
+                return Err("project_scope_unavailable");
+            }
         }
-        wake_native_origin(&st, &wake.owner, wake.owner_native.as_ref())?;
         if !(matches!(wake.source, WakeSource::CliOnce) && wake.owner == "bridget-local-cli") {
             wake_target_guard(&st, &wake.owner, &wake.target)?;
         }
@@ -3098,38 +3164,69 @@ fn deliver_frozen_wake(
         {
             return Ok(WakePhase::MissedBeforeDeparture);
         }
-        let route = st.router.get_agent(target).ok_or("target_unavailable")?;
-        let conn = route.connection_id.clone();
-        let instance = st
-            .conn_instances
-            .get(&conn)
-            .cloned()
-            .ok_or("target_unavailable")?;
-        let presence = st.presences.get(&instance).ok_or("target_unavailable")?;
-        if presence.dnd_until.is_some_and(|until| clock < until)
-            || !matches!(presence.state.as_str(), "connected" | "busy")
-            || live_connection_identity(&st, &conn) != Some((target.to_owned(), instance.clone()))
-        {
-            return Ok(WakePhase::Deferred);
+        let direct_route = st.router.get_agent(target).and_then(|route| {
+            let conn = route.connection_id.clone();
+            let instance = st.conn_instances.get(&conn)?.clone();
+            let presence = st.presences.get(&instance)?;
+            if presence.dnd_until.is_some_and(|until| clock < until)
+                || !matches!(presence.state.as_str(), "connected" | "busy")
+                || live_connection_identity(&st, &conn)
+                    != Some((target.to_owned(), instance.clone()))
+            {
+                return None;
+            }
+            let definition = st.registry.get(&presence.agent_type).ok()?;
+            if !definition
+                .capabilities
+                .execution_paths
+                .iter()
+                .any(|path| path == &definition.protocol)
+            {
+                return None;
+            }
+            let writer = st.connections.get(&conn)?.clone();
+            Some((target.to_owned(), conn, instance, writer))
+        });
+        if let Some(live) = direct_route {
+            live
+        } else if let Some(perm) = permanent_owner.clone() {
+            drop(st);
+            return deliver_permanent_wake_to_inbox(state, &key, wake, &perm, scheduled_id, now);
+        } else {
+            let route = st.router.get_agent(target).ok_or("target_unavailable")?;
+            let conn = route.connection_id.clone();
+            let instance = st
+                .conn_instances
+                .get(&conn)
+                .cloned()
+                .ok_or("target_unavailable")?;
+            let presence = st.presences.get(&instance).ok_or("target_unavailable")?;
+            if presence.dnd_until.is_some_and(|until| clock < until)
+                || !matches!(presence.state.as_str(), "connected" | "busy")
+                || live_connection_identity(&st, &conn)
+                    != Some((target.to_owned(), instance.clone()))
+            {
+                return Ok(WakePhase::Deferred);
+            }
+            let definition = st
+                .registry
+                .get(&presence.agent_type)
+                .map_err(|_| "target_unavailable")?;
+            if !definition
+                .capabilities
+                .execution_paths
+                .iter()
+                .any(|path| path == &definition.protocol)
+            {
+                return Ok(WakePhase::Deferred);
+            }
+            let writer = st
+                .connections
+                .get(&conn)
+                .cloned()
+                .ok_or("target_unavailable")?;
+            (target.to_owned(), conn, instance, writer)
         }
-        let definition = st
-            .registry
-            .get(&presence.agent_type)
-            .map_err(|_| "target_unavailable")?;
-        if !definition
-            .capabilities
-            .execution_paths
-            .iter()
-            .any(|path| path == &definition.protocol)
-        {
-            return Ok(WakePhase::Deferred);
-        }
-        let writer = st
-            .connections
-            .get(&conn)
-            .cloned()
-            .ok_or("target_unavailable")?;
-        (target.to_owned(), conn, instance, writer)
     };
     let (target, conn, instance, writer) = route;
     let mut permit = None;
@@ -3153,11 +3250,20 @@ fn deliver_frozen_wake(
                     "wake departure refused",
                 )
             };
-            if agent_communication_project(&st, &wake.owner) != wake.owner_project
-                || (!(matches!(wake.source, WakeSource::CliOnce)
-                    && wake.owner == "bridget-local-cli")
-                    && wake_target_guard(&st, &wake.owner, &wake.target).is_err())
-                || wake_native_origin(&st, &wake.owner, wake.owner_native.as_ref()).is_err()
+            let perm_active = match scheduled_id {
+                Some(id) => {
+                    wake_permanent_owner_active(&st, id, &wake.owner).map_err(|_| refusal())?
+                }
+                None => None,
+            };
+            if perm_active.is_none()
+                && (agent_communication_project(&st, &wake.owner) != wake.owner_project
+                    || wake_native_origin(&st, &wake.owner, wake.owner_native.as_ref()).is_err())
+            {
+                return Err(refusal());
+            }
+            if !(matches!(wake.source, WakeSource::CliOnce) && wake.owner == "bridget-local-cli")
+                && wake_target_guard(&st, &wake.owner, &wake.target).is_err()
             {
                 return Err(refusal());
             }
@@ -3303,6 +3409,144 @@ fn deliver_frozen_wake(
     }
 }
 
+/// Dépose un réveil programmé par un agent permanent endormi dans la boîte
+/// personnelle de son profil (`_desktop_self_wake: true`) puis notifie le
+/// Bureau afin qu'il réveille l'agent dans son fil.
+fn deliver_permanent_wake_to_inbox(
+    state: &Arc<Mutex<DaemonState>>,
+    key: &IdempotencyKey,
+    wake: &crate::wake_schedules::FrozenWake,
+    perm: &crate::store::wake_schedules::PermanentWakeOwner,
+    scheduled_id: Option<&str>,
+    now: i64,
+) -> Result<crate::wake_schedules::WakePhase, &'static str> {
+    use crate::agent_profile::personal::{PersonalInbox, ProfileBinding};
+    use crate::wake_schedules::WakePhase;
+    let notify_writer = {
+        let mut st = state.lock().recover_poison();
+        let Some(id) = scheduled_id else {
+            return Ok(WakePhase::OwnerUnavailable);
+        };
+        if wake_permanent_owner_active(&st, id, &wake.owner)? != Some(perm.clone()) {
+            return Ok(WakePhase::OwnerUnavailable);
+        }
+        let Some(current) = st
+            .store
+            .wake_schedule(id)
+            .map_err(|_| "storage_unavailable")?
+        else {
+            return Ok(WakePhase::OwnerUnavailable);
+        };
+        if current.cancelled_at.is_some()
+            || current
+                .occurrence
+                .as_ref()
+                .is_none_or(|w| w.phase.terminal() || w != wake)
+        {
+            return Ok(WakePhase::OwnerUnavailable);
+        }
+        let control = crate::referent_control::read(st.store.connection())
+            .map_err(|_| "storage_unavailable")?;
+        if !matches!(
+            crate::referent_control::admit_autonomous_effect(
+                crate::referent_control::AutonomousEffect::ScheduledWake,
+                &control
+            ),
+            crate::referent_control::Admission::Admitted
+        ) {
+            return Ok(WakePhase::Deferred);
+        }
+        if now >= wake.grace_until {
+            return Ok(WakePhase::MissedBeforeDeparture);
+        }
+        for checked in [
+            perm.address.as_str(),
+            perm.operator_id.as_str(),
+            wake.owner.as_str(),
+        ] {
+            if crate::agent_tracking::dormant(st.store.connection(), checked)
+                .map_err(|_| "tracking_storage_unavailable")?
+            {
+                return Ok(WakePhase::MissedBeforeDeparture);
+            }
+        }
+        let inbox = PersonalInbox {
+            binding: ProfileBinding {
+                operator: &perm.operator_id,
+                project: &perm.project_id,
+                profile: &perm.profile,
+                generation: perm.generation,
+            },
+            address: &perm.address,
+            revision: perm.revision,
+        };
+        let recipient_instance_id = inbox.instance();
+        if crate::agent_profile::personal::delivery_blocked(
+            st.store.connection(),
+            &perm.address,
+            &recipient_instance_id,
+        )
+        .map_err(|_| "storage_unavailable")?
+        {
+            return Ok(WakePhase::Deferred);
+        }
+        let expiry = match st
+            .idempotency
+            .reserve(
+                key,
+                &wake.canonical_bytes,
+                wake.issued_at,
+                7 * 86400,
+                now,
+                CLIENT_ISSUED_AT_TOLERANCE_SECS,
+            )
+            .map_err(|_| "storage_unavailable")?
+        {
+            Reservation::Prepared { expires_at } => expires_at,
+            Reservation::Replayed(_) => return Ok(WakePhase::Confirmed),
+            _ => return Ok(WakePhase::Deferred),
+        };
+        let mut message = bridget_core::BridgetMessage::new(&wake.owner, &perm.address, &wake.body);
+        message.id = wake.id.clone();
+        message.reply = false;
+        message.origin = Some(bridget_core::MessageOrigin::System);
+        let message_bytes = serde_json::to_value(&message)
+            .and_then(|mut envelope| {
+                envelope["_desktop_self_wake"] = serde_json::Value::Bool(true);
+                serde_json::to_vec(&envelope)
+            })
+            .map_err(|_| "storage_unavailable")?;
+        let delivery = SendDelivery {
+            delivery_id: uuid::Uuid::new_v4().to_string(),
+            recipient_instance_id,
+            delivery_generation: next_delivery_generation(),
+            expires_at: expiry,
+            message_bytes,
+        };
+        match st.idempotency.begin_send_delivery_with_guidance(
+            key,
+            &delivery,
+            None,
+            None,
+            None,
+            Some(32),
+            Some(perm.address.as_str()),
+        ) {
+            Ok(()) => {}
+            Err(crate::idempotency::IdempotencyError::HeldQueueFull) => {
+                return Ok(WakePhase::Deferred);
+            }
+            Err(_) => return Ok(WakePhase::OwnerUnavailable),
+        }
+        desktop_address::desktop_inbox_notify_conn(&st, &perm.operator_id, &perm.project_id)
+            .and_then(|conn| st.connections.get(&conn).cloned())
+    };
+    if let Some(writer) = notify_writer {
+        let _ = push_control_message(&writer, &DaemonToWrapper::DesktopInboxReady);
+    }
+    Ok(WakePhase::Confirmed)
+}
+
 /// O(128+B+calendrier borné), tick1s existant ; aucun calendrier sous mutex.
 fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instant) {
     use crate::wake_schedules::{
@@ -3387,7 +3631,13 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
                         ))
                 {
                     let st = state.lock().recover_poison();
-                    if !wake_owner_connected(&st, &schedule.owner) {
+                    let perm_operator_connected = st
+                        .store
+                        .wake_permanent_owner_current(&schedule.schedule_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|perm| wake_owner_connected(&st, &perm.operator_id));
+                    if !wake_owner_connected(&st, &schedule.owner) && !perm_operator_connected {
                         continue;
                     }
                 }
@@ -3431,7 +3681,13 @@ fn scheduled_wakes_tick(state: &Arc<Mutex<DaemonState>>, now: i64, clock: Instan
         };
         let native_status = {
             let st = state.lock().recover_poison();
-            wake_native_origin(&st, &schedule.owner, schedule.owner_native.as_ref())
+            match wake_permanent_owner_active(&st, &schedule.schedule_id, &schedule.owner) {
+                Ok(Some(_)) => Ok(None),
+                Err(err) => Err(err),
+                Ok(None) => {
+                    wake_native_origin(&st, &schedule.owner, schedule.owner_native.as_ref())
+                }
+            }
         };
         let owner_closed = matches!(native_status, Err("owner_unavailable"));
         if native_status.is_err() && !owner_closed && !committed_thread {

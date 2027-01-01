@@ -10330,14 +10330,30 @@ fn task_view(task: &Task, phase: Option<&str>, full: bool) -> Value {
             "Si le diagnostic manque ou qu’une reprise dépasse votre mandat, demandez à l’utilisateur la décision sur la suite du travail conservé. Ne changez ni compte, ni modèle, ni droits et ne réinstallez pas le programme sur ce seul refus."
         );
     }
-    if let Some(recovery) = task.projected_error().and_then(provider_error_recovery) {
-        view["error_message"] = json!(
-            "Reconnectez la session Claude de cette machine : sa session OAuth a expiré et le renouvellement a échoué. Aucun résultat de revue n’a été obtenu."
-        );
+    if let Some(err) = task.projected_error()
+        && let Some(recovery) = provider_error_recovery(err)
+    {
+        let (msg, human_action) = match err {
+            "api_error:oauth_session_expired" => (
+                "Reconnectez la session Claude de cette machine : sa session OAuth a expiré et le renouvellement a échoué. Aucun résultat de revue n’a été obtenu.",
+                "Demandez à l’utilisateur de reconnecter le compte Claude existant sur la machine indiquée. Gardez le même compte et modèle ; n’essayez ni autre connexion ni rejeu de cette tâche failed sans une suite autorisée.",
+            ),
+            "api_error:server_error" => (
+                "Le fournisseur a renvoyé une erreur serveur temporaire (HTTP 5xx) pendant ce tour. Votre compte et vos droits ne sont pas en cause ; les autres tâches suivent leur propre état.",
+                "Aucune reconnexion de compte n’est nécessaire. Vérifiez le travail conservé dans le dossier puis relancez une nouvelle demande si nécessaire.",
+            ),
+            "remote_execution_ended" => (
+                "Le processus de l’agent s’est arrêté avant la fin de sa réponse (par exemple après un redémarrage du poste ou du service). Le travail déjà écrit dans le dossier est conservé et les autres tâches suivent leur propre état.",
+                "Aucune reconnexion de compte n’est nécessaire. Vérifiez les fichiers ou commits conservés dans le dossier puis reprenez dans un nouvel échange.",
+            ),
+            _ => (
+                "Ce tour s’est arrêté sur une erreur technique avant de rendre son résultat. Le travail déjà écrit dans le dossier est conservé et les autres tâches suivent leur propre état.",
+                "Vérifiez le dossier de travail et le journal de la tâche avant de reprendre dans un nouvel échange.",
+            ),
+        };
+        view["error_message"] = json!(msg);
         view["error_recovery"] = json!(recovery);
-        view["error_human_action"] = json!(
-            "Demandez à l’utilisateur de reconnecter le compte Claude existant sur la machine indiquée. Gardez le même compte et modèle ; n’essayez ni autre connexion ni rejeu de cette tâche failed sans une suite autorisée."
-        );
+        view["error_human_action"] = json!(human_action);
     }
     if task.projected_error() == Some(bridget_transport::acp::VERIFICATION_REQUIRED) {
         view["error_message"] = json!(

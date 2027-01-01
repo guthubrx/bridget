@@ -780,7 +780,8 @@ export class Actions {
       payload.businessProject=project.business_project
       payload.projectIdentity=project.identity
       if(wake)payload.personalWake=wake.schedule
-      if(mail)payload.personalRequest=true
+      if(mail?.self_wake)payload.personalSelfWake=true
+      else if(mail)payload.personalRequest=true
       if(retry)payload.retryOf=retry
     }
     let silenioMeta={}

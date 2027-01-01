@@ -10,7 +10,7 @@ mod project_compat;
 mod service_events;
 pub(crate) mod threads;
 mod wake_limits;
-mod wake_schedules;
+pub(crate) mod wake_schedules;
 
 pub(crate) use ledger_requests::search as ledger_search;
 pub use ledger_requests::{LedgerEntry, TrackedRequest, UsageDashboardRow};

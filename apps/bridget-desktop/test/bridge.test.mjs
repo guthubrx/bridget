@@ -207,6 +207,8 @@ test('un premier retour partiel ou un dossier non vérifié ne clôt pas la miss
   assert.match(bridgeProblem('native_child_primary_absent'),/reconnecte/i)
   assert.match(bridgeProblem('native_child_not_live'),/liaison avec l’agent cible/i)
   assert.match(bridgeProblem('native_sender_primary_absent'),/liaison du bureau/i)
+  assert.match(bridgeProblem('remote_execution_ended'),/processus de l’agent/i)
+  assert.doesNotMatch(bridgeProblem('remote_execution_ended'),/Claude|OAuth/i)
   assert.doesNotMatch(bridgeProblem('erreur '+task_id),/erreur|[0-9]/)
 })
 

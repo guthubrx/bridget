@@ -961,3 +961,22 @@ test('après un refus de lecture le contrôle suivant revérifie le profil avant
   assert.equal(writes,1)
   bridge.links.clear()
 })
+
+test('un auto-réveil d’agent permanent via la boîte personnelle est mis en file et vérifié sans return_address',async t=>{
+  const {s,bridge,p,agent,f,receipt}=personalFixture(t)
+  bridge.call=async()=>receipt
+  await bridge.syncAddresses(p)
+  const {assertPersonalRequest,receivePersonal}=await import('../main/personal-inbox.mjs')
+  const delivery=randomUUID(),sender=randomUUID()
+  const queued=[]
+  const packet={...receipt,delivery,sender,reference:'wake:sched:100',body:'Réveil programmé par '+sender+'\nPoursuivre la vague',self_wake:true}
+  const res=receivePersonal(bridge,p,packet,text=>queued.push(text))
+  assert.deepEqual(res,{thread:f.id,inserted:true})
+  assert.equal(queued.length,1)
+  assert.match(queued[0],/Poursuivre la vague/)
+  assert.doesNotMatch(queued[0],/Demande d’un agent du projet/)
+  s.waiting.add({id:delivery,thread:f.id,target:agent.id,text:queued[0],nextChoice:{mail:{...receipt,self_wake:true}}})
+  assert.doesNotThrow(()=>assertPersonalRequest(bridge,p,s.waiting.one(delivery)))
+  // Un paquet combinant self_wake et return_address est toujours refusé.
+  assert.throws(()=>receivePersonal(bridge,p,{...packet,delivery:randomUUID(),return_address:randomUUID()},()=>{}),/destinataire/)
+})

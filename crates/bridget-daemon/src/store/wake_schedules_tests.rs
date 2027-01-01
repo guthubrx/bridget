@@ -889,3 +889,111 @@ fn desktop362_silent_probes_and_unknown_outcomes_keep_separate_budgets() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn wake_permanent_owner_survives_and_invalidates_on_archive() {
+    use crate::agent_profile::{
+        AgentProfileStore,
+        personal::{ProfileBinding, project_scope},
+    };
+    use crate::store::wake_schedules::PermanentWakeOwner;
+    use bridget_transport::protocol::CommunicationProject;
+
+    let id = || uuid::Uuid::new_v4().to_string();
+    let dir = std::env::temp_dir().join(format!("bridget-wake-perm-{}", id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(
+        &dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let path = dir.join("wake.sqlite");
+    let store = Store::open(&path).unwrap();
+    let mut profiles = AgentProfileStore::open(&path).unwrap();
+    let operator = id();
+    let profile_id = id();
+    let owner_agent = id();
+    let project = CommunicationProject {
+        host: "monordinateur".into(),
+        root: "/tmp/proj-perm".into(),
+    };
+    let scope = project_scope(&project).unwrap();
+    profiles.ensure_agent_ids([&operator]).unwrap();
+    let binding = ProfileBinding {
+        operator: &operator,
+        project: &scope,
+        profile: &profile_id,
+        generation: 0,
+    };
+    let addr = profiles.reserve_personal_address(binding).unwrap();
+    let perm = PermanentWakeOwner {
+        address: addr.address.clone(),
+        profile: profile_id.clone(),
+        operator_id: operator.clone(),
+        project_id: scope.clone(),
+        generation: 0,
+        revision: addr.revision,
+    };
+    let s = WakeSchedule {
+        schedule_id: id(),
+        owner: owner_agent.clone(),
+        owner_project: Some(project),
+        owner_native: None,
+        target: WakeTarget::SelfTarget {},
+        cadence: WakeCadence::Interval { seconds: 60 },
+        label: "Suivi permanent".into(),
+        anchor_at: 1_000,
+        next_at: 1_060,
+        timezone: "UTC:0".into(),
+        next_calendar_date: None,
+        previous_calendar_date: None,
+        occurrence: None,
+        cancelled_at: None,
+        probe: None,
+        watch: None,
+        last_probe_digest: None,
+        last_probe_exit: None,
+        last_probe_at: None,
+        last_wake_at: None,
+        last_activity_at: Some(1_000),
+        last_path_digest: None,
+        probe_suppressed_count: 0,
+    };
+    store
+        .insert_bound_wake_with_limits_and_permanent(
+            &s,
+            Some(None),
+            None,
+            Some(&perm),
+            Some(16),
+            Some(128),
+        )
+        .unwrap();
+    assert_eq!(
+        store.wake_permanent_owner(&s.schedule_id).unwrap(),
+        Some(perm.clone())
+    );
+    assert_eq!(
+        store.wake_permanent_owner_current(&s.schedule_id).unwrap(),
+        Some(perm)
+    );
+
+    // Archivage du profil : le rattachement existe toujours mais n'est plus courant.
+    profiles.set_personal_archive(binding, &addr, true).unwrap();
+    assert!(
+        store
+            .wake_permanent_owner(&s.schedule_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .wake_permanent_owner_current(&s.schedule_id)
+            .unwrap()
+            .is_none()
+    );
+
+    drop(profiles);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
