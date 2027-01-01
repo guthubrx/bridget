@@ -1,4 +1,4 @@
-import {immediateGesture} from './shortcuts.mjs'
+import {immediateGesture,stopQuestion} from './shortcuts.mjs'
 import {submissionEnvelope} from './envelope.mjs'
 import {guardText} from './secret-text.mjs'
 import {pieceLimit,imageLimit,partSize,downloadSize,checkFileCount,checkPieceSize} from './piece-limits.mjs'
@@ -85,7 +85,7 @@ const forbidden=new Set(['input','terminal'])
 const deviceCommands=new Set(['devices','deviceCode','devicePolicy','deviceRevoke'])
 // Questions posées par le système dans la fenêtre du Mac, posées ici par la page.
 const questions=(name,p)=>name==='spawn'?['Lancer cet agent dans Bridget ?',(p.data?.name||'Cet agent')+' travaillera en lecture dans le projet choisi.','Lancer']:
-  name==='intervene'&&p.operation==='cancel'?['Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt']:
+  name==='intervene'&&p.operation==='cancel'?stopQuestion(p.args):
   name==='intervene'&&p.operation==='switch'?['Changer de compte ?','Ce travail s’arrête et la même demande repart sur un autre compte, avec un résumé.','Changer de compte']:
   name==='intervene'&&p.operation==='respond'&&p.args?.decision==='accept'?['Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser']:null
 let ask=async()=>false
@@ -811,8 +811,8 @@ export const client=new Proxy({},{
         const station=current,params=scoped(name,args),question=questions(name,args)
         // Le clic explicite suffit pour le bouton du fil. Conserver la preuve
         // d’accord du client et toutes les autres confirmations.
-        const direct=!confirmStop()&&name==='intervene'&&args.operation==='cancel'&&args.control
-        if(question&&!direct&&!await ask(...question))return null
+        const direct=!confirmStop()&&name==='intervene'&&args.operation==='cancel'&&args.control&&!args.args?.stopTree
+        if(question&&!direct&&!await ask(...question,args.args?.stopTree===true))return null
         if(question&&station?.id!==current?.id)throw Error('Le poste a changé. Aucune commande transmise.')
         return remember(name,await call(name,{...params,...(question||immediateGesture(name,args)?{confirmed:true}:{})},station&&!station.local?station.id:''))
       }

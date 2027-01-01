@@ -13,7 +13,7 @@ import { displayMachine } from './subscriptions.mjs'
 import { engineName,effortName,provider,modelLabel,modelChoice,launchNote,prepareQuota,finishChoice } from './picker.mjs'
 import { hydrateImageThumbs,openImageLightbox,stopVoice } from './conversation.mjs'
 import { attachRichComposer,renderAttachmentStrip } from './rich-composer.mjs'
-import { heldList,refChips } from './branches.mjs'
+import { heldList,refChips,confirmTreeSend } from './branches.mjs'
 import { outboxReady,outboxDraft,draftRecovery,sameDraftRecipient,combineReferences,keepOutboxDraft,clearOutboxDraft,stageOutbox } from './outbox.mjs'
 import { changeFollow,defaultFollowMode,followBlocked,follows,resumeFollow } from './follow-voice.mjs'
 import { canTransfer } from './transfer.mjs'
@@ -120,7 +120,7 @@ async function stopTurn(id,el){
   stopping.add(id)
   if(el)el.disabled=true
   try{
-    const result=await api.intervene({operation:'cancel',control:id,thread:f.id,generation:f.generation})
+    const result=await api.intervene({operation:'cancel',control:id,thread:f.id,generation:f.generation,args:{stopTree:!!f.control.waiting}})
     if(result?.requested&&s.f?.id===f.id)toast((f.waitingPage?f.waitingPage.after:f.waiting?.[0]?.next_choice?.after)===id?
       'Arrêt demandé. Le message partira après confirmation de l’arrêt.':'Arrêt demandé. Le brouillon et les messages en attente sont conservés.')
   }finally{
@@ -150,11 +150,14 @@ function updateButtons(){
   send.dataset.tip=label+'.'+hint+(now?' Interrompre et envoyer.'+now:'')
   send.setAttribute('aria-label',label)
   const pending=work&&(work.requested||stopping.has(work.id))
-  paintBlock($('.turnStop'),work?button('stopTurn',pending?'Clock3':'Square','',
+  const waiting=work?.waiting&&!pending
+  paintBlock($('.turnStop'),work?button('stopTurn',pending||waiting?'Clock3':'Square','',
     pending?'Arrêt demandé. La fin de la réponse reste à confirmer.':
+      waiting?'Réponse terminée. Un arrêt annulera aussi les sous-agents encore actifs. Envoyez normalement pour laisser votre message en file.':
       (f.waitingPage?f.waitingPage.after:f.waiting?.[0]?.next_choice?.after)===work.id?'Arrêter cette réponse puis envoyer le message au nouveau modèle.':
       'Arrêter cette réponse. La suite restera en attente et votre brouillon sera conservé.',
-    'stopTurn'+(pending?' stopping':''),work.id,'',pending?'Arrêt demandé':'Arrêter la réponse en cours'):'')
+    'stopTurn'+(pending?' stopping':waiting?' waitingChildren':''),work.id,'',
+    pending?'Arrêt demandé':waiting?'Attente des sous-agents. Arrêter la mission et ses sous-agents':'Arrêter la réponse en cours'):'')
   $('#msg').readOnly=locked()&&!localDraft()||!!s.sending||edConflict()
   for(const el of document.querySelectorAll('.foot [data-act]:not(#send)')){
     const act=el.dataset.act
@@ -695,7 +698,8 @@ async function sendNow(){
   const c=f.control
   if(c&&(c.requested||!(c.mission||c.followed||c.local)))
     throw Error('Interruption indisponible pour ce travail. Votre brouillon est conservé.')
-  return send(null,{control:c?.id??null,stopMission:!!c?.mission,recipient:f.offlineRecipient})
+  if(c?.waiting&&!await confirmTreeSend(f))return
+  return send(null,{control:c?.id??null,stopMission:!!c?.mission,recipient:f.offlineRecipient,...(c?.waiting?{stopTree:true}:{})})
 }
 async function send(pieceChoice=null,immediate=null){
   const clicked=performance.now()

@@ -38,8 +38,10 @@ export function pendingStart(j){
   if(source?.state==='active')return source.name?'Travaille pour '+source.name+(source.collective?' · Fil collectif':''):'Échange entre agents en cours'
   return 'Démarrage à confirmer'
 }
+export const waitingLabel=j=>j.details?.receipt==='waiting_for_children'?'Attente des sous-agents':'Finalisation de la mission'
 export function messageLabel(j){
   if(storedOnly(j))return 'Terminé'
+  if(j.kind==='mission'&&j.phase==='working'&&j.details?.waiting)return waitingLabel(j)
   if(j.details?.collective?.state==='active'&&pendingStart(j)&&!j.details.journalUnavailable&&
     (!watchLabel(j)||j.details.watch?.kind==='start'))return 'En file'
   const pending=watchLabel(j)||pendingStart(j)

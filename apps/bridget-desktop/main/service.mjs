@@ -3,7 +3,7 @@ import {collectiveTracker} from './collective-activity.mjs'
 import {missionPage} from './public-step.mjs'
 import {missionDialogue,missionProof} from './branches.mjs'
 import {checkFileCount} from '../renderer/piece-limits.mjs'
-import {shortcuts} from '../renderer/shortcuts.mjs'
+import {shortcuts,stopQuestion} from '../renderer/shortcuts.mjs'
 import {submissionEnvelope} from '../renderer/envelope.mjs'
 import {sharedSpeech} from './voix-mac.mjs'
 import { layouts } from './layouts.mjs'
@@ -704,10 +704,10 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     inspect:async({key})=>publicJob(await actions.inspect(key)),
     intervene:async({key,operation,args,thread:threadId,control})=>{
-      if(operation==='cancel'&&!await confirm('Annuler le travail en cours ?','Les messages et les reçus resteront disponibles.','Demander l’arrêt',!!control))return null
+      if(operation==='cancel'&&!await confirm(...stopQuestion(args),!!control&&!args?.stopTree))return null
       if(control!==undefined){
         requireThat(operation==='cancel'&&uuid(threadId)&&!key,'Action inconnue pour cette réponse.')
-        return actions.stop(threadId,control)
+        return actions.stop(threadId,control,undefined,args?.stopTree===true)
       }
       if(operation==='respond'&&args?.decision==='accept'&&!await confirm('Transmettre cette autorisation ?','L’accord est limité à la demande sélectionnée.','Autoriser'))return null
       return publicJob(await actions.intervene(key,operation,args))

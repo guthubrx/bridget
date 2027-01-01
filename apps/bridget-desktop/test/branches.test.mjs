@@ -1986,3 +1986,69 @@ test('continuité 380 : un refus certain du rappel garde la remise ordinaire',as
   assert.equal(row.note,'')
   assert.equal(attempts,1)
 })
+
+function parentEnAttente(t){
+  const {s,f}=setup(t),e=engine(s)
+  const call=e.actions.bridge.call
+  e.actions.bridge.call=async(p,name,args)=>{
+    const r=await call(p,name,args)
+    if(name==='bridget_task_status'&&e.state.waiting)
+      return {...r,status:'waiting_for_children',work_state:'waiting_for_children',factual_summary:{protocol:'acp'}}
+    if(name==='bridget_task_cancel')return {task_id:args.task_id,status:'cancelling'}
+    return r
+  }
+  return {...e,s,f,stops:()=>e.calls.filter(([name])=>name==='bridget_task_cancel').length}
+}
+test('Réponse rendue et enfants actifs, arrêt distinct et consigne ordinaire en file',async t=>{
+  const e=parentEnAttente(t),{actions,s,f}=e
+  const {key}=await e.send(f,'Délègue les contrôles')
+  e.state.waiting=true
+  await actions.inspect(key)
+  const control=actions.control(s.thread(f.id))
+  assert.equal(control.waiting,true)
+  assert.equal(control.queueOnly,true)
+  const row=await e.send(f,'Après les contrôles')
+  assert.equal(s.waiting.first(f.id).id,row.waiting)
+  await assert.rejects(actions.stop(f.id,key),/sous-agents/)
+  assert.equal(e.stops(),0)
+  await actions.stop(f.id,key,undefined,true)
+  assert.equal(e.stops(),1)
+})
+test('Fin de réponse entre le clic et le reçu, garder les sous-agents actifs',async t=>{
+  const e=parentEnAttente(t),{actions,s,f}=e
+  const {key}=await e.send(f,'Délègue les contrôles')
+  assert.ok(!actions.control(s.thread(f.id)).waiting)
+  e.state.waiting=true
+  await assert.rejects(actions.stop(f.id,key),/sous-agents/)
+  assert.equal(e.stops(),0)
+  assert.ok(!s.pref('action:'+key+':cancel',null))
+})
+for(const confirmed of [false,true])test('Envoi immédiat avec sous-agents, confirmation '+confirmed,async t=>{
+  const e=parentEnAttente(t),{actions,s,f}=e
+  const {key}=await e.send(f,'Délègue les contrôles')
+  e.state.waiting=true
+  await actions.inspect(key)
+  const q={key:randomUUID(),thread:f.id,target:f.target,version:s.getThread(f.id).version,text:'Maintenant',
+    immediate:{control:key,stopMission:true,stopTree:confirmed,recipient:actions.deliveryChoice(f.id)}}
+  if(confirmed)assert.equal((await actions.send(q)).requested,true)
+  else await assert.rejects(actions.send(q),/sous-agents/)
+  assert.equal(e.stops(),Number(confirmed))
+  assert.equal(s.waiting.list(f.id).length,Number(confirmed))
+})
+test('Le chevron conserve la file et exige un accord pour arrêter aussi les sous-agents',async t=>{
+  const e=parentEnAttente(t),{actions,s,f}=e
+  const {key}=await e.send(f,'Délègue les contrôles')
+  e.state.waiting=true
+  await actions.inspect(key)
+  const text='Question urgente'
+  const {waiting:id}=await e.send(f,text)
+  const expected={thread:f.id,target:f.target,text,control:key,stopMission:true,recipient:actions.deliveryChoice(f.id)}
+  const interrupt=()=>actions.held({operation:'interrupt',id,expected},{fromClient:true})
+  await assert.rejects(interrupt(),/sous-agents/)
+  assert.equal(e.stops(),0)
+  assert.equal(s.waiting.first(f.id).id,id)
+  expected.stopTree=true
+  assert.equal((await interrupt()).requested,true)
+  await assert.rejects(interrupt())
+  assert.equal(e.stops(),1)
+})
