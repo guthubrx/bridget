@@ -15495,8 +15495,16 @@ fn held159_hold_alerte_fil() {
         DaemonToWrapper::DeliverIdempotent {
             message,
             delivery_id,
+            expires_at,
             ..
         } => {
+            assert_eq!(expires_at, now + crate::threads::WAKE_INJECTION_DEADLINE_SECS);
+            let budget = {
+                let st = shared.lock().unwrap();
+                live_notify_timeout_secs(&st.registry, &st.presences["instance-1"].agent_type)
+            };
+            let deadline = message.deadline_at.expect("échéance du tour");
+            assert!((now as u64 + budget..=unix_now_secs() as u64 + budget).contains(&deadline));
             assert!(message.thread_notice.is_some());
             assert_eq!(message.origin, Some(bridget_core::MessageOrigin::System));
             delivery_id
