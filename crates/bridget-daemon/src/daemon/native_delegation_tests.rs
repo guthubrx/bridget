@@ -16509,6 +16509,8 @@ fn spec172_continuation_rotated_parent_begins_one_round_on_same_child() {
         task: "Même enfant, seconde ronde.".into(),
         brief: None,
     };
+    let (wake, ready) = std::sync::mpsc::sync_channel(1);
+    st.result_slot_ready = Some(wake);
     let view = handle_locked_with_remote_proof(
         "conn-1",
         next.clone(),
@@ -16519,6 +16521,7 @@ fn spec172_continuation_rotated_parent_begins_one_round_on_same_child() {
     )
     .unwrap();
     assert_eq!(view["round"], 2);
+    ready.try_recv().unwrap();
     let after = st.delegation_store.get(&id).unwrap().unwrap();
     assert_eq!(after.task_id, frozen.task_id);
     assert_eq!(after.child, frozen.child);
@@ -16535,6 +16538,10 @@ fn spec172_continuation_rotated_parent_begins_one_round_on_same_child() {
     )
     .unwrap();
     assert_eq!(replay, view);
+    assert!(matches!(
+        ready.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
     assert_eq!(
         st.delegation_store.get(&id).unwrap().unwrap().rounds.len(),
         1
@@ -35459,5 +35466,80 @@ fn limites363_t021_separe_silence_boucle_et_plafond_sans_couper_calcul_long() {
     assert_eq!(bounded["explicit_deadline_secs"], 3_600);
     assert_eq!(bounded["silent_long_calculation"], false);
     assert!(bounded["loop_warning"].is_null());
+    cleanup(&config);
+}
+
+#[test]
+fn depart_reactif_attend_la_connexion_et_ne_reveille_qu_aux_transitions() {
+    let (mut st, config, mut task, _) = remote162_capture_fixture();
+    let identity = remote_command_identity(&st, &task).unwrap();
+    let command = identity.command_id.clone();
+    task.definition.digest = task
+        .remote_placement
+        .as_ref()
+        .unwrap()
+        .definition_digest
+        .clone();
+    let lease = crate::fleet::SpawnLease {
+        command_id: command.clone(),
+        name: task.child.clone(),
+        instance_id: identity.instance_id.clone(),
+        generation: identity.generation,
+        deadline_at: task.mission_deadline_at.unwrap(),
+        persistent: false,
+        project: None,
+        link_id: None,
+        ownership: None,
+        agent_path: None,
+        remote_placement: task.remote_placement.clone(),
+    };
+    st.fleet
+        .mark_starting(&lease, unix_timestamp(), &task.definition)
+        .unwrap();
+    task.state = "starting".into();
+    st.delegation_store.save(&task).unwrap();
+    let conn = "conn-ready";
+    st.managed_spawns.insert(
+        command.clone(),
+        ManagedSpawnRecord {
+            lease,
+            agent_type: "native-test".into(),
+            requester_conns: Vec::new(),
+            wrapper_conn: Some(conn.into()),
+            stop: Arc::new(ManagedStopControl::new()),
+        },
+    );
+    st.router
+        .register(
+            &task.child,
+            &bridget_core::AgentType::Custom("test".into()),
+            conn,
+        )
+        .unwrap();
+    st.conn_names.insert(conn.into(), task.child.clone());
+    st.conn_instances.insert(conn.into(), identity.instance_id);
+    let (wake, ready) = std::sync::mpsc::sync_channel(1);
+    st.result_slot_ready = Some(wake);
+    super::super::complete_remote_registration(&mut st, &command);
+    spawn_task(&mut st, &mut task).unwrap();
+    assert_eq!(task.state, "starting");
+    assert!(ready.try_recv().is_err());
+    st.remote_native_ready.insert(command.clone());
+    super::super::complete_remote_registration(&mut st, &command);
+    ready.try_recv().unwrap();
+    super::super::complete_remote_registration(&mut st, &command);
+    assert!(ready.try_recv().is_err());
+    spawn_task(&mut st, &mut task).unwrap();
+    ready.try_recv().unwrap();
+    assert_eq!(
+        st.delegation_store
+            .get(&task.task_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "mission_pending"
+    );
+    spawn_task(&mut st, &mut task).unwrap();
+    assert!(ready.try_recv().is_err());
     cleanup(&config);
 }

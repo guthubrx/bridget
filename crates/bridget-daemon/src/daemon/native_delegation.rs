@@ -13529,9 +13529,8 @@ fn handle_with_fact_inner_core(
             return DaemonToWrapper::NativeDelegationResult { result };
         }
     };
-    // begin_round est le reçu durable. La cadence native existante remet la
-    // ronde suivante ; le retour du reçu ne doit pas attendre le tick général
-    // et les rapports/nettoyages d'autres tâches. Aucun thread ni rejeu ajouté.
+    // begin_round signale le travail après validation durable, sans faire
+    // attendre le reçu sur les autres missions du passage général.
     let continuation_receipt = matches!(&request, NativeDelegationRequest::Continue { .. });
     let drives = matches!(
         &request,
@@ -18349,6 +18348,8 @@ fn handle_locked_with_remote_proof(
                 &Uuid::new_v4().to_string(),
                 &round_body,
             )?;
+            // Le rejeu du même identifiant a déjà rendu son reçu plus haut.
+            super::notify_native_work(st);
             // Relancer une ronde suppose que le parent a pris les résultats des rondes
             // précédentes : leurs avis encore en file sont périmés. Sans ce retrait, ils
             // repartaient en rafale au redémarrage suivant (new3D, 11/12/2026).
@@ -18954,6 +18955,9 @@ fn spawn_task(st: &mut DaemonState, task: &mut Task) -> Result<(), String> {
         {
             task.state = "mission_pending".into();
             st.delegation_store.save(task)?;
+            // La sélection des réservations distantes précède cette étape.
+            // La relire dès la sortie du passage, sans lancer un second lecteur.
+            super::notify_native_work(st);
         }
         return Ok(());
     }
