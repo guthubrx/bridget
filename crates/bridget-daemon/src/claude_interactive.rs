@@ -30,7 +30,7 @@ const RELAY_CHUNK: usize = 16 * 1024;
 pub(crate) fn check_terminal(agent_type: &str) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(format!(
-            "Ouvrez {agent_type} dans un terminal ou utilisez bridget spawn {agent_type} pour un agent détaché."
+            "Ouvrez {agent_type} avec stdin et stdout sur un terminal ou utilisez bridget spawn {agent_type} pour un agent détaché."
         ));
     }
     Ok(())
