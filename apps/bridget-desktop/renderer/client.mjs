@@ -329,7 +329,24 @@ async function submitOffline({attempted,...params},station){
     throw error
   }
 }
-function invoke(name,params,station){
+// Seules ces consultations peuvent être refaites. Une écriture sans réponse
+// conserve la procédure de vérification du reçu, sans deuxième envoi.
+const peerOffline='Poste injoignable. La liaison avec le poste du fil a été interrompue.'
+export const lostPeer=error=>(error?.message??error)===peerOffline
+async function invoke(name,params,station){
+  try{return await invokeOnce(name,params,station)}
+  catch(error){
+    if(!lostPeer(error)||!['changes','tree','thread','subagents','stations'].includes(name)||loggingOut)throw error
+    await new Promise(resolve=>setTimeout(resolve,300))
+    if(loggingOut)throw error
+    try{return await invokeOnce(name,params,station)}
+    catch(second){
+      if(lostPeer(second))throw Object.assign(Error(peerOffline),{code:interruptedRead})
+      throw second
+    }
+  }
+}
+function invokeOnce(name,params,station){
   const retry=['stations','changes','tree','thread'].includes(name)
   const reading=retry||['overview','subagents','receipt','list','findMessages','steps','story','preview','readCode','diff','pieceThumb'].includes(name)||
     name==='gitCheckpoints'&&['list','diff'].includes(params?.action||'list')||

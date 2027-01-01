@@ -5,9 +5,9 @@ import {activeTurn} from './turn-states.mjs'
 import { startTypography } from './typography.mjs'
 import {startDiffusion,sharing} from './diffusion.mjs'
 import {startVault,vaultNotice} from './vault-ui.mjs'
-import { $,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,registerLazy,fail,toast,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
+import { finishSubmissions,$,api,state as s,project,agent,enabled,events,go,saveForView,doAction,register,registerLazy,fail,toast,closeDialog,dismiss,done,askDialog,dismissInterruptedRead } from './ui.mjs'
 import {destinationOf,rememberPage} from './passage.mjs'
-import { initialize,beginView,interruptedRead,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive,beginWebBootstrap,takeBootTree,takeBootThread } from './client.mjs'
+import { initialize,beginView,interruptedRead,lostPeer,viewEpoch,reloadWindow,limitedUntil,browser,current,stations,changeStation,firstThread,setReadOnly,setAsker,streamLive,beginWebBootstrap,takeBootTree,takeBootThread } from './client.mjs'
 import { mount,saveView,fit } from './layout.mjs'
 import { navigation,patchNavigationAgents,header,homeScreen,startNavigation,reveal,openingAgent,updateLinks } from './navigation.mjs'
 import { latestDraft,mountComposer,clearEditor,controls,startComposer,reconcileDraft } from './composer.mjs'
@@ -519,7 +519,11 @@ const requestUpdate=refreshBatch(async({thread,start})=>{
     const live=s.screen==='attention'||s.screen==='activity'&&s.activity.tab==='missions'
     if(!s.settingsOpen&&!$('#modal')&&!$('#popup')&&(retry||live&&pending!==JSON.stringify(s.jobs)))
       await go('paintOverview',{top:$('#overview').scrollTop})
-  }catch(error){fail(error)}
+  }catch(error){
+    if(error.code!==interruptedRead&&!lostPeer(error))return fail(error)
+    markOffline()
+    schedulePoll(700)
+  }
 })
 function changed(e){
   if(s.stopping)return
@@ -557,6 +561,7 @@ async function incoming(e){
     s.stopping=true
     try{
       keepEdits(null)
+      await finishSubmissions()
       await go('save')
       await saveView()
       await api.closeReady()
@@ -568,7 +573,10 @@ async function incoming(e){
   }else if(e.type==='chunk')chunk(e)
   else if(['job','incoming','text','remote-change','changed','service-ready','pane-change'].includes(e.type))changed(e)
   else if(e.type==='open-thread')await go('open',e.id)
-  else if(e.type==='issue')fail(e.message)
+  else if(e.type==='issue'){
+    if(lostPeer(e.message)){markOffline();schedulePoll(700)}
+    else fail(e.message)
+  }
   else document.dispatchEvent(new CustomEvent('native',{detail:e}))
 }
 async function start(){
@@ -620,8 +628,9 @@ async function start(){
   const initial={...s.view}
   events()
   register({header,refresh,reload,async station(id){
-    if(s.sending)throw Error('Attendez la confirmation de cette demande.')
     const turn=beginView()
+    await finishSubmissions()
+    if(turn!==viewEpoch)return
     if(current?.id===id){closeDialog();return}
     if(!s.offline)await saveView()
     await go('save')
@@ -662,10 +671,9 @@ async function start(){
   else if(!route)restoreDestination()
   if(browser)window.addEventListener('popstate',()=>{
     const page=destinationOf(location.hash)
-    if(s.sending){rememberPage(s.f?.id,current?.id,null,s.screen,true);return}
     if(!page||page.post&&page.post!==current?.id){
       const turn=beginView()
-      go('save').then(()=>{
+      finishSubmissions().then(()=>saveForView(turn)).then(()=>{
         if(turn===viewEpoch&&!s.sending)reloadWindow()
       }).catch(e=>{if(turn===viewEpoch)rememberPage(s.f?.id,current?.id,null,s.screen,true);fail(e)})
       return
