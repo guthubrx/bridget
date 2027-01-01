@@ -393,9 +393,17 @@ fn private_state_permissions_and_compaction_are_enforced() {
     let _ = fs::remove_dir_all(root);
 }
 
+fn private_test_store() -> (ReceiptStore, PathBuf) {
+    let (store, root) = test_store(ReceiptQuota::default());
+    create_private_dir(&root).unwrap();
+    create_private_dir(&root.join("bridget")).unwrap();
+    ReceiptStore::validate_instance(&root, "instance_012_aaaaaaaaaaaa").unwrap();
+    (store, root)
+}
+
 #[test]
 fn check_only_current_receipts_but_keep_full_service_check() {
-    let (store, root) = test_store(ReceiptQuota::default());
+    let (store, root) = private_test_store();
     let current = "instance_012_aaaaaaaaaaaa";
     let receipts = root.join("bridget/receipts");
     let other = receipts.join("other");
@@ -420,7 +428,8 @@ fn check_instance_files_before_opening_receipts() {
         "native-inbox-a.sqlite",
         "native-replies244",
     ] {
-        let (store, root) = test_store(ReceiptQuota::default());
+        let (store, root) = private_test_store();
+        ReceiptStore::validate_instance(&root, "a").unwrap();
         std::os::unix::fs::symlink(root.join("absent"), root.join(name)).unwrap();
         assert!(
             ReceiptStore::validate_instance(&root, "a").is_err(),
