@@ -376,6 +376,19 @@ function missionText(body){
   const rest=text.slice(end+footer.length)
   return rest===''||rest.startsWith(' dans ce tour, dans les limites de ton mandat')?text.slice(0,end):text
 }
+// Seul le titre de l’étape publiquement marquée en cours sort du plan.
+// Une mise à jour sans étape unique retire le titre précédent.
+function planTitle(p){
+  if(p.kind!=='tool'||p.name!=='update_steps')return
+  if(typeof p.detail!=='string'||p.detail.length>65536||p.status==='failed'||p.state==='failed')return ''
+  let steps
+  try{steps=JSON.parse(p.detail)?.steps}catch{return ''}
+  if(!Array.isArray(steps))return ''
+  const active=steps.filter(step=>step?.status==='in_progress')
+  const title=active[0]?.title
+  return active.length===1&&typeof title==='string'&&title.length<=160&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(title)?title.trim():''
+}
+
 // L'absence de référence de message est volontairement traitée comme une absence de preuve.
 export function publicEvents(entries,ref,rounds) {
   if(!ref)return []
@@ -404,11 +417,16 @@ export function publicEvents(entries,ref,rounds) {
     }else if(kind==='refusal'&&p.text){
       type='note';text='Action refusée · '+raw(p.text)
     }else continue
+    const step=planTitle(p)
+    if(step!==undefined){
+      text='Mise à jour du plan'
+      if(step)output=step
+    }
     if(!text)continue
     const last=events.at(-1)
     if(type==='note'&&kind==='text'&&last?.kind==='text'){
       last.text+=text
-    }else events.push({type,kind,text,input,output,seq:entry.seq,time,failed:p.state==='failed'||['failed','declined'].includes(p.status),
+    }else events.push({type,kind,text,input,output,...(step!==undefined?{step}:{}),seq:entry.seq,time,failed:p.state==='failed'||['failed','declined'].includes(p.status),
       partial:!!(p.output_omitted||p.details_truncated||p.output_tail&&!p.output)})
   }
   return events
