@@ -107,7 +107,7 @@ async function readBytes(file,at,size){
 }
 
 async function recent(file,end,before,visible){
-  let count=0,start=end,rest=Buffer.alloc(0),first
+  let count=0,start=end,rest=Buffer.alloc(0),first,newest
   while(start&&end-start<recordBound){
     const n=Math.min(start,Math.max(blockSize,rest.length),recordBound-(end-start))
     start-=n
@@ -122,15 +122,15 @@ async function recent(file,end,before,visible){
         try{e=JSON.parse(line.toString())}catch{return null}
         if(e.v===1&&Number.isSafeInteger(e.seq)&&e.seq>0&&e.seq<before&&
           ['turn_start','user_message'].includes(e.event)&&visible(e.payload)){
-          if(first&&end-start-offset>bound)return first
+          newest??=start+stop
+          if(first&&newest-start-offset>bound)return first
           first={at:start+offset,seq:e.seq}
-          if(end-first.at>bound)return first
-          if(++count>=6||before!==Infinity)return first
+          if(++count>=10)return first
         }
       }
       stop=offset-1
     }
-    if(first&&end-start>=blockSize)return first
+    if(first&&newest-start>=bound)return first
     rest=buf.subarray(0,stop)
   }
   return first||null
@@ -146,22 +146,71 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
   }catch(e){if(!mark&&e.code==='ENOENT')return null;throw e}
   if(!names.length&&!mark)return null
   requireThat(!mark||names.includes(mark.name),changed)
-  const name=mark?.name||names.at(-1),path=join(dir,name)
+  // À minuit le dernier échange humain peut se trouver dans un fichier
+  // antérieur. Garder la position exacte, même si seul le trafic des agents suit.
+  const watchVersion=!context.stop&&listen(bridge,contact,dir)
+  const before=around!==undefined?around+1:context.stop??context.resumeAt??Infinity
+  let i=mark?names.indexOf(mark.name):names.length-1
+  let point=mark&&{at:mark.at,seq:from}
+  if(!point){
+    for(;i>=0;i--){
+      const file=await open(join(dir,names[i]),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
+      try{
+        const stat=await file.stat()
+        requireThat(stat.isFile()&&trusted(stat)&&stat.nlink===1,changed)
+        point=await recent(file,stat.size,before,visible)
+        if(point)break
+      }finally{await file.close()}
+    }
+    if(!point)return null
+  }
+  const start=point.seq,entries=[]
+  let next=start,checkpoint=mark,total=0,hidden=false,last
+  for(;;){
+    const part=await portion(dir,names[i],checkpoint,point,context.stop)
+    if(!part)return null
+    next=part.next
+    checkpoint=part.mark
+    total+=checkpoint.at-point.at
+    for(const entry of part.entries){
+      last=entry
+      const wasHidden=hidden
+      if(entry.event==='turn_start'||entry.event==='user_message')hidden=!visible(entry.payload)
+      if(!hidden||!wasHidden)entries.push(entry)
+    }
+    const another=i+1<names.length
+    const more=(part.more||another)&&(!context.stop||next<context.stop)
+    if(more&&another&&!part.more&&checkpoint.at!==checkpoint.size)return null
+    if(!more||!hidden||entries.length>=4096||total>=recordBound){
+      // Si un autre jour commence à cette position, la prochaine lecture
+      // reprend à la fin vérifiée du précédent, puis passe au nouveau.
+      if(more&&next===start&&another&&!part.more){
+        i++
+        checkpoint=null
+        point={at:0,seq:next}
+        continue
+      }
+      if(last&&entries.at(-1)!==last)entries.push(last)
+      return {watchVersion,start,entries,next,more,mark:checkpoint}
+    }
+    if(!part.more){
+      i++
+      checkpoint=null
+    }
+    point={at:checkpoint?.at??0,seq:next}
+  }
+}
+
+async function portion(dir,name,mark,point,stop){
+  const path=join(dir,name)
   const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
   try{
-    // Armer avant la lecture. Une écriture pendant la réponse rend immédiatement
-    // le repère obsolète, même si le navigateur n’a pas encore repris son suivi.
-    const watchVersion=!context.stop&&listen(bridge,contact,dir)
     const stat=await file.stat(),id=stamp(stat)
     requireThat(stat.isFile()&&trusted(stat)&&stat.nlink===1,changed)
     if(mark){
       requireThat(id===mark.id&&stat.size>=mark.size&&
         (stat.size>mark.size||stat.mtimeMs===mark.mtime),changed)
-      if(name!==names.at(-1))return null
     }
-    const before=around!==undefined?around+1:context.stop??context.resumeAt??Infinity
-    const point=mark?{at:mark.at,seq:from}:await recent(file,stat.size,before,visible)
-    if(!point)return null
     let at=point.at,next=point.seq
     let end=Math.min(stat.size,at+bound)
     let bytes=await readBytes(file,at,end-at)
@@ -171,24 +220,24 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
       bytes=await readBytes(file,at,end-at)
     }
     const entries=[]
-    let pos=0,limit=false
+    let pos=0
     while(pos<bytes.length){
       const nl=bytes.indexOf(10,pos)
       if(nl<0)break // Dernière ligne en cours d'écriture.
       let e
       try{e=JSON.parse(bytes.toString('utf8',pos,nl))}catch{return null}
       if(e.v!==1||!Number.isSafeInteger(e.seq)||e.seq!==next||typeof e.session_id!=='string')return null
-      if(context.stop&&next>=context.stop)break
+      if(stop&&next>=stop)break
       entries.push(e)
       next++
       pos=nl+1
-      if(entries.length>=4096){limit=true;break}
+      if(entries.length>=4096)break
     }
     if(!pos&&end<stat.size)return null
     const current=await lstat(path)
     requireThat(await realpath(dir)===dir&&stamp(current)===id&&trusted(current)&&current.nlink===1&&
       current.size>=stat.size&&(current.size>stat.size||current.mtimeMs===stat.mtimeMs),changed)
-    return {watchVersion,start:point.seq,entries,next,more:(limit||end<stat.size)&&(!context.stop||next<context.stop),
+    return {entries,next,more:(entries.length>=4096&&at+pos<stat.size||end<stat.size)&&(!stop||next<stop),
       mark:{name,id,at:at+pos,size:stat.size,mtime:stat.mtimeMs}}
   }finally{await file.close()}
 }
