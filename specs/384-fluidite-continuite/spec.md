@@ -30,3 +30,5 @@ Sur 20 passages minimum par parcours, comparer le 95e centile du même scénario
 ### Consommation dans l’espace de travail
 
 Depuis une conversation du Bureau, ouvrir Consommation dans un onglet unique. Un nouveau clic le sélectionne. Déplacer cet onglet à côté du dialogue, changer de période et revenir à la saisie conserve le fil et son brouillon. Garder la page autonome pour un lien direct, le mode compact et la consultation hors ligne.
+
+Le Bureau suit aussi les tours déclenchés par une sollicitation Bridget, un réveil ou un fil partagé. Il indique leur origine, leur progression et leur fin, sans exposer les textes privés du fil.

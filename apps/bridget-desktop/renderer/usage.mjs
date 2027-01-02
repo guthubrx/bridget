@@ -150,7 +150,8 @@ function drawUsage(ctx){
   const tabs=groupButtons('usageTab',{tokens:'Jetons',cost:'Coût estimé',limits:'Limites',...(canReadEfficiency()||u.tab==='efficiency'?{efficiency:'Efficacité'}:{})},u.tab,'Consommation')
   if(u.tab==='efficiency')return drawEfficiency({...ctx,tabs})
   if(u.tab==='limits')return go('drawLimits',{...ctx,tabs})
-  const tools=periods()+(d?button('usageFilters','SlidersHorizontal','Filtres','Choisir les projets, agents, moteurs, modèles et machines à compter.','outlined small'):'')
+  const refresh=!s.screen&&!problem?button('refreshOverview','RefreshCw','','Actualiser les mesures','small'):''
+  const tools=refresh+periods()+(d?button('usageFilters','SlidersHorizontal','Filtres','Choisir les projets, agents, moteurs, modèles et machines à compter.','outlined small'):'')
   const rows=d?filtered(d,u.filters):[],graph=d&&series(d,rows)
   put('<div class="ovPage"><div class="ovTop">'+tabs+'<div class="ovFlex">'+tools+'</div></div>'+(problem||analysis(d,u,rows,graph))+'</div>')
   if(d)wireChart(area,d,graph,u.tab==='cost')

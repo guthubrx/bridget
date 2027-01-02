@@ -159,7 +159,7 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
 .ovType b{display:block;font-weight:585;font-size:.875rem;margin-top:3px;letter-spacing:-.02em;overflow-wrap:anywhere}
 .ovTable>.ovTop{margin-bottom:10px}
 .ovTable>.ovQuiet{margin-top:13px}
-:is(#overview,.usagePane) .ovRank{background:transparent;border:0;display:grid;grid-template-columns:minmax(140px,1fr) minmax(120px,18%) 11% minmax(120px,17%) 14px;gap:15px;align-items:center;width:100%;text-align:right;font-size:.78125rem;line-height:1.4;padding:8px;min-height:37px;white-space:normal;border-bottom:var(--line);border-radius:0;color:var(--text);font-weight:470}
+:is(#overview,.usagePane) .ovRank{background:transparent;border:0;display:grid;grid-template-columns:minmax(140px,1fr) minmax(120px,18%) 11% minmax(120px,17%) 14px;gap:15px;align-items:center;width:100%;text-align:right;font-size:.78125rem;line-height:1.4;padding:5px 8px;min-height:36px;white-space:normal;border-bottom:var(--line);border-radius:0;color:var(--text);font-weight:470}
 :is(#overview,.usagePane) .ovRankHead{font-size:.75rem;color:var(--muted)}
 .ovRank>:first-child{display:flex;gap:9px;align-items:center;min-width:0;text-align:left;overflow-wrap:anywhere}
 .ovRankName{display:block;position:relative;min-width:0;text-align:left}
@@ -185,7 +185,7 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
  .ovPlot{margin-left:48px;margin-right:15px}
  .ovParts{grid-template-columns:1fr 1fr}
  .ovType b{font-size:.8125rem}
- :is(#overview,.usagePane) .ovRank{grid-template-columns:1fr 15% minmax(103px,25%) 11px;gap:6px;font-size:.75rem;padding:9px 2px}
+ :is(#overview,.usagePane) .ovRank{grid-template-columns:1fr 15% minmax(103px,25%) 11px;gap:6px;font-size:.75rem;padding:5px 2px}
  .ovSecondary{display:none}
  .ovTip{font-size:.6875rem;padding:8px;gap:4px 6px}
  .ovInsight{gap:10px}

@@ -17,3 +17,5 @@ Statut Implemented sur banc isolé, activation à vérifier. Les chemins Bureau 
 - [x] T011 [US3] FR01 FR02 FR03 FR04 FR05 FR06 FR07 FR08 FR09 FR10 FR11 FR12 Comparer délais et octets sur les deux origines, trois moteurs et deux postes dans verification.md. Rejouer les limites observées.
 
 - [x] Ouvrir et retrouver l’onglet de consommation. Contrôler déplacement, rangement et fermeture avec une conversation ouverte.
+
+- [x] Vérifier une sollicitation, un réveil et un fil partagé, la pagination, les exclusions et la mise à jour sans rechargement.

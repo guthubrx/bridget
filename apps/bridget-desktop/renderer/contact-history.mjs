@@ -227,7 +227,11 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     for(const event of rows){
       if(event===marker){flush();blocks.push('<div class="terminalReturn">Depuis ton départ</div>')}
       if(event.type==='question'){flush();blocks.push(question(event.text,event.time))}
-      else group.push(event)
+      else if(terminal&&(event.kind==='origin'||event.kind==='ending')){
+        flush()
+        const style=event.kind==='origin'?'terminalReturn':'terminalEnding'
+        blocks.push('<div class="'+style+'">'+esc(event.text)+messageTime(event.time)+'</div>')
+      }else group.push(event)
     }
     flush()
     return blocks.join('')

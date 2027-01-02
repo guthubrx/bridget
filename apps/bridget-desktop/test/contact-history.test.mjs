@@ -499,3 +499,47 @@ test('le suivi distingue une autorisation, une réponse attendue et une connexio
     assert.deepEqual(await load(last),{unavailable:true,events:[]})
   }
 })
+
+test('les sollicitations du relais publient leur activité au fil des pages sans recopier les échanges',async()=>{
+  const {b,read,a,p}=fixture()
+  const row={agent_id:a.address,communication_project:{root:p.root,host:localHost},connection_id:id(),mode:'cli',state:'busy',host:localHost}
+  b.rosterRows=async()=>[row]
+  const rows=[],session_id=id()
+  let message='mcp-123'
+  const add=(event,payload)=>rows.push({event,payload,session_id,message_id:message,seq:rows.length+1,ts:Date.now()})
+  const start={from:'bridget',body:'privé'}
+  const command={kind:'command',status:'completed',text:'cat privé.json',item_id:'x',public_step:{command:'privé',output:'secret'}}
+  add('turn_start',start)
+  add('prompt_dispatched',{from:'bridget'})
+  add('update',{kind:'text',content:'privé'})
+  add('update',command)
+  b.read=async(_,args)=>args[1]==='history'?{agent:a.address,unassigned:true}:
+    {agent:a.address,entries:rows.slice(Number(args[3])-1),complete:true,next_seq:rows.length+1}
+  const first=await read({compact:true})
+  assert.equal(first.state,'working')
+  assert.deepEqual(first.events.map(e=>e.text),['Sollicitation Bridget','Lecture de données'])
+  assert.doesNotMatch(JSON.stringify(first),/privé|secret|detailRef|mcp-123/)
+  add('turn_end',{stop_reason:'completed'})
+  message='wake:exemple'
+  add('turn_start',start)
+  add('turn_end',{})
+  message='thread-notice:'+id()+':'+id()+':1'
+  add('turn_start',start)
+  add('update',command)
+  message='thread-notice:'+id()+':'+a.address+':1'
+  add('turn_start',{...start,private:true})
+  add('update',command)
+  add('turn_start',{...start,expired:true})
+  add('update',command)
+  add('turn_start',start)
+  add('update',{kind:'text',content:'privé'})
+  const next=await read({compact:true,cursor:first.cursor,from:first.next})
+  assert.deepEqual(next.events.map(e=>e.text),['Tour terminé','Réveil programmé','Fin du tour','Fil partagé'])
+  assert.equal(next.activity,'Fil partagé')
+  add('update',command)
+  add('turn_end',{stop_reason:'completed'})
+  row.state='connected'
+  const end=await read({compact:true,cursor:next.cursor,from:next.next})
+  assert.deepEqual(end.events.map(e=>e.text),['Lecture de données','Tour terminé'])
+  assert.equal(end.state,'idle')
+})

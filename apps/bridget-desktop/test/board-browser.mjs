@@ -147,6 +147,12 @@ try{
   await page.waitForSelector('.usagePane .ovPage')
   await usageLink.click()
   assert.equal(await page.locator('.tileHead .tileTab').filter({hasText:'Consommation'}).count(),1)
+  for(let n=0;n<2;n++){
+    await page.locator('.tileHead [data-act=tileFocus]').first().click()
+    await page.waitForSelector('#msg')
+    await usageLink.click()
+    await page.waitForSelector('.usagePane .ovPage')
+  }
   await page.locator('.tileHead [aria-label="Fermer Consommation"]').click()
   await page.waitForSelector('#msg')
   await page.locator('.find [data-id=posts]').click()

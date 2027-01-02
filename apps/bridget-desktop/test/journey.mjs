@@ -177,11 +177,15 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
     })
     assert.deepEqual(dimensions,[0,0,0,0],name+' occupe toute la fenêtre, sans débordement')
   }
+  const closeUsage=async()=>{
+    await page.click('.tileHead [aria-label="Fermer Consommation"]')
+    await page.waitForSelector('#msg')
+  }
   await side(page,'usage')
   await page.waitForSelector('.ovBig')
   await save('unifie-01-jetons')
   await act('usageTab','cost')
-  assert.match(await page.innerText('#overview'),/sans tarif/)
+  assert.match(await page.innerText('.usagePane'),/sans tarif/)
   assert.equal(await page.locator('.ovGraph svg g').count(),3,'Une série sans aucun tarif ne vaut pas zéro.')
   assert.equal(await page.locator('.ovEngine').count(),4,'Le moteur sans tarif reste visible.')
   await act('theme')
@@ -232,14 +236,14 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
     assert.match(await page.innerText('.ovInsight [data-act=reachMission]'),/Voir la demande/)
     const previous=await page.evaluateHandle(()=>{
       const previous=document.querySelector('#right .missionReceipt')
-      const screen=document.querySelector('#overview')
+      const screen=document.querySelector('.usagePane')
       const check={visible:null}
       const watch=new MutationObserver(()=>{
-        if(!screen.hidden)return
+        if(screen.isConnected)return
         watch.disconnect()
         check.visible=!!previous?.getClientRects().length
       })
-      watch.observe(screen,{attributes:true,attributeFilter:['hidden']})
+      watch.observe(document.querySelector('.mosaic'),{childList:true,subtree:true})
       return check
     })
     console.log('Ouverture du reçu depuis la consommation',i+1)
@@ -253,7 +257,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
     assert.match(await page.innerText('#right .receiptsPage'),/225\s000/)
     assert.match(await page.innerText('#right .receiptsPage'),/18 déc\./)
     if(!i)await save('unifie-04-recu')
-    await act('returnScreen')
+    await side(page,'usage')
     await page.waitForSelector('.ovInsight')
     assert.equal(receipts,i+1,'Chaque visite lit le reçu une fois, même si son onglet est déjà ouvert.')
   }
@@ -261,7 +265,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await page.setViewportSize({width:390,height:844})
   await save('unifie-05-mobile')
   await page.setViewportSize({width:1420,height:900})
-  await act('returnToWork')
+  await closeUsage()
   await act('closePanel')
   await page.waitForSelector('.workMark')
   await page.locator('.workMark').first().click()
@@ -285,7 +289,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await page.waitForSelector('.ovChips')
   assert.match(await page.innerText('.ovChips'),/mission sélectionnée/)
   await act('removeUsageFilter','tasks')
-  await act('returnToWork')
+  await closeUsage()
   await act('closePanel')
   await page.click('.route')
   await page.waitForSelector('.modelRows .pickRow')
@@ -440,7 +444,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await save('efficacite-sombre')
   await page.setViewportSize({width:390,height:844})
   await save('efficacite-mobile')
-  assert.ok(await page.locator('#overview').evaluate(e=>e.scrollWidth<=e.clientWidth))
+  assert.ok(await page.locator('.usagePane').evaluate(e=>e.scrollWidth<=e.clientWidth))
   await act('usageTab','limits')
   await studio.locator('.ovAccountStations').waitFor()
   await page.setViewportSize({width:390,height:844})
@@ -457,7 +461,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await studio.locator('.ovPace summary').first().click()
   await page.setViewportSize({width:1420,height:900})
   await act('theme')
-  await act('returnToWork')
+  await closeUsage()
   assert.equal(await page.inputValue('#msg'),draft)
   await side(page,'activity')
   await page.waitForSelector('.ovFamily')
@@ -550,8 +554,9 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   assert.equal(await page.inputValue('.picker [name=account]'),'codex-Renfort')
   assert.equal(await page.inputValue('#msg'),'Vérifie les deux derniers profils.')
   await page.keyboard.press('Escape')
-  await act('returnScreen')
+  await page.locator('.tileHead [data-act=tileFocus]').filter({hasText:'Consommation'}).click()
   await page.waitForSelector('.ovBalances [data-act=fixDraft]')
+  await closeUsage()
   await side(page,'attention')
   await page.setViewportSize({width:390,height:844})
   await page.waitForSelector('[data-act=fixDraft]')
@@ -573,13 +578,13 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await page.waitForSelector('.ovBig')
   source.mode='offline'
   await act('refreshOverview')
-  await page.waitForSelector('#overview [data-act=refreshOverview]')
+  await page.waitForSelector('.usagePane .ovEmpty [data-act=refreshOverview]')
   assert.equal(await page.locator('.ovBig').count(),0)
   assert.equal(source.refusals,1,'Une seule erreur attendue pendant la coupure simulée.')
-  assert.match(await page.innerText('#overview'),/Mesures indisponibles/)
+  assert.match(await page.innerText('.usagePane'),/Mesures indisponibles/)
   await save('unifie-17-indisponible')
   source.mode='empty'
-  await page.click('#overview [data-act=refreshOverview]')
+  await page.click('.usagePane [data-act=refreshOverview]')
   await page.waitForSelector('.ovEmpty:has-text("Aucune mesure")')
   assert.equal(await page.locator('.ovBig').count(),0)
   await save('unifie-18-vide')
@@ -588,7 +593,7 @@ export async function journey(page,owner,ids,output,source,verifyConnection,veri
   await page.waitForSelector('.ovBig')
   await act('usageTab','limits')
   await page.waitForSelector('.ovBalances')
-  await act('returnToWork')
+  await closeUsage()
   assert.equal(await page.inputValue('#msg'),draft)
   const after=await owner.call('thread',{id:ids.f})
   assert.equal(after.draft.text,before.draft.text)
