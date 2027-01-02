@@ -1,4 +1,4 @@
-import {mountContactHistory as mountTimeline} from './contact-history.mjs'
+import {mountContactHistory as mountTimeline,mountBranches} from './contact-history.mjs'
 
 export function contactSection(a){
   return '<section class="contactHistory" data-contact="'+esc(a.id)+'"><div class="contactBody"></div></section>'
@@ -578,11 +578,9 @@ export function refreshBranches(){
   const rows=enabled('bridget',s.p)?[...s.jobs,...(s.recent||[])].filter(r=>r.kind==='delegate'&&r.owner===a.id&&r.thread===s.f.id)
     .concat((s.children.get(a.project)||[]).filter(r=>r.agent===a.id)):[]
   if(!rows.length){host.replaceChildren();return}
-  const ticket=host.ticket={}
-  import('./contact-history.mjs').then(m=>{
-    if(host.isConnected&&host.ticket===ticket&&target()?.id===a.id)
-      m.mountBranches(host,a,rows,{api,esc,button,userProse,duration,wirePublic,publishedSteps,post:()=>post})
-  }).catch(()=>{if(host.isConnected)host.textContent='Missions indisponibles.'})
+  try{
+    mountBranches(host,a,rows,{api,esc,button,userProse,duration,wirePublic,publishedSteps,post:()=>post})
+  }catch{if(host.isConnected)host.textContent='Missions indisponibles.'}
 }
 export function renderConversation({end=false,earlier=false,keepScroll=false}={}){
   const host=$('.feed'),f=s.f

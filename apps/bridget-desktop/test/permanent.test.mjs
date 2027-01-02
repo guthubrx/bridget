@@ -6,8 +6,9 @@ import {join} from 'node:path'
 import {stations} from './stations.mjs'
 import {localHost} from '../main/bridge.mjs'
 
-async function fixture(t){
-  const [desk]=await stations(t,['atelier'])
+async function fixture(t,remote=false){
+  const [desk,peer]=await stations(t,remote?['atelier','maison']:['atelier'])
+  await peer?.open()
   await desk.open()
   const {store}=desk,{bridge:b,commands:c}=desk.station.service
   const p=store.editProject(store.project(desk.dir).id,{settings:{bridget:true}})
@@ -26,7 +27,7 @@ async function fixture(t){
   b.rosterRows=async()=>[row]
   b.read=async(_,args)=>{assert.equal(args[1],'history');return {agent:address,unassigned:true}}
   const read=(extra={})=>c.subagents({id:p.id,contact:a.id,compact:true,...extra})
-  return {store,c,b,f,a,row,file,read,note}
+  return {desk,peer,store,c,b,f,a,row,file,read,note}
 }
 test('382 session permanente, projection, recherche, suite et révocation',async t=>{
   const {store,c,f,a,row,file,read,note}=await fixture(t)
@@ -153,4 +154,109 @@ test('382 un ancien message avec image volumineuse ne bloque ni la vue ni la rec
   assert.equal((await c.findMessages({id:f.id,query:'fenêtres'})).rows.length,1)
   assert.equal((await c.findMessages({id:f.id,query:'image-reservee'})).rows.length,0)
   assert.ok(store.one('SELECT sum(length(body)) n FROM terminal_turns').n<5000)
+})
+
+test('384 la première réponse ne retransmet pas les échanges déjà validés',async t=>{
+  const {c,f,file,note,row}=await fixture(t)
+  const open=terminalResume=>c.thread({id:f.id,terminal:true,terminalResume})
+  const first=(await open()).terminalPage
+  const mark={cursor:first.cursor,from:first.next}
+  const same=(await open(mark)).terminalPage
+  assert.deepEqual(same.events,[])
+  assert.equal(same.resumeFrom,first.next)
+  await appendFile(file,note('Seul ajout'))
+  const update=(await open(mark)).terminalPage
+  assert.equal(update.sourceId,first.sourceId)
+  assert.deepEqual(update.events.map(e=>e.text),['Seul ajout'])
+  const invalid=await open({cursor:'inconnu',from:100})
+  assert.equal(invalid.terminalPage?.resumeFrom,undefined)
+  row.communication_project.root='/autre'
+  const refused=await open(mark)
+  assert.doesNotMatch(JSON.stringify(refused),/Seul ajout|vitrines/)
+})
+
+test('384 une lecture en direct attend le signal et valide encore les droits avant remise',async t=>{
+  const {read,b,file,note,row}=await fixture(t)
+  const first=await read()
+  assert.ok(first.watch)
+  const follow=page=>read({cursor:page.cursor,from:page.next,watch:page.watch})
+  const view=[...b.terminalWatches.values()][0]
+  const wait=t.mock.method(view,'wait')
+  const pending=follow(first)
+  assert.equal(wait.mock.calls.length,1)
+  assert.ok(wait.mock.calls[0].result instanceof Promise)
+  await appendFile(file,note('Depuis iTerm'))
+  const update=await pending
+  assert.deepEqual(update.events.map(e=>e.text),['Depuis iTerm'])
+  const second=follow(update)
+  row.communication_project.root='/autre'
+  await appendFile(file,note('Caché'))
+  assert.equal((await second).unavailable,true)
+  for(const w of b.terminalWatches.values())w.close()
+})
+
+test('384 la session ACP locale du projet suit le même fil uniquement avec une attestation',async t=>{
+  const {b,a,row,read}=await fixture(t)
+  Object.assign(row,{mode:'acp',transport:'acp',agent_type:'antigravity-mac',display_name:'Atelier'})
+  b.read=async()=>({agent:a.address,unassigned:true,terminal_presence:row})
+  const p=b.store.must('projects',a.project)
+  const list=()=>b.terminalNames(p,null,0)
+  assert.equal((await list())[0]?.project,p.id)
+  assert.ok((await read()).events.some(e=>e.text==='Je vérifie.'))
+  for(const change of [{host:'ailleurs'},{communication_project:null},{transport:'t3code'},
+    {communication_project:{root:'/ailleurs',host:localHost}},{connection_id:''}]){
+    const original={...row}
+    Object.assign(row,change)
+    assert.equal((await list()).length,0)
+    assert.equal((await read()).unavailable,true)
+    Object.assign(row,original)
+  }
+})
+
+test('384 la suite reste légère pour trois profils et deux postes de test',async t=>{
+  const {desk,peer,a,b,row,f,file,note}=await fixture(t,true)
+  b.read=async()=>({agent:a.address,unassigned:true,terminal_presence:row})
+  for(let i=0;i<6;i++)await appendFile(file,note('Essai contrôlé '+i+' '+'w'.repeat(1600)))
+  const trials=process.env.BRIDGET_MESURE==='1'?20:1
+  const profiles=[['codex','cli','codex_app_server'],['claude','cli','claude_stream_json'],['antigravity-mac','acp','acp']]
+  for(const [agent_type,mode,transport] of profiles){
+    Object.assign(row,{agent_type,mode,transport,connection_id:randomUUID()})
+    const local=b.store.agent(a.project,{kind:'local',name:agent_type})
+    const fromDesk=b.store.newThread(local.id)
+    b.store.message(fromDesk.id,'assistant','Essai contrôlé')
+    for(const client of [desk,peer]){
+      const open=(id,terminalResume)=>client.call('thread',{id,terminal:true,waitingOffset:0,compactEvents:true,terminalResume},desk.id)
+      const first=await open(f.id)
+      assert.ok(first.terminalPage.live)
+      const mark={cursor:first.terminalPage.cursor,from:first.terminalPage.next}
+      for(const [name,id,resume] of [['bureau',fromDesk.id],['terminal',f.id],['suite',f.id,mark]]){
+        const times=[],sizes=[]
+        for(let i=0;i<trials;i++){
+          const start=performance.now(),reply=await open(id,resume)
+          times.push(performance.now()-start)
+          sizes.push(Buffer.byteLength(JSON.stringify(reply)))
+          if(resume){
+            assert.deepEqual(reply.terminalPage.events,[])
+            assert.ok(sizes.at(-1)<Buffer.byteLength(JSON.stringify(first))/2)
+          }else if(id===f.id)assert.ok(reply.terminalPage.events.length>0)
+          else assert.equal(reply.messages[0].body,'Essai contrôlé')
+        }
+        times.sort((a,b)=>a-b)
+        if(trials===20)t.diagnostic([agent_type,client.id,name,times[9].toFixed(2),times[18].toFixed(2),Math.max(...sizes)].join(' '))
+      }
+    }
+  }
+})
+
+test('384 le suivi saturé revient au rythme normal et ne retient pas une autre lecture',async t=>{
+  const {read,b}=await fixture(t)
+  const first=await read()
+  const view=[...b.terminalWatches.values()][0]
+  const calls=Array.from({length:8},()=>view.wait(view.version))
+  try{
+    const reply=await read({cursor:first.cursor,from:first.next,watch:first.watch})
+    assert.equal(reply.watch,undefined)
+    assert.equal(reply.next,first.next)
+    assert.deepEqual(reply.events,[])
+  }finally{view.close();await Promise.all(calls)}
 })

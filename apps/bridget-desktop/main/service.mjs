@@ -243,16 +243,22 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     return !!row&&(!threadId||threadId===row.id)&&custody(s,contact).state==='active'&&
       !isSilenioProtected(row.id)&&!s.one('SELECT 1 FROM silenio_threads WHERE thread=? AND handle IS NOT NULL',row.id)
   }
-  function terminalView(row,search=false){
+  function terminalView(row,search=false,resume){
     if(row.archived||custody(s,row.agent).state!=='active'||row.silenioProtected||row.silenioActiveHandle||isSilenioProtected(row.id))return
     const a=s.must('agents',row.agent)
     if(a.kind!=='contact'||!uuid(a.address)||a.project!==row.project)return
     const p=project(row.project)
-    return bridge.subagents(p,{id:p.id,contact:a.id,threadId:row.id,compact:true},search).then(page=>{
+    // Aucun identifiant de session, d’agent ou de projet fourni par le cache.
+    const query={id:p.id,contact:a.id,threadId:row.id,compact:true}
+    if(!search&&typeof resume?.cursor==='string'&&uuid(resume.cursor)&&Number.isSafeInteger(resume.from)&&resume.from>0){
+      query.cursor=resume.cursor
+      query.from=resume.from
+    }
+    return bridge.subagents(p,query,search).then(page=>{
       const current=s.getThread(row.id)
       requireThat(current.agent===row.agent&&current.project===row.project&&!current.archived&&
         custody(s,current.agent).state==='active'&&!isSilenioProtected(row.id),'Ce fil a changé. Rouvrez la conversation.')
-      return page
+      return query.cursor&&page.live?{...page,resumeFrom:query.from}:page
     })
   }
   const disconnect=()=>{
@@ -644,7 +650,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     },
     queueOffline:q=>submit(q,'queueOffline',()=>actions.queueOffline(q)),
     list:query=>s.list(query),
-    thread:({id,before,around,restoring,forRemoval,waitingOffset,compactEvents,terminal})=>{
+    thread:({id,before,around,restoring,forRemoval,waitingOffset,compactEvents,terminal,terminalResume})=>{
       if(restoring&&!s.one('SELECT 1 FROM threads WHERE id=?',id))return {id,missing:true}
       if(forRemoval){
         const {agent,title,project,version,updated}=s.getThread(id)
@@ -653,7 +659,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
       // Les fenêtres antérieures ne savent pas demander la page suivante.
       requireThat(waitingOffset!==null,'Vérifiez la page des messages en attente.')
       const row=thread(id,before,around,waitingOffset===undefined?null:waitingOffset,{compactEvents:compactEvents===true})
-      const read=terminal===true&&!before&&!around&&terminalView(row)
+      const read=terminal===true&&!before&&!around&&terminalView(row,false,terminalResume)
       return read?read.then(terminalPage=>({...row,terminalPage}),()=>row):row
     },
     findMessages:q=>{

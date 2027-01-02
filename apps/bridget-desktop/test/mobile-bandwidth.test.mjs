@@ -524,7 +524,7 @@ test('E2E navigateur réel (Chromium) : WSS multiplexé, cache immutable/304, In
 
   // Vérifier que IndexedDB bridget-bureau-cache-v1 contient bien l'arbre et le fil
   const idbCounts=await page.evaluate(()=>new Promise(resolve=>{
-    const req=indexedDB.open('bridget-bureau-cache-v1',1)
+    const req=indexedDB.open('bridget-bureau-cache-v1')
     req.onsuccess=()=>{
       const db=req.result
       const tx=db.transaction(['trees','threads'],'readonly')

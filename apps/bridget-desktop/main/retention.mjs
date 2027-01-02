@@ -364,7 +364,9 @@ export async function runRetention(store,options={}){
     const started=performance.now()
     const prefs=store.pref('prefs')
     const retentionDays=normalizeRetentionDays(days===undefined?prefs.retentionDays:days)
-    const stepDeleteDays=normalizeStepDeleteDays(options.stepDeleteDays===undefined?prefs.stepDeleteDays:options.stepDeleteDays)
+    const requestedSteps=options.stepDeleteDays===undefined?prefs.stepDeleteDays:options.stepDeleteDays
+    // Les anciens profils ne connaissaient qu’un seul bouton de désactivation.
+    const stepDeleteDays=retentionDays==='off'&&requestedSteps===undefined?'off':normalizeStepDeleteDays(requestedSteps)
     const configured=manual&&days!==undefined?retentionDays:normalizeRetentionDays(prefs.retentionDays)
     const interrupted=()=>({...storageStatus(store,{cacheRoot}),skipped:'transfer_active'})
     if(isTransferActive?.())return interrupted()
@@ -439,7 +441,7 @@ function* maintain(store,{retentionDays,stepDeleteDays=DEFAULT_STEP_DELETE_DAYS,
   const legacy=resume&&prev.format!==3&&scanId>0
   let revisit=legacy?1:resume&&prev.revisit>0?prev.revisit:Infinity
   const continuing=resume&&prev.ceiling>scanId
-  const limit=manual?200000:40000
+  const limit=manual?200000:8000
   let expiredSteps=0,deletedSteps=0,compactedPreCompaction=0,freedOutputBytes=0,scannedSteps=0,stubHash,stubCompressed
   const compactionByThread=new Map()
   function compactionThreshold(threadId){
@@ -481,7 +483,7 @@ function* maintain(store,{retentionDays,stepDeleteDays=DEFAULT_STEP_DELETE_DAYS,
         let volume=0
         for(const row of rows){
           const compTime=compactionThreshold(row.thread)
-          const preCompaction=compTime>0&&row.time<compTime&&(row.kind==='command_execution'||row.kind==='dynamic_tool')
+          const preCompaction=cutoff>0&&compTime>0&&row.time<compTime&&(row.kind==='command_execution'||row.kind==='dynamic_tool')
           const eligibleDelete=stepDeleteDays!=='off'&&isDeletableStep(row)&&(
             (row.agentParent&&row.threadUpdated<subagentCutoff&&row.time<subagentCutoff)||
             (Boolean(row.archived)&&cutoff>0&&row.time<cutoff)||

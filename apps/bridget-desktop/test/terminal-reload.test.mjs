@@ -19,24 +19,28 @@ test('un rechargement du terminal reprend uniquement la suite après validation 
   await page.exposeFunction('requestPage',async q=>{
     calls.push(q.from||1)
     if(mode==='delayed'){delayed.resolve();await reply.promise}
-    if(mode==='expired'&&q.cursor==='suite87')throw Error('La source de cet historique a changé. Rouvrez la fiche.')
+    if(mode==='expired'&&q.cursor==='suite88')throw Error('La source de cet historique a changé. Rouvrez la fiche.')
     if(mode==='denied')throw Error('Accès refusé')
     if(mode==='revoked')return {unavailable:true,events:[]}
     const seq=q.from||1
-    return {live:true,state:'working',more:seq<85,cursor:'suite'+seq,next:seq+1,
+    return {live:true,sourceId:'session',state:'working',more:seq<85,cursor:'suite'+seq,next:seq+1,
       earlier:seq===1?'avant':undefined,events:[{type:'note',seq,text:(mode==='expired'?'Nouveau ':'Point ')+seq+'!'}]}
   })
-  const load=async(owner='lecteur')=>{
+  const load=async(owner='lecteur',preload=false)=>{
     calls.length=0
     await page.goto('https://bureau.test/')
-    await page.evaluate(async owner=>{
+    await page.evaluate(async ([owner,preload])=>{
       const {mountContactHistory}=await import('/contact-history.mjs')
       const cache=await import('/read-cache.mjs')
       const panel=document.querySelector('details')
       const timeout=window.setTimeout
       window.setTimeout=(fn,ms,...args)=>ms===2500?(window.refresh=fn,1):timeout(fn,ms,...args)
       window.renders=0
-      mountContactHistory(panel,{id:'a',address:'adresse',project:'p'},false,()=>true,{
+      const agent={id:'a',address:'adresse',project:'p',kind:'contact'}
+      const mark=preload&&await cache.terminalResume(owner,'Mac','fil',agent)
+      if(preload&&(!mark||Object.keys(mark).sort().join()!=='cursor,from'))throw Error('Repère incomplet')
+      mountContactHistory(panel,agent,false,()=>true,{
+        terminalPage:mark?{...await window.requestPage(mark),resumeFrom:mark.from}:undefined,
         api:{subagents:async q=>{
           if(window.interrupted)throw Object.assign(Error('Coupure'),{code:'desktop_read_unavailable'})
           return window.requestPage(q)
@@ -45,7 +49,7 @@ test('un rechargement du terminal reprend uniquement la suite après validation 
         terminalCache:cache.terminalCache(owner,'Mac',{id:'fil'}),
         publishedSteps:rows=>rows.map(r=>r.text).join(' ')
       })
-    },owner)
+    },[owner,preload])
   }
   const body=page.locator('.contactBody')
   const visible=text=>body.getByText(text).first().waitFor({timeout:4000})
@@ -66,10 +70,14 @@ test('un rechargement du terminal reprend uniquement la suite après validation 
   assert.equal(await body.locator('.contactEarlier').count(),1)
   await page.evaluate(()=>{window.interrupted=true;window.refresh()})
   await visible('Reconnexion')
-  await page.evaluate(()=>{window.interrupted=false;window.refresh()})
+  await page.evaluate(()=>{window.interrupted=false;window.dispatchEvent(new Event('online'))})
   await visible('Point 87!')
   assert.deepEqual(calls,[86,87])
   assert.equal((await body.innerText()).match(/Point /g).length,87)
+  await load('lecteur',true)
+  await visible('Point 88!')
+  assert.deepEqual(calls,[88])
+  assert.equal((await body.innerText()).match(/Point /g).length,88)
   await load('autre')
   await visible('Point 85!')
   assert.equal(calls[0],1)
@@ -77,7 +85,7 @@ test('un rechargement du terminal reprend uniquement la suite après validation 
   await load()
   await visible('Nouveau 85!')
   assert.equal(calls.length,86)
-  assert.deepEqual(calls.slice(0,2),[88,1])
+  assert.deepEqual(calls.slice(0,2),[89,1])
   assert.doesNotMatch(await body.innerText(),/Point /)
   mode='revoked'
   await page.locator('summary').click()
@@ -192,4 +200,44 @@ test('le terminal et les messages du Bureau partagent le fil, les rappels et le 
   assert.doesNotMatch(await feed.innerText(),/Autre session|Résultat confirmé/)
   await page.evaluate(()=>window.mount({closed:true,question:'Mission vérifiée',events:[],answer:'Travail achevé'}))
   assert.match(await feed.innerText(),/Mission terminée[\s\S]*Mission vérifiée[\s\S]*Travail achevé/)
+})
+
+test('384 le cache existant conserve les fils récents, limite chaque poste et purge après une mise à niveau bloquée',async t=>{
+  const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
+  t.after(()=>browser.close())
+  const page=await browser.newPage()
+  await page.route('https://bureau.test/**',r=>r.fulfill(r.request().url().endsWith('/')?
+    {body:'<p>Test</p>',contentType:'text/html'}:
+    {body:readFileSync(new URL('../renderer/read-cache.mjs',import.meta.url)),contentType:'text/javascript'}))
+  for(const purge of [false,true]){
+    await page.goto(purge?'https://bureau.test/ancien/':'https://bureau.test/')
+    const data=await page.evaluate(async purge=>{
+      const req=q=>new Promise((resolve,reject)=>{q.onsuccess=()=>resolve(q.result);q.onerror=()=>reject(q.error)})
+      const name='bridget-bureau-cache-v1'
+      await req(indexedDB.deleteDatabase(name))
+      const q=indexedDB.open(name,1)
+      q.onupgradeneeded=()=>{
+        q.result.createObjectStore('trees',{keyPath:'key'})
+        q.result.createObjectStore('threads',{keyPath:'key'}).createIndex('by_scope','scope')
+      }
+      const db=await req(q)
+      const table=db.transaction('threads','readwrite').objectStore('threads')
+      await req(table.put({key:'moi:ici:ancien',scope:'moi:ici',savedAt:Date.now(),data:{id:'ancien'}}))
+      const m=await import('/cache.mjs')
+      if(purge)await m.purgeReadCache()
+      db.close()
+      const current=await req(indexedDB.open(name))
+      current.close()
+      const found=(await m.readCachedThread('moi','ici','ancien'))?.id
+      await m.writeCachedThread('moi','ailleurs',{id:'ancien'})
+      for(let i=0;i<22;i++)await m.writeCachedThread('moi','ici',{id:String(i)})
+      const counts=await req(indexedDB.open(name))
+      const index=counts.transaction('threads').objectStore('threads').index('by_scope')
+      const count=await req(index.count('moi:ici'))
+      counts.close()
+      return [found||null,count,(await m.readCachedThread('moi','ici','21'))?.id,
+        (await m.readCachedThread('moi','ailleurs','ancien'))?.id]
+    },purge)
+    assert.deepEqual(data,[purge?null:'ancien',20,'21','ancien'])
+  }
 })
