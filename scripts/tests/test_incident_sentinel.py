@@ -1659,6 +1659,54 @@ class IncidentSentinelTests(unittest.TestCase):
             self.assertEqual(factual[0]["severity"], "info")
             con.close()
 
+    def test_silent_reports_ignores_automated_human_link_notices_only(self) -> None:
+        """Non-regression inc-20270102-1d9ff7cb et inc-20270102-ab68a5c9."""
+        now = 1_798_870_000
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "bridget.db"
+            con = create_fixture_db(db)
+            con.row_factory = sqlite3.Row
+            con.execute(
+                "CREATE TABLE ledger (id TEXT, ts INTEGER, sender TEXT, target TEXT, body TEXT)"
+            )
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                (
+                    "ab18757f37cc4",
+                    now - 20,
+                    "human",
+                    "maint",
+                    "Bridget va actualiser sa liaison. Le tour en cours peut continuer. "
+                    "Ne renvoie aucune demande pendant la reconnexion.",
+                ),
+            )
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                (
+                    "30e4764465444",
+                    now - 10,
+                    "human",
+                    "maint",
+                    "Liaison Bridget rétablie sur le Mac. Tu peux reprendre le travail restant. "
+                    "Conserve le même fil et vérifie le reçu de ta mission avant tout renvoi.",
+                ),
+            )
+            # Un vrai message humain ou d'un agent portant une panne reste détecté.
+            con.execute(
+                "INSERT INTO ledger VALUES (?, ?, ?, ?, ?)",
+                (
+                    "real-human-msg",
+                    now - 5,
+                    "human",
+                    "maint",
+                    "Erreur de connexion persistante sur le worker Mac.",
+                ),
+            )
+            con.commit()
+            anomalies = sentinel.detect_silent_maintainer_reports(con, "maint", now=now)
+            self.assertEqual([a["key"] for a in anomalies], ["silent_report:real-human-msg"])
+            con.close()
+
     def test_self_fixed_report_after_recent_contact_does_not_wake(self) -> None:
         """inc-20261222-8df4cdc2 : « refusé » dans un compte rendu de correction n'est pas un incident."""
         fixed = (

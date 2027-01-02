@@ -87,6 +87,14 @@ _SILENT_INCIDENT_MARKER_RE = re.compile(
 # Réponse à un avis du mainteneur : le signalement cité est le sien (inc-20261224-d0962b2c).
 _THANKS_FOR_REPORT_RE = re.compile(r"(?i)\bmerci (?:beaucoup )?(?:pour|de) (?:le|ce|ton|votre) signalement\b")
 _BENIGN_INFO_HEADER_RE = re.compile(r"(?i)^(?:info|avis|pour info|fyi)\b")
+# Avis automatiques d'actualisation/rétablissement de liaison émis par Bridget
+# sous sender="human" lors d'une bascule (inc-20270102-1d9ff7cb / ab68a5c9).
+_MAINTENANCE_LINK_NOTICE_RE = re.compile(
+    r"^Bridget va actualiser sa liaison\. Le tour en cours peut continuer\. "
+    r"Ne renvoie aucune demande pendant la reconnexion\.$"
+    r"|^Liaison Bridget r[ée]tablie(?: sur [^.]*)?\. Tu peux reprendre le travail restant\. "
+    r"Conserve le m[êe]me fil et v[ée]rifie le re[çc]u de ta mission avant tout renvoi\.$"
+)
 
 
 def _load_sibling(filename: str, mod_name: str):
@@ -1348,6 +1356,11 @@ def detect_silent_maintainer_reports(
         #    prefixe canonique "↪ Réponse à ") passent par WrapperToDaemon::Send (V1) :
         #    elles reveillent deja le destinataire en direct sans ligne send_deliveries.
         if _T3_RELAY_REPLY_ID_RE.match(msg_id) or body.startswith(_T3_RELAY_PREFIX):
+            continue
+        # 1b) Avis automatiques d'actualisation ou de rétablissement de liaison émis
+        #     par Bridget sous sender="human" pendant un déploiement : jamais un
+        #     signalement silencieux à traiter en incident blocking.
+        if str(row["sender"]) == "human" and _MAINTENANCE_LINK_NOTICE_RE.fullmatch(body):
             continue
         # 2) Une remise peut être acquittée ou encore attendre la fin du tour.
         if check := _RECEIPT_CHECK_RE.fullmatch(body):
