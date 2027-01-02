@@ -238,7 +238,7 @@ const TUI_PROXY_POLL_MS: i32 = 25;
 const TUI_HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const TUI_SEND_BUDGET: Duration = Duration::from_secs(10);
 
-pub(crate) type ThreadSelectedCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub(crate) type ThreadSelectedCallback = Arc<dyn Fn(String, bool) + Send + Sync>;
 
 /// Relais WebSocket sur socket Unix entre la TUI Codex native et le serveur
 /// `codex app-server` privé. Les trames circulent octet pour octet sans aucune
@@ -434,7 +434,7 @@ fn send_ws_message(
     }
 }
 
-fn inspect_tui_thread_request(text: &str, pending_switches: &mut VecDeque<String>) {
+fn inspect_tui_thread_request(text: &str, pending_switches: &mut VecDeque<(String, bool)>) {
     if !text.contains("thread/") {
         return;
     }
@@ -454,28 +454,30 @@ fn inspect_tui_thread_request(text: &str, pending_switches: &mut VecDeque<String
         if pending_switches.len() >= MAX_PENDING_TUI_SWITCHES {
             pending_switches.pop_front();
         }
-        pending_switches.push_back(key);
+        pending_switches.push_back((key, method == "thread/start"));
     }
 }
 
 fn inspect_server_thread_response(
     text: &str,
-    pending_switches: &mut VecDeque<String>,
-) -> Option<String> {
+    pending_switches: &mut VecDeque<(String, bool)>,
+) -> Option<(String, bool)> {
     if pending_switches.is_empty() {
         return None;
     }
     let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     let id = value.get("id").filter(|id| !id.is_null())?;
     let key = serde_json::to_string(id).ok()?;
-    let pos = pending_switches.iter().position(|entry| entry == &key)?;
-    pending_switches.remove(pos);
+    let pos = pending_switches
+        .iter()
+        .position(|(entry, _)| entry == &key)?;
+    let (_, created) = pending_switches.remove(pos)?;
     let thread_id = value
         .pointer("/result/thread/id")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))?;
-    Some(thread_id.to_owned())
+    Some((thread_id.to_owned(), created))
 }
 
 fn bridge_tui_connection(
@@ -524,10 +526,10 @@ fn bridge_tui_connection(
             match server_ws.read() {
                 Ok(msg) => {
                     if let Message::Text(ref text) = msg
-                        && let Some(thread_id) =
+                        && let Some((thread_id, created)) =
                             inspect_server_thread_response(text, &mut pending_switches)
                     {
-                        on_thread_selected(thread_id);
+                        on_thread_selected(thread_id, created);
                     }
                     let is_close = matches!(msg, Message::Close(_));
                     if send_ws_message(&mut tui_ws, msg, stop).is_err() || is_close {
@@ -742,7 +744,7 @@ mod tests {
         let proxy = TuiSocketProxy::start(
             &tui_path,
             &server_path,
-            Arc::new(move |thread_id| {
+            Arc::new(move |thread_id, _| {
                 let _ = selected_tx.send(thread_id);
             }),
         )

@@ -52,6 +52,10 @@ macro_rules! native_recipe {
     };
 }
 native_recipe!(
+    le_journal_suit_les_echanges_du_terminal_apres_clear,
+    "--clear-thread"
+);
+native_recipe!(
     permission_native_refusee_sans_reponse_et_session_reutilisable,
     "--deny-permission"
 );

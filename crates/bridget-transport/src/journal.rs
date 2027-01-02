@@ -102,6 +102,7 @@ impl JournalEntry {
 
 enum WriterCommand {
     Entry(JournalEntry),
+    SelectSession(String),
     Stop(mpsc::Sender<()>),
 }
 
@@ -371,6 +372,7 @@ impl JournalWriter {
         let handle = thread::spawn(move || {
             while let Ok(command) = receiver.recv() {
                 match command {
+                    WriterCommand::SelectSession(id) => journal.session_id = id,
                     WriterCommand::Entry(entry) => {
                         let observation = observation_metadata(&entry);
                         #[cfg(any(test, feature = "test-support"))]
@@ -454,17 +456,25 @@ impl JournalWriter {
         }
         let (_, timestamp) = now_date_and_timestamp();
         let entry = JournalEntry::new(0, &timestamp, "", event, message_id, payload);
-        self.sender
-            .try_send(WriterCommand::Entry(entry))
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => "journal ACP saturé".to_string(),
-                mpsc::TrySendError::Disconnected(_) => self
-                    .failure
-                    .lock()
-                    .recover_poison()
-                    .clone()
-                    .unwrap_or_else(|| "journal ACP arrêté".to_string()),
-            })
+        self.send_command(WriterCommand::Entry(entry))
+    }
+
+    // Même file que les entrées : les événements déjà reçus gardent leur
+    // fil, sans rouvrir le fichier ni réinitialiser la séquence de l'agent.
+    pub(crate) fn select_session(&self, id: &str) -> Result<(), String> {
+        self.send_command(WriterCommand::SelectSession(id.to_owned()))
+    }
+
+    fn send_command(&self, command: WriterCommand) -> Result<(), String> {
+        self.sender.try_send(command).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => "journal ACP saturé".to_string(),
+            mpsc::TrySendError::Disconnected(_) => self
+                .failure
+                .lock()
+                .recover_poison()
+                .clone()
+                .unwrap_or_else(|| "journal ACP arrêté".to_string()),
+        })
     }
 
     pub fn stop(&self) {
