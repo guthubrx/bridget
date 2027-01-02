@@ -761,7 +761,7 @@ export async function startStation({dir,presence=systemPresence(),voiceKit,confi
           }
         }catch{/* Conservation par défaut. */}
         service.workspace.delivery.clean(Date.now(),{protectedPaths}).catch(()=>{})
-        runRetention(service.store,{cacheRoot:effectiveCacheRoot,isClosing:()=>closing,checkpoint:()=>sync?.checkpoint,
+        runRetention(service.store,{reportOnly:true,cacheRoot:effectiveCacheRoot,isClosing:()=>closing,checkpoint:()=>sync?.checkpoint,
           isTransferActive:()=>Boolean(transfer?.pending?.size),tracer})
           .catch(()=>{/* Une interruption conserve la position du passage précédent. */})
       }

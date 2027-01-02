@@ -207,19 +207,33 @@ const statusCountsCache=new WeakMap()
 const COUNTS_CACHE_TTL_MS=45000
 const LARGE_DB_THRESHOLD_BYTES=32*1024*1024
 
-// Les deux recherches par clé partagent le même instantané. Un agrégat
-// min et max combiné parcourrait toutes les entrées de l’index.
+// Les tailles se lisent dans les métadonnées. Le bilan demandé dans les
+// réglages peut compter les lignes, mais le minuteur ne le consulte jamais.
+function storageFootprint(store){
+  const dbPath=store.db.location?.()||''
+  const dbBytes=fileSize(dbPath)
+  const pageSize=store.db.prepare('PRAGMA page_size').get()?.page_size||4096
+  const freelistPages=store.db.prepare('PRAGMA freelist_count').get()?.freelist_count||0
+  const autoVacuumMode=store.db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum||0
+  return {
+    dbBytes,
+    walBytes:fileSize(dbPath?dbPath+'-wal':''),
+    freelistBytes:freelistPages*pageSize,
+    reclaimableBytes:freelistPages*pageSize,
+    autoVacuumMode
+  }
+}
+
 export function storageStatus(store,{cacheRoot=defaultSystemCacheRoot()}={}){
   const prefs=store.pref('prefs')||{}
   const retentionDays=normalizeRetentionDays(prefs.retentionDays)
   const stepDeleteDays=normalizeStepDeleteDays(prefs.stepDeleteDays)
   const autoSettleDays=normalizeAutoSettleDays(prefs.autoSettleDays)
   const cutoff=retentionDays==='off'?0:Date.now()-retentionDays*DAY_MS
-  const dbPath=store.db.location?.()||''
-  const dbBytes=fileSize(dbPath)
-  const pageSize=store.db.prepare('PRAGMA page_size').get()?.page_size||4096
-  const freelistPages=store.db.prepare('PRAGMA freelist_count').get()?.freelist_count||0
-  const autoVacuumMode=store.db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum||0
+  const footprint=storageFootprint(store)
+  const {dbBytes}=footprint
+  // Les deux recherches par clé partagent le même instantané. Un agrégat
+  // min et max combiné parcourrait toutes les entrées de l’index.
   const bounds=store.one(`SELECT coalesce((SELECT min(id) FROM steps),0) AS minId,
     coalesce((SELECT max(id) FROM steps),0) AS maxId`)
   const maxStepId=Number(bounds.maxId||0)
@@ -252,11 +266,7 @@ export function storageStatus(store,{cacheRoot=defaultSystemCacheRoot()}={}){
     autoSettleDays,
     ftsLegacy,
     counts,
-    dbBytes,
-    walBytes:fileSize(dbPath?dbPath+'-wal':''),
-    freelistBytes:freelistPages*pageSize,
-    reclaimableBytes:freelistPages*pageSize,
-    autoVacuumMode,
+    ...footprint,
     stepBounds:{minId:Number(bounds.minId||0),maxId:maxStepId,cursor},
     eligibleDelegateJobs:Number(eligibleJobs.n||0),
     cacheFiles:{agentNames:namesCount,agentPids:pidsCount},
@@ -368,13 +378,14 @@ export async function runRetention(store,options={}){
     // Les anciens profils ne connaissaient qu’un seul bouton de désactivation.
     const stepDeleteDays=retentionDays==='off'&&requestedSteps===undefined?'off':normalizeStepDeleteDays(requestedSteps)
     const configured=manual&&days!==undefined?retentionDays:normalizeRetentionDays(prefs.retentionDays)
-    const interrupted=()=>({...storageStatus(store,{cacheRoot}),skipped:'transfer_active'})
+    const statusForCaller=()=>options.reportOnly?storageFootprint(store):storageStatus(store,{cacheRoot})
+    const interrupted=()=>({...statusForCaller(),skipped:'transfer_active'})
     if(isTransferActive?.())return interrupted()
     if(manual&&(days!==undefined&&prefs.retentionDays!==retentionDays||options.stepDeleteDays!==undefined&&prefs.stepDeleteDays!==stepDeleteDays)){
       store.setPref('prefs',{...prefs,retentionDays,stepDeleteDays})
     }
     if(retentionDays==='off'&&stepDeleteDays==='off'){
-      const status=storageStatus(store,{cacheRoot})
+      const status=statusForCaller()
       const report={ranAt:Date.now(),retentionDays:'off',stepDeleteDays:'off',disabled:true,scannedSteps:0,expiredSteps:0,deletedSteps:0,compactedPreCompaction:0,freedOutputBytes:0,compactedDelegateJobs:0,purgedAgentNames:0,purgedAgentPids:0,vacuumedPages:0,dbBytes:status.dbBytes,freelistBytes:status.freelistBytes,autoVacuumMode:status.autoVacuumMode}
       store.setPref('retention:last',report)
       return {...status,lastRun:report}
@@ -413,7 +424,7 @@ export async function runRetention(store,options={}){
         }catch{/* La purge des points de reprise ne bloque jamais la rétention principale. */}
         report.prunedCheckpoints=prunedCheckpoints
         statusCountsCache.delete(store)
-        const status=storageStatus(store,{cacheRoot})
+        const status=statusForCaller()
         report.durationMs=Math.round((performance.now()-started)*10)/10
         report.longestSliceMs=Math.round(Math.max(longest,sliceMs)*10)/10
         store.setPref('retention:last',report)
