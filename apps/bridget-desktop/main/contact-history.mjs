@@ -77,7 +77,7 @@ function terminalFields(p,attached){
   if(p?.private||p?.expired)return
   if(p?.public_step!=null)return publishedFields(p.public_step)
   if(!attached||!['command','tool'].includes(p?.kind))return
-  const fields=publishedFields({input:p.text,output:p.output_tail})
+  const fields=publishedFields({input:p.text,output:p.output_tail},{terminalJournal:true})
   if(fields?.output)fields.notice='Fin de la sortie conservée par le terminal.'
   return fields
 }
@@ -97,7 +97,7 @@ function terminalText(entries,prior,start,register,boundary,address,attached){
       const origin=relayOrigin(entry,address)
       human=humanSource(p)||origin?{session,turn:p.provider_turn_id,start:time,operations:new Map(),origin,message}:null
       if(origin){
-        const body=attached&&typeof p.body==='string'&&scanSecrets(p.body,{terminalPrompt:true}).text
+        const body=attached&&typeof p.body==='string'&&scanSecrets(p.body,{terminalJournal:true}).text
         events.push({type:'note',kind:'origin',text:body||origin,...(body?{label:origin}:{}),time,seq})
       }else if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time,seq})
     }else if(event==='turn_end'||event==='error'&&human?.origin){

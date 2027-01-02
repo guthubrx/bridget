@@ -397,20 +397,21 @@ test('le terminal rattaché restitue les sollicitations et les écrits de l’ag
   const text=(content,id)=>line('update',{kind:'text',content},id)
   const end=id=>line('turn_end',{stop_reason:'completed'},id)
   const follow=page=>read({from:page.next,cursor:page.cursor})
+  const command="cat 'site3d-banc-mesures-20270101-Ak2poPgQ/11-T1-2027-01-02-inventaire-0aa1ff11.json'"
   const prompt='Fil Bridget "La visite" '+group+" jusqu'à 238. bridget_thread : read puis ack(receipt) /tmp/inventaire-boutiques-20270101-Ak2poP/POINT.md"
   await appendFile(file,start(prompt)+
     line('prompt_dispatched',{})+line('update',{kind:'commentary',text:'Je compare les rues.'})+
-    line('update',{kind:'command',status:'completed',text:'cat photo.json',output_tail:'sortie du test'})+
+    line('update',{kind:'command',status:'completed',text:command,output_tail:'sortie du test'})+
     line('reasoning',{content:'nonpubliable'})+text('Les façades '))
   const live=await follow(first)
   assert.equal(live.state,'working')
   assert.deepEqual(live.events.map(e=>e.text),[prompt,'Je compare les rues.','Lecture de données','Les façades '])
   assert.equal(live.events[0].label,'Fil partagé')
-  assert.doesNotMatch(JSON.stringify(live),/nonpubliable|photo.json/)
+  assert.doesNotMatch(JSON.stringify(live),/nonpubliable|site3d-banc/)
   const detail=live.events[2].detailRef
   assert.ok(detail)
   const result=await read({detail})
-  assert.equal(result.input,'cat photo.json')
+  assert.equal(result.input,command)
   assert.equal(result.output,'sortie du test')
   assert.match(result.notice,/Fin de la sortie/)
   const wake='wake:'+randomUUID()+':123'
@@ -431,7 +432,7 @@ test('le terminal rattaché restitue les sollicitations et les écrits de l’ag
   assert.equal((await c.findMessages({id:f.id,query:'documentées'})).rows.length,1)
   await appendFile(file,start('nonpubliable',notice,{private:true})+text('nonpubliable')+end()+
     start('nonpubliable',notice,{expired:true})+text('nonpubliable')+end()+
-    start('password=nonpubliable')+text('nonpubliable','autre')+text('nonpubliable')+end()+
+    start('password=site3d-banc-mesures-20270101-Ak2poPgQ')+text('nonpubliable','autre')+text('nonpubliable')+end()+
     start('Valide')+line('update',{kind:'text',private:true,content:'nonpubliable'})+text('nonpubliable')+end()+
     start('nonpubliable',notice.replace(a.address,randomUUID()))+text('nonpubliable')+end())
   const filtered=await follow(again)
