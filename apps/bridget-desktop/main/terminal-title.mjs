@@ -97,3 +97,25 @@ export async function terminalTitle({session,turn},root,cache){
     }finally{await file.close()}
   }catch{ /* Une indication facultative ne bloque jamais le fil. */ }
 }
+
+// Pour les anciennes connexions, ne rapprocher que des fils du même poste
+// dont le journal natif confirme à la fois l'identifiant et le dossier.
+export async function sameTerminalProject(session,root){
+  if(!uuid(session)||session[14]!=='7')return false
+  try{
+    const path=await source(session)
+    if(!path)return false
+    const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
+    try{
+      const s=await file.stat()
+      if(!s.isFile()||s.uid!==process.getuid()||s.nlink!==1||(s.mode&0o077))return false
+      const buf=Buffer.alloc(lineLimit)
+      const n=(await file.read(buf,0,lineLimit,0)).bytesRead
+      const end=buf.subarray(0,n).indexOf(10)
+      if(end<0)return false
+      const {type,payload}=JSON.parse(buf.toString('utf8',0,end))
+      return type==='session_meta'&&payload?.id===session&&payload.cwd===root&&
+        payload.originator==='bridget'&&typeof payload.source==='string'
+    }finally{await file.close()}
+  }catch{return false}
+}

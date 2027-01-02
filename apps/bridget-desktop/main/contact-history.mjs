@@ -3,7 +3,8 @@ import {terminalSource} from './work-source.mjs'
 import {legacyTerminal,localProjectAcp,terminalProgress} from './terminal-presence.mjs'
 import {publicActivity} from './public-activity.mjs'
 import {missionPage,reference,lookup,readReference,publishedFields,changeInfo} from './public-step.mjs'
-import {terminalTitle} from './terminal-title.mjs'
+import {recoveredHistory,position,nativePosition,withRecovered} from './terminal-continuity.mjs'
+import {terminalTitle,sameTerminalProject} from './terminal-title.mjs'
 import {hostname} from 'node:os'
 import {terminalActivity} from './terminal-activity.mjs'
 import {open,readdir,realpath} from 'node:fs/promises'
@@ -253,7 +254,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       data=await missionPage(bridge,key,{},()=>data,route)
     }
   }else{
-    let busy=false,localJournal=false,localTitles=false,conversation,wait
+    let busy=false,localJournal=false,localTitles=false,projectBound=false,terminalRoot=p.root,conversation,wait
     const live=async()=>{
       let rows
       if(context.directPresence||known?.directPresence){
@@ -276,41 +277,61 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       wait=row.execution?.wait_state
       localJournal=row.host===host&&(row.mode==='cli'||acp)
       localTitles=row.agent_type==='codex'&&row.host===hostname().split('.')[0]
+      projectBound=member&&!isTerminalSpace(p)&&row.mode==='cli'&&sourceKey(key,member.root,row.agent_type)
       if(isTerminalSpace(p)){
         if(['operator','desktop'].includes(row.agent_type)||row.transport==='t3code')return null
-        if(legacyTerminal(row,hostname().split('.')[0])&&!row.communication_project){
-          const local=await bridge.localTerminal(row,true)
-          conversation=local?.conversation
-        }
-        return JSON.stringify(['terminalSpace',row.host||'',row.connection_id,row.agent_type||'',row.transport||'',row.communication_project?.root||'',conversation||''])
+        // L'espace Terminaux n'est pas le dossier de travail. Utiliser la
+        // racine annoncée sur le poste ou celle du processus authentifié.
+        const local=!row.communication_project&&(localJournal||legacyTerminal(row,host))
+          ?await bridge.localTerminal(row,true):null
+        conversation=local?.conversation
+        terminalRoot=row.communication_project?.host===host?row.communication_project.root:local?.root
+        projectBound=localJournal&&typeof terminalRoot==='string'&&terminalRoot.startsWith('/')&&
+          sourceKey(key,terminalRoot,row.agent_type)
+        return JSON.stringify(['terminalSpace',row.host||'',row.connection_id,row.agent_type||'',row.transport||'',row.communication_project?.root||'',conversation||'',projectBound||''])
       }
       if(member&&(row.mode==='cli'||acp))return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id,row.agent_type,row.transport])
       if(row.communication_project||context.task)return null
       const local=await bridge.localTerminal(row,true)
       conversation=local?.conversation
+      projectBound=local?.root===p.root&&row.mode==='cli'&&sourceKey(key,p.root,row.agent_type)
       return local?.root===p.root?JSON.stringify([local.instance,p.root,row.connection_id,conversation,row.agent_type,row.transport]):null
     }
     const identity=await live()
     if(!identity){forget();return unavailable}
     if(known&&known.identity!==identity){
-      forget()
+      // La nouvelle connexion doit refaire ses preuves. Garder les seuls
+      // repères du journal pour comparer le préfixe lors de cette lecture.
+      views.delete(key)
       if(!cursor&&!detail)return contactHistory(bridge,p,{contact,compact,aroundSeq,threadId},archivePage,search)
       throw Error(changed)
     }
     requireThat(check()===address&&(!context.identity||identity===context.identity),changed)
     const stop=context.stop
     const previous=head?JSON.parse(head.manifest):undefined
-    const manifest=localJournal&&localRead&&!context.task?await inspectJournal(bridge.cacheRoot,address,previous):null
+    // Seule une suite vérifiée du même journal, pour la même fiche et le
+    // même projet, peut garder le curseur à travers un changement de fil.
+    const continuity=projectBound?{key:projectBound,connection:sourceKey(identity),join:(a,b)=>uuid(a)&&uuid(b)}:null
+    const manifest=localJournal&&localRead&&!context.task?await inspectJournal(bridge.cacheRoot,address,previous,continuity):null
+    const accepted=new Map()
+    const allowed=id=>{
+      if(!manifest||id===manifest.session||manifest.lineage.includes(id))return true
+      if(!localTitles||!projectBound||!uuid(id))return false
+      if(!accepted.has(id))accepted.set(id,sameTerminalProject(id,terminalRoot))
+      return accepted.get(id)
+    }
+    const extra=manifest&&projectBound&&!isTerminalSpace(p)?await recoveredHistory(bridge.cacheRoot,address,p,manifest,allowed):null
+    const nativeFrom=nativePosition(extra,from)
     if(previous&&previous.generation!==manifest?.generation){
       forget()
       requireThat(!cursor,changed)
     }
-    const sourceId=sourceKey(key,identity,manifest?.generation)
+    const sourceId=sourceKey(key,identity,manifest?.generation,extra?.key)
     if(manifest&&head&&head.scope!==sourceId&&!cursor)forget()
     if(resume||context.sourceId)requireThat(sourceId===(context.sourceId||head.scope),changed)
     if(found){
       const {seq,session}=found.route
-      requireThat(found.route.identity===identity&&!context.task&&found.route.sourceId===sourceId&&(!manifest||session===manifest.session),changed)
+      requireThat(found.route.identity===identity&&!context.task&&found.route.sourceId===sourceId&&await allowed(session),changed)
       const page=await bridge.read(p,['journal',address,'--from-seq',String(seq)],8000)
       requireThat(page.agent===address&&await live()===identity&&check()===address,changed)
       if(manifest)requireThat((await inspectJournal(bridge.cacheRoot,address,manifest))?.generation===manifest.generation&&check()===address,changed)
@@ -325,12 +346,12 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
         seq:e.seq,time:e.time,text:e.body,type:e.role==='user'?'question':'note'
       }))}
     }
-    if(resume)context={...context,resumeAt:from}
+    if(resume)context={...context,resumeAt:nativeFrom}
     const slice=manifest&&
       (!context.identity||context.earlier||context.mark||aroundSeq!==undefined)
-      ?await windowOf(bridge,contact,address,context,from,humanSource,aroundSeq):null
+      ?await windowOf(bridge,contact,address,context,nativeFrom,humanSource,nativePosition(extra,aroundSeq)):null
     const start=slice?.start??((from===1||resume)&&!context.identity||context.earlier
-      ?await recentStart(bridge.cacheRoot,address,aroundSeq===undefined?stop??Infinity:aroundSeq+1):from)
+      ?await recentStart(bridge.cacheRoot,address,aroundSeq===undefined?stop??Infinity:nativePosition(extra,aroundSeq)+1):nativeFrom)
     // La première page part tout de suite. Pour rattraper un retard connu,
     // borner chaque lot à quatre extraits du service (60 Kio chacun).
     // L'annuaire encadre la lecture entière. Rien n'est publié entre les deux
@@ -369,22 +390,34 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     }
     const version=manifest&&sourceKey(manifest.files)
     const indexed=search&&manifest&&(head?.scope!==sourceId||head.indexed!==version)
-      ?await indexJournal(bridge.cacheRoot,address,manifest,terminalText):null
+      ?await indexJournal(bridge.cacheRoot,address,manifest,terminalText,allowed):null
+    // Plusieurs changements peuvent arriver pendant que l'onglet est masqué.
+    // Ne rattacher que les ajouts suivant le dernier repère confirmé, sur
+    // la même connexion et dans le même journal vérifié.
+    if(manifest&&continuity&&previous?.generation===manifest.generation&&
+       previous.connection===continuity.connection&&previous.projectKey===continuity.key){
+      const ids=new Set(manifest.lineage)
+      for(const row of entries)if(row.seq>=nativePosition(extra,head.position)&&uuid(row.session_id))ids.add(row.session_id)
+      manifest.lineage=[...ids]
+    }
+    const sessions=new Set()
+    for(const id of new Set(entries.map(e=>e.session_id)))if(await allowed(id))sessions.add(id)
     // Sans ajout, aucun contenu n'a été extrait après le contrôle initial.
-    const emptyFollow=slice&&context.identity&&from===next&&!search&&!resume&&!entries.length
+    const emptyFollow=slice&&context.identity&&nativeFrom===next&&!search&&!resume&&!entries.length
     if((!emptyFollow&&await live()!==identity)||check()!==address){forget();throw Error(changed)}
     if(manifest)requireThat((await inspectJournal(bridge.cacheRoot,address,manifest))?.generation===manifest.generation,changed)
-    const visible=manifest?entries.filter(e=>e.session_id===manifest.session):entries
-    const {events,human}=terminalText(visible,context.human,start,
-      (seq,session,fields)=>reference(bridge,key,{seq,session,identity,sourceId},fields),resume?from:undefined)
-    if(resume)requireThat(start<=from&&from<=next&&!partial,changed)
-    data={events:resume?events.filter(e=>e.seq>=from):events,next,more,partial,sourceId}
+    const visible=manifest?entries.filter(e=>sessions.has(e.session_id)):entries
+    const {events:notes,human}=terminalText(visible,context.human,start,
+      (seq,session,fields)=>reference(bridge,key,{seq,session,identity,sourceId},fields),resume?nativeFrom:undefined)
+    const events=withRecovered(extra,notes,start,next)
+    if(resume)requireThat(start<=nativeFrom&&nativeFrom<=next&&!partial,changed)
+    data={events:resume?events.filter(e=>e.seq>=from):events,next:position(extra,next),more,partial,sourceId}
     context={...context,sourceId,mark:slice?.mark}
     if(manifest&&!partial){
       const store=bridge.store
       projection=()=>{
-        if(indexed)projectTurns(store,contact,sourceId,indexed.output,1,Number.MAX_SAFE_INTEGER)
-        else if(next>start)projectTurns(store,contact,sourceId,events,start,next)
+        if(indexed)projectTurns(store,contact,sourceId,withRecovered(extra,indexed.output,1,Number.MAX_SAFE_INTEGER),1,Number.MAX_SAFE_INTEGER)
+        else if(next>start)projectTurns(store,contact,sourceId,events,position(extra,start),position(extra,next))
         if(search&&indexed&&!indexed.partial&&head?.scope===sourceId){
           store.run('UPDATE terminal_heads SET indexed=? WHERE contact=? AND scope=?',version,contact,sourceId)
         }
@@ -395,13 +428,13 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
           until:context.unassigned?Date.now()+60000:known.until})
       }
       if(!stop&&!aroundSeq&&(!search||head?.scope!==sourceId)){
-        const complete=indexed&&!indexed.partial||!partial&&!more&&head?.scope===sourceId&&head.position===start&&
+        const complete=indexed&&!indexed.partial||!partial&&!more&&head?.scope===sourceId&&head.position===position(extra,start)&&
           head.indexed===sourceKey(previous.files)&&slice?.mark&&context.identity
         localHead={store,manifest:JSON.stringify(manifest),indexed:complete?version:head?.scope===sourceId?head.indexed:null}
       }
     }
     if((!context.identity||context.earlier)&&start>1){
-      data.earlier=remember(bridge,{key,identity,sourceId,next:1,stop:start,earlier:true})
+      data.earlier=remember(bridge,{key,identity,sourceId,next:1,stop:start,beforeMark:slice?.startMark,earlier:true})
     }
     const last=visible.at(-1)
     const source=last?terminalSource(last,address,Date.now(),journalTime(last.ts)):context.source

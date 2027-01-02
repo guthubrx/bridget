@@ -150,7 +150,11 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
   // antérieur. Garder la position exacte, même si seul le trafic des agents suit.
   const watchVersion=!context.stop&&listen(bridge,contact,dir)
   const before=around!==undefined?around+1:context.stop??context.resumeAt??Infinity
-  let i=mark?names.indexOf(mark.name):names.length-1
+  // Le curseur antérieur connaît déjà le début de la page suivante.
+  // Ne pas rescanner toute la fin du fichier ni tronquer une grande ligne.
+  const ceiling=context.beforeMark
+  let i=mark?names.indexOf(mark.name):ceiling?names.indexOf(ceiling.name):names.length-1
+  requireThat(i>=0,changed)
   let point=mark&&{at:mark.at,seq:from}
   if(!point){
     for(;i>=0;i--){
@@ -158,13 +162,15 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
       try{
         const stat=await file.stat()
         requireThat(stat.isFile()&&trusted(stat)&&stat.nlink===1,changed)
-        point=await recent(file,stat.size,before,visible)
+        const limit=ceiling?.name===names[i]?ceiling.at:stat.size
+        requireThat(limit<=stat.size,changed)
+        point=await recent(file,limit,before,visible)
         if(point)break
       }finally{await file.close()}
     }
     if(!point)return null
   }
-  const start=point.seq,entries=[]
+  const start=point.seq,entries=[],startMark={name:names[i],at:point.at}
   let next=start,checkpoint=mark,total=0,hidden=false,last
   for(;;){
     const part=await portion(dir,names[i],checkpoint,point,context.stop)
@@ -191,7 +197,7 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
         continue
       }
       if(last&&entries.at(-1)!==last)entries.push(last)
-      return {watchVersion,start,entries,next,more,mark:checkpoint}
+      return {watchVersion,start,startMark,entries,next,more,mark:checkpoint}
     }
     if(!part.more){
       i++
@@ -257,7 +263,7 @@ export function projectTurns(store,contact,scope,events,start,next){
 
 // L'index de recherche est reconstruit uniquement sur demande. Vérifier aussi
 // les anciens jours, dont la suppression doit retirer les résultats associés.
-export async function inspectJournal(root,address,previous){
+export async function inspectJournal(root,address,previous,continuity){
   const dir=join(root,'sessions',address)
   try{
     requireThat(await realpath(dir)===dir&&trusted(await lstat(dir)),changed)
@@ -281,12 +287,16 @@ export async function inspectJournal(root,address,previous){
     const session=files.findLast(f=>f.session)?.session
     if(!previous&&!session&&files.every(f=>!f.size))return null
     requireThat(typeof session==='string'&&session.length>0,changed)
-    return {files,session,generation:valid&&previous.session===session?previous.generation:sourceKey(files)}
+    const linked=valid&&continuity&&continuity.key===previous.projectKey
+    const connected=linked&&continuity.connection===previous.connection
+    const keep=valid&&(previous.session===session||connected&&continuity.join(previous.session,session))
+    const lineage=linked&&keep?[...new Set([...(previous.lineage||[]),previous.session])]:[]
+    return {files,session,generation:keep?previous.generation:sourceKey(files),projectKey:continuity?.key,connection:continuity?.connection,lineage}
   }catch(e){if(!previous&&e.code==='ENOENT')return null;throw e}
 }
 
-export async function indexJournal(root,address,manifest,project){
-  const output=[]
+export async function indexJournal(root,address,manifest,project,allowed=id=>id===manifest.session){
+  const output=[],sessions=new Map([[manifest.session,true]])
   let human,start=1,partial=false
   for(const meta of manifest.files){
     const path=join(root,'sessions',address,meta.name)
@@ -310,7 +320,8 @@ export async function indexJournal(root,address,manifest,project){
           let e
           try{e=JSON.parse(line)}catch{throw Error(changed)}
           requireThat(e?.v===1&&Number.isSafeInteger(e.seq)&&e.seq>0&&typeof e.session_id==='string',changed)
-          if(e.session_id===manifest.session)entries.push(e)
+          if(!sessions.has(e.session_id))sessions.set(e.session_id,await allowed(e.session_id))
+          if(sessions.get(e.session_id))entries.push(e)
         }
         if(first<bytes.length){
           parts.push(bytes.subarray(first))
