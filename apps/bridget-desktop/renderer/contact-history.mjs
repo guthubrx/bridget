@@ -67,10 +67,10 @@ export function mountContactHistory(panel,a,empty,valid,tools){
 
   if(!panel)return
   const station=post()?.id,source=JSON.stringify([station,a.project,a.id,a.address])
-  const scope=JSON.stringify([terminalCache?.scope,source])
+  const scope=JSON.stringify([terminalCache?.scope,source,tools.threadId,tools.generation])
   const resume=mounted.get(panel)
   let initial=tools.terminalPage
-  if(resume?.scope===scope&&(!initial||initial===resume.page))return resume.read()
+  if(resume?.scope===scope&&(!initial||initial===resume.page))return resume.read(tools.retained===true&&!!terminalCache)
   resume?.dispose()
   const opened=()=>panel.tagName!=='DETAILS'||panel.open
   const feed=panel.closest('.feed,.tileHistory')
@@ -449,14 +449,23 @@ export function mountContactHistory(panel,a,empty,valid,tools){
       else schedule()
     }
   }
-  function resumeReading(){
-    if(!current()||!opened()||pending)return
+  function resumeReading(retained=false){
+    if(!current()||!opened())return
+    // Seule la page déjà affichée, encore active dans cette fenêtre, peut
+    // rester visible. Une restauration depuis le disque attend toujours le poste.
+    const reuse=retained&&body.hidden&&loaded&&follow&&sourceId&&!failures&&navigator.onLine&&!document.hidden
+    if(reuse){
+      body.hidden=false
+      for(const node of positions)node.hidden=false
+    }
+    if(pending&&!reuse)return
     observer.observe(panel)
     if(feed)changes.observe(feed,{childList:true})
     feed?.addEventListener('scroll',readAtTop,{passive:true,signal:listeners.signal})
     if(previous&&!readingPast&&earlier.disabled)previousButton()
     if(!loaded||body.hidden&&!follow)load()
-    else if(body.hidden)load('follow')
+    else if(reuse&&pending)refreshRequested=true
+    else if(body.hidden||reuse)load('follow')
     else if(follow){
       const currentSlots=slots()
       if(lastPage&&(currentSlots.length!==positions.length||currentSlots.some((n,i)=>n!==positions[i])))render(lastPage)

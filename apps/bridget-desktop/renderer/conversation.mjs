@@ -10,14 +10,16 @@ export function terminalSlot(m){
 }
 
 const openedPages=new WeakSet()
-export function mountContactHistory(panel,a,empty,valid,thread){
+export function mountContactHistory(panel,a,empty,valid,thread,retained=false){
   if(!panel?.isConnected||!valid())return
   const page=thread.terminalPage
   const fresh=page&&typeof page==='object'&&!openedPages.has(page)&&!thread.offline&&!thread.archived&&
     !thread.silenioProtected&&!thread.silenioActiveHandle&&(!thread.hostStation||thread.hostStation===post?.id)
   if(fresh)openedPages.add(page)
   mountTimeline(panel,a,empty,valid,{
-    threadId:thread.id,terminalPage:fresh?page:undefined,
+    threadId:thread.id,generation:thread.generation,terminalPage:fresh?page:undefined,
+    retained:retained&&!thread.offline&&!thread.archived&&thread.custody==='active'&&
+      !thread.silenioProtected&&!thread.silenioActiveHandle&&thread.generation===(a.generation??0),
     terminalCache:terminalCache(browser?stations?.outboxOwner:'local',post?.id,thread),
     post:()=>post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration})
 }
@@ -582,7 +584,7 @@ export function refreshBranches(){
     mountBranches(host,a,rows,{api,esc,button,userProse,duration,wirePublic,publishedSteps,post:()=>post})
   }catch{if(host.isConnected)host.textContent='Missions indisponibles.'}
 }
-export function renderConversation({end=false,earlier=false,keepScroll=false}={}){
+export function renderConversation({end=false,earlier=false,keepScroll=false,retained=false}={}){
   const host=$('.feed'),f=s.f
   if(!f)return
   const near=!keepScroll&&atBottom(host),previous=keepScroll?0:host.scrollTop,old=keepScroll?0:host.scrollHeight
@@ -619,7 +621,7 @@ export function renderConversation({end=false,earlier=false,keepScroll=false}={}
     '<div class="emptyHome">'+avatar(a)+'<h1>'+esc(a.name)+'</h1><p>'+esc(f.origin?'Aucun message disponible pour le moment. Consultez le suivi dans Paramètres puis Synchronisation.':a.mandate||(a.kind==='contact'?'Vous pouvez écrire directement à cet agent. Seuls vos échanges directs apparaissent ici.':'Écrivez votre premier message dans la zone en bas de la fenêtre.'))+'</p>'+
       button('profile','Contact','Modifier la fiche','Régler les consignes, le rôle et l’exécution de cet agent.','outlined',a.id)+'</div>'
   if(contact)mountContactHistory($('.contactHistory',host),a,empty,
-    ()=>s.f?.id===f.id&&target()?.address===a.address&&s.p?.id===a.project&&enabled('bridget',s.p),f)
+    ()=>s.f?.id===f.id&&target()?.address===a.address&&s.p?.id===a.project&&enabled('bridget',s.p),f,retained)
   refreshBranches()
   mountResults(host,f,speakMessage)
   markWork()

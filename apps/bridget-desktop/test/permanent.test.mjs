@@ -260,3 +260,42 @@ test('384 le suivi saturé revient au rythme normal et ne retient pas une autre 
     assert.deepEqual(reply.events,[])
   }finally{view.close();await Promise.all(calls)}
 })
+
+test('le changement de jour ne fait pas rejouer le trafic des agents entre deux échanges',async t=>{
+  const {file,read,row,b,a}=await fixture(t)
+  let seq=8,calls=0
+  b.read=async(_,args)=>{
+    assert.equal(args[1],'history','aucune relecture par extraits')
+    calls++
+    return {agent:a.address,unassigned:true,terminal_presence:{...row}}
+  }
+  const line=(event,payload)=>JSON.stringify({v:1,seq:++seq,session_id:'s',ts:Date.now(),event,payload})+'\n'
+  const ask=(body,from='human')=>line('turn_start',{from,body})
+  const note=content=>line('update',{kind:'text',content})
+  const end=()=>line('turn_end',{})
+  let text=end()
+  for(let i=0;i<16;i++)text+=ask('Question '+i)+note('Réponse '+i)+end()
+  const traffic=()=>ask('privé','bridget')+note('interdit'.repeat(65))+end()
+  await appendFile(file,text+Array.from({length:3000},traffic).join(''))
+  const next=file.replace('01.jsonl','02.jsonl')
+  await writeFile(next,Array.from({length:5000},traffic).join(''),{mode:0o600})
+  const page=await read()
+  assert.equal(page.live,true)
+  assert.equal(page.more,false)
+  assert.equal(page.next,seq+1)
+  assert.ok(page.events.filter(e=>e.type==='question').length>=6)
+  assert.ok(page.events.some(e=>e.text==='Réponse 15'))
+  assert.doesNotMatch(JSON.stringify(page),/interdit|privé/)
+  assert.ok(calls<=2)
+  const older=await read({cursor:page.earlier,from:1})
+  assert.ok(older.events.length&&older.events.at(-1).seq<page.events[0].seq)
+  await appendFile(next,ask('Retour')+note('Suite'))
+  const delta=await read({cursor:page.cursor,from:page.next})
+  assert.deepEqual(delta.events.map(e=>e.text),['Retour','Suite'])
+  await writeFile(next.replace('02.jsonl','03.jsonl'),note('Fin')+end(),{mode:0o600})
+  const last=await read({cursor:delta.cursor,from:delta.next})
+  assert.deepEqual(last.events.map(e=>e.text),['Fin'])
+  assert.equal(last.more,false)
+  row.state='dnd'
+  assert.equal((await read({cursor:last.cursor,from:last.next})).unavailable,true)
+})

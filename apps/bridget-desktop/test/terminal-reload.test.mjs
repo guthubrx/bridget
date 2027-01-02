@@ -241,3 +241,43 @@ test('384 le cache existant conserve les fils récents, limite chaque poste et p
     assert.deepEqual(data,[purge?null:'ancien',20,'21','ancien'])
   }
 })
+
+test('retour immédiat sur le même onglet tant que la vue active reste autorisée',async t=>{
+  const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})})
+  t.after(()=>browser.close())
+  const page=await browser.newPage()
+  const src=readFileSync(new URL('../renderer/contact-history.mjs',import.meta.url)).toString('base64')
+  await page.setContent('<main class="feed"><section data-contact="a"><div class="contactBody"></div></section></main>')
+  const times=await page.evaluate(async src=>{
+    const {mountContactHistory}=await import('data:text/javascript;base64,'+src)
+    const panel=document.querySelector('section'),host=panel.parentElement
+    let release
+    const tools={threadId:'fil',generation:3,post:()=>({id:'Mac'}),terminalCache:{scope:'ici',save(){},clear(){}},
+      api:{subagents:()=>new Promise(resolve=>{release=resolve})},note:t=>t,esc:t=>t,wirePublic(){},publishedSteps:rows=>rows.map(r=>r.text).join(' ')}
+    const mount=extra=>mountContactHistory(panel,{id:'a',address:'session',project:'p'},false,()=>true,{...tools,...extra})
+    mount({terminalPage:{live:true,next:2,cursor:'ici',sourceId:'session',events:[{type:'note',seq:1,text:'Dernière réponse'}]}})
+    const elapsed=[]
+    for(let i=0;i<20;i++){
+      panel.remove()
+      await new Promise(resolve=>requestAnimationFrame(resolve))
+      const start=performance.now()
+      host.append(panel)
+      mount({retained:true})
+      if(!panel.innerText.includes('Dernière réponse'))throw Error('fil vide au retour')
+      await new Promise(resolve=>requestAnimationFrame(resolve))
+      elapsed.push(performance.now()-start)
+      release({live:true,sourceId:'session',cursor:'ici',next:2,events:[]})
+      await new Promise(resolve=>setTimeout(resolve,0))
+    }
+    panel.remove()
+    await new Promise(resolve=>requestAnimationFrame(resolve))
+    host.append(panel)
+    mount({retained:false})
+    if(panel.innerText.includes('Dernière réponse'))throw Error('contenu sans autorisation courante')
+    release({unavailable:true,events:[]})
+    return elapsed
+  },src)
+  await page.getByText('Aucun historique',{exact:false}).waitFor({timeout:2000})
+  assert.doesNotMatch(await page.locator('main').innerText(),/Dernière réponse/)
+  console.log('Retour au prochain cadre, p95 en ms',times.sort((a,b)=>a-b)[18])
+})

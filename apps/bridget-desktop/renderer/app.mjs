@@ -382,7 +382,7 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
     }
     if(link?.message||passage)await go('showPassage',link?.message||passage,link?.focus)
     else {
-      renderConversation({end:true,keepScroll:true})
+      renderConversation({end:true,keepScroll:true,retained:!!visible})
       restorePosition()
       if(!restoring&&!f.offline)measureFrame('open',opened,()=>s.f===f&&ticket===viewEpoch)
     }
