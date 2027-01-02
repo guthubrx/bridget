@@ -1,10 +1,11 @@
-import {windowOf,sourceKey,projectTurns,inspectJournal,indexJournal} from './terminal-turns.mjs'
+import {windowOf,journalLocation,journalStep,sourceKey,projectTurns,inspectJournal,indexJournal} from './terminal-turns.mjs'
 import {terminalSource,workSource} from './work-source.mjs'
 import {legacyTerminal,localProjectAcp,terminalProgress} from './terminal-presence.mjs'
 import {publicActivity} from './public-activity.mjs'
 import {missionPage,reference,lookup,readReference,publishedFields,changeInfo} from './public-step.mjs'
 import {recoveredHistory,position,nativePosition,withRecovered} from './terminal-continuity.mjs'
 import {terminalTitle,sameTerminalProject} from './terminal-title.mjs'
+import {scanSecrets} from '../renderer/secret-text.mjs'
 import {hostname} from 'node:os'
 import {terminalActivity} from './terminal-activity.mjs'
 import {open,readdir,realpath} from 'node:fs/promises'
@@ -58,8 +59,7 @@ function humanSource(p){
   return !p?.private&&!p?.expired&&(p?.from==='human'||p?.from==='humain')
 }
 
-// Le journal du poste porte aussi les tours lancés par le relais. Leur
-// activité est visible, le contenu de la conversation reste dans son fil.
+// La provenance du tour vient du journal, jamais d'un préfixe du texte.
 function relayOrigin(entry,address){
   const {payload:p,message_id:id}=entry
   if(p?.from!=='bridget'||p.private||p.expired||typeof id!=='string'||!/^[a-zA-Z0-9._:-]{1,200}$/.test(id))return
@@ -71,7 +71,18 @@ function relayOrigin(entry,address){
   return source?label+' · '+source.name:label
 }
 
-function terminalText(entries,prior,start,register,boundary,address){
+// Les anciens terminaux ne publient que la commande et la fin de sa sortie.
+// Charger le détail sur demande après un nouveau contrôle de la source.
+function terminalFields(p,attached){
+  if(p?.private||p?.expired)return
+  if(p?.public_step!=null)return publishedFields(p.public_step)
+  if(!attached||!['command','tool'].includes(p?.kind))return
+  const fields=publishedFields({input:p.text,output:p.output_tail},{terminalJournal:true})
+  if(fields?.output)fields.notice='Fin de la sortie conservée par le terminal.'
+  return fields
+}
+
+function terminalText(entries,prior,start,register,boundary,address,attached){
   if(!entries.length)return {events:[],human:prior}
   const events=[]
   let human=prior&&{...prior,operations:new Map(prior.operations)}
@@ -85,11 +96,16 @@ function terminalText(entries,prior,start,register,boundary,address){
     if(event==='turn_start'||event==='user_message'){
       const origin=relayOrigin(entry,address)
       human=humanSource(p)||origin?{session,turn:p.provider_turn_id,start:time,operations:new Map(),origin,message}:null
-      if(origin)events.push({type:'note',kind:'origin',text:origin,time,seq})
-      else if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time,seq})
+      if(origin){
+        const body=attached&&typeof p.body==='string'&&scanSecrets(p.body,{terminalJournal:true}).text
+        events.push({type:'note',kind:'origin',text:body||origin,...(body?{label:origin}:{}),time,seq})
+      }else if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time,seq})
     }else if(event==='turn_end'||event==='error'&&human?.origin){
-      if(human?.origin)events.push({type:'note',kind:'ending',text:event==='error'?'Erreur du terminal':
-        p?.stop_reason==='completed'?'Tour terminé':'Fin du tour',time,seq})
+      if(human?.origin){
+        const text=event==='error'?'Erreur du terminal':p?.stop_reason==='completed'?'Tour terminé':'Fin du tour'
+        const duration=attached&&time>human.start?time-human.start:undefined
+        events.push({type:'note',kind:'ending',text,time,seq,duration})
+      }
       human=null
     }
     else if(p?.private||p?.expired)continue
@@ -121,14 +137,13 @@ function terminalText(entries,prior,start,register,boundary,address){
         human.operations.set(id,{done:true,failed,seq})
       }
       human.activity=[...human.operations.values()].findLast(op=>!op.done)?.text
-      // Les arguments et la queue de sortie du journal restent privés.
-      const fields=!human.origin&&publishedFields(p.public_step)
+      const fields=(!human.origin||attached)&&terminalFields(p,attached)
       if(fields&&Number.isSafeInteger(seq)){
-        row.detailRef=register(seq,session,fields)
+        row.detailRef=register(seq,session,fields,journalLocation(entry))
         if(p.kind==='file')row.file=changeInfo(p.public_step)
       }
       events.push(row)
-    }else if(human&&!human.origin&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
+    }else if(human&&(!human.origin||attached)&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
       human.activity=undefined
       const text=p?.content??p?.text
       if(typeof text!=='string'||!text)continue
@@ -275,7 +290,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       data=await missionPage(bridge,key,{},()=>data,route)
     }
   }else{
-    let busy=false,localJournal=false,localTitles=false,projectBound=false,terminalRoot=p.root,conversation,wait
+    let busy=false,projectAcp=false,localJournal=false,localTitles=false,projectBound=false,terminalRoot=p.root,conversation,wait
     const live=async()=>{
       let rows
       if(context.directPresence||known?.directPresence){
@@ -292,6 +307,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       const row=hits[0],member=bridge.projectMember(p,hits)
       const host=hostname().split('.')[0]
       const acp=member&&!isTerminalSpace(p)&&!context.task&&context.directPresence&&localProjectAcp(row,host)
+      projectAcp=!!acp
       if(!acp&&row.mode!=='cli'&&!legacyTerminal(row,host))return null
       if(typeof row.connection_id!=='string'||!row.connection_id)return null
       busy=row.state==='busy'
@@ -334,6 +350,9 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     // même projet, peut garder le curseur à travers un changement de fil.
     const continuity=projectBound?{key:projectBound,connection:sourceKey(identity),join:(a,b)=>uuid(a)&&uuid(b)}:null
     const manifest=localJournal&&localRead&&!context.task?await inspectJournal(bridge.cacheRoot,address,previous,continuity):null
+    // Seule la session du poste authentifiée par son journal et son projet
+    // donne accès au texte relayé. Ne jamais élargir une fiche distante.
+    const attached=!!(manifest&&(projectBound||projectAcp))
     const accepted=new Map()
     const allowed=id=>{
       if(!manifest||id===manifest.session||manifest.lineage.includes(id))return true
@@ -347,17 +366,19 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       forget()
       requireThat(!cursor,changed)
     }
-    const sourceId=sourceKey(key,identity,manifest?.generation,extra?.key)
+    const sourceId=sourceKey(key,identity,manifest?.generation,extra?.key,attached)
     if(manifest&&head&&head.scope!==sourceId&&!cursor)forget()
     if(resume||context.sourceId)requireThat(sourceId===(context.sourceId||head.scope),changed)
     if(found){
       const {seq,session}=found.route
       requireThat(found.route.identity===identity&&!context.task&&found.route.sourceId===sourceId&&await allowed(session),changed)
-      const page=await bridge.read(p,['journal',address,'--from-seq',String(seq)],8000)
+      const page=found.route.mark&&manifest?
+        {agent:address,entries:[await journalStep(bridge.cacheRoot,address,found.route.mark,seq)]}:
+        await bridge.read(p,['journal',address,'--from-seq',String(seq)],8000)
       requireThat(page.agent===address&&await live()===identity&&check()===address,changed)
       if(manifest)requireThat((await inspectJournal(bridge.cacheRoot,address,manifest))?.generation===manifest.generation&&check()===address,changed)
-      const entry=page.entries?.find(e=>e.seq===seq&&e.session_id===session&&e.event==='update')
-      return readReference(found,entry&&!entry.payload?.private&&!entry.payload?.expired&&publishedFields(entry.payload?.public_step),offset)
+      const entry=page.entries?.find(e=>e?.seq===seq&&e.session_id===session&&e.event==='update')
+      return readReference(found,entry&&terminalFields(entry.payload,attached),offset)
     }
     if(aroundSeq!==undefined){
       const matches=manifest&&bridge.store.all('SELECT seq,role,time,body FROM terminal_turns WHERE contact=? AND scope=? AND seq BETWEEN ? AND ? ORDER BY seq',contact,sourceId,aroundSeq-3,aroundSeq+3)
@@ -410,9 +431,9 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       more=limited&&(!stop||next<stop)
       if(!more||partial||performance.now()>=deadline)break
     }
-    const version=manifest&&sourceKey(2,manifest.files)
+    const version=manifest&&sourceKey(3,manifest.files)
     const indexed=search&&manifest&&(head?.scope!==sourceId||head.indexed!==version)
-      ?await indexJournal(bridge.cacheRoot,address,manifest,(items,prior,seq,register)=>terminalText(items,prior,seq,register,undefined,address),allowed):null
+      ?await indexJournal(bridge.cacheRoot,address,manifest,(items,prior,seq,register)=>terminalText(items,prior,seq,register,undefined,address,attached),allowed):null
     // Plusieurs changements peuvent arriver pendant que l'onglet est masqué.
     // Ne rattacher que les ajouts suivant le dernier repère confirmé, sur
     // la même connexion et dans le même journal vérifié.
@@ -430,7 +451,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     if(manifest)requireThat((await inspectJournal(bridge.cacheRoot,address,manifest))?.generation===manifest.generation,changed)
     const visible=manifest?entries.filter(e=>sessions.has(e.session_id)):entries
     const {events:notes,human}=terminalText(visible,context.human,start,
-      (seq,session,fields)=>reference(bridge,key,{seq,session,identity,sourceId},fields),resume?nativeFrom:undefined,address)
+      (seq,session,fields,mark)=>reference(bridge,key,{seq,session,identity,sourceId,mark},fields),resume?nativeFrom:undefined,address,attached)
     const events=withRecovered(extra,notes,start,next)
     if(resume)requireThat(start<=nativeFrom&&nativeFrom<=next&&!partial,changed)
     data={events:resume?events.filter(e=>e.seq>=from):events,next:position(extra,next),more,partial,sourceId}
@@ -451,7 +472,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       }
       if(!stop&&!aroundSeq&&(!search||head?.scope!==sourceId)){
         const complete=indexed&&!indexed.partial||!partial&&!more&&head?.scope===sourceId&&head.position===position(extra,start)&&
-          head.indexed===sourceKey(2,previous.files)&&slice?.mark&&context.identity
+          head.indexed===sourceKey(3,previous.files)&&slice?.mark&&context.identity
         localHead={store,manifest:JSON.stringify(manifest),indexed:complete?version:head?.scope===sourceId?head.indexed:null}
       }
     }

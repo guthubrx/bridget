@@ -445,6 +445,7 @@ pre{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;border-radius:10px
 .diffAdd{background:rgba(42,172,111,.16)}
 .diffRemove{background:rgba(220,70,70,.15)}
 .terminalTurn .storyNow time{margin-left:auto;white-space:nowrap;font-variant-numeric:tabular-nums}
+.terminalPrompt{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;border-left:2px solid var(--accent);padding:4px 14px;margin:0 0 16px}
 .terminalEnding{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:.8125rem;margin:6px 0 16px}
 .terminalReturn{display:flex;align-items:center;gap:12px;color:var(--accent);font-size:.8rem;margin:14px 0}
 .terminalReturn:after{content:"";flex:1;border-top:var(--line)}

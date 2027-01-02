@@ -43,10 +43,10 @@ export function readReference(found,fields,offset){
   if(!fields||found.hash!==fingerprint(fields))return {expired:true,notice:'Résultat expiré.',next:null}
   return portion(fields,offset)
 }
-const safe=v=>typeof v==='string'&&v?scanSecrets(v).text:undefined
-export function publishedFields(step){
+const safe=(v,options)=>typeof v==='string'&&v?scanSecrets(v,options).text:undefined
+export function publishedFields(step,options){
   if(!step||step.private||step.expired)return
-  const input=safe(step.command??step.input),output=safe(step.output),diff=safe(step.diff)
+  const input=safe(step.command??step.input,options),output=safe(step.output,options),diff=safe(step.diff,options)
   if(!input&&!output&&!diff)return
   const notice=step.partial?'Extrait publié.':output===undefined&&!diff?
     (step.output===''?'Sortie vide.':'Sortie non publiée.'):undefined

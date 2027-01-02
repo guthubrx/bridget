@@ -9,13 +9,19 @@ const pem=/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z
 function opaque(raw){
   return !/^[0-9a-f-]+$/i.test(raw)&&/[a-z]/.test(raw)&&/[A-Z]/.test(raw)&&/\d/.test(raw)&&new Set(raw).size>=14
 }
-export function scanSecrets(text){
+export function scanSecrets(text,{terminalJournal=false}={}){
   if(typeof text!=='string'||text.length<4)return {text,values:[]}
   const spans=[]
   for(const re of [pem,known,clue,header,login,/[a-zA-Z0-9_+-]{32,}={0,2}/g]){
     for(const m of text.matchAll(re)){
       const raw=m[1]||m[2]||m[3]||m[0]
       if(raw===marker||raw.includes(marker)||(![pem,known,clue,header,login].includes(re)&&!opaque(raw)))continue
+      // Dans le journal du terminal, un dossier de travail daté avec un suffixe
+      // temporaire peut ressembler à une clé. Ne lever que ce faux positif
+      // de l’heuristique, jamais un format connu ni un secret nommé.
+      if(terminalJournal&&![pem,known,clue,header,login].includes(re)&&
+        (/^[a-z][a-z0-9]{1,23}(?:[-_][a-z0-9]{1,24}){1,7}[-_]20[0-9]{6}[-_][a-zA-Z0-9]{6,12}$/.test(raw)||
+          text[m.index-1]==='/'&&text[m.index+raw.length]==='.'&&/^\d+-[A-Z]\d+-20\d\d-\d\d-\d\d-[a-z]+-[a-f0-9]{8}$/.test(raw)))continue
       const start=m.index+m[0].lastIndexOf(raw)
       spans.push({start,end:start+raw.length})
       if(spans.length>128)return {text:marker,values:[],many:true}
