@@ -164,6 +164,9 @@ async function reload({resetDraft=false,end=false,background=false,observed,wait
   if(raw?.unchanged===true&&!resetDraft){
     s.f=f
     const wasOffline=!!s.offline
+    // Le poste a également confirmé la génération et les droits du fil.
+    // Ne pas perdre cette confirmation quand il n’y a rien à redessiner.
+    if(!wasOffline&&!document.hidden)rememberThread(f)
     availability(f.offline)
     if(sameTree(f)){
       // Le contenu peut être inchangé alors que le poste vient de revenir.

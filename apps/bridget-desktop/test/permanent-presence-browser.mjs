@@ -59,6 +59,22 @@ try{
     return card.innerText()
   }
   await page.waitForFunction(()=>document.querySelector('.as-nav-stack')?.innerText.includes('GPT-5.5'))
+  // Le signal du service au démarrage invalide la vue. Même sans nouveau
+  // message, la prochaine confirmation doit la rendre disponible au retour.
+  const confirmed=await page.evaluate(async()=>{
+    const {go,state:s}=await import('./ui.mjs')
+    const {tileEvent,visibleThread}=await import('./tiles.mjs')
+    await go('reload')
+    const id=s.f.id
+    tileEvent({type:'service-ready'})
+    if(visibleThread(id))throw Error('Vue conservée avant confirmation')
+    await go('reload')
+    const ready=!!visibleThread(id)
+    tileEvent({type:'stream-disconnected'})
+    if(visibleThread(id))throw Error('Vue conservée après coupure')
+    return ready
+  })
+  assert.ok(confirmed,'Le fil inchangé doit revenir dès la confirmation du poste')
   const facts=await preview(member)
   assert.match(facts,/GPT-5.5/)
   assert.match(facts,/GPT-5.4/)
