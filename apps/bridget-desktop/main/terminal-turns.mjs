@@ -121,7 +121,7 @@ async function recent(file,end,before,visible){
         let e
         try{e=JSON.parse(line.toString())}catch{return null}
         if(e.v===1&&Number.isSafeInteger(e.seq)&&e.seq>0&&e.seq<before&&
-          ['turn_start','user_message'].includes(e.event)&&visible(e.payload)){
+          ['turn_start','user_message'].includes(e.event)&&visible(e.payload,e)){
           newest??=start+stop
           if(first&&newest-start-offset>bound)return first
           first={at:start+offset,seq:e.seq}
@@ -181,7 +181,7 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
     for(const entry of part.entries){
       last=entry
       const wasHidden=hidden
-      if(entry.event==='turn_start'||entry.event==='user_message')hidden=!visible(entry.payload)
+      if(entry.event==='turn_start'||entry.event==='user_message')hidden=!visible(entry.payload,entry)
       if(!hidden||!wasHidden)entries.push(entry)
     }
     const another=i+1<names.length

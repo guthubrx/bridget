@@ -1,3 +1,5 @@
+import {terminalFor,selectedRuntime} from './navigation.mjs'
+import {formDialog,select,options} from './ui.mjs'
 import {checkFileCount} from './piece-limits.mjs'
 import {checkDraft,checkHandoff,referencePreview,referenceLimit} from './text-size.mjs'
 import {keyboardAction,shortcutHint} from './shortcuts.mjs'
@@ -86,8 +88,60 @@ function label(compact=false){
   return [a.id===f.agent?'':a.name,opts.engine?engineName(opts.engine):'',opts.model&&modelLabel(opts.model),effortName(opts.effort),
     opts.machine&&displayMachine(opts.machine),opts.access==='edit'?'Modification':'',!opts.engine&&!opts.model?'Automatique':''].filter(Boolean).join(' · ')
 }
-// Un agent rattaché garde le modèle de sa propre session.
+// La sélection porte sur le fil natif, sans remplacer le compte ni le moteur.
+async function terminalPicker(){
+  const f=s.f
+  const context={thread:f.id,generation:f.generation}
+  const current=()=>s.f?.id===f.id&&s.f?.generation===f.generation&&s.f?.target===f.agent&&!s.offline
+  const info=await api.terminalOptions(context)
+  if(!current())return
+  const models=info.models
+  const initial=models.find(m=>m.model===info.model)
+  const choices=models.map(m=>[m.model,modelLabel(m.model)])
+  if(!initial)choices.unshift(['','Choisir un modèle',true])
+  const form=formDialog('Modèle de la session',
+    select('model','Modèle',choices,initial?.model||'','required')+
+    select('effort','Effort',[],'','required')+
+    note('Ce choix s’applique aux prochains messages du Bureau et du terminal.'),
+    'Appliquer',async({model,effort})=>{
+      if(!current())throw Error('Le fil a changé. Rouvrez le choix du modèle.')
+      const result=await api.terminalModel({...context,stamp:info.stamp,model,effort})
+      if(!current())return
+      selectedRuntime(target(),result)
+      controls()
+      toast('Modèle réglé pour les prochains messages.')
+    })
+  const update=()=>{
+    const item=models.find(m=>m.model===form.elements.model.value)
+    const level=item===initial?info.effort:item?.preferred
+    form.elements.effort.innerHTML=options((item?.efforts||[]).map(e=>[e,effortName(e)||e]),level)
+  }
+  form.elements.model.onchange=update
+  update()
+}
+const promoting=new Set()
+async function promoteMessage(key,el){
+  if(promoting.has(key)||locked()||!s.f?.jobs?.some(j=>j.key===key))return
+  const {id:thread,generation}=s.f
+  promoting.add(key)
+  el.disabled=true
+  try{
+    const result=await api.promoteMessage({thread,key,generation})
+    if(s.f?.id!==thread)return
+    if(!result.applied)toast(result.notice)
+    await go('reload')
+  }finally{
+    promoting.delete(key)
+    el.disabled=false
+  }
+}
 function fixedRoute(a){
+  const t=a.id===s.f.agent&&!s.f.origin&&!s.f.archived&&!locked()&&terminalFor(a)
+  if(t?.runtimeControl){
+    const text=[t.model&&modelLabel(t.model),effortName(t.effort)].filter(Boolean).join(' · ')||'Choisir le modèle'
+    return '<button class="bt route" type="button" aria-haspopup="dialog" data-act="terminalPicker" data-tip="Régler le modèle et l’effort du terminal et du Bureau.">'+
+      provider('codex',16)+'<span>'+esc(text)+'</span>'+icon('ChevronDown',13)+'</button>'
+  }
   const where=a.id===s.f.agent&&s.f.origin?'T3':'sa session'
   return '<span class="routeFixed" data-tip="Le modèle et le compte de cet agent se changent dans '+(where==='T3'?'T3':'sa propre session')+'.">'+
     (a.id===s.f.agent?'':esc(a.name)+' · ')+'Modèle géré par '+where+'</span>'
@@ -969,7 +1023,7 @@ export function startComposer(){
   })
   document.addEventListener('typography',size)
   document.addEventListener('dictation-change',()=>{editor?.speech?.stop();dictationControl()})
-  register({dictate,childRequest,stopTurn})
+  register({terminalPicker,promoteMessage,dictate,childRequest,stopTurn})
   window.addEventListener('resize',size)
   register({
     save,sendNow,send:()=>send(),sendWithPieces:()=>{

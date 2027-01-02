@@ -60,7 +60,7 @@ function registerLazyActions(){
   s.activity={tab:'missions',filters:{},limit:40}
   registerLazy(loadSettings,['settings','projectMarks','settingsOverview','serviceView'])
   registerLazy(loadOverview,[
-    'destination','returnToWork','readReport','visit','paintOverview','openFavorite','drawTools','manage',
+    'mountUsage','destination','returnToWork','readReport','visit','paintOverview','openFavorite','drawTools','manage',
     'backToSource','returnScreen','refreshOverview','retryStation','agentUsage',
     'drawUsage','usageFilters','clearUsage','usageTab','period',
     'drawLimits','adjustAccount','profileQuota','poolLimits',

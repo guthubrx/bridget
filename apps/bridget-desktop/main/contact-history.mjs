@@ -1,5 +1,5 @@
 import {windowOf,sourceKey,projectTurns,inspectJournal,indexJournal} from './terminal-turns.mjs'
-import {terminalSource} from './work-source.mjs'
+import {terminalSource,workSource} from './work-source.mjs'
 import {legacyTerminal,localProjectAcp,terminalProgress} from './terminal-presence.mjs'
 import {publicActivity} from './public-activity.mjs'
 import {missionPage,reference,lookup,readReference,publishedFields,changeInfo} from './public-step.mjs'
@@ -58,19 +58,40 @@ function humanSource(p){
   return !p?.private&&!p?.expired&&(p?.from==='human'||p?.from==='humain')
 }
 
-function terminalText(entries,prior,start,register,boundary){
+// Le journal du poste porte aussi les tours lancés par le relais. Leur
+// activité est visible, le contenu de la conversation reste dans son fil.
+function relayOrigin(entry,address){
+  const {payload:p,message_id:id}=entry
+  if(p?.from!=='bridget'||p.private||p.expired||typeof id!=='string'||!/^[a-zA-Z0-9._:-]{1,200}$/.test(id))return
+  const source=workSource(entry,address)
+  if(entry.workSource!=null&&!source)return
+  const [kind,key,target,round,...extra]=id.split(':')
+  if(kind==='thread-notice'&&(!uuid(key)||target!==address||!/^[1-9]\d*$/.test(round)||extra.length))return
+  const label=kind==='thread-notice'?'Fil partagé':kind==='wake'?'Réveil programmé':'Sollicitation Bridget'
+  return source?label+' · '+source.name:label
+}
+
+function terminalText(entries,prior,start,register,boundary,address){
   if(!entries.length)return {events:[],human:prior}
   const events=[]
   let human=prior&&{...prior,operations:new Map(prior.operations)}
-  for(const {event,payload:p,session_id:session,ts,seq} of entries){
+  for(const entry of entries){
+    const {event,payload:p,session_id:session,ts,seq,message_id:message}=entry
     const time=journalTime(ts)
     if(seq!==start||human?.session!==session)human=null
     start=seq+1
-    if(event==='prompt_dispatched'&&p?.from&&!humanSource(p))human=null
+    if(human?.origin&&(p?.private||p?.expired||message!==human.message))human=null
+    if(event==='prompt_dispatched'&&p?.from&&!(human?.origin?p.from==='bridget':humanSource(p)))human=null
     if(event==='turn_start'||event==='user_message'){
-      human=humanSource(p)?{session,turn:p.provider_turn_id,start:time,operations:new Map()}:null
-      if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time,seq})
-    }else if(event==='turn_end')human=null
+      const origin=relayOrigin(entry,address)
+      human=humanSource(p)||origin?{session,turn:p.provider_turn_id,start:time,operations:new Map(),origin,message}:null
+      if(origin)events.push({type:'note',kind:'origin',text:origin,time,seq})
+      else if(human&&typeof p.body==='string')events.push({type:'question',text:humanText(p.body),time,seq})
+    }else if(event==='turn_end'||event==='error'&&human?.origin){
+      if(human?.origin)events.push({type:'note',kind:'ending',text:event==='error'?'Erreur du terminal':
+        p?.stop_reason==='completed'?'Tour terminé':'Fin du tour',time,seq})
+      human=null
+    }
     else if(p?.private||p?.expired)continue
     else if(human&&event==='update'&&p?.kind==='plan'&&Object.hasOwn(p,'active_step')){
       human.plan=publicActivity(p).step
@@ -101,13 +122,13 @@ function terminalText(entries,prior,start,register,boundary){
       }
       human.activity=[...human.operations.values()].findLast(op=>!op.done)?.text
       // Les arguments et la queue de sortie du journal restent privés.
-      const fields=publishedFields(p.public_step)
+      const fields=!human.origin&&publishedFields(p.public_step)
       if(fields&&Number.isSafeInteger(seq)){
         row.detailRef=register(seq,session,fields)
         if(p.kind==='file')row.file=changeInfo(p.public_step)
       }
       events.push(row)
-    }else if(human&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
+    }else if(human&&!human.origin&&(event==='assistant'||event==='update'&&['text','assistant_message','commentary'].includes(p?.kind))){
       human.activity=undefined
       const text=p?.content??p?.text
       if(typeof text!=='string'||!text)continue
@@ -145,7 +166,7 @@ async function recentStart(root,address,before){
             if(!line.includes('turn_start')&&!line.includes('user_message'))continue
             let e
             try{e=JSON.parse(line)}catch{continue}
-            if(!['turn_start','user_message'].includes(e.event)||!humanSource(e.payload)||
+            if(!['turn_start','user_message'].includes(e.event)||!(humanSource(e.payload)||relayOrigin(e,address))||
               !Number.isSafeInteger(e.seq)||e.seq<1||e.seq>=before)continue
             return e.seq
           }
@@ -347,9 +368,10 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       }))}
     }
     if(resume)context={...context,resumeAt:nativeFrom}
+    const visibleStart=(payload,entry)=>humanSource(payload)||relayOrigin(entry,address)
     const slice=manifest&&
       (!context.identity||context.earlier||context.mark||aroundSeq!==undefined)
-      ?await windowOf(bridge,contact,address,context,nativeFrom,humanSource,nativePosition(extra,aroundSeq)):null
+      ?await windowOf(bridge,contact,address,context,nativeFrom,visibleStart,nativePosition(extra,aroundSeq)):null
     const start=slice?.start??((from===1||resume)&&!context.identity||context.earlier
       ?await recentStart(bridge.cacheRoot,address,aroundSeq===undefined?stop??Infinity:nativePosition(extra,aroundSeq)+1):nativeFrom)
     // La première page part tout de suite. Pour rattraper un retard connu,
@@ -388,9 +410,9 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       more=limited&&(!stop||next<stop)
       if(!more||partial||performance.now()>=deadline)break
     }
-    const version=manifest&&sourceKey(manifest.files)
+    const version=manifest&&sourceKey(2,manifest.files)
     const indexed=search&&manifest&&(head?.scope!==sourceId||head.indexed!==version)
-      ?await indexJournal(bridge.cacheRoot,address,manifest,terminalText,allowed):null
+      ?await indexJournal(bridge.cacheRoot,address,manifest,(items,prior,seq,register)=>terminalText(items,prior,seq,register,undefined,address),allowed):null
     // Plusieurs changements peuvent arriver pendant que l'onglet est masqué.
     // Ne rattacher que les ajouts suivant le dernier repère confirmé, sur
     // la même connexion et dans le même journal vérifié.
@@ -408,7 +430,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     if(manifest)requireThat((await inspectJournal(bridge.cacheRoot,address,manifest))?.generation===manifest.generation,changed)
     const visible=manifest?entries.filter(e=>sessions.has(e.session_id)):entries
     const {events:notes,human}=terminalText(visible,context.human,start,
-      (seq,session,fields)=>reference(bridge,key,{seq,session,identity,sourceId},fields),resume?nativeFrom:undefined)
+      (seq,session,fields)=>reference(bridge,key,{seq,session,identity,sourceId},fields),resume?nativeFrom:undefined,address)
     const events=withRecovered(extra,notes,start,next)
     if(resume)requireThat(start<=nativeFrom&&nativeFrom<=next&&!partial,changed)
     data={events:resume?events.filter(e=>e.seq>=from):events,next:position(extra,next),more,partial,sourceId}
@@ -429,7 +451,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       }
       if(!stop&&!aroundSeq&&(!search||head?.scope!==sourceId)){
         const complete=indexed&&!indexed.partial||!partial&&!more&&head?.scope===sourceId&&head.position===position(extra,start)&&
-          head.indexed===sourceKey(previous.files)&&slice?.mark&&context.identity
+          head.indexed===sourceKey(2,previous.files)&&slice?.mark&&context.identity
         localHead={store,manifest:JSON.stringify(manifest),indexed:complete?version:head?.scope===sourceId?head.indexed:null}
       }
     }
@@ -459,7 +481,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
           requireThat(check()===address,changed)
           if(context.caption?.title)data.activity=context.caption.title
         }
-        if(!data.activity)data.activity=human.activity||human.plan||undefined
+        if(!data.activity)data.activity=human.activity||human.plan||human.origin||undefined
       }
       if(!more&&!data.partial&&!data.activity&&source?.until>Date.now()&&!human)data.activity=source.text
     }

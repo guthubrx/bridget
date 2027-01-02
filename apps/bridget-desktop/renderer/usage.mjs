@@ -14,7 +14,7 @@ const help={
   write:'Jetons placés en cache pour une nouvelle utilisation.',
   output:'Jetons de sortie communiqués par le moteur, y compris les traitements qu’il y comptabilise.'
 }
-const same=()=>go('paintOverview',{top:$('#overview').scrollTop})
+const same=()=>go('paintOverview',{top:($('.usagePane')||$('#overview')).scrollTop})
 const metric=(t,cost)=>cost?money(t.cost):number(t.tokens)
 const dollarNote='Estimation en dollars au tarif du modèle et du service. Le détail est réparti avant arrondi à partir du relevé de Bridget. Ce montant ne représente pas une facture.'
 function filters(){
@@ -150,7 +150,8 @@ function drawUsage(ctx){
   const tabs=groupButtons('usageTab',{tokens:'Jetons',cost:'Coût estimé',limits:'Limites',...(canReadEfficiency()||u.tab==='efficiency'?{efficiency:'Efficacité'}:{})},u.tab,'Consommation')
   if(u.tab==='efficiency')return drawEfficiency({...ctx,tabs})
   if(u.tab==='limits')return go('drawLimits',{...ctx,tabs})
-  const tools=periods()+(d?button('usageFilters','SlidersHorizontal','Filtres','Choisir les projets, agents, moteurs, modèles et machines à compter.','outlined small'):'')
+  const refresh=!s.screen&&!problem?button('refreshOverview','RefreshCw','','Actualiser les mesures','small'):''
+  const tools=refresh+periods()+(d?button('usageFilters','SlidersHorizontal','Filtres','Choisir les projets, agents, moteurs, modèles et machines à compter.','outlined small'):'')
   const rows=d?filtered(d,u.filters):[],graph=d&&series(d,rows)
   put('<div class="ovPage"><div class="ovTop">'+tabs+'<div class="ovFlex">'+tools+'</div></div>'+(problem||analysis(d,u,rows,graph))+'</div>')
   if(d)wireChart(area,d,graph,u.tab==='cost')

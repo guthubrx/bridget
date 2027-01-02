@@ -18,7 +18,25 @@ const periods=new Map()
 const revisitDelay=90000
 let generation=0
 let revision=0,work
-const viewport=()=>$('#overview')
+let usageArea
+const viewport=()=>!s.screen&&usageArea||$('#overview')
+function mountUsage(entry){
+  const area=entry.node
+  area.className='usagePane'
+  area.tabIndex=0
+  let top=0
+  entry.resume=()=>{
+    if(usageArea===area)return
+    usageArea=area
+    if(!s.screen)doAction('paintOverview',{top})
+  }
+  entry.suspend=entry.close=()=>{
+    if(usageArea!==area)return
+    top=area.scrollTop
+    usageArea=null
+    if(!s.screen)revision++
+  }
+}
 function locate(){
   const feed=$('.feed'),msg=$('#msg')
   return {top:feed.scrollTop,end:feed.scrollHeight-feed.clientHeight-feed.scrollTop<35,
@@ -32,10 +50,11 @@ function unmount(){
 export function leaveOverview(){
   unmount()
   revision++
-  const area=viewport()
+  const area=$('#overview')
   area.hidden=true
   area.replaceChildren()
   s.screen=null
+  if(usageArea)doAction('paintOverview',{top:usageArea.scrollTop})
   s.mission=null
   $('.as-workspace-split').hidden=false
   $('#appShell').classList.remove('inOverview')
@@ -126,9 +145,9 @@ function failure(e){
 }
 async function paint({more=false,refresh=false,top=0,focus}={}){
   unmount()
-  const screen=s.screen,area=viewport(),ticket=++revision
+  const screen=s.screen||(usageArea?'usage':null),area=viewport(),ticket=++revision
   if(!screen)return
-  const active=()=>ticket===revision&&s.screen===screen
+  const active=()=>ticket===revision&&area===viewport()
   const put=html=>{if(active())area.innerHTML=html}
   const limits=screen==='usage'&&['limits','efficiency'].includes(s.usage.tab)
   const fleet=screen==='activity'&&['machines','incidents'].includes(s.activity.tab)
@@ -159,8 +178,15 @@ async function paint({more=false,refresh=false,top=0,focus}={}){
   area.scrollTop=top
   if(focus)$(focus,area)?.focus({preventScroll:true})
 }
-async function destination(id,{top=0,mission=s.mission}={}){
+async function destination(id,{top=0,mission=s.mission,standalone=false}={}){
   if(!Object.hasOwn(titles,id)||id==='mission'&&!mission)return
+  if(!standalone&&id==='usage'&&s.f&&!s.compact&&!s.offline){
+    closeDialog()
+    dismiss()
+    s.rail.basculerMobile(false)
+    if(s.screen)await returnToWork()
+    if(await go('openUsageTab'))return
+  }
   const ticket=beginView()
   await saveForView(ticket)
   if(ticket!==viewEpoch)return
@@ -247,7 +273,7 @@ function openFavorite(){
   if(dest.days)s.period=dest.days
   if(dest.tab)s[dest.screen].tab=dest.tab
   if(dest.screen==='usage'&&dest.tab==='limits'&&stations?.measurements)s.usage.scope='all'
-  return destination(dest.screen)
+  return destination(dest.screen,{standalone:true})
 }
 export function restoreDestination(){
   doAction('openFavorite')
@@ -255,7 +281,7 @@ export function restoreDestination(){
 export function startOverview(){
   machineNames(stations?.stations)
   document.addEventListener('appearance',()=>{
-    if(s.screen==='usage'&&s.usage.tab==='efficiency')doAction('paintOverview',{top:viewport().scrollTop})
+    if((s.screen==='usage'||!s.screen&&usageArea)&&s.usage.tab==='efficiency')doAction('paintOverview',{top:viewport().scrollTop})
   })
   startUsage()
   startLimits()
@@ -267,6 +293,7 @@ export function startOverview(){
     destination,returnToWork,readReport,visit,paintOverview:paint,openFavorite,drawTools,manage,
     backToSource:()=>s.toolBack?destination(s.toolBack.id,{top:s.toolBack.top}):returnToWork(),
     returnScreen:()=>s.returnScreen&&destination(s.returnScreen.id,{top:s.returnScreen.top}),
+    mountUsage,
     refreshOverview:()=>paint({refresh:true,top:viewport().scrollTop}),
     retryStation:()=>location.reload(),
     agentUsage(){

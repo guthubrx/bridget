@@ -26,3 +26,9 @@ Démarrer sur l’une ou l’autre surface, retrouver immédiatement les mêmes 
 ## Acceptation
 
 Sur 20 passages minimum par parcours, comparer le 95e centile du même scénario, avec délais réseau décrits. Cibles en ms pour changement de tuile 50, affichage autorisé en cache 100, première page froide 1000, opération visible 250, enregistrement 300, remise au moteur disponible 750 et retour de liaison 2000. Séparer moteur, modèle, poste, réseau et peinture. Compter les octets et les doubles effets. Les essais isolés ne qualifient pas le parc. Les capacités indisponibles restent signalées.
+
+### Consommation dans l’espace de travail
+
+Depuis une conversation du Bureau, ouvrir Consommation dans un onglet unique. Un nouveau clic le sélectionne. Déplacer cet onglet à côté du dialogue, changer de période et revenir à la saisie conserve le fil et son brouillon. Garder la page autonome pour un lien direct, le mode compact et la consultation hors ligne.
+
+Le Bureau suit aussi les tours déclenchés par une sollicitation Bridget, un réveil ou un fil partagé. Il indique leur origine, leur progression et leur fin, sans exposer les textes privés du fil.

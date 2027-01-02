@@ -32,6 +32,10 @@ const reasons={
 }
 export const storedOnly=j=>j.phase==='delivered'&&Boolean(j.storedOnly||j.details?.receipt==='stored')
 // Un reçu de transport ne suffit pas pour annoncer le début du travail.
+export function queuedMessage(j){
+  return j?.kind==='message'&&j.phase==='accepted'&&!j.details?.turnEnded&&!j.details?.promotionRequested&&!directActivity(j)&&
+    ['queued_peer_busy','queued_next_turn','queued_until_turn_end'].includes(j.details?.mode)
+}
 export function directActivity(j){
   return j.kind==='message'&&['accepted','delivered'].includes(j.phase)&&!storedOnly(j)&&
     !j.details?.notWritten&&!j.details?.turnEnded&&Boolean(j.details?.turnObserved||j.details?.steps)
@@ -81,6 +85,7 @@ export function messageCaption(j){
     return label+' · Quota épuisé'+(at.getTime()>Date.now()?' · Reprise prévue le '+
       at.toLocaleString('fr-FR',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):'')
   }
+  if(j.phase==='accepted'&&d.promotionRequested)return 'Priorité demandée · Remise à confirmer'
   if(j.phase==='accepted'&&String(d.mode||'').startsWith('queued'))return label+' · En file'
   if(j.kind==='mission'&&j.phase==='cancelled')return d.stopConfirmed===false?'Arrêt à confirmer':'Arrêt confirmé'
   if(j.kind==='mission'&&j.phase==='accepted')return 'Démarrage en attente'

@@ -157,7 +157,7 @@ function reading({messages,hasNewer,jobs},sent,byKey,deferred){
     if(next&&!hasNewer&&['cancelled','finished','failed','refused'].includes(phase))unconfirmed.add(m.id)
     const queued=next
       ? !hasNewer&&(!m.job||phase==='working')
-      : pending.has(j.phase)&&String(j.details?.mode||'').startsWith('queued')
+      : !j.details?.promotionRequested&&pending.has(j.phase)&&String(j.details?.mode||'').startsWith('queued')
     if(queued){
       last.push(m)
       moved.add(m.id)

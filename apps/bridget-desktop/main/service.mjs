@@ -15,6 +15,7 @@ import {removeInWorker} from './thread-removal.mjs'
 import {reminderControls,requestProfileWake,withdrawProfileWake,wakeReader} from './personal-wake.mjs'
 import { verifiedMailbox } from './personal-inbox.mjs'
 import { Store, isTerminalSpace, line, requireThat, uuid } from './store.mjs'
+import { sessionControls } from './session-controls.mjs'
 import { Bridge, enabled } from './bridge.mjs'
 import { Archive } from './archive.mjs'
 import { custody,writable } from './custody.mjs'
@@ -513,6 +514,7 @@ export function desktopService({dir,binary,voiceKit,emit,pick,confirm,authorizeI
     unlabel:({id})=>s.unlabel(id),
     setAgentLabels:q=>s.setAgentLabels(q),
     reorderTree:q=>s.reorderTree(q),
+    ...sessionControls(s,bridge,isSilenioProtected,authorizeImmediate),
     setQuickAccess:q=>s.setQuickAccess(q),
     businessProject:({data})=>{const bp=s.businessProject(data);disconnect();return bp},
     assignBusinessProject:({project:projectId,businessProject})=>{const row=s.assignBusinessProject(projectId,businessProject);disconnect();return withoutIdentity(row)},

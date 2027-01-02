@@ -153,7 +153,9 @@ function paint(){
   const old=reuse?[]:Array.from(root.children)
   if(reuse)updateGrid(html)
   else root.insertAdjacentHTML('beforeend',html)
-  const next=split?root.lastElementChild:null
+  // Quand la conversation est masquée par un onglet, elle est rangée
+  // après la grille. Au retour, retrouver la grille elle-même.
+  const next=split?(reuse?$(':scope > .tileBody',root):root.lastElementChild):null
   const writer=list.findIndex(leaf=>same(selection(leaf),opened()))
   const host=split&&writer>=0?$('[data-cell="'+writer+'"]',next):root
   chat.classList.toggle('dockedAway',split&&writer<0)
