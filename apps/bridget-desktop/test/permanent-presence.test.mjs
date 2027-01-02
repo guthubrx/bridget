@@ -71,3 +71,16 @@ test('382 - retrait de la liaison pendant la lecture du répertoire',async t=>{
   }
   await assert.rejects(bridge.terminalNames(p,null,0,false),/Activez Bridget/)
 })
+
+test('La présence distingue un renfort confirmé sans exposer la filiation au navigateur',async t=>{
+  const {bridge,p,rows}=sample(t)
+  const link={role:'native_delegate',delegation_id:randomUUID()}
+  rows[0].agent_link=link
+  rows[1].agent_link={...link,role:'other'}
+  for(const folders of [true,false]){
+    const all=await bridge.terminalNames(p,null,3000,folders)
+    assert.equal(all[0].delegated,true)
+    assert.equal(all[1].delegated,undefined)
+    assert(!JSON.stringify(all).includes(link.delegation_id))
+  }
+})

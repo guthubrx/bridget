@@ -21,7 +21,7 @@ import { mark } from './mark.mjs'
 import { labelPath,descendantsOf,containerItems,computeInsertList,computeRangeSelection,attachSidebarDnd } from './sidebar-dnd.mjs'
 import { silenioDetected } from './silenio-ui.mjs'
 import { updateRows,resetRows,invalidateRowContaining } from './feed.mjs'
-import { headingLists,primaryGroups,threadActivity,readingScopes,matchesActivity } from './sidebar-state.mjs'
+import { missionGroups,headingLists,primaryGroups,threadActivity,readingScopes,matchesActivity } from './sidebar-state.mjs'
 
 const nav=()=>$('.as-nav-stack')
 // Un rafraîchissement entre l’appui et le relâchement annulerait le clic
@@ -93,8 +93,43 @@ const labelOptions=(exclude=null)=>{
     .sort((a,b)=>labelPath(s.labels,a.id).localeCompare(labelPath(s.labels,b.id),'fr'))
     .map(l=>[l.id,labelPath(s.labels,l.id)])]
 }
-function status(j){
-  return '<span class="status '+esc(j.phase)+'">'+esc(messageLabel(j))+'</span>'
+const openHistories=new Set()
+const historyKey=id=>JSON.stringify([stationNow?.id,id])
+const taskTime=new Intl.DateTimeFormat('fr-FR',{hour:'2-digit',minute:'2-digit',second:'2-digit'})
+const taskDay=new Intl.DateTimeFormat('fr-FR',{day:'numeric',month:'short',year:'numeric'})
+function missionRow(a,j){
+  const child=j.key?'job:'+j.key:'child:'+a.id+':'+j.id
+  const created=j.created||j.started
+  const known=Number.isFinite(created)&&created>0
+  const title=j.key?j.question:j.name
+  const generic=!title||title==='Mission de l’agent'
+  const name=generic&&known?'Mission de '+taskTime.format(created):title||'Mission'
+  const label=({cancelled:'Annulé',failed:'Échec',refused:'Refusé'})[j.phase]||messageLabel(j)
+  const date=known?'<span class="missionDate">'+esc(generic?taskDay.format(created):stamp(created))+'</span>':''
+  const state='<span class="status '+esc(j.phase)+'">'+esc(label)+date+'</span>'
+  const link=button('openChildThread','',name,'Lire la mission du sous-agent. '+name,'person',child)
+  const info=button(j.key?'job':'subagent','Info','','Détails de la mission. Voir la demande et son état.','childTile',j.key||child.slice(6))
+  return '<div class="aRow childRow'+(done(j)?' ended':'')+'" data-child-tile="'+esc(child)+'" draggable="true">'+
+    link.replace('</button>',state+'</button>')+info+(s.f?button('tileChild','PanelsTopLeft','','Ouvrir le sous-agent à côté. Une session existante est rattachée sans envoi.', 'childTile',child):'')+'</div>'
+}
+function missionList(a,tasks){
+  const {visible,older}=missionGroups(tasks)
+  let html=visible.map(j=>missionRow(a,j)).join('')
+  if(!older.length)return html
+  const open=openHistories.has(historyKey(a.id))
+  html+='<div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldOlderTasks" data-id="'+esc(a.id)+'">'+
+    '<i class="arrow"></i>Historique · '+older.length+'</button></div>'
+  if(open){
+    let previous
+    for(const j of older){
+      const day=j.created||j.started
+      const heading=Number.isFinite(day)&&day>0?taskDay.format(day):'Date inconnue'
+      if(heading!==previous)html+='<div class="menuTitle">'+esc(heading)+'</div>'
+      previous=heading
+      html+=missionRow(a,j)
+    }
+  }
+  return html
 }
 const peers=new Map()
 let selectedStation='',selectedProject='',listening=false
@@ -313,14 +348,7 @@ function person(a,short=false,opts={}){
     const open=!(remote()?folded:s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
       '" data-tip="Missions déléguées dans les conversations de cet agent. Cliquez sur le nom pour ouvrir la conversation ou sur les détails pour consulter la mission."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>j.phase==='working'&&!j.waitingForChildren).length||'')+'</button></div>'+
-      (open?'<div class="branch">'+tasks.map(j=>{
-        const child=j.key?'job:'+j.key:'child:'+a.id+':'+j.id
-        const name=j.key?j.question||'Mission':j.name
-        const link=button('openChildThread','',name,'Lire la mission du sous-agent. '+name,'person',child)
-        const info=button(j.key?'job':'subagent','Info','','Détails de la mission. Voir la demande et son état.','childTile',j.key||child.slice(6))
-        return '<div class="aRow childRow'+(done(j)?' ended':'')+'" data-child-tile="'+esc(child)+'" draggable="true">'+
-          link.replace('</button>',status(j)+'</button>')+info+(s.f?button('tileChild','PanelsTopLeft','','Ouvrir le sous-agent à côté. Une session existante est rattachée sans envoi.', 'childTile',child):'')+'</div>'
-      }).join('')+'</div>':'')+'</div>'
+      (open?'<div class="branch">'+missionList(a,tasks)+'</div>':'')+'</div>'
   }
   result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
   return result
@@ -483,7 +511,7 @@ async function refreshPresence(){
   // La date de progression n’apparaît que dans l’aperçu au survol.
   if(before.size!==presences.size||rows.some(row=>{
     const previous=before.get(row.address)
-    return !previous||row.host!==previous.host||row.name!==previous.name||row.busy!==previous.busy||
+    return !previous||row.delegated!==previous.delegated||row.host!==previous.host||row.name!==previous.name||row.busy!==previous.busy||
       row.waiting!==previous.waiting||row.model!==previous.model||row.engine!==previous.engine||row.effort!==previous.effort
   }))navigation()
 }
@@ -511,12 +539,12 @@ async function scanTerminals(){
   }).finally(()=>{readingTerminals=null})
   return readingTerminals
 }
-function unfiledTerminals(){
+function unfiledTerminals(afterQuick){
   if(!terminalSource()||s.offline)return ''
   if(!document.hidden&&Date.now()-lastScan>20000)scanTerminals().catch(()=>{})
   if(terminalPost!==stationNow?.id)return ''
-  const rows=[...liveTerminals.values()].filter(r=>!s.agents.some(a=>a.address===r.address))
-  return rows.length?'<div class="ungrSection"><div class="menuTitle">À classer</div>'+
+  const rows=[...liveTerminals.values()].filter(r=>!r.delegated&&!s.agents.some(a=>a.address===r.address))
+  return rows.length?'<div class="ungrSection'+(afterQuick?' afterQuick':'')+'"><div class="menuTitle">À classer</div>'+
     rows.map(r=>person({id:r.address,name:r.name,terminal:r},true)).join('')+'</div>':''
 }
 async function findTerminal(address){
@@ -904,8 +932,8 @@ export function navigation(){
         ['nav-undo',undoHtml],
         ['nav-controls',controlsHtml],
         ['nav-multi',multiHtml],
-        ['nav-terminals',unfiledTerminals()],
         ['nav-quick',quickHtml],
+        ['nav-terminals',unfiledTerminals(quickHtml)],
         ['nav-snoozed',snoozedHtml],
         ...bodyParts,
         ['nav-settled',settledHtml],
@@ -1143,8 +1171,8 @@ async function context(value,el,event){
     html=head(row.name)+
       item('terminalCard','MessagesSquare','Ouvrir tout de suite','Ouvrir la conversation en lecture et écriture sans choisir de projet.',id)+
       choice('agent','FolderInput','Classer dans un projet…')+
-      '<hr>'+item('openTerminalAction','Pin','Épingler dans son dossier','Ouvrir et épingler cette session.','pinAgent:'+id)+
-      item('openTerminalAction','Zap','Ajouter aux accès rapides','Ouvrir et ajouter aux accès rapides.','toggleQuickAccess:'+id)+
+      '<hr>'+item('openTerminalAction','Pin','Épingler dans le dossier','Ouvrir et épingler cette session.','pinAgent:'+id)+
+      item('openTerminalAction','Zap','Placer dans les accès rapides','Placer cette session en haut de la colonne.','toggleQuickAccess:'+id)+
       choice('openLabelsMenu','Tags','Libellés…')+
       choice('profile','Contact','Modifier la fiche')
   }
@@ -1154,7 +1182,7 @@ async function context(value,el,event){
     item('profile','Contact','Voir la fiche','Consulter le rôle et les consignes.',id)+move+
     item('history','History','Ses conversations','Retrouver ses fils et ses archives.',id)+
     (moving(a)?'':item('new','MessageSquarePlus','Nouveau fil','Conversation vide sans créer un autre agent.',id))+
-    (!moving(a)&&!s.offline?'<hr>'+item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
+    (!moving(a)&&!s.offline?'<hr>'+item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Placer dans les accès rapides','Déplacer la ligne entre son dossier et le haut de la colonne. Le projet reste le même.',id)+
       (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):''):'')
   else if(type==='agent'&&a)html=head(a.name)+move+
     (project(a.project)?.settings?.terminalSpace&&!s.offline?item('classTerminal','FolderInput','Classer dans un projet…','Déplacer cette conversation et son historique dans un projet du Bureau.','agent:'+id):'')+
@@ -1167,8 +1195,8 @@ async function context(value,el,event){
     (a.latest&&!s.offline?'<hr>'+(isSnoozed(a)?item('wakeSnooze','BellRing','Sortir de veille','Remettre ce fil dans ses dossiers actifs.',a.latest):
       item('snoozeMenu','Clock3','Mettre en veille…','Couper les notifications intermédiaires et la voix auto sauf blocage ou échec.',a.latest))+
       item('archiveAndFreeze','Archive','Archiver','Mettre l’agent en sommeil après ses travaux si tous ses fils sont archivés, sauf s’il est titulaire ou suppléant.',a.latest):'')+
-    '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans son dossier','Garder cet agent en tête de son dossier.',id)+
-    item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Ajouter aux accès rapides','Afficher ou masquer ce raccourci manuel en haut de la colonne.',id)+
+    '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans le dossier','Garder cet agent en tête de son dossier.',id)+
+    item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Placer dans les accès rapides','Déplacer la ligne entre son dossier et le haut de la colonne. Le projet reste le même.',id)+
     (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))+advisorItems(a)+(!s.offline&&enabled('bridget',project(a.project))&&a.kind!=='local'?item('transferMaintainer','ShieldCheck','Transférer le rôle de mainteneur','Donner le mandat de maintenance Bridget à cet agent après confirmation.',id):'')
   if(type==='label'&&l&&!s.offline)html=head(l.name)+
     item('newLabel','FolderPlus','Créer un sous-dossier','Ajouter un dossier fils dans '+l.name+'.',id)+
@@ -2080,6 +2108,11 @@ export function startNavigation(){
         navigation()
         throw error
       }
+    },
+    foldOlderTasks(id){
+      const key=historyKey(id)
+      if(openHistories.has(key))openHistories.delete(key);else openHistories.add(key)
+      navigation()
     },
     foldTasks(id){
       const ids=new Set(remote()?folded:s.view.folded||[])

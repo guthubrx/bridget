@@ -276,6 +276,7 @@ export function childLinks(rows,contacts,jobs,directory) {
     const phase=ended||({queued:'accepted',admitted:'accepted',starting:'accepted',mission_pending:'accepted',running:'working',working:'working',
       waiting_for_children:'working',suspended:'paused',quota_wait:'paused'})[row.state]||'unknown'
     result.push({agent:candidates[0],by:parents.length===1?parents[0].by:undefined,id:row.task_id,address:member?.address,linked:saved?.id,phase,waitingForChildren:row.state==='waiting_for_children',ended:!!ended,name:member?.name||saved?.name||'Mission de l’agent',
+      ...(Number.isSafeInteger(row.age_secs)&&row.age_secs>=0?{created:Date.now()-row.age_secs*1000}:{}),
       machine:member?.host,model:member?.model,...(row.started_at?{started:journalTime(row.started_at)}:{}),age:row.age_secs,deadline:row.deadline_in_secs})
     known.add(row.task_id)
   }
@@ -920,7 +921,8 @@ export class Bridge {
       const wait=a.execution?.wait_state||a.execution?.state
       const waiting=['waiting_approval','waiting_user_input','waiting_for_children'].includes(wait)?wait:null
       const served=a.model&&a.model_mismatch?.pinned===a.model&&cut(a.model_mismatch.served,120)
-      matches.push({address:a.agent_id,name,host:cut(a.host,80),busy:a.state==='busy'&&!waiting,
+      const delegated=a.agent_link?.role==='native_delegate'&&uuid(a.agent_link.delegation_id)
+      matches.push({address:a.agent_id,name,...(delegated?{delegated:true}:{}),host:cut(a.host,80),busy:a.state==='busy'&&!waiting,
         confirmed:!!(a.communication_project?.root&&a.communication_project.host),
         engine:cut(a.agent_type,48),model:served||cut(a.model,120),effort:cut(a.effort,32),
         ...(served?{chosenModel:cut(a.model,120)}:{}),...(waiting?{waiting}:{}),
