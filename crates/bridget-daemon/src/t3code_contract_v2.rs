@@ -629,11 +629,12 @@ fn rpc_internal(
             .parse()
             .map_err(|_| invalid("RPC credentials"))?,
     );
+    const MAX_RPC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
     let config = WebSocketConfig::default()
         .write_buffer_size(0)
         .max_write_buffer_size(4 * 1024 * 1024)
-        .max_message_size(Some(4 * 1024 * 1024))
-        .max_frame_size(Some(4 * 1024 * 1024));
+        .max_message_size(Some(MAX_RPC_RESPONSE_BYTES))
+        .max_frame_size(Some(MAX_RPC_RESPONSE_BYTES));
     let (mut socket, _) = client_with_config(request, RpcSocket { stream, deadline }, Some(config))
         .map_err(|error| match error {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))
@@ -748,5 +749,45 @@ mod timeout226_tests {
             )),
             ContractError::Transport("rpc_response_limit".into())
         );
+    }
+
+    #[test]
+    fn spec226_rpc_accepte_une_reponse_superieure_a_4_mio() {
+        use super::*;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_len = 5 * 1024 * 1024;
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let req = ws.read().unwrap().into_text().unwrap();
+            let parsed: Value = serde_json::from_str(&req).unwrap();
+            assert_eq!(parsed["tag"], "orchestration.getSnapshot");
+            let big = "a".repeat(payload_len);
+            let reply = json!({
+                "_tag": "Exit",
+                "requestId": "bridget",
+                "exit": { "_tag": "Success", "value": { "blob": big } }
+            })
+            .to_string();
+            ws.send(tungstenite::Message::Text(reply.into())).unwrap();
+        });
+
+        let result = rpc_internal(
+            &format!("http://{addr}"),
+            "token-test",
+            "orchestration.getSnapshot",
+            &json!({}),
+            false,
+        )
+        .expect("une réponse RPC T3 de 5 Mio doit être acceptée");
+        assert_eq!(result["blob"].as_str().map(str::len), Some(payload_len));
+        server.join().unwrap();
     }
 }

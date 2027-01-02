@@ -295,3 +295,200 @@ fn native149_alias_dangereux_est_refuse_avant_tout_lancement_et_laisse_l_existan
         assert!(!banc.pid_file.exists());
     }
 }
+
+#[test]
+fn tui_changement_de_fil_met_a_jour_selected_thread_et_cible_le_prochain_tour() {
+    use bridget_core::BridgetMessage;
+    use bridget_transport::Transport;
+    use std::os::unix::net::UnixStream;
+    use tungstenite::{Message, client};
+
+    let multi_script = r#"#!/usr/bin/python3
+import base64, hashlib, json, os, signal, socket, struct, sys, threading
+
+args = sys.argv[1:]
+chemin = None
+for i, a in enumerate(args):
+    if a == "--listen":
+        chemin = args[i + 1][len("unix://"):]
+with open(os.environ["B149_PID"], "w") as f:
+    f.write(str(os.getpid()))
+turns_log = os.environ["B149_TURNS"]
+serveur = socket.socket(socket.AF_UNIX)
+serveur.bind(chemin)
+serveur.listen(4)
+
+def arret(numero, cadre):
+    os._exit(0)
+signal.signal(signal.SIGTERM, arret)
+
+def lire(conn, n):
+    donnees = b""
+    while len(donnees) < n:
+        morceau = conn.recv(n - len(donnees))
+        if not morceau:
+            return None
+        donnees += morceau
+    return donnees
+
+def trame(conn):
+    h = lire(conn, 2)
+    if not h:
+        return None, None
+    opcode = h[0] & 0x0F
+    longueur = h[1] & 0x7F
+    if longueur == 126:
+        longueur = struct.unpack(">H", lire(conn, 2))[0]
+    elif longueur == 127:
+        longueur = struct.unpack(">Q", lire(conn, 8))[0]
+    masque = lire(conn, 4) if h[1] & 0x80 else b"\0\0\0\0"
+    charge = bytearray(lire(conn, longueur))
+    for i in range(len(charge)):
+        charge[i] ^= masque[i % 4]
+    return opcode, bytes(charge)
+
+def envoyer(conn, valeur):
+    charge = json.dumps(valeur).encode()
+    if len(charge) < 126:
+        entete = struct.pack(">BB", 0x81, len(charge))
+    else:
+        entete = struct.pack(">BBH", 0x81, 126, len(charge))
+    conn.sendall(entete + charge)
+
+def gerer(conn):
+    entete = b""
+    while b"\r\n\r\n" not in entete:
+        morceau = conn.recv(4096)
+        if not morceau:
+            return
+        entete += morceau
+    cle = [l.split(b":", 1)[1].strip() for l in entete.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key")][0]
+    accept = base64.b64encode(hashlib.sha1(cle + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+    conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+    while True:
+        opcode, charge = trame(conn)
+        if opcode is None or opcode == 8:
+            break
+        if opcode != 1:
+            continue
+        cadre = json.loads(charge)
+        methode = cadre.get("method")
+        ident = cadre.get("id")
+        if ident is None:
+            continue
+        if methode == "initialize":
+            envoyer(conn, {"id": ident, "result": {"userAgent": "fake", "codexHome": "/tmp", "platformFamily": "unix", "platformOs": "macos"}})
+        elif methode == "thread/start":
+            envoyer(conn, {"id": ident, "result": {"thread": {"id": "01a2d099-0000-7000-8000-000000000001", "historyMode": "legacy"}, "model": "gpt-5.6-terra", "reasoningEffort": "high"}})
+        elif methode == "thread/resume":
+            tid = cadre.get("params", {}).get("threadId", "01a2d2ab-23a4-72c3-badf-a52fad7eda94")
+            envoyer(conn, {"id": ident, "result": {"thread": {"id": tid, "historyMode": "legacy"}}})
+        elif methode == "turn/start":
+            tid = cadre["params"]["threadId"]
+            with open(turns_log, "a") as f:
+                f.write(tid + "\n")
+            envoyer(conn, {"id": ident, "result": {"turn": {"id": "turn-42"}}})
+            envoyer(conn, {"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "turn-42", "status": "completed"}}})
+        else:
+            envoyer(conn, {"id": ident, "result": {}})
+
+while True:
+    c, _ = serveur.accept()
+    threading.Thread(target=gerer, args=(c,), daemon=True).start()
+"#;
+
+    let banc = banc("tui-switch");
+    fs::write(&banc.script, multi_script).unwrap();
+    let dossier = dossier_alias(&banc, "prive", 0o700);
+    let server_socket = dossier.join("s.sock");
+    let tui_socket = dossier.join("tui.sock");
+    let turns_log = banc.racine.0.join("turns.log");
+
+    let options = CodexAppServerOptions {
+        command: "/usr/bin/python3".to_string(),
+        args: vec![banc.script.to_string_lossy().into_owned()],
+        queue_capacity: 4,
+        notify_timeout_secs: 5,
+        model: Some("gpt-5.6-terra".to_string()),
+        permissions: "interactive".to_string(),
+        child_requests: false,
+        provider_observation: None,
+        thread_bootstrap: Default::default(),
+        dynamic_tool_handler: None,
+    };
+    let environment = vec![
+        (
+            "B149_PID".to_string(),
+            banc.pid_file.to_string_lossy().into_owned(),
+        ),
+        (
+            "B149_TURNS".to_string(),
+            turns_log.to_string_lossy().into_owned(),
+        ),
+    ];
+    let mut transport = CodexAppServerTransport::spawn_interactive_selecting(
+        options,
+        &environment,
+        &server_socket,
+        Some(&tui_socket),
+        None,
+    )
+    .expect("session interactive avec relais TUI démarrée");
+
+    assert_eq!(
+        transport.current_thread_id(),
+        "01a2d099-0000-7000-8000-000000000001"
+    );
+
+    // La TUI simulée se connecte au relais tui.sock et exécute /resume vers le nouveau fil.
+    let new_thread = "01a2d2ab-23a4-72c3-badf-a52fad7eda94";
+    let tui_stream = UnixStream::connect(&tui_socket).unwrap();
+    tui_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let (mut tui_ws, _) = client("ws://localhost/", tui_stream).unwrap();
+    tui_ws
+        .send(Message::text(format!(
+            r#"{{"id":7,"method":"thread/resume","params":{{"threadId":"{new_thread}"}}}}"#
+        )))
+        .unwrap();
+    let reply = tui_ws.read().unwrap().into_text().unwrap();
+    assert!(reply.contains(new_thread));
+
+    attendre(
+        "fil sélectionné mis à jour",
+        Duration::from_secs(3),
+        || transport.current_thread_id() == new_thread,
+    );
+    assert_eq!(
+        transport
+            .provider_identity()
+            .and_then(|id| id.provider_thread_id)
+            .as_deref(),
+        Some(new_thread)
+    );
+
+    // Un réveil Bridget envoyé ensuite doit cibler le nouveau fil visible.
+    let wake = BridgetMessage::new("bridget-wake", "sophie", "point de suivi");
+    transport.deliver(&wake).unwrap();
+    attendre(
+        "turn/start sur le nouveau fil",
+        Duration::from_secs(5),
+        || {
+            fs::read_to_string(&turns_log)
+                .ok()
+                .is_some_and(|content| content.lines().any(|line| line.trim() == new_thread))
+        },
+    );
+
+    let _ = tui_ws.close(None);
+    transport.stop();
+    assert!(
+        fs::symlink_metadata(&server_socket).is_err(),
+        "s.sock retiré"
+    );
+    assert!(
+        fs::symlink_metadata(&tui_socket).is_err(),
+        "tui.sock retiré"
+    );
+}
