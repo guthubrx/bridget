@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
-import {mkdir,readFile,writeFile,appendFile,rename,symlink} from 'node:fs/promises'
+import {mkdir,readFile,writeFile,appendFile,rename,symlink,stat} from 'node:fs/promises'
 import {join} from 'node:path'
 import {stations} from './stations.mjs'
 import {localHost} from '../main/bridge.mjs'
@@ -298,4 +298,71 @@ test('le changement de jour ne fait pas rejouer le trafic des agents entre deux 
   assert.equal(last.more,false)
   row.state='dnd'
   assert.equal((await read({cursor:last.cursor,from:last.next})).unavailable,true)
+})
+
+test('Une même fiche garde les versions successives du terminal, après reprise et en recherche',async t=>{
+  const {read,c,f,file,row}=await fixture(t)
+  const versions=Array.from({length:14},()=>randomUUID())
+  const lines=versions.map((session_id,i)=>JSON.stringify({v:1,seq:i+1,session_id,event:'turn_start',
+    payload:{from:'human',body:'Version numéro '+i}})+'\n')
+  await writeFile(file,lines[0])
+  let page=await read()
+  const scope=page.sourceId
+  await appendFile(file,lines.slice(1,4).join(''))
+  page=await read({cursor:page.cursor,from:page.next})
+  assert.deepEqual(page.events.map(e=>e.seq),[2,3,4])
+  for(const [i,line] of lines.entries()){
+    if(i<4)continue
+    await appendFile(file,line)
+    page=await read({cursor:page.cursor,from:page.next})
+    assert.equal(page.sourceId,scope)
+    assert.deepEqual(page.events.map(e=>e.seq),[i+1])
+  }
+  row.connection_id='reprise'
+  page=await read()
+  assert.deepEqual(page.events.map(e=>e.seq),[5,6,7,8,9,10,11,12,13,14])
+  const prior=await read({cursor:page.earlier,from:1})
+  assert.deepEqual(prior.events.map(e=>e.seq),[1,2,3,4])
+  assert.equal((await c.findMessages({id:f.id,query:'Version numéro 0'})).rows.length,1)
+  row.communication_project.root='/autre'
+  assert.equal((await read()).unavailable,true)
+})
+
+test('Un complément local vérifié reste lisible une fois, sans déplacer les commandes du journal',async t=>{
+  const {read,c,f,file,a,store}=await fixture(t)
+  const session_id=randomUUID(),turn=randomUUID()
+  const line=(seq,text)=>JSON.stringify({v:1,seq,session_id,event:'turn_start',payload:{from:'human',provider_turn_id:turn,body:text}})+'\n'
+  const first=line(1,'Avant')
+  await writeFile(file,first+line(2,'Après'))
+  const s=await stat(file)
+  const p=store.must('projects',a.project)
+  const data={version:1,address:a.address,project:p.identity,root:p.root,session:session_id,turn,
+    after:1,fileId:[s.dev,s.ino,s.birthtimeMs].join('/'),offset:Buffer.byteLength(first),
+    turns:[{question:'Manque',answer:'Retrouvé',start:1000,end:2000}]}
+  const path=join(file,'..','recovered.json')
+  await writeFile(path,JSON.stringify(data),{mode:0o600})
+  const page=await read()
+  assert.deepEqual(page.events.map(e=>e.text),['Avant','Manque','Retrouvé','Après'])
+  assert.deepEqual(page.events.map(e=>e.seq),[1,2,3,4])
+  await appendFile(file,line(3,'Suite'))
+  const delta=await read({cursor:page.cursor,from:page.next})
+  assert.deepEqual(delta.events.map(e=>e.seq),[5])
+  assert.equal((await c.findMessages({id:f.id,query:'Retrouvé'})).rows.length,1)
+  await writeFile(path,JSON.stringify({...data,turn:randomUUID()}))
+  assert.deepEqual((await read()).events.map(e=>e.text),['Avant','Après','Suite'])
+})
+
+test('Une grosse ligne reste visible après plusieurs pages remontées depuis la fin du journal',async t=>{
+  const {read,file}=await fixture(t)
+  const messages=Array.from({length:14},(_,i)=>JSON.stringify({v:1,seq:i+1,session_id:'s',event:'turn_start',
+    payload:{from:'human',body:'Demande '+i,input:i===0?'x'.repeat(2500000):i===1?'x'.repeat(15000000):''}})+'\n')
+  await writeFile(file,messages.join(''))
+  let page=await read()
+  const questions=[]
+  for(let n=0;n<6;n++){
+    questions.unshift(...page.events.map(e=>e.seq))
+    if(!page.earlier)break
+    page=await read({cursor:page.earlier,from:1})
+  }
+  assert.deepEqual(questions,messages.map((_,i)=>i+1))
 })
