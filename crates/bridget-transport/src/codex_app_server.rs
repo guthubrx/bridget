@@ -683,18 +683,23 @@ impl CodexAppServerTransport {
                 options.model.as_deref(),
                 interactive_socket.is_some(),
             );
-            if !matches!(options.thread_bootstrap, CodexThreadBootstrap::Start) {
-                // Le serveur résout lui-même profils et -c. Sans projection
-                // de SES réglages effectifs, resume restaure l'ancien choix
-                // d'approbation/sandbox, y compris pour un équipier restreint.
-                // Aucun parsing TOML ni défaut permissif parallèle à Codex.
-                let config = request(
+            let paged = supports_paged_images(&initialize.value);
+            let starting = matches!(options.thread_bootstrap, CodexThreadBootstrap::Start);
+            let config = if !starting || paged {
+                Some(request(
                     &writer,
                     &waiters,
                     &next_id,
                     "config/read",
                     json!({"includeLayers": false, "cwd": cwd}),
-                )?;
+                )?)
+            } else {
+                None
+            };
+            if !starting {
+                // Sans la politique effective du serveur, une reprise pourrait
+                // rétablir les permissions d'un ancien tour.
+                let config = config.as_ref().expect("configuration de reprise");
                 let inherited = interactive_socket.is_none()
                     && confirmed_launch_policy(
                         &options.args,
@@ -729,14 +734,13 @@ impl CodexAppServerTransport {
                     thread_params["cwd"] = json!(cwd);
                 }
             }
-            if interactive_socket.is_some()
-                && matches!(options.thread_bootstrap, CodexThreadBootstrap::Start)
-            {
-                // Contrat natif explicite : la TUI 0.153.4 ne peut reprendre
-                // un fil paginated vide (missing source rollout). legacy
-                // matérialise le journal sans tour ni prompt artificiel.
-                thread_params["historyMode"] = json!("legacy");
-            }
+            configure_history(
+                &mut thread_params,
+                &options.thread_bootstrap,
+                interactive_socket.is_some(),
+                paged,
+                config.as_ref().map(|reply| &reply.value),
+            );
             let thread = request(&writer, &waiters, &next_id, thread_method, thread_params)
                 .map_err(|error| {
                     TransportError::DeliveryFailed(format!("{thread_method}: {error}"))
@@ -746,10 +750,12 @@ impl CodexAppServerTransport {
                 .pointer("/thread/historyMode")
                 .and_then(Value::as_str);
             let compatible_history = history_mode == Some("legacy")
-                || (matches!(
-                    options.thread_bootstrap,
-                    CodexThreadBootstrap::Resume { .. }
-                ) && history_mode == Some("paginated"));
+                || (history_mode == Some("paginated")
+                    && (paged
+                        || matches!(
+                            options.thread_bootstrap,
+                            CodexThreadBootstrap::Resume { .. }
+                        )));
             if interactive_socket.is_some() && !compatible_history {
                 return Err(TransportError::DeliveryFailed(
                     "Codex incompatible : mode d'historique partagé non attesté".into(),
@@ -792,8 +798,8 @@ impl CodexAppServerTransport {
             if interactive_socket.is_some()
                 && matches!(options.thread_bootstrap, CodexThreadBootstrap::Start)
             {
-                // 0.153.4 : rend le fil sans premier tour reprenable par la
-                // seconde connexion, sans envoyer de prompt d'amorçage.
+                // Le nom matérialise aussi le journal paginé avant que le
+                // terminal ne se raccorde, sans envoyer de premier message.
                 request(
                     &writer,
                     &waiters,
@@ -3460,6 +3466,41 @@ fn validate_endpoint_bootstrap(
         return Ok(());
     }
     validate_thread_bootstrap(&options.provider_observation, &options.thread_bootstrap)
+}
+
+// Le format et le stockage sont deux capacités liées. Une version inconnue
+// garde le parcours déjà validé, sans lancer un second fil en cas de refus.
+fn supports_paged_images(initialize: &Value) -> bool {
+    initialize["userAgent"]
+        .as_str()
+        .and_then(|ua| ua.split_whitespace().next())
+        .and_then(|token| token.split_once('/'))
+        .is_some_and(|(_, version)| version == "0.180.0")
+}
+
+fn configure_history(
+    params: &mut Value,
+    bootstrap: &CodexThreadBootstrap,
+    interactive: bool,
+    paged: bool,
+    config: Option<&Value>,
+) {
+    if interactive && matches!(bootstrap, CodexThreadBootstrap::Start) {
+        params["historyMode"] = json!(if paged { "paginated" } else { "legacy" });
+    }
+    // Ne jamais réécrire un journal existant, ni modifier une bifurcation.
+    // Le serveur ne détache que les nouvelles images dont il garantit la relecture.
+    if paged
+        && !matches!(bootstrap, CodexThreadBootstrap::Fork { .. })
+        && config.is_some_and(|reply| {
+            reply["config"].is_object()
+                && reply
+                    .pointer("/config/features/rollout_image_blobs")
+                    .is_none()
+        })
+    {
+        params["config"]["features"]["rollout_image_blobs"] = json!(true);
+    }
 }
 
 fn thread_bootstrap_request(

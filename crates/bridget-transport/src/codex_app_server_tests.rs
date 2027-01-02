@@ -6323,3 +6323,76 @@ for line in sys.stdin:
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn reprise383_historique_qualifie_et_profil_prioritaire() {
+    let empty = json!({"config":{}});
+    let start = CodexThreadBootstrap::Start;
+    for (ua, expected) in [
+        ("bridget/0.180.0 (macOS)", true),
+        ("bridget/0.153.4", false),
+        ("bridget/0.180.0-dev", false),
+        ("fixture", false),
+    ] {
+        let paged = supports_paged_images(&json!({"userAgent":ua}));
+        assert_eq!(paged, expected);
+        let mut p = json!({"cwd":"/tmp"});
+        configure_history(&mut p, &start, true, paged, Some(&empty));
+        assert_eq!(
+            p["historyMode"],
+            if expected { "paginated" } else { "legacy" }
+        );
+        assert_eq!(
+            p["config"]["features"]["rollout_image_blobs"].as_bool(),
+            expected.then_some(true)
+        );
+    }
+    for value in [true, false] {
+        let mut p = json!({});
+        configure_history(
+            &mut p,
+            &start,
+            true,
+            true,
+            Some(&json!({"config":{"features":{"rollout_image_blobs":value}}})),
+        );
+        assert_eq!(p, json!({"historyMode":"paginated"}));
+    }
+}
+
+#[test]
+fn reprise383_reprise_sans_conversion_ni_changement_de_droits() {
+    let config = json!({"config":{}});
+    let resume = CodexThreadBootstrap::Resume {
+        thread_id: "stable".into(),
+    };
+    let mut p = thread_bootstrap_request(&resume, Path::new("/tmp"), Some("choisi"), true).1;
+    p["sandbox"] = json!("read-only");
+    configure_history(&mut p, &resume, true, true, Some(&config));
+    assert_eq!(
+        p,
+        json!({"threadId":"stable","model":"choisi","sandbox":"read-only","excludeTurns":true,"config":{"features":{"rollout_image_blobs":true}}})
+    );
+    let mut other = json!({});
+    configure_history(
+        &mut other,
+        &CodexThreadBootstrap::Fork {
+            thread_id: "base".into(),
+        },
+        false,
+        true,
+        Some(&config),
+    );
+    assert_eq!(other, json!({}));
+    configure_history(
+        &mut other,
+        &CodexThreadBootstrap::Start,
+        false,
+        true,
+        Some(&config),
+    );
+    assert_eq!(
+        other,
+        json!({"config":{"features":{"rollout_image_blobs":true}}})
+    );
+}
