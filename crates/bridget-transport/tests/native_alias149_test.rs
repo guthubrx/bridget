@@ -382,6 +382,9 @@ def gerer(conn):
             envoyer(conn, {"id": ident, "result": {"thread": {"id": "01a2d099-0000-7000-8000-000000000001", "historyMode": "legacy"}, "model": "gpt-5.6-terra", "reasoningEffort": "high"}})
         elif methode == "thread/resume":
             tid = cadre.get("params", {}).get("threadId", "01a2d2ab-23a4-72c3-badf-a52fad7eda94")
+            if cadre["params"].get("excludeTurns") is True:
+                with open(turns_log + ".abonnement", "a") as f:
+                    f.write(tid + "\n")
             envoyer(conn, {"id": ident, "result": {"thread": {"id": tid, "historyMode": "legacy"}}})
         elif methode == "turn/start":
             tid = cadre["params"]["threadId"]
@@ -454,6 +457,12 @@ while True:
         .unwrap();
     let reply = tui_ws.read().unwrap().into_text().unwrap();
     assert!(reply.contains(new_thread));
+    // La sélection seule ne livre que les statuts. Le lecteur doit être
+    // abonné au contenu avant la première frappe, sans recharger le passé.
+    assert_eq!(
+        fs::read_to_string(banc.racine.0.join("turns.log.abonnement")).unwrap(),
+        format!("{new_thread}\n")
+    );
 
     attendre(
         "fil sélectionné mis à jour",

@@ -530,6 +530,38 @@ def main():
         agent = next(a for a in agents if a.get("agent_id") == "90000000-0000-4000-8000-000000000001")
         assert agent.get("mode") != "tmux", agent
         print("human_turn_native", probe.Fixture.count, "presence", agent, flush=True)
+        if "--clear-thread" in sys.argv:
+            def journal():
+                return [json.loads(line) for path in (state / "sessions").rglob("*.jsonl")
+                        for line in path.read_bytes().splitlines() if line.endswith(b"}")]
+
+            mark = len(transcript)
+            os.write(master, b"/clear")
+            until(lambda: b"clear" in transcript[mark:], "commande /clear saisie")
+            os.write(master, b"\r")
+            until(lambda: any(p.name != thread_id for p in (state / "terminal-views").glob("*")),
+                  "raccordement du nouveau fil")
+            loaded = observer.rpc("thread/loaded/list", {})["result"]["data"]
+            [new_thread] = [tid for tid in loaded if tid != thread_id]
+            assert (state / "terminal-views" / new_thread).exists()
+            mark = len(transcript)
+            os.write(master, b"\x1b[200~AFTER-CLEAR-090\x1b[201~")
+            until(lambda: b"AFTER-CLEAR-090" in transcript[mark:], "saisie après /clear")
+            os.write(master, b"\r")
+            until(lambda: probe.Fixture.count >= 2, "réponse du fournisseur après /clear")
+            until(lambda: any(e["session_id"] == new_thread and e["event"] == "turn_end"
+                              for e in journal()), "réponse après /clear dans le journal partagé")
+            events = sorted(journal(), key=lambda e: e["seq"])
+            assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
+            for tid, body in [(thread_id, "HUMAN-090"), (new_thread, "AFTER-CLEAR-090")]:
+                rows = [e for e in events if e["session_id"] == tid]
+                assert [e["payload"]["body"] for e in rows if e["event"] == "turn_start"] == [body]
+                assert sum(e["event"] == "turn_end" for e in rows) == 1
+                assert "".join(e["payload"].get("content", "") for e in rows
+                               if e["event"] == "update" and e["payload"]["kind"] == "text") == "OK-090"
+            assert probe.Fixture.count == 2
+            print("clear_two_turns_one_agent_no_replay", flush=True)
+            return
         if initial_resume:
             assert agent["display_name"] == "coder-recette-090", agent
             assert agent["agent_id"] == "90000000-0000-4000-8000-000000000001"

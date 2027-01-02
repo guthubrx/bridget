@@ -880,6 +880,10 @@ impl CodexAppServerTransport {
             (interactive_socket, tui_socket)
         {
             let selected_for_proxy = selected_thread.clone();
+            let writer_for_proxy = writer.clone();
+            let waiters_for_proxy = waiters.clone();
+            let next_for_proxy = next_id.clone();
+            let journal_for_proxy = journal.clone();
             let queue_for_proxy = queue.clone();
             let active_detail_for_proxy = active_detail.clone();
             let observations_for_proxy = observations.clone();
@@ -889,8 +893,8 @@ impl CodexAppServerTransport {
                 .as_ref()
                 .map(|observation| observation.contract_version.clone());
             let provider_observation_for_proxy = options.provider_observation.clone();
-            let callback: crate::codex_socket::ThreadSelectedCallback =
-                Arc::new(move |new_thread| {
+            let callback: crate::codex_socket::ThreadSelectedCallback = Arc::new(
+                move |new_thread, created| {
                     let changed = {
                         let mut guard = selected_for_proxy.lock().recover_poison();
                         if guard.as_deref() == Some(new_thread.as_str()) {
@@ -901,6 +905,14 @@ impl CodexAppServerTransport {
                         }
                     };
                     if changed {
+                        if let Some(log) = journal_for_proxy.lock().recover_poison().as_ref()
+                            && let Err(detail) = log.select_session(&new_thread)
+                        {
+                            push_internal(
+                                &observations_for_proxy,
+                                ManagedEventKind::JournalFailed { detail },
+                            );
+                        }
                         {
                             let (lock, wake) = &*queue_for_proxy;
                             let mut state = lock.lock().recover_poison();
@@ -918,6 +930,22 @@ impl CodexAppServerTransport {
                                 *detail = None;
                             }
                         }
+                        // Le serveur diffuse le statut à toutes les connexions,
+                        // mais le contenu seulement aux clients du fil. Raccorder
+                        // le lecteur avant de rendre la réponse au terminal.
+                        if follow_terminal_thread(
+                            &writer_for_proxy,
+                            &waiters_for_proxy,
+                            &next_for_proxy,
+                            &new_thread,
+                            created,
+                        )
+                        .is_err()
+                        {
+                            push_internal(&observations_for_proxy, ManagedEventKind::Error {
+                                detail: "Suivi du nouveau fil non confirmé dans le Bureau. Vérifiez le dernier échange dans le terminal avant de renvoyer un message. Les autres sessions restent indépendantes.".into(),
+                            });
+                        }
                         push_internal(
                             &observations_for_proxy,
                             ManagedEventKind::ProviderContextObserved {
@@ -933,7 +961,8 @@ impl CodexAppServerTransport {
                             },
                         );
                     }
-                });
+                },
+            );
             match crate::codex_socket::TuiSocketProxy::start(tui_sock, server_sock, callback) {
                 Ok(proxy) => Some(proxy),
                 Err(error) => {
@@ -3662,6 +3691,42 @@ fn thread_bootstrap_request(
             ("thread/fork", json!({ "threadId": thread_id }))
         }
     }
+}
+
+fn follow_terminal_thread(
+    writer: &Writer,
+    waiters: &Waiters,
+    next_id: &Arc<AtomicU64>,
+    id: &str,
+    created: bool,
+) -> Result<(), TransportError> {
+    let timeout = Duration::from_secs(2);
+    if created {
+        // Avant la première saisie, un nouveau fil n'a pas encore de
+        // journal. Même amorçage que pour le lancement interactif initial.
+        request_with_timeout(
+            writer,
+            waiters,
+            next_id,
+            "thread/name/set",
+            json!({"threadId": id, "name": "Bridget interactif"}),
+            timeout,
+        )?;
+    }
+    let response = request_with_timeout(
+        writer,
+        waiters,
+        next_id,
+        "thread/resume",
+        json!({"threadId": id, "excludeTurns": true}),
+        timeout,
+    )?;
+    if response.value.pointer("/thread/id").and_then(Value::as_str) != Some(id) {
+        return Err(TransportError::DeliveryFailed(
+            "Fil du terminal non confirmé".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn request(
