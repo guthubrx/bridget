@@ -457,3 +457,26 @@ test('une recopie de trente secondes laisse l’entretien reprendre',async t=>{
   await running
   assert.equal(kept(),0)
 })
+
+test('le passage automatique garde le reçu sans recompter la base sur le fil des messages',async t=>{
+  const {store,options}=fixture(t,3)
+  const one=store.one.bind(store)
+  let counts=0
+  store.one=(sql,...params)=>{
+    if(/count\(\*\) AS n FROM (steps|outputs|messages)\b/i.test(sql))counts++
+    return one(sql,...params)
+  }
+  const automatic={...options,reportOnly:true}
+  const {lastRun}=await runRetention(store,automatic)
+  assert.equal(lastRun.scannedSteps,3)
+  assert.deepEqual(store.pref('retention:last'),lastRun)
+  assert.equal((await runRetention(store,{...automatic,isTransferActive:()=>true})).skipped,'transfer_active')
+  store.setPref('prefs',{...store.pref('prefs'),retentionDays:'off',stepDeleteDays:'off'})
+  const disabled=await runRetention(store,automatic)
+  assert.equal(disabled.lastRun.disabled,true)
+  assert.ok(disabled.lastRun.dbBytes>0)
+  assert.equal(counts,0)
+  const manual=await runRetention(store,{...options,manual:true})
+  assert.equal(manual.counts.steps,3)
+  assert.equal(counts,3)
+})
