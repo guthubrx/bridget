@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Store } from '../main/store.mjs'
-import { primaryGroups,threadActivity,matchesActivity } from '../renderer/sidebar-state.mjs'
+import { missionGroups,primaryGroups,threadActivity,matchesActivity } from '../renderer/sidebar-state.mjs'
 
 test('un seul groupe principal, sans retirer le classement importé ou les autres liens',()=>{
   const labels=[{id:'p'},{id:'r'},{id:'v'}]
@@ -198,4 +198,14 @@ test('les filtres distinguent une réponse, une décision et un reçu incertain'
   assert.ok(active('finished','unread'))
   assert.ok(!active('finished','unread','working'))
   assert.ok(matchesActivity(new Set(['unread']),null,true))
+})
+
+test('Les missions actives et les trois dernières clôtures restent accessibles au-dessus de l’historique',()=>{
+  const past=Array.from({length:70},(_,i)=>({phase:i===69?'cancelled':'finished',created:i+1}))
+  const active=['working','accepted','paused','unknown'].map(phase=>({phase}))
+  const recent={phase:'failed',started:72}
+  const {visible,older}=missionGroups([...past,...active,recent])
+  assert.deepEqual(visible,[...active,recent,past[69],past[68]])
+  assert.deepEqual(older,past.slice(0,68).reverse())
+  assert.deepEqual(missionGroups(active),{visible:active,older:[]})
 })

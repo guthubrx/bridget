@@ -19,7 +19,7 @@ Dans le fil, le carré rouge demande directement l’arrêt de la réponse. Pour
 
 ## Suivre plusieurs agents
 
-Choisissez **Groupes** ou **Projets** dans la colonne de gauche. Un accès rapide sort le fil de la liste courante. Retirez-le des accès rapides pour le retrouver à sa place. Les autres classements restent utilisables dans la recherche. Le navigateur conserve la vue et les dossiers repliés pour chaque poste.
+Choisissez **Groupes** ou **Projets** dans la colonne de gauche. Épingler un agent l’affiche en haut de la colonne et dans son groupe ou son projet. Les deux lignes ouvrent le même fil. Retirer l’épingle conserve son classement. Les autres classements restent utilisables dans la recherche. Le navigateur conserve la vue et les dossiers repliés pour chaque poste.
 
 Le cercle pointillé indique un travail en cours. L’horloge indique une attente. L’enveloppe confirme que le destinataire a reçu le message. La coche verte indique une réponse terminée. Laissez le pointeur sur l’état pour en lire le sens. Sur la ligne, F2 ouvre l’aperçu du dossier et des demandes d’intégration vérifiées. L’icône d’écran à côté de la recherche permet de changer de poste.
 

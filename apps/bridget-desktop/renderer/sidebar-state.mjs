@@ -87,7 +87,6 @@ export function readingScopes(tree){
     let root=a
     for(let b=a;b&&b.project===p.id&&add('agent',b.id);b=agents.get(b.parent)){
       root=b
-      if(b.quick_access)break
       const parent=agents.get(b.parent)
       if(!parent?.latest||Number(parent.snoozedUntil)>Date.now())break
     }
@@ -121,4 +120,16 @@ export function headingLists({projects,businessProjects=[],groups,headingOrder={
     rows.sort((a,b)=>(rank.get(a.id)??order.length)-(rank.get(b.id)??order.length))
   }
   return lists
+}
+
+// Les missions en attente ou à vérifier restent visibles avec le travail actif.
+export function missionGroups(tasks){
+  const active=[],past=[]
+  for(const task of tasks){
+    if(['finished','failed','refused','cancelled'].includes(task.phase))past.push(task)
+    else active.push(task)
+  }
+  const date=t=>t.created||t.started||0
+  past.sort((a,b)=>date(b)-date(a))
+  return {visible:active.concat(past.slice(0,3)),older:past.slice(3)}
 }
