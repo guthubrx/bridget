@@ -87,7 +87,6 @@ export function readingScopes(tree){
     let root=a
     for(let b=a;b&&b.project===p.id&&add('agent',b.id);b=agents.get(b.parent)){
       root=b
-      if(b.quick_access)break
       const parent=agents.get(b.parent)
       if(!parent?.latest||Number(parent.snoozedUntil)>Date.now())break
     }

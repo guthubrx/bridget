@@ -96,6 +96,7 @@ const labelOptions=(exclude=null)=>{
 const openHistories=new Set()
 const historyKey=id=>JSON.stringify([stationNow?.id,id])
 const taskTime=new Intl.DateTimeFormat('fr-FR',{hour:'2-digit',minute:'2-digit',second:'2-digit'})
+const taskHour=new Intl.DateTimeFormat('fr-FR',{hour:'2-digit',minute:'2-digit'})
 const taskDay=new Intl.DateTimeFormat('fr-FR',{day:'numeric',month:'short',year:'numeric'})
 function missionRow(a,j){
   const child=j.key?'job:'+j.key:'child:'+a.id+':'+j.id
@@ -105,7 +106,9 @@ function missionRow(a,j){
   const generic=!title||title==='Mission de l’agent'
   const name=generic&&known?'Mission de '+taskTime.format(created):title||'Mission'
   const label=({cancelled:'Annulé',failed:'Échec',refused:'Refusé'})[j.phase]||messageLabel(j)
-  const date=known?'<span class="missionDate">'+esc(generic?taskDay.format(created):stamp(created))+'</span>':''
+  const when=known?taskDay.format(created):''
+  const shortTime=!known||generic?when:when===taskDay.format(Date.now())?taskHour.format(created):when
+  const date=known?'<span class="missionDate" title="'+esc(stamp(created))+'">'+esc(shortTime)+'</span>':''
   const state='<span class="status '+esc(j.phase)+'">'+esc(label)+date+'</span>'
   const link=button('openChildThread','',name,'Lire la mission du sous-agent. '+name,'person',child)
   const info=button(j.key?'job':'subagent','Info','','Détails de la mission. Voir la demande et son état.','childTile',j.key||child.slice(6))
@@ -145,7 +148,7 @@ function matchesState(tree,a){
 }
 let preview
 function agentTools(a,label){
-  const pin=button('pinAgent','Pin','',a.favorite?'Retirer l’épingle':'Épingler dans ce dossier','pinToggle',a.id,'aria-pressed="'+!!a.favorite+'"')
+  const pin=button('pinAgent','Pin','',a.favorite?'Retirer l’épingle':'Épingler','pinToggle',a.id,'aria-pressed="'+!!a.favorite+'"')
   const snooze=isSnoozed(a)?button('wakeSnooze','BellRing','','Sortir ce fil de veille','',a.latest):
     button('snoozeMenu','Clock3','','Mettre le dernier fil en veille','',a.latest)
   const archive=button('archiveAndFreeze','Archive','','Archiver le dernier fil. Après ses travaux, l’agent sera mis en sommeil sauf s’il est titulaire ou suppléant.','',a.latest)
@@ -344,18 +347,19 @@ function person(a,short=false,opts={}){
   const observed=enabled('bridget',project(a.project))?(s.children.get(a.project)||[]).filter(row=>row.agent===a.id):[]
   const tasks=s.jobs.filter(j=>j.owner===a.id&&j.kind==='delegate').concat(observed.filter(r=>!r.ended),
     (s.recent||[]).filter(j=>j.owner===a.id),observed.filter(r=>r.ended))
-  if(tasks.length){
+  // Deux accès au même fil, une seule liste de missions dans la colonne.
+  if(tasks.length&&(inQuick||!quickOpen||!(a.favorite||a.quick_access))){
     const open=!(remote()?folded:s.view.folded||[]).includes(a.id)
     result+='<div class="sub"><div class="gRow"><button class="fold" aria-expanded="'+open+'" data-act="foldTasks" data-id="'+a.id+
       '" data-tip="Missions déléguées dans les conversations de cet agent. Cliquez sur le nom pour ouvrir la conversation ou sur les détails pour consulter la mission."><i class="arrow"></i>Sous-agents '+(tasks.filter(j=>j.phase==='working'&&!j.waitingForChildren).length||'')+'</button></div>'+
       (open?'<div class="branch">'+missionList(a,tasks)+'</div>':'')+'</div>'
   }
-  result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
+  if(!inQuick)result+=branchesOf(a).map(b=>'<div class="sub forked">'+person(b,false,{useBadge:false,nested:true})+'</div>').join('')
   return result
 }
 // Une branche suit son agent d'origine. Sans lui, ou avec le seul filtre des
 // épinglés, elle reprend sa place ordinaire et ne disparaît jamais.
-const nested=a=>!a.quick_access&&!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project&&!shelved(agent(a.parent))&&!isSnoozed(agent(a.parent))
+const nested=a=>!onlyPinned&&!!a.parent&&agent(a.parent)?.project===a.project&&!shelved(agent(a.parent))&&!isSnoozed(agent(a.parent))
 // Une conversation ouverte ici quitte la colonne une fois archivée. Elle reste
 // dans Conversations, avec le filtre Archives, et revient si on la rouvre.
 const isSnoozed=a=>Boolean(a?.latest&&Number(a?.snoozedUntil)>Date.now())
@@ -371,7 +375,7 @@ function isSettled(a){
   return ended>0&&Date.now()-ended>days*86400*1000
 }
 const branchesOf=a=>s.agents.filter(b=>b.parent===a.id&&nested(b)&&!shelved(b)&&!isSnoozed(b)&&!isSettled(b)).sort(byPosition)
-const topAgents=()=>s.agents.filter(a=>!a.quick_access&&!nested(a)&&matchesPin(a))
+const topAgents=()=>s.agents.filter(a=>!nested(a)&&matchesPin(a))
 function matchesPin(a){return !shelved(a)&&!isSnoozed(a)&&!isSettled(a)&&(!onlyPinned||a.favorite)}
 function formatSnoozeUntil(ts){
   const d=new Date(Number(ts))
@@ -435,7 +439,7 @@ function branch(p,lists,scope,id,g=null){
   const childScope='groups:'+p.id+(g?':'+g.id:'')
   const children=lists.get(childScope)||[]
   const child=v=>branch(p,lists,childScope,v.id,v.node)
-  const profiles=agents(p).filter(a=>!a.quick_access&&!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
+  const profiles=agents(p).filter(a=>!nested(a)&&a.groupId===(g?.id||null)&&matchesPin(a))
   if(onlyPinned&&!profiles.length&&!children.some(child))return ''
   const childrenHtml=open?profiles.sort(byPosition).map(a=>'<div class="treeNode">'+person(a,false,{useBadge:hasLabels(),projectList:true})+'</div>').join('')+
     children.map(v=>{const h=child(v);return h?'<div class="treeNode">'+h+'</div>':''}).join(''):''
@@ -456,7 +460,7 @@ function businessProjectBranch(bp,lists){
   if(repos.length===1&&repos[0].name===bp.name)return branch(repos[0],lists,'root',bp.id)
   const open=remote()?(expanded['bp:'+bp.id]??!bp.collapsed):!bp.collapsed
   const inner=open?repos.map(p=>'<div class="treeNode">'+branch(p,lists,scope,p.id)+'</div>').join(''):''
-  const total=repos.reduce((n,p)=>n+agents(p).filter(a=>!a.quick_access&&matchesPin(a)).length,0)
+  const total=repos.reduce((n,p)=>n+agents(p).filter(a=>matchesPin(a)).length,0)
   if(onlyPinned&&!total)return ''
   return '<div class="folder project bpFolder"><div class="gRow"'+rightMenu('bp',bp.id)+headingAttrs('root',bp.id)+'>'+
     '<button class="fold" aria-expanded="'+open+'" data-act="foldBusinessProject" data-id="'+bp.id+'" data-tip="Projet métier regroupant '+repos.length+' répertoires. Glissez pour réordonner.">'+
@@ -591,7 +595,7 @@ async function attachTerminal(row,action,projectId,verifiedProject=false){
 }
 async function openTerminalNow(id,action='agent'){
   const row=liveTerminals.get(id)||terminalCards.get(id)
-  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
+  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
   await go('save')
   const a=await api.agent({project:null,data:{kind:'contact',address:id,name:row.name,terminalHost:row.host,
     terminalAttach:true,autoPlace:true}})
@@ -606,7 +610,7 @@ async function openTerminalNow(id,action='agent'){
 async function openTerminal(id,action='agent'){
   // La recherche par nom peut arriver avant la liste qui vérifie les dossiers.
   const row=liveTerminals.get(id)||terminalCards.get(id)
-  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
+  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
   if(row.project===undefined){
     const rows=await scanTerminals()
     if(!rows.some(r=>r.address===id&&r.host===row.host&&r.name===row.name))
@@ -620,7 +624,7 @@ function fileTerminal(id,action='agent',selected){
   const existingAgent=agent(id)
   const fromSpace=existingAgent&&Boolean(project(existingAgent.project)?.settings?.terminalSpace)&&existingAgent.kind==='contact'
   const row=fromSpace?{address:existingAgent.address,name:existingAgent.name,host:presences.get(existingAgent.address)?.host||''}:(liveTerminals.get(id)||terminalCards.get(id))
-  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','toggleQuickAccess','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
+  if(!row||s.offline||!['agent','openLabelsMenu','profile','pinAgent','agentGroup'].includes(action))throw Error('Actualisez la recherche de cet agent.')
   const projects=s.projects.filter(p=>!p.settings?.terminalSpace).map(p=>[p.id,p.name])
   const form=formDialog(row.name,
     note(fromSpace?'Déplacez cette conversation dans un projet du Bureau. Tous ses messages sont conservés.':'La session reste ouverte sur '+row.host+'. Choisissez un projet pour la ranger dans la barre de gauche.')+
@@ -835,16 +839,16 @@ export function navigation(){
     const mode=activeNavMode()
     const showControls=hasLabels()||s.projects.length>0||mode==='labels'
     const controlsHtml=showControls?'<div class="navControls"><div class="navSeg" role="group" aria-label="Mode d’organisation">'+
-      '<button type="button" data-act="navView" data-id="labels" aria-pressed="'+(mode==='labels')+'" data-tip="Une ligne par fil. Les accès rapides passent en premier, puis vos groupes.">Groupes</button>'+
+      '<button type="button" data-act="navView" data-id="labels" aria-pressed="'+(mode==='labels')+'" data-tip="Les agents épinglés restent aussi dans leur groupe.">Groupes</button>'+
       '<button type="button" data-act="navView" data-id="projects" aria-pressed="'+(mode==='projects')+'">Projets</button></div></div>':''
     const multiHtml=!s.offline&&selectedIds.size>=2?'<div class="multiBar"><div class="multiHead"><span>'+selectedIds.size+' fils sélectionnés</span>'+
       '<button type="button" class="bt ico miniClose" data-act="clearMulti" aria-label="Effacer la sélection">'+icon('X',13)+'</button></div>'+
       '<div class="multiActions"><button type="button" class="multiBtn" data-act="multiMove">Déplacer ▾</button>'+
       '<button type="button" class="multiBtn" data-act="multiAddLabel">+ Libellé ▾</button>'+
       '<button type="button" class="multiBtn" data-act="multiNewLabel">Créer un dossier</button></div></div>':''
-    const quickAgents=s.agents.filter(a=>a.quick_access&&matchesPin(a)).sort((a,b)=>(a.quick_access_order||0)-(b.quick_access_order||0))
+    const quickAgents=s.agents.filter(a=>(a.favorite||a.quick_access)&&matchesPin(a)).sort((a,b)=>(a.quick_access_order||Infinity)-(b.quick_access_order||Infinity))
     const quickHtml=quickAgents.length?'<div class="quickSection"><div class="gRow quickHead"><button class="fold" aria-expanded="'+quickOpen+'" data-act="foldQuick">'+
-      '<i class="arrow"></i><span class="nm">Accès rapides</span></button><span class="folderCount">'+quickAgents.length+'</span></div>'+
+      '<i class="arrow"></i><span class="nm">Épinglés</span></button><span class="folderCount">'+quickAgents.length+'</span></div>'+
       (quickOpen?quickAgents.map(a=>person(a,false,{inQuick:true,useBadge:hasLabels()})).join(''):'')+'</div>':''
     const snoozedThreads=snoozed.filter(f=>agent(f.agent)&&allowed(s,stationNow,{...agent(f.agent),latest:f.id}))
     const snoozedHtml=snoozedThreads.length?'<div class="snoozeSection"><div class="gRow snoozeHead"><button class="fold" aria-expanded="'+snoozedOpen+'" data-act="foldSnoozed" data-tip="Fils mis en veille temporaire. Les retours non bloquants restent silencieux.">'+
@@ -1159,8 +1163,7 @@ async function context(value,el,event){
     html=head(n+' fils sélectionnés')+
       item('openLabelsMenu','Tags','Libellés…','Ajouter ou retirer des dossiers sur ces '+n+' fils.',id+':'+ctxLabel)+
       item('multiNewLabel','FolderPlus','Créer un dossier avec ces '+n+' fils','Créer un nouveau dossier et y classer cette sélection.',id)+
-      '<hr>'+item('batchPin','Pin','Épingler / Désépingler','Basculer l’épingle en tête de dossier pour ces '+n+' fils.',id)+
-      item('batchQuick','Zap','Accès rapides','Ajouter ou retirer ces '+n+' fils des accès rapides.',id)+
+      '<hr>'+item('batchPin','Pin','Épingler / Désépingler','Ajouter ou retirer l’épingle pour ces '+n+' fils.',id)+
       (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Retirer ces '+n+' fils de « '+esc(label(ctxLabel)?.name||'ce dossier')+' » sans supprimer les conversations.',id+':'+ctxLabel):'')
     return popup(el,html,'',pos)
   }
@@ -1171,8 +1174,7 @@ async function context(value,el,event){
     html=head(row.name)+
       item('terminalCard','MessagesSquare','Ouvrir tout de suite','Ouvrir la conversation en lecture et écriture sans choisir de projet.',id)+
       choice('agent','FolderInput','Classer dans un projet…')+
-      '<hr>'+item('openTerminalAction','Pin','Épingler dans le dossier','Ouvrir et épingler cette session.','pinAgent:'+id)+
-      item('openTerminalAction','Zap','Placer dans les accès rapides','Placer cette session en haut de la colonne.','toggleQuickAccess:'+id)+
+      '<hr>'+item('openTerminalAction','Pin','Épingler','Ouvrir et épingler cette session.','pinAgent:'+id)+
       choice('openLabelsMenu','Tags','Libellés…')+
       choice('profile','Contact','Modifier la fiche')
   }
@@ -1180,10 +1182,7 @@ async function context(value,el,event){
   if(type==='agent'&&a&&moving(a))html=head(a.name)+
     (!moving(a)&&!s.offline?item('openLabelsMenu','Tags','Libellés…','Retrouver cet agent par un ou plusieurs noms de groupe.',id+':'+ctxLabel):'')+
     item('profile','Contact','Voir la fiche','Consulter le rôle et les consignes.',id)+move+
-    item('history','History','Ses conversations','Retrouver ses fils et ses archives.',id)+
-    (moving(a)?'':item('new','MessageSquarePlus','Nouveau fil','Conversation vide sans créer un autre agent.',id))+
-    (!moving(a)&&!s.offline?'<hr>'+item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Placer dans les accès rapides','Déplacer la ligne entre son dossier et le haut de la colonne. Le projet reste le même.',id)+
-      (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):''):'')
+    item('history','History','Ses conversations','Retrouver ses fils et ses archives.',id)
   else if(type==='agent'&&a)html=head(a.name)+move+
     (project(a.project)?.settings?.terminalSpace&&!s.offline?item('classTerminal','FolderInput','Classer dans un projet…','Déplacer cette conversation et son historique dans un projet du Bureau.','agent:'+id):'')+
     item('openLabelsMenu','Tags','Libellés…','Retrouver cet agent par un ou plusieurs noms de groupe.',id+':'+ctxLabel)+
@@ -1195,8 +1194,7 @@ async function context(value,el,event){
     (a.latest&&!s.offline?'<hr>'+(isSnoozed(a)?item('wakeSnooze','BellRing','Sortir de veille','Remettre ce fil dans ses dossiers actifs.',a.latest):
       item('snoozeMenu','Clock3','Mettre en veille…','Couper les notifications intermédiaires et la voix auto sauf blocage ou échec.',a.latest))+
       item('archiveAndFreeze','Archive','Archiver','Mettre l’agent en sommeil après ses travaux si tous ses fils sont archivés, sauf s’il est titulaire ou suppléant.',a.latest):'')+
-    '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler dans le dossier','Garder cet agent en tête de son dossier.',id)+
-    item('toggleQuickAccess','Zap',a.quick_access?'Retirer des accès rapides':'Placer dans les accès rapides','Déplacer la ligne entre son dossier et le haut de la colonne. Le projet reste le même.',id)+
+    '<hr>'+item('pinAgent','Pin',a.favorite?'Retirer l’épingle':'Épingler','Afficher cet agent en haut de la colonne et dans son dossier.',id)+
     (ctxLabel?item('removeFromLabel','FolderMinus','Retirer de ce dossier','Enlever uniquement ce libellé sans supprimer la conversation.',id+':'+ctxLabel):item('agentGroup','FolderInput','Changer de groupe','Déplacer le profil et toutes ses conversations dans le même projet.',id))+advisorItems(a)+(!s.offline&&enabled('bridget',project(a.project))&&a.kind!=='local'?item('transferMaintainer','ShieldCheck','Transférer le rôle de mainteneur','Donner le mandat de maintenance Bridget à cet agent après confirmation.',id):'')
   if(type==='label'&&l&&!s.offline)html=head(l.name)+
     item('newLabel','FolderPlus','Créer un sous-dossier','Ajouter un dossier fils dans '+l.name+'.',id)+
@@ -1345,15 +1343,24 @@ function groupForm(p,parent,g){
       await go('refresh')
     })
 }
+async function pinAgents(list){
+  const value=!list.every(a=>a.favorite||a.quick_access)
+  await api.setQuickAccess({agents:list.map(a=>a.id),value})
+  if(value){quickOpen=true;saveFolds()}
+  else{
+    const removed=new Set(list.map(a=>a.id))
+    for(const a of list)await reveal(project(a.project),a.groupId,a.id,removed)
+  }
+}
 export async function reveal(p,id,agentId=null,removedQuick=null){
   // La liste affichée précède le prochain rafraîchissement. Lors du retrait
   // d'un raccourci, retrouver la branche telle qu'elle sera après le geste.
-  const after=key=>removedQuick?.has(key)?{...agent(key),quick_access:false}:agent(key)
+  const after=key=>removedQuick?.has(key)?{...agent(key),favorite:false,quick_access:false}:agent(key)
   let a=agentId&&after(agentId)
   if(a&&isSnoozed(a)){snoozedOpen=true;saveFolds();return}
+  if(a?.favorite||a?.quick_access){quickOpen=true;saveFolds();return}
   const seen=new Set()
   while(a&&nested(a)&&!seen.has(a.id)){seen.add(a.id);a=after(a.parent)}
-  if(a?.quick_access){quickOpen=true;saveFolds();return}
   if(a&&activeNavMode()==='labels'){
     const first=a.root_order==null&&primaryGroups(s.labels,s.agentLabels).get(a.id)
     if(!first&&a.root_order==null)ungroupedOpen=true
@@ -1383,7 +1390,7 @@ function basicFields(p,a){
     area('mandate',a.kind==='contact'?'Consignes jointes à mes messages':'Rôle et consignes',a.mandate,'placeholder="Ce que cet agent doit faire et les limites à respecter"')+
     select('groupId','Groupe',groups(p),a.groupId)+
     '<div class="checkedLine">'+check('pilot','Pilote',a.pilot,'Afficher la couronne et classer cet agent en premier dans son groupe.')+
-    check('favorite','Épinglé',a.favorite,'Garder cet agent en tête de son dossier.')+'</div>'
+    check('favorite','Épinglé',a.favorite,'Afficher cet agent en haut de la colonne et dans son dossier.')+'</div>'
 }
 function lifetime(a){
   return select('lifetime','Durée de vie',[['persistent','Permanent'],['temporary','Temporaire']],a.lifetime||'persistent')+
@@ -1989,19 +1996,7 @@ export function startNavigation(){
     },
     async batchPin(){
       const list=[...selectedIds].map(agent).filter(Boolean)
-      const next=!list.every(a=>a.favorite)
-      for(const a of list)await api.agent({project:a.project,data:{id:a.id,name:a.name,favorite:next}})
-      await go('refresh')
-    },
-    async batchQuick(){
-      const list=[...selectedIds].map(agent).filter(Boolean)
-      const value=!list.every(a=>a.quick_access)
-      await api.setQuickAccess({agents:list.map(a=>a.id),value})
-      if(value){quickOpen=true;saveFolds()}
-      else{
-        const removed=new Set(list.map(a=>a.id))
-        for(const a of list)await reveal(project(a.project),a.groupId,a.id,removed)
-      }
+      await pinAgents(list)
       selectedIds.clear();selectedFrom.clear()
       await go('refresh')
     },
@@ -2017,14 +2012,6 @@ export function startNavigation(){
       selectedIds.clear()
       await go('refresh')
       toast('Retiré du dossier sans supprimer la conversation.')
-    },
-    async toggleQuickAccess(id){
-      const a=agent(id)
-      await api.setQuickAccess({agents:[id],value:!a.quick_access})
-      if(a.quick_access)await reveal(project(a.project),a.groupId,a.id,new Set([id]))
-      else{quickOpen=true;saveFolds()}
-      await go('refresh')
-      toast(a.quick_access?'Retiré des accès rapides.':'Ajouté aux accès rapides.')
     },
     async foldLabel(id){
       const l=label(id)
@@ -2068,7 +2055,7 @@ export function startNavigation(){
     manageBusinessProjects:()=>openBusinessProjectsModal(),
     previous:()=>s.index>0?go('open',{id:s.trail[s.index-1],index:s.index-1}):null,
     forward:()=>s.index<s.trail.length-1?go('open',{id:s.trail[s.index+1],index:s.index+1}):null,
-    async pinAgent(id){const a=agent(id);await api.agent({project:a.project,data:{id,name:a.name,favorite:!a.favorite}});await go('refresh')},
+    async pinAgent(id){await pinAgents([agent(id)]);await go('refresh')},
     agentGroup(id){
       const a=agent(id),p=project(a.project)
       formDialog('Groupe de '+a.name,select('groupId','Groupe',groups(p),a.groupId),'Déplacer',async v=>{

@@ -258,6 +258,11 @@ export class Store {
       this.db.exec('ALTER TABLE agents ADD COLUMN quick_access INTEGER NOT NULL DEFAULT 0')
     if(!hasCol('agents','quick_access_order'))
       this.db.exec('ALTER TABLE agents ADD COLUMN quick_access_order INTEGER NOT NULL DEFAULT 0')
+    // Les anciens raccourcis deviennent des épingles. Consommer le marqueur
+    // en même temps évite de réépingler une fiche après un retrait manuel.
+    if(this.one('SELECT 1 FROM agents WHERE quick_access=1 LIMIT 1')){
+      this.run('UPDATE agents SET favorite=1,quick_access=0 WHERE quick_access=1')
+    }
     if(!hasCol('agents','sidebar_order'))
       this.db.exec('ALTER TABLE agents ADD COLUMN sidebar_order INTEGER')
     if(!hasCol('agents','hide_empty'))
@@ -710,7 +715,7 @@ export class Store {
         for(const [index,id] of ids.entries()){
           const a=this.must('agents',id)
           writable(this,id)
-          requireThat(section==='quick'?a.quick_access:!a.quick_access&&a.project===first.project
+          requireThat(section==='quick'?a.favorite:a.project===first.project
             &&(section!=='project'||a.groupId===first.groupId)
             &&(section!=='branches'||a.parent&&a.parent===first.parent)
             &&(section!=='unclassified'||a.root_order==null&&!this.one('SELECT 1 FROM agent_labels WHERE agent=?',id)),
@@ -805,16 +810,11 @@ export class Store {
     requireThat(Array.isArray(agentIds)&&agentIds.length>=1&&agentIds.length<=100,'Choisissez entre un et cent agents.')
     const enable=Boolean(value)
     return this.transaction(()=>{
-      let maxOrd=this.one('SELECT COALESCE(MAX(quick_access_order),0) AS m FROM agents WHERE quick_access=1').m
+      // Les anciens clients comme le menu du Bureau posent la même épingle.
       for(const aid of new Set(agentIds)){
-        this.must('agents',aid)
+        const a=this.must('agents',aid)
         writable(this,aid)
-        if(enable){
-          maxOrd+=10
-          this.run('UPDATE agents SET quick_access=1, quick_access_order=? WHERE id=?',maxOrd,aid)
-        }else{
-          this.run('UPDATE agents SET quick_access=0, quick_access_order=0 WHERE id=?',aid)
-        }
+        if(a.favorite!==enable)this.agent(a.project,{id:a.id,name:a.name,favorite:enable})
       }
       return {updated:agentIds.length}
     })
@@ -930,7 +930,8 @@ export class Store {
       this.run('UPDATE agents SET manual_name_override=1 WHERE id=?',old.id)
     }
     if(data.id&&'favorite' in data&&Boolean(old.favorite)!==Boolean(row.favorite)){
-      this.run('UPDATE agents SET manual_label_override=1 WHERE id=?',old.id)
+      this.run('UPDATE agents SET manual_label_override=1,quick_access_order=? WHERE id=?',
+        row.favorite?this.one('SELECT COALESCE(MAX(quick_access_order),0)+10 AS n FROM agents WHERE favorite=1').n:0,old.id)
       if(row.favorite){
         for(const lnk of this.all('SELECT label FROM agent_labels WHERE agent=?',old.id)){
           const minOrd=this.one('SELECT COALESCE(MIN(sort_order),10) AS m FROM agent_labels WHERE label=?',lnk.label).m
