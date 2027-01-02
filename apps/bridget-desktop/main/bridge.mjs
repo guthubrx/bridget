@@ -923,6 +923,7 @@ export class Bridge {
       const served=a.model&&a.model_mismatch?.pinned===a.model&&cut(a.model_mismatch.served,120)
       const delegated=a.agent_link?.role==='native_delegate'&&uuid(a.agent_link.delegation_id)
       matches.push({address:a.agent_id,name,...(delegated?{delegated:true}:{}),host:cut(a.host,80),busy:a.state==='busy'&&!waiting,
+        ...(a.transport==='codex_app_server'&&a.host===localHost&&a.mode==='cli'&&!a.agent_link?{runtimeControl:true}:{}),
         confirmed:!!(a.communication_project?.root&&a.communication_project.host),
         engine:cut(a.agent_type,48),model:served||cut(a.model,120),effort:cut(a.effort,32),
         ...(served?{chosenModel:cut(a.model,120)}:{}),...(waiting?{waiting}:{}),

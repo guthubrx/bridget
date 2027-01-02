@@ -24,7 +24,7 @@ export function shortcutHint(action,value){
   return key==='off'?'':' '+bindings.find(([id])=>id===key)[1]+'.'
 }
 export const immediateGesture=(name,p)=>name==='held'&&p.operation==='interrupt'&&!!p.expected?.control||
-  name==='send'&&!!p.immediate
+  name==='send'&&!!p.immediate||name==='promoteMessage'&&!!p.thread&&!!p.key
 
 export function stopQuestion(args){
   return args?.stopTree===true?

@@ -8,3 +8,6 @@
 - [x] T007 [P1] [US5] Dans le mécanisme de reprise des missions et transfer.mjs, vérifier l’arrêt, le transfert et la priorité de repli sur quota sans double exécution. Tester coupure et renouvellement.
 - [x] T008 [P1] [US6] Dans les contrôles du Bureau et le suivi des missions, gérer les blocages et le bilan, vérifier les relances avec simulations sans approbation implicite.
 - [x] T009 [P1] [US7] Dans les tests du Bureau, mesurer les cinq délais, les octets et les envois. Rejouer les deux sens, le changement de poste et la révocation.
+
+- [x] Proposer les choix du poste et vérifier le reçu du réglage sur la même session.
+- [x] Présenter une demande en file sans dupliquer son texte. Tester le changement de cible et la perte du reçu.

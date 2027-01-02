@@ -9,6 +9,7 @@ import { createDiscussion,discussionTileRef } from './agent-discussions.mjs'
 import { createReader } from './code-reader.mjs'
 import { createPreview,watchFiles } from './code-preview.mjs'
 
+const usageRef={post:'',id:'usage',kind:'usage'}
 const items=new Map()
 const allRefs=b=>b?leaves(b).flatMap(cell=>cell.tabs):[]
 const isBusy=entry=>entry.saving||entry.dirty
@@ -42,6 +43,12 @@ export function attachDocuments(root,b){
       items.set(key,entry)
       if(['file','diff'].includes(ref.kind))createReader(entry,updated)
       else if(ref.kind==='browser')createBrowser(entry)
+      else if(ref.kind==='usage'){
+        node.className='usagePane'
+        go('mountUsage',entry).then(()=>{
+          if(node.isConnected&&items.get(key)===entry)entry.resume()
+        }).catch(fail)
+      }
       else if(ref.kind==='discussion')createDiscussion(entry)
       else createPreview(entry)
     }
@@ -61,6 +68,7 @@ export function attachDocuments(root,b){
 }
 export function documentRef(el){
   const action=el.dataset.act
+  if(action==='destination'&&el.dataset.id==='usage')return usageRef
   if(['seeDiscussion','openPinnedDiscussion','activeDiscussion'].includes(action)){
     const dref=discussionTileRef(el,here())
     if(!dref)throw Error('Ce fil entre agents n’est plus disponible.')
@@ -104,7 +112,7 @@ export function documentRef(el){
   if(!doc)throw Error('Chemin non reconnu. Vérifiez le lien dans le message.')
   return {post:base.post,...doc,...(doc.kind==='visual'?{thread:base.thread}:{})}
 }
-export const docSelector='[data-act=showBrowser],[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true],[data-act=seeDiscussion][draggable=true],[data-act=openPinnedDiscussion][draggable=true]'
+export const docSelector='[data-act=destination][data-id=usage][draggable=true],[data-act=showBrowser],[data-act=sourcePath],[data-act=showFile],[data-act=showRender],[data-act=showDiff],[data-act=file][draggable=true],[data-act=seeDiscussion][draggable=true],[data-act=openPinnedDiscussion][draggable=true]'
 function docEntry(el){return [...items.values()].find(d=>d.node.contains(el))}
 export function startDocuments(root,layout,display,open){
   watchFiles(root,documentRef)
@@ -149,6 +157,14 @@ export function startDocuments(root,layout,display,open){
   }
   const click=startLinks(documentRef,show)
   register({
+    async openUsageTab(){
+      const b=layout()
+      if(!b)return false
+      const slot=lookup(b,usageRef)
+      if(slot)await display(slot)
+      else await open(usageRef,b.focus,'center')
+      return true
+    },
     openLinkedFile:click,
     link:(url,el)=>el?click(url,el):go('webPanel',url),
     showBrowser:(id,el)=>el.dataset.url?click(id,el):show(id,el),sourcePath:click,showFile:click,showDiff:show,showRender:show,

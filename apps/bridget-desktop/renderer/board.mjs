@@ -21,6 +21,10 @@ const ref=r=>{
   const item={post:r.post,id:r.id}
   if(r.kind===undefined)return item
   const kind=r.kind
+  if(kind==='usage'){
+    check(!item.post&&item.id==='usage')
+    return {...item,kind}
+  }
   if(kind==='visual'||kind==='report'){
     check(typeof r.path==='string'&&safeRelative(r.path.replace(/^\//,'')))
     check(kind==='visual'?isVisual(r.path):formatted(r.path)||r.path.startsWith('/')&&isReportText(r.path))

@@ -24,7 +24,7 @@ export function mountContactHistory(panel,a,empty,valid,thread,retained=false){
     post:()=>post,api,esc,button,avatar,note,userProse,messageTime,displayMachine,wirePublic,publishedSteps,liveDuration})
 }
 import {secondsLabel} from './limit-values.mjs'
-import {directActivity,watchLabel,waitingLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
+import {queuedMessage,directActivity,watchLabel,waitingLabel,pendingStart,messageCaption,messageLabel,storedOnly,localCaption} from './message-state.mjs'
 import { turnDuration } from './timings.mjs'
 import {attendreSegments as runway} from './vendor/voice-kit.mjs'
 import {address} from './passage.mjs'
@@ -441,7 +441,9 @@ export function bubbleStatus(j){
     done(j)?'CircleCheck':j.details?.receipt==='waiting_for_children'?'Users':j.phase==='working'||directActivity(j)?'CircleDashed':j.phase==='delivered'?'CheckCheck':'Clock3'
   const label=(j.kind==='delegate'?'Sous-agent · ':'')+messageCaption(j)
   return '<span class="jobLine'+(problem?' issue':j.phase==='finished'?' complete':'')+'" role="status">'+
-    icon(symbol,13)+'<strong>'+esc(label)+'</strong></span>'
+    icon(symbol,13)+'<strong>'+esc(label)+'</strong></span>'+
+    (queuedMessage(j)&&j.thread===s.f?.id&&!s.offline&&!s.f?.archived&&!s.f?.origin?
+      button('promoteMessage','ArrowUp','Maintenant','Présenter ce message pendant le tour en cours, sans arrêter le travail.','small',j.key):'')
 }
 function jobDetails(j){
   if(j.kind==='message'&&['prepared','emitted','accepted','delivered'].includes(j.phase)&&!j.details.notWritten&&

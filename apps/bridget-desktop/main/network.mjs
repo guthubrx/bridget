@@ -12,7 +12,7 @@ const remote=new Set([
   'inbox','questions','catalogue','directory','subagents','agentDiscussions','items','knowledge','searchKnowledge','source','suggest','iris',
   'newThread','missionDialogue','migrationPreview','limitInfo','profileMailbox','startConversation','fork','held','queueOffline','editThread','removeThread','draft','changeTarget','back','send','attachIncoming','seen','alertsRead','connect',
   'models','voices','briefModels','prepareBrief','voicePrefs','agentVoice','voiceFollow','pronunciations','pronounce','unpronounce','sayWord','transform','speak','upload','uploadPart','changes','view','syncStatus',
-  'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess',
+  'label','unlabel','setAgentLabels','reorderTree','markPicture','markUpdate','publicationInfo','setQuickAccess','terminalOptions','terminalModel','promoteMessage',
   'intervene','decision','decisionResult','confirm','advisors','maintainer','rights','types','spawn','agent','group','ungroup','folders','project','createProject',
   'editProject','businessProject','assignBusinessProject','settings','attach','preview','previewAsset','readCode','writeCode','appendExcerpt','layouts','codeReceipt','folder','diff','pieceData','piecePreview','pieceThumb','link',
   'archiveList','archiveImport','syncControl',

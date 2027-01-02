@@ -35,11 +35,11 @@ import { Tracer } from './tracer.mjs'
 import { defaultSystemCacheRoot, isStandardProfileDir, reclaimFreePages, runRetention } from './retention.mjs'
 import { buildThreadDelta, createEventCoalescer, diffTree, threadDigests } from './sync-delta.mjs'
 
-const modifying=new Set(['profileWake','writeCode','agent','project','createProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
+const modifying=new Set(['profileWake','writeCode','agent','project','createProject','group','ungroup','label','unlabel','setAgentLabels','reorderTree','markUpdate','setQuickAccess','terminalModel','promoteMessage','businessProject','assignBusinessProject','editProject','editThread','removeThread','newThread','startConversation','draft','appendExcerpt','changeTarget','back',
   'send','previewProtected','sendProtected','fork','missionDialogue','held','queueOffline','intervene','attachIncoming','settings','voicePrefs','pronounce','unpronounce','link','transform','spawn','archiveImport','confirm',
   'silenioSetKey','silenioClearKey','silenioSaveScope','silenioForget','silenioRestoreMessage'])
 const threadFieldByCommand=new Map([
-  ['send','thread'],['previewProtected','thread'],['sendProtected','thread'],['held','thread'],['queueOffline','thread'],['attachIncoming','thread'],
+  ['promoteMessage','thread'],['terminalModel','thread'],['terminalOptions','thread'],['send','thread'],['previewProtected','thread'],['sendProtected','thread'],['held','thread'],['queueOffline','thread'],['attachIncoming','thread'],
   ['draft','id'],['appendExcerpt','id'],['editThread','id'],['removeThread','id'],['changeTarget','id'],['back','id'],['link','id'],['fork','id'],['missionDialogue','thread']
 ])
 const READ_ONLY_TREE_COMMANDS=new Set([

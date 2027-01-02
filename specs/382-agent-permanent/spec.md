@@ -9,3 +9,7 @@ François demande « je veux tout », avec une session de première catégorie, 
 - US6 P1 FR06. Détecter commandes bloquées, messages sans réponse, approbations périmées, orphelins et divergence d’état. Relances réglables et bilan après incident sans approbation automatique.
 - US7 P1 FR07. Sur au moins 20 mesures par parcours, viser au 95e centile moins de 50 ms pour basculer, 100 ms pour retrouver un cache valide, 500 ms pour ouvrir à froid sur réseau habituel, 250 ms pour propager et 100 ms pour rechercher localement. Aucun ancien corps retransmis inutilement, aucun jeton pour consulter. Distinguer affichage et lecture. Éprouver de grands journaux et la révocation.
 Les preuves de panne reposent sur des sessions isolées. Les capacités indisponibles d’un moteur sont explicites. Une copie non autorisée, une reprise concurrente ou un renvoi incertain sont exclus.
+
+### Commandes du Bureau pour une session de terminal
+
+Sur un fil rattaché à une session locale compatible, le Bureau propose le modèle et le niveau d’effort des prochains tours. Le choix reste sur le même compte et le même fil. Le reçu distingue le réglage de la première utilisation effective. Une consigne déjà en file peut être présentée au tour en cours avec « Maintenant ». Le destinataire, le contenu et l'identifiant restent inchangés. Une indisponibilité ou une absence de reçu ne déclenche aucun renvoi.

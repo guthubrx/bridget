@@ -484,10 +484,21 @@ function withTerminal(tree,a){
   const terminal=row&&{...row,observedAt,project:liveTerminals.get(a.address)?.project}
   return terminal?{...a,terminal}:a
 }
+export const terminalFor=a=>a&&withTerminal(s,a).terminal
+export function selectedRuntime(a,result){
+  for(const row of [a.terminal,presences.get(a.address),liveTerminals.get(a.address)]){
+    if(row?.runtimeControl)Object.assign(row,result)
+  }
+}
 function updatePresences(post,rows){
+  const current=s.agents?.find(a=>a.id===s.f?.agent&&a.kind==='contact')
+  const before=current&&presences.get(current.address)
   terminalPost=post
   observedAt=Date.now()
   presences=new Map(rows.map(r=>[r.address,r]))
+  const next=current&&presences.get(current.address)
+  if(current&&(before?.runtimeControl!==next?.runtimeControl||before?.model!==next?.model||
+    before?.effort!==next?.effort))doAction('composerControls')
 }
 // Les agents classés ont déjà leur dossier. Ne pas redemander les chemins des
 // processus pour actualiser seulement le voyant et le modèle.
@@ -1032,7 +1043,7 @@ export function updateLinks(){
   filters()
   draw($('#usageLink'),button('destination','ChartNoAxesCombined','Consommation',
     'Consommation. Jetons, coût estimé et abonnements partagés de tous les projets.','destination','usage',
-    s.screen==='usage'?'aria-current="page"':''))
+    s.screen==='usage'?'aria-current="page"':'draggable="true"'))
 }
 function mobileWork(_id,el){
   if((!s.f&&!s.p)||s.screen)return

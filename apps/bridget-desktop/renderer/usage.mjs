@@ -14,7 +14,7 @@ const help={
   write:'Jetons placés en cache pour une nouvelle utilisation.',
   output:'Jetons de sortie communiqués par le moteur, y compris les traitements qu’il y comptabilise.'
 }
-const same=()=>go('paintOverview',{top:$('#overview').scrollTop})
+const same=()=>go('paintOverview',{top:($('.usagePane')||$('#overview')).scrollTop})
 const metric=(t,cost)=>cost?money(t.cost):number(t.tokens)
 const dollarNote='Estimation en dollars au tarif du modèle et du service. Le détail est réparti avant arrondi à partir du relevé de Bridget. Ce montant ne représente pas une facture.'
 function filters(){

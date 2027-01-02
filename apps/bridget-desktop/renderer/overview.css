@@ -1,8 +1,8 @@
 /* Destinations communes du bureau et du portail */
-#overview{flex:1 1 0;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;background:var(--panel);container:overview / inline-size;scrollbar-gutter:stable;font-variant-numeric:tabular-nums}
-#overview:focus{outline:none}
-#overview:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
-#overview :is(h1,h2,h3,p,strong,td,.measureValue,.number){user-select:text}
+:is(#overview,.usagePane){flex:1 1 0;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;background:var(--panel);container:overview / inline-size;scrollbar-gutter:stable;font-variant-numeric:tabular-nums}
+:is(#overview,.usagePane):focus{outline:none}
+:is(#overview,.usagePane):focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+:is(#overview,.usagePane) :is(h1,h2,h3,p,strong,td,.measureValue,.number){user-select:text}
 #appShell .screenTitle{font-size:.9375rem;font-weight:650;letter-spacing:-.02em;overflow:hidden;text-overflow:ellipsis}
 #desktop #heading .returnScreen{color:var(--accent);padding:0 6px;font-size:.75rem;flex-shrink:0}
 .navBar{display:flex;align-items:center;gap:4px;padding:0 2px;min-width:0}
@@ -61,10 +61,10 @@
 #appShell.is-navrail #links .bt{width:100%;height:28px;padding:0}
 #appShell.is-navrail #links .bt svg{width:15px}
 #appShell.inOverview .as-workspace-split{display:none!important}
-#overview .gk-vide-etapes:has(>li:only-child){list-style:none;padding-inline-start:0}
-#overview .ovPage{max-width:1450px;margin:0 auto;padding:22px clamp(18px,3.8cqi,54px) 48px;display:flex;flex-direction:column;gap:22px;min-width:0}
-#overview>.waiting,#overview .ovEmpty{max-width:550px;margin:12vh auto 0;padding:20px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px}
-#overview :is(h2,h3){margin:0;color:var(--text);font-size:.9375rem;font-weight:620;letter-spacing:-.02em;line-height:1.4}
+:is(#overview,.usagePane) .gk-vide-etapes:has(>li:only-child){list-style:none;padding-inline-start:0}
+:is(#overview,.usagePane) .ovPage{max-width:1450px;margin:0 auto;padding:22px clamp(18px,3.8cqi,54px) 48px;display:flex;flex-direction:column;gap:22px;min-width:0}
+:is(#overview,.usagePane)>.waiting,:is(#overview,.usagePane) .ovEmpty{max-width:550px;margin:12vh auto 0;padding:20px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px}
+:is(#overview,.usagePane) :is(h2,h3){margin:0;color:var(--text);font-size:.9375rem;font-weight:620;letter-spacing:-.02em;line-height:1.4}
 .ovTop,.ovFlex,.ovButtons,.ovSwitch,.ovLine{display:flex;align-items:center;min-width:0;gap:10px;flex-wrap:wrap}
 .ovTop,.ovLine{justify-content:space-between}
 .ovLine+.ovLine{border-top:var(--line)}
@@ -75,7 +75,7 @@
 #desktop .ovSwitch .bt:is([aria-pressed=true],[aria-current=page]){background:var(--panel);box-shadow:0 1px 3px #16224a1f;color:var(--text);font-weight:610}
 #desktop .ovSwitch .bt:hover{color:var(--text)}
 #desktop .ovSwitch .bt:focus-visible{outline:2px solid var(--accent)}
-#overview .ovQuiet,.ovQuiet{font-size:.75rem;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+:is(#overview,.usagePane) .ovQuiet,.ovQuiet{font-size:.75rem;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
 .ovFine{color:var(--good)}
 .ovIssue{color:var(--err)}
 .ovTools{display:flex;flex-direction:column;height:100%}
@@ -85,7 +85,7 @@
 .ovTools .ovTop{padding:8px 18px;border-bottom:var(--line)}
 .ovTools a,.ovPage a{color:var(--accent)}
 @container overview (max-width:640px){
- #overview .ovPage{padding:13px 15px 32px;gap:17px}
+ :is(#overview,.usagePane) .ovPage{padding:13px 15px 32px;gap:17px}
  #desktop .ovSwitch .bt{padding:0 8px;min-height:32px}
  .ovTop{gap:10px}
  .ovLine{align-items:flex-start}
@@ -98,7 +98,7 @@
  #tools .workBack{width:32px;padding:0}
  #desktop #heading .returnScreen{width:29px;padding:0}
  #appShell.inOverview .screenTitle{font-size:.875rem}
- #overview{scrollbar-gutter:auto}
+ :is(#overview,.usagePane){scrollbar-gutter:auto}
  .browser #links .destination{height:36px}
  /* Sur téléphone, le sélecteur couvre la conversation. La masquer garde le défilement en place. */
  #app:has(~ #popup.picker,~ #modal > #popup.picker) .chat .feed{visibility:hidden}
@@ -159,8 +159,8 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
 .ovType b{display:block;font-weight:585;font-size:.875rem;margin-top:3px;letter-spacing:-.02em;overflow-wrap:anywhere}
 .ovTable>.ovTop{margin-bottom:10px}
 .ovTable>.ovQuiet{margin-top:13px}
-#overview .ovRank{background:transparent;border:0;display:grid;grid-template-columns:minmax(140px,1fr) minmax(120px,18%) 11% minmax(120px,17%) 14px;gap:15px;align-items:center;width:100%;text-align:right;font-size:.78125rem;line-height:1.4;padding:8px;min-height:37px;white-space:normal;border-bottom:var(--line);border-radius:0;color:var(--text);font-weight:470}
-#overview .ovRankHead{font-size:.75rem;color:var(--muted)}
+:is(#overview,.usagePane) .ovRank{background:transparent;border:0;display:grid;grid-template-columns:minmax(140px,1fr) minmax(120px,18%) 11% minmax(120px,17%) 14px;gap:15px;align-items:center;width:100%;text-align:right;font-size:.78125rem;line-height:1.4;padding:8px;min-height:37px;white-space:normal;border-bottom:var(--line);border-radius:0;color:var(--text);font-weight:470}
+:is(#overview,.usagePane) .ovRankHead{font-size:.75rem;color:var(--muted)}
 .ovRank>:first-child{display:flex;gap:9px;align-items:center;min-width:0;text-align:left;overflow-wrap:anywhere}
 .ovRankName{display:block;position:relative;min-width:0;text-align:left}
 .ovRankName i{position:absolute;top:calc(100% + 2px);height:3px;border-radius:3px}
@@ -168,7 +168,7 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
 .ovRank>svg:last-child{color:var(--muted)}
 @container overview (max-width:820px){
  .ovHero{grid-template-columns:minmax(210px,32fr) minmax(0,68fr);gap:22px}
- #overview .ovRank{grid-template-columns:minmax(125px,1fr) minmax(105px,19%) 11% minmax(110px,21%) 13px;gap:7px}
+ :is(#overview,.usagePane) .ovRank{grid-template-columns:minmax(125px,1fr) minmax(105px,19%) 11% minmax(110px,21%) 13px;gap:7px}
  .ovXAxis .even{display:none}
  .ovInsight{flex-wrap:wrap}
  .ovPoint{display:none}
@@ -185,14 +185,14 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
  .ovPlot{margin-left:48px;margin-right:15px}
  .ovParts{grid-template-columns:1fr 1fr}
  .ovType b{font-size:.8125rem}
- #overview .ovRank{grid-template-columns:1fr 15% minmax(103px,25%) 11px;gap:6px;font-size:.75rem;padding:9px 2px}
+ :is(#overview,.usagePane) .ovRank{grid-template-columns:1fr 15% minmax(103px,25%) 11px;gap:6px;font-size:.75rem;padding:9px 2px}
  .ovSecondary{display:none}
  .ovTip{font-size:.6875rem;padding:8px;gap:4px 6px}
  .ovInsight{gap:10px}
  .ovInsight .ovButtons{justify-content:space-between;width:100%}
 }
 @container overview (max-width:390px){
- #overview .ovRank{grid-template-columns:minmax(0,1fr) minmax(95px,36%) 10px}
+ :is(#overview,.usagePane) .ovRank{grid-template-columns:minmax(0,1fr) minmax(95px,36%) 10px}
  .ovRank>:nth-child(3){display:none}
  .ovTip{grid-template-columns:1fr 1fr;max-width:calc(100% + 35px)}
  .ovXAxis span:first-child,.ovXAxis span:last-child{max-width:49px;overflow:hidden}
@@ -213,7 +213,7 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
 .ovBalances{display:flex;flex-direction:column;gap:28px}
 .ovPool{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
 .ovPool>.ovTop{background:color-mix(in srgb,var(--accent) 11%,var(--panel));border-radius:8px;padding:10px 14px}
-#overview .ovPool h3{display:flex;align-items:center;gap:10px;font-size:1.0625rem}
+:is(#overview,.usagePane) .ovPool h3{display:flex;align-items:center;gap:10px;font-size:1.0625rem}
 .ovCount{font-size:.75rem;color:var(--muted);font-weight:500;letter-spacing:normal}
 .ovAccount{display:grid;grid-template-columns:minmax(0,39fr) minmax(0,61fr);gap:14px 24px;padding:18px;align-items:start;border:1px solid color-mix(in srgb,var(--text) 22%,var(--panel));border-radius:12px}
 .ovAdmin{margin-top:12px;gap:6px}
@@ -226,7 +226,7 @@ html[data-mode=dark] .toneEngine6{--series:#90d9ff}html[data-mode=dark] .toneEng
 .ovQuotaWindows{--quota-bar:#4c79ba;gap:18px}
 html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 .ovQuotaWindow.quotaStale{--quota-bar:var(--muted)}
-.ovQuotaWindow.quotaWarn .ovQuotaBadge,#overview .ovQuotaWindow .quotaAlert{color:var(--warn);font-weight:620}
+.ovQuotaWindow.quotaWarn .ovQuotaBadge,:is(#overview,.usagePane) .ovQuotaWindow .quotaAlert{color:var(--warn);font-weight:620}
 .ovQuotaWindow.quotaStop .ovQuotaUsage{color:var(--err)}
 .ovPace summary{display:block;cursor:pointer;list-style:none;padding:4px 0}
 .ovPace summary::-webkit-details-marker{display:none}
@@ -261,7 +261,7 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 .ovIdentity{display:flex;gap:11px;align-items:flex-start;overflow-wrap:anywhere}
 .ovIdentity .ovQuiet,.ovIdentity .sharedQuota{margin-top:5px}
 .ovIdentity strong{font-size:.9375rem;font-weight:645}
-#overview .ovQuiet.quotaAlert{color:var(--warn)}
+:is(#overview,.usagePane) .ovQuiet.quotaAlert{color:var(--warn)}
 .ovImpacted{grid-column:1/-1;font-size:.8125rem}
 .ovImpacted>summary{cursor:pointer;color:var(--accent);font-size:.75rem}
 .ovBalances .ovLine .grow{min-width:180px;overflow-wrap:anywhere}
@@ -276,8 +276,8 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 }
 
 /* Activité et décisions. La branche relie uniquement des étapes d'un même groupe. */
-#overview .ovActivity{max-width:1230px}
-#overview .ovAttention{max-width:980px}
+:is(#overview,.usagePane) .ovActivity{max-width:1230px}
+:is(#overview,.usagePane) .ovAttention{max-width:980px}
 .ovActivity .ovSection{display:grid;grid-template-columns:minmax(0,1fr);gap:5px}
 .ovActivity .ovSection>.ovTop{padding-bottom:10px;border-bottom:var(--line)}
 .ovActivity .ovSection>.bt{justify-self:start;margin-top:8px}
@@ -307,12 +307,12 @@ html[data-mode=dark] .ovQuotaWindows{--quota-bar:#76a9fa}
 .ovActivity .ovSection .ovJob{margin-top:12px}
 .pendingQuestions{margin-top:10px}
 .pendingQuestions:has(.question){display:grid;gap:7px}
-#overview .ovActivity .ovQuiet{line-height:1.55}
+:is(#overview,.usagePane) .ovActivity .ovQuiet{line-height:1.55}
 .ovActivity .pendingChecks{gap:16px}
 .ovActivity .pendingChecks h3:not(:first-child){margin-top:6px}
 .ovActivity .pendingChecks .ovStep{padding:0 0 8px}
 .ovAttention .ovTop .ovFlex{flex-basis:190px}
-#overview .ovAttention .ovJob{margin-top:0}
+:is(#overview,.usagePane) .ovAttention .ovJob{margin-top:0}
 @container overview (max-width:675px){
  .ovActivity .ovButtons{gap:7px}
  .ovActivity .ovFamily>.ovTop{gap:6px}
