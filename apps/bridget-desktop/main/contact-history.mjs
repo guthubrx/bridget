@@ -254,7 +254,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       data=await missionPage(bridge,key,{},()=>data,route)
     }
   }else{
-    let busy=false,localJournal=false,localTitles=false,projectBound=false,conversation,wait
+    let busy=false,localJournal=false,localTitles=false,projectBound=false,terminalRoot=p.root,conversation,wait
     const live=async()=>{
       let rows
       if(context.directPresence||known?.directPresence){
@@ -280,11 +280,15 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
       projectBound=member&&!isTerminalSpace(p)&&row.mode==='cli'&&sourceKey(key,member.root,row.agent_type)
       if(isTerminalSpace(p)){
         if(['operator','desktop'].includes(row.agent_type)||row.transport==='t3code')return null
-        if(legacyTerminal(row,hostname().split('.')[0])&&!row.communication_project){
-          const local=await bridge.localTerminal(row,true)
-          conversation=local?.conversation
-        }
-        return JSON.stringify(['terminalSpace',row.host||'',row.connection_id,row.agent_type||'',row.transport||'',row.communication_project?.root||'',conversation||''])
+        // L'espace Terminaux n'est pas le dossier de travail. Utiliser la
+        // racine annoncée sur le poste ou celle du processus authentifié.
+        const local=!row.communication_project&&(localJournal||legacyTerminal(row,host))
+          ?await bridge.localTerminal(row,true):null
+        conversation=local?.conversation
+        terminalRoot=row.communication_project?.host===host?row.communication_project.root:local?.root
+        projectBound=localJournal&&typeof terminalRoot==='string'&&terminalRoot.startsWith('/')&&
+          sourceKey(key,terminalRoot,row.agent_type)
+        return JSON.stringify(['terminalSpace',row.host||'',row.connection_id,row.agent_type||'',row.transport||'',row.communication_project?.root||'',conversation||'',projectBound||''])
       }
       if(member&&(row.mode==='cli'||acp))return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id,row.agent_type,row.transport])
       if(row.communication_project||context.task)return null
@@ -313,10 +317,10 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     const allowed=id=>{
       if(!manifest||id===manifest.session||manifest.lineage.includes(id))return true
       if(!localTitles||!projectBound||!uuid(id))return false
-      if(!accepted.has(id))accepted.set(id,sameTerminalProject(id,p.root))
+      if(!accepted.has(id))accepted.set(id,sameTerminalProject(id,terminalRoot))
       return accepted.get(id)
     }
-    const extra=manifest&&projectBound?await recoveredHistory(bridge.cacheRoot,address,p,manifest,allowed):null
+    const extra=manifest&&projectBound&&!isTerminalSpace(p)?await recoveredHistory(bridge.cacheRoot,address,p,manifest,allowed):null
     const nativeFrom=nativePosition(extra,from)
     if(previous&&previous.generation!==manifest?.generation){
       forget()

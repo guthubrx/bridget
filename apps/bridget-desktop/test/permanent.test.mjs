@@ -328,6 +328,26 @@ test('Une même fiche garde les versions successives du terminal, après reprise
   assert.equal((await read()).unavailable,true)
 })
 
+test('Un terminal libre conserve les changements successifs du même dossier et les isole si le dossier change',async t=>{
+  const {read,c,f,file,row,b,store,desk}=await fixture(t)
+  const p=store.must('projects',f.project)
+  store.editProject(p.id,{settings:{...p.settings,terminalSpace:true,readOnly:true}})
+  delete row.communication_project
+  const local={root:desk.dir,instance:randomUUID()}
+  b.localTerminal=async()=>local
+  const lines=Array.from({length:3},(_,i)=>JSON.stringify({v:1,seq:i+1,session_id:randomUUID(),
+    event:'turn_start',payload:{from:'human',body:'Version libre '+i}})+'\n')
+  await writeFile(file,lines[0])
+  const first=await read()
+  await appendFile(file,lines.slice(1).join(''))
+  assert.deepEqual((await read({cursor:first.cursor,from:first.next})).events.map(e=>e.seq),[2,3])
+  assert.deepEqual((await read()).events.map(e=>e.seq),[1,2,3])
+  assert.equal((await c.findMessages({id:f.id,query:'Version libre 0'})).rows.length,1)
+  local.root=join(desk.dir,'autre')
+  assert.deepEqual((await read()).events.map(e=>e.seq),[3])
+  assert.equal((await c.findMessages({id:f.id,query:'Version libre 0'})).rows.length,0)
+})
+
 test('Un complément local vérifié reste lisible une fois, sans déplacer les commandes du journal',async t=>{
   const {read,c,f,file,a,store}=await fixture(t)
   const session_id=randomUUID(),turn=randomUUID()
