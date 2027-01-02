@@ -358,6 +358,7 @@ pub struct CodexAppServerTransport {
     queue_capacity: usize,
     writer: Writer,
     thread_id: String,
+    selected_thread: Arc<Mutex<Option<String>>>,
     next_id: Arc<AtomicU64>,
     waiters: Waiters,
     child: Arc<Mutex<Child>>,
@@ -369,6 +370,7 @@ pub struct CodexAppServerTransport {
     provider_observation: Option<ProviderObservation>,
     reader_handle: Mutex<Option<thread::JoinHandle<()>>>,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
+    tui_proxy: Mutex<Option<crate::codex_socket::TuiSocketProxy>>,
     interactive_socket: Option<std::path::PathBuf>,
     quota_read_at: Mutex<Instant>,
 }
@@ -441,7 +443,15 @@ impl CodexAppServerTransport {
         environment: &[(String, String)],
         inherit_stderr: bool,
     ) -> Result<Self, TransportError> {
-        Self::spawn_endpoint(options, environment, inherit_stderr, None, None, false)
+        Self::spawn_endpoint(
+            options,
+            environment,
+            inherit_stderr,
+            None,
+            None,
+            None,
+            false,
+        )
     }
 
     /// Réparation native : tous les échecs de négociation gardent un arrêt
@@ -451,7 +461,7 @@ impl CodexAppServerTransport {
         environment: &[(String, String)],
         inherit_stderr: bool,
     ) -> Result<Self, TransportError> {
-        Self::spawn_endpoint(options, environment, inherit_stderr, None, None, true)
+        Self::spawn_endpoint(options, environment, inherit_stderr, None, None, None, true)
     }
 
     /// Un app-server privé, partagé avec la TUI native. Aucun octet terminal
@@ -461,7 +471,7 @@ impl CodexAppServerTransport {
         environment: &[(String, String)],
         socket: &Path,
     ) -> Result<Self, TransportError> {
-        Self::spawn_endpoint(options, environment, false, Some(socket), None, false)
+        Self::spawn_endpoint(options, environment, false, Some(socket), None, None, false)
     }
 
     /// La sélection précède thread/resume, Register et la TUI : aucun fil
@@ -470,13 +480,30 @@ impl CodexAppServerTransport {
         options: CodexAppServerOptions,
         environment: &[(String, String)],
         socket: &Path,
+        tui_socket: Option<&Path>,
         selector: Option<InteractiveThreadSelector<'_>>,
     ) -> Result<Self, TransportError> {
-        Self::spawn_endpoint(options, environment, false, Some(socket), selector, false)
+        Self::spawn_endpoint(
+            options,
+            environment,
+            false,
+            Some(socket),
+            tui_socket,
+            selector,
+            false,
+        )
     }
 
     pub fn thread_id(&self) -> &str {
         &self.thread_id
+    }
+
+    pub fn current_thread_id(&self) -> String {
+        self.selected_thread
+            .lock()
+            .recover_poison()
+            .clone()
+            .unwrap_or_else(|| self.thread_id.clone())
     }
 
     /// La durée de vie de la TUI borne celle de ce serveur privé. L'appelant
@@ -490,6 +517,7 @@ impl CodexAppServerTransport {
         environment: &[(String, String)],
         inherit_stderr: bool,
         interactive_socket: Option<&Path>,
+        tui_socket: Option<&Path>,
         selector: Option<InteractiveThreadSelector<'_>>,
         bounded_failure: bool,
     ) -> Result<Self, TransportError> {
@@ -847,6 +875,80 @@ impl CodexAppServerTransport {
             }
         };
         *selected_thread.lock().recover_poison() = Some(thread_id.clone());
+        let connection_id = format!("codex-app-server-{pid}");
+        let tui_proxy = if let (Some(server_sock), Some(tui_sock)) =
+            (interactive_socket, tui_socket)
+        {
+            let selected_for_proxy = selected_thread.clone();
+            let queue_for_proxy = queue.clone();
+            let active_detail_for_proxy = active_detail.clone();
+            let observations_for_proxy = observations.clone();
+            let connection_id_for_proxy = connection_id.clone();
+            let capabilities_revision = options
+                .provider_observation
+                .as_ref()
+                .map(|observation| observation.contract_version.clone());
+            let provider_observation_for_proxy = options.provider_observation.clone();
+            let callback: crate::codex_socket::ThreadSelectedCallback =
+                Arc::new(move |new_thread| {
+                    let changed = {
+                        let mut guard = selected_for_proxy.lock().recover_poison();
+                        if guard.as_deref() == Some(new_thread.as_str()) {
+                            false
+                        } else {
+                            *guard = Some(new_thread.clone());
+                            true
+                        }
+                    };
+                    if changed {
+                        {
+                            let (lock, wake) = &*queue_for_proxy;
+                            let mut state = lock.lock().recover_poison();
+                            if state.external_turn.is_some() {
+                                state.external_turn = None;
+                                wake.notify_all();
+                            }
+                        }
+                        {
+                            let mut detail = active_detail_for_proxy.lock().recover_poison();
+                            if detail
+                                .as_ref()
+                                .is_some_and(|current| current.thread_id != new_thread)
+                            {
+                                *detail = None;
+                            }
+                        }
+                        push_internal(
+                            &observations_for_proxy,
+                            ManagedEventKind::ProviderContextObserved {
+                                identity: ManagedProviderIdentity {
+                                    provider_kind: "codex".to_string(),
+                                    provider_session_id: Some(connection_id_for_proxy.clone()),
+                                    provider_thread_id: Some(new_thread),
+                                    active_turn_id: None,
+                                    provider_item_id: None,
+                                    capabilities_revision: capabilities_revision.clone(),
+                                    provider_observation: provider_observation_for_proxy.clone(),
+                                },
+                            },
+                        );
+                    }
+                });
+            match crate::codex_socket::TuiSocketProxy::start(tui_sock, server_sock, callback) {
+                Ok(proxy) => Some(proxy),
+                Err(error) => {
+                    writer.lock().recover_poison().take();
+                    stop_interactive_server(&mut child, server_sock)
+                        .map_err(|stop| TransportError::Io(format!("{error} ; {stop}")))?;
+                    let _ = reader_handle.join();
+                    return Err(TransportError::Io(format!(
+                        "relais TUI Codex impossible : {error}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
         let child = Arc::new(Mutex::new(child));
         let busy = Arc::new(AtomicBool::new(false));
         let worker_handle = spawn_worker(Worker {
@@ -858,7 +960,8 @@ impl CodexAppServerTransport {
             observations: observations.clone(),
             alive: alive.clone(),
             busy: busy.clone(),
-            thread_id: thread_id.clone(),
+            initial_thread_id: thread_id.clone(),
+            selected_thread: selected_thread.clone(),
             journal: journal.clone(),
             private_profile_instructions: private_profile_instructions.clone(),
             active_detail: active_detail.clone(),
@@ -873,7 +976,7 @@ impl CodexAppServerTransport {
             ManagedEventKind::ProviderContextObserved {
                 identity: ManagedProviderIdentity {
                     provider_kind: "codex".to_string(),
-                    provider_session_id: Some(format!("codex-app-server-{pid}")),
+                    provider_session_id: Some(connection_id.clone()),
                     provider_thread_id: Some(thread_id.clone()),
                     active_turn_id: None,
                     provider_item_id: None,
@@ -887,7 +990,7 @@ impl CodexAppServerTransport {
         );
         Ok(Self {
             permission_observation,
-            connection_id: format!("codex-app-server-{pid}"),
+            connection_id,
             alive,
             shutdown_started: AtomicBool::new(false),
             busy,
@@ -896,6 +999,7 @@ impl CodexAppServerTransport {
             queue_capacity: options.queue_capacity,
             writer,
             thread_id,
+            selected_thread,
             next_id,
             waiters,
             child,
@@ -908,6 +1012,7 @@ impl CodexAppServerTransport {
             quota_read_at: Mutex::new(Instant::now()),
             reader_handle: Mutex::new(Some(reader_handle)),
             worker_handle: Mutex::new(Some(worker_handle)),
+            tui_proxy: Mutex::new(tui_proxy),
             interactive_socket: interactive_socket.map(Path::to_path_buf),
         })
     }
@@ -1028,6 +1133,9 @@ impl CodexAppServerTransport {
         }
         wake.notify_all();
         drop(queue);
+        if let Some(proxy) = self.tui_proxy.lock().recover_poison().take() {
+            proxy.stop();
+        }
         if self.interactive_socket.is_some() {
             // app-server traite SIGTERM comme un drain gracieux. Une demande
             // de permission encore affichée retiendrait donc Child::wait.
@@ -1446,7 +1554,7 @@ impl ManagedSession for CodexAppServerTransport {
             &self.waiters,
             &self.next_id,
             "thread/settings/update",
-            json!({"threadId":self.thread_id,"model":selection.model,"effort":selection.effort}),
+            json!({"threadId":self.current_thread_id(),"model":selection.model,"effort":selection.effort}),
             remaining,
         ) {
             Ok(_) => Outcome::Selected { selection },
@@ -1475,7 +1583,7 @@ impl ManagedSession for CodexAppServerTransport {
         Some(ManagedProviderIdentity {
             provider_kind: "codex".to_string(),
             provider_session_id: Some(self.connection_id.clone()),
-            provider_thread_id: Some(self.thread_id.clone()),
+            provider_thread_id: Some(self.current_thread_id()),
             active_turn_id: active.as_ref().and_then(|detail| detail.turn_id.clone()),
             provider_item_id: active
                 .as_ref()
@@ -1505,7 +1613,7 @@ impl ManagedSession for CodexAppServerTransport {
             .lock()
             .ok()
             .and_then(|journal| journal.clone())
-            .map(|writer| (writer, self.thread_id.clone()))
+            .map(|writer| (writer, self.current_thread_id()))
     }
 
     fn drain_events(&self) -> Vec<ManagedEvent> {
@@ -1599,13 +1707,24 @@ struct Worker {
     observations: Arc<(Mutex<Observations>, Condvar)>,
     alive: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
-    thread_id: String,
+    initial_thread_id: String,
+    selected_thread: Arc<Mutex<Option<String>>>,
     journal: Journal,
     private_profile_instructions: Arc<Mutex<Option<String>>>,
     active_detail: ActiveTurnDetail,
     pending_request: PendingRequest,
     child_requests: ChildRequests,
     notify_timeout: Duration,
+}
+
+impl Worker {
+    fn current_thread_id(&self) -> String {
+        self.selected_thread
+            .lock()
+            .recover_poison()
+            .clone()
+            .unwrap_or_else(|| self.initial_thread_id.clone())
+    }
 }
 
 fn spawn_worker(worker: Worker) -> thread::JoinHandle<()> {
@@ -1641,6 +1760,7 @@ fn spawn_worker(worker: Worker) -> thread::JoinHandle<()> {
                 clear_active(&worker.queue);
                 continue;
             }
+            let turn_thread_id = worker.current_thread_id();
             worker.busy.store(true, Ordering::SeqCst);
             if !worker.interactive {
                 push_internal(
@@ -1661,12 +1781,12 @@ fn spawn_worker(worker: Worker) -> thread::JoinHandle<()> {
                 );
                 *worker.active_detail.lock().recover_poison() = Some(CodexTurnDetail {
                     message_id: message.id.clone(),
-                    thread_id: worker.thread_id.clone(),
+                    thread_id: turn_thread_id.clone(),
                     ..CodexTurnDetail::default()
                 });
             }
             let started = SystemTime::now();
-            let result = start_turn_with_retry(&worker, &message);
+            let result = start_turn_with_retry(&worker, &turn_thread_id, &message);
             let turn_started = result.is_ok();
             let event = match result {
                 Ok(turn_id) => {
@@ -1689,7 +1809,14 @@ fn spawn_worker(worker: Worker) -> thread::JoinHandle<()> {
                             }),
                         );
                     }
-                    wait_for_turn(&worker, &message, &turn_id, &cancel, started)
+                    wait_for_turn(
+                        &worker,
+                        &turn_thread_id,
+                        &message,
+                        &turn_id,
+                        &cancel,
+                        started,
+                    )
                 }
                 Err(reason) => ManagedEventKind::DeliveryRejected {
                     message_id: message.id.clone(),
@@ -1854,7 +1981,11 @@ pub fn program_contract_requests() -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn start_turn_with_retry(worker: &Worker, message: &BridgetMessage) -> Result<String, String> {
+fn start_turn_with_retry(
+    worker: &Worker,
+    thread_id: &str,
+    message: &BridgetMessage,
+) -> Result<String, String> {
     let instructions = worker
         .private_profile_instructions
         .lock()
@@ -1872,7 +2003,7 @@ fn start_turn_with_retry(worker: &Worker, message: &BridgetMessage) -> Result<St
         None
     };
     let params = turn_start_parameters(
-        &worker.thread_id,
+        thread_id,
         &message.id,
         &prompt,
         worker.native_policy.as_ref(),
@@ -1947,6 +2078,7 @@ fn observe_native_permissions(
 
 fn wait_for_turn(
     worker: &Worker,
+    thread_id: &str,
     message: &BridgetMessage,
     turn_id: &str,
     cancel: &mpsc::Receiver<String>,
@@ -1978,12 +2110,12 @@ fn wait_for_turn(
                 &worker.waiters,
                 &worker.next_id,
                 "turn/interrupt",
-                json!({ "threadId": worker.thread_id, "turnId": turn_id }),
+                json!({ "threadId": thread_id, "turnId": turn_id }),
             );
             requeue_unconfirmed(&worker.queue, &mut accepted_pending);
         }
         if !interrupted && steering_allowed {
-            steering_allowed = steer_into_turn(worker, turn_id, &mut accepted_pending);
+            steering_allowed = steer_into_turn(worker, thread_id, turn_id, &mut accepted_pending);
         }
         // La notification de consommation peut arriver pendant la réponse
         // JSON-RPC de `turn/steer`. La traiter avant l'échéance évite
@@ -1991,12 +2123,7 @@ fn wait_for_turn(
         let consumed = {
             let (lock, _) = &*worker.observations;
             let mut observed = lock.lock().recover_poison();
-            consume_accepted_steers(
-                &mut observed,
-                &worker.thread_id,
-                turn_id,
-                &mut accepted_pending,
-            )
+            consume_accepted_steers(&mut observed, thread_id, turn_id, &mut accepted_pending)
         };
         confirm_consumed_steers(worker, turn_id, consumed);
         let now = SystemTime::now();
@@ -2014,7 +2141,7 @@ fn wait_for_turn(
                 &worker.waiters,
                 &worker.next_id,
                 "turn/interrupt",
-                json!({ "threadId": worker.thread_id, "turnId": turn_id }),
+                json!({ "threadId": thread_id, "turnId": turn_id }),
                 INTERRUPT_REQUEST_TIMEOUT,
             );
             requeue_unconfirmed(&worker.queue, &mut accepted_pending);
@@ -2022,12 +2149,8 @@ fn wait_for_turn(
         }
         let (lock, wake) = &*worker.observations;
         let mut observed = lock.lock().recover_poison();
-        let consumed = consume_accepted_steers(
-            &mut observed,
-            &worker.thread_id,
-            turn_id,
-            &mut accepted_pending,
-        );
+        let consumed =
+            consume_accepted_steers(&mut observed, thread_id, turn_id, &mut accepted_pending);
         let terminal = observed.terminal_by_turn.remove(turn_id);
         let response = terminal.as_ref().map(|_| {
             observed
@@ -2039,7 +2162,7 @@ fn wait_for_turn(
         if terminal.is_some() {
             observed
                 .consumed_steers_by_turn
-                .remove(&(worker.thread_id.clone(), turn_id.to_string()));
+                .remove(&(thread_id.to_string(), turn_id.to_string()));
         }
         drop(observed);
         confirm_consumed_steers(worker, turn_id, consumed);
@@ -2072,7 +2195,7 @@ fn wait_for_turn(
                 &worker.waiters,
                 &worker.next_id,
                 "turn/interrupt",
-                json!({ "threadId": worker.thread_id, "turnId": turn_id }),
+                json!({ "threadId": thread_id, "turnId": turn_id }),
                 INTERRUPT_REQUEST_TIMEOUT,
             );
             requeue_unconfirmed(&worker.queue, &mut accepted_pending);
@@ -2220,7 +2343,12 @@ fn requeue_unconfirmed(
 /// - en cas de rejet, le message est remis EN TÊTE et le drainage s’arrête pour
 ///   ce passage : le suivant ne doit pas doubler celui qui vient d’échouer
 ///   (attempt-steering.ts:218-219).
-fn steer_into_turn(worker: &Worker, turn_id: &str, accepted: &mut Vec<BridgetMessage>) -> bool {
+fn steer_into_turn(
+    worker: &Worker,
+    thread_id: &str,
+    turn_id: &str,
+    accepted: &mut Vec<BridgetMessage>,
+) -> bool {
     loop {
         let next = {
             let (lock, _) = &*worker.queue;
@@ -2236,7 +2364,7 @@ fn steer_into_turn(worker: &Worker, turn_id: &str, accepted: &mut Vec<BridgetMes
             &worker.next_id,
             "turn/steer",
             json!({
-                "threadId": worker.thread_id,
+                "threadId": thread_id,
                 "expectedTurnId": turn_id,
                 "clientUserMessageId": message.id,
                 "input": [{ "type": "text", "text": communication_prompt(&message, worker.interactive) }],

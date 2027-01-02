@@ -931,6 +931,7 @@ impl Drop for RemoteDrainStop<'_> {
 struct CodexInteractiveEndpoint {
     directory: PathBuf,
     socket: PathBuf,
+    tui_socket: PathBuf,
     identity: (u64, u64),
 }
 
@@ -944,6 +945,7 @@ impl CodexInteractiveEndpoint {
         let metadata = std::fs::symlink_metadata(&directory)?;
         let endpoint = Self {
             socket: directory.join("s.sock"),
+            tui_socket: directory.join("tui.sock"),
             directory,
             identity: (metadata.dev(), metadata.ino()),
         };
@@ -959,7 +961,9 @@ impl Drop for CodexInteractiveEndpoint {
         // Ne suivre ni retirer l'alias fournisseur. Le transport le retire
         // après arrêt confirmé. Une erreur conserve l'endpoint pour diagnostic.
         let absent = matches!(std::fs::symlink_metadata(&self.socket),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            && matches!(std::fs::symlink_metadata(&self.tui_socket),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound);
         if absent
             && std::fs::symlink_metadata(&self.directory).is_ok_and(|metadata| {
                 metadata.is_dir()
@@ -5862,6 +5866,7 @@ fn spawn_initial_managed_transport(
     instance_id: &str,
     socket: &Path,
     codex_socket: &Path,
+    codex_tui_socket: Option<&Path>,
     session_root: &Path,
     native: Option<&NativeMissionBootstrap>,
     termination: Option<&NativeTerminationSignal>,
@@ -5907,6 +5912,7 @@ fn spawn_initial_managed_transport(
             },
             &string_environment(mcp_environment),
             codex_socket,
+            codex_tui_socket,
             selector,
         )?;
         if launch.resume_thread.is_some() {
@@ -6687,6 +6693,9 @@ fn launch_session_with_status(
         &instance_id,
         socket,
         &codex_socket,
+        codex_endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.tui_socket.as_path()),
         &session_root,
         native_bootstrap.as_ref(),
         native_termination.as_ref(),
@@ -6914,7 +6923,8 @@ fn launch_session_with_status(
     }
     // Après Register, identité durable et activation du journal : aucun
     // premier tour humain ne peut précéder l'abonnement Bridget au même fil.
-    let service = if let (Some(launch), Some((thread_id, alive))) = (&interactive, tui_binding) {
+    let mut service = if let (Some(launch), Some((thread_id, alive))) = (&interactive, tui_binding)
+    {
         let reservation = match launch.reservation.take() {
             Some(file) => file,
             None => shared_terminal::reserve(&thread_id)?.ok_or("fil déjà actif")?,
@@ -6924,9 +6934,13 @@ fn launch_session_with_status(
         // rebaptisé : ce fichier contient seulement l'identité Bridget.
         let binding_path = persistent_name_path(&session_hash(std::slice::from_ref(&thread_id)));
         shared_terminal::remember_owner(&binding_path, &my_name)?;
+        let tui_socket = codex_endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.tui_socket.as_path())
+            .unwrap_or(codex_socket.as_path());
         Some(shared_terminal::Service::publish(
             reservation,
-            &codex_socket,
+            tui_socket,
             &thread_id,
             &my_name,
             display_name.as_deref(),
@@ -7034,6 +7048,16 @@ fn launch_session_with_status(
             consecutive_fast_failures = 0;
         }
         let events = transport.drain_events();
+        if let Some(service) = service.as_mut() {
+            for event in &events {
+                if let bridget_transport::ManagedEventKind::ProviderContextObserved { identity } =
+                    &event.kind
+                    && let Some(thread_id) = identity.provider_thread_id.as_deref()
+                {
+                    service.track_thread(thread_id);
+                }
+            }
+        }
         if !publish_resume_confirmation(&writer, transport.as_ref(), &mut session_resumed) {
             break;
         }

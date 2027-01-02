@@ -270,14 +270,17 @@ fn await_binding(file: &mut File, limit: Duration) -> Result<Binding, Error> {
 }
 
 pub(super) struct Service {
-    file: File,
+    files: Vec<File>,
+    threads: Vec<String>,
+    binding_bytes: Vec<u8>,
+    agent: String,
     active: Arc<AtomicBool>,
     directory: PathBuf,
 }
 
 impl Service {
     pub(super) fn publish(
-        file: File,
+        mut file: File,
         socket: &Path,
         thread: &str,
         agent: &str,
@@ -288,8 +291,21 @@ impl Service {
     ) -> Result<Self, Error> {
         let directory = socket.parent().ok_or("serveur sans dossier")?.to_owned();
         let control = UnixDatagram::bind(directory.join("stop"))?;
-        let mut service = Self {
-            file,
+        let binding = Binding {
+            socket: Some(socket.into()),
+            agent: agent.into(),
+            name: name.map(str::to_owned),
+            instance: instance.into(),
+            state: Some(state.into()),
+            managed_thread: None,
+        };
+        let binding_bytes = serde_json::to_vec(&binding)?;
+        file.write_all(&binding_bytes)?;
+        let service = Self {
+            files: vec![file],
+            threads: vec![thread.to_owned()],
+            binding_bytes,
+            agent: agent.to_owned(),
             active: active.clone(),
             directory,
         };
@@ -316,15 +332,6 @@ impl Service {
                     }
                 }
             })?;
-        let binding = Binding {
-            socket: Some(socket.into()),
-            agent: agent.into(),
-            name: name.map(str::to_owned),
-            instance: instance.into(),
-            state: Some(state.into()),
-            managed_thread: None,
-        };
-        serde_json::to_writer(&mut service.file, &binding)?;
         // La sélection au clavier est finie. Ne garder aucun descripteur du terminal.
         let null = OpenOptions::new()
             .read(true)
@@ -342,12 +349,33 @@ impl Service {
         }
         Ok(service)
     }
+
+    /// Lorsque l'utilisateur bascule vers un autre fil (/new, /resume, /fork)
+    /// dans la TUI partagée, publier aussi sa vue terminale pour permettre
+    /// une reconnexion ultérieure sans relancer de second serveur.
+    pub(super) fn track_thread(&mut self, thread: &str) {
+        if self.threads.iter().any(|existing| existing == thread)
+            || uuid::Uuid::parse_str(thread).is_err()
+        {
+            return;
+        }
+        self.threads.push(thread.to_owned());
+        let binding_path = super::persistent_name_path(&super::session_hash(&[thread.to_owned()]));
+        let _ = remember_owner(&binding_path, &self.agent);
+        if let Ok(Some(mut file)) = reserve(thread)
+            && file.write_all(&self.binding_bytes).is_ok()
+        {
+            self.files.push(file);
+        }
+    }
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
         self.active.store(false, Ordering::SeqCst);
-        let _ = self.file.set_len(0);
+        for file in &self.files {
+            let _ = file.set_len(0);
+        }
         let _ = std::fs::remove_file(self.directory.join("stop"));
         let _ = std::fs::remove_file(self.directory.join("terminal"));
     }

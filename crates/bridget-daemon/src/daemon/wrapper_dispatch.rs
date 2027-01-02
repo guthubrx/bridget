@@ -1217,6 +1217,12 @@ pub(super) fn on_delivery_rejected(
     let request = st.store.get_request(&id).ok().flatten();
     if let Some(request) = request {
         st.pending_replies.retain(|pending| pending.msg_id != id);
+        if request.state != "open" {
+            // Demande déjà soldée (answered, cancelled ou timed_out) : une
+            // annulation tardive de tour ne doit jamais contredire une réponse
+            // ou une clôture déjà enregistrée.
+            return None;
+        }
         if (reason.contains("échéance") || reason.contains("timeout ACP"))
             && !claim_timeout(&mut st.store, &id)
         {

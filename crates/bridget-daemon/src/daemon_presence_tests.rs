@@ -23987,6 +23987,78 @@ fn expiration_transport_est_idempotente_cote_daemon() {
 }
 
 #[test]
+fn demande_deja_repondue_n_emet_pas_d_alerte_echec_de_livraison_tardive() {
+    let (mut state, config) = state_with_registered_agent("rejet-tardif-deja-repondu");
+    let sender_id = "89000000-0000-4000-8000-000000000101";
+    let target_id = "89000000-0000-4000-8000-000000000102";
+    let (sender_writer, mut sender_reader) = control_socket("rejet-tardif-sender");
+    state
+        .connections
+        .insert("conn-sender".to_string(), sender_writer);
+    state
+        .router
+        .register(sender_id, &bridget_core::AgentType::Codex, "conn-sender")
+        .unwrap();
+
+    // 1. Demande déjà répondue (`state = "answered"`), comme inc-20270102-5da6c59f.
+    state
+        .store
+        .create_request("req-answered", sender_id, target_id, 600)
+        .unwrap();
+    assert!(
+        state
+            .store
+            .mark_answered("req-answered", target_id, sender_id, Some("réponse reçue"))
+            .unwrap()
+    );
+    // 2. Demande toujours ouverte (`state = "open"`) : doit continuer à notifier.
+    state
+        .store
+        .create_request("req-open", sender_id, target_id, 600)
+        .unwrap();
+
+    let shared = Arc::new(Mutex::new(state));
+    handle_wrapper_message(
+        "conn-1",
+        WrapperToDaemon::DeliveryRejected {
+            execution_id: None,
+            generation: None,
+            id: "req-answered".to_string(),
+            reason: "tour annulé par le pilote".to_string(),
+        },
+        &shared,
+    );
+    // Envoyer un rejet légitime sur req-open juste après : si req-answered avait
+    // émis une alerte, c'est elle qui arriverait en premier dans le canal.
+    handle_wrapper_message(
+        "conn-1",
+        WrapperToDaemon::DeliveryRejected {
+            execution_id: None,
+            generation: None,
+            id: "req-open".to_string(),
+            reason: "tour annulé par le pilote".to_string(),
+        },
+        &shared,
+    );
+    let delivered = read_control(&mut sender_reader);
+    match delivered {
+        DaemonToWrapper::Deliver { message, .. } => {
+            assert!(
+                message.body.contains("#req-open"),
+                "seule la demande ouverte doit notifier : {}",
+                message.body
+            );
+            assert!(
+                !message.body.contains("#req-answered"),
+                "une demande déjà répondue ne doit jamais émettre d'alerte d'échec"
+            );
+        }
+        other => panic!("message d'alerte attendu pour req-open, reçu : {other:?}"),
+    }
+    let _ = std::fs::remove_file(&config.db_path);
+}
+
+#[test]
 fn intercalage_timeout_et_transport_n_autorise_qu_une_notification() {
     let (mut state, config) = state_with_registered_agent("timeout-concurrent");
     state
