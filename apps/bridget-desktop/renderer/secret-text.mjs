@@ -9,13 +9,19 @@ const pem=/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z
 function opaque(raw){
   return !/^[0-9a-f-]+$/i.test(raw)&&/[a-z]/.test(raw)&&/[A-Z]/.test(raw)&&/\d/.test(raw)&&new Set(raw).size>=14
 }
-export function scanSecrets(text){
+export function scanSecrets(text,{terminalPrompt=false}={}){
   if(typeof text!=='string'||text.length<4)return {text,values:[]}
   const spans=[]
   for(const re of [pem,known,clue,header,login,/[a-zA-Z0-9_+-]{32,}={0,2}/g]){
     for(const m of text.matchAll(re)){
       const raw=m[1]||m[2]||m[3]||m[0]
       if(raw===marker||raw.includes(marker)||(![pem,known,clue,header,login].includes(re)&&!opaque(raw)))continue
+      // Dans un message reçu, un dossier de travail daté avec un suffixe
+      // temporaire peut ressembler à une clé. Ne lever que ce faux positif
+      // de l’heuristique, jamais un format connu ni un secret nommé.
+      if(terminalPrompt&&![pem,known,clue,header,login].includes(re)&&
+        text[m.index-1]==='/'&&text[m.index+raw.length]==='/'&&
+        /^(?:[a-z]{2,24}[-_]){2,8}20[0-9]{6}[-_][a-zA-Z0-9]{6,12}$/.test(raw))continue
       const start=m.index+m[0].lastIndexOf(raw)
       spans.push({start,end:start+raw.length})
       if(spans.length>128)return {text:marker,values:[],many:true}

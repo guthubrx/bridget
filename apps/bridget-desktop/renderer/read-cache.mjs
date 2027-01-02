@@ -330,7 +330,7 @@ export async function terminalResume(owner,station,id,agent){
 
 export function terminalCache(owner,station,thread){
   if(!owner||!station||!isCacheableThread(thread))return null
-  const key=source=>'terminal-v2:'+JSON.stringify([thread.id,source])
+  const key=source=>'terminal-v3:'+JSON.stringify([thread.id,source])
   return {
     scope:JSON.stringify([owner,station,thread.id]),
     async read(source){

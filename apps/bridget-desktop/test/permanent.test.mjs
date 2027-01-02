@@ -386,3 +386,56 @@ test('Une grosse ligne reste visible après plusieurs pages remontées depuis la
   }
   assert.deepEqual(questions,messages.map((_,i)=>i+1))
 })
+
+test('le terminal rattaché restitue les sollicitations et les écrits de l’agent, en direct et en recherche',async t=>{
+  const {a,c,f,file,read}=await fixture(t)
+  const first=await read()
+  let seq=first.next
+  const group=randomUUID(),notice='thread-notice:'+group+':'+a.address+':238'
+  const line=(event,payload,message_id=notice)=>JSON.stringify({v:1,seq:seq++,session_id:'s',ts:Date.now(),message_id,event,payload})+'\n'
+  const start=(body,id,flags)=>line('turn_start',{from:'bridget',body,...flags},id)
+  const text=(content,id)=>line('update',{kind:'text',content},id)
+  const end=id=>line('turn_end',{stop_reason:'completed'},id)
+  const follow=page=>read({from:page.next,cursor:page.cursor})
+  const prompt='Fil Bridget "La visite" '+group+" jusqu'à 238. bridget_thread : read puis ack(receipt) /tmp/inventaire-boutiques-20270101-Ak2poP/POINT.md"
+  await appendFile(file,start(prompt)+
+    line('prompt_dispatched',{})+line('update',{kind:'commentary',text:'Je compare les rues.'})+
+    line('update',{kind:'command',status:'completed',text:'cat photo.json',output_tail:'sortie du test'})+
+    line('reasoning',{content:'nonpubliable'})+text('Les façades '))
+  const live=await follow(first)
+  assert.equal(live.state,'working')
+  assert.deepEqual(live.events.map(e=>e.text),[prompt,'Je compare les rues.','Lecture de données','Les façades '])
+  assert.equal(live.events[0].label,'Fil partagé')
+  assert.doesNotMatch(JSON.stringify(live),/nonpubliable|photo.json/)
+  const detail=live.events[2].detailRef
+  assert.ok(detail)
+  const result=await read({detail})
+  assert.equal(result.input,'cat photo.json')
+  assert.equal(result.output,'sortie du test')
+  assert.match(result.notice,/Fin de la sortie/)
+  const wake='wake:'+randomUUID()+':123'
+  const direct='mcp-1-b-2'
+  await appendFile(file,text('sont documentées.')+end()+
+    start('[Agent Bridget @A'+'1'.repeat(41)+'] Agis si demandé, sans accusé. Réponse via bridget_send.\nAs-tu le plan ?',direct)+
+    line('assistant',{text:'Oui, le plan est prêt.'},direct)+end(direct)+
+    start('[Message Bridget : '+JSON.stringify({from:'bridget',id:wake,reply:false})+']\nRéveil programmé par '+a.address+
+      '\nVérifier le plan.\n\n[Réponse Bridget]\nPas d’accusé de réception.',wake)+text('Vérification terminée.',wake)+end(wake))
+  const next=await follow(live)
+  assert.deepEqual(next.events.map(e=>e.label||e.text),['sont documentées.','Tour terminé',
+    'Sollicitation Bridget','Oui, le plan est prêt.','Tour terminé',
+    'Réveil programmé','Vérification terminée.','Tour terminé'])
+  assert.match(next.events[2].text,/bridget_send.*\nAs-tu le plan/)
+  assert.match(next.events[5].text,/Vérifier le plan.*\n\n\[Réponse Bridget\]/)
+  const again=await read()
+  assert.equal(again.events.filter(e=>e.text==='Les façades sont documentées.').length,1)
+  assert.equal((await c.findMessages({id:f.id,query:'documentées'})).rows.length,1)
+  await appendFile(file,start('nonpubliable',notice,{private:true})+text('nonpubliable')+end()+
+    start('nonpubliable',notice,{expired:true})+text('nonpubliable')+end()+
+    start('password=nonpubliable')+text('nonpubliable','autre')+text('nonpubliable')+end()+
+    start('Valide')+line('update',{kind:'text',private:true,content:'nonpubliable'})+text('nonpubliable')+end()+
+    start('nonpubliable',notice.replace(a.address,randomUUID()))+text('nonpubliable')+end())
+  const filtered=await follow(again)
+  assert.doesNotMatch(JSON.stringify(filtered),/nonpubliable/)
+  assert.equal(filtered.events[0].text,'password=[secret masqué]')
+  assert.equal((await c.findMessages({id:f.id,query:'nonpubliable'})).rows.length,0)
+})

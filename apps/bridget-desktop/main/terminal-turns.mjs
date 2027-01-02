@@ -207,6 +207,16 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
   }
 }
 
+// La position n'est jamais fournie par le client ni extraite du JSON.
+const locations=new WeakMap()
+export const journalLocation=entry=>locations.get(entry)
+export async function journalStep(root,address,mark,seq){
+  const dir=join(root,'sessions',address)
+  requireThat(await realpath(dir)===dir&&trusted(await lstat(dir)),changed)
+  const page=await portion(dir,mark.name,mark,{at:mark.at,seq},seq+1)
+  return page?.entries[0]
+}
+
 async function portion(dir,name,mark,point,stop){
   const path=join(dir,name)
   const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
@@ -234,6 +244,8 @@ async function portion(dir,name,mark,point,stop){
       try{e=JSON.parse(bytes.toString('utf8',pos,nl))}catch{return null}
       if(e.v!==1||!Number.isSafeInteger(e.seq)||e.seq!==next||typeof e.session_id!=='string')return null
       if(stop&&next>=stop)break
+      if(e.event==='update'&&['command','tool','file'].includes(e.payload?.kind))
+        locations.set(e,{name,id,at:at+pos,size:stat.size,mtime:stat.mtimeMs})
       entries.push(e)
       next++
       pos=nl+1

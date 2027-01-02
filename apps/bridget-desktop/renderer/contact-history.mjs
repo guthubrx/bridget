@@ -230,7 +230,9 @@ export function mountContactHistory(panel,a,empty,valid,tools){
       else if(terminal&&(event.kind==='origin'||event.kind==='ending')){
         flush()
         const style=event.kind==='origin'?'terminalReturn':'terminalEnding'
-        blocks.push('<div class="'+style+'">'+esc(event.text)+messageTime(event.time)+'</div>')
+        const duration=event.duration?' · '+liveDuration(event.duration):''
+        blocks.push('<div class="'+style+'">'+esc((event.label||event.text)+duration)+messageTime(event.time)+'</div>')
+        if(event.label)blocks.push('<div class="terminalPrompt" dir="auto">'+esc(event.text)+'</div>')
       }else group.push(event)
     }
     flush()
