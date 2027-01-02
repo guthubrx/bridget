@@ -26,7 +26,7 @@ import { startMosaic,syncPanes,leavingPane,restorePosition,markVisible,panePage,
 import { startFollowVoice } from './follow-voice.mjs'
 import { startCommandPalette } from './command-palette.mjs'
 import { startThreadFind,closeThreadFind } from './thread-find.mjs'
-import { applyTreeResponse,applyThreadResponse,readCachedTree,writeCachedTree,readCachedThread,writeCachedThread } from './read-cache.mjs'
+import { applyTreeResponse,applyThreadResponse,readCachedTree,writeCachedTree,readCachedThread,writeCachedThread,terminalResume } from './read-cache.mjs'
 
 let settingsMod=null,settingsLoading=null
 function loadSettings(){
@@ -287,6 +287,13 @@ async function showView({id,index,home,link,fromHistory,keepReturn,receipt,passa
   }
   if(!f&&id){
     const reqParams={id,restoring,compactEvents:true,terminal:true,...(link||passage?{around:link?.message||passage||null}:panePage(id))}
+    if(!reqParams.around&&!reqParams.before){
+      const target=agent(fromAgent)||s.agents.find(a=>a.latest===id)
+      if(target?.kind==='contact'){
+        reqParams.terminalResume=await terminalResume(browser?stations?.outboxOwner:'local',current?.id,id,target)
+        if(ticket!==viewEpoch)return
+      }
+    }
     try{f=await api.thread(reqParams)}
     catch(err){
       if(browser&&!link&&!passage&&stations?.outboxOwner&&current?.id){

@@ -1,0 +1,3 @@
+- [x] Origines, droits, coupures, doublons et mesures définis.
+- [x] Douze résultats reliés aux cas soulevés par François.
+- [x] Séparation entre cible de délai et preuve en exploitation.

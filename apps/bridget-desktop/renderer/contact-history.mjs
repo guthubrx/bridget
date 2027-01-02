@@ -22,6 +22,8 @@ function append(target,entries,terminal){
 // Relancer son suivi au retour sans créer de seconde boucle.
 const mounted=new WeakMap()
 const sources=new Map(),reads=new Map()
+// Laisser des connexions libres pour les envois et les autres tuiles.
+let following=0
 function readOnce(api,source,q){
   const key=JSON.stringify([source,q])
   if(!reads.has(key))reads.set(key,api.subagents(q).finally(()=>reads.delete(key)))
@@ -33,12 +35,25 @@ function subscribe(key,reader){
   if(!group){
     group={readers:new Set()}
     sources.set(key,group)
-    const tick=()=>{
+    const listeners=new AbortController()
+    let resumed=-Infinity
+    const tick=event=>{
+      // Le retour réseau, la visibilité et la relève périodique peuvent coïncider.
+      const now=performance.now()
+      if(!document.hidden&&navigator.onLine&&now-resumed<100)return
+      if(event&&!document.hidden&&navigator.onLine)resumed=now
+      clearTimeout(group.timer)
       for(const r of group.readers)if(!r.visible())group.readers.delete(r)
-      if(!group.readers.size){sources.delete(key);return}
+      if(!group.readers.size){
+        listeners.abort()
+        sources.delete(key)
+        return
+      }
       if(!document.hidden)for(const r of group.readers)r.refresh()
       group.timer=setTimeout(tick,2500)
     }
+    window.addEventListener('online',tick,{signal:listeners.signal})
+    document.addEventListener('visibilitychange',tick,{signal:listeners.signal})
     group.timer=setTimeout(tick,2500)
   }
   group.readers.add(reader)
@@ -84,7 +99,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     b.onclick=()=>load()
     body.append(b)
   }
-  let follow,activity,events=[],partial=false,latest,previous,readingPast=false
+  let watch,follow,activity,events=[],partial=false,latest,previous,readingPast=false
   const earlier=document.createElement('button')
   earlier.type='button'
   earlier.className='bt outlined small contactEarlier'
@@ -127,7 +142,12 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     refresh:()=>{if(follow&&!pending)load('follow')}
   }
   function schedule(){
-    if(current()&&opened()&&follow&&!pending)subscribe(scope,reader)
+    if(!current()||!opened()||!follow||pending)return
+    subscribe(scope,reader)
+    if(watch&&following<2&&!failures&&!document.hidden&&navigator.onLine&&panel.getClientRects().length){
+      following++
+      void load('follow',watch).finally(()=>{following--})
+    }
   }
   function replace(host,html){
     const keep=new Map([...host.querySelectorAll('details[open][data-public-ref]')].map(d=>[d.dataset.publicRef,d]))
@@ -282,7 +302,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     }
     lastState=null
   }
-  async function load(mode='initial'){
+  async function load(mode='initial',waiting){
     if(pending||!current()||!opened()||!panel.getClientRects().length)return
     if(mode==='follow'&&document.hidden)return schedule()
     // Une coupure du navigateur ne périme pas le curseur du poste.
@@ -302,7 +322,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
     }
     let page,saved,lastPaint=0,dirty=false,restarted=false
     try{
-      if(!initial&&!cursor&&terminalCache){
+      if((!initial||initial.resumeFrom!==undefined)&&!cursor&&terminalCache){
         saved=await terminalCache.read(source)
         if(!current()||!opened()||version!==revision)return
         if(saved&&!orderedTerminalEvents(saved.events,1,saved.from)){
@@ -311,14 +331,20 @@ export function mountContactHistory(panel,a,empty,valid,tools){
         }
         if(saved)cursor={cursor:saved.cursor,from:saved.from}
       }
+      // Une autre fenêtre peut avoir avancé ou révoqué le cache pendant le trajet.
+      // Une page différentielle isolée ne constitue jamais un premier écran.
+      if(initial?.resumeFrom!==undefined&&(!saved||saved.from!==initial.resumeFrom||saved.sourceId!==initial.sourceId))initial=null
       do{
         try{
           if(initial){
             page=initial
             initial=null
             if(!page.live&&!page.unavailable&&typeof page.closed!=='boolean')throw Error()
-          }else page=await read({...query,...cursor})
+          }else page=await read({...query,...cursor,...(waiting?{watch:waiting}:{})})
+          if(waiting&&page.watch&&page.watch!==waiting)refreshRequested=false
+          waiting=null
         }catch(error){
+          waiting=null
           // Un redémarrage du service peut avoir invalidé le repère.
           if(restarted||!cursor||!current()||version!==revision||!opened()||!navigator.onLine||
             !expiredCursor(error))throw error
@@ -372,6 +398,7 @@ export function mountContactHistory(panel,a,empty,valid,tools){
         partial||=page.partial||page.events.some(e=>e.partial)
         if(page.live){
           follow=cursor
+          watch=page.watch
           // Première page, puis au plus une reconstruction par dixième de
           // seconde pendant une rafale. La dernière page est toujours intégrée.
           dirty||=page.events.length>0||wasPartial!==partial
@@ -418,7 +445,8 @@ export function mountContactHistory(panel,a,empty,valid,tools){
       else if(refreshRequested&&follow){
         refreshRequested=false
         load('follow')
-      }else schedule()
+      }else if(watch&&follow)setTimeout(schedule,20)
+      else schedule()
     }
   }
   function resumeReading(){

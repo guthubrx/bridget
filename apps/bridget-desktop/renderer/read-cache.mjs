@@ -2,7 +2,7 @@
 // Isolé du coffre cryptographique (bridget-coffre) et de la boîte d'envoi (localStorage).
 
 const DB_NAME='bridget-bureau-cache-v1'
-const DB_VERSION=1
+const DB_VERSION=2
 const MAX_THREADS_PER_STATION=20
 const CACHE_TTL_MS=7*24*3600*1000
 
@@ -152,7 +152,7 @@ export function isCacheableThread(row){
   return true
 }
 
-let dbPromise=null
+let dbPromise=null,purgeOnUpgrade=false
 function hasIdb(){
   return typeof globalThis.indexedDB==='object'&&typeof globalThis.indexedDB?.open==='function'
 }
@@ -162,6 +162,7 @@ function openDb(){
   dbPromise=new Promise(resolve=>{
     try{
       const req=globalThis.indexedDB.open(DB_NAME,DB_VERSION)
+      let blocked=false
       req.onupgradeneeded=()=>{
         const db=req.result
         if(!db.objectStoreNames.contains('trees'))db.createObjectStore('trees',{keyPath:'key'})
@@ -169,10 +170,23 @@ function openDb(){
           const store=db.createObjectStore('threads',{keyPath:'key'})
           store.createIndex('by_scope','scope',{unique:false})
         }
+        if(purgeOnUpgrade){
+          req.transaction.objectStore('trees').clear()
+          req.transaction.objectStore('threads').clear()
+        }
+        req.transaction.objectStore('threads').createIndex('by_age',['scope','savedAt'])
       }
-      req.onsuccess=()=>resolve(req.result)
+      req.onsuccess=()=>{
+        const db=req.result
+        purgeOnUpgrade=false
+        db.onversionchange=()=>{db.close();dbPromise=null}
+        if(blocked)dbPromise=Promise.resolve(db)
+        resolve(db)
+      }
       req.onerror=()=>{dbPromise=null;resolve(null)}
-      req.onblocked=()=>{dbPromise=null;resolve(null)}
+      // Un ancien onglet peut retenir la version précédente. Une seule ouverture
+      // en attente, sans suspendre la navigation ni lancer une demande par fil.
+      req.onblocked=()=>{blocked=true;resolve(null)}
     }catch{dbPromise=null;resolve(null)}
   })
   return dbPromise
@@ -275,18 +289,20 @@ export async function writeCachedThread(owner,station,thread){
     const tx=db.transaction('threads','readwrite')
     const store=tx.objectStore('threads')
     await txRequest(store.put({key,scope,owner,station,threadId:thread.id,savedAt:now,data:thread}))
-    const rows=await txRequest(store.index('by_scope').getAll(scope))
-    const expiredOrExcess=[]
-    const alive=[]
-    for(const item of rows){
-      if(now-(item.savedAt||0)>CACHE_TTL_MS)expiredOrExcess.push(item.key)
-      else alive.push(item)
+    // Seules les clés sont nécessaires. Éviter la désérialisation de toutes
+    // les conversations du poste pour chaque nouvel événement.
+    const age=store.index('by_age')
+    const cutoff=now-CACHE_TTL_MS
+    const [expired,alive]=await Promise.all([
+      txRequest(age.getAllKeys(IDBKeyRange.bound([scope],[scope,cutoff],false,true))),
+      txRequest(age.getAllKeys(IDBKeyRange.bound([scope,cutoff],[scope,[]])))
+    ])
+    for(const obsolete of expired)store.delete(obsolete)
+    let excess=alive.length-MAX_THREADS_PER_STATION
+    for(const oldest of alive){
+      if(excess<=0)break
+      if(oldest!==key){store.delete(oldest);excess--}
     }
-    if(alive.length>MAX_THREADS_PER_STATION){
-      alive.sort((a,b)=>(b.savedAt||0)-(a.savedAt||0))
-      for(const extra of alive.slice(MAX_THREADS_PER_STATION))expiredOrExcess.push(extra.key)
-    }
-    for(const dropKey of expiredOrExcess)store.delete(dropKey)
     return true
   }catch{return false}
 }
@@ -295,17 +311,23 @@ export async function purgeReadCache(){
   if(!hasIdb())return
   try{
     const db=await openDb()
-    if(db){
-      const tx=db.transaction(['trees','threads'],'readwrite')
-      tx.objectStore('trees').clear()
-      tx.objectStore('threads').clear()
-      await new Promise(resolve=>{tx.oncomplete=tx.onerror=tx.onabort=resolve})
-    }
+    if(!db){purgeOnUpgrade=true;return}
+    const tx=db.transaction(['trees','threads'],'readwrite')
+    tx.objectStore('trees').clear()
+    tx.objectStore('threads').clear()
+    await new Promise(resolve=>{tx.oncomplete=tx.onerror=tx.onabort=resolve})
   }catch{/* ignore */}
 }
 
 // Même périmètre, durée de vie et purge à la déconnexion que les fils.
 // Le curseur opaque doit encore être accepté par le poste avant tout rendu.
+export async function terminalResume(owner,station,id,agent){
+  if(agent?.kind!=='contact'||!agent.address||!agent.project)return
+  const source=JSON.stringify([station,agent.project,agent.id,agent.address])
+  const saved=await terminalCache(owner,station,{id})?.read(source)
+  if(saved?.sourceId)return {cursor:saved.cursor,from:saved.from}
+}
+
 export function terminalCache(owner,station,thread){
   if(!owner||!station||!isCacheableThread(thread))return null
   const key=source=>'terminal-v1:'+JSON.stringify([thread.id,source])

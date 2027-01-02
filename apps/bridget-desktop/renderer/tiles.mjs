@@ -1,8 +1,8 @@
 // Chaque zone garde son brouillon. Seule la saisie active peut émettre.
 // La lecture d'une zone voisine n'acquitte aucun message.
 import { $,all,state as s,esc,icon,button,agent,time,done,enabled,project } from './ui.mjs'
-import { current,stations,readOnStation,observePosts,streamLive } from './client.mjs'
-import { applyChunkDelta,applyThreadResponse } from './read-cache.mjs'
+import { current,stations,browser,readOnStation,observePosts,streamLive } from './client.mjs'
+import { applyChunkDelta,applyThreadResponse,terminalResume } from './read-cache.mjs'
 import { voicePanes } from './follow-voice.mjs'
 import { leaves,token,same,selection } from './board.mjs'
 import { updateRows,carryText,keepReadingText } from './feed.mjs'
@@ -180,10 +180,14 @@ async function read(entry){
   try{
     const paging=readingPage(key)
     const canDelta=entry.ok&&entry.row?.deltaDigests&&!paging.around&&!paging.before
-    const terminal=r.post===here()&&!paging.around&&!paging.before&&
-      (agent(entry.row?.agent)||s.agents.find(a=>a.latest===r.id))?.kind==='contact'
+    const target=agent(entry.row?.agent)||s.agents.find(a=>a.latest===r.id)
+    const terminal=r.post===here()&&!paging.around&&!paging.before&&target?.kind==='contact'
     const request={id:r.id,waitingOffset:0,compactEvents:true,...paging}
     const full=terminal?{...request,terminal:true}:request
+    if(terminal&&!canDelta){
+      full.terminalResume=await terminalResume(browser?stations?.outboxOwner:'local',r.post,r.id,target)
+      if(panels.get(key)!==entry||epoch!==entry.epoch)return
+    }
     const rawRow=await readOnStation(r.post,'thread',canDelta?{...request,deltaFrom:entry.row.deltaDigests}:full)
     const row=applyThreadResponse(entry.row,rawRow)||await readOnStation(r.post,'thread',full)
     // Un événement en cours de lecture programme la lecture suivante. Seule

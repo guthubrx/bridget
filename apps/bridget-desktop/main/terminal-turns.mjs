@@ -3,12 +3,20 @@
 import {constants,watch} from 'node:fs'
 import {open,readdir,realpath,lstat} from 'node:fs/promises'
 import {join} from 'node:path'
-import {createHash} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {requireThat} from './store.mjs'
 
 const changed='Le journal local a changé. Actualisez le fil pour retrouver les échanges autorisés.'
 const trusted=s=>s.uid===process.getuid()&&!(s.mode&0o077)
-async function fingerprint(path,meta,previous){
+// Deux vues peuvent vérifier simultanément le même ajout. Partager uniquement
+// le calcul en cours, jamais le résultat d’une lecture terminée.
+const hashing=new Map()
+function fingerprint(path,meta,previous){
+  const key=JSON.stringify([path,meta,previous?.size])
+  if(!hashing.has(key))hashing.set(key,hashJournal(path,meta,previous).finally(()=>hashing.delete(key)))
+  return hashing.get(key)
+}
+async function hashJournal(path,meta,previous){
   const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
   try{
     const stat=await file.stat()
@@ -52,27 +60,43 @@ function listen(bridge,contact,dir){
   if(item&&item.dir!==dir){item.close();item=null}
   if(!item){
     let watcher,timer
+    const waiters=new Set()
+    function notify(){
+      item.version=randomUUID()
+      for(const finish of waiters)finish()
+    }
     function close(){
+      if(item)notify()
       watcher?.close()
       clearTimeout(timer)
       clearTimeout(item?.expiry)
-      views.delete(contact)
+      if(views.get(contact)===item)views.delete(contact)
     }
     try{
       watcher=watch(dir,{persistent:false},(_,name)=>{
         if(timer||name&&!name.endsWith('.jsonl'))return
         timer=setTimeout(()=>{
           timer=null
+          notify()
           if(!bridge.stopping)bridge.emit({type:'terminal-change',contact})
         },24)
       })
       watcher.on('error',close)
-      views.set(contact,item={dir,close})
+      views.set(contact,item={dir,close,version:randomUUID(),wait(version){
+        if(waiters.size>=8)return false
+        if(version!==item.version)return
+        return new Promise(resolve=>{
+          const finish=()=>{clearTimeout(timer);waiters.delete(finish);resolve()}
+          const timer=setTimeout(finish,2300)
+          waiters.add(finish)
+        })
+      }})
     }catch{close();return} // La lecture différentielle reste disponible.
   }
   clearTimeout(item.expiry)
   item.expiry=setTimeout(item.close,20000)
   item.expiry.unref?.()
+  return item.version
 }
 
 async function readBytes(file,at,size){
@@ -125,6 +149,9 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
   const name=mark?.name||names.at(-1),path=join(dir,name)
   const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
   try{
+    // Armer avant la lecture. Une écriture pendant la réponse rend immédiatement
+    // le repère obsolète, même si le navigateur n’a pas encore repris son suivi.
+    const watchVersion=!context.stop&&listen(bridge,contact,dir)
     const stat=await file.stat(),id=stamp(stat)
     requireThat(stat.isFile()&&trusted(stat)&&stat.nlink===1,changed)
     if(mark){
@@ -161,8 +188,7 @@ export async function windowOf(bridge,contact,address,context,from,visible,aroun
     const current=await lstat(path)
     requireThat(await realpath(dir)===dir&&stamp(current)===id&&trusted(current)&&current.nlink===1&&
       current.size>=stat.size&&(current.size>stat.size||current.mtimeMs===stat.mtimeMs),changed)
-    if(!context.stop)listen(bridge,contact,dir)
-    return {start:point.seq,entries,next,more:(limit||end<stat.size)&&(!context.stop||next<context.stop),
+    return {watchVersion,start:point.seq,entries,next,more:(limit||end<stat.size)&&(!context.stop||next<context.stop),
       mark:{name,id,at:at+pos,size:stat.size,mtime:stat.mtimeMs}}
   }finally{await file.close()}
 }

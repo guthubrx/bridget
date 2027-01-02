@@ -1,5 +1,5 @@
 import {scanSecrets} from '../renderer/secret-text.mjs'
-import {legacyTerminal,conversationId} from './terminal-presence.mjs'
+import {legacyTerminal,localProjectAcp,conversationId} from './terminal-presence.mjs'
 import {publicActivity} from './public-activity.mjs'
 import {contactHistory,journalTime} from './contact-history.mjs'
 import {LIMIT_RULE_IDS} from './limit-change.mjs'
@@ -897,7 +897,9 @@ export class Bridge {
     if(!all&&q.length<3)return []
     const rows=await this.rosterRows(p,maxAge)
     const observed=this.roster?.rows===rows?this.roster.time:Date.now()
-    const projects=all&&folders?this.store.all('SELECT id,root,common,settings FROM projects').filter(row=>!isTerminalSpace(row)):[]
+    let projects
+    const matching=folder=>(projects??=this.store.all('SELECT id,root,common,settings FROM projects')
+      .filter(row=>!isTerminalSpace(row))).filter(row=>projectRoots(row).includes(folder))
     const byId=new Map()
     for(const a of rows){
       if(uuid(a?.agent_id))byId.set(a.agent_id,byId.has(a.agent_id)?null:a)
@@ -905,7 +907,8 @@ export class Bridge {
     const matches=[]
     for(const a of byId.values()){
       const legacy=legacyTerminal(a,localHost)
-      if((!legacy&&a?.mode!=='cli')||['operator','desktop'].includes(a.agent_type)||!['busy','connected'].includes(a.state))continue
+      const acp=localProjectAcp(a,localHost)&&!a.agent_link&&matching(a.communication_project.root).length===1
+      if((!legacy&&!acp&&a?.mode!=='cli')||['operator','desktop'].includes(a.agent_type)||!['busy','connected'].includes(a.state))continue
       const name=cut(a.display_name,160)
       if(!fold(name).includes(q))continue
       const local=legacy&&folders?await this.localTerminal(a,true):null
@@ -925,7 +928,7 @@ export class Bridge {
       if(all&&folders){
         const reported=a.communication_project
         const folder=reported?.host===localHost?reported.root:(local||await this.localTerminal(a))?.root
-        const choices=folder?projects.filter(row=>projectRoots(row).includes(folder)):[]
+        const choices=folder?matching(folder):[]
         matches.at(-1).project=choices.length===1?choices[0].id:null
       }else if(!all&&matches.length>=24)break
     }

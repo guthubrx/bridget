@@ -11,6 +11,13 @@ export function legacyTerminal(row,host){
   return row?.mode==='tmux'&&row.agent_type==='antigravity'&&row.host===host&&!!row.connection_id
 }
 
+// Le service atteste la racine du projet. Aucune découverte par nom ou par processus.
+export function localProjectAcp(row,host){
+  return row?.mode==='acp'&&row.transport==='acp'&&['antigravity','antigravity-mac'].includes(row.agent_type)&&
+    row.host===host&&typeof row.connection_id==='string'&&!!row.connection_id&&
+    row.communication_project?.host===host&&!!row.communication_project.root
+}
+
 export function conversationId(args){
   if(!/^(?:\S+\/)?agy\s/.test(args)||args.includes(' -- '))return
   const hits=[...args.matchAll(/\s--conversation(?:=|\s+)(\S+)/g)]

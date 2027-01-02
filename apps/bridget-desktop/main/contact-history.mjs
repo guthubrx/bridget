@@ -1,6 +1,6 @@
 import {windowOf,sourceKey,projectTurns,inspectJournal,indexJournal} from './terminal-turns.mjs'
 import {terminalSource} from './work-source.mjs'
-import {legacyTerminal,terminalProgress} from './terminal-presence.mjs'
+import {legacyTerminal,localProjectAcp,terminalProgress} from './terminal-presence.mjs'
 import {publicActivity} from './public-activity.mjs'
 import {missionPage,reference,lookup,readReference,publishedFields,changeInfo} from './public-step.mjs'
 import {terminalTitle} from './terminal-title.mjs'
@@ -155,7 +155,7 @@ async function recentStart(root,address,before){
   return 1
 }
 
-export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offset,compact,aroundSeq,threadId},archivePage,search=false){
+export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offset,compact,aroundSeq,threadId,watch},archivePage,search=false){
   const check=()=>{
     bridge.assert(p)
     requireThat(!bridge.terminalAllowed||bridge.terminalAllowed(contact,threadId),changed)
@@ -179,6 +179,13 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
   }
   let context=cursors.get(bridge)?.get(cursor)
   const localRead=compact===true&&bridge.store.db&&bridge.cacheRoot
+  // L’attente ne transmet aucune donnée. Repartir ensuite des droits courants,
+  // y compris si le projet ou la connexion a changé pendant la suspension.
+  let saturated=false
+  if(localRead&&watch&&context?.key===key&&context.next===from&&context.mark&&!context.stop&&!context.more&&!search&&!found){
+    saturated=(await bridge.terminalWatches?.get(contact)?.wait(watch))===false
+    requireThat(!bridge.stopping&&check()===address,changed)
+  }
   const head=localRead&&bridge.store.one('SELECT * FROM terminal_heads WHERE contact=?',contact)
   const resume=cursor!==undefined&&!context&&head?.cursor===sourceKey(key,cursor)&&head.position===from
   requireThat(cursor===undefined?from===1:resume||context?.key===key&&context.next===from,changed)
@@ -259,12 +266,15 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
         presence=undefined
       }else rows=await bridge.rosterRows(p,0)
       const hits=rows.filter(r=>r.agent_id===address)
-      if(hits.length!==1||(hits[0].mode!=='cli'&&!legacyTerminal(hits[0],hostname().split('.')[0]))||!['busy','connected'].includes(hits[0].state))return null
+      if(hits.length!==1||!['busy','connected'].includes(hits[0].state))return null
       const row=hits[0],member=bridge.projectMember(p,hits)
+      const host=hostname().split('.')[0]
+      const acp=member&&!isTerminalSpace(p)&&!context.task&&context.directPresence&&localProjectAcp(row,host)
+      if(!acp&&row.mode!=='cli'&&!legacyTerminal(row,host))return null
       if(typeof row.connection_id!=='string'||!row.connection_id)return null
       busy=row.state==='busy'
       wait=row.execution?.wait_state
-      localJournal=row.host===hostname().split('.')[0]&&row.mode==='cli'
+      localJournal=row.host===host&&(row.mode==='cli'||acp)
       localTitles=row.agent_type==='codex'&&row.host===hostname().split('.')[0]
       if(isTerminalSpace(p)){
         if(['operator','desktop'].includes(row.agent_type)||row.transport==='t3code')return null
@@ -274,7 +284,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
         }
         return JSON.stringify(['terminalSpace',row.host||'',row.connection_id,row.agent_type||'',row.transport||'',row.communication_project?.root||'',conversation||''])
       }
-      if(member&&row.mode==='cli')return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id,row.agent_type,row.transport])
+      if(member&&(row.mode==='cli'||acp))return JSON.stringify([member.host,member.root,member.projectHost,row.connection_id,row.agent_type,row.transport])
       if(row.communication_project||context.task)return null
       const local=await bridge.localTerminal(row,true)
       conversation=local?.conversation
@@ -398,6 +408,7 @@ export async function contactHistory(bridge,p,{contact,cursor,from=1,detail,offs
     context={...context,identity,human,more,earlier:false,source,directPresence:context.directPresence||known?.directPresence}
     if(!stop){
       data.live=true
+      if(!saturated&&!more&&slice?.watchVersion)data.watch=slice.watchVersion
       data.state=more?'catchingUp':busy&&human?'working':busy?'starting':'idle'
       if(!more&&busy&&['waiting_approval','waiting_user_input'].includes(wait)){
         data.state='waiting'
